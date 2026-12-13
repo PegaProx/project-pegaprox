@@ -1256,8 +1256,8 @@ def execute_failback(plan_id):
                                  f"failback keeps the one on the target and deletes the other. Acknowledge it "
                                  f"with accept_diverged", 'code': 'SR_DIVERGED', 'vmids': diverged}), 400
     offline = body.get('offline') is True
-    # a confined caller deletes the copies at home: vm.delete on each
-    denied = _confined_lacks(plan['source_cluster'], replaced, 'vm.delete')
+    # the failback deletes the copies at home: vm.delete on each, for every caller
+    denied = _lacks_on_guests(plan['source_cluster'], replaced, 'vm.delete')
     if denied:
         return denied
 
@@ -1281,10 +1281,11 @@ def execute_failback(plan_id):
         return jsonify({'error': 'Action already in progress'}), 409
 
     from pegaprox.background.site_recovery import execute_failover
-    if _safe_spawn_failover(execute_failover, plan_id, 'failback', _approved_vmids(plan), picked, offline) is False:
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    if _safe_spawn_failover(execute_failover, plan_id, 'failback', _approved_vmids(plan), picked, offline,
+                            usr) is False:
         return _held_elsewhere(plan_id, 'running', plan['status'])
 
-    usr = getattr(request, 'session', {}).get('user', 'system')
     log_audit(usr, 'site_recovery.failback', f"Failback started: {plan['name']}"
               + (f" (guests {_vmid_list(picked)})" if picked is not None else '')
               + (f", stale copies at the source deleted: {_vmid_list(replaced)}" if replaced else '')
@@ -1396,19 +1397,20 @@ def _detach_left_copies(plan, moved):
                                 what=f'detaching the copy of {v["vmid"]}')
             except Exception as e:
                 logging.warning(f"[SR] the copy of {v['vmid']} was not detached: {e}")
+        sr_fence.forget_guest_list(plan['source_cluster'])
     gevent.spawn(ha.as_job(detach, f"detaching the copies of plan {plan['id']}"))
 
 
-def _confined_lacks(cluster_id, vmids, perm):
-    """403 when a confined caller lacks `perm` on one of `vmids` of `cluster_id`."""
+def _lacks_on_guests(cluster_id, vmids, perm):
+    """403 when the caller lacks `perm` on one of `vmids` of `cluster_id`. Asked of every
+    caller, not only one confined to part of the cluster: site_recovery.failover lets a
+    role fail over, and the copies a failback or a discard deletes (vm.delete) or detaches
+    (vm.config) are guests like any other."""
     if not vmids:
         return None
     from pegaprox.utils.auth import build_authz_user
     from pegaprox.utils.rbac import user_can_access_vm
-    from pegaprox.api.helpers import caller_is_scoped
     user = build_authz_user(request.session['user'], request.session)
-    if not caller_is_scoped(user, cluster_id):
-        return None
     for v in vmids:
         if not user_can_access_vm(user, cluster_id, int(v), perm):
             return jsonify({'error': f'Permission denied: {perm} on {v}'}), 403
@@ -1481,8 +1483,8 @@ def discard_failed_over(plan_id):
         refused = _refuse_unleased(plan['source_cluster'])
         if refused:
             return refused
-    denied = _confined_lacks(plan['source_cluster'], [v['vmid'] for v in rows if v.get('fence_state') == 'fenced'],
-                             'vm.delete' if mode == 'delete' else 'vm.config')
+    denied = _lacks_on_guests(plan['source_cluster'], [v['vmid'] for v in rows if v.get('fence_state') == 'fenced'],
+                              'vm.delete' if mode == 'delete' else 'vm.config')
     if denied:
         return denied
     db = get_db()
@@ -1573,11 +1575,17 @@ def set_authority(plan_id):
             continue
         if v.get('fence_state') == 'review':
             continue
+        # MK Dec 2026 (#806) - a start PegaProx saw go through is no question for a task list
+        # (whose times are the node's clock, not PegaProx's): such a copy ran, full stop. For
+        # the others the list is read from well before the mark, see start_outcome
+        if v.get('target_started'):
+            ran.append(v)
+            continue
         since = sr_fence._epoch(v.get('failed_over_at'))
-        started = sr_fence.started_since(site, kind, dr, (since or 0) - 5) if since else None
-        if started is None:
+        seen = sr_fence.start_outcome(site, kind, dr, since) if since else None
+        if seen is None:
             unread.append(v['vmid'])
-        elif started:
+        elif seen != 'none':
             ran.append(v)
     if ran:
         return jsonify({'error': f"The copies on '{site.name}' of {_vmid_list(v['vmid'] for v in ran)} ran since "

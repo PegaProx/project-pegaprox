@@ -42,6 +42,39 @@ def _require_vm_access(cluster_id, vmid, perm, vm_type=None):
     return _xapi_refusal(cluster_id, user, perm)
 
 
+def _held_copy_refusal(cluster_id, vmid, what):
+    """409 when guest vmid of cluster_id is the copy a Site Recovery failover left at the
+    source (or the plans cannot be read to tell), else None. MK Dec 2026 (#806) - a start is
+    not the only way it comes back: a rollback restores the snapshot's config (onboot, the
+    NICs without link_down) and resumes a snapshot with RAM, a config edit or a link toggle
+    takes the fence off its NICs, and the next node boot or the loop's next look is late."""
+    from pegaprox.background.sr_fence import start_refusals
+    refused = start_refusals(cluster_id, [vmid], confirmed=True).get(int(vmid))
+    if not refused:
+        return None
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    mgr = cluster_managers.get(cluster_id)
+    log_audit(usr, 'site_recovery.held_copy_refused', f"{what} of {vmid}: {refused[1]}",
+              cluster=getattr(getattr(mgr, 'config', None), 'name', cluster_id))
+    return jsonify({'error': f"{what} refused. {refused[1]}", 'code': refused[0]}), 409
+
+
+def _undoes_the_fence(cfg):
+    """The keys of a config change that take the fence off a held copy: onboot on, a NIC
+    line without link_down, or a revert of either."""
+    bad = []
+    for k, v in (cfg or {}).items():
+        k = str(k)
+        if k == 'onboot' and str(v).strip() not in ('0', '', 'False', 'false'):
+            bad.append(k)
+        elif re.fullmatch(r'net[0-9]+', k) and 'link_down=1' not in str(v).replace(' ', ''):
+            bad.append(k)
+        elif k == 'revert' and any(p.strip() == 'onboot' or re.fullmatch(r'net[0-9]+', p.strip())
+                                   for p in str(v).split(',')):
+            bad.append(k)
+    return bad
+
+
 def _xapi_refusal(cluster_id, user, perm):
     """403 when an XCP-ng pool also wants an xapi.vm.* permission the caller lacks (#1110)"""
     missing = xapi_permission_missing(cluster_id, user, perm)
@@ -6779,6 +6812,14 @@ def update_vm_config_api(cluster_id, node, vm_type, vmid):
     if not isinstance(config_updates, dict):
         return jsonify({'error': 'Expected an object of config keys'}), 400
 
+    # MK Dec 2026 (#806) - the copy a failover left at the source keeps onboot off and its NICs
+    # down; anything else about it may be edited
+    _unfence = _undoes_the_fence(config_updates)
+    if _unfence:
+        refused = _held_copy_refusal(cluster_id, vmid, f"Changing {', '.join(_unfence)}")
+        if refused:
+            return refused
+
     if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng':
         for key in [k for k in config_updates if re.fullmatch(r'rng[0-9]+', str(k))]:
             if vm_type != 'qemu':
@@ -8616,6 +8657,11 @@ def add_network_api(cluster_id, node, vm_type, vmid):
 
     manager = cluster_managers[cluster_id]
     net_config = request.json or {}
+    # MK Dec 2026 (#806) - a NIC of the copy a failover left at the source is added down
+    if vm_type == 'qemu' and not (isinstance(net_config, dict) and net_config.get('link_down')):
+        refused = _held_copy_refusal(cluster_id, vmid, 'Adding a NIC that is not down')
+        if refused:
+            return refused
 
     result = manager.add_network(node, vmid, vm_type, net_config)
     
@@ -8642,6 +8688,11 @@ def update_network_api(cluster_id, node, vm_type, vmid, net_id):
 
     manager = cluster_managers[cluster_id]
     net_config = request.json or {}
+    # MK Dec 2026 (#806) - and stays down on an edit
+    if vm_type == 'qemu' and not (isinstance(net_config, dict) and net_config.get('link_down')):
+        refused = _held_copy_refusal(cluster_id, vmid, f'Changing {net_id} without link_down')
+        if refused:
+            return refused
 
     result = manager.update_network(node, vmid, vm_type, net_id, net_config)
     
@@ -8702,7 +8753,13 @@ def toggle_network_link_api(cluster_id, node, vm_type, vmid, net_id):
     manager = cluster_managers[cluster_id]
     data = request.json or {}
     link_down = data.get('link_down', False)
-    
+
+    # MK Dec 2026 (#806) - the NICs of the copy a failover left at the source stay down
+    if not link_down:
+        refused = _held_copy_refusal(cluster_id, vmid, f'Connecting {net_id}')
+        if refused:
+            return refused
+
     result = manager.toggle_network_link(node, vmid, net_id, link_down)
     
     if result['success']:
@@ -8839,6 +8896,12 @@ def rollback_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
         return jsonify({'error': 'Permission denied: vm.snapshot'}), 403
     denied = _xapi_refusal(cluster_id, user, 'vm.snapshot')
     if denied: return denied
+    # MK Dec 2026 (#806) - a rollback of the copy a failover left at the source brings back the
+    # snapshot's onboot and NICs, resumes a snapshot with RAM, and loses what the copy holds
+    # of the time before the failover
+    refused = _held_copy_refusal(cluster_id, vmid, f"Rollback to '{snapname}'")
+    if refused:
+        return refused
 
     mgr = cluster_managers[cluster_id]
 
@@ -9085,6 +9148,10 @@ def rollback_efficient_snapshot_api(cluster_id, node, vm_type, vmid, snap_id):
     snap = _own_efficient_snapshot(cluster_id, vmid, snap_id)
     if not snap:
         return jsonify({'error': 'Snapshot not found'}), 404
+    # MK Dec 2026 (#806) - as the plain rollback above
+    refused = _held_copy_refusal(cluster_id, vmid, 'Rollback')
+    if refused:
+        return refused
     mgr = cluster_managers[cluster_id]
     result = mgr.rollback_efficient_snapshot(snap.get('node') or node, vmid, vm_type, snap_id)
 
@@ -9758,12 +9825,11 @@ def _execute_local_replication(job):
                 return
             clone_vmid = tgt_vmid
         else:
-            nextid_resp = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/nextid")
-            if nextid_resp.status_code != 200:
+            clone_vmid = _next_clone_vmid(mgr, cluster_id)
+            if clone_vmid is None:
                 _cleanup_snapshot(mgr, source_node, vmid, vm_type, snap_name)
                 _update_repl_status(db, job_id, 'error', 'Could not get next VMID')
                 return
-            clone_vmid = int(nextid_resp.json().get('data'))
 
         # 4. clone — check storage type for snapshot compatibility (#192)
         clone_url = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{source_node}/{vm_type}/{vmid}/clone"
@@ -10470,6 +10536,68 @@ def _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, src_cfg, re
             raise RuntimeError(f"replica VM create task failed: {det}")
 
 
+def _replica_step(job):
+    """MK Dec 2026 (#806) - a step of a replication run that writes to the job's replica
+    (the old one stopped and purged, the delta streamed into its disks, the new one's
+    identity and tags) goes only while no recovery plan has the guest failed over, asked
+    again right before the step. The check at the run's start is minutes or hours old by
+    then: a failover in between starts that replica, and the step stopped and purged the
+    guest that counts, or tagged it a replica again. The guest's plan rows are claimed for
+    the step, so a failover waits for it and one after it sees its mark.
+    Use: with _replica_step(job) as why: ... ; why is None when the step may go."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def step():
+        from pegaprox.background import sr_fence
+        from pegaprox.background.site_recovery import replication_held_by
+        from pegaprox.background.cross_cluster_replication import abort_asked
+        got, why = [], None
+        try:
+            ids = sr_fence.job_rows(job)
+        except Exception as e:
+            ids, why = [], f'the recovery plans could not be read: {e}'
+        for rid in ids:
+            if why:
+                break
+            if sr_fence.claim(rid):
+                got.append(rid)
+            else:
+                why = 'a Site Recovery run is acting on the guest; the replica is left alone this run'
+        if why is None:
+            try:
+                held = replication_held_by(job, get_db())
+            except Exception as e:
+                held, why = None, f'the recovery plans could not be read: {e}'
+            if held:
+                why = (f"recovery plan '{_sl(held)}' failed the guest over while this run copied: its "
+                       f"replica is the guest that counts now and is left alone")
+            elif why is None and abort_asked(job.get('id')):
+                why = 'a Site Recovery failover of the guest stopped this run'
+        try:
+            yield why
+        finally:
+            for rid in got:
+                sr_fence.let_go(rid)
+    return step()
+
+
+def _replica_still_stopped(target_mgr, tgt_vmid):
+    """Why the replica under tgt_vmid may not be replaced now, None when it is stopped or
+    gone: read again inside the step, a start since the first look included."""
+    try:
+        res = target_mgr._api_get(f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/cluster/resources",
+                                  params={'type': 'vm'})
+        if res.status_code != 200:
+            return f'the guests of the target cluster could not be read again (HTTP {res.status_code})'
+        for r in res.json().get('data', []):
+            if int(r.get('vmid', 0)) == int(tgt_vmid):
+                return _running_replica_error(tgt_vmid, r.get('node')) if r.get('status') == 'running' else None
+        return None
+    except Exception as e:
+        return f'the guests of the target cluster could not be read again: {e}'
+
+
 def _execute_replication_incremental(job):
     """#174 aderumier — incremental cross-cluster replication for a VM whose disks
     are ALL Ceph RBD on both source and target. Ships only the snapshot delta via
@@ -10592,32 +10720,44 @@ def _execute_replication_incremental(job):
         if not ok:
             _update_repl_status(db, job_id, 'error', f'snapshot failed: {det}'); return True
 
-        # 2. decide (re)build + remove a stale replica FIRST so its RBD images
-        #    are freed and a seed can recreate them (a seed can't `rbd rm` an
-        #    image that an existing replica VM still has open).
-        exists = _xcincr_vm_exists(target_mgr, tgt_vmid)
-        if exists is None:
-            _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
-            _update_repl_status(db, job_id, 'error', f'Cannot read the guests of the target '
-                                f'cluster to check VMID {tgt_vmid} - nothing was written')
-            return True
-        rebuild = (not last_snap) or (not exists)
-        if rebuild and exists:
-            ok_rm, rm_err = _xcincr_remove_existing_replica(target_mgr, tgt_vmid, vm_type, job_id)
-            if not ok_rm:
+        # MK Dec 2026 (#806) - a failover since the run began starts this replica: nothing
+        # below writes to it then, asked again right here and before the tail. The transfer
+        # itself is cut off by such a failover (abort_run): its SSH sessions are handed over
+        # for that inside the check, so a failover either finds them or the run finds its mark
+        with _replica_step(job) as _step_why:
+            if _step_why:
                 _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
-                _update_repl_status(db, job_id, 'error', rm_err); return True
-        elif not rebuild:
-            # NS Oct 2026 - a delta goes onto the disks of whatever guest holds the VMID now,
-            # and a target image without the base falls back to a seed, which removes it
-            # first. Once the replica is gone and the id taken again that is somebody
-            # else's guest, so it needs the same proof as the reseed above (#1051)
-            tgt_node, foreign = _xcincr_replica_node(target_mgr, tgt_vmid, vm_type, job_id)
-            if foreign or not tgt_node:
-                _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
-                _update_repl_status(db, job_id, 'error',
-                                    foreign or f'Target VM {tgt_vmid} is gone - the next run seeds it again')
+                _update_repl_status(db, job_id, 'error', _step_why)
                 return True
+            from pegaprox.background.cross_cluster_replication import on_abort
+            on_abort(job_id, lambda: [s_.close() for s_ in (src_ssh, tgt_ssh) if s_])
+
+            # 2. decide (re)build + remove a stale replica FIRST so its RBD images
+            #    are freed and a seed can recreate them (a seed can't `rbd rm` an
+            #    image that an existing replica VM still has open).
+            exists = _xcincr_vm_exists(target_mgr, tgt_vmid)
+            if exists is None:
+                _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
+                _update_repl_status(db, job_id, 'error', f'Cannot read the guests of the target '
+                                    f'cluster to check VMID {tgt_vmid} - nothing was written')
+                return True
+            rebuild = (not last_snap) or (not exists)
+            if rebuild and exists:
+                ok_rm, rm_err = _xcincr_remove_existing_replica(target_mgr, tgt_vmid, vm_type, job_id)
+                if not ok_rm:
+                    _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
+                    _update_repl_status(db, job_id, 'error', rm_err); return True
+            elif not rebuild:
+                # NS Oct 2026 - a delta goes onto the disks of whatever guest holds the VMID now,
+                # and a target image without the base falls back to a seed, which removes it
+                # first. Once the replica is gone and the id taken again that is somebody
+                # else's guest, so it needs the same proof as the reseed above (#1051)
+                tgt_node, foreign = _xcincr_replica_node(target_mgr, tgt_vmid, vm_type, job_id)
+                if foreign or not tgt_node:
+                    _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
+                    _update_repl_status(db, job_id, 'error',
+                                        foreign or f'Target VM {tgt_vmid} is gone - the next run seeds it again')
+                    return True
 
         # 3. replicate each disk (seed when rebuilding, else the base..new delta)
         base_for_disk = None if rebuild else (last_snap or None)
@@ -10642,41 +10782,47 @@ def _execute_replication_incremental(job):
             total += res['bytes']; replicated.append((key, tgt_vol, res['mode']))
         logging.info(f"[XCINCR] Job {job_id}: shipped {total/1e6:.1f} MB ({', '.join(m for _,_,m in replicated)})")
 
-        # 4. build the replica VM shell on a (re)build (disks already seeded)
-        tag_ok, tag_detail = True, ''
-        if rebuild:
-            _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, cfg, replicated, target_storage, job)
-            try: _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, identity, force_onboot_off=True)
-            except Exception as e: logging.warning(f"[XCINCR] {job_id}: identity: {e}")
-            try: tag_ok, tag_detail = _tag_as_replica(target_mgr, target_node, tgt_vmid, vm_type, job_id)
-            except Exception as e:
-                tag_ok, tag_detail = False, f'{type(e).__name__}: {e}'
-                logging.warning(f"[XCINCR] {job_id}: tag: {e}")
+        with _replica_step(job) as _step_why:
+            if _step_why:
+                # the replica is the guest that counts now: no shell, tag or base from here
+                _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
+                _update_repl_status(db, job_id, 'error', _step_why)
+                return True
+            # 4. build the replica VM shell on a (re)build (disks already seeded)
+            tag_ok, tag_detail = True, ''
+            if rebuild:
+                _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, cfg, replicated, target_storage, job)
+                try: _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, identity, force_onboot_off=True)
+                except Exception as e: logging.warning(f"[XCINCR] {job_id}: identity: {e}")
+                try: tag_ok, tag_detail = _tag_as_replica(target_mgr, target_node, tgt_vmid, vm_type, job_id)
+                except Exception as e:
+                    tag_ok, tag_detail = False, f'{type(e).__name__}: {e}'
+                    logging.warning(f"[XCINCR] {job_id}: tag: {e}")
 
-        # 4. advance the base: keep @new_snap (next diff base), drop the old one, prune strays
-        db.execute("UPDATE cross_cluster_replications SET last_snapshot=? WHERE id=?", (new_snap, job_id))
-        if last_snap:
-            _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, last_snap)
-        for (key, storage, volume) in disks:
-            tgt_vol = volume.replace(f"vm-{vmid}-", f"vm-{tgt_vmid}-", 1)
-            try:
-                if incr_type == 'rbd':
-                    rbd_prune_snapshots(src_ssh, _xcincr_rbd_pool(src_ssh, storage), volume, {new_snap}, 'xcincr-')
-                    rbd_prune_snapshots(tgt_ssh, _xcincr_rbd_pool(tgt_ssh, target_storage), tgt_vol, {new_snap}, 'xcincr-')
-                else:
-                    zfs_prune_snapshots(src_ssh, f"{_xcincr_zfs_pool(src_ssh, storage)}/{volume}", {new_snap}, 'xcincr-')
-                    zfs_prune_snapshots(tgt_ssh, f"{_xcincr_zfs_pool(tgt_ssh, target_storage)}/{tgt_vol}", {new_snap}, 'xcincr-')
-            except Exception:
-                pass
-        # MK Sep 2026 (#799) — the base advance above is what makes the next run an
-        # incremental one, and that run's first move is the tag check. Reporting ok here
-        # while the tag is missing means the job is already broken and says otherwise.
-        if tag_ok:
-            _update_repl_status(db, job_id, 'ok', '')
-            _record_source_boot(db, job, source_mgr, vmid, vm_type, _onboot_of(cfg))
-        else:
-            _update_repl_status(db, job_id, 'error',
-                                _untagged_replica_error(job_id, tgt_vmid, target_node, tag_detail))
+            # 4. advance the base: keep @new_snap (next diff base), drop the old one, prune strays
+            db.execute("UPDATE cross_cluster_replications SET last_snapshot=? WHERE id=?", (new_snap, job_id))
+            if last_snap:
+                _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, last_snap)
+            for (key, storage, volume) in disks:
+                tgt_vol = volume.replace(f"vm-{vmid}-", f"vm-{tgt_vmid}-", 1)
+                try:
+                    if incr_type == 'rbd':
+                        rbd_prune_snapshots(src_ssh, _xcincr_rbd_pool(src_ssh, storage), volume, {new_snap}, 'xcincr-')
+                        rbd_prune_snapshots(tgt_ssh, _xcincr_rbd_pool(tgt_ssh, target_storage), tgt_vol, {new_snap}, 'xcincr-')
+                    else:
+                        zfs_prune_snapshots(src_ssh, f"{_xcincr_zfs_pool(src_ssh, storage)}/{volume}", {new_snap}, 'xcincr-')
+                        zfs_prune_snapshots(tgt_ssh, f"{_xcincr_zfs_pool(tgt_ssh, target_storage)}/{tgt_vol}", {new_snap}, 'xcincr-')
+                except Exception:
+                    pass
+            # MK Sep 2026 (#799) - the base advance above is what makes the next run an
+            # incremental one, and that run's first move is the tag check. Reporting ok here
+            # while the tag is missing means the job is already broken and says otherwise.
+            if tag_ok:
+                _update_repl_status(db, job_id, 'ok', '')
+                _record_source_boot(db, job, source_mgr, vmid, vm_type, _onboot_of(cfg))
+            else:
+                _update_repl_status(db, job_id, 'error',
+                                    _untagged_replica_error(job_id, tgt_vmid, target_node, tag_detail))
         logging.info(f"[XCINCR] Job {job_id}: done, base advanced to {new_snap}")
         return True
     except Exception as e:
@@ -10684,11 +10830,42 @@ def _execute_replication_incremental(job):
         _update_repl_status(db, job_id, 'error', str(e))
         return True
     finally:
+        from pegaprox.background.cross_cluster_replication import drop_on_abort
+        drop_on_abort(job_id)
         for s in (src_ssh, tgt_ssh):
             try:
                 if s: s.close()
             except Exception:
                 pass
+
+
+def _next_clone_vmid(mgr, cluster_id):
+    """The next free VMID of the cluster for a replication run's clone, None when PVE does
+    not say. MK Dec 2026 (#806) - never one a Site Recovery failback under way frees there:
+    it deletes the stale copy of a guest and its move home takes the VMID a moment later,
+    and PVE's next free id is exactly that one in between. The clone took it and the guest
+    could not come home."""
+    url = f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/nextid"
+    resp = mgr._api_get(url)
+    if resp.status_code != 200:
+        return None
+    first = int(resp.json().get('data'))
+    try:
+        from pegaprox.background.sr_fence import being_freed
+        freed = being_freed(cluster_id)
+    except Exception as e:
+        logging.warning(f"[XCREPL] failbacks under way not read, taking PVE's next id: {e}")
+        freed = set()
+    cand = first
+    for _ in range(64):
+        if cand not in freed:
+            if cand == first:
+                return cand
+            r = mgr._api_get(url, params={'vmid': cand})
+            if r.status_code == 200:
+                return cand
+        cand += 1
+    return None
 
 
 def _execute_replication(job, paced=False):
@@ -10837,15 +11014,12 @@ def _execute_replication(job, paced=False):
         logging.info(f"[XCREPL] Job {job_id}: snapshot '{snap_name}' created")
 
         # 3. get next free VMID for clone
-        nextid_resp = source_mgr._api_get(
-            f"https://{source_mgr.host}:{source_mgr.api_port}/api2/json/cluster/nextid"
-        )
-        if nextid_resp.status_code != 200:
+        clone_vmid = _next_clone_vmid(source_mgr, source_cid)
+        if clone_vmid is None:
             _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, snap_name)
             _update_repl_status(db, job_id, 'error', 'Could not get next VMID')
             return
 
-        clone_vmid = int(nextid_resp.json().get('data'))
         logging.debug(f"[XCREPL] Using clone VMID {clone_vmid}")
 
         # 4. clone — detect storage type first to choose correct strategy (#192)
@@ -11025,42 +11199,53 @@ def _execute_replication(job, paced=False):
                     return
 
                 logging.info(f"[XCREPL] Job {job_id}: VM {tgt_vmid} already on target node {existing_target_node}, removing old replica (tag verified)")
-                try:
-                    # stop first so PVE lets us delete it (ignore errors if already stopped)
-                    stop_url = (
-                        f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/nodes/{existing_target_node}"
-                        f"/{vm_type}/{tgt_vmid}/status/stop"
-                    )
+                # MK Dec 2026 (#806) - asked again inside the step: a failover since the run
+                # began starts this replica, and it is no old copy to purge then
+                with _replica_step(job) as _step_why:
+                    if _step_why is None:
+                        _step_why = _replica_still_stopped(target_mgr, tgt_vmid)
+                    if _step_why:
+                        target_mgr.delete_api_token(token_name)
+                        _cleanup_clone_and_snap(source_mgr, source_node, clone_vmid, vmid, vm_type, snap_name)
+                        _update_repl_status(db, job_id, 'error', _step_why)
+                        logging.error(f"[XCREPL] Job {job_id}: ABORT - {_step_why}")
+                        return
                     try:
-                        stop_resp = target_mgr._api_post(stop_url, data={})
-                        if stop_resp.status_code == 200:
-                            stop_task = stop_resp.json().get('data')
-                            if stop_task:
-                                _wait_for_task(target_mgr, stop_task, timeout=60)
-                    except Exception:
-                        pass
+                        # stop first so PVE lets us delete it (ignore errors if already stopped)
+                        stop_url = (
+                            f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/nodes/{existing_target_node}"
+                            f"/{vm_type}/{tgt_vmid}/status/stop"
+                        )
+                        try:
+                            stop_resp = target_mgr._api_post(stop_url, data={})
+                            if stop_resp.status_code == 200:
+                                stop_task = stop_resp.json().get('data')
+                                if stop_task:
+                                    _wait_for_task(target_mgr, stop_task, timeout=60)
+                        except Exception:
+                            pass
 
-                    # delete the VM and its disks (purge removes replication jobs, destroy removes unreferenced disks)
-                    del_url = (
-                        f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/nodes/{existing_target_node}"
-                        f"/{vm_type}/{tgt_vmid}"
-                    )
-                    del_resp = target_mgr._api_delete(del_url, params={'purge': 1, 'destroy-unreferenced-disks': 1})
-                    if del_resp.status_code == 200:
-                        del_task = del_resp.json().get('data')
-                        if del_task:
-                            del_ok, del_detail = _wait_for_task(target_mgr, del_task, timeout=600)
-                            if not del_ok:
-                                raise RuntimeError(f"delete task failed: {del_detail}")
-                        logging.info(f"[XCREPL] Job {job_id}: old replica {tgt_vmid} removed from target")
-                    else:
-                        raise RuntimeError(f"delete request failed: {del_resp.status_code} {del_resp.text[:200]}")
-                except Exception as e:
-                    logging.error(f"[XCREPL] Job {job_id}: could not remove old replica: {e}")
-                    target_mgr.delete_api_token(token_name)
-                    _cleanup_clone_and_snap(source_mgr, source_node, clone_vmid, vmid, vm_type, snap_name)
-                    _update_repl_status(db, job_id, 'error', f'Could not remove old replica on target: {e}')
-                    return
+                        # delete the VM and its disks (purge removes replication jobs, destroy removes unreferenced disks)
+                        del_url = (
+                            f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/nodes/{existing_target_node}"
+                            f"/{vm_type}/{tgt_vmid}"
+                        )
+                        del_resp = target_mgr._api_delete(del_url, params={'purge': 1, 'destroy-unreferenced-disks': 1})
+                        if del_resp.status_code == 200:
+                            del_task = del_resp.json().get('data')
+                            if del_task:
+                                del_ok, del_detail = _wait_for_task(target_mgr, del_task, timeout=600)
+                                if not del_ok:
+                                    raise RuntimeError(f"delete task failed: {del_detail}")
+                            logging.info(f"[XCREPL] Job {job_id}: old replica {tgt_vmid} removed from target")
+                        else:
+                            raise RuntimeError(f"delete request failed: {del_resp.status_code} {del_resp.text[:200]}")
+                    except Exception as e:
+                        logging.error(f"[XCREPL] Job {job_id}: could not remove old replica: {e}")
+                        target_mgr.delete_api_token(token_name)
+                        _cleanup_clone_and_snap(source_mgr, source_node, clone_vmid, vmid, vm_type, snap_name)
+                        _update_repl_status(db, job_id, 'error', f'Could not remove old replica on target: {e}')
+                        return
 
             # migrate the clone (offline, delete source clone after)
             result = source_mgr.remote_migrate_vm(
@@ -11089,28 +11274,36 @@ def _execute_replication(job, paced=False):
                     # PVE removed the clone with the migration (delete=1)
                     clone_gone = True
                     logging.info(f"[XCREPL] Job {job_id}: migration complete")
-                    # MK May 2026 (#456) — restore source identity on the replica so
-                    # DR failover lands on the right hostname + DHCP-MAC. Best-effort —
-                    # don't fail the whole replication if this trips.
-                    # MK Dec 2026 (#806) - and onboot 0: the clone came with the source's
-                    try:
-                        _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, source_identity,
-                                             force_onboot_off=True)
-                    except Exception as e:
-                        logging.warning(f"[XCREPL] Job {job_id}: identity restoration failed: {e}")
-                    # MK May 2026 (#413) — tag the replica so the safety gate on the next
-                    # run recognises it as ours and can cycle it without operator action.
-                    try:
-                        tag_ok, tag_detail = _tag_as_replica(target_mgr, target_node, tgt_vmid, vm_type, job_id)
-                    except Exception as e:
-                        tag_ok, tag_detail = False, f'{type(e).__name__}: {e}'
-                        logging.warning(f"[XCREPL] Job {job_id}: replica-tag write failed: {e}")
-                    if tag_ok:
-                        _update_repl_status(db, job_id, 'ok', '')
-                        _record_source_boot(db, job, source_mgr, vmid, vm_type, source_identity.get('onboot'))
-                    else:
-                        _update_repl_status(db, job_id, 'error',
-                                            _untagged_replica_error(job_id, tgt_vmid, target_node, tag_detail))
+                    # MK Dec 2026 (#806) - the new copy is what a failover during the copy may
+                    # have started already: its identity, onboot and tags only while the guest
+                    # is not failed over, asked again here
+                    with _replica_step(job) as _step_why:
+                        if _step_why:
+                            logging.error(f"[XCREPL] Job {job_id}: {_step_why}")
+                            _update_repl_status(db, job_id, 'error', _step_why)
+                        else:
+                            # MK May 2026 (#456) - restore source identity on the replica so
+                            # DR failover lands on the right hostname + DHCP-MAC. Best-effort -
+                            # don't fail the whole replication if this trips.
+                            # MK Dec 2026 (#806) - and onboot 0: the clone came with the source's
+                            try:
+                                _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, source_identity,
+                                                     force_onboot_off=True)
+                            except Exception as e:
+                                logging.warning(f"[XCREPL] Job {job_id}: identity restoration failed: {e}")
+                            # MK May 2026 (#413) - tag the replica so the safety gate on the next
+                            # run recognises it as ours and can cycle it without operator action.
+                            try:
+                                tag_ok, tag_detail = _tag_as_replica(target_mgr, target_node, tgt_vmid, vm_type, job_id)
+                            except Exception as e:
+                                tag_ok, tag_detail = False, f'{type(e).__name__}: {e}'
+                                logging.warning(f"[XCREPL] Job {job_id}: replica-tag write failed: {e}")
+                            if tag_ok:
+                                _update_repl_status(db, job_id, 'ok', '')
+                                _record_source_boot(db, job, source_mgr, vmid, vm_type, (source_identity or {}).get('onboot'))
+                            else:
+                                _update_repl_status(db, job_id, 'error',
+                                                    _untagged_replica_error(job_id, tgt_vmid, target_node, tag_detail))
                 else:
                     logging.error(f"[XCREPL] Job {job_id}: migration task failed: {mig_detail}")
                     # MK Oct 2026 - a container's feature flags show up in the log only (#457)
@@ -14233,9 +14426,18 @@ def remote_migrate_vm_api(cluster_id, node, vm_type, vmid):
     denied = _require_vm_access(cluster_id, vmid, 'vm.migrate', vm_type)
     if denied: return denied
 
+    # MK Dec 2026 (#806) - as in its cluster-level twin: the copy a failed-over guest runs as
+    # leaves its cluster only by its failback, the one left at the source not at all, and a
+    # copy kept (delete_source off) is a third one on a cluster PegaProx does not hold. This
+    # is also the route a migration from another site lands on
+    from pegaprox.background.sr_fence import move_refusal
+    _moved = move_refusal(cluster_id, vmid)
+    if _moved:
+        return jsonify({'error': _moved, 'code': 'SR_FAILED_OVER'}), 409
+
     manager = cluster_managers[cluster_id]
     data = request.json or {}
-    
+
     target_endpoint = data.get('target_endpoint')
     target_storage = data.get('target_storage')
     target_bridge = data.get('target_bridge')

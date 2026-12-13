@@ -70,6 +70,11 @@ STOP_POLL = 2
 HA_STOP_WAIT = 90        # an HA guest HA did not stop by then is set ignored and stopped here
 STOP_WAIT = 60
 BATCH = 50               # rows per prior record, sync and send_on
+# a node's task list is asked from this long before PegaProx's own time: a node whose clock
+# is behind files a start that came after the mark as one from before it
+START_MARGIN = 600
+START_SETTLE = 60        # a start task still under way is waited for this long
+PROBE_TIMEOUT = 5        # a host that does not answer its API port in this time is away
 
 OWED, FENCED, FAILED, GONE, REVIEW, RELEASE = 'owed', 'fenced', 'failed', 'gone', 'review', 'release'
 HELD_STATES = (OWED, FENCED, FAILED, REVIEW)
@@ -140,7 +145,7 @@ DUE_WHERE = "(v.failed_over > '' OR v.fence_state != '' OR v.sr_phase != '')"
 
 _COLS = frozenset(('fence_state', 'fence_note', 'fence_at', 'source_diverged', 'source_restore',
                    'sr_phase', 'sr_phase_task', 'failback_base', 'failed_over', 'failed_over_at',
-                   'failed_over_vmid'))
+                   'failed_over_vmid', 'target_started'))
 
 
 def parse(row):
@@ -424,6 +429,82 @@ class Site:
             _pause(STOP_POLL)
 
 
+# --- a cluster PegaProx has as away -------------------------------------------------------------
+
+_reconnects = {}         # cluster id -> the greenlet logging in to it now
+_reconnect_at = {}       # cluster id -> when that try began
+
+
+def reconnect(cid, every=TICK):
+    """Log in to a cluster PegaProx has as not connected, in the background and at most
+    once per `every` seconds; once it works the loop's next pass comes at once. True when a
+    try was started.
+
+    Nobody else does it for sure: the broadcast loop reconnects only while a browser has the
+    UI open, and the manager's own loop once per check interval (5 minutes by default, five
+    times that for a cluster without balancing). A site back from its outage starts its
+    onboot and HA guests at quorum, and the copies a failover left there ran in service
+    until something logged in again."""
+    mgr = cluster_managers.get(cid)
+    if mgr is None or getattr(mgr, 'is_connected', False) \
+            or getattr(getattr(mgr, 'config', None), 'paused', False) is True \
+            or not callable(getattr(mgr, 'connect_to_proxmox', None)):
+        return False
+    busy = _reconnects.get(cid)
+    if busy is not None and not busy.dead:
+        return False
+    now = _now()
+    if cid in _reconnect_at and now - _reconnect_at[cid] < every:
+        return False
+    _reconnect_at[cid] = now
+
+    def go():
+        try:
+            if mgr.connect_to_proxmox():
+                logger.info(f"[SR] '{_cluster_name(cid)}' answers again: the copies held there are looked at now")
+                kick()
+        except Exception as e:
+            logger.debug(f"[SR] login to {cid} failed: {e}")
+    _reconnects[cid] = gevent.spawn(ha.as_job(go, f'site recovery: logging in to {cid} again'))
+    return True
+
+
+def answers(mgr, timeout=PROBE_TIMEOUT):
+    """Whether any host of the cluster answers on its API port, without logging in: every
+    host silent is an outage; a 401, a 5xx or a login PegaProx cannot make is an answer,
+    a cluster that is up. The flag is_connected is no such statement: three failed calls of
+    anybody set it, and only a reconnect clears it."""
+    import requests
+    cfg = getattr(mgr, 'config', None)
+    hosts = []
+    for h in [getattr(mgr, 'current_host', None), getattr(cfg, 'host', None)] + list(getattr(cfg, 'fallback_hosts', None) or []):
+        if isinstance(h, str) and h and h not in hosts:
+            hosts.append(h)
+    if not hosts:
+        return False
+    port = getattr(mgr, 'api_port', None) or 8006
+    bracket = getattr(mgr, '_bracket_ipv6', None) or (lambda h: h)
+
+    def one(h):
+        # a connection made is an answer: a TLS handshake that fails or a proxy that hangs
+        # after it is a host that is up; no connection at all is one that is away
+        try:
+            requests.get(f"https://{bracket(h)}:{port}/api2/json/version", timeout=timeout, verify=False,
+                         allow_redirects=False)
+            return True
+        except requests.exceptions.SSLError:
+            return True
+        except requests.exceptions.ConnectTimeout:
+            return False
+        except requests.exceptions.ReadTimeout:
+            return True
+        except Exception:
+            return False
+    jobs = [gevent.spawn(one, h) for h in hosts]
+    gevent.joinall(jobs, timeout=timeout * 2 + 1)
+    return any(j.value is True for j in jobs)
+
+
 def node_of_upid(upid):
     parts = str(upid or '').split(':')
     return parts[1] if len(parts) > 2 and parts[0] == 'UPID' else None
@@ -466,6 +547,9 @@ class Copy:
         self.was_running = self.running
         self.cut = self.ha_done = self.stopped = self.marked = False
         self.node_down = False
+        self.live_net = False
+        self.diverged_why = ''
+        self.newly_diverged = False
         # taken over by a run of its plan between this pass's read and its first write: the
         # pass leaves the row to that run and writes nothing for it
         self.skip = False
@@ -549,6 +633,10 @@ def _locate(c):
             return
         c.fail('config not read', e)
         return
+    # a copy that runs with a NIC up is in service: its clients write to it (a container's
+    # network is not cut, only stopped)
+    c.live_net = (any(not _is_down(v) for v in _nets(c.kind, c.cfg).values()) if c.kind == 'qemu'
+                  else any(k.startswith('net') and k[3:].isdigit() for k in c.cfg))
     fp = fingerprint(c.kind, c.cfg)
     if c.prior.get('partial') and not _ours(c.cfg):
         # the node is back: the record made while it was down gets what only it could say
@@ -659,13 +747,24 @@ def _ha_off(c):
 
 
 def _diverged(c):
-    """The copy ran through the failover: its uptime reaches back past the mark."""
+    """Why both copies took writes since the failover, '' when they did not: the copy ran
+    through it (its uptime reaches back past the mark), or it is found running with its
+    network up, started after the failover (a site back from its outage, a rollback, a
+    start in PVE). How long it served clients PegaProx cannot tell from outside, so any
+    time with the network up counts; the failback and the discard ask for the
+    acknowledgment then."""
     up = (c.entry or {}).get('uptime')
     at = _epoch(c.row.get('failed_over_at'))
     try:
-        return bool(up) and at is not None and float(up) >= _now() - at
+        up = float(up or 0)
     except (TypeError, ValueError):
-        return False
+        up = 0.0
+    if up and at is not None and up >= _now() - at:
+        return 'it ran through the failover'
+    if c.live_net:
+        return (f"it was started after the failover and ran {int(up)} s with its network up"
+                if up else 'it was started after the failover and ran with its network up')
+    return ''
 
 
 def _ask_stop(c):
@@ -675,16 +774,13 @@ def _ask_stop(c):
     if not c.ok or not c.running:
         c.stopped = c.ok and not c.running
         return
-    if _diverged(c) and not c.row.get('source_diverged'):
-        c.row['source_diverged'] = 1
-        save(c.row['id'], source_diverged=1)
-        logger.critical(f"[SR] {c.sid} on '{c.site.name}' ran through the failover of plan "
-                        f"'{_sl(c.row.get('plan_name') or '')}': both copies took writes since. "
-                        f"Stopping the one at the source")
-        log_audit('system', 'site_recovery.source_diverged',
-                  f"Plan '{_sl(c.row.get('plan_name') or '')}': the copy of {c.vmid} on '{c.site.name}' was "
-                  f"running since before the failover, both copies took writes; it is stopped and "
-                  f"kept for salvage", cluster=c.site.name, cluster_id=c.site.cid)
+    why = _diverged(c)
+    if why:
+        c.diverged_why = why
+        if not c.row.get('source_diverged'):
+            # written for the sweep at once (_note_diverged), said per plan with the pass
+            c.row['source_diverged'] = 1
+            c.newly_diverged = True
     h = c.ha_entry
     if h and h.get('state') != 'ignored':
         return  # HA stops it
@@ -824,6 +920,7 @@ def sweep(site, rows, worker=False):
     # (b) their HA resources, then (c) the stop requests
     _bounded(site, [c for c in running if c.ok], _ha_off)
     _bounded(site, [c for c in running if c.ok], _ask_stop)
+    _note_diverged([c for c in running if c.newly_diverged])
     # (d) the stopped ones: recorded, HA off, network down and onboot off
     for part in _batches(stopped):
         _bounded(site, part, _locate)
@@ -839,6 +936,50 @@ def sweep(site, rows, worker=False):
     return copies
 
 
+def _note_diverged(copies):
+    """source_diverged of the copies found in service beside the failed-over one, in one
+    write, before their stop is waited for: a pass cut short there keeps it."""
+    if not copies:
+        return
+    db = get_db()
+    cur = db.conn.cursor()
+    cur.executemany('UPDATE site_recovery_vms SET source_diverged = 1 WHERE id = ?', [(c.row['id'],) for c in copies])
+    db.conn.commit()
+
+
+def _say_diverged(copies):
+    """One critical line and one audit entry per plan for the copies this pass found in
+    service beside the failed-over one: a site back with thousands of them is a handful of
+    lines, each naming its guests."""
+    by_plan = {}
+    for c in copies:
+        if c.newly_diverged:
+            by_plan.setdefault(c.row['plan_id'], []).append(c)
+    def names(vmids):
+        vmids = sorted(vmids)
+        return ', '.join(str(v) for v in vmids[:50]) + (f' and {len(vmids) - 50} more' if len(vmids) > 50 else '')
+
+    for items in by_plan.values():
+        c0 = items[0]
+        plan = _sl(c0.row.get('plan_name') or '')
+        listed = names(c.vmid for c in items)
+        if len(items) == 1:
+            how = c0.diverged_why
+        else:
+            through = [c.vmid for c in items if 'through' in c.diverged_why]
+            later = [c.vmid for c in items if 'through' not in c.diverged_why]
+            how = '; '.join(([f'{names(through)} ran through the failover'] if through else [])
+                            + ([f'{names(later)} were started after it, their network up'] if later else []))
+        logger.critical(f"[SR] plan '{plan}': the copies of {listed} on '{c0.site.name}' ran in service beside "
+                        f"the failed-over ones ({how}): both copies took writes since. Stopping the ones at the source")
+        log_audit('system', 'site_recovery.source_diverged',
+                  f"Plan '{plan}': the copies of {listed} on '{c0.site.name}' ran in service beside the failed-over "
+                  f"ones ({how}), both copies took writes; they are stopped and kept for salvage",
+                  cluster=c0.site.name, cluster_id=c0.site.cid)
+        for c in items:
+            c.newly_diverged = False
+
+
 def outcome(c):
     """(fence_state, note) a pass leaves for the copy."""
     if c.gone:
@@ -850,8 +991,10 @@ def outcome(c):
         bits.append('was running: network cut and stopped')
     else:
         bits.append('stopped, onboot off' + (', network down' if c.kind == 'qemu' else ''))
-    if c.row.get('source_diverged'):
-        bits.append('ran through the failover (both copies took writes)')
+    if c.diverged_why:
+        bits.append(f'{c.diverged_why} (both copies took writes)')
+    elif c.row.get('source_diverged'):
+        bits.append('ran beside the failed-over copy before (both copies took writes)')
     bits.extend(c.notes)
     return FENCED, '; '.join(bits)
 
@@ -863,6 +1006,7 @@ def finish(copies, audit=True, refenced=False):
     plan ids touched."""
     if not copies:
         return set()
+    _say_diverged([c for c in copies if not c.skip])
     plans = set()
     now = _stamp()
     out = []
@@ -1093,23 +1237,44 @@ def tag_active(site, kind, vmid):
         logger.warning(f"[SR] tag {TAG_ACTIVE} not put on {vmid} on {site.cid}: {e}")
 
 
-def started_since(site, kind, vmid, since):
-    """True when a start of the guest since `since` (epoch) ended OK or still runs, False
-    when none did, None when PVE could not be asked."""
-    entry = (site.guests or {}).get(int(vmid))
-    if entry is None:
-        return False
-    if entry.get('status') == 'running':
-        return True
-    try:
-        tasks = site.tasks_since(entry.get('node'), vmid, since, 'vzstart' if kind == 'lxc' else 'qmstart')
-    except Exception:
-        return None
-    for t in tasks:
-        st = str(t.get('status') or '')
-        if not st or st == 'OK' or st.startswith('WARNINGS'):
-            return True
-    return False
+def start_outcome(site, kind, vmid, since, wait=0, fresh=False):
+    """What PVE says of a start of guest `vmid` since `since` (epoch, PegaProx's clock):
+    'running' it runs, 'ran' a start went through (or is still under way after `wait`
+    seconds) and it does not run now, 'none' no start went through, None PVE could not be
+    asked. The task list is read from START_MARGIN before `since`: the node's clock is not
+    PegaProx's, and one a few seconds behind filed the start after the mark as one from
+    before it, a copy that ran an hour as one that never did. A start from before the
+    failover read as one after it only keeps a mark that could have gone."""
+    until = _now() + wait
+    while True:
+        try:
+            if fresh or site.guests is None:
+                site.refresh_guests()
+        except Exception:
+            return None
+        fresh = True
+        entry = (site.guests or {}).get(int(vmid))
+        if entry is None:
+            return 'none'
+        if entry.get('status') == 'running':
+            return 'running'
+        try:
+            tasks = site.tasks_since(entry.get('node'), vmid, since - START_MARGIN,
+                                     'vzstart' if kind == 'lxc' else 'qmstart')
+        except Exception:
+            return None
+        pending = False
+        for t in tasks:
+            st = str(t.get('status') or '')
+            if st == 'OK' or st.startswith('WARNINGS'):
+                return 'ran'
+            if not st:
+                pending = True
+        if not pending:
+            return 'none'
+        if _now() >= until:
+            return 'ran'
+        _pause(STOP_POLL)
 
 
 # --- a step a worker did not finish -----------------------------------------------------------
@@ -1119,6 +1284,37 @@ def _unmark(r, **cols):
     cols.setdefault('sr_phase', '')
     cols.setdefault('sr_phase_task', '')
     _mark_guest(r, '', send=True, **cols)
+
+
+def restart_dr(r, sites, task=None):
+    """The copy on the DR site started again when an offline failback shut it down
+    (task['restart']) and the guest did not go home: it is the one that counts, and it ran
+    before. True when nothing is left to do, False when the DR site could not be asked or
+    the start was refused (the caller tries again)."""
+    if not (task or {}).get('restart'):
+        return True
+    site = sites.get(r['target_cluster']) if not isinstance(sites, Site) else sites
+    if site is None:
+        return False
+    dr = int(r.get('failed_over_vmid') or 0) or int(r['vmid'])
+    kind = _kind(r)
+    try:
+        site.refresh_guests()
+        entry = site.guests.get(dr)
+        if entry is None:
+            logger.error(f"[SR] {dr} is not on '{site.name}' to start again after its failback did not go")
+            return True
+        if entry.get('status') == 'running':
+            return True
+        site.write('POST', f"/nodes/{entry.get('node')}/{kind}/{dr}/status/start", data={},
+                   what=f'starting {dr} on {site.cid} again: its failback did not go')
+    except Exception as e:
+        logger.error(f"[SR] {dr} on '{site.name}' not started again after its failback did not go: {e}")
+        return False
+    log_audit('system', 'site_recovery.failback_undone',
+              f"Plan '{_sl(r.get('plan_name') or '')}': the failback of {r['vmid']} did not go; its copy {dr} "
+              f"on '{site.name}' was shut down for it and is started again", cluster=site.name, cluster_id=site.cid)
+    return True
 
 
 def reconcile(r, sites):
@@ -1142,11 +1338,12 @@ def reconcile(r, sites):
             return False
         dr = int(r.get('failed_over_vmid') or 0) or vmid
         since = _epoch(task.get('since') or r.get('failed_over_at')) or 0
-        ran = started_since(t, kind, dr, since - 5)
-        if ran is None:
+        seen = 'ran' if r.get('target_started') else start_outcome(t, kind, dr, since)
+        if seen is None:
             return False
+        ran = seen != 'none'
         if ran:
-            save(r['id'], sr_phase='', sr_phase_task='',
+            save(r['id'], sr_phase='', sr_phase_task='', target_started=1,
                  fence_state=r['fence_state'] if r['fence_state'] in (FENCED, GONE, FAILED) else OWED)
             log_audit('system', 'site_recovery.reconciled',
                       f"Plan '{_sl(r.get('plan_name') or '')}': the failover of {vmid} that a restart cut short "
@@ -1203,7 +1400,12 @@ def reconcile(r, sites):
             home = sites.get(src)
             if end is None and home is None:
                 return False
-            if end == 'ok' or (end is None and (home.guests or {}).get(vmid) is None):
+            gone = end == 'ok' or (end is None and (home.guests or {}).get(vmid) is None)
+            # an offline failback shut the copy on the DR site down first: the guest runs
+            # there again, the move did not go
+            if not restart_dr(r, sites, task):
+                return False
+            if gone:
                 save(r['id'], sr_phase='', sr_phase_task='', fence_state=GONE,
                      fence_note='the stale copy at home was deleted for the failback; run the failback again')
             else:
@@ -1221,10 +1423,15 @@ def reconcile(r, sites):
                 if home is None:
                     return False
                 from pegaprox.background.site_recovery import finish_failback
-                finish_failback(r, home)
+                finish_failback(r, home, start=bool(task.get('restart')))
             else:
+                if not restart_dr(r, sites, task):
+                    return False
                 save(r['id'], sr_phase='', sr_phase_task='')
             return True
+        # the shutdown of an offline failback, or a step without a name: nothing went home
+        if not restart_dr(r, sites, task):
+            return False
         save(r['id'], sr_phase='', sr_phase_task='')
         return True
     if phase == 'discarding':
@@ -1331,6 +1538,12 @@ class _Sites:
             return None
         return s
 
+    def away(self, cid):
+        """The cluster is configured and not paused, PegaProx just has it as not connected."""
+        s = Site(cid)
+        return (s.mgr is not None and not getattr(s.mgr, 'is_connected', False)
+                and getattr(getattr(s.mgr, 'config', None), 'paused', False) is not True)
+
     def reason(self, cid):
         if self.why.get(cid):
             return self.why[cid]
@@ -1380,6 +1593,10 @@ def tick():
             why = sites.reason(cid)
             if work and why and 'without quorum' in why:
                 quorum_wait = True
+            if sites.away(cid):
+                # logged in to again from here: with copies owed every pass, with fenced
+                # ones only to look at them once a minute
+                reconnect(cid, TICK if work else VERIFY_EVERY)
             for r in work:
                 if why and r['fence_note'] != why:
                     save(r['id'], fence_note=why[:500])
@@ -1490,6 +1707,7 @@ def fence_now(r, src_mgr=None):
     if not site.quorate:
         return FAILED, f"'{site.name}' has no quorum", False
     c = sweep(site, [r], worker=True)[0]
+    _say_diverged([c])
     state, note = outcome(c)
     save(r['id'], fence_state=state, fence_note=note[:500], fence_at=_stamp())
     synced('the fence of a recovery guest')
@@ -1554,6 +1772,18 @@ def _held(cluster_id, vmids):
     return out
 
 
+def forget_guest_list(cluster_id):
+    """The cached guest list of a cluster dropped after site recovery changed the tags the
+    start gate reads from it (a copy detached): the next start asks with the tag there, not
+    with the list of up to 30 s before."""
+    mgr = cluster_managers.get(cluster_id)
+    if mgr is not None and getattr(mgr, '_vm_resources_cache', None) is not None:
+        try:
+            mgr._vm_resources_cache = None
+        except Exception:
+            pass
+
+
 def _tags_now(cluster_id, vmids):
     """{vmid: [tags]} from the cached guest list; {} when it cannot be read."""
     mgr = cluster_managers.get(cluster_id)
@@ -1581,12 +1811,22 @@ def start_refusals(cluster_id, vmids, confirmed=False):
     SR_NOT_AUTHORITATIVE: the copy a failover left at the source while the guest runs at
     the target; no confirmation lets it start (fail back or discard). SR_DETACHED_CONFIRM
     and SR_REPLICA_CONFIRM: a discarded copy and a replica, started only when the caller
-    confirms (`confirmed`)."""
-    try:
-        held = _held(cluster_id, vmids)
-    except Exception as e:
-        logger.error(f"[SR] start gate could not read the recovery plans: {e}")
-        held = {}
+    confirms (`confirmed`). SR_UNREADABLE: the recovery plans could not be read (a busy
+    database under load); whether a guest is held is unknown then, so none is started,
+    confirmed or not."""
+    held, err = None, None
+    for attempt in range(3):
+        try:
+            held = _held(cluster_id, vmids)
+            break
+        except Exception as e:
+            err = e
+            gevent.sleep(0.2 * (attempt + 1))
+    if held is None:
+        logger.error(f"[SR] start gate could not read the recovery plans, nothing is started: {err}")
+        return {int(v): ('SR_UNREADABLE',
+                         f"Whether guest {int(v)} is a copy a Site Recovery failover left behind could not be "
+                         f"read ({err}); it is not started. Try again in a moment.") for v in vmids}
     out = {}
     for vmid, h in held.items():
         out[vmid] = ('SR_NOT_AUTHORITATIVE',
@@ -1631,6 +1871,37 @@ def move_refusal(cluster_id, vmid):
         return (f"Guest {vmid} is the copy recovery plan '{x['plan_name']}' left behind: fail it back or "
                 f"discard it in Site Recovery")
     return None
+
+
+def job_rows(job):
+    """Ids of the plan rows a replication job's guest has, in the job's direction or against
+    it (the rows replication_held_by asks): the ones a step of the job that writes to its
+    replica claims, so a failover of the guest and that step never overlap."""
+    try:
+        vmid = int(job.get('vmid'))
+    except (TypeError, ValueError):
+        return []
+    src, tgt = job.get('source_cluster') or '', job.get('target_cluster') or ''
+    rows = get_db().query(
+        "SELECT v.id FROM site_recovery_vms v JOIN site_recovery_plans p ON p.id = v.plan_id "
+        "WHERE v.replication_job_id = ? OR (v.vmid = ? AND p.source_cluster = ? AND p.target_cluster = ?) "
+        "OR (p.source_cluster = ? AND p.target_cluster = ? AND (v.failed_over_vmid = ? OR v.vmid = ?))",
+        (job.get('id') or None, vmid, src, tgt, tgt, src, vmid, vmid)) or []
+    return sorted({x['id'] for x in rows})
+
+
+def being_freed(cluster_id):
+    """VMIDs on `cluster_id` a failback under way frees to bring a guest home under them:
+    the stale copy there is deleted and the move takes the id a moment later. A clone or a
+    create that asks PVE for the next free id gets exactly that one in between."""
+    try:
+        rows = get_db().query("SELECT v.vmid FROM site_recovery_vms v JOIN site_recovery_plans p "
+                              "ON p.id = v.plan_id WHERE p.source_cluster = ? AND v.sr_phase = 'failing_back'",
+                              (cluster_id,)) or []
+    except Exception as e:
+        logger.error(f"[SR] failbacks under way not read: {e}")
+        return set()
+    return {int(x['vmid']) for x in rows}
 
 
 def roles(cluster_id):

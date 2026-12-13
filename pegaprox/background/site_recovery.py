@@ -468,6 +468,18 @@ def _migrate_vm_cross_cluster(src_mgr, tgt_mgr, vmid, vm_type, storage_map, net_
         return False, str(e)
 
 
+def _look_again(mgr):
+    """Log in to a cluster PegaProx has as not connected, when it answers at all. True when
+    it is connected afterwards."""
+    try:
+        if sr_fence.answers(mgr) and mgr.connect_to_proxmox():
+            logger.info(f"[SR] '{getattr(getattr(mgr, 'config', None), 'name', '?')}' answers and is logged in to again")
+            return True
+    except Exception as e:
+        logger.debug(f"[SR] login to a cluster that answers failed: {e}")
+    return bool(getattr(mgr, 'is_connected', False))
+
+
 def _source_vm_is_running(src_mgr, vmid):
     """(running, checked) for the source guest.
 
@@ -734,6 +746,9 @@ def _mark_guest(vm, kind, send=False, dr_vmid=None, **cols):
     bad = set(cols) - sr_fence._COLS
     if bad:
         raise ValueError(f'not a column of the mark: {sorted(bad)}')
+    if not kind:
+        # home again: whether the copy on the target was started belongs to the mark
+        cols.setdefault('target_started', 0)
     extra = ''.join(f', {k} = ?' for k in cols)
     vals = [json.dumps(v) if isinstance(v, dict) else v for v in cols.values()]
     db.execute('UPDATE site_recovery_vms SET failed_over = ?, failed_over_at = ?, failed_over_vmid = ?'
@@ -792,6 +807,16 @@ def taken_by_another_plan(plan, vm):
         (vm['vmid'], plan['source_cluster'], plan['id']))
     if row:
         return f"recovery plan '{row['name']}' has this guest failed over already"
+    # the guest of this plan is the copy another plan failed over to this plan's source: it
+    # leaves that cluster only by that plan's failback, or that plan still has it there
+    row = get_db().query_one(
+        "SELECT p.name, v.vmid FROM site_recovery_vms v JOIN site_recovery_plans p ON p.id = v.plan_id "
+        "WHERE p.target_cluster = ? AND v.failed_over > '' AND v.plan_id != ? AND (v.failed_over_vmid = ? "
+        "OR (v.failed_over_vmid IS NULL AND v.vmid = ?)) LIMIT 1",
+        (plan['source_cluster'], plan['id'], vm['vmid'], vm['vmid']))
+    if row:
+        return (f"it is the copy recovery plan '{row['name']}' failed guest {row['vmid']} over to: it moves "
+                f"only by that plan's failback")
     return None
 
 
@@ -830,6 +855,21 @@ def _full_row(vm):
     return r if r is not None else sr_fence.parse(vm)
 
 
+# a replication transfer cut off at a failover: the node's importer gets this long to give
+# up on the broken stream before the replica starts
+ABORT_SETTLE = 5
+
+
+def _repl_inflight(job_id):
+    from pegaprox.background import cross_cluster_replication as xcr
+    return xcr.is_job_inflight(job_id)
+
+
+def _abort_repl_run(job_id):
+    from pegaprox.background import cross_cluster_replication as xcr
+    return xcr.abort_run(job_id)
+
+
 def _emergency_one(plan, vm, src_mgr, tgt_mgr, seen, dr_vmid, vm_type):
     """One guest of an emergency failover: the source copy fenced first where its cluster
     answers, the mark, the target copy made authoritative, the start. (ok, err)."""
@@ -858,7 +898,7 @@ def _emergency_one(plan, vm, src_mgr, tgt_mgr, seen, dr_vmid, vm_type):
         pre = (state, note)
         logger.info(f"[SR] source copy of {vmid} before the start: {state} ({note})")
     try:
-        _mark_guest(vm, 'emergency', send=True, dr_vmid=dr_vmid,
+        _mark_guest(vm, 'emergency', send=True, dr_vmid=dr_vmid, target_started=0,
                     sr_phase_task={'step': 'start', 'since': since, 'cluster': plan['target_cluster']})
     except Exception as e:
         try:
@@ -871,6 +911,15 @@ def _emergency_one(plan, vm, src_mgr, tgt_mgr, seen, dr_vmid, vm_type):
     r = _full_row(vm)
     tsite = sr_fence.Site(plan['target_cluster'], tgt_mgr)
     job = sr_fence.job_of(r)
+    # a replication run of the guest's job still under way writes to the replica that is
+    # about to start (an incremental delta stalled by the partition, the old replica's
+    # purge): the mark above holds its next step, and a delta under way is cut off here
+    if job and _repl_inflight(job['id']):
+        cut = _abort_repl_run(job['id'])
+        logger.warning(f"[SR] {vmid}: replication job {job['id']} was under way at the failover; "
+                       + ('its transfer into the replica was cut off' if cut else 'its next step stops'))
+        if cut:
+            sr_fence._pause(ABORT_SETTLE)
     prep = sr_fence.prepare_target(tsite, r, job, vm_type)
     if not ha.confirm_step(f'site recovery of {vmid}'):
         ok, err = False, 'not started: this instance does not hold the lease of its group'
@@ -878,21 +927,43 @@ def _emergency_one(plan, vm, src_mgr, tgt_mgr, seen, dr_vmid, vm_type):
         logger.info(f"[SR] Emergency: starting {vmid} on target" + (f" as {dr_vmid}" if dr_vmid != vmid else ''))
         ok, err = _start_replicated_vm(tgt_mgr, dr_vmid, vm_type)
     now = datetime.utcnow().isoformat()
-    if ok:
-        if pre is None:
-            state, note = 'owed', 'waiting for the source cluster to take a write'
-        elif pre[0] == 'failed':
-            state, note = ('owed' if 'no quorum' in pre[1] or 'could not be read' in pre[1] else 'failed'), pre[1]
-        else:
-            state, note = pre
-        if prep:
-            note = f'{note}; {prep}'
+    if pre is None:
+        state, note = 'owed', 'waiting for the source cluster to take a write'
+    elif pre[0] == 'failed':
+        state, note = ('owed' if 'no quorum' in pre[1] or 'could not be read' in pre[1] else 'failed'), pre[1]
+    else:
+        state, note = pre
+    if prep:
+        note = f'{note}; {prep}'
+    seen = 'running' if ok else None
+    if not ok:
+        # an error is no proof that nothing started: a read timeout or a dropped connection
+        # after PVE forked the start answers the same. What PVE says decides; taken back is
+        # only a copy it says never started
+        kind = 'lxc' if vm_type == 'lxc' else 'qemu'
+        seen = sr_fence.start_outcome(tsite, kind, dr_vmid, sr_fence._epoch(since) or time.time(),
+                                      wait=sr_fence.START_SETTLE, fresh=True)
+        logger.warning(f"[SR] the start of {dr_vmid} on '{tsite.name}' answered: {err}; PVE says: {seen or 'unreadable'}")
+    if seen != 'none':
         try:
-            sr_fence.set_phase(vm['id'], '', fence_state=state, fence_note=note[:500], fence_at=now)
+            sr_fence.set_phase(vm['id'], '', fence_state=state, fence_note=note[:500], fence_at=now,
+                               target_started=1 if seen in ('running', 'ran') else 0)
         except Exception as e:
             logger.error(f"[SR] the fence duty of {vmid} was not synced: {e}")
         sr_fence.kick()
-        return True, ''
+        if seen == 'running':
+            if not ok:
+                log_audit('system', 'site_recovery.start_answered_error',
+                          f"Plan '{_sl(plan['name'])}': the start of {dr_vmid} on '{tsite.name}' answered "
+                          f"'{_sl(str(err))[:200]}', yet the copy runs; it counts")
+            return True, ''
+        if seen == 'ran':
+            return False, (f"the start answered: {err}; PVE started the copy on '{tsite.name}' all the same, "
+                           f"and it does not run now. It counts, the copy at the source stays held: start it "
+                           f"there, or fail the guest back")
+        return False, (f"the start answered: {err}; whether PVE started the copy on '{tsite.name}' could not "
+                       f"be read. It is kept as the copy that counts and the one at the source stays held; "
+                       f"if it never started, undo the failover in Site Recovery")
     # not started: the source copy counts again, the target copy is the replica it was
     note = sr_fence.retag_as_replica(tsite, _full_row(vm), job, ran=False)
     if note:
@@ -953,6 +1024,24 @@ def _planned_one(plan, vm, src_mgr, tgt_mgr, stor_map, net_map, vm_type):
                            fence_at=datetime.utcnow().isoformat())
         sr_fence.tag_active(sr_fence.Site(plan['target_cluster'], tgt_mgr), kind, vmid)
         return True, ''
+    # MK Dec 2026 (#806) - a move whose end PegaProx could not read (the source lost while it
+    # ran, which is when one evacuates) is no failed move: PVE may have finished it, the guest
+    # runs on the target then. What PVE says of the noted task decides, as after a restart;
+    # unread, the mark and the step stay for the loop to settle once the source answers
+    row = _full_row(vm)
+    if (row.get('sr_phase_task') or {}).get('upid'):
+        try:
+            sr_fence.reconcile(row, sr_fence._Sites())
+        except Exception as e:
+            logger.error(f"[SR] the end of the move of {vmid} not settled: {e}")
+        row = _full_row(vm)
+        if row.get('failed_over') == 'planned' and not row.get('sr_phase'):
+            logger.warning(f"[SR] the move of {vmid} answered '{err}', yet PVE moved it")
+            return True, ''
+        if row.get('failed_over') == 'planned':
+            return False, (f"{err}; whether PVE finished the move is read again once the source answers - "
+                           f"until then the guest counts as moved and its replication stays held")
+        return False, err
     if ha_rec:
         try:
             sr_fence.add_ha(ssite, kind, vmid, ha_rec)
@@ -966,7 +1055,7 @@ def _planned_one(plan, vm, src_mgr, tgt_mgr, stor_map, net_map, vm_type):
     return False, err
 
 
-def finish_failback(r, home, start=False):
+def finish_failback(r, home, start=False, user='system'):
     """The guest runs at home: authority back to the source in one write, then its PVE HA
     resource back as recorded and the active tag off. A restart that finds the migration
     of a failback ended OK comes here too."""
@@ -996,23 +1085,70 @@ def finish_failback(r, home, start=False):
                        what=f'starting {vmid} at home after its failback')
         except Exception as e:
             note = f"{note}; not started at home: {e}".strip('; ')
-    log_audit('system', 'site_recovery.failback_guest',
+    log_audit(user or 'system', 'site_recovery.failback_guest',
               f"Plan '{_sl(r.get('plan_name') or '')}': {vmid} is home on '{home.name}' and counts there again"
-              + (f" ({note})" if note else ''))
+              + (f" ({note})" if note else ''), cluster=home.name, cluster_id=home.cid)
     return note
 
 
-def _failback_one(plan, vm, dr_mgr, home_mgr, stor_map, net_map, vm_type, offline=False):
-    """One guest home after a failover: the stale copy at home deleted by PegaProx (it was
-    seen fenced), the copy on the DR site moved home, authority back only after the move
-    ended OK. (ok, err)."""
+def _look_at_dr_copy(plan, dr_mgr, dr_vmid):
+    """(site, entry, why): the DR site read once, the copy a failback brings home as it lists
+    it, and why it cannot go now (None when it can)."""
+    dr = sr_fence.Site(plan['target_cluster'], dr_mgr)
+    try:
+        dr.read(ha_res=False)
+    except Exception as e:
+        return dr, None, f"'{dr.name}' could not be read: {e}"
+    return dr, (dr.guests or {}).get(int(dr_vmid)), _dr_copy_refusal(dr, dr_vmid)
+
+
+def _dr_copy_refusal(dr, dr_vmid):
+    """Why the copy on the DR site cannot be moved home now, None when it can: it is listed,
+    its node is up and nothing holds a lock on it."""
+    g = (dr.guests or {}).get(int(dr_vmid))
+    if g is None:
+        return (f"its copy {dr_vmid} is not on '{dr.name}': there is nothing to bring home, and the copy at "
+                f"home is left as it is")
+    node = g.get('node')
+    if dr.nodes.get(node) is False or g.get('status') == 'unknown':
+        return f"node {node} of its copy {dr_vmid} on '{dr.name}' is offline: nothing was changed"
+    if g.get('lock'):
+        return f"its copy {dr_vmid} on '{dr.name}' is locked ({g.get('lock')}): nothing was changed"
+    return None
+
+
+def _failback_one(plan, vm, dr_mgr, home_mgr, stor_map, net_map, vm_type, offline=False, user='system'):
+    """One guest home after a failover. In this order (#806):
+    1. the copy on the DR site is read: there, its node up, no lock. Nothing is changed
+       before: a failback whose copy there was gone deleted the stale copy at home, the only
+       one left, and found nothing to move;
+    2. offline: the copy on the DR site shut down;
+    3. the stale copy at home deleted by PegaProx (it was seen fenced), which frees its VMID;
+    4. at once the move, after one more look that the VMID is still free: a clone or a
+       create at home gets the lowest free VMID from PVE, exactly this one;
+    5. authority back only after the move ended OK.
+    A step that does not go undoes the shutdown of 2 (the guest runs where it counts). A
+    move whose end cannot be read keeps its step, the loop settles it from PVE. (ok, err)."""
     vmid = int(vm['vmid'])
     dr_vmid = _dr_vmid_of(vm)
     kind = 'lxc' if vm_type == 'lxc' else 'qemu'
     since = datetime.utcnow().isoformat()
     home = sr_fence.Site(plan['source_cluster'], home_mgr)
-    sr_fence.set_phase(vm['id'], 'failing_back', {'step': 'delete', 'since': since, 'cluster': plan['source_cluster']})
+    dr, g, why = _look_at_dr_copy(plan, dr_mgr, dr_vmid)
+    if why:
+        return False, why
+    task = {'step': 'delete', 'since': since, 'cluster': plan['source_cluster']}
+    sr_fence.set_phase(vm['id'], 'failing_back', task)
     r = _full_row(vm)
+
+    def undo(err):
+        # the guest runs where it counts again; the step is over
+        left = _full_row(vm)
+        if not sr_fence.restart_dr(left, dr, left.get('sr_phase_task') or task):
+            err = f"{err}; its copy {dr_vmid} on '{dr.name}' was shut down for the move and could not be started again: start it there"
+        sr_fence.set_phase(vm['id'], '')
+        return False, err
+
     entry = None
     if _effective_fence(r) == 'fenced':
         # a copy at home seen fenced: deleted here before the move. Without one (a planned
@@ -1023,6 +1159,7 @@ def _failback_one(plan, vm, dr_mgr, home_mgr, stor_map, net_map, vm_type, offlin
             sr_fence.set_phase(vm['id'], '')
             return False, f"'{home.name}' could not be read: {e}"
         entry = home.guests.get(vmid)
+    node = None
     if entry is not None:
         node = entry.get('node')
         try:
@@ -1041,6 +1178,28 @@ def _failback_one(plan, vm, dr_mgr, home_mgr, stor_map, net_map, vm_type, offlin
             sr_fence.set_phase(vm['id'], '', fence_state='owed', fence_note='the copy at home runs again')
             sr_fence.kick()
             return False, f"the stale copy at home runs again; PegaProx fences it first, then try again"
+
+    restart = False
+    if offline and g.get('status') == 'running':
+        # down before anything at home goes: the stale copy's VMID is free for as short a
+        # time as the move needs to take it
+        restart = True
+        task = dict(task, step='shutdown', cluster=plan['target_cluster'], restart=True)
+        sr_fence.set_phase(vm['id'], 'failing_back', task)
+        try:
+            upid = dr.write('POST', f"/nodes/{g.get('node')}/{kind}/{dr_vmid}/status/shutdown",
+                            data={'timeout': 120, 'forceStop': 1}, what=f'shutting {dr_vmid} down for its failback')
+            if upid:
+                dr.wait_task(g.get('node'), upid, timeout=240)
+            dr.refresh_guests()
+            if (dr.guests.get(int(dr_vmid)) or {}).get('status') == 'running':
+                raise sr_fence.PveError('it still runs')
+        except Exception as e:
+            return undo(f"the copy on the DR site was not shut down: {e}")
+
+    if entry is not None:
+        task = dict(task, step='delete', cluster=plan['source_cluster'])
+        sr_fence.set_phase(vm['id'], 'failing_back', task)
         sid = f"{'ct' if kind == 'lxc' else 'vm'}:{vmid}"
         try:
             if sid in (home.ha or {}):
@@ -1049,53 +1208,53 @@ def _failback_one(plan, vm, dr_mgr, home_mgr, stor_map, net_map, vm_type, offlin
                               params={'purge': 1, 'destroy-unreferenced-disks': 1},
                               what=f'deleting the stale copy of {vmid} for its failback')
         except Exception as e:
-            sr_fence.set_phase(vm['id'], '')
-            return False, f"the stale copy at home was not deleted: {e}"
+            return undo(f"the stale copy at home was not deleted: {e}")
         if upid:
             sr_fence.note_task(vm['id'], upid, node, plan['source_cluster'], 'delete')
             end, detail = home.wait_task(node, upid, timeout=900)
             if end != 'ok':
-                sr_fence.set_phase(vm['id'], '')
-                return False, f"the stale copy at home was not deleted: {detail or end}"
+                return undo(f"the stale copy at home was not deleted: {detail or end}")
         sr_fence.save(vm['id'], fence_state='gone', fence_note='the stale copy at home was deleted for the failback')
-        log_audit('system', 'site_recovery.stale_copy_deleted',
+        log_audit(user or 'system', 'site_recovery.stale_copy_deleted',
                   f"Plan '{_sl(plan['name'])}': the stale copy of {vmid} on '{home.name}' was deleted for its failback",
                   cluster=home.name, cluster_id=home.cid)
     # sent on before the move: a new active that finds the guest at home must take it for the
     # guest come home, not for the stale copy started again
-    sr_fence.set_phase(vm['id'], 'failing_back', {'step': 'migrate', 'since': since, 'cluster': plan['target_cluster']},
-                       send=True)
-    restart = False
-    if offline:
-        dr = sr_fence.Site(plan['target_cluster'], dr_mgr)
-        try:
-            dr.refresh_guests()
-            g = dr.guests.get(dr_vmid) or {}
-            if g.get('status') == 'running':
-                restart = True
-                upid = dr.write('POST', f"/nodes/{g.get('node')}/{kind}/{dr_vmid}/status/shutdown",
-                                data={'timeout': 120, 'forceStop': 1}, what=f'shutting {dr_vmid} down for its failback')
-                if upid:
-                    dr.wait_task(g.get('node'), upid, timeout=240)
-        except Exception as e:
-            sr_fence.set_phase(vm['id'], '')
-            return False, f"the copy on the DR site was not shut down: {e}"
+    task = {k: v for k, v in dict(task, step='migrate', cluster=plan['target_cluster']).items() if k != 'upid'}
+    sr_fence.set_phase(vm['id'], 'failing_back', task, send=True)
+    try:
+        home.refresh_guests()
+        taken = home.guests.get(vmid)
+    except Exception as e:
+        logger.warning(f"[SR] {vmid}: whether its VMID is free at home was not read again ({e}); the move asks PVE")
+        taken = None
+    if taken is not None:
+        return undo(f"VMID {vmid} on '{home.name}' was taken by another guest ('{taken.get('name') or '?'}') "
+                    f"as soon as the stale copy freed it; the guest stays on '{dr.name}' and counts there. "
+                    f"Fail it back again once that VMID is free")
     if not ha.confirm_step(f'failback of {vmid}'):
-        sr_fence.set_phase(vm['id'], '')
-        return False, 'not started: this instance does not hold the lease of its group'
+        return undo('not started: this instance does not hold the lease of its group')
     ok, err = _migrate_vm_cross_cluster(
         dr_mgr, home_mgr, dr_vmid, vm_type, stor_map, net_map, vmid,
-        on_task=lambda upid, node: sr_fence.note_task(vm['id'], upid, node, plan['target_cluster'], 'migrate'),
+        on_task=lambda upid, node_: sr_fence.note_task(vm['id'], upid, node_, plan['target_cluster'], 'migrate'),
         online=not offline)
     if not ok:
-        sr_fence.set_phase(vm['id'], '')
-        return False, err
-    finish_failback(_full_row(vm), home, start=restart)
+        noted = (_full_row(vm).get('sr_phase_task') or {})
+        end = sr_fence.task_end(dr, noted) if noted.get('upid') else 'failed'
+        if end == 'ok':
+            logger.warning(f"[SR] the move of {vmid} home answered '{err}', yet PVE moved it")
+        elif end in (None, 'running'):
+            return False, (f"{err}; whether PVE finished the move is read again from its task, the step "
+                           f"stays open until then and the guest counts on '{dr.name}'")
+        else:
+            return undo(err)
+    finish_failback(_full_row(vm), home, start=restart, user=user)
     return True, ''
 
 
 @_on_the_plan()
-def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, only_vmids=None, offline=False):
+def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, only_vmids=None, offline=False,
+                     user='system'):
     """Main failover orchestrator. Runs in greenlet.
 
     failover_type: 'planned', 'emergency', 'failback'
@@ -1152,6 +1311,11 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
 
     src_mgr = cluster_managers.get(src_id)
     tgt_mgr = cluster_managers.get(tgt_id)
+    if failover_type == 'emergency' and src_mgr is not None and not getattr(src_mgr, 'is_connected', False):
+        # MK Dec 2026 (#806) - not connected is what PegaProx last saw, not what is: three
+        # failed calls set it and only a login clears it. A source that answers is logged in
+        # to once for this run, so a guest still running there is seen and refused
+        _look_again(src_mgr)
 
     net_map = plan.get('network_mappings', {})
     stor_map = plan.get('storage_mappings', {})
@@ -1229,8 +1393,8 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
                 if why:
                     err = f"not started: {why}"
                     logger.error(f"[SR] refusing emergency start of {_sl(vm_name)} ({vmid}): {why}")
-                elif taken_by_another_plan(plan, vm) or _still_releasing(vm):
-                    err = f"not started: {taken_by_another_plan(plan, vm) or _still_releasing(vm)}"
+                elif taken_by_another_plan(plan, vm):
+                    err = f"not started: {taken_by_another_plan(plan, vm)}"
                     logger.error(f"[SR] refusing emergency start of {_sl(vm_name)} ({vmid}): {err}")
                 else:
                     _running, _checked = _source_vm_is_running(src_mgr, vmid)
@@ -1240,7 +1404,14 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
                                "emergency; stop it or use planned failover")
                         logger.error(f"[SR] refusing emergency start of {_sl(vm_name)} ({vmid}): "
                                      f"the source is reachable and the guest is running")
+                    elif _checked and _still_releasing(vm):
+                        # the source answers, so the release of its earlier fence finishes first
+                        err = f"not started: {_still_releasing(vm)}"
+                        logger.error(f"[SR] refusing emergency start of {_sl(vm_name)} ({vmid}): {err}")
                     elif not _checked:
+                        # MK Dec 2026 (#806) - a release still pending is taken over: the copy at
+                        # the source still carries the fence it was to lose (its config, its HA
+                        # state), and the loop owes it the fence again from the same record
                         logger.warning(f"[SR] source state for {vmid} could not be verified "
                                        f"(cluster unreachable) - starting the replica anyway, "
                                        f"which is what emergency failover is for")
@@ -1298,7 +1469,8 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
                         logger.info(f"[SR] Failback of {_sl(vm_name)} ({dr_vmid}"
                                     + (f" as {vmid}" if dr_vmid != vmid else '') + f"): {src_id} → {tgt_id}")
                         _broadcast_progress(plan_id, f"Migrating {_sl(vm_name)}...", int(completed / total_vms * 100))
-                        ok, err = _failback_one(plan, vm, src_mgr, tgt_mgr, stor_map, net_map, vm_type, offline)
+                        ok, err = _failback_one(plan, vm, src_mgr, tgt_mgr, stor_map, net_map, vm_type, offline,
+                                                user=user)
                     else:
                         logger.info(f"[SR] Migrating {_sl(vm_name)} ({vmid}): {src_id} → {tgt_id}")
                         _broadcast_progress(plan_id, f"Migrating {_sl(vm_name)}...", int(completed / total_vms * 100))
@@ -1438,6 +1610,9 @@ def _discard_one(plan, vm, mode, src_mgr, tgt_mgr, user):
                         data = {'tags': ';'.join(tags), 'onboot': 0,
                                 'description': sr_fence.note_block(r, text) + sr_fence.strip_note(cfg.get('description'))}
                         src.put_config(node, kind, vmid, data, what=f'detaching the copy of {vmid}')
+                        # the start gate reads the detached tag from the cached guest list, and
+                        # the row that held the copy goes in a moment
+                        sr_fence.forget_guest_list(plan['source_cluster'])
                         note = 'the copy at the source is kept stopped and detached'
                 except Exception as e:
                     sr_fence.set_phase(vm['id'], '')
@@ -1549,12 +1724,13 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None):
             results[str(vmid)] = {'success': False, 'error': f"not cloned: {why}"}
             logger.warning(f"[SR] Test failover: {_sl(vm_name)} ({vmid}) not cloned: {why}")
             continue
-        if vm.get('failed_over') or taken_by_another_plan(plan, vm):
+        other = None if vm.get('failed_over') else taken_by_another_plan(plan, vm)
+        if vm.get('failed_over') or other:
             # MK Dec 2026 (#806) - its copy on the target is the running guest: a clone of
             # it would be its twin. Passed over, not counted as a failure
             results[str(vmid)] = {'success': True, 'skipped': True, 'vm_name': vm_name,
-                                  'reason': 'failed over: its copy on the target is the running guest, '
-                                            'a test clone would be its twin'}
+                                  'reason': other or ('failed over: its copy on the target is the running guest, '
+                                                      'a test clone would be its twin')}
             continue
         _broadcast_progress(plan_id, f"Cloning {_sl(vm_name)}...", int(i / len(vms) * 100))
 
@@ -1884,6 +2060,38 @@ _held_logged = set()  # plan_ids held for a federation lease, said once as well
 _paused_logged = set()  # plan_ids held while their source cluster is paused, said once
 
 
+# a replication run that ended this long before the heartbeat saw the source away can have
+# failed by the same outage: the heartbeat looks every 30 s, a run's calls time out after 10
+OUTAGE_GRACE = 120
+
+
+def _local_epoch(stamp):
+    """Seconds of a time the replication rows keep (local time, ISO), None when unreadable."""
+    try:
+        return datetime.fromisoformat(str(stamp)).timestamp() if stamp else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _failed_by_the_outage(repl, down_since):
+    """MK Dec 2026 - a replication run that ended in an error once the outage the heartbeat
+    waits on had begun ('Cluster not connected', a refused clone) says nothing about the
+    replica: the outage failed it, and every run during the outage writes the error again.
+    Weighed by what the replica is worth then: its last good run no older than its schedule
+    promised when the source went away. NS Apr 2026 asked for a healthy, recent replication
+    before an automatic start; a run the outage failed held it for as long as the outage
+    lasted, the one time it was needed."""
+    from pegaprox.background.cross_cluster_replication import _parse_interval_seconds
+    last_run, last_ok = _local_epoch(repl['last_run']), _local_epoch(repl['last_ok_at'])
+    if last_run is None or last_ok is None or last_run < down_since - OUTAGE_GRACE:
+        return False
+    try:
+        interval = _parse_interval_seconds(str(repl['schedule'] or '0 */6 * * *'))
+    except Exception:
+        interval = 6 * 3600
+    return last_ok >= down_since - interval - OUTAGE_GRACE
+
+
 def _heartbeat_check():
     """Check all plans with auto_failover enabled.
     If source cluster unreachable for failover_timeout seconds, trigger emergency failover."""
@@ -1897,6 +2105,34 @@ def _heartbeat_check():
         return
 
     now = time.time()
+    # MK Dec 2026 (#806) - asked once per pass, and not by the connected flag alone: three
+    # failed calls of anybody set it, and without a browser open nothing logs in again for
+    # up to five minutes. A short blip in a headless install started every replica while
+    # the source copies ran on. Only a cluster that does not answer at all counts as away;
+    # one that answers is logged in to again in the background
+    probed = {}
+
+    def answers(cid):
+        if cid not in probed:
+            mgr = cluster_managers.get(cid)
+            if mgr is None:
+                probed[cid] = False
+            elif getattr(mgr, 'is_connected', False):
+                probed[cid] = True
+            else:
+                probed[cid] = bool(sr_fence.answers(mgr))
+                if probed[cid]:
+                    sr_fence.reconnect(cid)
+        return probed[cid]
+
+    def any_answers(cids):
+        # every other cluster asked, flag or not: an instance cut off from all of them still
+        # has them as connected until somebody's calls fail there
+        import gevent
+        jobs = [gevent.spawn(sr_fence.answers, cluster_managers.get(c)) for c in cids
+                if cluster_managers.get(c) is not None]
+        gevent.joinall(jobs)
+        return any(j.value is True for j in jobs)
 
     for row in plans:
         plan = dict(row)
@@ -1946,7 +2182,7 @@ def _heartbeat_check():
                             f"cluster is paused")
             continue
         _paused_logged.discard(plan_id)
-        src_reachable = bool(src_mgr.is_connected)
+        src_reachable = answers(plan['source_cluster'])
 
         if src_reachable:
             # clear failure tracking
@@ -1976,8 +2212,8 @@ def _heartbeat_check():
                        and getattr(getattr(cluster_managers.get(cid), 'config', None),
                                    'paused', False) is not True]
             if _others:
-                _any_other_up = any(
-                    getattr(cluster_managers.get(cid), 'is_connected', False) for cid in _others)
+                # asked as the source is: a stale flag of the others is no isolation either
+                _any_other_up = any_answers(_others)
                 if not _any_other_up:
                     logger.error(
                         f"[SR] BLOCKING auto-failover for '{_sl(plan['name'])}': this server "
@@ -1993,6 +2229,11 @@ def _heartbeat_check():
             # to accomplishes nothing and leaves the plan in 'running'
             _tgt_mgr = cluster_managers.get(plan.get('target_cluster'))
             if _tgt_mgr is not None and not getattr(_tgt_mgr, 'is_connected', False):
+                if answers(plan.get('target_cluster')):
+                    # it answers and is logged in to again: the next pass decides
+                    logger.warning(f"[SR] Auto-failover for '{_sl(plan['name'])}' waits: the target "
+                                   f"cluster answers, PegaProx logs in to it again")
+                    continue
                 logger.error(f"[SR] BLOCKING auto-failover for '{_sl(plan['name'])}': the "
                              f"target cluster is not reachable either")
                 _cooldowns[plan_id] = now + 300
@@ -2016,14 +2257,14 @@ def _heartbeat_check():
                     blockers.append(f"VM {vm['vmid']} has no replication job linked")
                     continue
                 repl = db.query_one(
-                    "SELECT enabled, last_status, last_run FROM cross_cluster_replications WHERE id = ?",
-                    (repl_id,)
+                    "SELECT enabled, last_status, last_run, last_ok_at, schedule FROM cross_cluster_replications "
+                    "WHERE id = ?", (repl_id,)
                 )
                 if not repl:
                     blockers.append(f"VM {vm['vmid']}: replication job {repl_id} not found")
                 elif not repl['enabled']:
                     blockers.append(f"VM {vm['vmid']}: replication disabled")
-                elif repl['last_status'] != 'ok':
+                elif repl['last_status'] != 'ok' and not _failed_by_the_outage(repl, _last_fail_times.get(plan_id, now)):
                     blockers.append(f"VM {vm['vmid']}: last replication status={repl['last_status'] or 'never ran'}")
 
             if blockers:

@@ -2121,7 +2121,8 @@ class PegaProxDB:
                     source_restore TEXT DEFAULT '',
                     sr_phase TEXT DEFAULT '',
                     sr_phase_task TEXT DEFAULT '',
-                    failback_base TEXT DEFAULT ''
+                    failback_base TEXT DEFAULT '',
+                    target_started INTEGER DEFAULT 0
                 )
             ''')
             cursor.execute('''
@@ -2221,6 +2222,11 @@ class PegaProxDB:
                                         f"settings to arm them")
                     logging.info("Added the fence columns to site_recovery_vms; emergency marks "
                                  "from before wait for an admin's review")
+                # whether PegaProx saw the start of the copy on the target go through: such a
+                # failover is not undone (that copy took writes), whatever a node's task list
+                # and its clock say
+                if 'target_started' not in vm_cols:
+                    cursor.execute("ALTER TABLE site_recovery_vms ADD COLUMN target_started INTEGER DEFAULT 0")
                 # the fence loop's one query per tick finds nothing in normal times
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_sr_vms_fence ON site_recovery_vms(fence_state) "
                                "WHERE failed_over > '' OR fence_state != '' OR sr_phase != ''")
