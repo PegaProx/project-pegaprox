@@ -14411,6 +14411,7 @@
             const [refused, setRefused] = useState(null);     // {code, error} of the last refusal
             const [busy, setBusy] = useState('');
             const draft = useRef(0);                          // bumped by every edit: an answer to an older draft is dropped
+            const seen = useRef(null);                        // the config and interfaces the form opened on
 
             const state = HA_VIP_STATE[vip.state] ? vip.state : 'off';
             const own = vip.families && typeof vip.families === 'object' ? vip.families : {};
@@ -14439,6 +14440,9 @@
                 setTicked([]);
                 setPassword('');
                 setRefused(null);
+                // LW Dec 2026 - sent with a save: the server refuses it when another admin saved since
+                seen.current = on ? { config: cfg || null,
+                    interfaces: { ...(vip.interfaces && typeof vip.interfaces === 'object' ? vip.interfaces : {}) } } : null;
                 setForm(on ? {
                     enabled: cfg ? cfg.enabled !== false : true, v4: cfg?.v4 || '', v6: cfg?.v6 || '',
                     hostname: cfg?.hostname || '', announce: String(cfg?.announce_s || 60),
@@ -14466,7 +14470,8 @@
                 setBusy(dry ? 'check' : 'save');
                 setRefused(null);
                 const asked = draft.current;
-                const payload = dry ? { ...body(), dry_run: true } : { ...body(), accept: ticked, ...(sso ? {} : { user_password: password }) };
+                const payload = dry ? { ...body(), dry_run: true }
+                    : { ...body(), accept: ticked, ...(seen.current ? { seen: seen.current } : {}), ...(sso ? {} : { user_password: password }) };
                 let res;
                 try {
                     res = await haGroupSend(getAuthHeaders, 'PUT', 'vip', payload, t('pgHaActionFailed'));
