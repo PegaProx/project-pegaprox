@@ -21597,6 +21597,10 @@ echo "AGENT_INSTALLED_OK"
                     parts.append(f"queues={net_config['queues']}")
                 if net_config.get('mtu'):
                     parts.append(f"mtu={net_config['mtu']}")
+                # MK Dec 2026 - asked for down, it is added down: the route lets a NIC of the copy a
+                # site recovery failover left at the source through on this alone
+                if net_config.get('link_down'):
+                    parts.append("link_down=1")
                 
                 net_str = ','.join(parts)
                 

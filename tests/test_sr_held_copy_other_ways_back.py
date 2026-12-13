@@ -189,3 +189,23 @@ def test_a_copy_kept_by_a_discard_asks_for_the_confirmation_at_once(two):
     assert r.status_code == 409 and r.get_json()['code'] == 'SR_DETACHED_CONFIRM', r.get_json()
     assert a.guests[100].status == 'stopped'
     assert admin.post('/api/clusters/site_a/vms/n1/qemu/100/start', json={'sr_confirm': True}).status_code == 200
+
+
+def test_a_nic_asked_for_down_is_added_down():
+    """The route lets a NIC of the held copy through when it is asked for down; the config line
+    the manager sends has to say so, or the copy is on the network again."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from pegaprox.core.manager import PegaProxManager
+    m = MagicMock(host='h', api_port=8006, is_connected=True)
+    sent = []
+    m._api_post = lambda url, data=None, **k: sent.append(data) or SimpleNamespace(status_code=200, text='')
+    for down in (True, 1):
+        sent.clear()
+        got = PegaProxManager.add_network(m, 'n1', 100, 'qemu', {'net_id': 'net1', 'bridge': 'vmbr0',
+                                                                  'link_down': down})
+        assert got['success'] is True, got
+        assert 'link_down=1' in sent[0]['net1'].split(','), sent
+    sent.clear()
+    PegaProxManager.add_network(m, 'n1', 100, 'qemu', {'net_id': 'net1', 'bridge': 'vmbr0'})
+    assert 'link_down' not in sent[0]['net1'], sent
