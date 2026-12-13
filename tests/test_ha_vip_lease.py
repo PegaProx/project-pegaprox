@@ -11,7 +11,10 @@ the note's cleanup.
 MK Dec 2026 (#625)
 """
 import pytest
+import requests
 
+from pegaprox.core import ha as _ha
+from pegaprox.core import ha_transport as hx
 from pegaprox.core import ha_vip
 from test_ha_api import ADMIN_PW, _audit
 from test_ha_members import IDS, _sync, group  # noqa: F401 - the fixture
@@ -22,6 +25,7 @@ VIP = '192.0.2.100'
 # a paused VM's leader, resumed: it answers for at most a renewal round and its timeout,
 # and its kernel's lateness, after the resume (design 5.4)
 PAUSE_BOUND = T.R + T.renew_timeout + 1.3
+START = 'https://10.0.0.1:8006/api2/json/nodes/pve1/qemu/101/status/start'
 
 
 class VipGroup:
@@ -166,6 +170,39 @@ def test_an_isolated_leader_lets_go_and_the_majority_takes_over(vip, seed):
     assert any('the lease is ending' in d for d in said), said
 
 
+class _Wire(requests.adapters.BaseAdapter):
+    """The transport of a guarded session: it notes what reaches it, and sends nothing."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
+    def send(self, request, **kwargs):
+        self.sent.append(f'{request.method} {request.url}')
+        raise requests.ConnectionError('the test transport sends nothing')
+
+    def close(self):
+        pass
+
+
+def _write_from(vip, n):
+    """A write of a request to n, through a guarded session. Returns what reached the
+    transport and why the guard refused (None: it did not)."""
+    wire, why = _Wire(), None
+    with requests.Session() as s:
+        s.mount('https://', wire)
+        hx.guard_session(s)
+        with vip.g.at(n) as ha, vip.g.api.app.test_request_context('/', method='POST'):
+            assert ha.takes_writes(), 'its own lease ran out: the guard is not what refuses here'
+            try:
+                s.post(START, timeout=5)
+            except ha.GuardRefused as e:
+                why = e.why
+            except requests.ConnectionError:
+                pass
+    return wire.sent, why
+
+
 def _paused_and_taken_over(vip, seed):
     vip.form(seed)
     vip.a.pause('a', freeze=True)
@@ -190,27 +227,35 @@ def test_a_paused_vm_resumed_after_a_takeover_lets_go_at_its_first_round(vip, se
     assert [b for b in vip.a.boots if b[0] == 'a'], 'it did not step down and restart'
 
 
+@pytest.mark.guard_refusals
 def test_a_paused_vm_resumed_while_still_cut_off_answers_only_within_its_bound(vip, seed):
     """Resumed, it still believes its lease and its address; its rounds reach nobody. It
     answers next to the new leader until its own clock says the lease is ending, at most
     per_round - margin plus the kernel's lateness, never announces, and a self-probe of
-    either side sees the other: the lease holder confirms and takes the caches back."""
+    either side sees the other: the lease holder confirms and takes the caches back. A
+    write it is asked for meanwhile never reaches the transport."""
     other = _paused_and_taken_over(vip, seed)
     vip.a.isolate('a')
     resumed = vip.now
     announced = len(vip.seg.announced)
     vip.a.resume('a')
-    vip.run(60)
+    took = vip.run(60, until=lambda: vip.both)
+    assert sorted(vip.holders()) == sorted(['a'] + other), \
+        'the resumed leader never answered: the window is not tested'
+    # inside the window: its own lease check passes, and still the write goes nowhere,
+    # the round the guard asks for first reaches nobody
+    clock = vip.a.clock['a']
+    sent, why = _write_from(vip, 'a')
+    assert sent == [], f'the resumed leader sent {sent} while another one leads'
+    assert why == _ha.GUARD_UNCONFIRMED, why
+    # what that round waited is part of the window
+    vip.now += vip.a.clock['a'] - clock
+    vip.run(60 - took)
     window = [t for t, _h in vip.both]
-    assert window, 'the resumed leader never answered: the window is not tested'
     assert max(window) - resumed <= T.per_round - ha_vip.margin(T) + 1.3 + 0.5
     assert vip.holders() == other
     assert not [x for x in vip.seg.announced[announced:] if x[0] == 'a']
     assert vip.seg.client[VIP] == mac_of(other[0])
-    # the transport guard refuses every write the old leader would make meanwhile: it
-    # holds no lease the majority confirms (tests/test_ha_guarded_sends.py)
-    with vip.g.at('a') as ha:
-        assert not ha.takes_writes()
 
 
 def test_a_stopped_process_loses_the_address_to_its_kernel(vip, seed):
@@ -282,7 +327,8 @@ def test_a_leader_without_the_capabilities_holds_nothing_and_says_why(vip, seed)
 
 def test_a_member_on_an_older_release_leads_without_it(vip, seed, monkeypatch):
     """b runs a release without the virtual IP: no vip block in its status, no runtime.
-    Elected, it holds nothing; nobody else does either, and nothing unsafe happens."""
+    Leader, it holds nothing; nobody else does either, neither a (a standby now) nor c,
+    and nothing unsafe happens."""
     vip.old.add('b')
     real = ha_vip.peer_block
 
@@ -298,11 +344,12 @@ def test_a_member_on_an_older_release_leads_without_it(vip, seed, monkeypatch):
     with vip.g.at('a') as ha:
         found = {(f['code'], f['member']) for f in ha.auto_findings()}
     assert ('VIP_OLD_RELEASE', IDS['b']) in found
-    vip.a.crash('a')
-    vip.run(240, until=lambda: vip.leader() in ('b', 'c'))
+    # b gets the lead by hand: an election after a crash goes to c now and then, and then
+    # an old-release leader is not what the run sees
+    r = vip.a.post('a', '/api/ha/make-leader', {'target': IDS['b'], 'confirm': 'LEADER', 'user_password': ADMIN_PW})
+    assert r.status_code == 200, r.data
+    vip.run(T.W_take + 20, until=lambda: vip.leader() == 'b')
+    assert vip.leader() == 'b'
     vip.run(5)
-    if vip.leader() == 'b':
-        assert vip.holders() == []
-    else:
-        assert vip.holders() == ['c']
+    assert vip.holders() == []
     _never_two(vip)
