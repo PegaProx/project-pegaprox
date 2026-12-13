@@ -297,6 +297,15 @@ members can reach.
 than 120 seconds refuses every call). Run NTP on the witness host and the members:
 `timedatectl` should say "System clock synchronized: yes".
 
+**The switch to automatic failover waits for the witness after a promotion by hand.**
+The witness takes the new leader's voter config with the switch when the config it
+holds names that member as a voter. When it does not, the witness log (`journalctl -u
+pegaprox-witness`, `docker logs pegaprox-witness`) says "was not taken" and why, or only
+"refused a call from ... to /api/ha/peer/renew" when its config does not know that
+member at all, and nothing more once it holds a newer config than the leader's. In each
+case: switch back to manual mode, use Remove witness and Add witness on the leader's HA
+page, and run the new line on the witness host.
+
 **"does not match the pin in the code".** The certificate at the leader's address is
 not the leader's: a proxy in between, or the leader's certificate changed after the
 code was made. Make a new code on the leader. A leader behind a reverse proxy with a
