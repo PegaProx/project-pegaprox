@@ -30,7 +30,7 @@ from pegaprox.core import ha as _ha
 
 from test_ha_members import group  # noqa: F401
 from _ha_lease_harness import auto  # noqa: F401
-from test_sr_per_guest_failover import SRC, TGT, _done, _event, _job, _mgr, _plan, _state, _tick
+from test_sr_per_guest_failover import SRC, TGT, _done, _dr_copy_there, _event, _job, _mgr, _plan, _state, _tick
 from test_rolling_templates_affinity_763_954 import RULES, _Pve, _manager as _rules_manager
 from test_xcincr_replica_tag import BASE, OURS, FakeMgr, _R
 from test_balancer_history import _guest, _manager as _bal_manager, _resp
@@ -50,6 +50,10 @@ def sites(db, monkeypatch):
     monkeypatch.setattr(srw, '_target_vmid_exists', lambda mgr, vmid: False)
     monkeypatch.setattr(srw, '_broadcast_progress', lambda *a, **kw: None)
     monkeypatch.setattr(srw, '_fire_webhook', lambda *a, **kw: None)
+    # the copy a failback brings home is there (#806: read before anything changes), and
+    # a start that answered an error is one Proxmox VE says never began
+    monkeypatch.setattr(srw, '_look_at_dr_copy', _dr_copy_there)
+    monkeypatch.setattr(srw.sr_fence, 'start_outcome', lambda *a, **kw: 'none')
 
 
 def _recorder(monkeypatch, db):

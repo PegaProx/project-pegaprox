@@ -86,8 +86,13 @@ def test_806_from_the_outage_to_the_way_back(world, monkeypatch):
     assert all(g.status == 'stopped' for g in home.values())
     assert home[101].link_up() == [] and home[103].link_up() == [] and a.ha['vm:101']['state'] == 'disabled'
     assert all(sr_fence.TAG_FENCED in g.tags for g in home.values())
+    # each of them ran in service beside its copy on the DR site: 103 through the partition,
+    # 101 and 102 since PVE started them at quorum, their network up until the cut. How long
+    # clients wrote to them PegaProx cannot tell, so the way back asks for the acknowledgment
     states = {v: (row(db, v)['fence_state'], row(db, v)['source_diverged']) for v in (101, 102, 103)}
-    assert states == {101: ('fenced', 0), 102: ('fenced', 0), 103: ('fenced', 1)}
+    assert states == {101: ('fenced', 1), 102: ('fenced', 1), 103: ('fenced', 1)}
+    assert 'started after the failover' in row(db, 101)['fence_note']
+    assert 'ran through the failover' in row(db, 103)['fence_note']
 
     # 5. a start through PegaProx is refused; one in PVE is undone at the next look
     r = admin.post('/api/clusters/site_a/vms/n1/qemu/101/start', json={})
@@ -108,7 +113,11 @@ def test_806_from_the_outage_to_the_way_back(world, monkeypatch):
         started.append(t)
         raise _Died()
     monkeypatch.setattr(srw, '_migrate_vm_cross_cluster', dies)
+    # both ran in service at the site's return: the failback deletes them only acknowledged
     r = admin.post('/api/site-recovery/plans/p1/failback', json={'vmids': [101, 102], 'confirm': 'DR plan'})
+    assert r.status_code == 400 and r.get_json()['code'] == 'SR_DIVERGED'
+    r = admin.post('/api/site-recovery/plans/p1/failback', json={'vmids': [101, 102], 'confirm': 'DR plan',
+                                                                  'accept_diverged': True})
     assert r.status_code == 200, r.get_json()
     for _ in range(200):
         if started and not srw.run_alive('p1'):
@@ -134,7 +143,8 @@ def test_806_from_the_outage_to_the_way_back(world, monkeypatch):
     # 102 is still failed over and fenced; its failback runs once the plan is re-armed
     assert row(db, 102)['failed_over'] == 'emergency'
     assert admin.post('/api/site-recovery/plans/p1/rearm').status_code == 200
-    r = admin.post('/api/site-recovery/plans/p1/failback', json={'vmids': [102], 'confirm': 'DR plan'})
+    r = admin.post('/api/site-recovery/plans/p1/failback', json={'vmids': [102], 'confirm': 'DR plan',
+                                                                  'accept_diverged': True})
     assert r.status_code == 200, r.get_json()
     assert done(db, 'failback', n=2)['status'] == 'completed'
     assert row(db, 102)['failed_over'] == '' and a.guests[102].status == 'running'

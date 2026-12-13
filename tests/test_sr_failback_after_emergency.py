@@ -136,9 +136,9 @@ def test_offline_the_guest_starts_at_home_only_after_authority_came_back(two, mo
     assert a.guests[100].status == 'running'
 
 
-def test_a_confined_caller_needs_vm_delete_on_the_copy_at_home(api, seed, two, monkeypatch):
-    """The failback deletes the stale copy at home: a caller confined there (a pool, an ACL
-    row) needs vm.delete on it. An unconfined operator is not asked."""
+def test_the_caller_needs_vm_delete_on_the_copy_at_home(api, seed, two, monkeypatch):
+    """The failback deletes the stale copy at home: the caller needs vm.delete on it,
+    confined to a pool or an ACL row or not (site_recovery.failover alone deletes nothing)."""
     db, a, b, clock, admin = two
     _failed_over(db, a, b)
     import pegaprox.api.helpers as helpers
@@ -146,16 +146,20 @@ def test_a_confined_caller_needs_vm_delete_on_the_copy_at_home(api, seed, two, m
     import pegaprox.utils.rbac as rbac
     user = seed.user('dr_op', role='admin', tenant_id='tenant_a')
     monkeypatch.setattr(srapi, '_authz_plan_vms', lambda plan, starts_vms=False: (True, None))
-    monkeypatch.setattr(rbac, 'user_can_access_vm', lambda u, cid, vmid, perm, vm_type=None: perm != 'vm.delete')
+    may = {'delete': False}
+    monkeypatch.setattr(rbac, 'user_can_access_vm',
+                        lambda u, cid, vmid, perm, vm_type=None: perm != 'vm.delete' or may['delete'])
     confined = {'on': True}
     real_scoped = helpers.caller_is_scoped
     monkeypatch.setattr(helpers, 'caller_is_scoped',
                         lambda u, cid: confined['on'] and u.get('username') == 'dr_op' or real_scoped(u, cid))
     client = api.as_user(user)
-    r = client.post('/api/site-recovery/plans/p1/failback', json={'confirm': 'DR plan'})
-    assert r.status_code == 403 and 'vm.delete on 100' in r.get_json()['error'], r.get_json()
-    assert 100 in a.guests and row(db, 100)['failed_over'] == 'emergency'
-    confined['on'] = False
+    for on in (True, False):
+        confined['on'] = on
+        r = client.post('/api/site-recovery/plans/p1/failback', json={'confirm': 'DR plan'})
+        assert r.status_code == 403 and 'vm.delete on 100' in r.get_json()['error'], (on, r.get_json())
+        assert 100 in a.guests and row(db, 100)['failed_over'] == 'emergency'
+    may['delete'] = True
     r = client.post('/api/site-recovery/plans/p1/failback', json={'confirm': 'DR plan'})
     assert r.status_code == 200, r.get_json()
     assert done(db, 'failback')['status'] == 'completed'

@@ -246,7 +246,8 @@ def test_a_copy_that_ran_through_the_failover_is_called_diverged_and_stopped(two
     from datetime import datetime, timedelta
     g = a.add(100, status='running')
     g.started_at = clock.now() - 3600        # up for an hour: it never went down
-    # one that went down with its site and came up at quorum a minute ago is no such case
+    # one that went down with its site and came up at quorum a minute ago ran in service
+    # too, for that minute: diverged as well, said as such
     g2 = a.add(101, status='running')
     g2.started_at = clock.now() - 60
     # failed over ten minutes ago, behind a partition
@@ -254,9 +255,13 @@ def test_a_copy_that_ran_through_the_failover_is_called_diverged_and_stopped(two
     sr_fence.tick()
     r = row(db, 100)
     assert r['source_diverged'] == 1 and g.status == 'stopped' and r['fence_state'] == 'fenced'
-    assert 'both copies took writes' in r['fence_note']
-    assert len(audit(db, 'site_recovery.source_diverged')) == 1
-    assert row(db, 101)['source_diverged'] == 0 and g2.status == 'stopped'
+    assert 'both copies took writes' in r['fence_note'] and 'ran through the failover' in r['fence_note']
+    r2 = row(db, 101)
+    assert r2['source_diverged'] == 1 and g2.status == 'stopped'
+    assert 'started after the failover and ran 60 s with its network up' in r2['fence_note']
+    # one line for the plan, naming both
+    said = audit(db, 'site_recovery.source_diverged')
+    assert len(said) == 1 and 'copies of 100, 101' in said[0]
 
 
 def test_a_second_pass_over_a_fenced_copy_writes_nothing(two):

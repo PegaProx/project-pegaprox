@@ -58,6 +58,7 @@ class Guest:
                  name=None, desc='', uuid_=None):
         self.vmid, self.kind, self.node, self.status = int(vmid), kind, node, status
         self.started_at = None
+        self.lock = None
         self.config = {'name' if kind == 'qemu' else 'hostname': name or f'guest{vmid}'}
         if onboot:
             self.config['onboot'] = 1
@@ -118,7 +119,10 @@ class Site:
         self.clock = clock
         self.config = types.SimpleNamespace(name=cid, paused=False, user='root@pam')
         self.cluster_type = 'proxmox'
-        self.is_connected = True
+        self.is_connected = True      # what PegaProx last saw
+        self.dark = False             # what is: nothing of the site answers
+        self.logins = 0
+        self.cache_resources = False  # get_vm_resources(max_age) as the manager caches it
         self.nodes = {n: True for n in nodes}
         self.quorate = True
         self.guests = {}
@@ -161,10 +165,18 @@ class Site:
 
     def go_dark(self):
         self.is_connected = False
+        self.dark = True
 
     def come_back(self, quorate=True):
         self.is_connected = True
+        self.dark = False
         self.set_quorum(quorate)
+
+    def connect_to_proxmox(self):
+        """The manager's login: it works once the site answers."""
+        self.logins += 1
+        self.is_connected = not self.dark
+        return self.is_connected
 
     def set_quorum(self, quorate):
         was = self.quorate
@@ -244,7 +256,7 @@ class Site:
     # --- the transport ----------------------------------------------------------------------
 
     def _check(self):
-        if not self.is_connected:
+        if self.dark or not self.is_connected:
             raise requests.exceptions.ConnectionError(f'{self.cid} is dark')
 
     @property
@@ -279,6 +291,8 @@ class Site:
             h = self.ha.get(self.sid_of(g))
             if h:
                 e['hastate'] = h['state']
+            if g.lock:
+                e['lock'] = g.lock
             out.append(e)
         return sorted(out, key=lambda e: e['vmid'])
 
@@ -434,9 +448,16 @@ class Site:
     # --- the manager methods the workers call -------------------------------------------------
 
     def get_vm_resources(self, max_age=0):
+        if self.cache_resources and max_age > 0:
+            cached = getattr(self, '_vm_resources_cache', None)
+            if cached and self.clock.now() - cached[0] < max_age:
+                return cached[1]
         if not self.is_connected:
             return []
-        return self._resources()
+        out = self._resources()
+        if self.cache_resources:
+            self._vm_resources_cache = (self.clock.now(), out)
+        return out
 
     def get_vms(self, node=None):
         return [r for r in self.get_vm_resources() if node is None or r['node'] == node]
@@ -549,6 +570,11 @@ def install(monkeypatch, clock):
     monkeypatch.setattr(sr_fence, 'broadcast_sse', lambda *a, **kw: None)
     monkeypatch.setattr(sr_fence, '_last_verify', {})
     monkeypatch.setattr(sr_fence, '_onboot_at', {})
+    monkeypatch.setattr(sr_fence, '_reconnects', {})
+    monkeypatch.setattr(sr_fence, '_reconnect_at', {})
+    # a host of the site answers its API port while the site is not dark, whatever PegaProx's
+    # flag says
+    monkeypatch.setattr(sr_fence, 'answers', lambda mgr, timeout=None: not getattr(mgr, 'dark', False))
 
 
 def pair(monkeypatch, clock=None):

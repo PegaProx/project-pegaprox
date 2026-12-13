@@ -462,6 +462,8 @@ EXITS = {
     ('pegaprox/api/settings.py', '_get_healed_sponsor', 'http-direct'): (1, 'external'),
     ('pegaprox/background/alerts.py', 'check_update_available_alert', 'http-direct'): (1, 'external'),
     ('pegaprox/background/site_recovery.py', '_fire_webhook', 'http-direct'): (1, 'external'),
+    # whether a host of a cluster answers its API port at all, without a login (#806)
+    ('pegaprox/background/sr_fence.py', 'answers.one', 'http-direct'): (1, 'read'),
     ('pegaprox/utils/webhooks.py', '_post_ntfy', 'http-direct'): (1, 'external'),
     ('pegaprox/utils/webhooks.py', 'send_to_channel', 'http-direct'): (1, 'external'),
     ('plugins/notifications/__init__.py', '_send_ntfy', 'http-direct'): (1, 'external'),
@@ -548,13 +550,14 @@ def test_the_inventory_counts_what_the_report_says():
     # less the three execs of the multipath routes, which go through NodeShell now, and the
     # three pvesm allocs of the legs onto Proxmox in one helper, with the test, map and unmap
     # of an RBD target image in three more, and the reboot of a node update in a helper of its
-    # own that the OCFS2 kernel check reboots through as well, and the socket with a connect
-    # timeout the keyboard-interactive way of xhm._connect_ssh dials for its Transport:
-    # 252 calls out of this process, 160 (function, kind) pairs in 145 functions; 44 of them
-    # guarded at the exit and 88 execs on a client from a guarded factory. No route relies on
-    # the write gate alone any more
-    assert sum(n for n, _v in EXITS.values()) == 252 and len(EXITS) == 160
-    assert len({(f, q) for f, q, _k in EXITS}) == 145
+    # own that the OCFS2 kernel check reboots through as well, the socket with a connect
+    # timeout the keyboard-interactive way of xhm._connect_ssh dials for its Transport, and
+    # the probe of whether a cluster's hosts answer at all that Site Recovery asks before it
+    # calls a site away: 253 calls out of this process, 161 (function, kind) pairs in 146
+    # functions; 44 of them guarded at the exit and 88 execs on a client from a guarded
+    # factory. No route relies on the write gate alone any more
+    assert sum(n for n, _v in EXITS.values()) == 253 and len(EXITS) == 161
+    assert len({(f, q) for f, q, _k in EXITS}) == 146
     assert by['guard'] == 44 and by['client'] == 88
 
 
@@ -882,6 +885,11 @@ AUTOMATIONS = {
     # each on ha.carry
     ('pegaprox/background/sr_fence.py', 'start'): (1, 'confirm'),
     ('pegaprox/background/sr_fence.py', 'tick'): (1, 'carry'),
+    # the login to a source cluster that is back, and the probe of its hosts (the heartbeat
+    # asks the other clusters the same way); a login and a GET of /version, nothing else
+    ('pegaprox/background/sr_fence.py', 'reconnect'): (1, 'job'),
+    ('pegaprox/background/sr_fence.py', 'answers'): (1, 'read'),
+    ('pegaprox/background/site_recovery.py', '_heartbeat_check.any_answers'): (1, 'read'),
     # the copies a forced removal of a failed-over guest leaves at the source, detached
     ('pegaprox/api/site_recovery.py', '_detach_left_copies'): (1, 'job'),
     ('pegaprox/background/syslog_server.py', '_tcp_listener'): (1, 'local'),

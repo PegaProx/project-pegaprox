@@ -24,7 +24,7 @@ import pytest
 import pegaprox.background.site_recovery as srw
 import pegaprox.globals as ppglobals
 
-from test_sr_per_guest_failover import SRC, TGT, _done, _job, _mgr, _plan, _state
+from test_sr_per_guest_failover import SRC, TGT, _done, _dr_copy_there, _job, _mgr, _plan, _state
 
 
 class _Site:
@@ -74,6 +74,7 @@ def dr(db, monkeypatch):
         moved.append((src.cluster_id, vmid, tgt.cluster_id, target_vmid or vmid))
         return True, ''
     monkeypatch.setattr(srw, '_migrate_vm_cross_cluster', migrate)
+    monkeypatch.setattr(srw, '_look_at_dr_copy', _dr_copy_there)
     return types.SimpleNamespace(db=db, home=home, far=far, moved=moved)
 
 

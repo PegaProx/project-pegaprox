@@ -53,6 +53,12 @@ def _mgr(cid, connected=True):
     return m
 
 
+def _dr_copy_there(plan, mgr, vmid):
+    """The failback's look at the copy on the DR site: there, on a node that is up."""
+    import pegaprox.background.sr_fence as sr_fence
+    return sr_fence.Site(plan['target_cluster'], mgr), {'vmid': vmid, 'node': 'n1', 'status': 'running'}, None
+
+
 def _plan(db, plan_id='p1', guests=GUESTS, status='ready', moved=(), links=None, **plan_cols):
     cols = {'auto_failover': 0, 'failover_timeout': 120}
     cols.update(plan_cols)
@@ -89,6 +95,8 @@ def site(api, seed, monkeypatch):
     monkeypatch.setattr(srw, '_target_vmid_exists', lambda mgr, vmid: False)
     monkeypatch.setattr(srw, '_broadcast_progress', lambda *a, **kw: None)
     monkeypatch.setattr(srw, '_fire_webhook', lambda *a, **kw: None)
+    # a failback reads the copy it brings home first (#806); these managers list nothing
+    monkeypatch.setattr(srw, '_look_at_dr_copy', _dr_copy_there)
     seed.did = did
     return seed
 
@@ -217,6 +225,8 @@ def test_failback_of_single_guests(api, site):
 def test_a_failed_guest_keeps_its_place(api, site, monkeypatch):
     monkeypatch.setattr(srw, '_start_replicated_vm',
                         lambda mgr, vmid, vtype='qemu': (vmid != 101, '' if vmid != 101 else 'no replica'))
+    # what PVE says of the start that answered an error decides (#806): here it never began
+    monkeypatch.setattr(srw.sr_fence, 'start_outcome', lambda *a, **kw: 'none')
     assert _admin(api, site).post('/api/site-recovery/plans/p1/emergency',
                                   json={'vmids': [100, 101]}).status_code == 200
     ev = _done(site.db, 'emergency')
