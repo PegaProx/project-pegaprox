@@ -40,12 +40,19 @@ jobs:
     env:
       OLD_IMAGE: ${{ inputs.old_image || 'pegaprox/pegaprox:1.5.1' }}
       NEW_IMAGE: ${{ inputs.new_image }}
-      PW: 'Upgr4de-Check-2026!'
       U: https://127.0.0.1:5000
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
+
+      - name: A password for this run
+        run: |
+          set -eu
+          # made here, kept out of the file and masked in the log
+          pw="Up-$(openssl rand -hex 12)-A1!"
+          echo "::add-mask::$pw"
+          echo "PW=$pw" >> "$GITHUB_ENV"
 
       - name: Image names
         run: |
@@ -121,12 +128,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      PW: 'Upgr4de-Check-2026!'
       U: https://127.0.0.1:5000
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
+
+      - name: A password for this run
+        run: |
+          set -eu
+          # made here, kept out of the file and masked in the log
+          pw="Up-$(openssl rand -hex 12)-A1!"
+          echo "::add-mask::$pw"
+          echo "PW=$pw" >> "$GITHUB_ENV"
 
       - name: The image to test, from this commit
         run: |
