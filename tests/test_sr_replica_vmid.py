@@ -24,7 +24,7 @@ import pytest
 import pegaprox.background.site_recovery as srw
 import pegaprox.globals as ppglobals
 
-from test_sr_per_guest_failover import SRC, TGT, _done, _job, _mgr, _plan, _state
+from test_sr_per_guest_failover import SRC, TGT, _done, _dr_copy_there, _job, _mgr, _plan, _state
 
 
 class _Site:
@@ -70,10 +70,11 @@ def dr(db, monkeypatch):
     _plan(db)
     moved = []
 
-    def migrate(src, tgt, vmid, vm_type, storage_map, net_map, target_vmid=None):
+    def migrate(src, tgt, vmid, vm_type, storage_map, net_map, target_vmid=None, **kw):
         moved.append((src.cluster_id, vmid, tgt.cluster_id, target_vmid or vmid))
         return True, ''
     monkeypatch.setattr(srw, '_migrate_vm_cross_cluster', migrate)
+    monkeypatch.setattr(srw, '_look_at_dr_copy', _dr_copy_there)
     return types.SimpleNamespace(db=db, home=home, far=far, moved=moved)
 
 
@@ -188,9 +189,11 @@ def test_the_failback_brings_the_guest_home_from_the_replica_it_started(dr):
     _pin_job(dr.db, 'j100', 100, 9100)
     srw.execute_failover('p1', 'emergency', only_vmids=[100])
     assert dr.far.started == [9100]
-    # the source is back and its old copy of 100 has been removed there
+    # the source is back and its old copy of 100 has been removed there; the fence loop
+    # finds no copy to fence (#806)
     dr.home.is_connected = True
     del dr.home.guests[100]
+    dr.db.execute("UPDATE site_recovery_vms SET fence_state = 'gone' WHERE plan_id = 'p1' AND vmid = 100")
     srw.execute_failover('p1', 'failback')
     assert dr.moved == [(TGT, 9100, SRC, 100)]
     assert _state(dr.db)[100] == '' and _dr_vmid(dr.db, 100) is None
@@ -200,8 +203,8 @@ def test_the_failback_brings_the_guest_home_from_the_replica_it_started(dr):
 def test_a_failback_asks_the_dr_site_about_the_replica_not_about_the_guest_vmid(dr):
     """The old copy at home is in the way. Whether it is the older one depends on the guest
     running on the DR site, which there is 9100; 100 is another guest, stopped."""
-    dr.db.execute("UPDATE site_recovery_vms SET failed_over = 'emergency', failed_over_vmid = 9100 "
-                  "WHERE plan_id = 'p1' AND vmid = 100")
+    dr.db.execute("UPDATE site_recovery_vms SET failed_over = 'emergency', failed_over_vmid = 9100, "
+                  "fence_state = 'gone' WHERE plan_id = 'p1' AND vmid = 100")
     dr.far.guests[9100] = 'running'
     dr.home.is_connected = True
     srw.execute_failover('p1', 'failback')
@@ -214,7 +217,7 @@ def test_a_failback_does_not_look_for_the_dr_vmid_at_home(dr):
     """Under 9100 at home runs some other guest. That says nothing about the way back,
     which ends under 100."""
     dr.db.execute("UPDATE site_recovery_vms SET target_vmid = 9100, failed_over = 'emergency', "
-                  "failed_over_vmid = 9100 WHERE plan_id = 'p1' AND vmid = 100")
+                  "failed_over_vmid = 9100, fence_state = 'gone' WHERE plan_id = 'p1' AND vmid = 100")
     dr.far.guests[9100] = 'running'
     dr.home.is_connected = True
     dr.home.guests = {9100: 'running'}
@@ -243,7 +246,8 @@ def test_a_mark_from_before_the_column_brings_the_guest_home_from_its_own_vmid(d
     one moved the guest itself there, an emergency one started the replica the job kept
     under the guest's VMID."""
     _pin_job(dr.db, 'j100', 100, pin)
-    dr.db.execute("UPDATE site_recovery_vms SET failed_over = ? WHERE plan_id = 'p1' AND vmid = 100", (kind,))
+    dr.db.execute("UPDATE site_recovery_vms SET failed_over = ?, fence_state = 'gone' WHERE plan_id = 'p1' "
+                  "AND vmid = 100", (kind,))
     dr.home.is_connected = True
     dr.home.guests = {}
     srw.execute_failover('p1', 'failback')
@@ -255,7 +259,8 @@ def _old_emergency_mark(dr, home):
     """100 failed over in an emergency before failed_over_vmid, while its job kept the replica
     as 9100: that run started the other guest 100 on the DR site, which runs now."""
     _pin_job(dr.db, 'j100', 100, 9100)
-    dr.db.execute("UPDATE site_recovery_vms SET failed_over = 'emergency' WHERE plan_id = 'p1' AND vmid = 100")
+    dr.db.execute("UPDATE site_recovery_vms SET failed_over = 'emergency', fence_state = 'gone' "
+                  "WHERE plan_id = 'p1' AND vmid = 100")
     dr.far.guests[100] = 'running'
     dr.home.is_connected = True
     dr.home.guests = home

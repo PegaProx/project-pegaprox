@@ -464,7 +464,9 @@ def test_the_plan_reset_and_the_plugin_backgrounds_wait_for_the_lease(taking_ove
     sr.start_heartbeat()
     plugins.start_plugin_backgrounds()
 
-    assert reset == [] and spawned == [sr.heartbeat_loop]
+    # beside the heartbeat the fence loop of the copies a failover left (#806), which asks
+    # the lease on every pass itself
+    assert reset == [] and spawned == [sr.heartbeat_loop, sr.sr_fence.fence_loop]
     assert [name for _fn, name in taking_over['waiting']] == ['sr-orphan-cleanup', 'plugin-backgrounds']
     taking_over['active'] = True
     for fn, _name in taking_over['waiting']:

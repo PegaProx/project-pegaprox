@@ -232,8 +232,12 @@ def _replay_sr_failover_state(cursor):
             else:
                 where[(plan_id, int(vmid))] = (kind, done)
     for (plan_id, vmid), (kind, done) in where.items():
-        cursor.execute("UPDATE site_recovery_vms SET failed_over = ?, failed_over_at = ? "
-                       "WHERE plan_id = ? AND vmid = ?", (kind, done, plan_id, vmid))
+        # MK Dec 2026 (#806) - what is owed to the copy left at the source: an emergency mark
+        # from before the fence existed is for an admin to confirm (the source copy may be the
+        # one in use by now), a planned failover took the copy with it
+        cursor.execute("UPDATE site_recovery_vms SET failed_over = ?, failed_over_at = ?, fence_state = ? "
+                       "WHERE plan_id = ? AND vmid = ?",
+                       (kind, done, 'review' if kind == 'emergency' else 'gone', plan_id, vmid))
     return len(where)
 
 
@@ -1993,6 +1997,14 @@ class PegaProxDB:
                                "WHERE source_cluster = target_cluster AND target_vmid > 0 "
                                "AND last_ok_at IS NOT NULL AND COALESCE(last_error, '') NOT LIKE '%is not a replica%'")
                 logging.info("Added replica_vmid column to cross_cluster_replications")
+            # MK Dec 2026 (#806) - the source guest's onboot and PVE HA resource as the last
+            # run read them: the copy a failover makes authoritative gets the source's onboot,
+            # and a failback can give the guest its HA back when the record at home is lost.
+            # NULL / '' = not known
+            if 'source_onboot' not in cols:
+                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN source_onboot INTEGER")
+            if 'source_ha' not in cols:
+                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN source_ha TEXT DEFAULT ''")
         except Exception:
             pass
 
@@ -2101,7 +2113,16 @@ class PegaProxDB:
                     notes TEXT DEFAULT '',
                     failed_over TEXT DEFAULT '',
                     failed_over_at TEXT DEFAULT '',
-                    failed_over_vmid INTEGER
+                    failed_over_vmid INTEGER,
+                    fence_state TEXT DEFAULT '',
+                    fence_note TEXT DEFAULT '',
+                    fence_at TEXT DEFAULT '',
+                    source_diverged INTEGER DEFAULT 0,
+                    source_restore TEXT DEFAULT '',
+                    sr_phase TEXT DEFAULT '',
+                    sr_phase_task TEXT DEFAULT '',
+                    failback_base TEXT DEFAULT '',
+                    target_started INTEGER DEFAULT 0
                 )
             ''')
             cursor.execute('''
@@ -2170,6 +2191,49 @@ class PegaProxDB:
                     cursor.execute("ALTER TABLE site_recovery_vms ADD COLUMN failed_over_vmid INTEGER")
             except Exception as e:
                 logging.error(f"Failed to add failed_over columns: {e}")
+            # MK Dec 2026 (#806) - the copy an emergency failover leaves at the source must not
+            # run again by itself. fence_state is that duty per guest ('' none, owed, fenced,
+            # failed, gone, review, release), source_restore what the fence changed there
+            # (JSON, written before the first change), sr_phase/sr_phase_task the step under
+            # way and the PVE task it waits on, so a restart or a new active finishes or undoes
+            # it. The marks already set get the duty they had: an emergency one is for an
+            # admin to confirm (review), nothing is stopped on the upgrade
+            try:
+                vm_cols = [row[1] for row in cursor.execute("PRAGMA table_info(site_recovery_vms)").fetchall()]
+                if 'fence_state' not in vm_cols:
+                    for col, decl in (('fence_state', "TEXT DEFAULT ''"), ('fence_note', "TEXT DEFAULT ''"),
+                                      ('fence_at', "TEXT DEFAULT ''"), ('source_diverged', 'INTEGER DEFAULT 0'),
+                                      ('source_restore', "TEXT DEFAULT ''"), ('sr_phase', "TEXT DEFAULT ''"),
+                                      ('sr_phase_task', "TEXT DEFAULT ''"), ('failback_base', "TEXT DEFAULT ''")):
+                        if col not in vm_cols:
+                            cursor.execute(f"ALTER TABLE site_recovery_vms ADD COLUMN {col} {decl}")
+                    cursor.execute("UPDATE site_recovery_vms SET fence_state = 'review' "
+                                   "WHERE failed_over = 'emergency'")
+                    cursor.execute("UPDATE site_recovery_vms SET fence_state = 'gone' "
+                                   "WHERE failed_over = 'planned'")
+                    # a plan whose last run went through stayed without auto-failover until now;
+                    # from here such a plan is armed. Nothing automatic changes with the update
+                    # itself: those plans get the switch off, an admin turns it on again
+                    cursor.execute("UPDATE site_recovery_plans SET auto_failover = 0 "
+                                   "WHERE auto_failover = 1 AND status = 'completed'")
+                    if cursor.rowcount:
+                        logging.warning(f"Site Recovery: auto-failover switched off on {cursor.rowcount} "
+                                        f"plan(s) whose last run completed; switch it on again in the plan "
+                                        f"settings to arm them")
+                    logging.info("Added the fence columns to site_recovery_vms; emergency marks "
+                                 "from before wait for an admin's review")
+                # whether PegaProx saw the start of the copy on the target go through: such a
+                # failover is not undone (that copy took writes), whatever a node's task list
+                # and its clock say
+                if 'target_started' not in vm_cols:
+                    cursor.execute("ALTER TABLE site_recovery_vms ADD COLUMN target_started INTEGER DEFAULT 0")
+                # the fence loop's one query per tick finds nothing in normal times
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_sr_vms_fence ON site_recovery_vms(fence_state) "
+                               "WHERE failed_over > '' OR fence_state != '' OR sr_phase != ''")
+                # the reverse hold of a replication job and the gates on the target side
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_sr_vms_fovmid ON site_recovery_vms(failed_over_vmid)')
+            except Exception as e:
+                logging.error(f"Failed to add the fence columns of site_recovery_vms: {e}")
             logging.info("Ensured site_recovery tables exist")
         except Exception as e:
             logging.error(f"Error creating site_recovery tables: {e}")

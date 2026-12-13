@@ -34,13 +34,15 @@ without its holder. Containers are not guarded.
                that ended already, guard_vm() where a job of PegaProx waits for it (fast clone)
   status       (ocfs2_eval._ITEM_MODULES) vm_runs_twice, a VM that runs on two nodes or whose
                image another node holds, critical; vm_start_unguarded, VMs that run without
-               the hookscript; vm_start_hookscript_on_datastore, VMs that still name the copy
-               on a datastore; vm_start_guard_storage, VMs that name pegaprox-snippets while it
-               is missing or not PegaProx's; vm_start_snippet_missing, a node of bundle 16 without
-               the snippet in place; vm_start_guard_not_running, a node whose reconcile does
-               not run or that runs a VM without its holder; vm_start_guard_waiting, the target
-               of a migration still waiting for the source; vm_start_guard_differs, a node
-               switched otherwise; vm_start_own_hookscript, the VMs with their own (a note)
+               the hookscript, said as their node has them (a holder holds their disks, or
+               its node scripts are too old to guard them); vm_start_hookscript_on_datastore,
+               VMs that still name the copy on a datastore; vm_start_guard_storage, VMs that
+               name pegaprox-snippets while it is missing or not PegaProx's;
+               vm_start_snippet_missing, a node of bundle 16 without the snippet in place;
+               vm_start_guard_not_running, a node whose reconcile does not run or that runs
+               a VM without its holder; vm_start_guard_waiting, the target of a migration
+               still waiting for the source; vm_start_guard_differs, a node switched
+               otherwise; vm_start_own_hookscript, the VMs with their own (a note)
 
 The switch (ocfs2_state.SWITCH_VM_START_GUARD) is the nodes' own, on until saved, and goes to
 them with their node scripts (/etc/pegaprox/ocfs2/vmlock).
@@ -599,6 +601,11 @@ def guard_vm(mgr, cid, vmid, why=''):
         if change:
             ok, bad = put_storage(mgr, change)
             bad = None if ok else f'Proxmox VE did not take it: {bad}'
+            if ok:
+                # a change of the cluster's storages, audited as "Guard VM starts" audits it
+                _audit(mgr, cid, f"Storage {STORAGE} {'made' if change[0] == 'create' else 'offered'} for "
+                                 f"{', '.join(change[1])}, for the hookscript of the VM start guard of OCFS2 domain "
+                                 f"{d['name']} (after the {why} of VM {vmid} by PegaProx)")
         if bad:
             log.warning(f"[OCFS2] VM {vmid} on {cid} gets no VM start guard after the {why}: the storage {STORAGE} "
                         f"{bad}")
@@ -712,12 +719,7 @@ def items(look):
         view['running_unguarded'] = len(running)
         view['unguarded'] = running + [v for v in view['unguarded'] if not vms[v]['running']]
         if want is True and running:
-            out.append(ocfs2_eval.item(
-                'vm_start_unguarded', 'warning',
-                f"{len(running)} VM(s) with disks on these datastores run without the hookscript of the VM start guard: "
-                f"VM {_vm_list(running)}. Their node holds their disks, but a start on another node is not refused "
-                f"and would run them twice on the same disks. \"Guard VM starts\" gives them the hookscript.",
-                vmids=running[:ocfs2_eval.HINT_VMIDS_MAX], count=len(running)))
+            out.append(_unguarded(look, nodes, vms, running))
         if view['on_datastore']:
             on = view['on_datastore']
             out.append(ocfs2_eval.item(
@@ -739,6 +741,42 @@ def items(look):
         out.extend(_not_running(look, nodes, vms))
         out.extend(_waiting(nodes))
     return out, unknown, view, {}
+
+
+_UNGUARDED = {
+    'held': 'their node holds their disks, but a start on another node is not refused and would run them twice '
+            'on the same disks.',
+    'old': f'their node runs node scripts older than node bundle {LOCAL_BUNDLE}, or ones the last look could not '
+           f'read, too old to guard them: nothing holds their disks there, and a start on another node is not '
+           f'refused and would run them twice on the same disks. "Update node scripts" first.',
+    'bare': 'no holder of the VM start guard holds their disks on their node yet: its reconcile adopts a running VM '
+            'within a minute, and until then a start on another node is not refused.',
+}
+
+
+def _unguarded(look, nodes, vms, running):
+    """vm_start_unguarded for the running VMs without the hookscript, said as their nodes have it:
+    a holder that holds the disks (the guard of the node adopted the VM), node scripts older than
+    LOCAL_BUNDLE or not read, where nothing holds them, or a node of the guard without a holder
+    of the VM yet. The disks are said to be held only where a holder was seen holding them."""
+    by = {'held': [], 'old': [], 'bare': []}
+    for v in running:
+        n = vms[v]['node']
+        h = ((nodes.get(n) or {}).get('holders') or {}).get(v) or {}
+        if h.get('alive') and h.get('state') == 'holding':
+            by['held'].append(v)
+        else:
+            b = ocfs2_eval._bundle_of(look.readable.get(n) or {})
+            by['old' if b is None or b < LOCAL_BUNDLE else 'bare'].append(v)
+    groups = [(k, by[k]) for k in ('held', 'old', 'bare') if by[k]]
+    text = (f"{len(running)} VM(s) with disks on these datastores run without the hookscript of the VM start guard: "
+            f"VM {_vm_list(running)}.")
+    for k, vmids in groups:
+        said = _UNGUARDED[k]
+        text += f" {said[0].upper()}{said[1:]}" if len(groups) == 1 else f" VM {_vm_list(vmids)}: {said}"
+    return ocfs2_eval.item('vm_start_unguarded', 'warning', text + ' "Guard VM starts" gives them the hookscript.',
+                           vmids=running[:ocfs2_eval.HINT_VMIDS_MAX], count=len(running),
+                           held=len(by['held']), old_scripts=len(by['old']))
 
 
 def _storage_items(look, vms):

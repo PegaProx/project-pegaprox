@@ -13,7 +13,9 @@ against a threshold of 0.03 s, and they count sends instead of timing them.
 
 MK Dec 2026
 """
+import threading
 import time
+from queue import Empty
 
 import pytest
 
@@ -25,10 +27,17 @@ class _Stop(Exception):
 
 
 class _Queue:
+    # The app of an earlier test in the same worker started the real forwarder, and it reads
+    # the same module-level queue: while the dead target's send sleeps it would take the next
+    # event. Only the loop the test runs gets one.
     def __init__(self, items):
         self.items, self.done = list(items), 0
+        self.owner = threading.get_ident()
 
     def get(self, timeout=None):
+        if threading.get_ident() != self.owner:
+            time.sleep(timeout or 0.01)
+            raise Empty()
         if not self.items:
             raise _Stop()
         return self.items.pop(0)

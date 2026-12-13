@@ -63,6 +63,50 @@ def _claim_job(job_id):
 def _release_job(job_id):
     with _xcrepl_inflight_lock:
         _xcrepl_inflight.discard(job_id)
+        _abort_asked.discard(job_id)
+        _aborters.pop(job_id, None)
+
+
+# MK Dec 2026 (#806) - a Site Recovery failover that starts the replica of a job whose run is
+# under way asks the run to stop: its next step that writes to the replica refuses
+# (abort_asked), and a transfer it streams into the replica's disks is cut off by the
+# callable the run registered for it (the SSH sessions of an incremental relay)
+_abort_asked = set()
+_aborters = {}
+
+
+def on_abort(job_id, fn):
+    """fn cuts off what the run of job_id streams into its replica now."""
+    with _xcrepl_inflight_lock:
+        _aborters[job_id] = fn
+
+
+def drop_on_abort(job_id):
+    with _xcrepl_inflight_lock:
+        _aborters.pop(job_id, None)
+
+
+def abort_asked(job_id):
+    with _xcrepl_inflight_lock:
+        return job_id in _abort_asked
+
+
+def abort_run(job_id):
+    """Ask the run of job_id under way to stop. True when a transfer into its replica was
+    cut off, False when there was none (its next step stops by itself)."""
+    with _xcrepl_inflight_lock:
+        if job_id not in _xcrepl_inflight:
+            return False
+        _abort_asked.add(job_id)
+        fn = _aborters.pop(job_id, None)
+    if fn is None:
+        return False
+    try:
+        fn()
+    except Exception as e:
+        logger.warning(f"[XCREPL] Job {job_id}: the transfer under way was not cut off cleanly: {e}")
+    logger.warning(f"[XCREPL] Job {job_id}: run stopped, its guest was failed over")
+    return True
 
 
 def _tracked_run(handler, job):

@@ -9410,6 +9410,18 @@ class PegaProxManager:
         the start. looked is the recovery worker's, for _ha_node_back.
         """
         host = self.host
+        # MK Dec 2026 (#806) - the copy a site recovery failover left on this cluster is kept
+        # from running while the guest runs on the other one: no recovery of it from here
+        try:
+            from pegaprox.background.sr_fence import start_refusals
+            _sr = start_refusals(self.id, [vmid], confirmed=True).get(int(vmid))
+        except Exception as e:
+            _sr = None
+            self.logger.error(f"[HA] site recovery state of {vmid} not read: {e}")
+        if _sr:
+            self._ha_refuse('ha.sr_not_authoritative', f"{vm_type}/{vmid} is not recovered: {_sr[1]}",
+                            node=f'{original_node}/{vmid}')
+            return False
         # automatic failover: the journal run of this recovery, None anywhere else (5.6)
         run = self.__dict__.get('_ha_recovery_runs', {}).get(original_node)
 
@@ -9548,7 +9560,8 @@ class PegaProxManager:
 
             if start_response.status_code == 200:
                 step('start', done=True)
-                self.logger.info(f"[HA] ✓ VM {vmid} started successfully on {target_node}")
+                self.logger.info(f"[HA] ✓ VM {vmid} start sent to {target_node}")
+                self._ha_follow_start(start_response, target_node, vmid, vm_type, 'HA recovery')
                 return True
             
             error_text = start_response.text.lower()
@@ -9578,7 +9591,8 @@ class PegaProxManager:
                 start_response = self._create_session().post(start_url, data={'skiplock': 1}, timeout=15)
                 if start_response.status_code == 200:
                     step('start', done=True)
-                    self.logger.info(f"[HA] ✓ VM {vmid} started with skiplock")
+                    self.logger.info(f"[HA] ✓ VM {vmid} start sent with skiplock")
+                    self._ha_follow_start(start_response, target_node, vmid, vm_type, 'HA recovery')
                     return True
 
             return False
@@ -9597,6 +9611,16 @@ class PegaProxManager:
             self.logger.error(f"[HA] Error starting VM {vmid} on {target_node}: {e}")
             return False
     
+    def _ha_follow_start(self, resp, node, vmid, vm_type, via, user='system'):
+        """The start task Proxmox VE answered `resp` with, followed to its end: a start that
+        does not come up (the VM start guard of the OCFS2 datastores refuses one while the
+        failed node still holds its disks) is audited then (core/start_tasks.py). Never raises."""
+        try:
+            from pegaprox.core import start_tasks
+            start_tasks.follow(self, self.id, node, vmid, vm_type, (resp.json() or {}).get('data'), user, via)
+        except Exception as e:
+            self.logger.debug(f"[HA] start of {vmid} on {node} not followed: {e}")
+
     def _ha_vm_is_on(self, vmid, vm_type, node, tries=1) -> bool:
         """Whether the config of the guest sits in `node`'s directory: its status there
         answers. One read per try, 2 s apart (pmxcfs may take a moment after a move); not
@@ -9696,7 +9720,7 @@ class PegaProxManager:
         except Exception as e:
             self.logger.warning(f"[HA] Could not read the recovery journal: {e}")
 
-    def ha_start_moved_vms(self, runs=None, listed=None):
+    def ha_start_moved_vms(self, runs=None, listed=None, user='system'):
         """Start the guests interrupted recoveries moved and did not start, from an admin:
         the one way on from there, nothing resumes on its own. Starting is safe to
         repeat: PVE refuses a guest that runs, and one whose config is elsewhere is not
@@ -9705,7 +9729,8 @@ class PegaProxManager:
         online by now: it goes under held in `listed`. A run is forgotten once each of its
         moved guests started and nothing else is left in it; else the rows of the guests
         that started go. `listed` is what ha_interrupted_recoveries returned, read here
-        when not given. Returns {vmid: True/False}."""
+        when not given. `user` is named for a start that does not come up, once its task
+        ended. Returns {vmid: True/False}: True for a start Proxmox VE took."""
         started = {}
         done = []
         try:
@@ -9717,18 +9742,33 @@ class PegaProxManager:
                 continue
             # looked at again right before the starts: the listing may be a while old
             self._ha_hold_if_back(rec)
+            try:
+                from pegaprox.background.sr_fence import start_refusals
+                _sr = start_refusals(self.id, rec['moved'], confirmed=True)
+            except Exception as e:
+                self.logger.error(f"[HA] site recovery state of the moved guests not read: {e}")
+                _sr = {v: ('', 'unread') for v in rec['moved']}
             for vmid in rec['moved']:
                 vm = where.get(vmid)
+                if vmid in _sr:
+                    # MK Dec 2026 (#806) - a copy a site recovery failover left here
+                    self._ha_refuse('ha.sr_not_authoritative', f"moved guest {vmid} is not started: {_sr[vmid][1]}")
+                    started[vmid] = False
+                    continue
                 if not vm or not ha.confirm_step(f'starting the moved guest {vmid}'):
                     started[vmid] = False
                     continue
                 kind = 'lxc' if vm.get('type') == 'lxc' else 'qemu'
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{vm.get('node')}/{kind}/{vmid}/status/start"
                 try:
-                    started[vmid] = self._create_session().post(url, timeout=15).status_code == 200
+                    resp = self._create_session().post(url, timeout=15)
+                    started[vmid] = resp.status_code == 200
                 except Exception as e:
                     self.logger.error(f"[HA] Could not start {vmid}: {e}")
                     started[vmid] = False
+                if started[vmid]:
+                    self._ha_follow_start(resp, vm.get('node'), vmid, kind, 'start of a guest a recovery moved',
+                                          user)
             # never on a guest list that came back empty: nothing could be told then
             if where and not rec['guests_open'] and not rec['held'] and all(started.get(v) for v in rec['moved']):
                 done.append(rec['run'])
@@ -21557,6 +21597,10 @@ echo "AGENT_INSTALLED_OK"
                     parts.append(f"queues={net_config['queues']}")
                 if net_config.get('mtu'):
                     parts.append(f"mtu={net_config['mtu']}")
+                # MK Dec 2026 - asked for down, it is added down: the route lets a NIC of the copy a
+                # site recovery failover left at the source through on this alone
+                if net_config.get('link_down'):
+                    parts.append("link_down=1")
                 
                 net_str = ','.join(parts)
                 
@@ -25714,16 +25758,19 @@ echo DONE""",
                 # a guest left out keeps what the last sweep found
                 if node in gave_up or self._is_node_blocked(node)[0]:
                     return None
-                before = len(unanswered)
+                # this guest's own calls without an answer: the shared list grows meanwhile by
+                # the other guests' calls, which say nothing about this one
+                mine = []
                 vm_type = r.get('type', 'qemu')
                 if vm_type == 'lxc':
-                    ips = self._fetch_lxc_ips(node, vmid, unanswered=unanswered)
+                    ips = self._fetch_lxc_ips(node, vmid, unanswered=mine)
                     result = (node, vmid, ips, None, None)
                 else:
-                    ips, agent = self._probe_qemu_agent(node, vmid, unanswered=unanswered)
-                    disk = self._fetch_qemu_disk_usage(node, vmid) if len(unanswered) == before else {}
+                    ips, agent = self._probe_qemu_agent(node, vmid, unanswered=mine)
+                    disk = self._fetch_qemu_disk_usage(node, vmid) if not mine else {}
                     result = (node, vmid, ips, disk, agent)
-                if len(unanswered) > before:
+                if mine:
+                    unanswered.extend(mine)
                     if unanswered.count(node) >= self.SWEEP_NODE_UNANSWERED and node not in gave_up:
                         gave_up.add(node)
                         self.logger.warning(f"[IP cache] node {node} did not answer "

@@ -5310,12 +5310,12 @@ def start_interrupted_recoveries(cluster_id):
         return jsonify({'error': 'runs must be a list of run ids'}), 400
 
     asked = [r for r in manager.ha_interrupted_recoveries() if r['run'] in runs]
-    started = manager.ha_start_moved_vms(runs=[r['run'] for r in asked], listed=asked)
+    user = getattr(request, 'session', {}).get('user', 'system')
+    started = manager.ha_start_moved_vms(runs=[r['run'] for r in asked], listed=asked, user=user)
     held = [{'vmid': v, 'run': r['run'], 'node': r['node'], 'note': r['held_note']}
             for r in asked for v in r['held']]
     ok_ids = sorted(v for v, went in started.items() if went)
     failed = sorted(v for v, went in started.items() if not went)
-    user = getattr(request, 'session', {}).get('user', 'system')
     name = manager.config.name
     log_audit(user, 'ha.interrupted_recoveries_started',
               f"Cluster {name}: moved guests of interrupted recoveries started: "

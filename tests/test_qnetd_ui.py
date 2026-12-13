@@ -178,7 +178,7 @@ def test_the_alert_rule_is_in_the_dialog(dash):
     assert ": alertMetricSel === 'qnetd' ? `${t('qnetdAlertHelp')} ${t('qnetdAlertAdminNote')}`" in dash
     assert "if (alert.metric === 'qnetd') return t('qnetdAlertSummary');" in dash
     # the server pins the rule to the cluster: no target to pick
-    assert "{alertMetricSel !== 'ceph_health' && alertMetricSel !== 'qnetd' && (" in dash
+    assert "{alertMetricSel !== 'ceph_health' && alertMetricSel !== 'qnetd' && alertMetricSel !== 'site_recovery' && (" in dash
 
 
 def test_odd_node_counts_are_explained(block):

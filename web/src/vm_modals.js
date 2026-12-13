@@ -944,6 +944,9 @@
             const { getAuthHeaders, haReadOnly, haConsolesElsewhere } = useAuth();
             const acts = !haReadOnly;  // #625: a standby shows this VM, the active acts on it
             const consoles = !haConsolesElsewhere;  // a standby opens the console on the active, unless it serves users
+            // LW Dec 2026 (#806) - the copy a failover left here is not started from PegaProx
+            const srRole = useSrRole(clusterId, vm.vmid);
+            const srBlocked = srStartBlocked(srRole, t);
             
             // some quick helpers
             const isQemu = vm.type === 'qemu';
@@ -1184,6 +1187,7 @@
 
             return (
                 <div className="bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden" data-vm-detail-panel={`${clusterId}:${vm.vmid}`}>
+                    <SrGuestBanner vm={vm} role={srRole} t={t} />
                     {/* Header */}
                     <div className="p-6 border-b border-proxmox-border bg-gradient-to-r from-proxmox-dark to-proxmox-card">
                         <div className="flex items-center justify-between">
@@ -1498,7 +1502,8 @@
                             {!acts ? null : vm.status === 'stopped' ? (
                                 <button
                                     onClick={() => handleAction('start')}
-                                    disabled={actionLoading?.[`${vm.vmid}-start`]}
+                                    disabled={actionLoading?.[`${vm.vmid}-start`] || !!srBlocked}
+                                    title={srBlocked || undefined} data-sr-start-blocked={srBlocked ? '' : undefined}
                                     className="flex items-center justify-center gap-2 p-3 bg-green-500/10 hover:bg-green-500/20 border border-green-500/30 rounded-lg text-green-400 transition-all disabled:opacity-50"
                                 >
                                     {actionLoading?.[`${vm.vmid}-start`] ? <Icons.RotateCw /> : <Icons.PlayCircle />}
@@ -1728,6 +1733,9 @@
             // the node) on every one
             const acts = !haReadOnly;
             const consoles = !haConsolesElsewhere;
+            // LW Dec 2026 (#806) - which copy of a failed-over guest this is; a held copy starts from nowhere here
+            const srRole = useSrRole(clusterId, vm.vmid);
+            const srBlocked = srStartBlocked(srRole, t);
             const [activeDetailTab, setActiveDetailTab] = useState('summary');
             // LW Oct 2026 - Monitor is a tab of Corporate Redesigned only; switched back to classic, show the summary
             useEffect(() => {
@@ -2239,7 +2247,8 @@
             const vmToolbar = (
                 <>
                     {acts && !isRunning && (
-                        <button onClick={() => handleAction('start')} disabled={actionLoading?.[`${vm.vmid}-start`]}>
+                        <button onClick={() => handleAction('start')} disabled={actionLoading?.[`${vm.vmid}-start`] || !!srBlocked}
+                            title={srBlocked || undefined} data-sr-start-blocked={srBlocked ? '' : undefined}>
                             {actionLoading?.[`${vm.vmid}-start`] ? <Icons.RotateCw className="w-3 h-3 animate-spin" /> : <Icons.PlayCircle className="w-3 h-3" style={{color: '#60b515'}} />} {t('start')}
                         </button>
                     )}
@@ -2401,6 +2410,8 @@
                     </div>
                     )}
 
+                    {!isCorpRedesigned && <SrGuestBanner vm={vm} role={srRole} t={t} />}
+
                     {/* Tab Strip - Clarity style */}
                     {isCorpRedesigned ? (
                         <CrTabs id="guest" active={activeDetailTab} label={displayName}
@@ -2439,7 +2450,7 @@
                     {activeDetailTab === 'summary' && isCorpRedesigned && (
                         <div className="p-4">
                             <CrBoundary key={`${clusterId}:${vm.vmid}`} id="vm-summary">
-                            <CrVmSummary vm={vm} clusterId={clusterId} clusterName={clusterName} kind={clusterType || 'proxmox'} onLockChanged={rereadLock}
+                            <CrVmSummary vm={vm} clusterId={clusterId} clusterName={clusterName} kind={clusterType || 'proxmox'} onLockChanged={rereadLock} srRole={srRole}
                                 isQemu={isQemu} isRunning={isRunning} acts={acts} consoles={consoles} authFetch={authFetch}
                                 guestInfo={guestInfo} agentRead={agentRead} config={crConfig}
                                 lockInfo={lockInfo} lockRead={lockRead} onUnlock={() => setShowUnlockConfirm(true)}
@@ -3432,6 +3443,10 @@
                 return () => { gone = true; };
             }, [vm && vm.vmid, vm && vm.node, vm && vm.type, clusterId]);
 
+            // LW Dec 2026 - a guest with the guest identity of Proxmox VE 9.2.33 and newer moves to an
+            // older node neither live nor offline: Proxmox VE refuses it, so the move is not sent there
+            const idRefused = targetNode && snapCheck && snapCheck.refused_targets ? (snapCheck.refused_targets[targetNode] || null) : null;
+
             const snapVols = snapCheck && snapCheck.snapshot_count > 0 ? (snapCheck.volumes || []) : [];
             const snapLive = !isContainer && vm.status === 'running' && online;
             const snapNotThere = snapLive
@@ -3559,6 +3574,16 @@
                                                 </p>
                                             )}
                                         </div>
+                                    </div>
+                                </div>
+                            )}
+                            {idRefused && (
+                                <div className="p-3 rounded-lg border bg-red-500/10 border-red-500/30" data-mig-identity>
+                                    <div className="flex items-start gap-2">
+                                        <Icons.AlertTriangle />
+                                        <p className="flex-1 min-w-0 text-xs text-red-400">
+                                            {t('migIdentityRefused').replace(/\{node\}/g, () => targetNode).replace(/\{version\}/g, () => String(idRefused.version || '?'))}
+                                        </p>
                                     </div>
                                 </div>
                             )}
@@ -3702,7 +3727,7 @@
                             <button onClick={onClose} className="px-4 py-2 text-gray-300 hover:text-white">{t('cancel')}</button>
                             <button
                                 onClick={handleMigrate}
-                                disabled={!targetNode || loading || vfsRunning || vfsMissing.length > 0}
+                                disabled={!targetNode || loading || vfsRunning || vfsMissing.length > 0 || !!idRefused}
                                 className="flex items-center gap-2 px-4 py-2 bg-blue-600 rounded-lg text-white hover:bg-blue-700 disabled:opacity-50"
                             >
                                 {loading && <Icons.RotateCw />}

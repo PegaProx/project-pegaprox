@@ -184,6 +184,7 @@ def _site_start_vm(monkeypatch):
     import pegaprox.core.manager as mgr_mod
     _no_sleep(monkeypatch, mgr_mod)
     fake = MagicMock()
+    fake.id = 'c1'          # the start gate of Site Recovery reads the plans by it
     fake.ha_config = {}
     fake.__dict__['_ha_recovery_runs'] = {}
     fake._ha_clear_vm_lock.return_value = True

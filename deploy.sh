@@ -591,13 +591,12 @@ finally:
 
     if [ "$ACCESS_PORT" = 443 ]; then
         echo -e "  Web Interface: ${CYAN}${BOLD}https://${CURRENT_IP}${NC}"
-        echo -e "  VNC WebSocket: ${CYAN}https://${CURRENT_IP}:444${NC}"
-        echo -e "  SSH WebSocket: ${CYAN}https://${CURRENT_IP}:445${NC}"
     else
         echo -e "  Web Interface: ${CYAN}${BOLD}https://${CURRENT_IP}:${ACCESS_PORT}${NC}"
-        echo -e "  VNC WebSocket: ${CYAN}https://${CURRENT_IP}:$((ACCESS_PORT+1))${NC}"
-        echo -e "  SSH WebSocket: ${CYAN}https://${CURRENT_IP}:$((ACCESS_PORT+2))${NC}"
     fi
+    # the consoles moved onto the main port; the two after it still serve them for older setups
+    echo -e "  Consoles:      over the same port (also on $((ACCESS_PORT+1)) and $((ACCESS_PORT+2)) for older"
+    echo -e "                 proxies and firewall rules, PEGAPROX_LEGACY_CONSOLE_PORTS=0 closes them)"
 
     echo ""
     echo -e "${YELLOW}💡 Tip: Check for updates in PegaProx Web UI${NC}"

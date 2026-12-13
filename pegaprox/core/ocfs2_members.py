@@ -408,9 +408,7 @@ def join_preflight(node, probe, cluster_nodes, domain, member_probes, *, version
                             f'{node} runs Proxmox VE {E._vstr(v)}; OCFS2 datastores need 9.0 or newer.', node=node))
     known = {n: x for n, x in vers.items() if x}
     if len(set(known.values())) > 1:
-        items.append(E.item('mixed_pve_versions', 'warning',
-                            'Mixed Proxmox VE versions (' + ', '.join(f'{n} {E._vstr(x)}' for n, x in sorted(known.items()))
-                            + '): live migration to the older ones is refused and HA can move a guest back and forth.'))
+        items.append(E.item('mixed_pve_versions', 'warning', E.mixed_versions_text(known)))
     series = {n: E._kernel_series(pr['host']['kernel']) for n, pr in dict(readable, **{node: probe}).items()
               if E._ok(pr, 'host')}
     if len({s for s in series.values() if s}) > 1:

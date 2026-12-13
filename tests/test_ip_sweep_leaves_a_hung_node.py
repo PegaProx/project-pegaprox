@@ -98,3 +98,23 @@ def test_one_guest_whose_agent_hangs_is_not_the_node(mgr):
 
     assert len([c for c in mgr.calls if c[1] == 'network-get-interfaces']) == 38
     assert all(mgr._ip_cache[('pve1', 100 + i)] == ['10.0.0.5'] for i in range(2, 40))
+
+
+def test_a_guest_that_answered_keeps_its_answer_while_another_node_goes_quiet(mgr):
+    """A real call yields to the hub, so the guests of the sweep run side by side: the calls of
+    the hung node that get no answer meanwhile say nothing about a guest of pve1 that got its
+    answers. Its addresses are taken and its disk is asked."""
+    real_get = _Session.get
+
+    def get(self, url, params=None, timeout=None):
+        if '/nodes/pve1/' in url:
+            gevent.sleep(0.005)
+        return real_get(self, url, params, timeout)
+    mgr._create_session = lambda: type('S', (_Session,), {'get': get})(mgr)
+
+    mgr.refresh_ip_cache()
+
+    healthy = [c for c in mgr.calls if c[0] == 'pve1']
+    assert len([c for c in healthy if c[1] == 'get-fsinfo']) == 60, healthy
+    missing = [100 + i for i in range(0, 120, 2) if mgr._ip_cache.get(('pve1', 100 + i)) != ['10.0.0.5']]
+    assert not missing, missing
