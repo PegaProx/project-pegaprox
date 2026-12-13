@@ -413,6 +413,8 @@ RestartSec=5
 
 # Allow binding to privileged ports (443, 80)
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+# The virtual IP of an HA group adds CAP_NET_ADMIN and CAP_NET_RAW through the drop-in
+# pegaprox.service.d/60-virtual-ip.conf, which a redeploy leaves alone (docs/ha-virtual-ip.md)
 
 # Minimal security
 PrivateTmp=true

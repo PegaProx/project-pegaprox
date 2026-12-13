@@ -62,6 +62,8 @@ ADMIN_ROUTES = [
     # what an admin sets per member (tests/test_ha_member_settings.py)
     ('put', f'/api/ha/members/{B_ID}/site', {'site': 'dc1'}),
     ('put', f'/api/ha/members/{B_ID}/vote', {'voter': False, 'user_password': ADMIN_PW}),
+    # the group's virtual IP (tests/test_ha_vip_api.py)
+    ('put', '/api/ha/vip', {'enabled': True, 'v4': '192.0.2.100', 'user_password': ADMIN_PW}),
 ]
 PEER_ROUTES = [
     ('POST', '/api/ha/peer/pair'),
@@ -384,6 +386,7 @@ def test_an_admin_reaches_every_route(ha_env, seed):
         f'/api/ha/members/{B_ID}/agent-vmid': 409,  # not the leader of a group
         f'/api/ha/members/{B_ID}/site': 409,        # not the leader of a group
         f'/api/ha/members/{B_ID}/vote': 409,        # not the leader of a group
+        '/api/ha/vip': 409,                         # not the leader of a group
     }
     for method, path, body in ADMIN_ROUTES:
         r = _send(c, method, path, body)
@@ -425,6 +428,9 @@ def test_peer_routes_want_the_peer_header(ha_env):
     # and nothing else (the wall clock moved on between the two reads)
     said, lease = r.get_json(), ha.peer_lease_status()
     assert abs(said.pop('wall') - lease.pop('wall')) < 5
+    # and whether it could hold the group's virtual IP (tests/test_ha_vip_api.py)
+    vip = said.pop('vip')
+    assert vip['v'] == 1 and vip['state'] == 'off'
     assert said == dict({'instance_id': A_ID, 'role': 'active', 'epoch': 2, 'group': 1,
                          'serving': False}, **lease)
     assert said['mode'] == 'manual'

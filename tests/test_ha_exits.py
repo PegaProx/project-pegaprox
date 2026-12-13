@@ -443,7 +443,7 @@ EXITS = {
     ('pegaprox/utils/vnc_tunnel.py', '_echo_server', 'socket'): (1, 'console'),
     ('pegaprox/utils/vnc_tunnel.py', '_ssh_server', 'socket'): (1, 'console'),
     # this host
-    ('pegaprox/api/settings.py', '_detect_install_method', 'subprocess'): (1, 'local'),
+    ('pegaprox/utils/install_kind.py', 'detect', 'subprocess'): (1, 'local'),
     ('pegaprox/api/settings.py', 'perform_pegaprox_update', 'subprocess'): (7, 'local'),
     # systemctl for the update, the rollback and the restart button
     ('pegaprox/api/settings.py', '_restart_through_systemd', 'subprocess'): (3, 'local'),
@@ -501,6 +501,11 @@ EXITS = {
     # the QNetd helper on a Unix socket of this host: the root socket unit of the local kind
     # (/run/pegaprox-qnetd/local.sock) or the sidecar's volume. No cluster, no node
     ('pegaprox/core/qnetd.py', '_UnixHelper.call', 'socket'): (1, 'local'),
+    # the group's virtual IP: its probes and announcements on a link of this host, about the
+    # host's own address (ha_vip decides by the lease). Its netlink socket, made from the
+    # socket class as it was before gevent, is no exit the scan sees: it only changes an
+    # address of this host
+    ('pegaprox/core/ha_vip_net.py', '_frame_socket', 'socket'): (1, 'local'),
     # one command with a deadline, on the clients of NodeShell (the manager's _ssh_connect)
     # and SshTransport (secure_ssh_client): both guard_client'ed, every exec asks
     ('pegaprox/core/nodejobs.py', 'exec_bounded', 'ssh-exec'): (1, 'client'),
@@ -551,13 +556,14 @@ def test_the_inventory_counts_what_the_report_says():
     # three pvesm allocs of the legs onto Proxmox in one helper, with the test, map and unmap
     # of an RBD target image in three more, and the reboot of a node update in a helper of its
     # own that the OCFS2 kernel check reboots through as well, the socket with a connect
-    # timeout the keyboard-interactive way of xhm._connect_ssh dials for its Transport, and
-    # the probe of whether a cluster's hosts answer at all that Site Recovery asks before it
-    # calls a site away: 253 calls out of this process, 161 (function, kind) pairs in 146
-    # functions; 44 of them guarded at the exit and 88 execs on a client from a guarded
-    # factory. No route relies on the write gate alone any more
-    assert sum(n for n, _v in EXITS.values()) == 253 and len(EXITS) == 161
-    assert len({(f, q) for f, q, _k in EXITS}) == 146
+    # timeout the keyboard-interactive way of xhm._connect_ssh dials for its Transport, the frames
+    # of the group's virtual IP on a link of this host, and the probe of whether a cluster's hosts
+    # answer at all that Site Recovery asks before it calls a site away: 254 calls out of this
+    # process, 162 (function, kind) pairs in 147 functions; 44 of them guarded at the
+    # exit and 88 execs on a client from a guarded factory. No route relies on the write gate
+    # alone any more
+    assert sum(n for n, _v in EXITS.values()) == 254 and len(EXITS) == 162
+    assert len({(f, q) for f, q, _k in EXITS}) == 147
     assert by['guard'] == 44 and by['client'] == 88
 
 
@@ -794,8 +800,9 @@ AUTOMATIONS = {
     # bytes of a console that is open already
     ('pegaprox/api/vms.py', '_vnc_relay'): (2, 'console'),
     ('pegaprox/api/vms.py', '_terminal_relay'): (2, 'console'),
-    # the stop of the main server and of each legacy console port, the same app's listeners
-    ('pegaprox/app.py', '_start_gevent_server.signal_handler'): (2, 'local'),
+    # the stop of the main server and of each legacy console port, the same app's listeners,
+    # and the log and audit lines of the virtual IP the handler gave up first
+    ('pegaprox/app.py', '_start_gevent_server.signal_handler'): (3, 'local'),
     # one thread (a greenlet under gevent) per client of the extra HTTP redirect port
     ('pegaprox/app.py', '_start_http_redirect'): (1, 'local'),
     ('pegaprox/core/ha.py', 'pull_soon'): (1, 'peer'),
@@ -820,6 +827,9 @@ AUTOMATIONS = {
     ('pegaprox/core/ha_transport.py', '_watch_start'): (1, 'local'),
     # the lease loop, the etag tick and when_active (the deferred boot gates)
     ('pegaprox/core/ha.py', '_lease_spawn'): (1, 'lease'),
+    # the group's virtual IP: its tick, its probes and, in manual mode, a look at the group
+    # (watch_once). It changes an address of this host by the lease and nothing of a cluster
+    ('pegaprox/core/ha_vip.py', '_spawn'): (1, 'lease'),
     ('pegaprox/api/vms.py', 'cross_cluster_migrate_api'): (1, 'job'),
     ('pegaprox/api/vmware.py', 'start_vmware_migration'): (1, 'job'),
     # a guest of an ESXi bulk run, started as the single route starts one
