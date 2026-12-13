@@ -1368,20 +1368,22 @@ def _release_family(rt, fam, why):
     """Delete the address of one family from the runtime (the tick), then say so. Only
     ours is deleted: one that something on this host put in its place stays. One whose
     delete failed stays in the note, so it reads as left over (drop_stale, _drop_left_over)
-    and not as another's; its lifetime ends it anyway, nothing renews it."""
+    and not as another's; its lifetime ends it anyway, nothing renews it. A host that cannot
+    be read gets no delete on a guess (what is there may be its own address, put in place of
+    ours, which no lifetime would bring back): the note keeps it for the next ticks, which
+    delete it only while it reads as ours."""
     core = rt.cores[fam]
     h = core.held
     if h is None:
         return
-    failed, ours, replaced = None, True, False
+    failed, unread, ours, replaced = None, None, True, False
     with _locked(rt):
         try:
             there = [rec for rec in rt.net.addresses() if rec.get('addr') == h['addr']]
             ours = any(_owned(rec, h) for rec in there)
             replaced = not ours and any(rec.get('index') == h['ifindex'] for rec in there)
-        except Exception:
-            # not known: the delete as ever, a release never waits for a look
-            ours = True
+        except Exception as e:
+            ours, unread = False, e
         if ours:
             try:
                 rt.net.delete(h['ifindex'], h['addr'])
@@ -1389,7 +1391,7 @@ def _release_family(rt, fam, why):
                 failed = e
                 core.error = f"{h['addr']} could not be removed: {e}"[:300]
         core.released_now(ha.ha_clock(), why)
-    if failed is None:
+    if failed is None and unread is None:
         try:
             _note_set(fam, None, h['addr'])
         except Exception as e:
@@ -1401,6 +1403,9 @@ def _release_family(rt, fam, why):
     text = f"gave up the virtual IP {h['addr']} on {h['ifname']}: {why}"
     if failed is not None:
         text += f" - it could not be removed ({failed}), its kernel lifetime ends it"
+    elif unread is not None:
+        text += (f" - the host could not be read ({unread}), it is removed once it reads as ours, "
+                 f"its kernel lifetime ends it otherwise")
     elif replaced:
         text += ' - something else on this host had put its own in its place, left alone'
     logging.warning(f"[HA] {text}")

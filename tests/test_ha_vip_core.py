@@ -1731,6 +1731,44 @@ def test_an_address_switched_off_whose_delete_failed_goes_at_the_next_tick(manua
     assert ha_vip._note_entries() == []
 
 
+def _unreadable_once(box, monkeypatch):
+    real = box.host.addresses
+    left = [1]
+
+    def addresses():
+        if left[0] > 0:
+            left[0] -= 1
+            raise net.NetError(errno.ENOBUFS, 'No buffer space available')
+        return real()
+    monkeypatch.setattr(box.host, 'addresses', addresses)
+
+
+@pytest.mark.parametrize('swapped', [True, False])
+def test_a_switch_off_that_cannot_read_the_host_deletes_nothing_on_a_guess(manual, monkeypatch, swapped):
+    """Switched off while the host cannot be read: what is there may be the host's own address,
+    put in place of ours, which no lifetime brings back after a delete. Nothing goes then; the
+    note keeps it, and the next tick that reads the host takes ours away and leaves the host's."""
+    box = manual
+    _claimed(box)
+    if swapped:
+        _swap_in_static(box, VIP4, 32)
+    _unreadable_once(box, monkeypatch)
+    calls = len(box.host.calls)
+    box.write(dict(CFG, enabled=False))
+    ha_vip.drop_unwanted()
+    assert not _touched(box, calls, VIP4, ('delete',))
+    assert box.core().held is None
+    assert [e['addr'] for e in ha_vip._note_entries()] == [VIP4]
+    said = [t for a, t in box.audits if a == 'ha.vip_released']
+    assert said and 'could not be read' in said[-1], said
+    box.tick()
+    if swapped:
+        assert not _touched(box, calls, VIP4, ('delete',)) and (VIP4, 32) in box.host.static
+    else:
+        assert _touched(box, calls, VIP4, ('delete',)) and not box.held()
+    assert ha_vip._note_entries() == []
+
+
 def test_the_old_address_whose_delete_failed_goes_once_the_new_one_is_held(manual, monkeypatch):
     """The address changed and the delete of the old one failed twice, so the new one is
     claimed meanwhile: its note keeps the old one, and the next try takes that away."""
