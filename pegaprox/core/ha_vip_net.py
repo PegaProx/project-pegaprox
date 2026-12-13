@@ -381,15 +381,19 @@ def gateways(routes_):
 def default_gateways():
     """The default gateways of this host, IPv4 and IPv6: an address no virtual IP may be.
     Only the default routes are parsed (dst_len 0, the second byte of struct rtmsg): a
-    host with a large table does not build a network for every route of it."""
+    host with a large table does not build a network for every route of it. A dump that
+    fails raises: gateways that could not be read are no host without one. A family the
+    kernel does not have has none."""
     out = []
     for fam in FAMILIES:
+        msg = route_dump_msg(FAMILIES[fam], seq=next(_seq))
         try:
-            msg = route_dump_msg(FAMILIES[fam], seq=next(_seq))
-            out += gateways([parse_route(p) for kind, p in talk(msg)
-                             if kind == RTM_NEWROUTE and len(p) > 1 and p[1] == 0])
-        except NetError:
-            pass
+            got = talk(msg)
+        except NetError as e:
+            if e.errno == errno.EAFNOSUPPORT:
+                continue
+            raise
+        out += gateways([parse_route(p) for kind, p in got if kind == RTM_NEWROUTE and len(p) > 1 and p[1] == 0])
     return out
 
 

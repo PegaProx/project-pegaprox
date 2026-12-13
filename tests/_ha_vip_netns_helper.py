@@ -86,7 +86,7 @@ def member(home, spec_json):
     said = {'t0': t0, 'announced': [], 'states': [], 'audit': [], 'looks': 0}
     ha_vip.NOTE_FILE = os.path.join(home, 'ha_vip.json')
     ha_vip.NET_FACTORY = lambda instance: _Counting(ha_vip_net, said)
-    ha_vip._install = lambda: ('source', False)
+    ha_vip._install_kind = lambda: ('source', False)
     ha_vip._audit = lambda action, text: said['audit'].append([round(clock() - t0, 2), action, text])
 
     def looked(timeout=10):

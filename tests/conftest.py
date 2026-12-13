@@ -280,7 +280,7 @@ def _ha_state_out_of_the_checkout(tmp_path, monkeypatch, request):
     monkeypatch.setattr(ha_vip, 'DROP_IN', str(ha_dir / 'no-drop-in.conf'))
     monkeypatch.setattr(ha_vip, 'start', lambda: False)
     monkeypatch.setattr(ha_vip, '_spawn', lambda fn, name: fn())
-    monkeypatch.setattr(ha_vip, '_install', lambda: ('source', False))
+    monkeypatch.setattr(ha_vip, '_install_kind', lambda: ('source', False))
     monkeypatch.setattr(ha_vip, 'cert_names', lambda: None)
     monkeypatch.setattr(ha_vip, '_resolve_host', lambda name: None)
     ha.reset_for_tests()

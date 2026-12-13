@@ -16,7 +16,7 @@ VIP6 = '2001:db8::100'
 STATUS_KEYS = {'supported', 'config', 'guarantee', 'state', 'text', 'families', 'holder', 'members', 'findings',
                'manual_note', 'privileges', 'interfaces', 'alerts', 'candidates', 'nets'}
 PEER_KEYS = {'v', 'supported', 'state', 'families', 'privileges', 'install', 'lxc', 'drop_in', 'port', 'listens',
-             'cert_names', 'nets', 'vips', 'gateways', 'observed', 'observed_at'}
+             'cert_names', 'nets', 'vips', 'gateways', 'gateways_ok', 'observed', 'observed_at', 'observed_addr'}
 
 
 def _group(man, seed, standbys='b'):

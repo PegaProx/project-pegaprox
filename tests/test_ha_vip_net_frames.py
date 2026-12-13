@@ -6,6 +6,7 @@ must keep producing them. tests/test_ha_vip_netns.py sends them on a real link.
 MK Dec 2026 (#625)
 """
 import errno
+import itertools
 import socket
 import struct
 
@@ -255,12 +256,15 @@ def test_a_dump_that_ends_with_an_error_is_one():
     assert net.parse(net.nlmsg(net.NLMSG_DONE, net.NLM_F_MULTI, b'')) == ([], True)
 
 
-def test_an_interrupted_dump_is_read_again_with_a_new_sequence():
+def test_an_interrupted_dump_is_read_again_with_a_new_sequence(monkeypatch):
+    # the retry takes the next number of the module's counter, which starts wherever the
+    # clock stood at the import: pinned here, so it can never be the 7 of the request
+    monkeypatch.setattr(net, '_seq', itertools.count(8))
     sock = _Netlink([_dump_answer(True), _dump_answer(False)])
     got = net.talk(net.dump_msg(net.RTM_GETADDR, seq=7), sock=sock)
     assert len(got) == 1 and len(sock.sent) == 2
     seqs = [struct.unpack_from('=I', m, 8)[0] for m in sock.sent]
-    assert seqs[0] == 7 and seqs[1] != 7
+    assert seqs == [7, 8]
     assert sock.sent[0][12:] == sock.sent[1][12:] and sock.sent[0][:8] == sock.sent[1][:8]
 
 
@@ -384,6 +388,28 @@ def test_the_default_gateways_parse_the_default_routes_only(monkeypatch):
     monkeypatch.setattr(net, 'parse_route', lambda p: parsed.append(p) or real(p))
     assert net.default_gateways() == ['192.0.2.254']
     assert len(parsed) == 1
+
+
+def test_default_gateways_that_cannot_be_read_are_no_host_without_one(monkeypatch):
+    """A route dump that fails (interrupted on every try, an error at its end) raises: an
+    empty list would read as a host that routes by no gateway. A family the kernel does
+    not have has none."""
+    gw = [(net.RTM_NEWROUTE, _route_msg(254, '', 0, oif=2, gw='192.0.2.254'))]
+
+    def failing(family, errno_):
+        def talk(msg, sock=None):
+            if struct.unpack_from('=B', msg, 16)[0] == family:
+                raise net.NetError(errno_, 'refused')
+            return gw if family != socket.AF_INET else []
+        return talk
+    monkeypatch.setattr(net, 'talk', failing(socket.AF_INET, errno.EINTR))
+    with pytest.raises(net.NetError):
+        net.default_gateways()
+    monkeypatch.setattr(net, 'talk', failing(socket.AF_INET6, errno.EBUSY))
+    with pytest.raises(net.NetError):
+        net.default_gateways()
+    monkeypatch.setattr(net, 'talk', failing(socket.AF_INET6, errno.EAFNOSUPPORT))
+    assert net.default_gateways() == ['192.0.2.254']
 
 
 class _Prctl:
