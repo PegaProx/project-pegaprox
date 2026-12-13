@@ -1572,8 +1572,9 @@ def set_vip():
     points at it, for the certificate check), announce_s (10 to 600, how often the holder
     announces it again), interfaces ({instance id: name, '' for the one in a subnet with
     the address}), accept (the codes of the warnings to go ahead with), dry_run (every
-    check, the live probe of this instance included, and nothing saved). Every key is
-    optional; one left out keeps what the group holds.
+    check, the live probe of this instance included, and nothing saved), seen ({config,
+    interfaces} of the status a form was opened on: 409 HA_VIP_CHANGED when a save came in
+    since). Every key is optional; one left out keeps what the group holds.
 
     200 {success, changed, vip (the status block), findings}; 400 for a malformed value
     (VIP_BAD_REQUEST, VIP_BAD_ADDRESS, VIP_BAD_IFACE, VIP_BAD_INTERVAL, VIP_BAD_HOSTNAME),
@@ -1583,7 +1584,7 @@ def set_vip():
     blocks (VIP_IS_MEMBER, VIP_IN_USE, VIP_NOWHERE), 409 HA_VIP_CONFIRM when a warning is
     not in accept (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER,
     VIP_ARP_FLUX, VIP_NOT_PROBED); 409 HA_VIP_CHANGED when another save came in while
-    this one was checked (nothing changed, check again); 500 when the state could not
+    this one was checked, or since the status in seen (nothing changed, check again); 500 when the state could not
     be written (nothing changed)."""
     denied = _refuse_confined_admin()
     if denied:
@@ -1610,6 +1611,10 @@ def set_vip():
     before_ifaces = ha_vip.proposed({}, st)[1]
     accept = data.get('accept') if isinstance(data.get('accept'), list) else []
     accept = {c for c in accept if isinstance(c, str)}
+    # MK Dec 2026 - a form sends what it was opened on: a save another admin made since then
+    # is not overwritten with the values the form still shows
+    if not dry and isinstance(data.get('seen'), dict) and not ha_vip.seen_is_current(data['seen'], st):
+        return jsonify({'code': 'HA_VIP_CHANGED', 'error': ha.VIP_CHANGED_ERROR}), 409
     if not dry:
         denied = _refuse_without_reauth('changing the virtual IP')
         if denied:

@@ -2300,6 +2300,22 @@ def names_vip(url, st=None):
     return bool(host) and host in {cfg['v4'], cfg['v6'], cfg['hostname']} - {''}
 
 
+def seen_is_current(seen, st):
+    """Whether `seen` ({config, interfaces} as the status block showed them when a form was
+    opened) is still what the group holds: the same config, its time stamp aside (it has
+    whole seconds), and the same interface for every member. A member paired since has its
+    automatic ''."""
+    def bare(cfg):
+        return {k: v for k, v in cfg.items() if k != 'changed_at'} if isinstance(cfg, dict) else None
+    if bare(seen.get('config')) != bare(config(st)):
+        return False
+    shown = seen.get('interfaces') if isinstance(seen.get('interfaces'), dict) else {}
+    now = {st['instance_id']: clean_iface(st.get('vip_iface')) or ''}
+    for mid, rec in (st.get('members') or {}).items():
+        now[mid] = clean_iface(rec.get('vip_iface')) or ''
+    return all((shown.get(mid) or '') == iface for mid, iface in now.items())
+
+
 def drop_unwanted():
     """Right after the leader saved a new config: what this instance holds and no longer
     should (switched off, removed, another address) goes now; a new address comes through

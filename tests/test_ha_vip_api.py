@@ -544,6 +544,37 @@ def test_a_save_that_came_in_meanwhile_is_not_overwritten(man, seed, monkeypatch
     assert not [a for a in _audit('ha.vip_changed') if 'announced every 30 s' in a['details']]
 
 
+def test_a_save_from_a_form_opened_before_another_save_is_refused(man, seed):
+    """A form sends the status it was opened on (seen). Another admin's save since then, in
+    the same second as well, is not overwritten with the values the form still shows."""
+    _group(man, seed)
+    assert _put(man, {'enabled': True, 'v4': VIP}).status_code == 200
+
+    def opened():
+        with man.g.at('a'):
+            block = ha_vip.status_block()
+        return {'config': block['config'], 'interfaces': block['interfaces']}
+    seen = opened()
+    assert _put(man, {'announce_s': 30}).status_code == 200          # the other admin
+    r = _put(man, {'enabled': True, 'v4': VIP, 'announce_s': 60, 'seen': seen})
+    assert r.status_code == 409 and r.get_json()['code'] == 'HA_VIP_CHANGED', r.data
+    assert man.g.file('a')['vip']['announce_s'] == 30
+    # an interface set since counts the same
+    seen = opened()
+    with man.g.at('a'):
+        assert ha.set_vip(ha_vip.config(), {ha.instance_id(): 'eth1'})
+    r = _put(man, {'announce_s': 90, 'seen': seen})
+    assert r.status_code == 409 and r.get_json()['code'] == 'HA_VIP_CHANGED', r.data
+    with man.g.at('a'):
+        assert ha.set_vip(ha_vip.config(), {ha.instance_id(): ''})
+    # opened again, the same save goes through; a check (dry run) never asks
+    r = _put(man, {'announce_s': 90, 'seen': opened()})
+    assert r.status_code == 200, r.data
+    assert man.g.file('a')['vip']['announce_s'] == 90
+    r = _put(man, {'announce_s': 120, 'dry_run': True, 'seen': seen}, password=False)
+    assert r.status_code == 200 and r.get_json()['dry_run'] is True, r.data
+
+
 def test_counterproof_without_the_base_the_earlier_save_is_lost(man, seed, monkeypatch):
     _group(man, seed)
     assert _put(man, {'enabled': True, 'v4': VIP}).status_code == 200
