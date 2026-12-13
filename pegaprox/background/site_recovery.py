@@ -845,7 +845,9 @@ def failback_refusal(vm):
 def _lease_held(cluster_id):
     try:
         from pegaprox.core import federation as _fed
-        return not _fed.enabled() or _fed.worker_takes_writes_for(cluster_id)
+        if not _fed.enabled():
+            return True
+        return _fed.worker_takes_writes_for(cluster_id)
     except Exception:
         return False
 

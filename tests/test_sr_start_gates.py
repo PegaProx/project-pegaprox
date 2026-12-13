@@ -92,7 +92,8 @@ def _ha_self(site):
         id=site.id, host=site.host, api_port=site.api_port, logger=site.logger,
         _ha_refuse=lambda action, details, node=None: refused.append((action, details)),
         get_vm_resources=site.get_vm_resources, _create_session=site._create_session,
-        _ha_hold_if_back=lambda rec: None, ha_interrupted_recoveries=lambda: [])
+        _ha_hold_if_back=lambda rec: None, ha_interrupted_recoveries=lambda: [],
+        _ha_follow_start=lambda *a, **k: None)
     return me, refused
 
 
