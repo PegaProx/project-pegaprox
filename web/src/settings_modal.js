@@ -11889,6 +11889,9 @@
             const loadSeq = useRef(0);
             // likewise a copy: an answer to a request sent before it was dismissed still lists it
             const copiesSeq = useRef(0);
+            // LW Dec 2026 - the newest status shown: a poll that left before a save and comes
+            // back after the load the save made does not put the old state back
+            const shownSeq = useRef(0);
             const load = async () => {
                 const seq = ++loadSeq.current;
                 try {
@@ -11898,6 +11901,8 @@
                         return;
                     }
                     const data = await r.json();
+                    if (seq < shownSeq.current) return;
+                    shownSeq.current = seq;
                     // a code the server no longer reports open was spent (a member that was
                     // already listed re-paired with it, the count stays) or replaced from another
                     // tab. An expired one stays, the box says so itself.
@@ -14376,8 +14381,12 @@
             } else if (kind === 'leave') {
                 text = t('haVipLeaveLine').replace('{addr}', () => addrs);
             } else {
+                // LW Dec 2026 - the wait the server's vote keeps (by the longest lease still in its
+                // config chain, longer than lease_s for a while after it was cut); worked out only
+                // where the status does not say
                 const lease = Number.isInteger(auto?.lease_s) ? auto.lease_s : 20;
-                const take = Math.round(1.1 * (lease + 2) + Math.max(2, 0.05 * lease) + 5);
+                const take = Number.isFinite(auto?.take_s) ? Math.round(auto.take_s)
+                    : Math.round(1.1 * (lease + 2) + Math.max(2, 0.05 * lease) + 5);
                 text = t('haVipMakeLeaderLine').replace('{s}', () => String(take));
             }
             return (
@@ -14481,6 +14490,18 @@
                     res = await haGroupSend(getAuthHeaders, 'PUT', 'vip', payload, t('pgHaActionFailed'));
                 } finally {
                     setBusy('');
+                }
+                // LW Dec 2026 - a save the server took while the draft was edited or closed is still
+                // said and loaded; a newer draft stays open, on top of the config this save made
+                if (asked !== draft.current && !dry && res.ok) {
+                    addToast?.(t(res.data.changed === false ? 'haVipUnchanged' : 'haVipSaved'), 'success');
+                    const now = res.data.vip && typeof res.data.vip === 'object' ? res.data.vip : null;
+                    if (seen.current && now) {
+                        seen.current = { config: now.config && typeof now.config === 'object' ? now.config : null,
+                            interfaces: { ...(now.interfaces && typeof now.interfaces === 'object' ? now.interfaces : {}) } };
+                    }
+                    load();
+                    return;
                 }
                 // edited or closed meanwhile: this answer is about a draft that is gone
                 if (asked !== draft.current) return;
