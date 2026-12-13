@@ -484,9 +484,149 @@ def test_runtime_a_save_another_one_overtook_says_so_and_reloads(open_vip):
     assert 'changed meanwhile' in refused.inner_text()
     deadline = time.time() + 3
     while app.server.calls.count(('GET', '/api/ha/status')) == loads and time.time() < deadline:
-        time.sleep(0.05)
+        # the route handler of the fake runs only while Playwright is called
+        page.wait_for_timeout(50)
     assert app.server.calls.count(('GET', '/api/ha/status')) > loads
     assert not app.errors, app.errors
+
+
+class _SlowSaveServer(_VipServer):
+    """A save the test holds until it lets it go, then answered as it stands; and a save whose seen
+    is not the config held any more is refused first, as pegaprox/api/ha.py does."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.hold_save, self.saves = False, []
+
+    def handle(self, route):
+        req = route.request
+        path = re.sub(r'^https?://[^/]+', '', req.url).split('?')[0]
+        if self.hold_save and req.method == 'PUT' and path == '/api/ha/vip':
+            self.hold_save = False
+            self.saves.append(route)
+            return None
+        return super().handle(route)
+
+    def let_go(self):
+        held, self.saves = self.saves, []
+        for route in held:
+            super().handle(route)
+
+    def vip_route(self, body):
+        def bare(cfg):
+            return {k: v for k, v in cfg.items() if k != 'changed_at'} if isinstance(cfg, dict) else None
+        seen = body.get('seen')
+        if body.get('dry_run') is not True and isinstance(seen, dict) \
+                and bare(seen.get('config')) != bare(self.vip.get('config')):
+            return 409, {'code': 'HA_VIP_CHANGED', 'error': 'The virtual IP was changed meanwhile - check it again'}
+        return super().vip_route(body)
+
+
+@pytest.mark.parametrize('meanwhile', ['edit', 'cancel'])
+def test_runtime_a_save_the_server_took_is_said_whatever_was_done_meanwhile(browser, meanwhile):
+    """The admin edits the form, or closes it, while Save is out, and the server takes the save: the
+    card says it was saved and reads the status again. An edited draft stays open, and its own Save
+    goes out on the config that save made, not refused as overtaken by it."""
+    server = _SlowSaveServer(role='active', members=[_member('b')], vip=_vip(config=False, holder=None, rows=[_row('b')]))
+    app = _App(browser, server)
+    try:
+        page = app.page
+        card = _open_ha(app, 'active').locator('[data-ha-vip]')
+        card.locator('[data-ha-vip-edit]').click()
+        form = card.locator('[data-ha-vip-form]')
+        page.fill('#pgha-vip-v4', VIP)
+        page.fill('#pgha-vip-password', PASSWORD)
+        server.hold_save = True
+        form.locator('[data-ha-vip-save]').click()
+        deadline = time.time() + 3
+        while not server.saves and time.time() < deadline:
+            page.wait_for_timeout(50)
+        assert server.saves, 'the save did not go out'
+        if meanwhile == 'edit':
+            page.fill('#pgha-vip-host', 'pegaprox.example.com')
+        else:
+            form.get_by_role('button', name='Cancel').click()
+            form.wait_for(state='detached', timeout=3000)
+        loads = server.calls.count(('GET', '/api/ha/status'))
+        server.let_go()
+        assert _wait_for_toast(page, 'Virtual IP saved'), 'a save the server took was not said'
+        deadline = time.time() + 3
+        while server.calls.count(('GET', '/api/ha/status')) == loads and time.time() < deadline:
+            page.wait_for_timeout(50)
+        assert server.calls.count(('GET', '/api/ha/status')) > loads, 'the card did not read the status again'
+        assert server.vip['config']['v4'] == VIP
+        if meanwhile == 'edit':
+            assert form.count() == 1 and page.input_value('#pgha-vip-host') == 'pegaprox.example.com'
+            form.locator('[data-ha-vip-save]').click()
+            refused = card.locator('[data-ha-vip-refused]')
+            deadline = time.time() + 3
+            while form.count() and not refused.count() and time.time() < deadline:
+                page.wait_for_timeout(50)
+            assert refused.count() == 0, (f"refused as {refused.get_attribute('data-ha-vip-refused')}, "
+                                          f"sent on {server.bodies['/api/ha/vip'][-1].get('seen')}")
+            assert form.count() == 0 and server.vip['config']['hostname'] == 'pegaprox.example.com'
+        else:
+            assert form.count() == 0
+        assert not app.errors, app.errors
+    finally:
+        app.ctx.close()
+
+
+def test_runtime_a_poll_that_left_before_a_save_does_not_put_the_old_state_back(browser):
+    """The ten-second poll leaves before Save and comes back after the status the save had the card
+    read: the card keeps the newer state."""
+    server = _VipServer(role='active', members=[_member('b')], vip=_vip(rows=[_row('b')]))
+    app = _App(browser, server, clock=True)
+    try:
+        page = app.page
+        card = _open_ha(app, 'active').locator('[data-ha-vip]')
+        card.wait_for(timeout=5000)
+        assert card.get_attribute('data-ha-vip') == 'held'
+        server.hold_status = True
+        page.clock.run_for(10500)
+        deadline = time.time() + 3
+        while not server.held and time.time() < deadline:
+            page.wait_for_timeout(50)
+        assert server.held, 'the poll did not go out'
+        server.hold_status = False
+        card.locator('[data-ha-vip-edit]').click()
+        page.fill('#pgha-vip-v4', '192.0.2.101')
+        page.fill('#pgha-vip-password', PASSWORD)
+        card.locator('[data-ha-vip-save]').click()
+        assert _wait_for_toast(page, 'Virtual IP saved')
+        page.locator('[data-ha-vip="probing"]').wait_for(timeout=3000)
+        # the poll's answer, as the server stood before the save
+        server.release()
+        page.wait_for_timeout(800)
+        assert card.get_attribute('data-ha-vip') == 'probing', 'the poll from before the save put the old state back'
+        assert '192.0.2.101' in card.inner_text()
+        assert not app.errors, app.errors
+    finally:
+        app.ctx.close()
+
+
+@pytest.mark.parametrize('take_s,says', [(145, 'about 145 s'), (None, 'about 31 s')])
+def test_runtime_make_leader_names_the_takeover_wait_the_server_keeps(browser, take_s, says):
+    """A lease cut from 120 s to 20 s: the vote waits by the 120 s still in the config chain, and the
+    status says so in take_s. A status without it has the wait worked out from lease_s."""
+    from test_ha_lead_ui import _LeadServer, _member_auto, _split, _standby_members
+
+    class _LeadVipServer(_VipServer, _LeadServer):
+        pass
+    auto = _member_auto(make_leader={'phrase': 'LEADER', 'self': True}, lease_s=20)
+    if take_s is not None:
+        auto['take_s'] = take_s
+    app = _App(browser, _LeadVipServer(role='standby', members=_standby_members(), split=_split(), auto=auto,
+                                       vip=_vip(state='standby', guarantee='lease', holder=B, rows=[_row('b')])))
+    try:
+        panel = _open_ha(app, 'standby')
+        panel.locator('[data-ha-lead="self"]').get_by_role('button', name='Make this instance leader').click()
+        line = panel.locator('[data-ha-vip-line="make_leader"]')
+        line.wait_for(timeout=3000)
+        assert says in line.inner_text(), line.inner_text()
+        assert not app.errors, app.errors
+    finally:
+        app.ctx.close()
 
 
 def test_runtime_a_wrong_password_stays_at_its_field(open_vip):

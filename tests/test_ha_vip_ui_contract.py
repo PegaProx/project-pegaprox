@@ -31,9 +31,18 @@ def CHECK(member):
             'interfaces': {IDS['a']: '', member: 'ens18'}, 'dry_run': True}
 
 
-def SAVE(member, pw, accept=()):
-    return {'enabled': True, 'v4': VIP, 'v6': '', 'hostname': 'pegaprox.example.com', 'announce_s': 60,
+def SAVE(member, pw, accept=(), seen=None):
+    body = {'enabled': True, 'v4': VIP, 'v6': '', 'hostname': 'pegaprox.example.com', 'announce_s': 60,
             'interfaces': {IDS['a']: '', member: 'ens18'}, 'accept': list(accept), 'user_password': pw}
+    if seen is not None:
+        body['seen'] = seen
+    return body
+
+
+def _seen(vip):
+    """seen as the card takes it from a status block: when the form opens, and from the answer of
+    a save that came back after the form was edited."""
+    return {'config': vip['config'], 'interfaces': dict(vip['interfaces'])}
 
 
 def _status(man, n):
@@ -47,7 +56,8 @@ def test_the_ui_test_pins_these_bodies():
     ui = _read('tests', 'test_ha_vip_ui.py')
     assert ("{'enabled': True, 'v4': VIP, 'v6': '', 'hostname': 'pegaprox.example.com', 'announce_s': 60,\n"
             "                        'interfaces': {OWN: '', B: 'ens19', C: ''}, 'dry_run': True}") in ui
-    assert "'accept': ['VIP_NOT_EVERYWHERE'],\n                        'user_password': PASSWORD}" in ui
+    assert "'accept': ['VIP_NOT_EVERYWHERE'],\n                        'user_password': PASSWORD,\n" in ui
+    assert "'seen': {'config': None, 'interfaces': {OWN: '', B: '', C: ''}}}" in ui
 
 
 def test_the_bodies_pass_the_route(man, seed):
@@ -60,9 +70,16 @@ def test_the_bodies_pass_the_route(man, seed):
     assert r.status_code == 200 and r.get_json()['dry_run'] is True, r.data
     _fresh_windows(ha_api)
     with man.g.at('a'):
-        r = man.admin.put('/api/ha/vip', json=SAVE(IDS['b'], ADMIN_PW))
+        r = man.admin.put('/api/ha/vip', json=SAVE(IDS['b'], ADMIN_PW, seen=_seen(_status(man, 'a'))))
     assert r.status_code == 200, r.data
     assert man.g.file('a')['members'][IDS['b']]['vip_iface'] == 'ens18'
+    # a form edited while that save was out goes on from the status block of its answer
+    _fresh_windows(ha_api)
+    with man.g.at('a'):
+        r = man.admin.put('/api/ha/vip', json=dict(SAVE(IDS['b'], ADMIN_PW, seen=_seen(r.get_json()['vip'])),
+                                                   hostname='vip.example.com'))
+    assert r.status_code == 200, r.data
+    assert man.g.file('a')['vip']['hostname'] == 'vip.example.com'
 
 
 def test_every_key_the_card_reads_is_in_the_status(man, seed):
