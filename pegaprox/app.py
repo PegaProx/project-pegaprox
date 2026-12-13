@@ -1692,6 +1692,12 @@ def _start_managers(config, only=None):
 
 def main(debug_mode=False):
     """Main entry point - starts PegaProx server."""
+    # MK Dec 2026 - the two capabilities of the group's virtual IP come in as ambient ones
+    # (the systemd drop-in, the compose override), which every program started from here
+    # would inherit: ssh, scp, qemu-img, pip. They stay with this process and go to none of
+    # those. Before the first thread: each thread has its own set (core/ha_vip_net.py)
+    from pegaprox.core import ha_vip_net
+    ha_vip_net.hold_back_from_children()
     from pegaprox.utils.auth import (load_users, load_sessions, backfill_initialized_marker,
                                      initialization_state, INIT_UNINITIALIZED, INIT_UNKNOWN,
                                      INIT_NO_ACCOUNTS, SETUP_REOPEN_FILE)
@@ -1760,6 +1766,11 @@ def main(debug_mode=False):
     except ha.HaError as e:
         print(f"\n[FATAL] {e}\n")
         sys.exit(1)
+    # MK Dec 2026 - the group's virtual IP this config directory added before a crash or a
+    # restart is still on its interface until its lifetime ends: it goes first, before this
+    # process could act in any role (core/ha_vip.py). Only what its note lists
+    from pegaprox.core import ha_vip
+    ha_vip.boot_cleanup()
 
     if debug_mode:
         print("=" * 50)
@@ -2215,14 +2226,37 @@ def main(debug_mode=False):
     except Exception as _e:
         logging.warning(f"[ws-patch] could not make simple-websocket write whole frames: {_e}")
 
-    if ssl_context:
-        print(f"HTTPS on https://{bind_host}:{port}")
-        from pegaprox.utils.served_pair import ServedPair
-        app.run(host=bind_host, port=port, debug=False, threaded=True,
-                ssl_context=ServedPair(ssl_context[0], ssl_context[1], _tls_server_context).context)
-    else:
-        print(f"HTTP on http://{bind_host}:{port}")
-        app.run(host=bind_host, port=port, debug=False, threaded=True)
+    # the group's virtual IP here as well, on threads (core/ha_vip.py), and given up on a
+    # stop the way the gevent server does it: first, before the server goes
+    from pegaprox.core import ha_vip
+    released = []
+
+    def _stop_dev_server(signum, frame):
+        # nothing but the delete in the handler; the lines follow once the server is gone
+        released.extend(ha_vip.release_now('shutting down', audit=False))
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(0)
+
+    try:
+        signal.signal(signal.SIGINT, _stop_dev_server)
+        signal.signal(signal.SIGTERM, _stop_dev_server)
+    except ValueError:
+        # not on the main thread: what it holds ends with its kernel lifetime
+        pass
+    ha_vip.start()
+    try:
+        if ssl_context:
+            print(f"HTTPS on https://{bind_host}:{port}")
+            from pegaprox.utils.served_pair import ServedPair
+            app.run(host=bind_host, port=port, debug=False, threaded=True,
+                    ssl_context=ServedPair(ssl_context[0], ssl_context[1], _tls_server_context).context)
+        else:
+            print(f"HTTP on http://{bind_host}:{port}")
+            app.run(host=bind_host, port=port, debug=False, threaded=True)
+    finally:
+        released.extend(ha_vip.release_now('shutting down', audit=False))
+        ha_vip.say_released(released, 'shutting down')
 
 
 # MK Nov 2026 - the consoles (VNC, node shell, VM terminal) are routes of the main port.
@@ -3429,9 +3463,22 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
         # long-lived SSE or WebSocket connection cannot hold shutdown open. serve_forever()
         # returns once stop() sets the stop event, so there is no sys.exit() to make here.
         from gevent import spawn
+        # MK Dec 2026 - the group's virtual IP goes first, on the hub and without waiting for
+        # anything: the next leader may claim it the moment this one is gone. The log and
+        # audit lines follow in a greenlet of their own
+        from pegaprox.core import ha_vip
+        gone = ha_vip.release_now('shutting down', audit=False)
+        if gone:
+            spawn(ha_vip.say_released, gone, 'shutting down')
         for extra_server in legacy_servers:
             spawn(lambda srv=extra_server: srv.stop(timeout=2))
         spawn(lambda: http_server.stop(timeout=10))
+
+    # MK Dec 2026 - the group's virtual IP (core/ha_vip.py; off until an admin sets one),
+    # started before the handlers: starting it yields to the hub, and a stop() that a
+    # SIGTERM queued in that gap would be undone when serve_forever binds its listener
+    from pegaprox.core import ha_vip
+    ha_vip.start()
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)

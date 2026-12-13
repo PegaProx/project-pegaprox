@@ -555,4 +555,48 @@ neither is a handshake. A browser or node without the hybrid gets X25519 or curv
 
 ---
 
+## 8. The capabilities of the virtual IP
+
+The virtual IP of an HA group ([ha-virtual-ip.md](ha-virtual-ip.md)) needs two
+capabilities on every member that may lead: `CAP_NET_ADMIN` to put the address on an
+interface of its host and take it off again, and `CAP_NET_RAW` for the ARP and neighbour
+discovery frames that ask who holds it and announce it. A process with `CAP_NET_RAW` can
+send any frame on the host's links (ARP spoofing of other hosts on that LAN included),
+one with `CAP_NET_ADMIN` can change the host's addresses and routes. Neither unit nor
+image grants them for that reason; an admin adds them on the hosts that should hold the
+address:
+
+- apt and git (deploy.sh): the drop-in
+  `/etc/systemd/system/pegaprox.service.d/60-virtual-ip.conf` with
+  `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW`. Taking it away: delete the file,
+  `systemctl daemon-reload`, restart PegaProx.
+- Docker: `docker-compose.vip.yml` (host network, the container starts as root and
+  `setpriv` drops to the `pegaprox` user with exactly `NET_ADMIN`, `NET_RAW` and
+  `NET_BIND_SERVICE`, no new privileges). Taking it away: start without that file. The
+  container's user is root under it, so Docker runs the health check and every
+  `docker exec` as root with the two capabilities added: the override's own health
+  check drops to `pegaprox` with no capability and no new privileges before it asks
+  `/api/health` (the image's would run code from `/app`, which `pegaprox` owns, as root).
+  A shell in the container is `docker exec -u pegaprox`.
+- RPM: runs as root and has both already.
+
+Under the drop-in and the compose override both arrive as ambient capabilities, which
+every program a process starts would inherit. PegaProx takes the two out of its ambient
+set at its start, before its first thread: the process keeps them, and the programs it
+starts (ssh, sshpass, scp, ipmitool, qemu-img on an import, pip during an update) get
+neither of them, only `CAP_NET_BIND_SERVICE` as before. Its own restart in place (an
+`execv`) hands them on right before the exec. Under RPM PegaProx runs as root, and so do
+the programs it starts, as before the virtual IP: holding the two back changes nothing
+there.
+
+PegaProx checks them by trying (an address change on interface 0, which no host has, and
+opening an `AF_PACKET` socket), never by reading capability bits, so a container's own
+namespace counts as it should. It only ever changes the one address of the group, and
+only the one it added itself (`config/ha_vip.json`). A future hardening of the unit with
+`RestrictAddressFamilies=` has to keep `AF_NETLINK AF_PACKET`, and a
+`CapabilityBoundingSet=` the two capabilities, or the virtual IP stops with
+`no_privileges`.
+
+---
+
 *Maintainers: NS / MK. Last revised on the 0.9.9.3 SQLCipher rollout.*

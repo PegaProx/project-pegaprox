@@ -1052,6 +1052,25 @@ def prometheus_metrics():
         emit(f'# TYPE {name} {mtype}')
         out.extend(fam[name])
 
+    # MK Dec 2026 - the virtual IP of the HA group, this instance's part: one series per
+    # address family it is set for. Scraping the virtual IP gives the leader's, scraping each
+    # member shows who holds it
+    try:
+        from pegaprox.core import ha_vip
+        vip = ha_vip.metrics()
+    except Exception as e:
+        logging.debug(f"[metrics] virtual IP failed: {e}")
+        vip = {}
+    emit('# HELP pegaprox_ha_vip_held 1 if this instance holds the virtual IP of its HA group')
+    emit('# TYPE pegaprox_ha_vip_held gauge')
+    for family, (held, _conflict) in sorted(vip.items()):
+        out.extend(_sample('pegaprox_ha_vip_held', held, {'family': family}))
+    emit('# HELP pegaprox_ha_vip_conflict 1 if another host answers for the virtual IP this '
+         'instance holds or should hold')
+    emit('# TYPE pegaprox_ha_vip_conflict gauge')
+    for family, (_held, conflict) in sorted(vip.items()):
+        out.extend(_sample('pegaprox_ha_vip_conflict', conflict, {'family': family}))
+
     # ── PBS backup servers ──
     if pbs_managers:
         emit('# HELP pegaprox_pbs_connected 1 if PBS is reachable')

@@ -2476,6 +2476,9 @@ def create_pairing_code(own_url, fingerprint):
         waiting = group_waiting()
         if waiting:
             raise HaError(_group_waiting_error(waiting))
+        # the route looked before its password check; a virtual IP saved since is seen here
+        if _vip('names_vip', own_url, st):
+            raise HaError(VIP_PAIR_ERROR)
         secret = secrets.token_urlsafe(32)
         expires = int(time.time()) + PAIRING_TTL
         changes = dict(pairing={'code_hash': _hash_secret(secret), 'expires': expires},
@@ -2525,7 +2528,9 @@ def _member_list(st):
 # a release with automatic failover, vote and may lead. Kept on the member records (the
 # leader's own in its state) and handed out with the member list, so a member that leads
 # one day starts from the same; only what differs from the default goes along
-_MEMBER_MARKS = ('site', 'voter', 'may_lead')
+# MK Dec 2026 - and the interface the group's virtual IP goes on there, '' for the one in a
+# subnet with it (ha_vip.py)
+_MEMBER_MARKS = ('site', 'voter', 'may_lead', 'vip_iface')
 _SITE_BAD_RE = re.compile(r'[\x00-\x1f\x7f]')
 
 
@@ -2550,7 +2555,24 @@ def _member_marks(rec):
     for key in ('voter', 'may_lead'):
         if rec.get(key) is False:
             out[key] = False
+    iface = _clean_iface(rec.get('vip_iface'))
+    if iface:
+        out['vip_iface'] = iface
     return out
+
+
+_IFACE_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}')
+
+
+def _clean_iface(value):
+    """The interface of the virtual IP as a member mark carries it: a name of up to 15
+    characters (IFNAMSIZ), '' for automatic, None for anything else."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value:
+        return ''
+    return value if _IFACE_RE.fullmatch(value) else None
 
 
 def _clean_entries(entries):
@@ -2701,6 +2723,9 @@ def accept_pairing(code_secret, standby_id, standby_url, standby_fp, standby_pub
             standby_url = valid_https_url(standby_url)
             if not standby_url:
                 raise HaError('The standby address must be https://host[:port][/path]')
+            if _vip('names_vip', standby_url, st):
+                # the group's address moves with the lead: a member is reached at its own
+                raise HaError(VIP_PAIR_ERROR)
         else:
             standby_url = ''
         standby_fp = (standby_fp or '').strip().upper()
@@ -2990,6 +3015,7 @@ def _mark_removed(by, their_epoch):
         return None
     logging.warning(f"[HA] member {by} says this instance was removed from the group (epoch "
                     f"{their_epoch}) - passive until it is unpaired")
+    _vip('left_group', 'removed from the group')
     if was == ROLE_ACTIVE:
         flush_journal()
     _audit('ha.removed', f"removed from the group, as member {by} says (epoch {their_epoch}); "
@@ -3285,6 +3311,10 @@ def promote():
     finally:
         if waited:
             _pull_lock.release()
+    # an active from now on, but the virtual IP waits for the restart the caller makes:
+    # until then this process runs the managers of a standby and tells the members (up to
+    # seconds each), and an address taken now would go again with the restart
+    _vip('release_now', 'promoted to active')
     if gap:
         _say_change_gap(gap)
     return new_epoch
@@ -3361,6 +3391,8 @@ def step_down(new_epoch, by_peer_id, holds_lease=False):
             new['lease'] = back
         _commit_locked(new)
     logging.warning(f"[HA] stepped down: member {by_peer_id} is active with epoch {new_epoch}")
+    # a standby holds no virtual IP: it goes before the restart the caller makes
+    _vip('release_now', 'stepped down', final=False)
     if back is not None:
         _tell_switch_back(back, new_epoch, skip=by_peer_id)
     # who wrote what while this instance led, before the restart takes what still waits
@@ -3388,6 +3420,7 @@ def step_aside(new_epoch, reason):
             new['lease'] = back
         _commit_locked(new)
     logging.warning(f"[HA] stepped aside to a passive standby: {reason}")
+    _vip('release_now', 'stepped aside', final=False)
     if back is not None:
         _tell_switch_back(back, new['epoch'])
     flush_journal()
@@ -3396,7 +3429,10 @@ def step_aside(new_epoch, reason):
 
 def restart_process(reason):
     """Restart so managers and loops come up in the new role, a moment from now so the
-    answer to whoever asked gets out first. See leave_process for how."""
+    answer to whoever asked gets out first. See leave_process for how. The virtual IP goes
+    now, before the wait: whatever the new role is, this process holds it no more."""
+    _vip('release_now', reason)
+
     def _go():
         time.sleep(1.5)
         logging.warning(f"[HA] restarting: {reason}")
@@ -3489,9 +3525,11 @@ def leave_process():
     """The way out for a restart. The children die first, then the process exits with
     EXIT_RESTART where a supervisor starts it again (systemd also kills what is left in
     the unit's cgroup, Docker the container), or it execs itself. Never returns."""
+    _vip('release_now', 'restart')
     kill_children()
     if not _supervised():
         try:
+            _caps_for_exec()
             os.execv(sys.executable, [sys.executable] + sys.argv)
         except Exception as e:
             logging.error(f"[HA] could not exec PegaProx again ({e}) - exiting with {EXIT_RESTART}")
@@ -3949,7 +3987,17 @@ def snapshot_meta():
         # manual active that its switch back went through (_manual_known)
         if _lease(st) is not None:
             meta['cfg_digest'] = ha_vote.cfg_digest(st['lease']['cfg'])
+        # the virtual IP, as the witness: always, None when the group has none, so a
+        # member drops the one it holds once the leader removed it
+        meta['vip'] = _vip_config(st)
     return meta
+
+
+def _vip_config(st):
+    vip = sys.modules.get('pegaprox.core.ha_vip')
+    if vip is None:
+        from pegaprox.core import ha_vip as vip
+    return vip.clean_config(st.get('vip'))
 
 
 def _group_etag(etag, meta):
@@ -3981,6 +4029,9 @@ def _group_etag(etag, meta):
             h.update(b'N')
         if e.get('may_lead') is False:
             h.update(b'L')
+        if e.get('vip_iface'):
+            h.update(b'I')
+            _hash_value(h, e['vip_iface'])
     for t in tombs or []:
         h.update(b'R')
         for key in ('instance_id', 'epoch', 'at', 'by', 'public_key', 'secret_hash'):
@@ -3999,6 +4050,9 @@ def _group_etag(etag, meta):
     if meta.get('cfg_digest'):
         h.update(b'C')
         _hash_value(h, meta['cfg_digest'])
+    if meta.get('vip'):
+        h.update(b'P')
+        _hash_value(h, json.dumps(meta['vip'], sort_keys=True, separators=(',', ':')))
     return h.hexdigest()[:32]
 
 
@@ -4369,6 +4423,17 @@ def _adopt_group(snap):
             elif 'witness' in snap and snap['witness'] is None:
                 # a leader that says it has none (an older one sends no key at all)
                 new.pop('witness', None)
+            # the virtual IP the same way: None takes it away, no key changes nothing, and
+            # one that is not well formed is not taken in part (the status says so)
+            if 'vip' in snap:
+                vip = _vip_config({'vip': snap['vip']})
+                if vip is not None:
+                    new['vip'] = vip
+                elif snap['vip'] is None:
+                    new.pop('vip', None)
+                elif snap['vip'] != st.get('vip'):
+                    logging.warning("[HA] the virtual IP the leader sent is not well formed - kept "
+                                    "what this instance held")
             # the group's mode as the instance we follow says it. Kept where the voter
             # config held here does not say the same: none here and an automatic group
             # (nobody is promoted by hand then), or an automatic one here and a group
@@ -4389,7 +4454,11 @@ def _adopt_group(snap):
                 # is the group's (_manual_known)
                 new['lease'] = dict(valid, settled=digest)
             if new != st:
+                # before the commit: st is the state itself, which the commit overwrites
+                vip_moved = (new.get('vip'), new.get('vip_iface')) != (st.get('vip'), st.get('vip_iface'))
                 _commit_locked(new)
+                if vip_moved:
+                    _vip('poke')
         return ''
     except Exception as e:
         logging.warning(f"[HA] could not take the member list from the active instance: {e}")
@@ -6186,13 +6255,21 @@ def _readable_now(sock):
     above 1023, which a busy instance passes, and the ValueError read as stale: every kept
     connection numbered that high was closed unused, and each lease call paid a TCP and TLS
     handshake again (3 ms of CPU on each side instead of 0.3). The kernel's poll has no such
-    ceiling; gevent's patched poll never looks at a timeout of 0, so this is the original."""
+    ceiling; gevent's patched poll never looks at a timeout of 0, so this is the original.
+    Windows has no poll at all, and its select() no such ceiling: there it is select() again."""
     import select as _select
     try:
         from gevent import monkey as _gmonkey
         poll = _gmonkey.get_original('select', 'poll')
     except Exception:
-        poll = _select.poll
+        poll = getattr(_select, 'poll', None)
+    if poll is None:
+        try:
+            sel = _gmonkey.get_original('select', 'select')
+        except Exception:
+            sel = _select.select
+        # one the member closed reads as readable here too (EOF)
+        return bool(sel([sock], [], [], 0)[0])
     p = poll()
     p.register(sock.fileno(), _select.POLLIN | _select.POLLPRI)
     # an error or a hang-up comes back whatever was asked for, and is no connection to use
@@ -7110,6 +7187,8 @@ def _ask(rec, signer, timeout):
         raise HaError('The member sent an epoch this version does not read')
     cv = _one_cv(data.get('cv'))
     at = data.get('cv_at') if cv and isinstance(data.get('cv_at'), str) else None
+    # what it says about the virtual IP, in memory for the HA page and the leader's checks
+    _vip('note_seen', rec['instance_id'], data.get('vip'))
     return (their_role, their_epoch, data.get('group'), data.get('serving') is True,
             (cv, at[:40] if at else None), _lease_seen(data, sent, back))
 
@@ -7136,6 +7215,9 @@ def _ask_members(timeout, refused=None):
                 logging.warning(f"[HA] member {rec.get('url') or mid} refuses our calls: {err}")
                 continue
             _note_lease_gone(mid)
+            # MK Dec 2026 - what it last said about the virtual IP no longer counts either:
+            # the leader's checks and the HA page read it as not said, as after a restart
+            _vip('note_unheard', mid)
             if isinstance(err, PeerRefused):
                 if refused is not None:
                     refused[mid] = err.status
@@ -7345,6 +7427,19 @@ def _audit(action, details):
         pass
 
 
+def _vip(fn, *args, **kwargs):
+    """The virtual IP of the group (ha_vip.py), reached late so this module imports
+    without it. Never raises: what it holds is bounded by its kernel lifetime anyway."""
+    try:
+        vip = sys.modules.get('pegaprox.core.ha_vip')
+        if vip is None:
+            from pegaprox.core import ha_vip as vip
+        return getattr(vip, fn)(*args, **kwargs)
+    except Exception as e:
+        logging.warning(f"[HA] virtual IP ({fn}): {e}")
+        return None
+
+
 def _pull_timeout(started, interval):
     """The timeout of the pull in the pass that began at `started` (monotonic): short
     when the watch of this pass could not reach the source, else what is left of the
@@ -7495,6 +7590,8 @@ def public_status():
         # the findings the switch goes by (split_safety); None until this release
         # offers automatic failover, and on an instance of its own
         'split_safety': split_safety(st, checks) if checks is not None else None,
+        # MK Dec 2026 - the virtual IP of the group (ha_vip.py): config, state, the members
+        'vip': _vip('status_block', st),
     }
 
 
@@ -7577,9 +7674,12 @@ _WITNESS_KEYS = ('instance_id', 'url', 'fingerprint', 'public_key', 'site')
 # what a group decided, in the state file of each of its instances: gone when the
 # instance is on its own again, and never taken into the next group
 _GROUP_KEYS = ('lease', 'leader', 'witness', 'witness_pairing', 'timezone', 'group_mode', 'agent_vmid',
-               'site', 'may_lead', 'leader_seen')
+               'site', 'may_lead', 'leader_seen', 'vip', 'vip_iface')
 # a vote round and a renewal both have two seconds (ha_vote.Timings)
 LEASE_CALL_TIMEOUT = 2
+# MK Dec 2026 - a member that left this many renewals in a row unanswered and answers one
+# again is back (_heard_again): a single call lost on a busy link is not
+BACK_AFTER_MISSED = 2
 # how long a status answer counts for the checks before the switch
 LEASE_SEEN_FRESH = 120
 LEASE_IDLE = 1.0
@@ -7876,8 +7976,9 @@ def _group_left(instance, zone):
     """This instance is on its own again: its lease runtime ends, and the last-run
     stamps go from the group's zone (`zone`, '' when it had none) back to the clock of
     this instance, which schedules are evaluated by from here on. Called once the state
-    is written, outside the state lock."""
+    is written, outside the state lock. The virtual IP of the group goes with it."""
     _lease_drop(instance)
+    _vip('left_group', 'left the group')
     _rezone_stamps(zone, '')
 
 
@@ -8291,6 +8392,7 @@ class _LeaseRuntime:
         # only, nothing that decides reads it (_note_lease_gone)
         self.gone = {}
         self.acked = {}                 # member id -> when it last acked a renewal (lease time)
+        self.missed = {}                # member id -> renewals in a row it left unanswered (_heard_again)
         self.reach = {'at': None, 'clusters': {}}
         self.write_failed = None        # why the last write of the lease state failed
         self.looked = None              # when a renewal last had a manual active look (lease time)
@@ -8550,6 +8652,10 @@ def _label(member_id):
 
 def _lease_event(rt, name, info):
     me = rt.instance[:8]
+    if name in ('step_down', 'lease_lost', 'acting_stop', 'boot_standby', 'exit', 'acting', 'booted',
+                'elected', 'manual'):
+        # the virtual IP goes by the lease: it looks again now, not at its next tick
+        _vip('poke')
     if name == 'exit':
         why = info['why']
         rt.exit_at = ha_clock()
@@ -8832,7 +8938,23 @@ def _lease_deliver(rt, item):
     except Exception as e:
         logging.warning(f"[HA] a lease call to member {item[0]} failed: {e}")
     _lease_answer(rt, item, ans)
+    if item[1] == 'renew':
+        _heard_again(rt, item[0], ans)
     _lease_after(rt)
+
+
+def _heard_again(rt, member_id, ans):
+    """A renewal of this instance went to `member_id`, and `ans` came back (None for no
+    answer). A member that left BACK_AFTER_MISSED or more in a row unanswered and answers
+    again, whatever it says, is back: a VM that was paused and resumed (the leader before
+    this one, whose own calls are refused here for its clock, which stood still with it),
+    a host that was down or cut off. The virtual IP held here asks the link whether that
+    one's kernel answered for the address on its way back (ha_vip.member_back)."""
+    if not isinstance(ans, dict):
+        rt.missed[member_id] = rt.missed.get(member_id, 0) + 1
+        return
+    if rt.missed.pop(member_id, 0) >= BACK_AFTER_MISSED:
+        _vip('member_back', member_id, 'answers the renewals of this instance again')
 
 
 def _lease_no(reason):
@@ -9026,6 +9148,11 @@ def lease_request(sender, kind, body):
                 # the instance that started the switch still drives it (Force leader, Q13)
                 rt.switch_heard = ha_clock()
             rt.due = node.next_wake()
+    if kind == 'renew' and ans.get('reason') == 'OLD_EPOCH':
+        # MK Dec 2026 - the sender still leads a term older than this one: a VM paused and
+        # resumed, a process that hung. The virtual IP held here asks the link whether its
+        # kernel answered for the address on the way back, from outside the lock
+        _vip('member_back', sender, 'renewed a term older than this one')
     if took:
         _lease_heard(sender, body)
     elif kind == 'renew' and body.get('switch') is not True:
@@ -9258,8 +9385,15 @@ def _watchdog_due(rt, now):
 
 
 def _watchdog_leave(why):
-    """Kill what this process started, say one line on fd 2, and take the exit path."""
+    """Kill what this process started, say one line on fd 2, and take the exit path. The
+    virtual IP goes first, through the unpatched socket and without a log line."""
     import signal
+    vip = sys.modules.get('pegaprox.core.ha_vip')
+    if vip is not None:
+        try:
+            vip.release_now(why, native=True)
+        except Exception:
+            pass
     own = os.getpgrp()
     groups = ()
     for _ in range(3):
@@ -9288,10 +9422,24 @@ def _watchdog_leave(why):
         pass
     if not _supervised():
         try:
+            _caps_for_exec()
             os.execv(sys.executable, [sys.executable] + sys.argv)
         except Exception:
             pass
     os._exit(EXIT_RESTART)
+
+
+def _caps_for_exec():
+    """Right before the execv of a restart in place: the capabilities of the virtual IP
+    that the programs this process starts do not get (ha_vip_net.hold_back_from_children)
+    go back into the ambient set of this thread, or the new image would start without
+    them. Imports nothing (the watchdog's thread calls it too); never raises."""
+    net = sys.modules.get('pegaprox.core.ha_vip_net')
+    if net is not None:
+        try:
+            net.hand_on_to_exec()
+        except Exception:
+            pass
 
 
 def _watchdog_run(rt, sleep, leave=None):
@@ -9808,6 +9956,9 @@ def _group_checks(st=None, lease_s=ha_vote.LEASE_DEFAULT):
     clusters, found = _cluster_checks(st, layout)
     out += found
     out += _zone_findings(st, targets, wid)
+    # the virtual IP, while it is on: members that may lead and cannot hold it, an older
+    # release, ports that differ. A warning is ticked like any other, nothing blocks
+    out += _vip('group_findings', st) or []
     return {'findings': out, 'body': body, 'running': running, 'layout': layout, 'clusters': clusters}
 
 
@@ -10747,7 +10898,7 @@ def lease_status(st=None, checks=None):
     findings = checks['findings'] if checks is not None else auto_findings(st)
     clusters = checks['clusters'] if checks is not None else _cluster_checks(st, _site_layout(st, body))[0]
     out = {
-        'mode': ha_vote.MODE_MANUAL if removed else mode(st), 'lease_s': body.get('lease_s'),
+        'mode': ha_vote.MODE_MANUAL if removed else mode(st), 'lease_s': body.get('lease_s'), 'take_s': None,
         'voters': len(voters),
         'majority': ha_vote.majority(len(voters)) if voters else 0,
         'leader': bool(st.get('leader')), 'holds_lease': False, 'acting': is_active(),
@@ -10766,6 +10917,9 @@ def lease_status(st=None, checks=None):
     if node is not None:
         holds = node.lease_mode() and node.holds_lease()
         out.update(holds_lease=holds, voted_for=node.st.get('voted_for'))
+        # MK Dec 2026 - the takeover wait of a vote won here (Make leader names it): by the
+        # longest lease still in the config chain, so a shorter lease_s cuts it only later
+        out['take_s'] = round(node._w_take())
         if holds:
             out.update(holder=me, lease_left=round(max(0.0, node.lease_until - clock), 1))
             if not node.is_active() and node.acting_from < float('inf'):
@@ -11137,6 +11291,10 @@ def create_witness_code(own_url, fingerprint, site=''):
             logging.warning(f"[HA] could not ask the members before pairing a witness: {e}")
     with _lock:
         st = _load()
+        # the witness keeps this URL as the leader's: the virtual IP moves with the lead, so
+        # after a failover it would reach the new leader under the old one's name
+        if _vip('names_vip', own_url, st):
+            raise HaError(VIP_PAIR_ERROR)
         why = witness_refusal(st)
         if why:
             raise HaError(why)
@@ -12297,6 +12455,11 @@ def force_leader(cut_out, reason, user='system'):
             _drop_group_seen()
             _note_group_seen(new)
         rt.stale = True
+    # the virtual IP waits for the restart the caller makes: this process still runs the
+    # managers of a follower, and the members are told first (seconds). Closed right
+    # after the commit, before anything here can yield: the state already says manual
+    # active, which a tick of the runtime would read as leave to claim
+    _vip('release_now', 'forced to lead')
     _lease_after(rt)
     text = (f"forced to lead by {user} at epoch {new_epoch} ({view['case']}), manual mode: "
             f"{reason}; cut out as powered off or destroyed: "
@@ -12755,6 +12918,83 @@ def set_member_site(member_id, site):
         _commit_locked(new)
     if witness_changed and _lease_mode(_load()):
         _witness_into_config()
+    return True
+
+
+VIP_LEADER_ERROR = 'The virtual IP is set on the leader of a group'
+VIP_PAIR_ERROR = ("Pair with the instance's own address, not the group's virtual IP: that one moves "
+                  'with the lead')
+VIP_CHANGED_ERROR = 'The virtual IP was changed meanwhile - check it again'
+
+
+class VipChanged(HaError):
+    """set_vip: the virtual IP or an interface changed since the proposal was built on it."""
+
+
+def vip_base(st):
+    """What a change of the virtual IP is built on: the config without its time stamp,
+    and the interface of every member and of this instance ('' for automatic)."""
+    cfg = _vip_config(st)
+    if cfg is not None:
+        cfg = {k: v for k, v in cfg.items() if k != 'changed_at'}
+    ifaces = {mid: _clean_iface(rec.get('vip_iface')) or '' for mid, rec in (st.get('members') or {}).items()}
+    ifaces[st['instance_id']] = _clean_iface(st.get('vip_iface')) or ''
+    return cfg, ifaces
+
+
+def set_vip(cfg, interfaces, base=None):
+    """Leader: the virtual IP of the group (`cfg`, as ha_vip.clean_config makes it, or
+    None to take it away) and the interface it goes on per member (`interfaces`, {instance
+    id: name, '' for automatic}; members not named keep theirs). A fact of the group like
+    the time zone: it travels with the snapshot and the member list. Not while a switch to
+    automatic failover is pending, and in an automatic group only while this instance may
+    act. `base` is vip_base() of the state the proposal was built on: VipChanged when
+    another save came in between (a body that names a few keys takes the rest from it).
+    Never the address or name this instance or a member is reached at. Returns True when
+    anything changed."""
+    with _lock:
+        st = _load()
+        if st['role'] != ROLE_ACTIVE or not st.get('members') or st.get('removed') or st.get('broken'):
+            raise HaError(VIP_LEADER_ERROR)
+        if mode(st) == ha_vote.MODE_PENDING:
+            raise AutoMode(AUTO_PENDING_ERROR)
+        if _lease_mode(st) and not is_active():
+            raise NoLease(NO_LEASE_ERROR)
+        if base is not None and vip_base(st) != base:
+            raise VipChanged(VIP_CHANGED_ERROR)
+        if cfg is not None and cfg.get('enabled'):
+            # under the lock: a pairing code handed out meanwhile names this instance by
+            # the address it was given
+            urls = [st.get('own_url')] + [rec.get('url') for rec in (st.get('members') or {}).values()]
+            if any(_vip('names_vip', u, dict(st, vip=cfg)) for u in urls if u):
+                raise HaError('The virtual IP is the address or name of a member - it needs one of its own')
+        me = st['instance_id']
+        new = dict(st)
+        ms = {mid: dict(rec) for mid, rec in (st.get('members') or {}).items()}
+        for mid, name in (interfaces or {}).items():
+            target = new if mid == me else ms.get(mid)
+            if target is None:
+                raise HaError(NOT_A_MEMBER_ERROR)
+            name = _clean_iface(name)
+            if name is None:
+                raise HaError('That is not an interface name')
+            if name:
+                target['vip_iface'] = name
+            else:
+                target.pop('vip_iface', None)
+        new['members'] = ms
+        held = st.get('vip') if isinstance(st.get('vip'), dict) else None
+        same = (cfg is None and held is None) or (
+            cfg is not None and held is not None
+            and {k: v for k, v in held.items() if k != 'changed_at'} == {k: v for k, v in cfg.items() if k != 'changed_at'})
+        if cfg is None:
+            new.pop('vip', None)
+        elif not same:
+            new['vip'] = dict(cfg, changed_at=_now())
+        if new == st:
+            return False
+        _commit_locked(new)
+    _vip('poke')
     return True
 
 
