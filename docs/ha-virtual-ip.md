@@ -56,6 +56,12 @@ Timings at the default lease of 20 s: an automatic failover is the takeover (abo
 53 to 57 s measured) and about 2.5 s for the probe, which runs during the takeover wait.
 **Make leader** moves the address with the lead, after the takeover wait (about 32 s).
 
+Switching a manual group to automatic moves the address once, also when the active goes
+on leading: when automatic mode comes into force no renewal round has confirmed its lease
+yet, so it gives the address up (`ha.vip_released`, "the lease is ending"), and it claims
+it again once a round is confirmed and a probe is clean. About 3 s without the address at
+the default lease, measured.
+
 ### Manual mode
 
 In manual mode the active instance holds the virtual IP. It takes the address only when
@@ -103,7 +109,8 @@ the old active's kernel still holds the address when that one died.
 ### 1. The capabilities, on every member that may lead
 
 The HA page shows the line for each member's install path (in the Virtual IP card, next
-to each member that lacks them). The same lines:
+to each member that lacks them); `GET /api/ha/status` names the path as `install`: `apt`,
+`source` (git, deploy.sh), `rpm` or `docker`. The same lines:
 
 **apt (.deb) and git (deploy.sh), and an LXC container with either** - a systemd drop-in:
 
@@ -227,8 +234,9 @@ save that another admin's save overtook while it was checked is refused with 409
 
 - The Virtual IP card: who holds it, on which interface and MAC, the kernel lifetime
   left, the last announcement, every member's readiness and what each one heard.
-- On the holder: `ip -br addr show dev ens18` lists `192.0.2.100/32` as
-  `deprecated dynamic noprefixroute`.
+- On the holder: `ip addr show dev ens18` lists `inet 192.0.2.100/32` with
+  `deprecated dynamic noprefixroute`, a short `valid_lft` that the holder keeps renewing
+  and `preferred_lft 0sec` (`ip -br` leaves the flags and lifetimes out).
 - The audit log: `ha.vip_changed`, `ha.vip_claimed`, `ha.vip_released`, `ha.vip_in_use`,
   `ha.vip_conflict`, `ha.vip_lost`.
 - Alerts (both paths every alert of the group takes): `ha_vip_conflict` (critical),
@@ -264,26 +272,43 @@ within seconds, says so (`ha.vip_lost`) and takes it again through the probe.
 
 ## Paused VMs and suspend
 
-A VM paused by its hypervisor freezes every clock inside it, and nothing inside can see
-the pause. While paused it answers nothing, so the next leader's probe hears nobody and
-it takes the address. When the paused VM is resumed later it still believes its lease
-and its address: PegaProx there never announces it again (an announcement wants a
-renewal round that started after it fell due, and none comes back), its next renewal
-round hears of the newer leader and it steps down, and a probe of either side sees the
-other (the lease holder confirms its lease and takes the caches back, the other lets go
-at once). It answers for at most a renewal round and its timeout after the resume (about
-6 s at a lease of 20 s), never more than the lifetime left at the pause plus the
-kernel's lateness (about 11 s). Every write it would make meanwhile is refused: it holds
-no lease a majority confirms.
+A VM paused by its hypervisor (`qm suspend`) freezes every clock inside it, and nothing
+inside can see the pause. While paused it answers nothing, so the next leader's probe
+hears nobody and it takes the address. When the paused VM is resumed later (`qm resume`),
+PegaProx there still believes its lease and its address. It never announces the address
+again (an announcement wants a renewal round that started after it fell due, and none
+comes back), it steps down as soon as a renewal round brings it word of the newer leader
+(its own round or the leader's), and a probe of either side sees the other (the lease
+holder confirms its lease and takes the caches back, the other lets go at once). It
+answers for at most a renewal round and its timeout after the resume (about 6 s at a
+lease of 20 s), never more than the lifetime left at the pause plus the kernel's
+lateness (about 11 s). Every write it would make meanwhile is refused: it holds no lease
+a majority confirms.
 
-Its kernel, though, announces every address it has on its own when the VM is resumed
-from a saved state or after a live migration (and when a bond fails over), without
-PegaProx: switches and neighbours move the address to its MAC for those seconds. The
-leader asks for its own address every 10 s, and the standbys that look at it report two
-answers; either way it confirms its lease and announces again, also once the other has
-let go. Should the other have let go before anyone asked, the caches point at its MAC
-until the leader's next announcement: keep the announcement interval short where VMs are
-hibernated or migrated with long pauses.
+Its kernel does not wait for PegaProx, though. The moment the VM runs again it answers
+the ARP and neighbour requests that queued up during the pause (the router's, and those
+of every host that tried the address meanwhile), from its MAC, before PegaProx there
+lets go (that took about a second when measured): a plain pause and resume moves those
+caches to it. After a resume from a saved state or a live migration (and when a bond
+fails over) it even announces its addresses on its own. The leader learns that the
+former leader is back, by its renewal of the old term or by its first answer to the
+leader's own renewals after the pause, and asks the link for the address at once. When
+nobody else answers by then, it announces the address once a renewal round that started
+since comes back, and twice more with the rounds after. A probe that still catches the
+other one is a conflict: the `ha_vip_conflict` alert fires, the leader confirms its lease
+and announces, asks again until the other has let go and then announces once more.
+Besides, the leader asks for its own address every 10 s, and the standbys that look at
+it report two answers. Caches that still point at the other MAC after all that come back
+with the leader's next announcement: keep the announcement interval short where VMs are
+paused, hibernated or migrated with long pauses.
+
+Its wall clock stood still as well: after the resume it is behind by the length of the
+pause until NTP steps it, and the HA page shows `CLOCK_SKEW` for it. Until then the
+members refuse the calls it signs before their own start (the new leader restarted on
+its election), and all of its calls once the clock is more than 120 s behind; that is
+why the leader may hear of it only by its answers. An NTP client that steps a large
+offset at once shortens this: chrony with `makestep 1 -1` at its next poll, or a restart
+of systemd-timesyncd right after the resume.
 
 A host that suspends (bare metal) has the same story with one difference: the lease
 clock runs through the suspend and the kernel lifetime does not. On resume the lease is
