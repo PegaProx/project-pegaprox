@@ -1731,6 +1731,41 @@ def test_an_address_switched_off_whose_delete_failed_goes_at_the_next_tick(manua
     assert ha_vip._note_entries() == []
 
 
+@pytest.mark.parametrize('lost', [True, False])
+def test_an_add_whose_answer_was_lost_is_taken_away_and_claimed_cleanly(box, monkeypatch, lost):
+    """The kernel put the address in place, but no acknowledgement came back (none could be
+    made for want of memory): what is there is ours and the note says so, so it goes and the
+    next claim takes it with its own stamp. A refusal the kernel answered added nothing."""
+    real = box.host.add
+    left = [1]
+
+    def add(ifindex, addr, valid):
+        if left[0] > 0:
+            left[0] -= 1
+            if not lost:
+                raise net.NetError(errno.EPERM, 'Operation not permitted')
+            real(ifindex, addr, valid)
+            raise OSError(errno.ENOBUFS, 'No buffer space available')
+        return real(ifindex, addr, valid)
+    monkeypatch.setattr(box.host, 'add', add)
+    box.tick(2)
+    assert box.core().held is None
+    if lost:
+        assert box.held() and [e['addr'] for e in ha_vip._note_entries()] == [VIP4]
+    else:
+        assert not box.held() and ha_vip._note_entries() == []
+    states = []
+    for _ in range(20):
+        box.tick()
+        states.append(box.core().state)
+        if box.core().held is not None:
+            break
+    assert 'foreign' not in states, states
+    h = box.core().held
+    assert h is not None and box.host.vips[VIP4]['cstamp'] == h['cstamp']
+    assert [e['cstamp'] for e in ha_vip._note_entries()] == [h['cstamp']]
+
+
 def _unreadable_once(box, monkeypatch):
     real = box.host.addresses
     left = [1]

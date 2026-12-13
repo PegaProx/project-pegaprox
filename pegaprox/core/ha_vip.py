@@ -1135,7 +1135,7 @@ def _claim(rt, fam, core, addr, fact, gen, wanted=None):
         core.error = f'the note of the virtual IP could not be written: {e}'[:300]
         logging.error(f"[HA] {core.error}")
         return False
-    added, failed = False, False
+    added, failed, unknown = False, False, False
     with _locked(rt):
         now = ha.ha_clock()
         life = life_now(r['until'], now)
@@ -1152,6 +1152,10 @@ def _claim(rt, fam, core, addr, fact, gen, wanted=None):
             except Exception as e:
                 core.error = f'{addr} could not be added to {link["name"]}: {e}'[:300]
                 failed = True
+                # a refusal the kernel answered added nothing; a request whose answer was lost
+                # (no acknowledgement for want of memory, a timeout) may have: the note keeps
+                # it, so it reads as ours left over and goes before the next claim
+                unknown = not isinstance(e, ha_vip_net.NetError)
             else:
                 added = True
                 core.claimed(now, addr, link, r['until'], life)
@@ -1165,10 +1169,11 @@ def _claim(rt, fam, core, addr, fact, gen, wanted=None):
     if not added:
         if failed:
             logging.warning(f"[HA] {core.error}")
-        try:
-            _note_set(fam, None, addr)
-        except Exception:
-            pass
+        if not unknown:
+            try:
+                _note_set(fam, None, addr)
+            except Exception:
+                pass
         rt.facts_at = None
         return False
     cstamp = None
