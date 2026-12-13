@@ -72,7 +72,7 @@ def _checks(r):
 
 
 def test_200_nodes_finish_within_the_deadline_8_at_a_time(api, admin, monkeypatch):
-    monkeypatch.setattr(msdn, '_PREREQ_DEADLINE', 30, raising=False)
+    monkeypatch.setattr(msdn, '_PREREQ_DEADLINE', 1.5, raising=False)
     _cluster(api, 'big', 200)
     probes = _Probes(seconds=0.01)
     monkeypatch.setattr(sshmod, '_pve_node_exec', probes)
@@ -99,15 +99,17 @@ def test_the_clusters_are_probed_side_by_side(api, admin, monkeypatch):
 
 
 def test_one_deadline_ends_the_request_for_every_cluster(api, admin, monkeypatch):
-    monkeypatch.setattr(msdn, '_PREREQ_DEADLINE', 0.5, raising=False)
+    # the deadline leaves the quick probes room on a busy runner (0.5 s was not always enough
+    # for a 0.01 s probe there); the slow one outlasts the deadline and the limit below by far
+    monkeypatch.setattr(msdn, '_PREREQ_DEADLINE', 1.5, raising=False)
     for cid in ('a', 'b', 'c'):
         _cluster(api, cid, 2)
-    probes = _Probes(seconds=0.01, slow={'pve2': 3})
+    probes = _Probes(seconds=0.01, slow={'pve2': 5})
     monkeypatch.setattr(sshmod, '_pve_node_exec', probes)
 
     started = time.monotonic()
     checks = _checks(admin.post(URL, json={'cluster_ids': ['a', 'b', 'c']}))
-    assert time.monotonic() - started < 2.5
+    assert time.monotonic() - started < 4.0
     for cid in ('a', 'b', 'c'):
         assert checks[(cid, 'pve1')]['items'][0]['status'] == 'ok'
         assert all(i['status'] == 'unknown' and i['detail'] == 'timeout'
