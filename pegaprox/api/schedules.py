@@ -553,6 +553,17 @@ def execute_scheduled_action(action):
                       f"{action.get('created_by')!r} may no longer do it", **where)
             return
 
+        # MK Dec 2026 (#806) - a scheduled start never brings back the copy a failover left at
+        # the source, a detached copy or a replica
+        if action_type == 'start':
+            from pegaprox.background.sr_fence import start_refusals
+            refused = start_refusals(cluster_id, [vmid]).get(int(vmid))
+            if refused:
+                logging.warning(f"[SCHEDULER] Not starting {vm_type}/{vmid}: {refused[1]}")
+                log_audit('scheduler', 'scheduled.refused',
+                          f"Scheduled start of VM {vmid} in {cluster_id} not run: {refused[1]}", **where)
+                return
+
         # Find the node where the VM is running
         resources = mgr.get_vm_resources()
         vm = next((r for r in resources if r.get('vmid') == vmid), None)

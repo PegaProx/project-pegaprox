@@ -85,7 +85,7 @@ def site(api, seed, monkeypatch):
     monkeypatch.setattr(srw, '_start_replicated_vm',
                         lambda mgr, vmid, vtype='qemu': did.started.append(vmid) or (True, ''))
     monkeypatch.setattr(srw, '_migrate_vm_cross_cluster',
-                        lambda src, tgt, vmid, *a: did.migrated.append((src.cluster_id, vmid)) or (True, ''))
+                        lambda src, tgt, vmid, *a, **kw: did.migrated.append((src.cluster_id, vmid)) or (True, ''))
     monkeypatch.setattr(srw, '_target_vmid_exists', lambda mgr, vmid: False)
     monkeypatch.setattr(srw, '_broadcast_progress', lambda *a, **kw: None)
     monkeypatch.setattr(srw, '_fire_webhook', lambda *a, **kw: None)
@@ -143,6 +143,14 @@ def test_one_guest_fails_over_and_back_while_the_others_stay_and_replicate(api, 
             for vmid, _ in GUESTS}
     assert srw.replication_held_by(jobs[100]) == 'Plan p1'
     assert srw.replication_held_by(jobs[101]) is None and srw.replication_held_by(jobs[102]) is None
+
+    # its copy at the source is owed a fence the source cluster could not take yet: no
+    # failback before PegaProx has seen that copy (#806)
+    assert rows[100]['fence_state'] == 'owed'
+    r = c.post('/api/site-recovery/plans/p1/failback', json={})
+    assert r.status_code == 409 and r.get_json()['code'] == 'SR_SOURCE_NOT_FENCED', r.get_data(as_text=True)
+    # the source is back and its copy was found gone there
+    site.db.execute("UPDATE site_recovery_vms SET fence_state = 'gone' WHERE vmid = 100")
 
     # failback with no body takes the guests that are failed over, here 100 alone
     r = c.post('/api/site-recovery/plans/p1/failback', json={})
@@ -217,11 +225,17 @@ def test_a_failed_guest_keeps_its_place(api, site, monkeypatch):
 
 
 def test_failback_after_an_emergency_says_the_old_source_copy_is_in_the_way(api, site, monkeypatch):
-    """An emergency failover leaves the source guest; it is not dropped on its own."""
+    """An emergency failover leaves the source guest; it is not dropped on its own. Before
+    PegaProx has seen that copy fenced the failback is refused (#806); a VMID at home that
+    holds another guest (the copy is gone) is still said in the guest's result."""
     site.db.execute("UPDATE site_recovery_vms SET failed_over = 'emergency' WHERE vmid = 100")
     monkeypatch.setattr(srw, '_target_vmid_exists', lambda mgr, vmid: mgr.cluster_id == SRC)
     # the guest runs on the DR site, so the copy at home is the older one
     monkeypatch.setattr(srw, '_source_vm_is_running', lambda mgr, vmid: (mgr.cluster_id == TGT, True))
+    r = _admin(api, site).post('/api/site-recovery/plans/p1/failback')
+    assert r.status_code == 409 and r.get_json()['code'] == 'SR_SOURCE_NOT_FENCED'
+    assert r.get_json()['vmids'] == [100]
+    site.db.execute("UPDATE site_recovery_vms SET fence_state = 'gone' WHERE vmid = 100")
     assert _admin(api, site).post('/api/site-recovery/plans/p1/failback').status_code == 200
     ev = _done(site.db, 'failback')
     err = ev['details']['100']['error']
@@ -443,7 +457,12 @@ def test_deleting_the_plan_switches_off_what_it_held(api, seed):
     _job(seed.db, 'j102', 102)
     api.set_manager(SRC, _mgr(SRC))
     api.set_manager(TGT, _mgr(TGT))
+    # not while guests are failed over: fail back or discard first (#806), or force it with
+    # the plan's name
     r = _admin(api, seed).delete('/api/site-recovery/plans/p1')
+    assert r.status_code == 409 and r.get_json()['code'] == 'SR_FAILED_OVER', r.get_data(as_text=True)
+    assert _admin(api, seed).delete('/api/site-recovery/plans/p1?force=1&confirm=wrong').status_code == 409
+    r = _admin(api, seed).delete('/api/site-recovery/plans/p1?force=1&confirm=Plan%20p1')
     assert r.status_code == 200 and r.get_json()['replications_disabled'] == 2, r.get_data(as_text=True)
     enabled = {row['id']: row['enabled'] for row in seed.db.query('SELECT id, enabled FROM cross_cluster_replications')}
     assert enabled == {'j100': 0, 'jlinked': 0, 'j102': 1}
@@ -460,7 +479,9 @@ def test_taking_a_failed_over_guest_out_of_the_plan_switches_its_job_off(api, se
     api.set_manager(TGT, _mgr(TGT))
     c = _admin(api, seed)
     assert c.delete('/api/site-recovery/plans/p1/vms/p1-101').status_code == 200
-    assert c.delete('/api/site-recovery/plans/p1/vms/p1-100').status_code == 200
+    r = c.delete('/api/site-recovery/plans/p1/vms/p1-100')
+    assert r.status_code == 409 and r.get_json()['code'] == 'SR_FAILED_OVER'
+    assert c.delete('/api/site-recovery/plans/p1/vms/p1-100?force=1&confirm=Plan%20p1').status_code == 200
     enabled = {row['id']: row['enabled'] for row in seed.db.query('SELECT id, enabled FROM cross_cluster_replications')}
     assert enabled == {'j100': 0, 'j101': 1}
 

@@ -46,6 +46,8 @@ GUESTS = [
 ]
 GUEST = {g['vmid']: g for g in GUESTS}
 POOLED = {100: 'qemu', 102: 'lxc'}
+# failed over by a site recovery plan: the copies here are held (#806)
+SR_HELD = (102, 103)
 
 TASKS = [{'upid': f'UPID:{g["node"]}:task{g["vmid"]}', 'vmid': g['vmid'], 'type': 'qmstart'}
          for g in GUESTS] + [{'upid': 'UPID:pve1:aptupdate', 'type': 'aptupdate'}]
@@ -117,6 +119,8 @@ LISTED = {
     'tasks':           {ALL: {100, 101, 102, 103, None}, POOL_: {100, 102}, ACL: {101}},
     'users_list':      {ALL: set(ROLES),
                         TENANT: {r for r, kw in ROLES.items() if kw.get('tenant_id') == OWNER}},
+    # the guests of the cluster a site recovery plan holds (SR_HELD), as far as the caller sees them
+    'sr_roles':        {ALL: {102, 103}, POOL_: {102}, ACL: set()},
 }
 
 COLUMNS = ('admin', 'tadmin', 'ladmin', 'operator', 'viewer', 'pool_op', 'pool_power',
@@ -183,6 +187,8 @@ EXPECTED = {
     'create_vm':         (Y,   Y,   Y,   N,   N,   N,    N,    N,    N,     N,   N,    N, N, N,   N, N),
     'create_ct':         (Y,   Y,   Y,   N,   N,   N,    N,    N,    N,     N,   N,    N, N, N,   N, N),
     'vm_delete':         (Y,   Y,   Y,   N,   N,   N,    N,    Y,    N,     N,   N,    N, N, N,   N, N),
+    # which guests a failover left behind or runs in their place (#806): what vm.view shows
+    'sr_roles':          (ALL, ALL, ALL, ALL, ALL, POOL_, POOL_, POOL_, POOL_, ACL, ACL, N, N, ALL, ACL, ALL),
 }
 
 # (action, role): (what the code answers today, why that is not the model). Empty since the
@@ -321,6 +327,9 @@ ACTIONS = {
                       None),
     'users_list': ('get', lambda v: '/api/users', None,
                    lambda m, db, r: isinstance(r.get_json(silent=True), list), _ids('username')),
+    'sr_roles': ('get', lambda v: f'/api/site-recovery/roles/{CLUSTER}', None,
+                 lambda m, db, r: isinstance(r.get_json(silent=True), dict) and 'error' not in r.get_json(),
+                 lambda b: {int(k) for k in b}),
     **{action: ('post', (lambda a: lambda v: _vm_path(v, f'/{a}'))(action), None,
                 lambda m, db, r: m.vm_action.called, None)
        for action in ('start', 'stop', 'shutdown', 'reboot', 'reset', 'suspend', 'resume')},
@@ -423,6 +432,14 @@ def estate(api, seed, db, monkeypatch):
         if name != 'admin':
             accounts[name] = seed.user(name, **kw)
     seed.vm_acl(CLUSTER, 101, ACL_ROW)
+    # a plan that failed the pooled CT and the loose VM over to cluster_2 (#806): their copies
+    # here are held, which only the roles read and a start of them see
+    db.execute("INSERT INTO site_recovery_plans (id, group_id, name, source_cluster, target_cluster, status) "
+               "VALUES ('srp', 'g', 'DR', ?, 'cluster_2', 'completed')", (CLUSTER,))
+    for vmid in SR_HELD:
+        db.execute("INSERT INTO site_recovery_vms (id, plan_id, vmid, vm_type, failed_over, failed_over_at, "
+                   "failed_over_vmid, fence_state) VALUES (?, 'srp', ?, ?, 'emergency', '2026-12-01T10:00:00', ?, "
+                   "'fenced')", (f'srv{vmid}', vmid, GUEST[vmid]['type'], vmid))
     for name, preset in POOL_GRANTS.items():
         r = root.post(f'/api/clusters/{CLUSTER}/pools/{POOL}/permissions',
                       json={'subject_type': 'user', 'subject_id': name,

@@ -72,7 +72,7 @@ except ImportError:  # python < 3.11
 
 EVENT_METRICS = ('task_failed', 'ceph_health', 'replication', 'snapshot_age', 'backup_coverage',
                  'zfs_health', 'clock_drift', 'restart_loop', 'qdevice', 'ceph_osd_latency',
-                 'replication_rpo', 'restore_test_age', 'qnetd', 'ocfs2_health')
+                 'replication_rpo', 'restore_test_age', 'qnetd', 'ocfs2_health', 'site_recovery')
 # the rules that leave out the guests tagged like this
 TAGGED_OUT = ('backup_coverage', 'restore_test_age')
 # the rules that have no number to set; a threshold sent along is ignored
@@ -80,7 +80,9 @@ _NO_THRESHOLD = ('task_failed', 'qdevice', 'qnetd')
 # the rules that read PegaProx's database only: they go on while their cluster is out of reach
 # (a QNetd host is no part of the cluster: what is known of it is kept in this process; the
 # OCFS2 status as well, and a domain the loop could not reach reads as unknown there)
-DB_ONLY = ('replication_rpo', 'qnetd', 'ocfs2_health')
+# (site_recovery: the duty to the copies a failover left on this cluster, kept in the plan
+# rows, #806 - most needed while the cluster is the one that is gone)
+DB_ONLY = ('replication_rpo', 'qnetd', 'ocfs2_health', 'site_recovery')
 
 # the fields a matching decision rests on; a rule whose one of these changed starts over
 MATCH_FIELDS = ('metric', 'target_type', 'target_id', 'threshold', 'task_type', 'task_status',
@@ -146,6 +148,7 @@ _THRESHOLDS = {
     'restore_test_age': (30, 1, 365),   # days a guest may go without a restore test that passed
     'qnetd': (0, 0, 0),                 # nothing to set: reachable and running or not
     'ocfs2_health': (0, 0, 1),          # 0: critical and warnings, 1: critical only
+    'site_recovery': (1, 0, 60),        # minutes a copy may wait for its fence while its cluster answers
 }
 _SNAPSHOT_TASKS = frozenset(('qmsnapshot', 'qmdelsnapshot', 'qmrollback',
                              'vzsnapshot', 'vzdelsnapshot', 'vzrollback'))
@@ -358,7 +361,7 @@ def normalize_rule(rule, data, prev_metric=None):
             minutes = _int_in(rule.get('restart_window_minutes'), 1, RESTART_WINDOW_MAX)
         rule['restart_window_minutes'] = minutes or RESTART_WINDOW_DEFAULT
 
-    if metric in ('ceph_health', 'qnetd', 'ocfs2_health'):
+    if metric in ('ceph_health', 'qnetd', 'ocfs2_health', 'site_recovery'):
         rule['target_type'], rule['target_id'] = 'cluster', None
     ttype = rule.get('target_type') or 'cluster'
     tid = rule.get('target_id')
@@ -1846,6 +1849,48 @@ def _eval_ocfs2(rule, seen):
     return p
 
 
+def _eval_site_recovery(rule, seen, now):
+    """MK Dec 2026 (#806) - one incident per guest whose copy on this cluster a failover left
+    behind and PegaProx has not fenced: the fence failed, it is owed longer than the
+    threshold while the cluster answers, both copies took writes, or an earlier version's
+    mark waits for an admin to say which copy counts. A copy seen fenced or gone closes it."""
+    rows = seen.get('sr')
+    if rows is None:
+        return None
+    wait = (_int_in(rule.get('threshold'), 0, 60) or 0) * 60
+    p = _Pass()
+    p.known = {f"sr:{r['plan_id']}:{r['vmid']}" for r in rows}
+    for r in rows:
+        obj = f"sr:{r['plan_id']}:{r['vmid']}"
+        state = r['fence_state'] or 'owed'
+        label = f"{r['vm_name'] or 'guest'} ({r['vmid']})"
+        why = None
+        if r['source_diverged']:
+            why = ('critical', 'ran through the failover: both copies took writes since. PegaProx stopped '
+                               'the copy here; fail back or discard decides which data is kept')
+        elif state == 'failed':
+            why = ('critical', f"could not be fenced: {r['fence_note'] or 'see Site Recovery'}")
+        elif state == 'owed' and r['reachable'] and now - (r['owed_since'] or now) >= wait:
+            why = ('critical', 'is not fenced yet although this cluster answers')
+        elif state == 'review':
+            why = ('warning', 'was failed over by an earlier version: say in Site Recovery which copy counts')
+        if why is None:
+            if state in ('fenced', 'gone'):
+                p.fine[obj] = (f"Resolved: {label}", f"The copy of {label} on this cluster is "
+                                                      f"{'fenced' if state == 'fenced' else 'gone'}.")
+            continue
+        p.firing[obj] = {
+            'object': obj, 'target_type': 'cluster', 'target_id': None,
+            'target_name': f"Site Recovery {r['plan_name']}", 'target_key': '',
+            'name': f"Site Recovery {r['plan_name']}: copy of {label} {state}",
+            'message': (f"Recovery plan '{r['plan_name']}' failed {label} over to '{r['target_name']}'. "
+                        f"Its copy on this cluster {why[1]}."),
+            'value': 1.0, 'display': state, 'severity': why[0],
+            'details': [('Plan', r['plan_name']), ('Guest', label), ('Copy here', state)],
+        }
+    return p
+
+
 def _eval_restarts(rule, seen, cname, cid, now):
     """One incident per guest that started `threshold` times within the window; it closes
     once the guest stayed quiet for a whole window, so a loop is said once, not on every
@@ -2294,6 +2339,8 @@ def _evaluate(A, rule, cid, seen, mutes, settings, now):
             p = _eval_qnetd(rule, seen)
         elif metric == 'ocfs2_health':
             p = _eval_ocfs2(rule, seen)
+        elif metric == 'site_recovery':
+            p = _eval_site_recovery(rule, seen, now)
         elif metric == 'ceph_osd_latency':
             p = _eval_osds(rule, seen)
         elif metric == 'replication_rpo':
@@ -2432,6 +2479,13 @@ def check_event_alerts(now=None):
             else:
                 _note(cid, 'qnetd', True, f"{len(seen['qnetd'])} QNetd host(s): "
                       + (', '.join(r['state'] for r in seen['qnetd']) or 'none attached'))
+        if any(r.get('metric') == 'site_recovery' for r in crules):
+            from pegaprox.background import sr_fence
+            seen['sr'] = sr_fence.alert_view(cid)
+            if seen['sr'] is None:
+                _note(cid, 'site_recovery', False, 'recovery plans unreadable')
+            else:
+                _note(cid, 'site_recovery', True, f"{len(seen['sr'])} copy(ies) a failover left here")
         if any(r.get('metric') == 'ocfs2_health' for r in crules):
             from pegaprox.background import ocfs2_health
             seen['ocfs2'] = ocfs2_health.alert_view(cid, now=now)

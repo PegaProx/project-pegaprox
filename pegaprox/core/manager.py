@@ -9410,6 +9410,18 @@ class PegaProxManager:
         the start. looked is the recovery worker's, for _ha_node_back.
         """
         host = self.host
+        # MK Dec 2026 (#806) - the copy a site recovery failover left on this cluster is kept
+        # from running while the guest runs on the other one: no recovery of it from here
+        try:
+            from pegaprox.background.sr_fence import start_refusals
+            _sr = start_refusals(self.id, [vmid], confirmed=True).get(int(vmid))
+        except Exception as e:
+            _sr = None
+            self.logger.error(f"[HA] site recovery state of {vmid} not read: {e}")
+        if _sr:
+            self._ha_refuse('ha.sr_not_authoritative', f"{vm_type}/{vmid} is not recovered: {_sr[1]}",
+                            node=f'{original_node}/{vmid}')
+            return False
         # automatic failover: the journal run of this recovery, None anywhere else (5.6)
         run = self.__dict__.get('_ha_recovery_runs', {}).get(original_node)
 
@@ -9730,8 +9742,19 @@ class PegaProxManager:
                 continue
             # looked at again right before the starts: the listing may be a while old
             self._ha_hold_if_back(rec)
+            try:
+                from pegaprox.background.sr_fence import start_refusals
+                _sr = start_refusals(self.id, rec['moved'], confirmed=True)
+            except Exception as e:
+                self.logger.error(f"[HA] site recovery state of the moved guests not read: {e}")
+                _sr = {v: ('', 'unread') for v in rec['moved']}
             for vmid in rec['moved']:
                 vm = where.get(vmid)
+                if vmid in _sr:
+                    # MK Dec 2026 (#806) - a copy a site recovery failover left here
+                    self._ha_refuse('ha.sr_not_authoritative', f"moved guest {vmid} is not started: {_sr[vmid][1]}")
+                    started[vmid] = False
+                    continue
                 if not vm or not ha.confirm_step(f'starting the moved guest {vmid}'):
                     started[vmid] = False
                     continue

@@ -877,6 +877,13 @@ AUTOMATIONS = {
     ('pegaprox/core/ocfs2_bundle.py', '_spawn'): (1, 'read'),
     ('pegaprox/background/site_recovery.py', '_migrate_vm_cross_cluster'): (1, 'job'),
     ('pegaprox/background/site_recovery.py', 'start_heartbeat'): (1, 'confirm'),
+    # the fence loop of site recovery on the active (#806): each write to a cluster confirms
+    # on its own (Site.write in CONFIRM_SITES); a pass takes the source clusters side by side,
+    # each on ha.carry
+    ('pegaprox/background/sr_fence.py', 'start'): (1, 'confirm'),
+    ('pegaprox/background/sr_fence.py', 'tick'): (1, 'carry'),
+    # the copies a forced removal of a failed-over guest leaves at the source, detached
+    ('pegaprox/api/site_recovery.py', '_detach_left_copies'): (1, 'job'),
     ('pegaprox/background/syslog_server.py', '_tcp_listener'): (1, 'local'),
     # the retention prune of syslog.db, beside the flushes (MK Dec 2026)
     ('pegaprox/background/syslog_server.py', '_drain_loop'): (1, 'local'),
@@ -1113,8 +1120,12 @@ CONFIRM_SITES = [
      ['enter_maintenance_mode', 'start_node_update']),
     ('pegaprox/api/snapshots.py', '_execute_policy', ['create_snapshot']),
     ('pegaprox/api/snapshots.py', '_prune', ['delete_snapshot', '_api_delete']),
-    ('pegaprox/background/site_recovery.py', 'execute_failover',
-     ['_start_replicated_vm', '_migrate_vm_cross_cluster']),
+    # each guest of a failover in a step of its own since the fence of the copy left at the
+    # source (#806)
+    ('pegaprox/background/site_recovery.py', '_emergency_one', ['_start_replicated_vm']),
+    ('pegaprox/background/site_recovery.py', '_planned_one', ['_migrate_vm_cross_cluster']),
+    ('pegaprox/background/site_recovery.py', '_failback_one', ['_migrate_vm_cross_cluster']),
+    ('pegaprox/background/sr_fence.py', 'Site.write', ['_api_put', '_api_post', '_api_delete']),
     ('pegaprox/background/cross_cluster_replication.py', '_xcrepl_loop', ['Thread']),
     ('pegaprox/background/cross_cluster_lb.py', 'run_cross_cluster_balance_check',
      ['create_api_token', 'remote_migrate_vm']),

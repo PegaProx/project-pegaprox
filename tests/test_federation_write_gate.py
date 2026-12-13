@@ -464,6 +464,8 @@ _FED_BODY_CLUSTER_WRITES = {
     ('POST', '/api/site-recovery/plans/<plan_id>/test'),
     ('POST', '/api/site-recovery/plans/<plan_id>/test/cleanup'),
     ('POST', '/api/site-recovery/plans/<plan_id>/failback'),
+    # deletes or detaches the copies a failover left at the source (#806)
+    ('POST', '/api/site-recovery/plans/<plan_id>/discard'),
     ('POST', '/api/multi-sdn/vnets/<vid>/apply'),
     ('POST', '/api/qnetd/hosts/<host_id>/bulk-setup'),
     ('POST', '/api/cross-cluster-migrate'),

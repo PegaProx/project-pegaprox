@@ -1,0 +1,1660 @@
+# site recovery: the copy a failover leaves behind does not run again by itself (#806)
+# MK Dec 2026
+"""After an emergency failover the replica runs on the target cluster and the guest's old
+copy is still on the source cluster: stopped by the outage, but with its onboot, its PVE HA
+resource and every PegaProx path that starts guests intact. When the site came back the old
+copy started again beside the one on the target, same MACs and addresses, two data sets.
+
+Which copy counts is the guest's mark (site_recovery_vms.failed_over, set: the target's).
+fence_state is the duty that follows from it for the copy at the source:
+
+    ''       nothing owed
+    owed     the copy has to be fenced as soon as its cluster takes a write
+    fenced   seen fenced (network down, onboot 0, HA disabled, stopped, tagged)
+    failed   the last try failed (fence_note), tried again every tick
+    gone     there is no copy at the source (planned failover, deleted, VMID reused)
+    review   a mark from before this release: an admin says which copy counts
+    release  the source counts again, its copy still carries the fence: undone here
+
+The loop below runs on the acting instance only. It reads each source cluster once per tick
+(guests, HA resources, quorum), never per guest, and fences in this order per copy: one
+config write with every NIC link_down=1 and onboot=0, the HA resource disabled, the stop, then
+the tag and the note. Copies found running come first, so their network is down before
+anything is spent on the rest. What the fence changes is written down (source_restore) and
+synced before the first write to PVE, so a restart or a new active undoes exactly that.
+
+PVE starts onboot and HA guests the moment its cluster has quorum, and before quorum nothing
+can be written there. A stale copy can therefore run for a few seconds after its site comes
+back; the loop polls such a cluster every 2 s and cuts the network with its first write.
+
+The steps of a failover, failback or discard that are under way are in sr_phase and
+sr_phase_task with the PVE task they wait on: a row with a phase and no live worker is
+finished or undone from the task's end as PVE has it (reconcile)."""
+
+import json
+import logging
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime
+
+import gevent
+from gevent.lock import BoundedSemaphore
+from gevent.pool import Pool
+
+from pegaprox.core import dbcrypto, ha
+from pegaprox.core.db import get_db
+from pegaprox.globals import cluster_managers
+from pegaprox.utils.audit import log_audit
+from pegaprox.utils.realtime import broadcast_sse
+from pegaprox.utils.sanitization import sanitize_log_message as _sl
+
+logger = logging.getLogger('pegaprox.site_recovery')
+
+TAG_FENCED = 'pegaprox-sr-fenced'
+TAG_ACTIVE = 'pegaprox-sr-active'
+TAG_DETACHED = 'pegaprox-sr-detached'
+REPLICA_TAG = 'pegaprox-replica'
+# PVE renders the notes as markdown; HTML comments stay invisible there
+NOTE_BEGIN = '<!-- pegaprox-sr:begin -->'
+NOTE_END = '<!-- pegaprox-sr:end -->'
+
+TICK = 10                # seconds between two passes
+TICK_QUORUM_WAIT = 2     # while a source cluster with work answers but has no quorum
+VERIFY_EVERY = 60        # fenced copies are looked at again this often
+ONBOOT_BATCH = 100       # onboot is not in the guest list: that many config reads ...
+ONBOOT_EVERY = 600       # ... per cluster in this time
+PER_CLUSTER = 32         # writes in flight per cluster
+PER_NODE = 4             # and per node
+STOP_POLL = 2
+HA_STOP_WAIT = 90        # an HA guest HA did not stop by then is set ignored and stopped here
+STOP_WAIT = 60
+BATCH = 50               # rows per prior record, sync and send_on
+
+OWED, FENCED, FAILED, GONE, REVIEW, RELEASE = 'owed', 'fenced', 'failed', 'gone', 'review', 'release'
+HELD_STATES = (OWED, FENCED, FAILED, REVIEW)
+
+
+def _pause(seconds):
+    time.sleep(seconds)
+
+
+def _now():
+    return time.time()
+
+
+def _stamp():
+    return datetime.utcnow().isoformat()
+
+
+def _epoch(iso):
+    """Seconds of a UTC time as the rows keep it, None when it cannot be read."""
+    try:
+        return (datetime.fromisoformat(str(iso)) - datetime(1970, 1, 1)).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
+class PveError(Exception):
+    pass
+
+
+# --- rows in use by a worker ----------------------------------------------------------------
+
+_busy = set()
+_busy_lock = threading.Lock()
+
+
+def claim(row_id):
+    """The row for one actor: a worker on it or the loop. False when the other has it."""
+    with _busy_lock:
+        if row_id in _busy:
+            return False
+        _busy.add(row_id)
+        return True
+
+
+def let_go(row_id):
+    with _busy_lock:
+        _busy.discard(row_id)
+
+
+@contextmanager
+def holding(row_id):
+    """The row for a worker until the block ends; waits for a pass of the loop on it."""
+    while not claim(row_id):
+        gevent.sleep(0.2)
+    try:
+        yield
+    finally:
+        let_go(row_id)
+
+
+# --- the rows -------------------------------------------------------------------------------
+
+ROW_SQL = ("SELECT v.*, p.name AS plan_name, p.source_cluster AS source_cluster, "
+           "p.target_cluster AS target_cluster FROM site_recovery_vms v "
+           "JOIN site_recovery_plans p ON p.id = v.plan_id")
+# the loop's question each tick, on the partial index idx_sr_vms_fence
+DUE_WHERE = "(v.failed_over > '' OR v.fence_state != '' OR v.sr_phase != '')"
+
+_COLS = frozenset(('fence_state', 'fence_note', 'fence_at', 'source_diverged', 'source_restore',
+                   'sr_phase', 'sr_phase_task', 'failback_base', 'failed_over', 'failed_over_at',
+                   'failed_over_vmid'))
+
+
+def parse(row):
+    """A row as a dict with source_restore and sr_phase_task read."""
+    r = dict(row)
+    for k in ('source_restore', 'sr_phase_task'):
+        try:
+            v = json.loads(r.get(k) or '{}')
+        except (TypeError, ValueError):
+            v = {}
+        r[k] = v if isinstance(v, dict) else {}
+    return r
+
+
+def row(row_id):
+    got = get_db().query_one(ROW_SQL + ' WHERE v.id = ?', (row_id,))
+    return parse(got) if got else None
+
+
+def save(row_id, **cols):
+    """Write fence columns of one row. Dicts go in as JSON."""
+    bad = set(cols) - _COLS
+    if bad:
+        raise ValueError(f'not a fence column: {sorted(bad)}')
+    vals = [json.dumps(v) if isinstance(v, dict) else v for v in cols.values()]
+    get_db().execute(f"UPDATE site_recovery_vms SET {', '.join(f'{k} = ?' for k in cols)} WHERE id = ?",
+                     (*vals, row_id))
+
+
+def synced(what, send=True):
+    """On disk, and to the members of an automatic group at once. Raises OSError when the
+    sync fails: what was to follow must not happen."""
+    dbcrypto.sync_wal(get_db().db_path)
+    if send:
+        ha.send_on(what)
+
+
+def set_phase(row_id, phase, task=None, send=False, **cols):
+    """The step under way on a row, on disk. Sent on to the members only with send: a send
+    walks the shared tables (about 0.4 s at 10k guests), so a step's phase goes along with
+    the next write that is sent anyway (the prior record, the mark), and only the move of a
+    failback, which a new active must not mistake for a stale copy coming back, sends its own."""
+    save(row_id, sr_phase=phase, sr_phase_task=dict(task or {}) if phase else '', **cols)
+    synced(f'the step under way on recovery guest {row_id}', send=send)
+
+
+def note_task(row_id, upid, node=None, cluster=None, step=None):
+    """The PVE task a step now waits on, before the wait: a restart reads its end."""
+    r = row(row_id)
+    if not r or not r['sr_phase']:
+        return
+    task = dict(r['sr_phase_task'])
+    task['upid'] = upid
+    if node:
+        task['node'] = node
+    if cluster:
+        task['cluster'] = cluster
+    if step:
+        task['step'] = step
+    save(row_id, sr_phase_task=task)
+    synced(f'the task of recovery guest {row_id}', send=False)
+
+
+def _cluster_name(cid):
+    mgr = cluster_managers.get(cid)
+    name = getattr(getattr(mgr, 'config', None), 'name', None)
+    return name if isinstance(name, str) and name else cid
+
+
+def _sid(kind, vmid):
+    return f"{'ct' if kind == 'lxc' else 'vm'}:{int(vmid)}"
+
+
+def _kind(row_):
+    return 'lxc' if (row_.get('vm_type') or 'qemu') == 'lxc' else 'qemu'
+
+
+def _tags(value):
+    return [t.strip() for t in str(value or '').replace(',', ';').split(';') if t.strip()]
+
+
+def _onboot(cfg):
+    try:
+        return 1 if int(str((cfg or {}).get('onboot', 0) or 0).strip() or 0) else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _nets(kind, cfg):
+    if kind != 'qemu':
+        return {}
+    return {k: v for k, v in (cfg or {}).items()
+            if k.startswith('net') and k[3:].isdigit() and isinstance(v, str)}
+
+
+def link_down(line, down=True):
+    """A netN line with link_down set (or taken out)."""
+    parts = [p for p in str(line).split(',') if p and not p.startswith('link_down=')]
+    if down:
+        parts.append('link_down=1')
+    return ','.join(parts)
+
+
+def _is_down(line):
+    return any(p.strip() == 'link_down=1' for p in str(line).split(','))
+
+
+def fingerprint(kind, cfg):
+    """What tells this guest from another one later given its VMID: the SMBIOS uuid QEMU got
+    at its creation, and the creation time PVE keeps in meta. '' for a container, whose copy
+    carries the note token instead."""
+    if kind != 'qemu':
+        return ''
+    out = []
+    for part in str((cfg or {}).get('smbios1') or '').split(','):
+        if part.startswith('uuid='):
+            out.append(part)
+    for part in str((cfg or {}).get('meta') or '').split(','):
+        if part.startswith('ctime='):
+            out.append(part)
+    return ','.join(out)
+
+
+def strip_note(text):
+    text = str(text or '')
+    a = text.find(NOTE_BEGIN)
+    if a < 0:
+        return text
+    b = text.find(NOTE_END, a)
+    if b < 0:
+        return text[:a]
+    rest = text[b + len(NOTE_END):]
+    return text[:a] + rest.lstrip('\n')
+
+
+def _note_token(row_):
+    return f"sr:{row_['plan_id']}:{row_['id']}"
+
+
+def note_block(row_, text):
+    return f"{NOTE_BEGIN}\n{text} {_note_token(row_)}\n{NOTE_END}\n"
+
+
+# --- one cluster as a pass sees it --------------------------------------------------------------
+
+class Site:
+    """A cluster in one pass: its guests, HA resources and quorum read once, and the calls."""
+
+    def __init__(self, cid, mgr=None):
+        self.cid = cid
+        self.mgr = mgr if mgr is not None else cluster_managers.get(cid)
+        self.name = _cluster_name(cid)
+        self.guests = None
+        self.ha = None
+        self.quorate = None
+        self.nodes = {}
+        self.calls = 0
+        self._node_locks = {}
+
+    def why_not(self):
+        """Why nothing can be written to this cluster from here now, None when it can."""
+        from pegaprox.core import federation
+        if self.mgr is None:
+            return f"cluster '{self.cid}' is not configured in PegaProx"
+        if getattr(getattr(self.mgr, 'config', None), 'paused', False) is True:
+            return f"'{self.name}' is paused in PegaProx"
+        if not getattr(self.mgr, 'is_connected', False):
+            return f"waiting for '{self.name}' to be reachable"
+        try:
+            if federation.enabled() and not federation.worker_takes_writes_for(self.cid):
+                return f"another PegaProx instance holds the federation lease on '{self.name}'"
+        except Exception as e:
+            return f"the federation lease on '{self.name}' could not be read: {e}"
+        return None
+
+    def _url(self, path):
+        return f"https://{self.mgr.host}:{self.mgr.api_port}/api2/json{path}"
+
+    def get(self, path, params=None):
+        self.calls += 1
+        r = self.mgr._api_get(self._url(path), params=params) if params else self.mgr._api_get(self._url(path))
+        if getattr(r, 'status_code', 0) != 200:
+            raise PveError(f"{path}: HTTP {getattr(r, 'status_code', '?')} {str(getattr(r, 'text', ''))[:200]}")
+        try:
+            return r.json().get('data')
+        except Exception as e:
+            raise PveError(f'{path}: unreadable answer ({e})')
+
+    def write(self, method, path, data=None, params=None, what=None):
+        """Every change the fence sends to a cluster, each one after its own confirm round:
+        a leader that lost its lease writes nothing more (#625)."""
+        if method not in ('PUT', 'POST', 'DELETE'):
+            raise ValueError(method)
+        kw = {}
+        if data is not None:
+            kw['data'] = data
+        if params is not None:
+            kw['params'] = params
+        if not ha.confirm_step(what or f'site recovery: {method} {path} on {self.cid}'):
+            raise PveError('this instance does not hold the lease of its group')
+        self.calls += 1
+        if method == 'PUT':
+            r = self.mgr._api_put(self._url(path), **kw)
+        elif method == 'POST':
+            r = self.mgr._api_post(self._url(path), **kw)
+        else:
+            r = self.mgr._api_delete(self._url(path), **kw)
+        if getattr(r, 'status_code', 0) != 200:
+            raise PveError(f"{method} {path}: HTTP {getattr(r, 'status_code', '?')} "
+                           f"{str(getattr(r, 'text', ''))[:200]}")
+        try:
+            return r.json().get('data')
+        except Exception:
+            return None
+
+    def read(self, guests=True, ha_res=True):
+        """The pass's reads. Raises PveError (or the transport's error) when one fails."""
+        status = self.get('/cluster/status') or []
+        quorate, nodes = None, {}
+        for e in status:
+            if not isinstance(e, dict):
+                continue
+            if e.get('type') == 'cluster':
+                quorate = bool(e.get('quorate'))
+            elif e.get('type') == 'node':
+                nodes[e.get('name')] = bool(e.get('online'))
+        # a single node without a cluster has no quorum to lose
+        self.quorate = True if quorate is None else quorate
+        self.nodes = nodes
+        if guests:
+            self.guests = {}
+            for g in self.get('/cluster/resources', {'type': 'vm'}) or []:
+                try:
+                    self.guests[int(g.get('vmid'))] = g
+                except (TypeError, ValueError):
+                    continue
+        if ha_res:
+            self.ha = {h.get('sid'): h for h in (self.get('/cluster/ha/resources') or [])
+                       if isinstance(h, dict) and h.get('sid')}
+        return self
+
+    def refresh_guests(self):
+        self.guests = {}
+        for g in self.get('/cluster/resources', {'type': 'vm'}) or []:
+            try:
+                self.guests[int(g.get('vmid'))] = g
+            except (TypeError, ValueError):
+                continue
+
+    def node_lock(self, node):
+        lock = self._node_locks.get(node)
+        if lock is None:
+            lock = self._node_locks[node] = BoundedSemaphore(PER_NODE)
+        return lock
+
+    def config(self, node, kind, vmid):
+        return self.get(f'/nodes/{node}/{kind}/{int(vmid)}/config') or {}
+
+    def put_config(self, node, kind, vmid, data, what=None):
+        return self.write('PUT', f'/nodes/{node}/{kind}/{int(vmid)}/config', data=data, what=what)
+
+    def task(self, node, upid):
+        """{status: running|stopped, exitstatus} of a task, PveError when unreadable."""
+        return self.get(f'/nodes/{node}/tasks/{upid}/status') or {}
+
+    def tasks_since(self, node, vmid, since, typefilter):
+        return self.get(f'/nodes/{node}/tasks', {'vmid': int(vmid), 'since': int(since),
+                                                  'typefilter': typefilter, 'source': 'all',
+                                                  'limit': 50}) or []
+
+    def wait_task(self, node, upid, timeout=600):
+        """('ok'|'failed', detail) once the task ended, ('running', '') after timeout."""
+        until = _now() + timeout
+        while True:
+            st = self.task(node, upid)
+            if st.get('status') == 'stopped':
+                ex = str(st.get('exitstatus') or '')
+                return ('ok' if ex == 'OK' or ex.startswith('WARNINGS') else 'failed'), ex
+            if _now() >= until:
+                return 'running', ''
+            _pause(STOP_POLL)
+
+
+def node_of_upid(upid):
+    parts = str(upid or '').split(':')
+    return parts[1] if len(parts) > 2 and parts[0] == 'UPID' else None
+
+
+def task_end(site, task):
+    """'ok', 'failed', 'running' or None (not readable) for a step's recorded task."""
+    upid = (task or {}).get('upid')
+    node = (task or {}).get('node') or node_of_upid(upid)
+    if not upid or not node:
+        return None
+    try:
+        st = site.task(node, upid)
+    except Exception:
+        return None
+    if st.get('status') == 'stopped':
+        ex = str(st.get('exitstatus') or '')
+        return 'ok' if ex == 'OK' or ex.startswith('WARNINGS') else 'failed'
+    return 'running'
+
+
+# --- the fence of one copy, in steps ------------------------------------------------------------
+
+class Copy:
+    """One source copy in a pass."""
+
+    def __init__(self, row_, site):
+        self.row = row_
+        self.site = site
+        self.vmid = int(row_['vmid'])
+        self.kind = _kind(row_)
+        self.sid = _sid(self.kind, self.vmid)
+        self.entry = (site.guests or {}).get(self.vmid)
+        self.node = (self.entry or {}).get('node')
+        self.cfg = None
+        self.prior = dict(row_.get('source_restore') or {})
+        self.prior_new = False
+        self.err = None
+        self.gone = None
+        self.was_running = self.running
+        self.cut = self.ha_done = self.stopped = self.marked = False
+        self.node_down = False
+        # taken over by a run of its plan between this pass's read and its first write: the
+        # pass leaves the row to that run and writes nothing for it
+        self.skip = False
+        self.notes = []
+
+    @property
+    def running(self):
+        return (self.entry or {}).get('status') == 'running'
+
+    @property
+    def ha_entry(self):
+        return (self.site.ha or {}).get(self.sid)
+
+    @property
+    def ok(self):
+        return self.err is None and self.gone is None
+
+    def fail(self, what, e):
+        if self.err is None:
+            node_down = self.node and self.site.nodes.get(self.node) is False
+            if node_down:
+                self.err = (f"node {self.node} is offline: "
+                            + ('HA disabled, ' if self.ha_done else '')
+                            + f"the rest waits for the node ({what}: {e}); the copy cannot run while "
+                              f"{self.node} is down")
+            else:
+                self.err = f'{what}: {e}'
+
+
+def _ours(cfg):
+    return TAG_FENCED in _tags(cfg.get('tags')) or NOTE_BEGIN in str(cfg.get('description') or '')
+
+
+def _job_record(row_):
+    """The source boot settings the replication job last recorded, {} when none."""
+    db = get_db()
+    job = None
+    if row_.get('replication_job_id'):
+        job = db.query_one('SELECT source_onboot, source_ha FROM cross_cluster_replications WHERE id = ?',
+                           (row_['replication_job_id'],))
+    if job is None:
+        job = db.query_one('SELECT source_onboot, source_ha FROM cross_cluster_replications WHERE vmid = ? '
+                           'AND source_cluster = ? AND target_cluster = ? LIMIT 1',
+                           (row_['vmid'], row_['source_cluster'], row_['target_cluster']))
+    if not job:
+        return {}
+    out = {}
+    if job['source_onboot'] is not None:
+        out['onboot'] = int(job['source_onboot'])
+    try:
+        out['ha'] = json.loads(job['source_ha']) if job['source_ha'] else None
+    except (TypeError, ValueError):
+        pass
+    return out
+
+
+def _locate(c):
+    """Step 0: the copy found, its config read, and what the fence will change recorded.
+    Sets c.gone when there is no copy of this guest under the VMID any more."""
+    if c.entry is None:
+        c.gone = f"no guest {c.vmid} on '{c.site.name}' any more"
+        return
+    try:
+        c.cfg = c.site.config(c.node, c.kind, c.vmid)
+    except Exception as e:
+        if c.node and c.site.nodes.get(c.node) is False:
+            # its node is down: nothing of the guest can be read or written there, but its
+            # HA resource is the cluster's and is disabled now (PVE HA would recover the copy
+            # onto another node). What the HA list and the job know is recorded for that; the
+            # rest once the node is back
+            c.node_down = True
+            if not c.prior.get('recorded_at'):
+                ha_e = c.ha_entry
+                c.prior = dict(_job_record(c.row))
+                c.prior.update({
+                    'ha': ({k: ha_e.get(k) for k in ('sid', 'state', 'group', 'max_restart', 'max_relocate',
+                                                      'comment') if ha_e.get(k) not in (None, '')}
+                           if ha_e else None),
+                    'nets': None, 'tags': None, 'fingerprint': '', 'recorded_at': _stamp(), 'partial': True})
+                c.prior_new = True
+            return
+        c.fail('config not read', e)
+        return
+    fp = fingerprint(c.kind, c.cfg)
+    if c.prior.get('partial') and not _ours(c.cfg):
+        # the node is back: the record made while it was down gets what only it could say
+        c.prior.update({'onboot': _onboot(c.cfg), 'nets': _nets(c.kind, c.cfg), 'tags': c.cfg.get('tags') or '',
+                        'fingerprint': fp})
+        c.prior.pop('partial', None)
+        c.prior_new = True
+        return
+    if c.prior.get('fingerprint') and fp and fp != c.prior['fingerprint']:
+        c.gone = f"VMID {c.vmid} on '{c.site.name}' holds another guest now"
+        return
+    if c.kind == 'lxc' and NOTE_BEGIN in str(c.cfg.get('description') or '') \
+            and _note_token(c.row) not in str(c.cfg.get('description') or '') and c.prior.get('recorded_at'):
+        c.gone = f"CT {c.vmid} on '{c.site.name}' carries the note of another guest"
+        return
+    if c.prior.get('recorded_at'):
+        return
+    if _ours(c.cfg):
+        # fenced before and the record lost on the way (a new active without the last sync):
+        # what the replication job last saw of the source is the best there is
+        c.prior = dict(_job_record(c.row), from_job=True)
+        c.prior.update({'nets': None, 'fingerprint': fp, 'recorded_at': _stamp(),
+                        'tags': ';'.join(t for t in _tags(c.cfg.get('tags')) if t not in (TAG_FENCED, TAG_DETACHED))})
+    else:
+        ha_e = c.ha_entry
+        c.prior = {
+            'onboot': _onboot(c.cfg),
+            'ha': ({k: ha_e.get(k) for k in ('sid', 'state', 'group', 'max_restart', 'max_relocate', 'comment')
+                    if ha_e.get(k) not in (None, '')} if ha_e else None),
+            'nets': _nets(c.kind, c.cfg),
+            'tags': c.cfg.get('tags') or '',
+            'fingerprint': fp,
+            'recorded_at': _stamp(),
+        }
+    c.prior_new = True
+
+
+def _record(copies, what):
+    """The priors found in step 0, written and sent on before any of them is changed."""
+    fresh = [c for c in copies if c.prior_new]
+    if not fresh:
+        return True
+    db = get_db()
+    cur = db.conn.cursor()
+    cur.executemany('UPDATE site_recovery_vms SET source_restore = ? WHERE id = ?',
+                    [(json.dumps(c.prior), c.row['id']) for c in fresh])
+    db.conn.commit()
+    try:
+        synced(what)
+    except OSError as e:
+        for c in fresh:
+            c.fail('what the fence changes could not be synced to disk', e)
+        return False
+    for c in fresh:
+        c.prior_new = False
+        c.row['source_restore'] = c.prior
+    return True
+
+
+def _cut(c):
+    """Step 1: every NIC link_down=1 and onboot 0, in one config write."""
+    if not c.ok:
+        return
+    if c.node_down:
+        c.fail('network and onboot not changed', 'the node does not answer')
+        return
+    data = {}
+    if _onboot(c.cfg):
+        data['onboot'] = 0
+    for k, line in _nets(c.kind, c.cfg).items():
+        if not _is_down(line):
+            data[k] = link_down(line)
+    if data:
+        # read again right before the first write: a run of the plan may have taken the
+        # guest meanwhile (a failback, an undo), and then this pass has nothing to do here
+        if not c.row.get('_worker'):
+            fresh = row(c.row['id'])
+            if not fresh or fresh['sr_phase'] or not fresh['failed_over'] \
+                    or fresh['fence_state'] not in (OWED, FAILED, FENCED):
+                c.err = 'a run of the plan took the guest over'
+                c.skip = True
+                return
+        try:
+            with c.site.node_lock(c.node):
+                c.site.put_config(c.node, c.kind, c.vmid, data,
+                                  what=f'fencing {c.sid} on {c.site.cid}: network down, onboot off')
+        except Exception as e:
+            c.fail('network and onboot not changed', e)
+            return
+        c.cfg.update(data)
+    c.cut = True
+
+
+def _ha_off(c):
+    """Step 2: the HA resource disabled, so HA neither starts nor recovers the copy."""
+    if not c.ok:
+        return
+    h = c.ha_entry
+    if h and h.get('state') not in ('disabled', 'ignored'):
+        try:
+            c.site.write('PUT', f'/cluster/ha/resources/{c.sid}', data={'state': 'disabled'},
+                         what=f'fencing {c.sid} on {c.site.cid}: HA disabled')
+        except Exception as e:
+            c.fail('HA resource not disabled', e)
+            return
+        h['state'] = 'disabled'
+    c.ha_done = True
+
+
+def _diverged(c):
+    """The copy ran through the failover: its uptime reaches back past the mark."""
+    up = (c.entry or {}).get('uptime')
+    at = _epoch(c.row.get('failed_over_at'))
+    try:
+        return bool(up) and at is not None and float(up) >= _now() - at
+    except (TypeError, ValueError):
+        return False
+
+
+def _ask_stop(c):
+    """Step 3, the request: HA stops a guest it manages once it is disabled; a QEMU guest
+    whose network is down live gets a shutdown that turns into a stop after 30 s, anything
+    else a stop."""
+    if not c.ok or not c.running:
+        c.stopped = c.ok and not c.running
+        return
+    if _diverged(c) and not c.row.get('source_diverged'):
+        c.row['source_diverged'] = 1
+        save(c.row['id'], source_diverged=1)
+        logger.critical(f"[SR] {c.sid} on '{c.site.name}' ran through the failover of plan "
+                        f"'{_sl(c.row.get('plan_name') or '')}': both copies took writes since. "
+                        f"Stopping the one at the source")
+        log_audit('system', 'site_recovery.source_diverged',
+                  f"Plan '{_sl(c.row.get('plan_name') or '')}': the copy of {c.vmid} on '{c.site.name}' was "
+                  f"running since before the failover, both copies took writes; it is stopped and "
+                  f"kept for salvage", cluster=c.site.name, cluster_id=c.site.cid)
+    h = c.ha_entry
+    if h and h.get('state') != 'ignored':
+        return  # HA stops it
+    hot = str((c.cfg or {}).get('hotplug', 'network') or '')
+    live_cut = c.kind == 'qemu' and hot not in ('0', '') and ('network' in hot or hot == '1')
+    base = f'/nodes/{c.node}/{c.kind}/{c.vmid}/status'
+    try:
+        with c.site.node_lock(c.node):
+            if live_cut:
+                c.site.write('POST', f'{base}/shutdown', data={'timeout': 30, 'forceStop': 1},
+                             what=f'fencing {c.sid} on {c.site.cid}: shutdown')
+            else:
+                c.site.write('POST', f'{base}/stop', data={}, what=f'fencing {c.sid} on {c.site.cid}: stop')
+    except Exception as e:
+        c.fail('not stopped', e)
+
+
+def _wait_stopped(site, copies):
+    """Step 3, the wait: one guest list per poll for all of them. HA guests HA did not
+    stop in time are set ignored and stopped directly."""
+    waiting = [c for c in copies if c.ok and c.running]
+    if not waiting:
+        for c in copies:
+            if c.ok:
+                c.stopped = True
+        return
+    start = _now()
+    escalated = False
+    while waiting:
+        _pause(STOP_POLL)
+        try:
+            site.refresh_guests()
+        except Exception as e:
+            for c in waiting:
+                c.fail('stop not seen', e)
+            return
+        left = []
+        for c in waiting:
+            g = site.guests.get(c.vmid)
+            if g is None or g.get('status') != 'running':
+                c.stopped = True
+                c.entry = g
+            else:
+                left.append(c)
+        waiting = left
+        took = _now() - start
+        if waiting and not escalated and took >= HA_STOP_WAIT:
+            escalated = True
+            for c in waiting:
+                h = c.ha_entry
+                try:
+                    if h and h.get('state') != 'ignored':
+                        site.write('PUT', f'/cluster/ha/resources/{c.sid}', data={'state': 'ignored'},
+                                   what=f'fencing {c.sid}: HA ignored')
+                        h['state'] = 'ignored'
+                    site.write('POST', f'/nodes/{c.node}/{c.kind}/{c.vmid}/status/stop', data={},
+                               what=f'fencing {c.sid}: stop')
+                    c.notes.append('HA did not stop it, set ignored and stopped')
+                except Exception as e:
+                    c.fail('not stopped', e)
+            waiting = [c for c in waiting if c.ok]
+        if waiting and took >= HA_STOP_WAIT + STOP_WAIT:
+            for c in waiting:
+                c.fail('still running', f'not stopped after {int(took)} s')
+            return
+    for c in copies:
+        if c.ok and not c.running:
+            c.stopped = True
+
+
+def _mark(c):
+    """Step 4: the tag and the note. A cluster that refuses them (restricted tags, a full
+    description) leaves the copy fenced all the same, with that said in fence_note."""
+    if not c.ok:
+        return
+    tags = _tags(c.cfg.get('tags'))
+    desc = str(c.cfg.get('description') or '')
+    want_note = (f"**PegaProx Site Recovery:** this copy is NOT authoritative since "
+                 f"{str(c.row.get('failed_over_at') or '')[:19].replace('T', ' ')} UTC. Plan "
+                 f"'{c.row.get('plan_name') or ''}' failed the guest over to "
+                 f"'{_cluster_name(c.row.get('target_cluster'))}' as "
+                 f"{int(c.row.get('failed_over_vmid') or c.vmid)}. PegaProx keeps it stopped: fail back "
+                 f"or discard in PegaProx.")
+    data = {}
+    if TAG_FENCED not in tags:
+        data['tags'] = ';'.join(tags + [TAG_FENCED])
+    if _note_token(c.row) not in desc:
+        data['description'] = note_block(c.row, want_note) + strip_note(desc)
+    if data:
+        try:
+            with c.site.node_lock(c.node):
+                c.site.put_config(c.node, c.kind, c.vmid, data, what=f'fencing {c.sid}: tag and note')
+            c.cfg.update(data)
+        except Exception as e:
+            c.notes.append(f'tag and note not written: {e}')
+            return
+    c.marked = True
+
+
+def _bounded(site, copies, step):
+    if not copies:
+        return
+    pool = Pool(PER_CLUSTER)
+    for c in copies:
+        pool.spawn(_safe, step, c)
+    pool.join()
+
+
+def _safe(step, c):
+    try:
+        step(c)
+    except Exception as e:
+        c.fail(step.__name__.strip('_'), e)
+
+
+def _batches(items, n=BATCH):
+    for i in range(0, len(items), n):
+        yield items[i:i + n]
+
+
+def sweep(site, rows, worker=False):
+    """Fence the copies of `rows` on `site` (read this pass), running ones first.
+    Returns the Copy objects with what happened to each."""
+    copies = []
+    for r in rows:
+        if worker:
+            r['_worker'] = True
+        copies.append(Copy(r, site))
+    running = [c for c in copies if c.running]
+    stopped = [c for c in copies if not c.running]
+    what = f"what the fence changes on '{site.name}'"
+    # (a) the running ones: recorded, then the network down
+    for part in _batches(running):
+        _bounded(site, part, _locate)
+        _record(part, what)
+        _bounded(site, part, _cut)
+    # (b) their HA resources, then (c) the stop requests
+    _bounded(site, [c for c in running if c.ok], _ha_off)
+    _bounded(site, [c for c in running if c.ok], _ask_stop)
+    # (d) the stopped ones: recorded, HA off, network down and onboot off
+    for part in _batches(stopped):
+        _bounded(site, part, _locate)
+        _record(part, what)
+        _bounded(site, [c for c in part if c.ok], _ha_off)
+        _bounded(site, [c for c in part if c.ok], _cut)
+    _wait_stopped(site, running)
+    for c in stopped:
+        if c.ok:
+            c.stopped = True
+    # (e) tag and note
+    _bounded(site, [c for c in copies if c.ok], _mark)
+    return copies
+
+
+def outcome(c):
+    """(fence_state, note) a pass leaves for the copy."""
+    if c.gone:
+        return GONE, c.gone
+    if c.err:
+        return FAILED, c.err
+    bits = []
+    if c.was_running:
+        bits.append('was running: network cut and stopped')
+    else:
+        bits.append('stopped, onboot off' + (', network down' if c.kind == 'qemu' else ''))
+    if c.row.get('source_diverged'):
+        bits.append('ran through the failover (both copies took writes)')
+    bits.extend(c.notes)
+    return FENCED, '; '.join(bits)
+
+
+def finish(copies, audit=True, refenced=False):
+    """Write what a pass did in one transaction, and audit what changed: one line per plan
+    and outcome with the guests in it (a site that comes back with thousands of copies is
+    a handful of lines, not thousands); a copy fenced again is said on its own. Returns the
+    plan ids touched."""
+    if not copies:
+        return set()
+    plans = set()
+    now = _stamp()
+    out = []
+    said = {}
+    for c in copies:
+        if c.skip:
+            continue
+        state, note = outcome(c)
+        out.append((state, note[:500], now, c.row['id']))
+        plans.add(c.row['plan_id'])
+        if audit and (state != c.row.get('fence_state') or refenced):
+            said.setdefault((c.row['plan_id'], state), []).append((c, note))
+    db = get_db()
+    cur = db.conn.cursor()
+    cur.executemany('UPDATE site_recovery_vms SET fence_state = ?, fence_note = ?, fence_at = ? WHERE id = ?', out)
+    db.conn.commit()
+    for (_plan_id, state), items in said.items():
+        c0 = items[0][0]
+        where = dict(cluster=c0.site.name, cluster_id=c0.site.cid)
+        plan = _sl(c0.row.get('plan_name') or '')
+        if state == FENCED and refenced:
+            for c, note in items:
+                log_audit('system', 'site_recovery.source_refenced',
+                          f"Plan '{plan}': the copy of {c.vmid} on '{c.site.name}' was started again and is "
+                          f"fenced again - {note}", **where)
+            continue
+        vmids = sorted(c.vmid for c, _n in items)
+        listed = ', '.join(str(v) for v in vmids[:50]) + (f' and {len(vmids) - 50} more' if len(vmids) > 50 else '')
+        if state == FENCED:
+            log_audit('system', 'site_recovery.source_fenced',
+                      f"Plan '{plan}': the copies of {listed} on '{c0.site.name}' are fenced"
+                      + (f" - {items[0][1]}" if len(items) == 1 else ''), **where)
+        elif state == FAILED:
+            log_audit('system', 'site_recovery.source_fence_failed',
+                      f"Plan '{plan}': the copies of {listed} on '{c0.site.name}' could not be fenced: "
+                      f"{items[0][1]}" + (' (and others, see the plan)' if len(items) > 1 else ''), **where)
+        elif state == GONE:
+            log_audit('system', 'site_recovery.source_gone',
+                      f"Plan '{plan}': no copy of {listed} on '{c0.site.name}' to fence - {items[0][1]}", **where)
+    try:
+        synced('the fence of the recovery guests')
+    except OSError as e:
+        logger.error(f"[SR] fence state not synced to disk: {e}")
+    return plans
+
+
+# --- release: the source counts again ----------------------------------------------------------
+
+def release(site, r):
+    """Undo the fence on the copy of row r as source_restore recorded it. Returns
+    (True, note) or (False, error)."""
+    vmid, kind = int(r['vmid']), _kind(r)
+    prior = r.get('source_restore') or {}
+    entry = (site.guests or {}).get(vmid)
+    if entry is None:
+        return True, f"no guest {vmid} on '{site.name}' to release"
+    node = entry.get('node')
+    try:
+        cfg = site.config(node, kind, vmid)
+    except Exception as e:
+        return False, f'config not read: {e}'
+    fp = fingerprint(kind, cfg)
+    if prior.get('fingerprint') and fp and fp != prior['fingerprint']:
+        return True, f"VMID {vmid} on '{site.name}' holds another guest now, left alone"
+    data = {}
+    if prior.get('onboot') is not None and _onboot(cfg) != int(prior['onboot']):
+        data['onboot'] = int(prior['onboot'])
+    for k, line in (prior.get('nets') or {}).items():
+        cur = cfg.get(k)
+        if cur and cur != line and _is_down(cur) and not _is_down(line):
+            data[k] = line
+    tags = _tags(cfg.get('tags'))
+    if TAG_FENCED in tags or TAG_DETACHED in tags:
+        data['tags'] = ';'.join(t for t in tags if t not in (TAG_FENCED, TAG_DETACHED))
+    if NOTE_BEGIN in str(cfg.get('description') or ''):
+        data['description'] = strip_note(cfg.get('description'))
+    try:
+        if data:
+            site.put_config(node, kind, vmid, data, what=f'releasing the fence of {vmid}')
+        want = (prior.get('ha') or {}).get('state')
+        sid = _sid(kind, vmid)
+        have = (site.ha or {}).get(sid)
+        if want and have and have.get('state') != want:
+            site.write('PUT', f'/cluster/ha/resources/{sid}', data={'state': want},
+                       what=f'releasing the fence of {vmid}: HA {want}')
+        elif want and not have:
+            add_ha(site, kind, vmid, prior['ha'])
+    except Exception as e:
+        return False, str(e)
+    return True, 'released' if prior.get('recorded_at') else 'released (settings before the fence unknown)'
+
+
+def add_ha(site, kind, vmid, rec):
+    """The guest's HA resource back as recorded. A group that no longer exists: added
+    without it, and said."""
+    rec = dict(rec or {})
+    data = {'sid': _sid(kind, vmid), 'state': rec.get('state') or 'started'}
+    for k in ('max_restart', 'max_relocate', 'comment'):
+        if rec.get(k) not in (None, ''):
+            data[k] = rec[k]
+    if rec.get('group'):
+        try:
+            site.write('POST', '/cluster/ha/resources', data=dict(data, group=rec['group']),
+                       what=f'HA back for {vmid}')
+            return ''
+        except PveError as e:
+            if 'group' not in str(e).lower():
+                raise
+            note = f"HA group '{rec['group']}' is gone, added without it"
+    else:
+        note = ''
+    site.write('POST', '/cluster/ha/resources', data=data, what=f'HA back for {vmid}')
+    return note
+
+
+# --- the target copy --------------------------------------------------------------------------
+
+def job_of(r):
+    """The replication job of a plan guest: the linked one, else the guest's one between
+    the plan's clusters that keeps the replica under the VMID it was failed over to."""
+    db = get_db()
+    if r.get('replication_job_id'):
+        j = db.query_one('SELECT * FROM cross_cluster_replications WHERE id = ?', (r['replication_job_id'],))
+        if j:
+            return dict(j)
+    rows = db.query('SELECT * FROM cross_cluster_replications WHERE vmid = ? AND source_cluster = ? '
+                    'AND target_cluster = ?', (r['vmid'], r['source_cluster'], r['target_cluster'])) or []
+    dr = int(r.get('failed_over_vmid') or 0) or int(r['vmid'])
+    rows = [dict(x) for x in rows if (int(x['target_vmid'] or 0) or int(x['vmid'])) == dr]
+    return rows[0] if len(rows) == 1 else None
+
+
+def prepare_target(site, r, job, vm_type=None):
+    """The copy a failover makes authoritative stops looking like a replica: the job tags
+    off, pegaprox-sr-active on, the source's onboot. The job's incremental base goes to the
+    row (failback_base): once the copy runs, a delta from it would land on changed disks.
+    Returns a note, '' when all went."""
+    kind = 'lxc' if (vm_type or r.get('vm_type')) == 'lxc' else 'qemu'
+    dr = int(r.get('failed_over_vmid') or 0) or int(r['vmid'])
+    note = ''
+    if job:
+        base = job.get('last_snapshot') or ''
+        get_db().execute("UPDATE cross_cluster_replications SET last_snapshot = '' WHERE id = ?", (job['id'],))
+        if base:
+            save(r['id'], failback_base=base)
+            r['failback_base'] = base
+    try:
+        entry = (site.guests or {}).get(dr)
+        if entry is None:
+            site.refresh_guests()
+            entry = site.guests.get(dr)
+        if entry is None:
+            return f'copy {dr} not found on {site.name}'
+        node = entry.get('node')
+        cfg = site.config(node, kind, dr)
+        drop = {REPLICA_TAG} | ({f"xcrepl-job-{job['id']}"} if job else set())
+        tags = [t for t in _tags(cfg.get('tags')) if t not in drop and not t.startswith('xcrepl-job-')]
+        if TAG_ACTIVE not in tags:
+            tags.append(TAG_ACTIVE)
+        data = {'tags': ';'.join(tags)}
+        if job and job.get('source_onboot') is not None:
+            data['onboot'] = int(job['source_onboot'])
+        site.put_config(node, kind, dr, data, what=f'the authoritative copy {dr} on {site.cid}')
+    except Exception as e:
+        note = f'the copy on {site.name} keeps its replica tags for now: {e}'
+        logger.warning(f"[SR] {note}")
+    return note
+
+
+def retag_as_replica(site, r, job, ran):
+    """Undo of prepare_target: the copy is the job's replica again (tags, onboot 0), and the
+    incremental base comes back only when the copy never ran."""
+    kind = _kind(r)
+    dr = int(r.get('failed_over_vmid') or 0) or int(r['vmid'])
+    if job:
+        base = '' if ran else (r.get('failback_base') or '')
+        get_db().execute('UPDATE cross_cluster_replications SET last_snapshot = ? WHERE id = ?', (base, job['id']))
+    save(r['id'], failback_base='')
+    try:
+        if site.guests is None:
+            site.refresh_guests()
+        entry = site.guests.get(dr)
+        if entry is None:
+            return f'copy {dr} not found on {site.name}'
+        node = entry.get('node')
+        cfg = site.config(node, kind, dr)
+        tags = [t for t in _tags(cfg.get('tags')) if t != TAG_ACTIVE]
+        for t in [REPLICA_TAG] + ([f"xcrepl-job-{job['id']}"] if job else []):
+            if t not in tags:
+                tags.append(t)
+        site.put_config(node, kind, dr, {'tags': ';'.join(tags), 'onboot': 0},
+                        what=f'copy {dr} on {site.cid} back to a replica')
+    except Exception as e:
+        return f'the copy on {site.name} keeps its tags: {e}'
+    return ''
+
+
+def untag_active(site, kind, vmid):
+    """pegaprox-sr-active off a guest that is a plain guest again."""
+    try:
+        if site.guests is None:
+            site.refresh_guests()
+        entry = site.guests.get(int(vmid))
+        if not entry:
+            return
+        cfg = site.config(entry.get('node'), kind, vmid)
+        tags = _tags(cfg.get('tags'))
+        if TAG_ACTIVE in tags:
+            site.put_config(entry.get('node'), kind, vmid, {'tags': ';'.join(t for t in tags if t != TAG_ACTIVE)},
+                            what=f'{vmid} on {site.cid} is a plain guest again')
+    except Exception as e:
+        logger.warning(f"[SR] tag {TAG_ACTIVE} not taken off {vmid} on {site.cid}: {e}")
+
+
+def tag_active(site, kind, vmid):
+    try:
+        if site.guests is None:
+            site.refresh_guests()
+        entry = site.guests.get(int(vmid))
+        if not entry:
+            return
+        cfg = site.config(entry.get('node'), kind, vmid)
+        tags = _tags(cfg.get('tags'))
+        if TAG_ACTIVE not in tags:
+            site.put_config(entry.get('node'), kind, vmid, {'tags': ';'.join(tags + [TAG_ACTIVE])},
+                            what=f'{vmid} on {site.cid} is the authoritative copy')
+    except Exception as e:
+        logger.warning(f"[SR] tag {TAG_ACTIVE} not put on {vmid} on {site.cid}: {e}")
+
+
+def started_since(site, kind, vmid, since):
+    """True when a start of the guest since `since` (epoch) ended OK or still runs, False
+    when none did, None when PVE could not be asked."""
+    entry = (site.guests or {}).get(int(vmid))
+    if entry is None:
+        return False
+    if entry.get('status') == 'running':
+        return True
+    try:
+        tasks = site.tasks_since(entry.get('node'), vmid, since, 'vzstart' if kind == 'lxc' else 'qmstart')
+    except Exception:
+        return None
+    for t in tasks:
+        st = str(t.get('status') or '')
+        if not st or st == 'OK' or st.startswith('WARNINGS'):
+            return True
+    return False
+
+
+# --- a step a worker did not finish -----------------------------------------------------------
+
+def _unmark(r, **cols):
+    from pegaprox.background.site_recovery import _mark_guest
+    cols.setdefault('sr_phase', '')
+    cols.setdefault('sr_phase_task', '')
+    _mark_guest(r, '', send=True, **cols)
+
+
+def reconcile(r, sites):
+    """A row with a phase and no worker of this process on its plan (the pass asks
+    run_alive before it hands the row here): finish the step or undo it from what PVE says.
+    Returns True when the row changed."""
+    phase, task = r['sr_phase'], r.get('sr_phase_task') or {}
+    src, tgt = r['source_cluster'], r['target_cluster']
+    kind = _kind(r)
+    vmid = int(r['vmid'])
+    if phase == 'failing_over' and r['failed_over'] != 'planned':
+        if not r['failed_over']:
+            # the mark never went in: the target was not started. Whatever the fence before
+            # the start changed at the source (a prior is recorded before the first write) is
+            # undone, the copy there counts
+            fs = RELEASE if r.get('source_restore') else ''
+            save(r['id'], sr_phase='', sr_phase_task='', fence_state=fs)
+            return True
+        t = sites.get(tgt)
+        if t is None:
+            return False
+        dr = int(r.get('failed_over_vmid') or 0) or vmid
+        since = _epoch(task.get('since') or r.get('failed_over_at')) or 0
+        ran = started_since(t, kind, dr, since - 5)
+        if ran is None:
+            return False
+        if ran:
+            save(r['id'], sr_phase='', sr_phase_task='',
+                 fence_state=r['fence_state'] if r['fence_state'] in (FENCED, GONE, FAILED) else OWED)
+            log_audit('system', 'site_recovery.reconciled',
+                      f"Plan '{_sl(r.get('plan_name') or '')}': the failover of {vmid} that a restart cut short "
+                      f"had started its copy on '{t.name}'; the target copy stays authoritative")
+            return True
+        retag_as_replica(t, r, job_of(r), ran=False)
+        fs = RELEASE if r.get('source_restore') and r['fence_state'] in (FENCED, FAILED) else ''
+        _unmark(r, fence_state=fs)
+        log_audit('system', 'site_recovery.reconciled',
+                  f"Plan '{_sl(r.get('plan_name') or '')}': the failover of {vmid} that a restart cut short "
+                  f"never started its copy on '{t.name}'; the source copy counts again")
+        return True
+    if phase == 'failing_over':
+        s = sites.get(task.get('cluster') or src)
+        if s is None:
+            return False
+        end = task_end(s, task)
+        if end is None and not task.get('upid'):
+            # no task noted: the migration was not sent, or the note was lost; the guest
+            # tells where it went
+            t = sites.get(tgt)
+            if t is None:
+                return False
+            if (s.guests or {}).get(vmid) is None and (t.guests or {}).get(vmid) is not None:
+                end = 'ok'
+            elif (s.guests or {}).get(vmid) is not None:
+                end = 'failed'
+        if end in (None, 'running'):
+            return False
+        if end == 'ok':
+            save(r['id'], sr_phase='', sr_phase_task='', fence_state=GONE, fence_note='moved by the planned failover')
+            t = sites.get(tgt)
+            if t is not None:
+                tag_active(t, kind, vmid)
+            return True
+        ha_rec = (r.get('source_restore') or {}).get('ha')
+        if ha_rec and s.ha is not None and _sid(kind, vmid) not in s.ha:
+            try:
+                add_ha(s, kind, vmid, ha_rec)
+            except Exception as e:
+                logger.warning(f"[SR] HA of {vmid} not put back on {s.cid}: {e}")
+                return False
+        _unmark(r, fence_state='', source_restore='')
+        return True
+    if phase == 'failing_back':
+        step = task.get('step')
+        s = sites.get(task.get('cluster') or (src if step == 'delete' else tgt))
+        if s is None:
+            return False
+        end = task_end(s, task)
+        if end == 'running':
+            return False
+        if step == 'delete':
+            home = sites.get(src)
+            if end is None and home is None:
+                return False
+            if end == 'ok' or (end is None and (home.guests or {}).get(vmid) is None):
+                save(r['id'], sr_phase='', sr_phase_task='', fence_state=GONE,
+                     fence_note='the stale copy at home was deleted for the failback; run the failback again')
+            else:
+                save(r['id'], sr_phase='', sr_phase_task='')
+            return True
+        if step == 'migrate':
+            home = sites.get(src)
+            if end is None:
+                dr = sites.get(tgt)
+                if home is None or dr is None:
+                    return False
+                there = (dr.guests or {}).get(int(r.get('failed_over_vmid') or 0) or vmid)
+                end = 'ok' if (home.guests or {}).get(vmid) is not None and there is None else 'failed'
+            if end == 'ok':
+                if home is None:
+                    return False
+                from pegaprox.background.site_recovery import finish_failback
+                finish_failback(r, home)
+            else:
+                save(r['id'], sr_phase='', sr_phase_task='')
+            return True
+        save(r['id'], sr_phase='', sr_phase_task='')
+        return True
+    if phase == 'discarding':
+        s = sites.get(task.get('cluster') or src)
+        if s is None:
+            return False
+        end = task_end(s, task) if task.get('upid') else 'failed'
+        if end in (None, 'running'):
+            return False
+        if end == 'ok':
+            from pegaprox.background.site_recovery import finish_discard
+            finish_discard(r, 'system', mode='delete')
+        else:
+            save(r['id'], sr_phase='', sr_phase_task='')
+        return True
+    save(r['id'], sr_phase='', sr_phase_task='')
+    return True
+
+
+# --- verification of fenced copies ------------------------------------------------------------
+
+_last_verify = {}
+_onboot_at = {}
+
+
+def _needs_refence(site, r):
+    """What undid the fence of a fenced copy, from the guest list and HA read alone: None
+    when nothing did."""
+    g = (site.guests or {}).get(int(r['vmid']))
+    if g is None:
+        return 'gone'
+    if g.get('status') == 'running':
+        return 'running'
+    h = (site.ha or {}).get(_sid(_kind(r), r['vmid']))
+    if h and h.get('state') not in ('disabled', 'ignored'):
+        return 'ha'
+    if TAG_FENCED not in _tags(g.get('tags')):
+        return 'tag'
+    return None
+
+
+def _onboot_due(site, rows):
+    """A rotating batch of config reads per cluster: onboot and NIC links are not in the
+    guest list. Returns the rows whose config shows the fence undone."""
+    now = _now()
+    at, offset = _onboot_at.get(site.cid, (0, 0))
+    if now - at < ONBOOT_EVERY / max(1, (len(rows) + ONBOOT_BATCH - 1) // ONBOOT_BATCH):
+        return []
+    rows = sorted(rows, key=lambda x: x['id'])
+    part = rows[offset:offset + ONBOOT_BATCH]
+    _onboot_at[site.cid] = (now, offset + ONBOOT_BATCH if offset + ONBOOT_BATCH < len(rows) else 0)
+    undone = []
+    for r in part:
+        g = (site.guests or {}).get(int(r['vmid']))
+        if not g:
+            continue
+        try:
+            cfg = site.config(g.get('node'), _kind(r), r['vmid'])
+        except Exception:
+            continue
+        if _onboot(cfg) or any(not _is_down(v) for v in _nets(_kind(r), cfg).values()):
+            undone.append(r)
+    return undone
+
+
+# --- the loop ---------------------------------------------------------------------------------
+
+_running = False
+_wake = None
+
+
+def kick():
+    """The loop runs its next pass now (a fence asked for, a failover through)."""
+    ev = _wake
+    if ev is not None:
+        ev.set()
+
+
+def due_rows():
+    rows = get_db().query(ROW_SQL + ' WHERE ' + DUE_WHERE) or []
+    return [parse(r) for r in rows]
+
+
+class _Sites:
+    """The clusters of a pass, each read once and only when needed."""
+
+    def __init__(self):
+        self.seen = {}
+        self.why = {}
+
+    def get(self, cid, need_quorum=True):
+        if cid not in self.seen:
+            s = Site(cid)
+            why = s.why_not()
+            if why is None:
+                try:
+                    s.read()
+                except Exception as e:
+                    why = f"'{s.name}' could not be read: {e}"
+            self.seen[cid] = None if why else s
+            self.why[cid] = why
+        s = self.seen[cid]
+        if s is not None and need_quorum and not s.quorate:
+            return None
+        return s
+
+    def reason(self, cid):
+        if self.why.get(cid):
+            return self.why[cid]
+        s = self.seen.get(cid)
+        if s is not None and not s.quorate:
+            return f"'{s.name}' answers without quorum: nothing can be written there yet"
+        return None
+
+
+def tick():
+    """One pass. Returns the seconds to the next one."""
+    rows = due_rows()
+    if not rows:
+        return TICK
+    sites = _Sites()
+    touched = set()
+    quorum_wait = False
+    now = _now()
+    from pegaprox.background.site_recovery import run_alive
+
+    # steps a worker left: finished or undone first, from PVE's tasks
+    for r in [x for x in rows if x['sr_phase']]:
+        if run_alive(r['plan_id']) or not claim(r['id']):
+            continue
+        try:
+            if reconcile(r, sites):
+                touched.add(r['plan_id'])
+        except Exception as e:
+            logger.error(f"[SR] the step left on recovery guest {r['vmid']} was not reconciled: {e}")
+        finally:
+            let_go(r['id'])
+
+    rows = [x for x in due_rows() if not x['sr_phase']] if touched else [x for x in rows if not x['sr_phase']]
+    by_src = {}
+    for r in rows:
+        if r['fence_state'] in (OWED, FAILED, RELEASE) or (r['fence_state'] == FENCED and r['failed_over']):
+            by_src.setdefault(r['source_cluster'], []).append(r)
+
+    def one(cid, group):
+        nonlocal quorum_wait
+        work = [r for r in group if r['fence_state'] in (OWED, FAILED, RELEASE)]
+        verify = [r for r in group if r['fence_state'] == FENCED]
+        if verify and now - _last_verify.get(cid, 0) < VERIFY_EVERY and not work:
+            return
+        site = sites.get(cid)
+        if site is None:
+            why = sites.reason(cid)
+            if work and why and 'without quorum' in why:
+                quorum_wait = True
+            for r in work:
+                if why and r['fence_note'] != why:
+                    save(r['id'], fence_note=why[:500])
+                    touched.add(r['plan_id'])
+            return
+        mine = [r for r in work if claim(r['id'])]
+        try:
+            # undone fences of the ones that count at the source again
+            for r in [x for x in mine if x['fence_state'] == RELEASE]:
+                ok, note = release(site, r)
+                if ok:
+                    save(r['id'], fence_state='', fence_note=note[:500], source_restore='', fence_at=_stamp())
+                    log_audit('system', 'site_recovery.source_released',
+                              f"Plan '{_sl(r.get('plan_name') or '')}': the fence of {r['vmid']} on "
+                              f"'{site.name}' is undone ({note})", cluster=site.name, cluster_id=cid)
+                elif r['fence_note'] != note:
+                    save(r['id'], fence_note=f'release: {note}'[:500])
+                touched.add(r['plan_id'])
+            owed = [x for x in mine if x['fence_state'] in (OWED, FAILED) and x['failed_over']]
+            if owed:
+                touched.update(finish(sweep(site, owed)))
+                # the copies this pass fenced were just looked at: the next look in a minute
+                _last_verify[cid] = _now()
+        finally:
+            for r in mine:
+                let_go(r['id'])
+        if verify and now - _last_verify.get(cid, 0) >= VERIFY_EVERY:
+            _last_verify[cid] = now
+            again, partial = [], []
+            for r in verify:
+                what = _needs_refence(site, r)
+                if what == 'gone':
+                    again.append(r)
+                elif what == 'running':
+                    again.append(r)
+                elif what in ('ha', 'tag'):
+                    partial.append(r)
+            again += _onboot_due(site, [r for r in verify if r not in again and r not in partial])
+            mine = [r for r in again + partial if claim(r['id'])]
+            try:
+                if mine:
+                    copies = sweep(site, mine)
+                    for c in copies:
+                        if c.was_running:
+                            logger.warning(f"[SR] the copy of {c.vmid} on '{site.name}' was started again; "
+                                           f"fenced again")
+                    touched.update(finish([c for c in copies if c.was_running], refenced=True))
+                    touched.update(finish([c for c in copies if not c.was_running]))
+            finally:
+                for r in mine:
+                    let_go(r['id'])
+
+    jobs = [gevent.spawn(ha.carry(one), cid, group) for cid, group in by_src.items()]
+    gevent.joinall(jobs)
+    for j in jobs:
+        if j.exception is not None:
+            logger.error(f"[SR] fence pass failed: {j.exception}")
+    for plan_id in touched:
+        try:
+            broadcast_sse('site_recovery', {'plan_id': plan_id, 'fence': fence_counts(plan_id)})
+        except Exception:
+            pass
+    return TICK_QUORUM_WAIT if quorum_wait else TICK
+
+
+def fence_loop():
+    global _running, _wake
+    from gevent.event import Event
+    _running = True
+    _wake = Event()
+    logger.info("[SR] fence loop started")
+    while _running:
+        wait = TICK
+        try:
+            # a standby fences nothing: the rows come to it with the sync
+            if ha.is_active():
+                wait = tick()
+        except Exception as e:
+            logger.error(f"[SR] fence pass error: {e}")
+        _wake.clear()
+        _wake.wait(wait)
+
+
+def start():
+    gevent.spawn(fence_loop)
+
+
+def stop():
+    global _running
+    _running = False
+    kick()
+
+
+# --- a fence now, from a failover worker -----------------------------------------------------
+
+def fence_now(r, src_mgr=None):
+    """The fence of one guest's source copy, inside a failover (the source is reachable).
+    Returns (state, note, quorate): state fenced|gone|failed, quorate False when the source
+    answered without quorum (nothing can start there either)."""
+    site = Site(r['source_cluster'], src_mgr)
+    why = site.why_not()
+    if why:
+        return FAILED, why, None
+    try:
+        site.read()
+    except Exception as e:
+        return FAILED, f"'{site.name}' could not be read: {e}", None
+    if not site.quorate:
+        return FAILED, f"'{site.name}' has no quorum", False
+    c = sweep(site, [r], worker=True)[0]
+    state, note = outcome(c)
+    save(r['id'], fence_state=state, fence_note=note[:500], fence_at=_stamp())
+    synced('the fence of a recovery guest')
+    return state, note, True
+
+
+# --- what the rest of PegaProx asks -------------------------------------------------------------
+
+def fence_counts(plan_id):
+    rows = get_db().query("SELECT fence_state, COUNT(*) AS n, SUM(source_diverged) AS d FROM site_recovery_vms "
+                          "WHERE plan_id = ? AND failed_over > '' GROUP BY fence_state", (plan_id,)) or []
+    out = {k: 0 for k in (OWED, FENCED, FAILED, GONE, REVIEW, 'none')}
+    out['diverged'] = 0
+    for x in rows:
+        out[x['fence_state'] or 'none'] = out.get(x['fence_state'] or 'none', 0) + x['n']
+        out['diverged'] += x['d'] or 0
+    return out
+
+
+def alert_view(cluster_id):
+    """The copies failovers left on `cluster_id` for the site_recovery alert rule
+    (background/alert_events.py), None when the plans cannot be read."""
+    try:
+        rows = get_db().query("SELECT v.vmid, v.vm_name, v.fence_state, v.fence_note, v.source_diverged, "
+                              "v.failed_over_at, v.fence_at, p.id AS plan_id, p.name AS plan_name, "
+                              "p.target_cluster FROM site_recovery_vms v JOIN site_recovery_plans p "
+                              "ON p.id = v.plan_id WHERE p.source_cluster = ? AND v.failed_over > ''",
+                              (cluster_id,)) or []
+    except Exception as e:
+        logger.error(f"[SR] recovery plans unreadable for the alerts: {e}")
+        return None
+    site = Site(cluster_id)
+    reachable = site.why_not() is None
+    out = []
+    for x in rows:
+        state = x['fence_state'] or ''
+        if state == 'gone' and not x['source_diverged']:
+            continue
+        out.append({'vmid': int(x['vmid']), 'vm_name': x['vm_name'] or '', 'fence_state': state,
+                    'fence_note': x['fence_note'] or '', 'source_diverged': bool(x['source_diverged']),
+                    'plan_id': x['plan_id'], 'plan_name': x['plan_name'],
+                    'target_name': _cluster_name(x['target_cluster']), 'reachable': reachable,
+                    'owed_since': _epoch(x['failed_over_at'])})
+    return out
+
+
+def _held(cluster_id, vmids):
+    if not vmids:
+        return {}
+    out = {}
+    vmids = [int(v) for v in vmids]
+    db = get_db()
+    for i in range(0, len(vmids), 500):
+        part = vmids[i:i + 500]
+        rows = db.query("SELECT v.vmid, v.failed_over, v.failed_over_vmid, v.failed_over_at, v.fence_state, "
+                        "p.id AS plan_id, p.name AS plan_name, p.target_cluster FROM site_recovery_vms v "
+                        "JOIN site_recovery_plans p ON p.id = v.plan_id WHERE p.source_cluster = ? "
+                        f"AND v.vmid IN ({','.join('?' * len(part))}) AND v.failed_over > '' "
+                        "AND v.fence_state != 'gone'", (cluster_id, *part)) or []
+        for x in rows:
+            out[int(x['vmid'])] = dict(x)
+    return out
+
+
+def _tags_now(cluster_id, vmids):
+    """{vmid: [tags]} from the cached guest list; {} when it cannot be read."""
+    mgr = cluster_managers.get(cluster_id)
+    try:
+        rows = mgr.get_vm_resources(max_age=30) if mgr is not None else []
+    except Exception:
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    want = {int(v) for v in vmids}
+    out = {}
+    for g in rows:
+        try:
+            v = int(g.get('vmid'))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if v in want:
+            out[v] = _tags(g.get('tags'))
+    return out
+
+
+def start_refusals(cluster_id, vmids, confirmed=False):
+    """{vmid: (code, error)} of the guests PegaProx must not start on `cluster_id`.
+
+    SR_NOT_AUTHORITATIVE: the copy a failover left at the source while the guest runs at
+    the target; no confirmation lets it start (fail back or discard). SR_DETACHED_CONFIRM
+    and SR_REPLICA_CONFIRM: a discarded copy and a replica, started only when the caller
+    confirms (`confirmed`)."""
+    try:
+        held = _held(cluster_id, vmids)
+    except Exception as e:
+        logger.error(f"[SR] start gate could not read the recovery plans: {e}")
+        held = {}
+    out = {}
+    for vmid, h in held.items():
+        out[vmid] = ('SR_NOT_AUTHORITATIVE',
+                     f"This copy of guest {vmid} is not authoritative: recovery plan '{h['plan_name']}' failed it "
+                     f"over to '{_cluster_name(h['target_cluster'])}' as "
+                     f"{int(h['failed_over_vmid'] or vmid)}"
+                     + (" and the copy there counts until an admin decides (review in Site Recovery)"
+                        if h['fence_state'] == REVIEW else '')
+                     + ". Fail it back or discard this copy in Site Recovery.")
+    if confirmed:
+        return out
+    rest = [v for v in vmids if int(v) not in out]
+    if rest:
+        for vmid, tags in _tags_now(cluster_id, rest).items():
+            if TAG_DETACHED in tags:
+                out[vmid] = ('SR_DETACHED_CONFIRM',
+                             f"Guest {vmid} is a copy Site Recovery detached after a failover; the guest runs on "
+                             f"another cluster. Start it only if you mean to run both.")
+            elif REPLICA_TAG in tags and TAG_ACTIVE not in tags:
+                out[vmid] = ('SR_REPLICA_CONFIRM',
+                             f"Guest {vmid} is a replica kept stopped by cross-cluster replication. Started beside "
+                             f"its source it runs the same guest twice; a test failover is the way to look at it.")
+    return out
+
+
+def move_refusal(cluster_id, vmid):
+    """Why guest `vmid` of `cluster_id` may not move to another cluster now, None when it
+    may: the authoritative copy of a failed-over guest, and a held source copy."""
+    try:
+        vmid = int(vmid)
+    except (TypeError, ValueError):
+        return None
+    db = get_db()
+    x = db.query_one("SELECT p.name FROM site_recovery_vms v JOIN site_recovery_plans p ON p.id = v.plan_id "
+                     "WHERE p.target_cluster = ? AND v.failed_over > '' AND (v.failed_over_vmid = ? "
+                     "OR (v.failed_over_vmid IS NULL AND v.vmid = ?)) LIMIT 1", (cluster_id, vmid, vmid))
+    if x:
+        return (f"Guest {vmid} is the authoritative copy of a guest recovery plan '{x['name']}' failed over: "
+                f"it moves to another cluster only by its failback")
+    x = _held(cluster_id, [vmid]).get(vmid)
+    if x:
+        return (f"Guest {vmid} is the copy recovery plan '{x['plan_name']}' left behind: fail it back or "
+                f"discard it in Site Recovery")
+    return None
+
+
+def roles(cluster_id):
+    """{vmid: {...}} of the guests of `cluster_id` site recovery holds: the source copies
+    of failed-over guests (source_held) and the copies running in their place
+    (authoritative_copy). One query each; nothing in normal times."""
+    db = get_db()
+    out = {}
+    for x in db.query("SELECT v.vmid, v.failed_over_vmid, v.failed_over, v.failed_over_at, v.fence_state, "
+                      "v.fence_note, v.source_diverged, p.id AS plan_id, p.name AS plan_name, p.target_cluster "
+                      "FROM site_recovery_vms v JOIN site_recovery_plans p ON p.id = v.plan_id "
+                      "WHERE p.source_cluster = ? AND v.failed_over > '' AND v.fence_state != 'gone'",
+                      (cluster_id,)) or []:
+        out[int(x['vmid'])] = {'role': 'source_held', 'plan_id': x['plan_id'], 'plan': x['plan_name'],
+                               'cluster': x['target_cluster'], 'cluster_name': _cluster_name(x['target_cluster']),
+                               'vmid': int(x['failed_over_vmid'] or x['vmid']), 'since': x['failed_over_at'],
+                               'fence_state': x['fence_state'], 'fence_note': x['fence_note'],
+                               'diverged': bool(x['source_diverged'])}
+    for x in db.query("SELECT v.vmid, v.failed_over_vmid, v.failed_over, v.failed_over_at, p.id AS plan_id, "
+                      "p.name AS plan_name, p.source_cluster FROM site_recovery_vms v "
+                      "JOIN site_recovery_plans p ON p.id = v.plan_id WHERE p.target_cluster = ? "
+                      "AND v.failed_over > ''", (cluster_id,)) or []:
+        dr = int(x['failed_over_vmid'] or x['vmid'])
+        out[dr] = {'role': 'authoritative_copy', 'plan_id': x['plan_id'], 'plan': x['plan_name'],
+                   'cluster': x['source_cluster'], 'cluster_name': _cluster_name(x['source_cluster']),
+                   'vmid': int(x['vmid']), 'since': x['failed_over_at']}
+    return out

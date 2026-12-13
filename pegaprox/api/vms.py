@@ -1905,6 +1905,18 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
     if not volid:
         return jsonify({'error': 'Backup volume ID required'}), 400
 
+    # MK Dec 2026 (#806) - a restore over the copy a failover left at the source brings back
+    # a guest that runs elsewhere now, and with start it is a start of it
+    try:
+        _restore_vmid = int(target_vmid)
+    except (TypeError, ValueError):
+        _restore_vmid = None
+    if _restore_vmid is not None:
+        from pegaprox.background.sr_fence import start_refusals
+        _held = start_refusals(cluster_id, [_restore_vmid], confirmed=True).get(_restore_vmid)
+        if _held:
+            return jsonify({'error': _held[1], 'code': _held[0]}), 409
+
     # NS Aug 2026 (audit re-verify) — authorize the SOURCE backup, not only the URL vmid; else a user
     # scoped to their own VM could restore ANOTHER VM's backup image into it (force=1 when
     # target==vmid) and read the contents. Mirrors pbs.py restore_backup's source check.
@@ -4800,13 +4812,31 @@ def vm_action_api(cluster_id, node, vm_type, vmid, action):
     
     # Check for force parameter (for force stop) - handle empty body gracefully
     force = False
+    sr_confirm = False
     try:
         if request.is_json and request.data:
             data = request.get_json(silent=True) or {}
             force = data.get('force', False)
+            sr_confirm = data.get('sr_confirm') is True
             logging.info(f"[VM-ACTION] Force parameter: {_sl(force)}, raw data: {request.data}")
     except Exception as e:
         logging.warning(f"[VM-ACTION] Error parsing body: {e}")
+
+    # MK Dec 2026 (#806) - the copy a failover left at the source is not started from here
+    # while the guest runs on the target; a detached copy or a replica only when confirmed
+    if action in ('start', 'resume'):
+        from pegaprox.background.sr_fence import start_refusals
+        refused = start_refusals(cluster_id, [vmid], confirmed=sr_confirm).get(int(vmid))
+        if refused:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'vm.start_refused', f"{vm_type.upper()} {vmid} on {node}: {refused[1]}",
+                      cluster=getattr(getattr(manager, 'config', None), 'name', cluster_id))
+            return jsonify({'error': refused[1], 'code': refused[0]}), 409
+        if sr_confirm:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'vm.start_confirmed', f"{vm_type.upper()} {vmid} on {node}: started though site "
+                      f"recovery marks it as a replica or a detached copy",
+                      cluster=getattr(getattr(manager, 'config', None), 'name', cluster_id))
     
     logging.info(f"[VM-ACTION] Executing {action} with force={force}")
     manager = cluster_managers[cluster_id]
@@ -5010,6 +5040,14 @@ def node_guests_action_api(cluster_id, node_name, action):
             act.append(vmid)
         elif wanted is not None:
             skipped.append({'vmid': vmid, 'reason': why})
+
+    if action == 'startall' and act:
+        # MK Dec 2026 (#806) - never the copies a failover left at the source, nor a detached
+        # copy or a replica: those are started one by one, confirmed
+        from pegaprox.background.sr_fence import start_refusals
+        for vmid, (code, why) in start_refusals(cluster_id, act).items():
+            act.remove(vmid)
+            skipped.append({'vmid': vmid, 'reason': why, 'code': code})
 
     if action == 'migrateall' and act:
         # an enforced affinity rule holds a guest back, as in bulk_migrate_api
@@ -9924,7 +9962,7 @@ def _swap_nic_mac(nic_value, new_mac):
 def _capture_vm_identity(mgr, node, vmid, vm_type):
     """Pull hostname/name + per-NIC MAC from a VM's config so the xcrepl flow can
     restore them on the target replica after clone+migrate destroyed both."""
-    out = {'hostname': None, 'name': None, 'nets': {}}
+    out = {'hostname': None, 'name': None, 'nets': {}, 'onboot': None}
     try:
         cfg_url = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{vmid}/config"
         resp = mgr._api_get(cfg_url)
@@ -9932,6 +9970,9 @@ def _capture_vm_identity(mgr, node, vmid, vm_type):
             logging.debug(f"[XCREPL] _capture_vm_identity: GET {cfg_url} -> {resp.status_code}")
             return out
         cfg = resp.json().get('data', {})
+        # MK Dec 2026 (#806) - kept on the job (source_onboot): the replica itself is made
+        # with onboot 0, the copy a failover makes authoritative gets this back
+        out['onboot'] = _onboot_of(cfg)
         if vm_type == 'lxc':
             out['hostname'] = cfg.get('hostname')
         else:
@@ -9944,6 +9985,45 @@ def _capture_vm_identity(mgr, node, vmid, vm_type):
     except Exception as e:
         logging.debug(f"[XCREPL] _capture_vm_identity error: {e}")
     return out
+
+
+def _onboot_of(cfg):
+    """onboot of a guest config as 0/1; PVE leaves it out when it is off."""
+    try:
+        return 1 if int(str((cfg or {}).get('onboot', 0) or 0).strip() or 0) else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _record_source_boot(db, job, source_mgr, vmid, vm_type, onboot):
+    """MK Dec 2026 (#806) - what the source guest's onboot and PVE HA resource were at this
+    run, on the job row: a failover gives the authoritative copy the source's onboot (the
+    replica is kept at 0), and a failback can restore HA at home from it when the guest's own
+    record is gone. One read of the HA resources; a read that fails leaves what is known."""
+    ha_rec = None
+    try:
+        sid = f"{'ct' if vm_type == 'lxc' else 'vm'}:{int(vmid)}"
+        r = source_mgr._api_get(f"https://{source_mgr.host}:{source_mgr.api_port}/api2/json/cluster/ha/resources")
+        if getattr(r, 'status_code', 0) == 200:
+            data = r.json().get('data')
+            if isinstance(data, list):
+                entry = next((x for x in data if isinstance(x, dict) and x.get('sid') == sid), None)
+                ha_rec = '' if entry is None else json.dumps(
+                    {k: entry.get(k) for k in ('sid', 'state', 'group', 'max_restart', 'max_relocate', 'comment')
+                     if entry.get(k) not in (None, '')})
+    except Exception as e:
+        logging.debug(f"[XCREPL] Job {job.get('id')}: HA resources of the source not read: {e}")
+    if onboot not in (0, 1):
+        onboot = None
+    try:
+        if ha_rec is None:
+            db.execute('UPDATE cross_cluster_replications SET source_onboot = COALESCE(?, source_onboot) '
+                       'WHERE id = ?', (onboot, job['id']))
+        else:
+            db.execute('UPDATE cross_cluster_replications SET source_onboot = COALESCE(?, source_onboot), '
+                       'source_ha = ? WHERE id = ?', (onboot, ha_rec, job['id']))
+    except Exception as e:
+        logging.debug(f"[XCREPL] Job {job.get('id')}: source boot settings not recorded: {e}")
 
 
 def _restore_vm_identity(mgr, node, vmid, vm_type, identity, force_onboot_off=False):
@@ -10359,6 +10439,10 @@ def _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, src_cfg, re
                                 f"path, not carried to replica {tgt_vmid}")
                 continue
             payload[k] = src_cfg[k]
+    # MK Dec 2026 (#806) - a replica that boots with its node comes up beside the source it
+    # copies, so it is made with onboot 0 like the local and the full path make theirs; the
+    # source's value is kept on the job for the failover
+    payload['onboot'] = 0
     # net: keep the source model + MAC, remap the bridge to the job's target bridge
     tgt_bridge = (job.get('target_bridge') or 'vmbr0').split(',')[0].split(':')[-1] or 'vmbr0'
     for k, v in src_cfg.items():
@@ -10562,7 +10646,7 @@ def _execute_replication_incremental(job):
         tag_ok, tag_detail = True, ''
         if rebuild:
             _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, cfg, replicated, target_storage, job)
-            try: _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, identity)
+            try: _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, identity, force_onboot_off=True)
             except Exception as e: logging.warning(f"[XCINCR] {job_id}: identity: {e}")
             try: tag_ok, tag_detail = _tag_as_replica(target_mgr, target_node, tgt_vmid, vm_type, job_id)
             except Exception as e:
@@ -10589,6 +10673,7 @@ def _execute_replication_incremental(job):
         # while the tag is missing means the job is already broken and says otherwise.
         if tag_ok:
             _update_repl_status(db, job_id, 'ok', '')
+            _record_source_boot(db, job, source_mgr, vmid, vm_type, _onboot_of(cfg))
         else:
             _update_repl_status(db, job_id, 'error',
                                 _untagged_replica_error(job_id, tgt_vmid, target_node, tag_detail))
@@ -11007,8 +11092,10 @@ def _execute_replication(job, paced=False):
                     # MK May 2026 (#456) — restore source identity on the replica so
                     # DR failover lands on the right hostname + DHCP-MAC. Best-effort —
                     # don't fail the whole replication if this trips.
+                    # MK Dec 2026 (#806) - and onboot 0: the clone came with the source's
                     try:
-                        _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, source_identity)
+                        _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, source_identity,
+                                             force_onboot_off=True)
                     except Exception as e:
                         logging.warning(f"[XCREPL] Job {job_id}: identity restoration failed: {e}")
                     # MK May 2026 (#413) — tag the replica so the safety gate on the next
@@ -11020,6 +11107,7 @@ def _execute_replication(job, paced=False):
                         logging.warning(f"[XCREPL] Job {job_id}: replica-tag write failed: {e}")
                     if tag_ok:
                         _update_repl_status(db, job_id, 'ok', '')
+                        _record_source_boot(db, job, source_mgr, vmid, vm_type, source_identity.get('onboot'))
                     else:
                         _update_repl_status(db, job_id, 'error',
                                             _untagged_replica_error(job_id, tgt_vmid, target_node, tag_detail))
@@ -11715,13 +11803,10 @@ def _delete_replica_target(job):
             return (False, f'VMID {tgt_vmid} is not tagged/named as this job\'s replica — left untouched')
 
         if found.get('status') == 'running':
-            try:
-                stop = mgr._api_post(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{tgt_vmid}/status/stop", data={})
-                st = stop.json().get('data') if stop.status_code == 200 else None
-                if st:
-                    _wait_for_task(mgr, st, timeout=60)
-            except Exception:
-                pass
+            # MK Dec 2026 (#806) - a replica is kept stopped. One that runs is a guest in use
+            # (the authoritative copy of a failed-over guest whose mark is lost, or a replica
+            # somebody started): it is neither stopped nor removed with the job
+            return (False, _running_replica_error(tgt_vmid, node))
         dr = mgr._api_delete(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{tgt_vmid}",
                              params={'purge': 1, 'destroy-unreferenced-disks': 1})
         if dr.status_code != 200:
@@ -11810,6 +11895,17 @@ def delete_cross_cluster_replication(job_id):
         if is_job_inflight(job_id):
             return jsonify({'error': 'Replication job is running',
                             'detail': 'Wait for the current run to finish before deleting with target teardown.'}), 409
+
+    # MK Dec 2026 (#806) - the replica of a job a recovery plan holds is the guest running on
+    # the target now: removing it with the job would destroy the authoritative copy
+    if want_teardown:
+        from pegaprox.background.site_recovery import replication_held_by
+        _held = replication_held_by(job, db)
+        if _held:
+            return jsonify({'error': f"This guest is failed over by recovery plan '{_held}': its replica on "
+                                     f"the target is the running guest. Delete the job without removing "
+                                     f"the target, or fail the guest back first.",
+                            'code': 'SR_FAILED_OVER'}), 409
 
     target_detail = ''
     target_deleted = False
@@ -14445,6 +14541,13 @@ def cross_cluster_migrate_api():
     ok, err = check_cluster_access(target_cluster_id)
     if not ok:
         return err
+
+    # MK Dec 2026 (#806) - the copy a failed-over guest runs as moves only by its failback, and
+    # the one left at the source not at all
+    from pegaprox.background.sr_fence import move_refusal
+    _moved = move_refusal(source_cluster_id, vmid)
+    if _moved:
+        return jsonify({'error': _moved, 'code': 'SR_FAILED_OVER'}), 409
 
     # NS Aug 2026 (audit re-verify) — object-level authz on the SOURCE VM. Cross-cluster migrate
     # relocates and (delete_source defaults True) DELETES the source guest, yet only had the two
