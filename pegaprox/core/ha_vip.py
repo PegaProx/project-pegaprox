@@ -18,9 +18,11 @@ Who may hold it, and when (design sections 5 and 6):
                   35 s after the old lease ends: the two never overlap. A VM that is
                   paused and resumed later is the one exception, bounded by R plus the
                   margin, and the transport guard refuses every write it would make. Its
-                  kernel announces the address by itself on the resume: the holder asks
-                  for its own address every SELF_PROBE_EVERY seconds and goes by what the
-                  members that look report, and takes the caches back.
+                  kernel answers the requests that queued up during the pause the moment
+                  it runs again: the holder asks for its own address every
+                  SELF_PROBE_EVERY seconds, at once when that member is heard again
+                  (member_back), goes by what the members that look report, and takes
+                  the caches back.
   manual mode     the active instance, once a probe finds nobody else answering for the
                   address (and of two that probe at the same moment, the lower MAC goes
                   on). It gives the address up as soon as it learns it is no longer
@@ -76,6 +78,7 @@ UNREACHABLE_AFTER = 120
 FACTS_FRESH = 5.0
 PRIVILEGES_FRESH = 30.0
 BURST = (1.0, 3.0)         # announcements after the claim's own one
+BACK_GAP = 30.0            # a member heard back (member_back) makes the holder ask once in this long
 ANNOUNCE_DEFAULT, ANNOUNCE_MIN, ANNOUNCE_MAX = 60, 10, 600
 HOSTNAME_MAX = 253
 
@@ -284,6 +287,7 @@ class Core:
         self.carrier_lost = None
         self.observed = None        # {at, macs, when, addr}: a standby's look at the address
         self.suspect = None         # {at, macs}: a member that looks heard another host next to us
+        self.again = 0              # announcements still owed after another host answered (BURST)
         self.state, self.why = 'off', ''
         self.error = ''
         self.released = None        # (why, at)
@@ -299,6 +303,7 @@ class Core:
         self.in_use = None
         self.conflict = None
         self.suspect = None
+        self.again = 0
         self.verified = now
         self.error = ''
         self._say('held', link['name'])
@@ -312,6 +317,7 @@ class Core:
         self.burst = []
         self.conflict = None
         self.suspect = None
+        self.again = 0
         self.released = (why, now)
 
     def probed(self, now, kind, started, macs, addr, ifindex, contenders=None):
@@ -454,6 +460,7 @@ class Core:
             # took it by hand
             self.conflict = {'since': now, 'macs': last['macs'], 'alerted': False, 'confirmed': None}
             self.suspect = None
+            self.again = 0
             acts.extend(self._in_conflict(now, v, r, fact, addr))
             return acts
         if self.carrier_lost is None:
@@ -465,13 +472,15 @@ class Core:
             return acts
         ask = False
         if self.suspect is not None:
-            # a member that looks at the address heard another host next to this one
+            # a member that looks at the address heard another host next to this one, or a
+            # member that may have held it before is back (member_back)
             if last is None or last['started'] < self.suspect['at']:
                 ask = True
             elif v['mode'] != 'auto' or (v['renewed_at'] is not None and v['renewed_at'] > self.suspect['at']):
                 # gone again by our own probe, but the caches it moved may still point
                 # there: they come back here (automatic mode once a round started since)
                 self.suspect = None
+                self.again = len(BURST)
                 acts.append(('announce', 'another host answered'))
                 return acts
         # the self-probe on its own period, short whatever announce_s is: another holder
@@ -479,7 +488,10 @@ class Core:
         next_self = h['since'] + POST_CLAIM_PROBE if last is None else last['at'] + SELF_PROBE_EVERY
         if now >= next_self or (last is not None and now < last['at']):
             ask = True
-        due = now if self.last_announce is None or now < self.last_announce else self.last_announce + announce_s
+        # MK Dec 2026 - the announcement after another host answered goes twice more, as the
+        # claim's does (one gratuitous ARP can be lost), each by the rule of the periodic one
+        every = BURST[0] if self.again else announce_s
+        due = now if self.last_announce is None or now < self.last_announce else self.last_announce + every
         if now >= due:
             p = self._fresh_probe(now, ('self',), addr, h['ifindex'], after=self.last_announce)
             if p is None:
@@ -488,6 +500,7 @@ class Core:
             # was due came back. A leader whose renewals stopped (cut off, or a VM paused and
             # resumed) never announces again
             elif v['mode'] != 'auto' or (v['renewed_at'] is not None and v['renewed_at'] > due):
+                self.again = max(0, self.again - 1)
                 acts.append(('announce', 'periodic'))
         if ask and self.probing is None:
             acts.append(('probe', 'self'))
@@ -660,6 +673,8 @@ class _Runtime:
         self.arp = (None, {})      # (facts_at, {iface: arp_ignore}) for the report of this member
         self.known_macs = None     # member id -> [MAC], as members last reported them (the note)
         self.observer_marks = {}   # (member id, family) -> the observation acted on last
+        self.back = {}             # member id -> why, heard back since the last tick (member_back)
+        self.back_at = {}          # member id -> lease time it was last taken (BACK_GAP)
         self.priv = None
         self.priv_at = None
         self.alerts = {}           # kind -> monotonic time of the last one
@@ -1533,6 +1548,49 @@ def poke():
         rt.wake.set()
 
 
+def member_back(member_id, why):
+    """MK Dec 2026 - a member is back that may have led before this instance (ha.py: its
+    renewal of an older term, or its first answer to our renewals after it left several
+    unanswered). A VM paused and resumed answers the ARP and neighbour requests that queued
+    up during the pause, from its MAC, the moment it runs again and before PegaProx there
+    lets go, and the caches of the link follow it. The holder asks the link at its next
+    tick: a conflict if that one still answers, else it announces again (Core.suspect).
+
+    From the request and lease greenlets: it notes the member and wakes the tick, nothing
+    more, and only on an instance that holds an address. A member counts once in
+    BACK_GAP (a leader that is behind renews several times before it steps down). Whether
+    it was noted."""
+    rt = _runtimes.get(ha.instance_id())
+    if rt is None or rt.closed or not any(c.held for c in rt.cores.values()):
+        return False
+    now = ha.ha_clock()
+    last = rt.back_at.get(member_id)
+    if last is not None and 0 <= now - last < BACK_GAP:
+        return False
+    rt.back_at[member_id] = now
+    rt.back[member_id] = why
+    rt.wake.set()
+    return True
+
+
+def _members_back(rt, back, now):
+    """The members member_back noted since the last pass: every family held here asks
+    the link for its address now, unless a conflict or a suspect is under way, which asks
+    anyway. One line per member."""
+    addrs = []
+    for core in rt.cores.values():
+        if core.held is None or core.conflict is not None or core.suspect is not None:
+            continue
+        core.suspect = {'at': now, 'macs': []}
+        addrs.append(core.held['addr'])
+    if not addrs:
+        return
+    # info: a standby or the witness back after a restart says this too; what the link
+    # answers is the news (ha.vip_conflict and its alert)
+    for mid, why in sorted(back.items()):
+        logging.info(f"[HA] member {_label(mid)} {why} - asking the link for {' and '.join(addrs)}")
+
+
 def tick(rt=None):
     """One pass: decide for each family and do it. Never raises."""
     rt = rt or runtime()
@@ -1554,6 +1612,8 @@ def _forget(core):
 
 
 def _tick(rt):
+    # what member_back noted until now is this pass's to act on, or to drop with nothing held
+    back, rt.back = rt.back, {}
     st = ha._load()
     cfg = clean_config(st.get('vip'))
     now = ha.ha_clock()
@@ -1577,6 +1637,8 @@ def _tick(rt):
     v = lease_view(st)
     r = rule(now, v)
     wanted = clean_iface(st.get('vip_iface')) or ''
+    if back:
+        _members_back(rt, back, now)
     for fam in FAMILIES:
         core = rt.cores[fam]
         addr = cfg[fam]

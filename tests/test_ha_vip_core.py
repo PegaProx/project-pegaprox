@@ -1080,9 +1080,12 @@ def test_a_member_that_heard_another_host_has_the_holder_take_the_caches_back(bo
     box.run(6)
     assert box.seg.client[VIP4] == mac_of('a') and len(box.seg.announced) == before + 1
     assert box.core().state == 'held' and box.core().suspect is None
-    # the same look is acted on once
+    # the same look is acted on once: that announcement and its two repeats, one with each
+    # round that comes back (one gratuitous ARP can be lost), and then nothing more
     box.run(20)
-    assert len(box.seg.announced) == before + 1
+    assert len(box.seg.announced) == before + 1 + len(ha_vip.BURST)
+    box.run(20)
+    assert len(box.seg.announced) == before + 1 + len(ha_vip.BURST)
 
 
 def test_a_member_that_heard_another_host_that_still_answers_is_a_conflict(box):

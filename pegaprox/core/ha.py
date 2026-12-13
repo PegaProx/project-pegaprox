@@ -7677,6 +7677,9 @@ _GROUP_KEYS = ('lease', 'leader', 'witness', 'witness_pairing', 'timezone', 'gro
                'site', 'may_lead', 'leader_seen', 'vip', 'vip_iface')
 # a vote round and a renewal both have two seconds (ha_vote.Timings)
 LEASE_CALL_TIMEOUT = 2
+# MK Dec 2026 - a member that left this many renewals in a row unanswered and answers one
+# again is back (_heard_again): a single call lost on a busy link is not
+BACK_AFTER_MISSED = 2
 # how long a status answer counts for the checks before the switch
 LEASE_SEEN_FRESH = 120
 LEASE_IDLE = 1.0
@@ -8389,6 +8392,7 @@ class _LeaseRuntime:
         # only, nothing that decides reads it (_note_lease_gone)
         self.gone = {}
         self.acked = {}                 # member id -> when it last acked a renewal (lease time)
+        self.missed = {}                # member id -> renewals in a row it left unanswered (_heard_again)
         self.reach = {'at': None, 'clusters': {}}
         self.write_failed = None        # why the last write of the lease state failed
         self.looked = None              # when a renewal last had a manual active look (lease time)
@@ -8934,7 +8938,23 @@ def _lease_deliver(rt, item):
     except Exception as e:
         logging.warning(f"[HA] a lease call to member {item[0]} failed: {e}")
     _lease_answer(rt, item, ans)
+    if item[1] == 'renew':
+        _heard_again(rt, item[0], ans)
     _lease_after(rt)
+
+
+def _heard_again(rt, member_id, ans):
+    """A renewal of this instance went to `member_id`, and `ans` came back (None for no
+    answer). A member that left BACK_AFTER_MISSED or more in a row unanswered and answers
+    again, whatever it says, is back: a VM that was paused and resumed (the leader before
+    this one, whose own calls are refused here for its clock, which stood still with it),
+    a host that was down or cut off. The virtual IP held here asks the link whether that
+    one's kernel answered for the address on its way back (ha_vip.member_back)."""
+    if not isinstance(ans, dict):
+        rt.missed[member_id] = rt.missed.get(member_id, 0) + 1
+        return
+    if rt.missed.pop(member_id, 0) >= BACK_AFTER_MISSED:
+        _vip('member_back', member_id, 'answers the renewals of this instance again')
 
 
 def _lease_no(reason):
@@ -9133,6 +9153,11 @@ def lease_request(sender, kind, body):
                 # the instance that started the switch still drives it (Force leader, Q13)
                 rt.switch_heard = ha_clock()
             rt.due = node.next_wake()
+    if kind == 'renew' and ans.get('reason') == 'OLD_EPOCH':
+        # MK Dec 2026 - the sender still leads a term older than this one: a VM paused and
+        # resumed, a process that hung. The virtual IP held here asks the link whether its
+        # kernel answered for the address on the way back, from outside the lock
+        _vip('member_back', sender, 'renewed a term older than this one')
     if took:
         _lease_heard(sender, body)
     elif kind == 'renew' and body.get('switch') is not True:
