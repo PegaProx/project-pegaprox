@@ -1864,12 +1864,14 @@ def _resolve_host(name):
 
 def _url_host(url):
     """The host of `url` as an address compares (2001:0db8::2 is 2001:db8::2), or the name
-    in lower case; None without one."""
+    in lower case and without the root's trailing dot, as clean_hostname keeps a name; None
+    without one."""
     from urllib.parse import urlsplit
     try:
         host = urlsplit(url or '').hostname
-    except ValueError:
+    except (ValueError, TypeError):
         return None
+    host = (host or '').rstrip('.')
     if not host:
         return None
     try:
@@ -2294,18 +2296,8 @@ def names_vip(url, st=None):
     cfg = config(st)
     if cfg is None or not isinstance(url, str):
         return False
-    try:
-        from urllib.parse import urlsplit
-        host = (urlsplit(url).hostname or '').lower()
-    except ValueError:
-        return False
-    if not host:
-        return False
-    try:
-        host = str(ipaddress.ip_address(host))
-    except ValueError:
-        pass
-    return host in {cfg['v4'], cfg['v6'], cfg['hostname']} - {''}
+    host = _url_host(url)
+    return bool(host) and host in {cfg['v4'], cfg['v6'], cfg['hostname']} - {''}
 
 
 def drop_unwanted():

@@ -507,7 +507,10 @@ def test_the_pairing_code_and_the_virtual_ip_are_told_apart_under_the_lock(man, 
     _group(man, seed)
     assert _put(man, {'enabled': True, 'v4': VIP, 'hostname': 'pegaprox.example.com'}).status_code == 200
     with man.g.at('a'):
-        for url in (f'https://{VIP}:5000', 'https://pegaprox.example.com:5000'):
+        # the routes take no name with the root's trailing dot; where the code is made it is
+        # the same name all the same
+        for url in (f'https://{VIP}:5000', 'https://pegaprox.example.com:5000',
+                    'https://PegaProx.example.com.:5000'):
             with pytest.raises(ha.HaError) as e:
                 ha.create_pairing_code(url, '')
             assert ha.VIP_PAIR_ERROR in str(e.value)
