@@ -420,6 +420,19 @@ def takes_switch_back(body, held_mode):
             and (top.get('body') or {}).get('mode') == MODE_MANUAL)
 
 
+def gives_way(held_mode, held_cfg, sender, epoch):
+    """Whether a voter that holds `held_cfg` in `held_mode` leaves it for a chain of
+    `sender` that does not hang off it, in a round of a switch at `epoch`. A manual
+    config does. A pending one does when `sender` did not make it and switches at an
+    epoch above the one it was made in. An automatic one never does. ha.py _gives_way
+    says why; the witness goes by the same rule."""
+    if held_mode == MODE_MANUAL:
+        return True
+    if held_mode != MODE_PENDING or held_cfg.get('by') == sender:
+        return False
+    return type(epoch) is int and epoch > pair(held_cfg['id'])[0]
+
+
 def longest_lease(chain):
     """The longest lease_s in a chain. A promise made under any config of it, and a lease
     counted on one, may still run after the config moved on to a shorter one."""

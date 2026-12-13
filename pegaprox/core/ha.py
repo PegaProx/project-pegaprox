@@ -8877,12 +8877,7 @@ def _gives_way(lease, sender, epoch):
     switch this member leaves can never be committed on the ack it gave before. Under
     one epoch the two settle who leads first, and the maker that steps down hands the
     manual config out itself (_tell_switch_back). An automatic config never gives way."""
-    held = lease.get('mode')
-    if held == ha_vote.MODE_MANUAL:
-        return True
-    if held != ha_vote.MODE_PENDING or lease['cfg'].get('by') == sender:
-        return False
-    return type(epoch) is int and epoch > ha_vote.pair(lease['cfg']['id'])[0]
+    return ha_vote.gives_way(lease.get('mode'), lease['cfg'], sender, epoch)
 
 
 def _lease_adopt(rt, sender, body, replace=False):

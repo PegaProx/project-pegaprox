@@ -681,6 +681,14 @@ class Witness:
             ans = {'ok': False, 'granted': False, 'reason': 'NOT_PENDING', 'epoch': node.epoch}
         else:
             ans = node.on_request(sender, kind, data)
+            if (kind == 'renew' and ans.get('reason') == 'CFG_GAP' and data.get('switch') is True
+                    and data.get('taken_back') is not True and node.view.mode != ha_vote.MODE_AUTO):
+                # a switch of a member promoted by hand, whose chain hangs off nothing
+                # held here: ha.py lease_request takes it the same way (_lease_adopt)
+                again = self._adopt(sender, data, node)
+                if again is not None:
+                    node = again
+                    ans = node.on_request(sender, kind, data)
         if node.view.witness != self.instance_id():
             self.events.append(('not_named', {}))
         # with every answer: the leader shows a witness that cannot write as one that
@@ -750,6 +758,89 @@ class Witness:
                 rec = ha_vote.CfgView(chain[-1]).records.get(sender)
                 return rec.get('public_key') if rec else None
         return None
+
+    # MK Dec 2026 - a member promoted by hand founds a chain of voter configs of its own
+    # (ha.py _lease_found) when it switches the group on, and nothing of it hangs off
+    # the config the witness paired under: every round of the switch came back CFG_GAP
+    # until the witness was paired again. A data member takes such a chain from the
+    # active it follows (ha.py _lease_adopt). The witness follows nobody, so whatever
+    # it takes has to stand on the config it holds.
+
+    def _adopt(self, sender, data, node):
+        """The chain of the switch round `data` in the place of the one held here, by
+        the rule of ha.py _lease_adopt: where the config held here gives way
+        (ha_vote.gives_way), `sender` is one of its data voters, and the oldest config
+        of the round that is newer than it holds together (_anchor_error). That config
+        and the ones after it are taken in one write; the epoch, the vote given in it,
+        the count of writes and the record of a promise go on. The floor goes, as it
+        does on a data member and at a pairing in manual mode: it is one of the chain
+        left behind. Returns the node, None when nothing was taken."""
+        view = node.view
+        if not ha_vote.gives_way(view.mode, view.cfg, sender, data.get('epoch')):
+            return None
+        chain = data.get('chain')
+        if not isinstance(chain, list) or not 0 < len(chain) <= ha_vote.CFG_KEEP + 1:
+            return None
+        cfgs = sorted((c for c in chain if isinstance(c, dict) and ha_vote.pair(c.get('id'))
+                       and ha_vote.pair(c['id']) > view.id), key=lambda c: ha_vote.pair(c['id']))
+        new, why = None, 'it carries no voter config newer than the one held here'
+        if view.witness != self.instance_id():
+            why, cfgs = 'the config held here does not name this witness', []
+        elif sender not in view.data:
+            # its key is in the config held here, its vote is not: no chain starts on its word
+            why, cfgs = 'its sender is no data voter of the config held here', []
+        for cfg in cfgs:
+            why = self._anchor_error(view, sender, cfg)
+            if why:
+                continue
+            try:
+                new = ha_vote.newer_chain([cfg], cfgs, ha_wire.cfg_signed) or [cfg]
+            except ha_vote.CfgRefused as e:
+                why = f'the configs after it do not chain ({e.code})'
+            break
+        if new is not None and new[-1]['body']['mode'] == ha_vote.MODE_AUTO:
+            new, why = None, 'a round of a switch carries no automatic config'
+        if new is None:
+            self.events.append(('adopt_refused', {'from': sender, 'why': why}))
+            return None
+        try:
+            self.write(dict(self.st, cfg=new[-1], cfg_chain=new[:-1][-ha_vote.CFG_KEEP:],
+                            floor_cv=list(ha_vote.ZERO)))
+        except Exception:
+            # write() said so; the round gets the answer it had
+            return None
+        self.events.append(('adopted', {'from': sender, 'held': list(view.id), 'cfg': list(new[-1]['id'])}))
+        self.node = None
+        return self._node()
+
+    def _anchor_error(self, view, sender, cfg):
+        """'' when the voter config `cfg` can be where the chain of this witness starts
+        over, going by the config held here (`view`): ha.py _anchor_error, with the keys
+        that config names in the place of a member list."""
+        body = cfg.get('body')
+        if ha_vote.body_error(body):
+            return 'it is no voter config'
+        if ha_vote.pair(cfg['id'])[0] <= view.id[0]:
+            # a promotion by hand founds its chain at an epoch above every one it saw
+            # (ha.py _promote, force_leader): one of the same epoch is no such chain
+            return 'its epoch is not above the one of the config held here'
+        records = {rec['id']: rec for rec in body['voters']}
+        by = cfg.get('by')
+        signer = records.get(by)
+        if (not signer or not signer.get('voter') or by not in view.data
+                or signer['public_key'] != view.records[by]['public_key']
+                or not ha_wire.cfg_signed(signer['public_key'], bytes.fromhex(ha_vote.cfg_digest(cfg)),
+                                          cfg.get('sig'))):
+            return 'none of the data voters of the config held here signed it'
+        mine, held = body.get('witness') or {}, view.cfg['body'].get('witness') or {}
+        if mine.get('id') != self.instance_id() or mine.get('public_key') != held.get('public_key'):
+            return 'it does not name this witness with its key'
+        if sender not in records:
+            return 'it does not name its sender'
+        for mid, rec in view.records.items():
+            if mid in records and records[mid]['public_key'] != rec['public_key']:
+                return f'it names member {mid[:8]} with another key than the config held here'
+        return ''
 
     def _note_skew(self, sender, headers, wall=None):
         """How far the caller's wall clock is from ours, from the time it signed (whole
@@ -1208,6 +1299,19 @@ class Witness:
                 logging.warning(f"[witness] the state file {self.path} can be written again")
             elif name == 'cfg':
                 logging.info(f"[witness] voter config {(info.get('cfg') or {}).get('id')}")
+            elif name == 'adopted':
+                logging.warning(f"[witness] took the voter configs of member {str(info.get('from'))[:8]} up "
+                                f"to {info.get('cfg')}: their chain does not hang off the config "
+                                f"{info.get('held')} held here, which gave way to it (a member promoted by "
+                                "hand or forced to lead founded it)")
+            elif name == 'adopt_refused':
+                # a switch asks again every few seconds: said once per member and reason
+                key = ('adopt_refused', info.get('from'), info.get('why'))
+                if key not in self.said:
+                    self.said.add(key)
+                    logging.warning(f"[witness] the voter config from member {str(info.get('from'))[:8]} was "
+                                    f"not taken: {info.get('why')} - if that member leads the group now, "
+                                    "switch back to manual mode there, remove the witness and add it again")
             elif name == 'skew':
                 logging.warning(f"[witness] the clock of member {info['member'][:8]} is {info['skew']} s "
                                 f"off this one - automatic failover needs {ha_vote.SKEW_LIMIT} s or "
