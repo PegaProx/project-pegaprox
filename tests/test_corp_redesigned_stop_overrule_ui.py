@@ -11,6 +11,10 @@ The logic runs in node from web/src/cr_vm.js; the runtime tests drive the built 
 Chromium on the guest view fake of tests/test_corp_redesigned_vm_ui.py. They skip without
 Playwright. LW Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -22,6 +26,8 @@ import pytest
 from test_corp_redesigned_guard_ui import FIXED, METRICS, TASKS, _upid
 from test_corp_redesigned_vm_ui import _no_errors, _open_guest, browser, open_app, playwright  # noqa: F401
 from test_ha_ui import LANGS, _blocks
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEYS = ('searchSyntaxLock', 'searchSyntaxHa', 'crVmStopOverrule')
@@ -213,6 +219,7 @@ def test_runtime_german(open_app):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_its_force_stop(open_app):
     app = open_app(layout='corporate', extra=_tasks(_down('vzshutdown', 101)))
     page = app.page

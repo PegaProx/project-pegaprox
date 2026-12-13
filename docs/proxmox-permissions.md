@@ -57,6 +57,11 @@ Optional, each adds to the role:
 
 The role goes on `/` and propagates, so it reaches every guest, storage and node.
 
+Site Recovery keeps the copy an emergency failover leaves at the source from running again:
+on that cluster it changes the copy's network cards and options, stops it and disables its HA
+resource, so the source cluster's role needs the base privileges above and `haConfig`
+(`Sys.Console`) for guests in PVE HA (see `site-recovery.md`).
+
 Not in the recipe: the SDN editor (zones, vnets, subnets: `SDN.Allocate`) and adding or
 changing storage, PBS included (`Datastore.Allocate`). A role for those needs the
 privilege added by hand.

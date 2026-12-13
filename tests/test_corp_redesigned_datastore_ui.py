@@ -579,7 +579,8 @@ def _classic_actions(app, name):
 def test_runtime_the_actions_are_classic_s_for_the_same_permissions(open_app, who):
     admin, perms, want = PERMS[who]
     seen = {}
-    for layout in ('corporate', 'modern', LAYOUT):
+    # classic Corporate drew the same classic tab as Modern until 1.6 retired it
+    for layout in ('modern', LAYOUT):
         app = open_app(layout=layout, admin=admin, permissions=perms, content=PARITY_CONTENT)
         page = _tab(app)
         got = {}
@@ -593,7 +594,7 @@ def test_runtime_the_actions_are_classic_s_for_the_same_permissions(open_app, wh
                 got[name] = _classic_actions(app, name)
         seen[layout] = got
         assert app.errors == [], (layout, app.errors)
-    assert seen['corporate'] == want and seen['modern'] == want, seen
+    assert seen['modern'] == want, seen
     assert seen[LAYOUT] == want, ('the preview offers what classic offers', seen)
 
 

@@ -1334,6 +1334,10 @@ def get_vmware_migration_plan(vmware_id, vm_id):
     else:
         vm_data['nics'] = [{k: n[k] for k in _V2P_PLAN_NIC_KEYS if k in n} if isinstance(n, dict) else {}
                            for n in _nics]
+        # MK Dec 2026 - the export itself carries hardware and guest_OS (for the dialog's Auto
+        # labels): not adding them was not enough, they reached this caller from there
+        for _k in ('hardware', 'cpu', 'memory', 'guest_OS', 'notes'):
+            vm_data.pop(_k, None)
     vm_data['details'] = bool(_may_view)
     
     # Available Proxmox targets — only clusters the caller may reach (don't leak others' topology)
@@ -1513,6 +1517,13 @@ def start_vmware_migration(vmware_id, vm_id):
     mgr.ensure_connected()
     vm_detail = mgr.get_vm(vm_id)
     vm_name = vm_detail.get('data', {}).get('name', vm_id) if 'data' in vm_detail else vm_id
+    # MK Dec 2026 (#1248) - the door of the Windows fields, for what needs the guest: a SCSI
+    # controller on auto that this guest cannot boot from is refused, dry run or not
+    from pegaprox.core import v2p_twostage as _v2p_ts
+    _vd = vm_detail.get('data') if isinstance(vm_detail, dict) and isinstance(vm_detail.get('data'), dict) else {}
+    _ts_refused = _v2p_ts.guest_refusal(data, _vd)
+    if _ts_refused:
+        return jsonify({'error': _ts_refused}), 400
 
     # the plan against the target node: what a dry run answers with, and the allowlist the
     # bridges and storages of nic_map / disk_map have to be on before anything starts
@@ -1695,8 +1706,10 @@ def check_vmware_guest_login(vmware_id, vm_id):
     MK Nov 2026 - body {guest_user, guest_password}. One login attempt in the guest over the ESXi
     guest operations per call (never retried: a wrong password tried in a loop locks the
     account), at most 15 per caller in 5 minutes over all guests and 5 per caller and guest
-    (429). Answers {ok, tools_running, windows, error}. Nothing of the body is stored, logged
-    or audited."""
+    (429). Answers {ok, tools_running, windows, error}. Nothing of the body is stored. A check
+    that tried the login and failed is audited (vmware.guest_login.failed) with the caller, the
+    guest and the account name tried, never the password: unaudited, the route was a way to
+    try Windows passwords against the guests unseen."""
     from pegaprox.core import v2p_guestprep
     from pegaprox.core.esxi_guestops import GuestSession, GuestOpsError
     if vmware_id not in vmware_managers:
@@ -1734,7 +1747,16 @@ def check_vmware_guest_login(vmware_id, vm_id):
     except GuestOpsError as e:
         out['error'] = e.msg
     finally:
-        sess.close()
+        # the session goes first: an audit that fails must not leave it open in the guest
+        try:
+            sess.close()
+        finally:
+            if not out['ok']:
+                # MK Dec 2026 - the account name and nothing else of the body (no control
+                # characters in it, _winprep_refusal saw to that)
+                log_audit(who, 'vmware.guest_login.failed',
+                          f"Windows login check failed in guest {vm_id} @ {getattr(mgr, 'name', None) or vmware_id} "
+                          f"as '{data['guest_user']}'")
     return jsonify(out)
 
 

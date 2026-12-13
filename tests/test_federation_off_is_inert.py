@@ -1,6 +1,6 @@
 """With the federation switched off, nothing of it runs.
 
-The federation is experimental and off by default: the server setting
+The federation is off by default: the server setting
 federation_enabled is false (an admin switches it on in the settings), and
 PEGAPROX_FEDERATION is not set ('1' forces it on, '0' off). Its hooks sit in paths
 every install takes - the exits to the clusters, the LDAP and OIDC provisioning, the

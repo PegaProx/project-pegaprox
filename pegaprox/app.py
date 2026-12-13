@@ -2049,6 +2049,13 @@ def main(debug_mode=False):
         from pegaprox.api.plugins import start_plugin_backgrounds
         start_plugin_backgrounds()
 
+        # MK Dec 2026 - classic Corporate is gone with 1.6: its accounts and its interface lock
+        # move to Corporate Redesigned. Asked right before it writes, as recover_orphan_runs
+        # does; a standby takes them with the next sync, and until then reads them as the redesign
+        if ha.is_active():
+            from pegaprox.core.db import get_db
+            get_db().retire_classic_corporate()
+
     # #625: pulls from the active on a standby, watches the peer on an active,
     # idles while unpaired
     ha.start_loop()

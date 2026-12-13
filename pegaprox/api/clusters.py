@@ -25,7 +25,7 @@ from pegaprox.utils.sanitization import sanitize_log_message as _sl  # CWE-117
 from pegaprox.utils.rbac import (
     invalidate_tenants_cache,
     has_permission, get_user_clusters, filter_clusters_for_user,
-    user_can_access_vm, invalidate_pool_cache, get_vm_acls,
+    user_can_access_vm, invalidate_pool_cache, user_vm_access,
 )
 from pegaprox.utils.realtime import broadcast_sse, broadcast_update, push_immediate_update
 from pegaprox.core.config import load_config, save_config
@@ -226,14 +226,41 @@ def _added_already(pve_id, exclude=None):
 _adding = threading.Lock()
 
 
+def _caller_lists(cluster_id):
+    """Whether GET /api/clusters shows `cluster_id` to the caller: one of their tenant's
+    clusters (all without a list) with cluster.view, or one where they hold a VM ACL or a
+    pool grant. The rule of get_clusters for one cluster."""
+    user = build_authz_user(request.session.get('user', ''), request.session)
+    allowed = get_user_clusters(user)
+    if has_permission(user, 'cluster.view') and (allowed is None or cluster_id in allowed):
+        return True
+    from pegaprox.utils.rbac import load_vm_acls, acl_grants_user
+    name = user.get('username', '')
+    if any(acl_grants_user(acl, name) for acl in (load_vm_acls().get(cluster_id) or {}).values()):
+        return True
+    try:
+        return cluster_id in get_db().get_user_pool_clusters(name, user.get('groups', []))
+    except Exception:
+        return False
+
+
 def _already_added_refusal(manager, exclude=None):
     """409 when the cluster `manager` just connected to is added here already under
-    another entry, else None. An API token the connect made for it goes again."""
+    another entry, else None. An API token the connect made for it goes again.
+
+    MK Dec 2026 - the entry is named only to a caller the cluster list shows it to, as
+    also_added_as there. Any other, another tenant's say, refuses all the same without its
+    id or name."""
     same = _added_already(getattr(manager.config, 'pve_cluster_id', ''), exclude)
     if not same:
         return None
-    cid, name = same[0]
     _drop_minted_token(manager)
+    seen = [(cid, name) for cid, name in same if _caller_lists(cid)]
+    if not seen:
+        return jsonify({'error': 'This Proxmox VE cluster is added already, under an entry an '
+                                 'administrator can tell you about',
+                        'code': 'cluster_already_added'}), 409
+    cid, name = seen[0]
     return jsonify({'error': f"This Proxmox VE cluster is added already, as '{name}'",
                     'code': 'cluster_already_added',
                     'existing_cluster': {'id': cid, 'name': name}}), 409
@@ -268,8 +295,9 @@ _NOT_FROM_THE_BODY = ('paused', 'paused_by', 'paused_at', 'paused_note', 'pve_cl
 def add_cluster():
     """Add a new cluster
 
-    MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name}, when the
-    Proxmox VE cluster is configured already: told by its cluster id (PVE 9.3+)."""
+    MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name} where the
+    cluster list shows the caller that entry, when the Proxmox VE cluster is configured
+    already: told by its cluster id (PVE 9.3+)."""
     data = request.json
 
     # Validate required fields
@@ -575,7 +603,8 @@ def reconfigure_cluster(cluster_id):
     Keeps same cluster_id so VM ACLs, replication jobs etc. stay intact.
 
     MK Dec 2026 - 409 cluster_already_added when it points at a cluster configured under
-    another entry, 409 CLUSTER_PAUSED while the cluster is paused.
+    another entry (existing_cluster where the caller sees that entry), 409 CLUSTER_PAUSED
+    while the cluster is paused.
     """
     # NS Jul 2026 (CodeAnt re-scan auth-bypass/IDOR) — cluster-scoped route was missing the tenant gate
     ok, err = check_cluster_access(cluster_id)
@@ -2477,7 +2506,6 @@ def get_cluster_resources(cluster_id):
 
     # NS Aug 2026 — build the authz user so an admin-owned scoped API token is floored to its
     # effective_role (the stored-role fast-path let such a token see everything).
-    from pegaprox.utils.rbac import user_can_access_vm as _ucav
     from pegaprox.utils.auth import build_authz_user
     user = build_authz_user(request.session['user'], request.session)
     user['username'] = request.session['user']
@@ -2498,7 +2526,7 @@ def get_cluster_resources(cluster_id):
     # portal-only user querying /resources directly saw every VM + template. Route pool-scoped
     # callers, like non-owners, through the same per-VM user_can_access_vm check (which confines
     # them to exactly their ACL + pool VMs), so the list matches per-VM access. Pure operators with no
-    # pool/ACL grant keep the restrictive tenant-owner listing below unchanged.
+    # pool/ACL grant keep the tenant-owner listing below.
     # sec (private disclosure Sep 2026): this predicate was open-coded here as
     # `(not owner) or user_has_any_pool_access(...)`, which asks about POOL grants only. A caller
     # whose tenant OWNS the cluster and who is confined by a VM-ACL instead of a pool has neither
@@ -2508,47 +2536,96 @@ def get_cluster_resources(cluster_id):
     # this one kept its copy. Use the shared predicate so the two cannot drift again.
     from pegaprox.api.helpers import caller_is_scoped as _scoped
     if _scoped(user, cluster_id):
+        # MK Dec 2026 - one user_vm_access for the list, not user_can_access_vm per guest: that
+        # ran four or five SQL statements a guest and held the hub 2-11 s per poll at 10k guests
+        may_view = user_vm_access(user, cluster_id, 'vm.view')
         filtered = []
         for vm in all_resources:
             _vmid = vm.get('vmid')
             if _vmid is None:
                 continue
             try:
-                if _ucav(user, cluster_id, int(_vmid), 'vm.view', vm.get('type')):
+                if may_view(int(_vmid), vm.get('type')):
                     filtered.append(vm)
             except Exception:
                 continue
         return jsonify(filtered)
 
-    # LW: Filter VMs based on ACLs - only show VMs user can access (tenant-owner, restrictive listing)
-    acls = get_vm_acls()
-    cluster_acls = acls.get(cluster_id, {})
+    # MK Dec 2026 - an ACL row grants, it hides nothing. This branch listed a guest with a row
+    # only to the accounts the row names, so the tenant's own operators lost it here while
+    # GET /vms, the per-VM routes and the resources stream showed it to them. The same answer
+    # as the stream now: what the role or a grant lets this caller view.
+    may_view = user_vm_access(user, cluster_id, 'vm.view')
+    if getattr(may_view, 'everything', False):
+        return _whole_list_answer(cluster_id, all_resources, snapshot)
+    return jsonify([vm for vm in all_resources if may_view(vm.get('vmid'), vm.get('type'))])
 
-    # if no ACLs defined for this cluster, check if user has general vm.view permission
-    if not cluster_acls:
-        if has_permission(user, 'vm.view'):
-            return _whole_list_answer(cluster_id, all_resources, snapshot)
-        else:
-            return jsonify([])  # no vm.view permission and no ACLs
 
-    # filter resources - show VMs user has ACL access to OR general vm.view permission
-    filtered = []
-    has_general_view = has_permission(user, 'vm.view')
+# MK Dec 2026 - what the guest menus and buttons offer. They asked the account's global list,
+# and since a grant on a guest is enough on its routes (as in Proxmox VE) that list hid what an
+# ACL row or a pool grant lets an account do, and offered what a denial takes away. These are
+# the permissions of the per-VM routes; vm.backup stands for backup now (the role's
+# backup.create with it, or a grant carrying vm.backup on the guest).
+GUEST_ACTION_PERMS = ('vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.config', 'vm.snapshot',
+                      'vm.backup', 'vm.clone', 'vm.migrate', 'vm.delete')
 
-    for vm in all_resources:
-        vmid = str(vm.get('vmid', ''))
-        vm_acl = cluster_acls.get(vmid, {})
 
-        if vm_acl:
-            # VM has specific ACL - check if user is in whitelist
-            allowed_users = vm_acl.get('users', [])
-            if user['username'] in allowed_users or '*' in allowed_users:
-                filtered.append(vm)
-        elif has_general_view:
-            # No specific ACL but user has general view permission
-            filtered.append(vm)
+@bp.route('/api/clusters/<cluster_id>/guest-permissions', methods=['GET'])
+@require_auth()
+def get_guest_permissions(cluster_id):
+    """What the caller may do on the guests of a cluster, as the per-VM routes decide it
 
-    return jsonify(filtered)
+    Answer: {all: the permissions held on every guest the caller may view here, guests: {vmid:
+    the further ones held on that guest}}. A guest the caller may not view is not named. With
+    ?vmid=<id> (and ?type=qemu|lxc where it is known) only that guest: {vmid, permissions}.
+    The permissions are those of the guest routes: vm.start, vm.stop, vm.restart, vm.console,
+    vm.config, vm.snapshot, vm.backup (backup now), vm.clone, vm.migrate, vm.delete. What a
+    route asks beyond the guest (the node a guest may go to, a quota) is the route's answer.
+    """
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return err
+    if cluster_id not in cluster_managers:
+        return jsonify({'error': 'Cluster not found'}), 404
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import acts_as_admin, vm_grant_carries
+    user = build_authz_user(request.session['user'], request.session)
+    user['username'] = request.session['user']
+    by_role = has_permission(user, 'backup.create')
+
+    one = request.args.get('vmid')
+    if one is not None:
+        if not str(one).isdigit():
+            return jsonify({'error': 'vmid is a number'}), 400
+        vmid, kind = int(one), request.args.get('type') or None
+        if kind not in (None, 'qemu', 'lxc'):
+            return jsonify({'error': 'type is qemu or lxc'}), 400
+        if not user_can_access_vm(user, cluster_id, vmid, 'vm.view', kind):
+            return jsonify({'vmid': vmid, 'permissions': []})
+        held = [p for p in GUEST_ACTION_PERMS if user_can_access_vm(user, cluster_id, vmid, p, kind)
+                and (p != 'vm.backup' or by_role or vm_grant_carries(user, cluster_id, vmid, p, kind))]
+        return jsonify({'vmid': vmid, 'permissions': held})
+
+    if acts_as_admin(user):
+        return jsonify({'all': list(GUEST_ACTION_PERMS), 'guests': {}})
+    mgr = cluster_managers[cluster_id]
+    rows = mgr.get_vm_resources(max_age=6) if mgr.is_connected else []
+    if getattr(rows, 'unavailable', False):
+        rows = []
+    sees = user_vm_access(user, cluster_id, 'vm.view')
+    guests = [(r.get('vmid'), r.get('type')) for r in rows or []
+              if isinstance(r, dict) and r.get('vmid') is not None and sees(r.get('vmid'), r.get('type'))]
+    everywhere, per_guest = [], {}
+    for perm in GUEST_ACTION_PERMS:
+        may = user_vm_access(user, cluster_id, perm)
+        if getattr(may, 'everything', False) and (perm != 'vm.backup' or by_role):
+            everywhere.append(perm)
+            continue
+        for vmid, kind in guests:
+            if may(vmid, kind) and (perm != 'vm.backup' or by_role
+                                   or vm_grant_carries(user, cluster_id, vmid, perm, kind)):
+                per_guest.setdefault(str(vmid), []).append(perm)
+    return jsonify({'all': everywhere, 'guests': per_guest})
 
 # NS: Feb 2026 - SECURITY: explicit allowlist prevents mass assignment attacks
 # Password/key changes must go through dedicated endpoints with their own auth
@@ -3424,11 +3501,12 @@ def get_cluster_tasks(cluster_id):
     # keep the full log; a pool-/ACL-scoped caller sees only tasks for VMs they can access (node/cluster
     # tasks are dropped for them). Mirrors the /resources confinement predicate.
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm as _ucav
     from pegaprox.api.helpers import caller_is_scoped
     authz = build_authz_user(request.session.get('user', ''), request.session)
     if not caller_is_scoped(authz, cluster_id):
         return jsonify(tasks)   # admin or plain cluster-wide operator → full log
+    # one read of the account for up to 1000 rows (user_vm_access), not the per-VM gate per row
+    may_view = user_vm_access(authz, cluster_id, 'vm.view')
 
     def _task_vmid(t):
         for k in ('vmid', 'id'):
@@ -3439,7 +3517,7 @@ def get_cluster_tasks(cluster_id):
         return None
 
     out = [t for t in tasks
-           if (_v := _task_vmid(t)) is not None and _ucav(authz, cluster_id, _v, 'vm.view')]
+           if (_v := _task_vmid(t)) is not None and may_view(_v)]
     return jsonify(out)
 
 
@@ -5232,12 +5310,12 @@ def start_interrupted_recoveries(cluster_id):
         return jsonify({'error': 'runs must be a list of run ids'}), 400
 
     asked = [r for r in manager.ha_interrupted_recoveries() if r['run'] in runs]
-    started = manager.ha_start_moved_vms(runs=[r['run'] for r in asked], listed=asked)
+    user = getattr(request, 'session', {}).get('user', 'system')
+    started = manager.ha_start_moved_vms(runs=[r['run'] for r in asked], listed=asked, user=user)
     held = [{'vmid': v, 'run': r['run'], 'node': r['node'], 'note': r['held_note']}
             for r in asked for v in r['held']]
     ok_ids = sorted(v for v, went in started.items() if went)
     failed = sorted(v for v, went in started.items() if not went)
-    user = getattr(request, 'session', {}).get('user', 'system')
     name = manager.config.name
     log_audit(user, 'ha.interrupted_recoveries_started',
               f"Cluster {name}: moved guests of interrupted recoveries started: "

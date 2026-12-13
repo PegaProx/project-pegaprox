@@ -1566,6 +1566,10 @@
             content-visibility: auto;
             contain-intrinsic-size: auto 24px;  /* real row height: leading-5 (20px) + py-0.5 (4px); `auto` self-corrects per row (network rows are ~20px) */
         }
+        /* LW Dec 2026 - a long guest list draws only the rows near the view (SideRowWindow in cr.js).
+           Those few lay out in full, so the row height the window measures is the real one and not
+           the estimate above. */
+        .corp-inline-tree > [data-tree-rest] ~ .corp-tree-child { content-visibility: visible; }
 
         /* LW: Mar 2026 — corporate light mode tokens. NS 2026-05-10 retuned:
            bumped text contrast (was #555/#888 → too washed), darker accent for
@@ -5602,6 +5606,8 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cell-head, body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-tile-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cell-ico svg, body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-tile-ico svg { width: 14px; height: 14px; color: var(--cr-text-muted); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-label { font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--cr-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        /* LW Dec 2026 - a cell of the status strip names more than a tile does (three cells share the width, at 1024 px with the sidebar about 240 px each): its name wraps rather than losing its end */
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cell-head .cr-dc-label { white-space: normal; overflow-wrap: anywhere; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cell-state { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; line-height: 1.3; color: var(--cr-text-primary); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cell-state > .cr-dot { width: 10px; height: 10px; flex-shrink: 0; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-tone-success { color: var(--cr-success); }

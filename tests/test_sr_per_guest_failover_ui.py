@@ -124,9 +124,11 @@ REMOTE = dict(CLUSTER, id='c2', name='Remote', display_name='Remote', host='10.0
 
 
 def _vm(vmid, name, failed_over='', group=0):
+    # a failed-over guest whose copy at the source PegaProx has seen fenced (#806)
     return {'id': f'v{vmid}', 'vmid': vmid, 'vm_name': name, 'vm_type': 'qemu', 'boot_group': group,
             'boot_delay': 30, 'failed_over': failed_over,
             'failed_over_at': '2026-10-07T08:00:00' if failed_over else '',
+            'fence_state': 'fenced' if failed_over else '',
             'last_replication': '2026-10-07T07:00:00'}
 
 
@@ -310,8 +312,18 @@ def test_runtime_failback_of_the_failed_over_guest(open_app, layout):
     assert picker.locator('[data-sr-pick-start]').inner_text() == 'Start failback (1)'
     picker.locator('[data-sr-pick-start]').click()
     page.wait_for_function('() => !document.querySelector(\'[data-sr-pick]\')', timeout=5000)
-    assert app.dialogs == ['Migrate the selected guests back to the source cluster?']
-    assert _posts(app, 'failback') == [{}]
+    # the failback deletes the stale copy at the source: asked in a dialog of its own with the
+    # plan's name typed (#806), no browser confirm any more
+    dlg = page.locator('[data-sr-confirm="failback"]')
+    dlg.wait_for(timeout=5000)
+    assert 'Migrate the selected guests back to the source cluster?' in dlg.inner_text()
+    assert dlg.locator('[data-sr-confirm-stale]').inner_text().strip().endswith('100')
+    assert dlg.locator('[data-sr-confirm-go]').is_disabled()
+    dlg.locator('[data-sr-confirm-name]').fill('DR-Plan-One')
+    dlg.locator('[data-sr-confirm-go]').click()
+    page.wait_for_function('() => !document.querySelector(\'[data-sr-confirm]\')', timeout=5000)
+    assert app.dialogs == []
+    assert _posts(app, 'failback') == [{'vmids': [100], 'confirm': 'DR-Plan-One'}]
     assert not app.errors, app.errors
 
 

@@ -1,4 +1,4 @@
-# PegaProx OCFS2 node bundle 15
+# PegaProx OCFS2 node bundle 16
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # A minute after the boot, then a minute after each run: a VM that runs without a holder is
 # adopted within about a minute.

@@ -15,6 +15,10 @@ where Playwright is not installed.
 
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
@@ -233,7 +237,7 @@ def _wait_plan(dialog, kind):
     dialog.page.wait_for_timeout(300)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_schedule_dialog_offers_and_saves_both_options(real_app, layout):
     app = real_app(layout=layout)
     dialog = _open_schedule(app, layout)

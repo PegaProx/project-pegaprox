@@ -20,7 +20,8 @@ _INVALID_400 = ("code INVALID_CREATE: a value Proxmox VE would not take, with 'f
                 "about ('disk_size', 'additional_disks[1].size'); code UNSUPPORTED: a container on XCP-ng or "
                 "ESXi, a preview off Proxmox VE; or what Proxmox VE answered, in 'error'")
 _REFUSED_403 = ("Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, "
-                "ha.config for ha_enabled, pool.assign for pool, storage.view for an import); code "
+                "ha.config for ha_enabled, pool.assign for pool, storage.view for an import, vm.config for "
+                "what only root@pam may set); code "
                 "TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code "
                 "PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may "
                 "set; or the caller does not reach the whole cluster")
@@ -134,8 +135,8 @@ def vm_body():
         'vga': _s('string', 'a display type like std, qxl, virtio or serial0 (serialN gets its port)'),
         'agent': _flag('agent=1'),
         'scsihw': _s('string', 'SCSI controller, sent whenever a SCSI disk is there', enum=list(QEMU_SCSI_HW)),
-        'cd_mode': _s('string', 'the CD drive: an ISO, the node\'s drive, or no media; left out, iso when an '
-                                'ISO is given', enum=['iso', 'cdrom', 'none']),
+        'cd_mode': _s('string', 'the CD drive: an ISO, the node\'s drive (administrators only), or no media; '
+                                'left out, iso when an ISO is given', enum=['iso', 'cdrom', 'none']),
         'iso': _s('string', 'storage:iso/name.iso'),
         'virtio_iso': _s('string', 'a second CD drive (ide3) with this ISO, for the VirtIO drivers'),
         'storage': _s('string', "the first disk's storage, one with 'images' content"),

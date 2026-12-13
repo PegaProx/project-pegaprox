@@ -1856,20 +1856,23 @@ def ocfs2_guests_recover(cluster_id):
     mgr, err = _writable(cluster_id)
     if err:
         return err
+    # each guest is shut down, moved and started on the target: what each of those asks
+    need = ('vm.migrate', 'vm.stop', 'vm.start')
     user = _caller()
     for vmid in params['guests']:
-        if not user_can_access_vm(user, cluster_id, vmid, 'vm.migrate', 'qemu'):
-            return jsonify({'error': f'Permission denied: vm.migrate on VM {vmid}'}), 403
+        for perm in need:
+            if not user_can_access_vm(user, cluster_id, vmid, perm, 'qemu'):
+                return jsonify({'error': f'Permission denied: {perm} on VM {vmid}'}), 403
     bad = _digest_given(data) or _password(data, 'recovering guests on another node')
     if bad:
         return bad
-    return _start(cluster_id, mgr, 'guests-recover', params, data)
+    return _start(cluster_id, mgr, 'guests-recover', params, data, vet=_guests_vet(cluster_id, 'guests', need))
 
 
 @bp.route('/api/clusters/<cluster_id>/ocfs2/vm-guard', methods=['POST'])
 @require_auth(perms=['cluster.admin'])
 def ocfs2_vm_guard(cluster_id):
-    """Give the VMs with disks on the datastores of the domain the hookscript of the VM start guard, where they have none; a VM with a hookscript of its own keeps it"""
+    """Give the VMs with disks on the datastores of the domain the hookscript of the VM start guard, where they have none or still name the copy on a datastore; a VM with a hookscript of its own keeps it"""
     data = _body()
     if data is None:
         return _bad('The request body must be a JSON object')

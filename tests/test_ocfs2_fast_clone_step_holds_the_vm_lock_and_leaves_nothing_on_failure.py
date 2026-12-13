@@ -2,8 +2,9 @@
 
 Under Proxmox VE's config lock of the source, and only after the lock: the source config
 still has the sha1 PegaProx read, the empty new VM still has its own, the VM is stopped.
-Every image is a regular file without a backing file, of the format its name says; the copy
-goes to a temporary name and is linked into place. Each refusal names its code and leaves
+Every image is a regular file without a backing file, of the format its name says, which
+qemu-img is told instead of guessing it from what the guest wrote; the copy goes to a
+temporary name and is linked into place. Each refusal names its code and leaves
 nothing behind: a failure after the first image removes what this run made, and the
 directory of the new VM when this run made it. What stood there before stays.
 
@@ -52,11 +53,20 @@ def node(tmp_path):
     n.rec('qm', f'echo qm >> "{order}"; cat "{n.state}/qm_status" 2>/dev/null || echo "status: stopped"\n')
     stub_sha = f'echo sha1sum >> "{order}"; exec "{n.real}/sha1sum" "$@"\n'
     n.rec('sha1sum', stub_sha)
+    # what the file holds: what its name says, or raw (fmt_raw), or a qcow2 header with a
+    # backing file a guest wrote into its raw disk (guest_qcow2). Without -f qemu-img goes by
+    # what it finds; with -f it reads that format or fails, and raw reads anything
     n.rec('qemu-img', f'''\
-        for a; do f=$a; done
-        case $f in *.qcow2) fmt=qcow2 ;; *) fmt=raw ;; esac
-        [ -e "{n.state}/fmt_raw" ] && fmt=raw
-        if [ -e "{n.state}/backing" ]; then
+        fmt=
+        while [ $# -gt 0 ]; do case $1 in -f) fmt=$2; shift ;; *) f=$1 ;; esac; shift; done
+        case $f in *.qcow2) is=qcow2 ;; *) is=raw ;; esac
+        [ -e "{n.state}/fmt_raw" ] && is=raw
+        [ -e "{n.state}/guest_qcow2" ] && touch "{n.state}/backing" && is=qcow2
+        if [ -n "$fmt" ] && [ "$fmt" != raw ] && [ "$fmt" != "$is" ]; then
+          echo "qemu-img: Could not open '$f': Image is not in $fmt format" >&2; exit 1
+        fi
+        fmt=${{fmt:-$is}}
+        if [ -e "{n.state}/backing" ] && [ "$fmt" = qcow2 ]; then
           printf '{{"filename": "%s", "format": "%s", "backing-filename": "base.qcow2"}}\\n' "$f" "$fmt"
         else
           printf '{{"filename": "%s", "format": "%s", "children": [{{"info": {{"format": "file"}}}}]}}\\n' "$f" "$fmt"
@@ -112,6 +122,9 @@ def test_the_images_are_copied_under_the_lock_and_linked_into_place(node):
     assert seq[:4] == ['flock', 'sha1sum', 'sha1sum', 'qm']
     assert node.called('qm') == ['status 100']
     assert '--reflink=always --preserve=mode --' in node.called('cp')[0]
+    # each image read in the format its name says
+    assert node.called('qemu-img') == [f'info -U -f {s.rsplit(".", 1)[1]} --output=json -- {img(node, 100, s)}'
+                                       for s, _d in PAIRS]
     # the folder of the new VM as Proxmox VE's vdisk_alloc makes one
     assert os.stat(img(node, 101)).st_mode & 0o7777 == 0o740
 
@@ -131,7 +144,7 @@ def test_the_images_are_copied_under_the_lock_and_linked_into_place(node):
     ('the features cannot be read', lambda n: os.unlink(n.path(f'sys/kernel/debug/ocfs2/{DATA_UUID}/fs_state')),
      'features_unknown'),
     ('a backing file', lambda n: n.flag('backing'), 'backing_file'),
-    ('a qcow2 that is raw', lambda n: n.flag('fmt_raw'), 'format_differs'),
+    ('a qcow2 that is raw', lambda n: n.flag('fmt_raw'), 'image_unreadable'),
     ('no reflink here', lambda n: n.flag('cp_unsupported'), 'reflink_unsupported'),
     ('mounted read-only', lambda n: n.set_mounts([(MP, 'ocfs2', n.devnum('3600140500000000000000000000d0001'),
                                                    'ro,noatime')]), 'read_only'),
@@ -142,6 +155,15 @@ def test_each_refusal_names_its_code_and_leaves_nothing(node, what, setup, expec
     res = run(node, call())
     assert res['status'] == 'refused' and code(res) == expect, (what, res)
     assert leftovers(node) is None, what
+
+
+def test_a_raw_disk_holding_a_qcow2_header_is_read_as_raw(node):
+    # the guest wrote a qcow2 header with a backing file into its raw disk; Proxmox VE opens
+    # that disk as raw, and so does the step: guessing the format would open the backing file
+    node.flag('guest_qcow2')
+    res = run(node, call(pairs=[PAIRS[1]]))
+    assert res['ok'], res
+    assert node.called('qemu-img') == [f'info -U -f raw --output=json -- {img(node, 100, PAIRS[1][0])}']
 
 
 def test_the_lock_is_taken_before_anything_is_read_under_it(node):

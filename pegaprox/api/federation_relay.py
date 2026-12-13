@@ -741,6 +741,13 @@ def _source_gates(cluster_id, vmid, vm_type, delete_source):
     for perm in ('vm.migrate',) + (('vm.delete',) if delete_source else ()):
         if _require_vm_access(cluster_id, vmid, perm, vm_type) is not None:
             raise fmig.MigrationRefused(403, f'Access denied to this guest ({perm})')
+    # MK Dec 2026 (#806) - the copy a failed-over guest runs as moves only by its failback, the
+    # one left at the source not at all; remote-migrate says so too, but only once the target
+    # site has made a token for it
+    from pegaprox.background.sr_fence import move_refusal
+    moved = move_refusal(cluster_id, vmid)
+    if moved:
+        raise fmig.MigrationRefused(409, moved, 'SR_FAILED_OVER')
 
 
 def _gated_relay(iid, principal, method, path, **kw):

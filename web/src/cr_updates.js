@@ -567,7 +567,8 @@
             return String(typed || '').trim() === hold.node ? { accept_ocfs2_risk: true, typed: [hold.node] } : null;
         }
 
-        function CrUpdRun({ run, view, t, canAct, canReboot, busy, err, onContinue, onAnyway, onAcceptOcfs2, onCancel, onDismiss, onHistory }) {
+        // quorumExtra: what stands next to Continue anyway while the run is held for its quorum
+        function CrUpdRun({ run, view, t, canAct, canReboot, busy, err, onContinue, onAnyway, onAcceptOcfs2, onCancel, onDismiss, onHistory, quorumExtra }) {
             const r = run;
             const d = r.paused_details && typeof r.paused_details === 'object' ? r.paused_details : null;
             const node = (d && d.node) || r.current_node || '-';
@@ -699,6 +700,7 @@
                                     {t('rollQuorumContinueAnyway')}
                                 </CrButton>
                             )}
+                            {r.status === 'paused' && reason === 'quorum' && quorumExtra}
                             {ocHold && ocHold.accept && onAcceptOcfs2 && (
                                 <CrButton icon={<Icons.AlertTriangle />} onClick={onAcceptOcfs2} disabled={!canAct || needsReboot || busy} data-cr-upd-act="ocfs2-accept"
                                     title={!canAct ? t('crUpdWhyPerm') : needsReboot ? t('crUpdWhyRebootPerm') : undefined}>
@@ -2082,12 +2084,16 @@
                         <CrUpdSchedCard sched={sched} t={t} canEdit={mayUpdate} why={whyUpdate} onEdit={() => setDlg({ kind: 'schedule' })} onHistory={canView ? goHistory : null} />
                     </div>
 
+                    {/* LW Dec 2026 - Set up QDevice at the quorum gate, as the classic update manager offers it:
+                        no QDevice and an even node count, then the plain Continue passes the gate */}
                     {showRun && (
                         <CrUpdRun run={r} view={view} t={t} canAct={mayUpdate} canReboot={canReboot} busy={act.busy} err={act.err}
                             onContinue={cont} onAnyway={() => setDlg({ kind: 'anyway', node: (r.paused_details && r.paused_details.node) || r.current_node || '-' })}
                             onAcceptOcfs2={() => setDlg({ kind: 'ocfs2', hold: crUpdOcfs2Hold(r) })}
                             onCancel={() => setDlg({ kind: 'cancel' })} onHistory={canView ? goHistory : null}
-                            onDismiss={dismiss} />
+                            onDismiss={dismiss}
+                            quorumExtra={<QdeviceQuorumButton cr clusterId={cid} clusterName={clusterLabel(c)}
+                                held={r.paused_details} onChanged={() => readStatus()} />} />
                     )}
 
                     <CrTabs id="upd" label={t('updateManager')} tabs={tabs} active={tabId} onChange={pickTab} />

@@ -46,6 +46,17 @@ DEFAULT_TENANT_ID = 'default'
 # how long a clusters.fed_owner column that could not be added is not tried again
 FED_OWNER_RETRY_SECONDS = 60
 
+# MK Dec 2026 - classic Corporate is gone with 1.6. Its accounts and an interface lock on it
+# move to Corporate Redesigned, the skin it carried (retire_classic_corporate). A row or a
+# setting that still says 'corporate' (a backup restored later, a standby that has not had
+# the next sync yet) is read as the redesign, so the old value never reaches a browser
+RETIRED_UI_LAYOUTS = {'corporate': 'corporate-redesigned'}
+
+
+def current_ui_layout(value):
+    """The layout a stored or requested ui_layout means today."""
+    return RETIRED_UI_LAYOUTS.get(value, value) if isinstance(value, str) else value
+
 # Options of a run started by hand that a rolling update schedule carries too, added in
 # place; a schedule saved before them gets the safe value of the default
 UPDATE_SCHEDULE_RUN_COLUMNS = (
@@ -221,8 +232,12 @@ def _replay_sr_failover_state(cursor):
             else:
                 where[(plan_id, int(vmid))] = (kind, done)
     for (plan_id, vmid), (kind, done) in where.items():
-        cursor.execute("UPDATE site_recovery_vms SET failed_over = ?, failed_over_at = ? "
-                       "WHERE plan_id = ? AND vmid = ?", (kind, done, plan_id, vmid))
+        # MK Dec 2026 (#806) - what is owed to the copy left at the source: an emergency mark
+        # from before the fence existed is for an admin to confirm (the source copy may be the
+        # one in use by now), a planned failover took the copy with it
+        cursor.execute("UPDATE site_recovery_vms SET failed_over = ?, failed_over_at = ?, fence_state = ? "
+                       "WHERE plan_id = ? AND vmid = ?",
+                       (kind, done, 'review' if kind == 'emergency' else 'gone', plan_id, vmid))
     return len(where)
 
 
@@ -1558,7 +1573,7 @@ class PegaProxDB:
 
         except Exception as e:
             logging.error(f"Error checking users schema: {e}")
-        
+
         # Schema migration for clusters table - add group_id
         try:
             cursor.execute("PRAGMA table_info(clusters)")
@@ -1982,6 +1997,14 @@ class PegaProxDB:
                                "WHERE source_cluster = target_cluster AND target_vmid > 0 "
                                "AND last_ok_at IS NOT NULL AND COALESCE(last_error, '') NOT LIKE '%is not a replica%'")
                 logging.info("Added replica_vmid column to cross_cluster_replications")
+            # MK Dec 2026 (#806) - the source guest's onboot and PVE HA resource as the last
+            # run read them: the copy a failover makes authoritative gets the source's onboot,
+            # and a failback can give the guest its HA back when the record at home is lost.
+            # NULL / '' = not known
+            if 'source_onboot' not in cols:
+                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN source_onboot INTEGER")
+            if 'source_ha' not in cols:
+                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN source_ha TEXT DEFAULT ''")
         except Exception:
             pass
 
@@ -2090,7 +2113,16 @@ class PegaProxDB:
                     notes TEXT DEFAULT '',
                     failed_over TEXT DEFAULT '',
                     failed_over_at TEXT DEFAULT '',
-                    failed_over_vmid INTEGER
+                    failed_over_vmid INTEGER,
+                    fence_state TEXT DEFAULT '',
+                    fence_note TEXT DEFAULT '',
+                    fence_at TEXT DEFAULT '',
+                    source_diverged INTEGER DEFAULT 0,
+                    source_restore TEXT DEFAULT '',
+                    sr_phase TEXT DEFAULT '',
+                    sr_phase_task TEXT DEFAULT '',
+                    failback_base TEXT DEFAULT '',
+                    target_started INTEGER DEFAULT 0
                 )
             ''')
             cursor.execute('''
@@ -2159,6 +2191,49 @@ class PegaProxDB:
                     cursor.execute("ALTER TABLE site_recovery_vms ADD COLUMN failed_over_vmid INTEGER")
             except Exception as e:
                 logging.error(f"Failed to add failed_over columns: {e}")
+            # MK Dec 2026 (#806) - the copy an emergency failover leaves at the source must not
+            # run again by itself. fence_state is that duty per guest ('' none, owed, fenced,
+            # failed, gone, review, release), source_restore what the fence changed there
+            # (JSON, written before the first change), sr_phase/sr_phase_task the step under
+            # way and the PVE task it waits on, so a restart or a new active finishes or undoes
+            # it. The marks already set get the duty they had: an emergency one is for an
+            # admin to confirm (review), nothing is stopped on the upgrade
+            try:
+                vm_cols = [row[1] for row in cursor.execute("PRAGMA table_info(site_recovery_vms)").fetchall()]
+                if 'fence_state' not in vm_cols:
+                    for col, decl in (('fence_state', "TEXT DEFAULT ''"), ('fence_note', "TEXT DEFAULT ''"),
+                                      ('fence_at', "TEXT DEFAULT ''"), ('source_diverged', 'INTEGER DEFAULT 0'),
+                                      ('source_restore', "TEXT DEFAULT ''"), ('sr_phase', "TEXT DEFAULT ''"),
+                                      ('sr_phase_task', "TEXT DEFAULT ''"), ('failback_base', "TEXT DEFAULT ''")):
+                        if col not in vm_cols:
+                            cursor.execute(f"ALTER TABLE site_recovery_vms ADD COLUMN {col} {decl}")
+                    cursor.execute("UPDATE site_recovery_vms SET fence_state = 'review' "
+                                   "WHERE failed_over = 'emergency'")
+                    cursor.execute("UPDATE site_recovery_vms SET fence_state = 'gone' "
+                                   "WHERE failed_over = 'planned'")
+                    # a plan whose last run went through stayed without auto-failover until now;
+                    # from here such a plan is armed. Nothing automatic changes with the update
+                    # itself: those plans get the switch off, an admin turns it on again
+                    cursor.execute("UPDATE site_recovery_plans SET auto_failover = 0 "
+                                   "WHERE auto_failover = 1 AND status = 'completed'")
+                    if cursor.rowcount:
+                        logging.warning(f"Site Recovery: auto-failover switched off on {cursor.rowcount} "
+                                        f"plan(s) whose last run completed; switch it on again in the plan "
+                                        f"settings to arm them")
+                    logging.info("Added the fence columns to site_recovery_vms; emergency marks "
+                                 "from before wait for an admin's review")
+                # whether PegaProx saw the start of the copy on the target go through: such a
+                # failover is not undone (that copy took writes), whatever a node's task list
+                # and its clock say
+                if 'target_started' not in vm_cols:
+                    cursor.execute("ALTER TABLE site_recovery_vms ADD COLUMN target_started INTEGER DEFAULT 0")
+                # the fence loop's one query per tick finds nothing in normal times
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_sr_vms_fence ON site_recovery_vms(fence_state) "
+                               "WHERE failed_over > '' OR fence_state != '' OR sr_phase != ''")
+                # the reverse hold of a replication job and the gates on the target side
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_sr_vms_fovmid ON site_recovery_vms(failed_over_vmid)')
+            except Exception as e:
+                logging.error(f"Failed to add the fence columns of site_recovery_vms: {e}")
             logging.info("Ensured site_recovery tables exist")
         except Exception as e:
             logging.error(f"Error creating site_recovery tables: {e}")
@@ -3335,6 +3410,30 @@ class PegaProxDB:
 
         conn.commit()
         logging.info("DB schema initialized")
+
+    def retire_classic_corporate(self):
+        """Every account on classic Corporate and an interface lock on it go to Corporate
+        Redesigned. main() runs it on each start and it finds nothing the second time.
+
+        Only where ha.is_active(), which main() asks after the boot checks read the state file:
+        the rows a standby holds are the active's, and a change made there would be kept as one
+        not carried over at the next sync. It reads them as the redesign until the active hands
+        out its own, moved by this step (current_ui_layout). Never raises."""
+        try:
+            cursor = self.conn.cursor()
+            moved = cursor.execute("UPDATE users SET ui_layout = 'corporate-redesigned' "
+                                   "WHERE ui_layout = 'corporate'").rowcount
+            # save_server_setting stores JSON, a restored or hand-made row can be the bare word
+            pinned = cursor.execute("UPDATE server_settings SET value = ? WHERE key = 'ui_layout_lock' "
+                                    "AND value IN (?, 'corporate')",
+                                    (json.dumps('corporate-redesigned'), json.dumps('corporate'))).rowcount
+            cursor.connection.commit()
+            if moved:
+                logging.info(f"Moved {moved} account(s) from classic Corporate to Corporate Redesigned")
+            if pinned:
+                logging.info("The interface lock on classic Corporate now pins Corporate Redesigned")
+        except Exception as e:
+            logging.error(f"Could not move classic Corporate accounts to Corporate Redesigned: {e}")
 
     # MK Dec 2026 - the heartbeat LUNs of a domain sat in ocfs2_domains.hb_luns until
     # ocfs2_luns took over. Each domain moves once, in a transaction of its own: every entry
@@ -5398,7 +5497,7 @@ class PegaProxDB:
                 # NS: User preferences - these were missing!
                 'theme': row_dict.get('theme', ''),
                 'language': row_dict.get('language', ''),
-                'ui_layout': row_dict.get('ui_layout', 'modern'),
+                'ui_layout': current_ui_layout(row_dict.get('ui_layout', 'modern')),
                 'taskbar_auto_expand': bool(row_dict.get('taskbar_auto_expand', 1)),
                 # LW: Feb 2026 - LDAP fields
                 'auth_source': row_dict.get('auth_source', 'local'),
@@ -5472,7 +5571,7 @@ class PegaProxDB:
             'enabled': bool(row_dict.get('enabled', 1)),
             'theme': row_dict.get('theme', ''),
             'language': row_dict.get('language', ''),
-            'ui_layout': row_dict.get('ui_layout', 'modern'),
+            'ui_layout': current_ui_layout(row_dict.get('ui_layout', 'modern')),
             'taskbar_auto_expand': bool(row_dict.get('taskbar_auto_expand', 1)),  # NS: Feb 2026
             'auth_source': row_dict.get('auth_source', 'local'),
             'display_name': row_dict.get('display_name', ''),
@@ -5843,10 +5942,30 @@ class PegaProxDB:
         self.conn.commit()
     
     def save_all_sessions(self, sessions: dict):
-        """Save all sessions"""
-        for token, data in sessions.items():
-            self.save_session(token, data)
-    
+        """The sessions table as the live sessions are: a row for each one given, none for
+        any other, in one transaction.
+
+        MK Dec 2026 - this upserted every live session with a commit each (60 commits, 26 ms
+        on the hub per login, logout or expiry at 25 users) and never removed the row of a
+        session that had ended: logout, rotation, expiry and the per-user cap left theirs, so a
+        job that logs in every minute added 1440 rows a day until the next restart."""
+        rows = [(hashlib.sha256(token.encode()).hexdigest(), data.get('user', ''),
+                 data.get('created', ''), data.get('expires', ''), data.get('ip', ''),
+                 data.get('user_agent', '')) for token, data in sessions.items()]
+        live = {r[0] for r in rows}
+        conn = self.conn
+        cursor = conn.cursor()
+        cursor.executemany('''
+            INSERT OR REPLACE INTO sessions
+            (token, username, created_at, expires_at, ip_address, user_agent)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', rows)
+        ended = [(t,) for (t,) in cursor.execute('SELECT token FROM sessions').fetchall()
+                 if t not in live]
+        if ended:
+            cursor.executemany('DELETE FROM sessions WHERE token = ?', ended)
+        conn.commit()
+
     # ========================================
     # AUDIT LOG OPERATIONS (with HMAC Integrity)
     # ========================================
@@ -6282,6 +6401,27 @@ class PegaProxDB:
             params.append(own)
         return f"({' OR '.join(parts)})" if parts else '1 = 0'
 
+    def _audit_read(self, work):
+        """work(conn) for a read of the audit log, on a connection of its own off the hub.
+
+        MK Dec 2026 - a filtered or scoped read of a large log scans much of the table (a
+        search term, a severity, an IP, the OR of a tenant scope): 1-3 s at 500k rows, and
+        on the main connection that ran on the hub and stopped every other request and
+        stream for as long. Runs on this connection, in the calling thread, only when no
+        connection of its own could be opened; work that started is never run twice."""
+        started = []
+
+        def _run(conn):
+            started.append(1)
+            return work(conn)
+        try:
+            return dbcrypto.run_off_hub(_run, self.db_path)
+        except Exception as e:
+            if started:
+                raise
+            logging.debug(f"audit read: no connection of its own ({e}), on the main one")
+            return work(self.conn)
+
     def search_audit_log(self, q='', user='', action='', cluster='', severity='',
                          ip='', date_from='', date_to='', offset=0, limit=100, scope=None):
         """Search audit log with rich filters + pagination.
@@ -6289,15 +6429,12 @@ class PegaProxDB:
 
         scope as in get_audit_log, part of the WHERE so total and the page only count
         the rows the caller may read."""
-        cursor = self.conn.cursor()
         conds = []
         params = []
         if q:
             # search across user, action, details, cluster. A details hit has to hold in
             # the text the route hands out as well (masked_details), else a masked value
             # could still be told by searching for it
-            from pegaprox.utils.audit import masked_details
-            self.conn.create_function('shown_details', 2, lambda d, c: masked_details(d, c or ''))
             conds.append('(user LIKE ? OR action LIKE ? OR (details LIKE ? AND shown_details(details, cluster) LIKE ?)'
                          ' OR cluster LIKE ?)')
             wild = f'%{q}%'
@@ -6327,34 +6464,45 @@ class PegaProxDB:
             conds.append(self._audit_scope_cond(scope, params))
         where = (' WHERE ' + ' AND '.join(conds)) if conds else ''
 
-        # total
-        cursor.execute(f'SELECT COUNT(*) AS n FROM audit_log{where}', params)
-        total = cursor.fetchone()['n']
-
-        # page
-        cursor.execute(
-            f'SELECT * FROM audit_log{where} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
-            params + [int(limit), int(offset)]
-        )
-        rows = [dict(r) for r in cursor.fetchall()]
-        return rows, total
+        def _search(conn):
+            if q:
+                from pegaprox.utils.audit import masked_details
+                conn.create_function('shown_details', 2, lambda d, c: masked_details(d, c or ''))
+            cursor = conn.cursor()
+            # total
+            cursor.execute(f'SELECT COUNT(*) AS n FROM audit_log{where}', params)
+            total = cursor.fetchone()['n']
+            # page
+            cursor.execute(
+                f'SELECT * FROM audit_log{where} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
+                params + [int(limit), int(offset)]
+            )
+            return [dict(r) for r in cursor.fetchall()], total
+        return self._audit_read(_search)
 
     def audit_facets(self, days=7, scope=None):
         """Return top users/actions for the audit search UI dropdowns.
         scope as in get_audit_log: only the rows the caller may read are counted."""
-        cursor = self.conn.cursor()
         cutoff = (datetime.now() - timedelta(days=days)).isoformat()
         out = {'users': [], 'actions': [], 'clusters': []}
         since, params = 'timestamp >= ?', [cutoff]
         if scope is not None:
             since += ' AND ' + self._audit_scope_cond(scope, params)
-        try:
-            cursor.execute(f'SELECT user, COUNT(*) AS n FROM audit_log WHERE {since} AND user != "" GROUP BY user ORDER BY n DESC LIMIT 30', params)
+        # MK Dec 2026 - the window first. Left to itself the planner walked the GROUP BY
+        # column's index over the whole table and looked up every row for its time: 9-10 s
+        # a query at 500k rows for the few days asked about
+        src = 'audit_log INDEXED BY idx_audit_timestamp'
+
+        def _facets(conn):
+            cursor = conn.cursor()
+            cursor.execute(f'SELECT user, COUNT(*) AS n FROM {src} WHERE {since} AND user != "" GROUP BY user ORDER BY n DESC LIMIT 30', params)
             out['users'] = [{'user': r['user'], 'count': r['n']} for r in cursor.fetchall()]
-            cursor.execute(f'SELECT action, COUNT(*) AS n FROM audit_log WHERE {since} GROUP BY action ORDER BY n DESC LIMIT 50', params)
+            cursor.execute(f'SELECT action, COUNT(*) AS n FROM {src} WHERE {since} GROUP BY action ORDER BY n DESC LIMIT 50', params)
             out['actions'] = [{'action': r['action'], 'count': r['n']} for r in cursor.fetchall()]
-            cursor.execute(f'SELECT cluster, COUNT(*) AS n FROM audit_log WHERE {since} AND cluster != "" GROUP BY cluster ORDER BY n DESC LIMIT 30', params)
+            cursor.execute(f'SELECT cluster, COUNT(*) AS n FROM {src} WHERE {since} AND cluster != "" GROUP BY cluster ORDER BY n DESC LIMIT 30', params)
             out['clusters'] = [{'cluster': r['cluster'], 'count': r['n']} for r in cursor.fetchall()]
+        try:
+            self._audit_read(_facets)
         except Exception as e:
             logging.warning(f"audit_facets failed: {e}")
         return out
@@ -6365,8 +6513,6 @@ class PegaProxDB:
 
         scope=(cluster_ids, username) keeps the rows of those clusters plus the user's own,
         in the query so the limit still counts what the caller gets (#1044)."""
-        cursor = self.conn.cursor()
-
         query = 'SELECT * FROM audit_log'
         params = []
         conditions = []
@@ -6385,10 +6531,12 @@ class PegaProxDB:
         
         query += ' ORDER BY timestamp DESC LIMIT ?'
         params.append(limit)
-        
-        cursor.execute(query, params)
-        
-        entries = [dict(row) for row in cursor.fetchall()]
+
+        if conditions:
+            # a filter or a scope can make it sort every matching row before the limit
+            entries = self._audit_read(lambda conn: [dict(row) for row in conn.execute(query, params)])
+        else:
+            entries = [dict(row) for row in self.conn.execute(query, params)]
         
         # Optionally verify integrity
         if verify_integrity:
@@ -6643,7 +6791,17 @@ class PegaProxDB:
         except Exception as e:
             logging.debug(f"audit checkpoint not forwarded: {e}")
 
-    def prune_audit_log(self, cutoff_iso: str) -> dict:
+    # MK Dec 2026 - a backlog is pruned in slices of chained rows, each followed by a pause.
+    # The hub's own writes (an audit row, a token's last use, a session) wait for the write
+    # lock inside SQLite's busy handler, on the hub thread, and one DELETE of a whole backlog
+    # held it 12.6 s (500k rows, retention lowered from 90 to 30 days). The busy handler
+    # looks again every 100 ms at most, so the pause lets it in. A run of up to
+    # _PRUNE_ONE_GO rows (a day's worth on a busy instance) still goes in one transaction.
+    _PRUNE_SLICE = 1000
+    _PRUNE_ONE_GO = 10000
+    _PRUNE_PAUSE_S = 0.25
+
+    def prune_audit_log(self, cutoff_iso: str, slice_rows: int = None) -> dict:
         """Delete what retention lets go of (rows older than cutoff_iso) and sign 'pruned
         up to N, whose hash was H, at this cutoff' in the same transaction, so the hole it
         leaves is not read as tampering. Off the hub on its own connection, like the prune
@@ -6658,8 +6816,17 @@ class PegaProxDB:
         before the chain are compared with the base first: a difference is carried into
         the new checkpoint (legacy_changed), never signed away. The reads come first,
         outside the write lock (in WAL a reader holds no writer up): the walk and the
-        digest can take a while on a big log, and every audit write would wait on them."""
-        def _work(conn):
+        digest can take a while on a big log, and every audit write would wait on them.
+
+        MK Dec 2026 - a backlog of more than _PRUNE_ONE_GO rows goes in slices of slice_rows
+        chained rows (_PRUNE_SLICE), each deleted and signed in a transaction of its own, the
+        next one cut from the checkpoint the one before signed: every hole is covered by its
+        checkpoint as before, a big backlog just leaves one per slice. The rows from before
+        the chain go with the first slice, the later ones take its signed legacy figures.
+        Returns the last checkpoint, with pruned_rows the rows of the whole run."""
+        slice_limit = max(1, int(slice_rows or self._PRUNE_SLICE))
+
+        def _work(conn, first):
             cur = conn.cursor()
             bases = [dict(r) for r in cur.execute(
                 "SELECT * FROM audit_checkpoints WHERE kind IN ('genesis', 'prune') ORDER BY cp_seq, id")]
@@ -6667,9 +6834,17 @@ class PegaProxDB:
             if ref is None:
                 logging.warning("Audit retention skipped: no signed base of the chain to cut from "
                                 "(see the integrity check under Settings > Compliance)")
-                return None
-            seq, h, held = int(ref['chain_seq']), ref['row_hash'], None
-            for r in cur.execute('SELECT * FROM audit_log WHERE chain_seq > ? ORDER BY chain_seq', (seq,)):
+                return None, False
+            seq, h, held, walked = int(ref['chain_seq']), ref['row_hash'], None, 0
+            limit = slice_limit
+            if first and self._PRUNE_ONE_GO > slice_limit:
+                due = cur.execute('SELECT COUNT(*) FROM (SELECT 1 FROM audit_log WHERE chain_seq > ? '
+                                  'AND timestamp < ? LIMIT ?)',
+                                  (seq, cutoff_iso, self._PRUNE_ONE_GO + 1)).fetchone()[0]
+                if due <= self._PRUNE_ONE_GO:
+                    limit = self._PRUNE_ONE_GO
+            for r in cur.execute('SELECT * FROM audit_log WHERE chain_seq > ? ORDER BY chain_seq LIMIT ?',
+                                 (seq, limit)):
                 e = dict(r)
                 if not (e.get('timestamp') or '') < cutoff_iso:
                     break
@@ -6678,37 +6853,70 @@ class PegaProxDB:
                     held = e['chain_seq']
                     break
                 seq, h = e['chain_seq'], self._audit_row_hash(e)
+                walked += 1
             if held is not None:
                 logging.warning(f"Audit retention stops before entry {held}: it is missing, "
                                 f"out of place or fails its signature, and nothing past it is deleted")
-            legacy_old = cur.execute('SELECT COUNT(*) FROM audit_log WHERE chain_seq IS NULL '
-                                     'AND timestamp < ?', (cutoff_iso,)).fetchone()[0]
+            if first:
+                legacy_old = cur.execute('SELECT COUNT(*) FROM audit_log WHERE chain_seq IS NULL '
+                                         'AND timestamp < ?', (cutoff_iso,)).fetchone()[0]
+            else:
+                legacy_old = 0
             if seq == int(ref['chain_seq']) and not legacy_old:
-                return None
-            count, digest = self._audit_legacy_digest(cur)
-            changed = (bool(ref.get('legacy_changed')) or count != int(ref.get('legacy_count') or 0)
-                       or digest != (ref.get('legacy_digest') or ''))
-            if changed and not ref.get('legacy_changed'):
-                logging.warning("AUDIT LOG CHAIN: entries from before the chain changed since its "
-                                "last base; the prune records that and does not sign it away")
-            if legacy_old:
-                count, digest = self._audit_legacy_digest(cur, since=cutoff_iso)
+                return None, False
+            if first:
+                count, digest = self._audit_legacy_digest(cur)
+                changed = (bool(ref.get('legacy_changed')) or count != int(ref.get('legacy_count') or 0)
+                           or digest != (ref.get('legacy_digest') or ''))
+                if changed and not ref.get('legacy_changed'):
+                    logging.warning("AUDIT LOG CHAIN: entries from before the chain changed since its "
+                                    "last base; the prune records that and does not sign it away")
+                if legacy_old:
+                    count, digest = self._audit_legacy_digest(cur, since=cutoff_iso)
+            else:
+                # the base is the checkpoint the slice before signed a moment ago
+                count, digest = int(ref.get('legacy_count') or 0), ref.get('legacy_digest') or ''
+                changed = bool(ref.get('legacy_changed'))
             # the write transaction starts with the first DELETE
-            cur.execute('DELETE FROM audit_log WHERE chain_seq IS NULL AND timestamp < ?', (cutoff_iso,))
-            gone = cur.rowcount or 0
+            gone = 0
+            if legacy_old:
+                cur.execute('DELETE FROM audit_log WHERE chain_seq IS NULL AND timestamp < ?', (cutoff_iso,))
+                gone = cur.rowcount or 0
             if seq > int(ref['chain_seq']):
                 cur.execute('DELETE FROM audit_log WHERE chain_seq IS NOT NULL AND chain_seq <= ?', (seq,))
                 gone += cur.rowcount or 0
-            return self._insert_checkpoint(cur, {
+            cp = self._insert_checkpoint(cur, {
                 'kind': 'prune', 'chain_seq': seq, 'row_hash': h,
                 'created_at': datetime.now().isoformat(), 'pruned_rows': gone,
                 'legacy_count': count, 'legacy_digest': digest, 'legacy_changed': changed,
                 'cutoff': cutoff_iso})
-        # durable: the anchor and the SIEM targets get the checkpoint next (_audit_chain_txn)
-        cp = dbcrypto.run_off_hub(_work, self.db_path, commit=True, durable=True)
-        if cp:
-            self._after_checkpoint(cp)
-        return cp
+            # a full slice that ended on an old row: there may be more
+            return cp, (held is None and walked == limit)
+
+        made = []
+        try:
+            while True:
+                cp, more = dbcrypto.run_off_hub(lambda conn, f=not made: _work(conn, f), self.db_path,
+                                                commit=True)
+                if not cp:
+                    break
+                made.append(cp)
+                if not more:
+                    break
+                time.sleep(self._PRUNE_PAUSE_S)
+        finally:
+            if made:
+                # durable once for every slice (they share the WAL), before the anchor and the
+                # SIEM targets hear of them (_audit_chain_txn); the anchor keeps the newest
+                # only, and writing it with its fsync for each slice would be on the hub
+                dbcrypto.run_off_hub(lambda conn: None, self.db_path, commit=True, durable=True)
+                for cp in made[:-1]:
+                    self._forward_checkpoint(cp)
+                self._after_checkpoint(made[-1])
+        if not made:
+            return None
+        total = sum(int(cp.get('pruned_rows') or 0) for cp in made)
+        return made[-1] if len(made) == 1 else dict(made[-1], pruned_rows=total)
 
     def cleanup_audit_log(self, days: int = 90):
         """Remove audit entries older than specified days (through prune_audit_log, which

@@ -153,6 +153,36 @@ def _fold_fts_deletes(conn):
     return False
 
 
+# MK Dec 2026 - rows one prune transaction deletes at most, and the pause after it. A delete
+# here fires the FTS trigger per row (about 150 us a row), and the hourly prune took an hour
+# of ingest in one statement (1.08M rows at 300 msg/s, 164 s) while no batch was written:
+# the ingest queue (20000) overflowed after about 67 s and every message past it was lost.
+# The prune runs beside the flushes now (_drain_loop) and lets them in between its slices.
+_PRUNE_SLICE = 2000
+_PRUNE_PAUSE_S = 0.05
+
+
+def _delete_in_slices(conn, select_ids, params=(), most=None):
+    """DELETE FROM logs WHERE id IN (select_ids LIMIT n), one committed slice after another,
+    until it takes nothing or `most` rows went. Returns the rows deleted."""
+    cur = conn.cursor()
+    gone = 0
+    while True:
+        n = _PRUNE_SLICE if most is None else min(_PRUNE_SLICE, most - gone)
+        if n <= 0:
+            break
+        cur.execute(f"DELETE FROM logs WHERE id IN ({select_ids} LIMIT ?)", tuple(params) + (n,))
+        took = cur.rowcount
+        conn.commit()
+        if took <= 0:
+            break
+        gone += took
+        if took < n:
+            break
+        time.sleep(_PRUNE_PAUSE_S)
+    return gone
+
+
 def _prune_old_logs():
     """S1: delete syslog rows older than the retention window (off-hub). The
     receiver only ever INSERTs, so without this syslog.db grows unbounded on the
@@ -170,9 +200,7 @@ def _prune_old_logs():
         conn = _open_db(timeout=30)
         try:
             cur = conn.cursor()
-            cur.execute("DELETE FROM logs WHERE timestamp < ?", (cutoff,))
-            n = cur.rowcount
-            conn.commit()
+            n = _delete_in_slices(conn, "SELECT id FROM logs WHERE timestamp < ?", (cutoff,))
             if n and n > 0:
                 logging.info(f"[Syslog] retention prune: deleted {n} rows older than {days}d")
 
@@ -216,19 +244,10 @@ def _prune_old_logs():
                         break          # nothing left worth deleting; the file is bloat
                     # the oldest rows (by id, which is insertion order) that hold the excess
                     # at the average row size, down to 90% of the cap so the next hours fit
-                    # without another round. In steps of a tenth of the table, which keeps
-                    # each transaction (and the WAL) as small as before.
+                    # without another round. In slices of _PRUNE_SLICE rows, each its own
+                    # transaction, so the flushes get in between.
                     _drop = min(_total - 1000, int(_total * (1 - _limit * 0.9 / _used)) + 1)
-                    _step = max(1000, _total // 10)
-                    _gone = 0
-                    while _gone < _drop:
-                        cur.execute("DELETE FROM logs WHERE id IN "
-                                    "(SELECT id FROM logs ORDER BY id LIMIT ?)",
-                                    (min(_step, _drop - _gone),))
-                        if cur.rowcount <= 0:
-                            break
-                        _gone += cur.rowcount
-                        conn.commit()
+                    _gone = _delete_in_slices(conn, "SELECT id FROM logs ORDER BY id", most=_drop)
                     logging.warning(
                         f"[Syslog] size cap: {_used // (1024*1024)}MB in use exceeds "
                         f"{_max_mb}MB, dropped the {_gone} oldest rows")
@@ -261,6 +280,16 @@ def _drain_loop():
             fn(*args)
 
     last_prune = 0.0   # 0 → prune shortly after start, then hourly
+    pruning = []       # the prune under way: beside the flushes, never two at once
+
+    def _prune_job():
+        try:
+            _offhub(_prune_old_logs)
+        except Exception as e:
+            logging.debug(f"[Syslog] prune error: {e}")
+        finally:
+            pruning.clear()
+
     while not _stop_event.is_set():
         batch = []
         try:
@@ -279,9 +308,10 @@ def _drain_loop():
                 # tying the budget to it would let one stuck flush stall ingestion.
                 _release_queue_bytes(batch)
                 _offhub(_flush_batch, (batch,))
-            if time.monotonic() - last_prune > 3600:
+            if not pruning and time.monotonic() - last_prune > 3600:
                 last_prune = time.monotonic()
-                _offhub(_prune_old_logs)
+                pruning.append(1)
+                threading.Thread(target=_prune_job, daemon=True, name='syslog-prune').start()
         except Exception as e:
             logging.debug(f"[Syslog] drain error: {e}")
             time.sleep(0.5)

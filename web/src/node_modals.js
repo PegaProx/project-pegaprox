@@ -701,7 +701,10 @@
             useEffect(() => {
                 if (initRef.current || !containerRef.current) return;
                 initRef.current = true;
-                let term = null, ws = null, fitAddon = null, cleanup = false;
+                // LW Dec 2026 - closed means closed: the resize listener goes with the terminal (each
+                // closed one kept its listener, the disposed xterm and its scrollback until a reload),
+                // and a terminal closed while it still connects opens no socket afterwards
+                let term = null, ws = null, fitAddon = null, cleanup = false, handleResize = null;
 
                 const _airGap = (() => {
                     try { return localStorage.getItem('pegaprox-air-gap') === '1'; }
@@ -786,10 +789,12 @@
                             termInfo = await r.json();
                             if (!termInfo.success) throw new Error(termInfo.error || 'termproxy failed');
                         } catch (e) {
+                            if (cleanup) return;
                             term.write(`\r\n\x1b[31mFailed to get termproxy ticket: ${e.message}\x1b[0m\r\n`);
                             setStatus('error');
                             return;
                         }
+                        if (cleanup) return;
 
                         // Step 2: get short-lived WS token (avoids leaking session in URL)
                         let wsToken = '';
@@ -800,6 +805,7 @@
                             });
                             if (r.ok) wsToken = (await r.json()).token;
                         } catch (_) {}
+                        if (cleanup) return;
 
                         // Step 3: open the WS on the page's own address. LW Nov 2026 - the
                         // terminal used to live on the SSH console server at port+2 only, so a
@@ -876,7 +882,7 @@
                         term.onData((d) => {
                             if (ws.readyState === WebSocket.OPEN) ws.send(d);
                         });
-                        const handleResize = () => {
+                        handleResize = () => {
                             if (!fitAddon) return;
                             fitAddon.fit();
                             if (ws.readyState === WebSocket.OPEN) {
@@ -892,6 +898,8 @@
                 start();
                 return () => {
                     cleanup = true;
+                    if (handleResize) window.removeEventListener('resize', handleResize);
+                    handleResize = null;
                     if (ws) try { ws.close(); } catch (_) {}
                     if (term) try { term.dispose(); } catch (_) {}
                 };
@@ -2383,7 +2391,8 @@
         // LW Oct 2026 - Set up QDevice next to Continue anyway of a rolling update held for its quorum,
         // where the cluster has no QDevice and an even node count. The gate counts the vote of a
         // connected QDevice, so the plain Continue goes on once it is set up.
-        function QdeviceQuorumButton({ clusterId, clusterName, held, onChanged }) {
+        // LW Dec 2026 - cr: the button of the Corporate Redesigned updates page, in its kit
+        function QdeviceQuorumButton({ clusterId, clusterName, held, onChanged, cr = false }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const access = useQnetdAccess();
@@ -2403,12 +2412,16 @@
             const close = () => { setOpen(false); qnetdAccess.at = 0; if (onChanged) onChanged(); };
             return (
                 <>
-                    {access && absent && even && (
+                    {access && absent && even && (cr ? (
+                        <CrButton icon={<Icons.Scale />} onClick={() => setOpen(true)} title={t('qdevQuorumHint')} data-cr-upd-act="qdevice">
+                            {t('qdevSetup')}
+                        </CrButton>
+                    ) : (
                         <button type="button" onClick={() => setOpen(true)} data-testid="rolling-qdevice-setup" title={t('qdevQuorumHint')}
                             className="px-4 py-2 bg-proxmox-orange hover:bg-orange-600 text-white rounded-lg text-sm font-medium flex items-center gap-2 transition-colors">
                             <Icons.Scale />{t('qdevSetup')}
                         </button>
-                    )}
+                    ))}
                     {open && <QdeviceSetupDialog clusterId={clusterId} clusterName={clusterName} nodeCount={nodes} onClose={close} />}
                 </>
             );
@@ -7012,6 +7025,11 @@
                     setBmc(b);
                     if (b.configured) setBmcForm({ host: b.host || '', user: b.user || '', password: '********', verify_ssl: !!b.verify_ssl });
                     else setBmcForm({ host: '', user: '', password: '', verify_ssl: false });
+                } else if (r) {
+                    // LW Dec 2026 - linked mode: the BMC of another site's node is set at that site,
+                    // which refuses it here; its sentence stands in place of an empty form
+                    const b = await r.json().catch(() => null);
+                    if (b && b.code === 'FED_RELAY_RULE') setBmc({ refused: String(b.error || '') });
                 }
             };
             const loadRfConsent = async () => {
@@ -7251,7 +7269,10 @@
                                         )}
                                     </React.Fragment>
                                 )}
-                                {rfConsent.enabled && (
+                                {rfConsent.enabled && bmc && bmc.refused && (
+                                    <p className="text-[12px]" style={sub} data-bmc-refused>{bmc.refused}</p>
+                                )}
+                                {rfConsent.enabled && !(bmc && bmc.refused) && (
                                     <div className="space-y-2">
                                         <p className="text-[12px]" style={sub}>{t('redfishBmcHint') || 'BMC endpoint for this node. The password is stored encrypted and never shown again.'}</p>
                                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

@@ -11,6 +11,8 @@ made-up node, through a real bash:
     datastore's LUN is no mounted datastore
   * a probe that fails keeps the maintenance; no quorum, /etc/pve not mounted or the
     domain's switch off set nothing
+  * the probe writes into a regular file of its own or makes one, never through a link
+    someone put on the volume in its place
   * a datastore whose unit is disabled (being removed) is not missing
   * the retry starts o2cb and the datastore units that are enabled and not mounted, the
     datastores in one call, then the gate; nothing disabled, and a disable that came before
@@ -108,6 +110,20 @@ def test_the_probe_overwrites_its_one_file_in_place_and_makes_no_other(node):
     # the same inode, written over with what this run wrote
     assert os.stat(f).st_ino == ino and len(again) == 4096 and again != first
     assert [x for x in os.listdir(node.path(MP)) if x.startswith('.pegaprox-probe')] == ['.pegaprox-probe-node1']
+
+
+@pytest.mark.parametrize('there', [True, False])
+def test_the_probe_writes_through_no_link(node, there):
+    # whoever writes the LUN outside the cluster can put a link where the probe's file is
+    node.set_mounts([('/etc/pve', 'fuse'), _mounted(node)])
+    os.makedirs(node.path(MP), exist_ok=True)
+    target = node.path('etc/keep')
+    if there:
+        node.f('etc/keep', 'keep\n')
+    os.symlink(target, node.path(f'{MP}/.pegaprox-probe-node1'))
+    out = _gate(node)
+    assert out.returncode == 1 and 'is no regular file' in out.stdout and 'O_DIRECT IO fails' in out.stdout
+    assert (open(target).read() == 'keep\n') if there else not os.path.lexists(target)
 
 
 def test_a_probe_that_fails_keeps_the_maintenance(node):

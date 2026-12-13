@@ -327,6 +327,16 @@ def _node_history_forgotten():
 
 
 @pytest.fixture(autouse=True)
+def _plugin_backgrounds_forgotten():
+    """Which plugins' background tasks run is kept for the life of the process (plugins.
+    _bg_running), and the next test's plugin of the same name is another module."""
+    from pegaprox.api import plugins
+    plugins._bg_running.clear()
+    yield
+    plugins._bg_running.clear()
+
+
+@pytest.fixture(autouse=True)
 def _node_scopes_forgotten():
     """The node sets a confined caller's reads and streams are cut to are kept per account
     for seconds (helpers.caller_guest_nodes), and the next test's accounts have their guests
@@ -448,7 +458,9 @@ def _forget_siem_events():
     drives the app through the test client never yields, so the session app's forwarder took
     its rows at the first yield of a later test: it read that test's database for targets
     and kept the connection it opened there, which the idle connection tests counted as
-    theirs. What a test left on the queue goes with its database."""
+    theirs. What a test left on the queue goes with its database, and so do the targets
+    it left held back after a slow failure."""
+    getattr(sys.modules.get('pegaprox.api.siem'), '_held', {}).clear()
     q = getattr(sys.modules.get('pegaprox.api.siem'), '_queue', None)
     while q is not None:
         try:

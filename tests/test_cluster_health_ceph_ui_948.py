@@ -12,12 +12,18 @@ in English and German. They skip where Playwright is not installed. The route is
 tests/test_cluster_health_ceph_948.py.
 NS Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
 import pytest
 
 from test_ha_ui import CLUSTER, SSE_TOKEN, VM, NODE_METRICS, _App, _FakeServer, _classes, browser  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEYS = ('clusterHealthCephCap', 'clusterHealthCephUnknown', 'clusterHealthCephSilent')
@@ -255,6 +261,7 @@ def test_runtime_a_ceph_gone_silent_holds_it_at_good(open_app):
     assert 'No current Ceph status' not in text
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_corporate_pill_and_card_share_one_request(open_app):
     app = open_app(health=(200, _body(UNKNOWN)), layout='corporate')
     card = _card(app, 'corporate')

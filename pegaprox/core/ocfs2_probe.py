@@ -1335,6 +1335,16 @@ _vmlock() {
   t=$(date +%s 2>/dev/null) || t=
   [[ $t =~ ^[0-9]{1,12}$ ]] || t=-
   printf 'now %s\n' "$t"
+  # the snippet the hookscript names, the same as the one of the node scripts (node bundle 16)
+  f=/var/lib/pegaprox-ocfs2/hookscripts/snippets/pegaprox-ocfs2-vmlock.sh
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+    echo 'snippet missing'
+  elif [ -f "$f" ] && [ ! -L "$f" ] && [ -x "$f" ] &&
+      [ "$(sha256sum < "$f" 2>/dev/null)" = "$(sha256sum < /usr/lib/pegaprox/pegaprox-ocfs2-vmlock.sh 2>/dev/null)" ]; then
+    echo 'snippet ok'
+  else
+    echo 'snippet differs'
+  fi
   n=0
   if [ -d "$d" ] && _root_only "$d"; then
     for f in "$d"/*.state; do
@@ -3659,11 +3669,13 @@ def _epoch(v):
     return int(v) if isinstance(v, str) and re.match(r'^[0-9]{1,12}\Z', v) else None
 
 
-@_defaults(switch_file=None, switch=None, now=None, holders={}, running={}, more=False)
+@_defaults(switch_file=None, switch=None, now=None, snippet=None, holders={}, running={}, more=False)
 def parse_vmlock(sec):
     """What the VM start guard of the node reads and keeps: switch_file (bool: the switch file
     /etc/pegaprox/ocfs2/vmlock is there), switch (bool, as the guard reads it; on without it),
-    now (the node's clock, None where it could not be read), holders {vmid: {'alive' bool (its
+    now (the node's clock, None where it could not be read), snippet (ok, missing or differs: the
+    snippet of the hookscript in the storage pegaprox-snippets of the node, against the one of its
+    node scripts; node bundle 15 kept none there), holders {vmid: {'alive' bool (its
     process runs), 'mode' take|follow|adopt|None, 'state' waiting|holding|None, 'started',
     'held', 'here' (epochs or None), 'images' int|None (held), 'busy' [node paths another
     node holds, the first 8], 'busy_count' int|None}}, running {vmid: the epoch its QEMU
@@ -3683,6 +3695,10 @@ def parse_vmlock(sec):
     if not lines[k].startswith('now '):
         raise _Odd('now')
     now = None if lines[k] == 'now -' else _int(lines[k][4:], 0, 10 ** 12)
+    k += 1
+    if lines[k] not in ('snippet ok', 'snippet missing', 'snippet differs'):
+        raise _Odd('snippet')
+    snippet = lines[k][8:]
     holders, running, more, cur, block = {}, {}, False, None, []
 
     def close():
@@ -3723,8 +3739,8 @@ def parse_vmlock(sec):
             raise _Odd(parts[0][:20])
     close()
     return _blank('ok', switch_file=lines[0] == 'switch 1',
-                  switch=vmlock_switch(text) if lines[0] == 'switch 1' else True, now=now, holders=holders,
-                  running=running, more=more)
+                  switch=vmlock_switch(text) if lines[0] == 'switch 1' else True, now=now, snippet=snippet,
+                  holders=holders, running=running, more=more)
 
 
 PARSERS = {

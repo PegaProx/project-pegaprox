@@ -30,7 +30,7 @@ from pegaprox.core import ha as _ha
 
 from test_ha_members import group  # noqa: F401
 from _ha_lease_harness import auto  # noqa: F401
-from test_sr_per_guest_failover import SRC, TGT, _done, _event, _job, _mgr, _plan, _state, _tick
+from test_sr_per_guest_failover import SRC, TGT, _done, _dr_copy_there, _event, _job, _mgr, _plan, _state, _tick
 from test_rolling_templates_affinity_763_954 import RULES, _Pve, _manager as _rules_manager
 from test_xcincr_replica_tag import BASE, OURS, FakeMgr, _R
 from test_balancer_history import _guest, _manager as _bal_manager, _resp
@@ -50,6 +50,10 @@ def sites(db, monkeypatch):
     monkeypatch.setattr(srw, '_target_vmid_exists', lambda mgr, vmid: False)
     monkeypatch.setattr(srw, '_broadcast_progress', lambda *a, **kw: None)
     monkeypatch.setattr(srw, '_fire_webhook', lambda *a, **kw: None)
+    # the copy a failback brings home is there (#806: read before anything changes), and
+    # a start that answered an error is one Proxmox VE says never began
+    monkeypatch.setattr(srw, '_look_at_dr_copy', _dr_copy_there)
+    monkeypatch.setattr(srw.sr_fence, 'start_outcome', lambda *a, **kw: 'none')
 
 
 def _recorder(monkeypatch, db):
@@ -62,7 +66,7 @@ def _recorder(monkeypatch, db):
                         events.append(('confirm', _state(db))) or real_confirm(what, need))
     monkeypatch.setattr(srw, '_start_replicated_vm', lambda mgr, vmid, vtype='qemu':
                         events.append(('start', vmid)) or (True, ''))
-    monkeypatch.setattr(srw, '_migrate_vm_cross_cluster', lambda src, tgt, vmid, *a:
+    monkeypatch.setattr(srw, '_migrate_vm_cross_cluster', lambda src, tgt, vmid, *a, **kw:
                         events.append(('migrate', vmid)) or (True, ''))
     return events
 
@@ -121,14 +125,22 @@ def test_a_leader_gone_right_after_the_step_leaves_a_mark_that_holds_the_replica
     assert _tick(monkeypatch) == ['j101']
 
 
+def _no_copy_at_home(db):
+    """The copy the emergency failover left at the source is gone there (#806: a failback
+    waits for that copy to be seen fenced or gone)."""
+    db.execute("UPDATE site_recovery_vms SET fence_state = 'gone' WHERE plan_id = 'p1' AND failed_over > ''")
+
+
 def test_a_failback_clears_the_mark_after_its_migration_and_sends_that_on(auto, seed, db, sites, monkeypatch):
     auto.form(seed)
     _plan(db, moved=(100,))
+    _no_copy_at_home(db)
     events = _recorder(monkeypatch, db)
     with auto.at('a'):
         srw.execute_failover('p1', 'failback', only_vmids=[100])
     before, home = {100: 'emergency', 101: '', 102: ''}, {100: '', 101: '', 102: ''}
-    assert events == [('confirm', before), ('migrate', 100), ('sent', home)]
+    # the step under way goes to the members before the move, with the mark still set (#806)
+    assert events == [('sent', before), ('confirm', before), ('migrate', 100), ('sent', home)]
 
 
 def test_a_leader_gone_in_a_failback_leaves_the_mark_which_only_holds_the_replication(
@@ -138,13 +150,15 @@ def test_a_leader_gone_in_a_failback_leaves_the_mark_which_only_holds_the_replic
     replication run would stop and purge it there."""
     auto.form(seed)
     _plan(db, moved=(100,))
+    _no_copy_at_home(db)
     _job(db, 'j100', 100)
     events = _recorder(monkeypatch, db)
     monkeypatch.setattr(srw, '_migrate_vm_cross_cluster', _gone(events))
     with auto.at('a'):
         with pytest.raises(_Died):
             srw.execute_failover('p1', 'failback', only_vmids=[100])
-    assert [e[0] for e in events] == ['confirm', 'step went out']
+    assert [e[0] for e in events] == ['sent', 'confirm', 'step went out']
+    assert events[0][1][100] == 'emergency'
     assert _state(db)[100] == 'emergency'
     assert _tick(monkeypatch) == []
 
@@ -174,6 +188,7 @@ def test_a_failback_does_not_call_the_copy_at_home_older_when_the_guest_does_not
     """A mark can outlive a start that never happened (the leader gone in between). Then
     the copy at home may be the guest itself, and removing it is not the way back."""
     _plan(db, moved=(100,))
+    _no_copy_at_home(db)
     monkeypatch.setattr(srw, '_target_vmid_exists', lambda mgr, vmid: mgr.cluster_id == SRC)
     monkeypatch.setattr(srw, '_source_vm_is_running', lambda mgr, vmid: dr if mgr.cluster_id == TGT else (True, True))
     srw.execute_failover('p1', 'failback')

@@ -12,6 +12,10 @@ dialog of the redesign's kit: where it opens, how it behaves as a dialog, and th
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/_cr_create_rig.py and skip where Playwright is not installed. MK Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
@@ -43,7 +47,7 @@ def test_runtime_create_new_vm_and_container_open_the_redesigned_wizard(cr_app):
 
 
 @pytest.mark.parametrize('kind', ['VM', 'Container'])
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_modern_cloud_and_classic_corporate_keep_the_classic_wizard(cr_app, layout, kind):
     app = cr_app(layout)
     if layout == 'cloud':

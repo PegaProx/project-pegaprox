@@ -6179,6 +6179,26 @@ class _AnswerHeaders(dict):
         return dict.get(self, name.lower(), default)
 
 
+def _readable_now(sock):
+    """Whether the socket has something to read (or has ended) this instant, without waiting.
+
+    MK Dec 2026 - this was select.select([sock], [], [], 0). select() refuses a descriptor
+    above 1023, which a busy instance passes, and the ValueError read as stale: every kept
+    connection numbered that high was closed unused, and each lease call paid a TCP and TLS
+    handshake again (3 ms of CPU on each side instead of 0.3). The kernel's poll has no such
+    ceiling; gevent's patched poll never looks at a timeout of 0, so this is the original."""
+    import select as _select
+    try:
+        from gevent import monkey as _gmonkey
+        poll = _gmonkey.get_original('select', 'poll')
+    except Exception:
+        poll = _select.poll
+    p = poll()
+    p.register(sock.fileno(), _select.POLLIN | _select.POLLPRI)
+    # an error or a hang-up comes back whatever was asked for, and is no connection to use
+    return bool(p.poll(0))
+
+
 class _LeaseLink:
     """Kept-alive TLS connections to one member, for the calls of its kept session."""
 
@@ -6209,7 +6229,6 @@ class _LeaseLink:
         return sock
 
     def _take(self):
-        import select
         while True:
             with self.lock:
                 if not self.idle:
@@ -6217,7 +6236,7 @@ class _LeaseLink:
                 sock = self.idle.pop()
             try:
                 # one the member closed while it sat here reads as readable (EOF)
-                stale = bool(select.select([sock], [], [], 0)[0])
+                stale = _readable_now(sock)
             except (OSError, ValueError):
                 stale = True
             if not stale:
@@ -8858,12 +8877,7 @@ def _gives_way(lease, sender, epoch):
     switch this member leaves can never be committed on the ack it gave before. Under
     one epoch the two settle who leads first, and the maker that steps down hands the
     manual config out itself (_tell_switch_back). An automatic config never gives way."""
-    held = lease.get('mode')
-    if held == ha_vote.MODE_MANUAL:
-        return True
-    if held != ha_vote.MODE_PENDING or lease['cfg'].get('by') == sender:
-        return False
-    return type(epoch) is int and epoch > ha_vote.pair(lease['cfg']['id'])[0]
+    return ha_vote.gives_way(lease.get('mode'), lease['cfg'], sender, epoch)
 
 
 def _lease_adopt(rt, sender, body, replace=False):

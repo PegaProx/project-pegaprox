@@ -7,6 +7,10 @@ Runtime tests drive the built bundle in headless Chromium against the fake serve
 tests/test_ha_ui.py; they skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
@@ -108,7 +112,7 @@ def _open_drift(app, language='en'):
     return page
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_new_kinds_policy_and_what_was_not_read(open_app, layout):
     app = open_app(layout=layout)
     page = _open_drift(app)

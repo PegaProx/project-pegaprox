@@ -7,7 +7,8 @@ stop, or whose state cannot be read, stays where it is and is named - never star
 second time elsewhere. One that does not move stays stopped where it was. The plan refuses
 a target outside the domain, one in maintenance or one the last look shows without the guest's datastore,
 guests HA manages, locked guests and guests with a disk elsewhere. The route wants
-cluster.admin and vm.migrate, the plan's digest and the caller's password.
+cluster.admin and vm.migrate, on every guest vm.migrate, vm.stop and vm.start (it shuts each
+down and starts it again), the plan's digest and the caller's password.
 
 MK Dec 2026
 """
@@ -82,6 +83,8 @@ def test_the_plan_moves_each_guest_in_three_steps_and_wants_the_password(world):
                                                    'start-102']
     assert p.public()['confirm']['password'] is True and p.facts['target'] == 'node2'
     assert [g['vmid'] for g in p.facts['guests']] == [101, 102]
+    # the job vets the caller on these, on the plan it runs
+    assert p.ctx['guests'] == [{'vmid': 101, 'type': 'qemu'}, {'vmid': 102, 'type': 'qemu'}]
 
 
 @pytest.mark.parametrize('guests,target,code', [
@@ -197,6 +200,33 @@ def test_the_route_wants_vm_migrate_a_digest_and_the_password(routes):
         time.sleep(0.05)
     row = ocfs2_state.get_job(r.get_json()['job_id'])
     assert row['state'] == 'failed' and row['error'] == FL.PLAN_CHANGED
+
+
+@pytest.mark.parametrize('lacks', ['vm.stop', 'vm.start', None])
+def test_the_route_wants_the_stop_and_the_start_of_every_guest_too(routes, seed, api, lacks):
+    # recovering shuts a guest down and starts it again: vm.migrate alone does not cover that
+    perms = [x for x in ('cluster.admin', 'vm.migrate', 'vm.stop', 'vm.start') if x != lacks]
+    who = api.as_user(seed.user('mover', role='viewer', tenant_id='acme', permissions=perms))
+    r = who.post(URL, json={'guests': [101], 'target': 'node2', 'digest': 'a' * 64, 'password': PASSWORD})
+    if lacks:
+        assert r.status_code == 403 and r.get_json()['error'] == f'Permission denied: {lacks} on VM 101'
+    else:
+        # past every permission, on to the password, which is root's
+        assert r.status_code == 401, r.get_json()
+
+
+def test_the_job_vets_the_caller_on_the_guests_of_the_plan_it_runs(routes, monkeypatch):
+    from pegaprox.api import ocfs2 as A
+    seen = {}
+    monkeypatch.setattr(A, '_password', lambda data, what: None)
+    monkeypatch.setattr(A, '_start', lambda cid, mgr, op, params, data, vet=None: seen.update(op=op, vet=vet) or ('', 202))
+    assert routes['admin'].post(URL, json={'guests': [101], 'target': 'node2', 'digest': 'a' * 64}).status_code == 202
+    assert seen['op'] == 'guests-recover' and seen['vet'] is not None
+    denied = []
+    monkeypatch.setattr(A, 'user_can_access_vm', lambda u, cid, vmid, perm, kind: denied.append(perm) or perm != 'vm.start')
+    plan = type('P', (), {'ctx': {'guests': [{'vmid': 101, 'type': 'qemu'}]}})
+    assert seen['vet'](plan) == 'Permission denied: vm.start on guest 101'
+    assert denied == ['vm.migrate', 'vm.stop', 'vm.start']
 
 
 def test_the_route_refuses_while_ocfs2_changes_are_off(routes):

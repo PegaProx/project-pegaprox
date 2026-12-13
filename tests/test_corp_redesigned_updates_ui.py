@@ -1125,18 +1125,11 @@ def test_runtime_the_pending_updates_panel_opens_the_updates_tab(open_app):
     assert app.errors == []
 
 
-def test_runtime_classic_corporate_keeps_its_section(open_app):
-    app = open_app(layout='corporate', storage={'updateCheck_c1': json.dumps({'time': '2026-10-30T08:00:00.000Z',
-                                                                                'summary': _check_answer()['summary'],
-                                                                                'nodes': _check_answer()['nodes']})})
-    page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('button', has_text=re.compile(r'^\s*Automation\s*$')).first.click()
-    page.wait_for_timeout(400)
-    assert page.locator('.corp-tab-strip button', has_text=re.compile(r'^\s*Updates\s*$')).count() == 0
-    page.locator('button', has_text=re.compile(r'^\s*Settings\s*$')).last.click()
-    _need(page, '[data-update-manager] h3', 'classic Settings has its Update Manager')
-    assert page.locator('[data-cr-upd-link]').count() == 0
+def test_runtime_an_account_on_classic_corporate_gets_this_tab(open_app):
+    # classic Corporate kept the Update Manager in Settings until 1.6 retired it;
+    # an account still stored on it opens the redesign, with this tab
+    app = open_app(layout='corporate')
+    _tab(app)
     assert app.errors == []
 
 

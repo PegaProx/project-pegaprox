@@ -13,6 +13,10 @@ after the next object has loaded: as a success, as an HTTP error and as a failed
 request. They skip where Playwright is not installed.
 LW
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 import time
@@ -20,6 +24,8 @@ import time
 import pytest
 
 from test_ha_ui import CLUSTER, NODE_METRICS, VM, _App, _FakeServer, _read, browser  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 C2 = dict(CLUSTER, id='c2', name='Other', display_name='Other', host='10.0.0.2')
 VM_B = dict(VM, vmid=101, name='db01')
@@ -122,7 +128,9 @@ def _node(app, name):
 
 
 def _summary(model):
-    return {'cpuinfo': {'model': model, 'cores': 4, 'cpus': 8, 'sockets': 1}}
+    # pveversion: Corporate Redesigned, which an account on 'corporate' opens since 1.6, draws a
+    # summary only once it names the node's version
+    return {'cpuinfo': {'model': model, 'cores': 4, 'cpus': 8, 'sockets': 1}, 'pveversion': 'pve-manager/9.0.3'}
 
 
 def _node_app(open_slow, hold=(), **answers):
@@ -338,6 +346,7 @@ def test_runtime_a_snapshot_delete_that_finishes_after_the_switch_reloads_nothin
     assert not _errors(app), _errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_late_metrics_of_the_previous_vm_never_land(open_slow):
     series = {'metrics': {k: [1, 2, 3] for k in ('cpu', 'memory', 'disk_read', 'disk_write', 'net_in', 'net_out')},
               'timestamps': [1700000000, 1700000060, 1700000120]}

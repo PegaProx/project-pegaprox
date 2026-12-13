@@ -7,6 +7,10 @@ Cloud, as an active instance and as a standby, in English and German. They skip 
 Playwright is not installed. The routes behind them are tested in tests/test_recovery_report.py.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 import time
@@ -255,7 +259,7 @@ def _body(app, path):
     return [b for b in app.server.bodies.get(path, []) if b][-1]
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_report_the_schedule_and_a_guest(open_app, layout):
     app = open_app(layout=layout)
     page = _open_tab(app, layout)
@@ -452,7 +456,7 @@ SKIPS = [{'cluster_id': 'c1', 'vmid': 105, 'name': 'files01', 'volid': 'pbs:back
           'task_id': None, 'cause': 'the cluster is not connected'}]
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_tab_shows_what_the_last_run_left_out_and_why(open_app, layout):
     last = dict(STATUS['last_run'], results=STATUS['last_run']['results'] + SKIPS,
                 counts={'picked': 2, 'passed': 1, 'failed': 1, 'skipped': 5})
@@ -476,7 +480,7 @@ def test_runtime_the_tab_shows_what_the_last_run_left_out_and_why(open_app, layo
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_standby_reads_and_offers_no_change(open_app, layout):
     app = open_app(layout=layout, role='standby')
     page = _open_tab(app, layout)

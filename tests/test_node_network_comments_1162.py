@@ -1,8 +1,14 @@
 """Node interface comments in the built UI, using fixture API responses (#1162)."""
 
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
+
 import pytest
 
 from test_ha_ui import CLUSTER, NODE_METRICS, NODE_PATH, NODE_READS, VM, _App, _FakeServer, browser
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 expect = pytest.importorskip('playwright.sync_api').expect
 
@@ -69,6 +75,7 @@ def test_corporate_comments_are_visible_truncated_and_readable_on_hover(network_
     assert not [e for e in app.errors if 'pageerror' in e], app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_empty_network_table_spans_the_comment_column(network_app):
     app = network_app(interfaces=[])
     empty = app.page.get_by_role('cell', name='No network interfaces', exact=True)
@@ -80,7 +87,7 @@ def _field(page, label):
     return page.locator('label').filter(has_text=label).locator('..').locator('input[type="text"]')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_comment_survives_address_edit_apply_revert_and_can_be_changed(network_app, layout):
     app = network_app(layout=layout)
     page = app.page

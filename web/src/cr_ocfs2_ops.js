@@ -105,7 +105,8 @@
 
         // what this account may do here, on top of the panel's gate: the region routes and the node
         // routes take the Admin role (gate.domain), the array of a LUN, slots and fsck storage.config,
-        // a guest recovery vm.migrate, the kernel list the Admin role on an instance that acts. grow
+        // a guest recovery vm.migrate, vm.stop and vm.start (it stops each guest and starts it on the
+        // target), the kernel list the Admin role on an instance that acts. grow
         // is the gate's own word, it knows the online-grow switch. A kernel check takes a node out
         // and reboots it: the Admin role with the switch on, as the node routes
         function crOcsCan(gate, user) {
@@ -117,7 +118,7 @@
             return {
                 regions: g.domain === true, nodes: g.domain === true, qualify: g.domain === true, lun: config, config,
                 grow: config && g.grow === true, fix: g.write === true, rejoin: g.write === true,
-                recover: g.write === true && has('vm.migrate'),
+                recover: g.write === true && has('vm.migrate') && has('vm.stop') && has('vm.start'),
                 kernels: role && g.admin === true && g.live === true,
                 live: g.admin === true && g.live === true,
                 // the guest agent takes vm.config, as its own routes do; setting a timeout writes

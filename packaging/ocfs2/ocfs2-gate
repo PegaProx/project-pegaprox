@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 15
+# PegaProx OCFS2 node bundle 16
 #
 # pegaprox-ocfs2-gate.service: runs after the SAN unit, o2cb and every datastore unit,
 # whatever became of them, and before pve-ha-lrm and pve-guests. It requires nothing: when
@@ -227,11 +227,14 @@ on_its_map() {
 # path loss cut off aborted the node's journal there, which kept the root directory locked
 # for every node until a reboot
 # shellcheck disable=SC2317,SC2329 # through _bounded
+# Whoever writes the LUN outside the cluster can put a link or a device where the file is:
+# nofollow on both opens, and nothing but a regular file (or none yet) is written
 _odirect() {
     local f=$1 tok
     tok="$NODE $EPOCHREALTIME $$"
-    printf '%-4095s\n' "$tok" | dd of="$f" bs=4096 count=1 iflag=fullblock oflag=direct,dsync conv=notrunc status=none &&
-        [ "$(dd if="$f" bs=4096 count=1 iflag=direct status=none)" = "$(printf '%-4095s' "$tok")" ]
+    if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then return 2; fi
+    printf '%-4095s\n' "$tok" | dd of="$f" bs=4096 count=1 iflag=fullblock oflag=direct,dsync,nofollow conv=notrunc status=none &&
+        [ "$(dd if="$f" bs=4096 count=1 iflag=direct,nofollow status=none)" = "$(printf '%-4095s' "$tok")" ]
 }
 
 ha_state() {
@@ -313,6 +316,7 @@ if [ "${#missing[@]}" -eq 0 ]; then
     bad=()
     for mp in "${mps[@]}"; do
         _bounded 20 _odirect "$ROOT$mp/.pegaprox-probe-$NODE"
+        [ "$RC" != 2 ] || log "$mp/.pegaprox-probe-$NODE is no regular file; the probe does not write through it"
         [ "$RC" = 0 ] || bad+=("$mp")
     done
     if [ "${#bad[@]}" -gt 0 ]; then

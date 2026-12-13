@@ -9,6 +9,8 @@ out with dd.
 import types
 from unittest.mock import MagicMock
 
+import gevent
+
 import pegaprox.core.xhm as xhm
 from test_xhm_xapi_calls_follow_the_pools_current_session import MIB, _TARGET, _pool_manager
 
@@ -52,7 +54,8 @@ def test_every_disk_goes_up_raw(db, monkeypatch):
             MagicMock(), _Export(), types.SimpleNamespace(read=lambda: b'')),
         close=lambda: None)
     monkeypatch.setattr(xhm, '_connect_ssh', lambda *a, **k: shell)
-    monkeypatch.setattr(xhm.time, 'sleep', lambda s: None)
+    # time is the process-wide module: a stub that never yields starves every loop of the hub
+    monkeypatch.setattr(xhm.time, 'sleep', lambda s: gevent.sleep(0))
     urls = []
 
     def put(method, url, data=None, **kw):
@@ -70,10 +73,10 @@ def test_every_disk_goes_up_raw(db, monkeypatch):
     assert exports == [
         'qemu-img convert -f vmdk -O raw /var/lib/vz/images/100/vm-100-disk-0.vmdk -',
         'qemu-img convert -f qcow2 -O raw /mnt/pve/nas/images/100/vm-100-disk-1.qcow2 -',
-        "dd if='/dev/pve/vm-100-disk-2' bs=4M status=none",
-        "dd if='/mnt/pve/nas/images/100/vm-100-disk-3.raw' bs=4M status=none",
+        'dd if=/dev/pve/vm-100-disk-2 bs=4M status=none',
+        'dd if=/mnt/pve/nas/images/100/vm-100-disk-3.raw bs=4M status=none',
         # only the suffix counts, a name that merely holds .vmdk is a raw image
-        "dd if='/mnt/pve/nas/images/100/vm-100-disk-4.vmdk.raw' bs=4M status=none",
+        'dd if=/mnt/pve/nas/images/100/vm-100-disk-4.vmdk.raw bs=4M status=none',
     ], exports
     assert len(urls) == len(PATHS) and all(u.endswith('&format=raw') for u in urls), urls
     said = ' '.join(str(line) for line in task.log_lines)

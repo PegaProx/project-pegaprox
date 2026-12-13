@@ -10,6 +10,10 @@ Source checks read web/src/translations.js; the runtime tests drive the built bu
 headless Chromium against the fake server of tests/test_ha_ui.py and skip where Playwright
 is not installed. LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -17,6 +21,8 @@ import re
 import pytest
 
 from test_ha_ui import CLUSTER, ESXI_READS, SSE_TOKEN, VM, VM_CONFIG, _App, _FakeServer, browser  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru']
@@ -209,6 +215,7 @@ def test_runtime_the_esxi_views_speak_the_language(open_app, lang):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 @pytest.mark.parametrize('lang', ['de', 'ko'])
 def test_runtime_apply_is_a_word_in_the_corporate_vm_configuration(open_app, lang):
     """The Corporate configuration modal shows Apply once something changed. It said

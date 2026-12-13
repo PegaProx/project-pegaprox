@@ -208,8 +208,10 @@ def plan_view(vmware_mgr, vm_id, vm_detail, data):
                                 'the guest comes up without network on a vmxnet3 NIC. Leave the network model on '
                                 'auto (VirtIO) or pick VirtIO.')
     if str(data.get('scsihw') or '') == 'pvscsi':
+        # (#1248) auto alone does not do for Windows 11 / Server 2025, the two-stage boot has to run
         view['warnings'].append('Prepare Windows uninstalls the ESXi guest tools, which bring the pvscsi driver: '
-                                'leave the SCSI controller on auto (VirtIO SCSI single).')
+                                'leave the SCSI controller on auto (VirtIO SCSI single), with the two-stage boot '
+                                'on for Windows 11 / Server 2025.')
     # MK Nov 2026 - no Live Mirror warning any more: it boots the prepared guest with the boot
     # disk on SATA first and keeps it there when vioscsi did not bind (v2p_twostage.live_switch)
     return view

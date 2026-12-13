@@ -12,6 +12,10 @@ user, against an index seeded with guest configs. The palette exists in Modern a
 Corporate; the Cloud shell has none. They skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
@@ -241,7 +245,7 @@ def test_runtime_a_mac_in_any_spelling_finds_the_guest_in_another_cluster(real_a
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_picking_the_hit_opens_that_guest(real_app, layout):
     app = real_app(layout=layout)
     page = app.page

@@ -368,7 +368,9 @@ def test_runtime_every_host_up_to_date(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+# classic Corporate opened its Settings section the same way until 1.6 retired it; Corporate
+# Redesigned opens its Updates tab (tests/test_corp_redesigned_updates_ui.py)
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_row_opens_the_update_manager_of_its_cluster(open_app, layout):
     app = open_app(layout=layout, extra={('GET', '/api/clusters/c1/updates/status'): (200, {'success': True})})
     page = app.page

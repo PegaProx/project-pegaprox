@@ -6,7 +6,8 @@ ocfs2_vmguard: lists for a cluster.admin, counts for anybody else): how many VMs
 datastores have the hookscript, how many have none and how many of those run, how many have a
 hookscript of their own. Guard VM starts opens the plan of op vm-guard, which wants the
 password, and sends digest and password to POST .../vm-guard; it shows only where the caller
-may write, the switch is on and a VM is without the hookscript. The findings of the guard
+may write, the switch is on and a VM is without the hookscript or still runs the copy node
+bundle 15 put on a datastore. The findings of the guard
 carry their own headings and sit with the guests. The switch has its row next to the journal
 fence, in every language.
 
@@ -18,10 +19,11 @@ import re
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import (  # noqa: F401
     DIGEST, JOB_ID, OC, _domain, _job, _js, _open_ocfs2, _plan, _read, _reads, _status, _tab, browser, open_app)
 
-VIEW = {'switch': True, 'unguarded': [101, 102], 'running_unguarded': 1, 'own': [103], 'guarded': 4, 'twice': []}
+VIEW = {'switch': True, 'unguarded': [101, 102], 'running_unguarded': 1, 'own': [103], 'guarded': 4, 'on_datastore': [],
+        'twice': []}
 CODES = ('vm_runs_twice', 'vm_start_unguarded', 'vm_start_guard_not_running', 'vm_start_guard_waiting',
          'vm_start_guard_differs', 'vm_start_own_hookscript', 'vm_start_guard_off', 'vm_guard_off', 'vm_guard_nothing',
-         'vm_guard_left', 'no_snippet_storage')
+         'vm_guard_left', 'vm_start_hookscript_on_datastore', 'vm_start_guard_storage', 'vm_start_snippet_missing')
 
 
 def _mod():
@@ -32,9 +34,9 @@ def test_the_view_of_the_guard_reads_lists_and_counts_alike():
     got = _js(_mod(), '[crOcVmGuardOf(%s), crOcVmGuardOf(%s), crOcVmGuardOf({}), crOcVmGuardOf({ views: { ocfs2_vmguard: 5 } })]' % (
         json.dumps({'views': {'ocfs2_vmguard': VIEW}}),
         json.dumps({'views': {'ocfs2_vmguard': {'switch': None, 'unguarded': 2, 'running_unguarded': 1, 'own': 0,
-                                                'guarded': -3, 'twice': 1}}})))
-    assert got[0] == {'on': True, 'guarded': 4, 'unguarded': 2, 'running': 1, 'own': 1, 'twice': 0}
-    assert got[1] == {'on': None, 'guarded': 0, 'unguarded': 2, 'running': 1, 'own': 0, 'twice': 1}
+                                                'guarded': -3, 'on_datastore': 3, 'twice': 1}}})))
+    assert got[0] == {'on': True, 'guarded': 4, 'unguarded': 2, 'running': 1, 'own': 1, 'twice': 0, 'moved': 0}
+    assert got[1] == {'on': None, 'guarded': 0, 'unguarded': 2, 'running': 1, 'own': 0, 'twice': 1, 'moved': 3}
     assert got[2] is None and got[3] is None
 
 
@@ -54,7 +56,7 @@ def test_the_guests_tab_shows_for_the_guard_and_its_op_is_wired_like_the_others(
     for code in CODES:
         key, topic = keys[code]
         assert key.startswith('ocfs2Code'), code
-        assert topic == 'ocfs2TopicGuests' or code == 'no_snippet_storage', code
+        assert topic == 'ocfs2TopicGuests', code
 
 
 def test_the_switch_row_sits_next_to_the_journal_fence():
@@ -99,6 +101,18 @@ def test_runtime_the_guests_tab_counts_the_vms_and_guards_them_with_the_password
     dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
     assert app.server.bodies[f'{OC}/vm-guard'][-1] == {'digest': DIGEST, 'password': 'secret'}
     dlg.locator('[data-cr-oc-dialog-close="vm-guard"]').click()
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_button_shows_for_vms_that_run_the_hookscript_from_a_datastore(open_app):
+    moved = dict(VIEW, unguarded=[], running_unguarded=0, on_datastore=[104, 105])
+    app = open_app(extra=_reads(_status([_domain(views={'ocfs2_vmguard': moved})])))
+    page = _open_ocfs2(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    _tab(dom, 'guests')
+    dom.locator('[data-cr-oc-vmguard-go="ppexample012"]').wait_for(timeout=5000)
+    assert dom.locator('[data-cr-oc-vmguard-counts]').inner_text() == \
+        '4 with the hookscript, 0 without (0 of them running), 1 with a hookscript of their own'
     assert not app.errors, app.errors
 
 

@@ -17,6 +17,7 @@ import pytest
 
 import pegaprox.core.v2p as v2p
 from pegaprox.core import v2p_packages as pk, v2p_winprep as wp
+import gevent
 
 
 # --------------------------------------------------------------------------- the download, in a sandbox
@@ -224,7 +225,7 @@ class _Pve:
 
 def test_the_first_boot_report_of_another_run_is_not_taken(monkeypatch):
     import time
-    monkeypatch.setattr(time, 'sleep', lambda s: None)
+    monkeypatch.setattr(time, 'sleep', lambda s: gevent.sleep(0))
     clock = iter(range(0, 10 ** 6, 5))
     monkeypatch.setattr(time, 'monotonic', lambda: next(clock))
     t = _task()

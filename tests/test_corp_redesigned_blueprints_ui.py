@@ -18,6 +18,10 @@ tests/test_corp_redesigned_guard_ui.py with the blueprint routes as the server a
 The counterproof runs this file against an older bundle: PEGAPROX_CR_BUNDLE=<path to index.html>.
 LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import json
 import os
@@ -27,6 +31,8 @@ import time
 import pytest
 
 from test_corp_redesigned_guard_ui import DETERMINISTIC, _GuardApp, _GuardServer
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAYOUT = 'corporate-redesigned'
@@ -1166,6 +1172,7 @@ def test_runtime_prefill_template_opens_a_new_blueprint_of_that_image(open_app):
 # --- only in Corporate Redesigned --------------------------------------------------------------
 
 # Modern draws its own blueprints since (#1220): tests/test_blueprints_modern_cloud_ui.py
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_draws_the_library_without_blueprints(open_app):
     layout = 'corporate'
     app = open_app(layout=layout)

@@ -1707,6 +1707,22 @@ def invalidate_vm_acls_cache():
     _vm_acls_cache = None
     _vm_acls_cache_time = 0
 
+def denied_outright(user: dict, permission: str) -> bool:
+    """Whether the account's own denials take `permission` away, whatever grants it.
+
+    MK Dec 2026 - get_user_permissions subtracts the denials from the role, and an ACL row or a
+    pool grant never asked: an account with vm.stop denied stopped every guest a row or a pool
+    named it on, through the routes that ask the per-VM gate alone (power, console), while the
+    snapshot routes kept the denial at their role gate. An addition never un-forbids. The
+    denials are the ones get_user_permissions reads for the account's own tenant: its global
+    ones, and those of an override for that tenant."""
+    denied = set(user.get('denied_permissions') or ())
+    tp = (user.get('tenant_permissions') or {}).get(user.get('tenant_id', DEFAULT_TENANT_ID))
+    if isinstance(tp, dict):
+        denied.update(tp.get('denied') or ())
+    return permission in denied
+
+
 def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permission: str = 'vm.view', vm_type: str = None) -> bool:
     """Check if user can access a specific VM
     
@@ -1728,6 +1744,9 @@ def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permiss
     # restricted token doesn't get the admin VM bypass below
     if acts_as_admin(user):
         return True
+    # a denial wins over the ACL row and the pool grant below as it does over the role
+    if denied_outright(user, permission):
+        return False
 
     username = user.get('username', '')
     acls = get_vm_acls()
@@ -1959,6 +1978,36 @@ def user_can_access_vm(user: dict, cluster_id: str, vmid: int, permission: str =
     return True
 
 
+def vm_grant_carries(user: dict, cluster_id: str, vmid: int, permission: str, vm_type: str = None) -> bool:
+    """Whether an ACL row or a pool grant of the account carries `permission` on this guest,
+    leaving its role aside. For a route whose role permission is another name than the one a
+    grant carries (backup now asks backup.create of the role, a grant carries vm.backup):
+    the grant alone is enough there, as user_can_access_vm lets it be on the guest. The row
+    naming the account decides before the pool, a denial and the token ceiling hold. MK Dec 2026"""
+    if not user or acts_as_admin(user):
+        return False
+    if denied_outright(user, permission) or not _within_token_role(user, permission):
+        return False
+    username = user.get('username', '')
+    acls = get_vm_acls()
+    if acls_unavailable(acls):
+        return False
+    row = (acls.get(cluster_id) or {}).get(str(vmid))
+    if row and acl_grants_user(row, username):
+        if row.get('inherit_role', True):
+            return permission in ACL_INHERITED_VM_PERMISSIONS
+        return permission in (row.get('permissions') or [])
+    try:
+        pool_id = get_vm_pool_cached(cluster_id, vmid, vm_type)
+        if not pool_id:
+            return False
+        perms = _pool_perms_for(cluster_id, username, user.get('groups', [])).get(pool_id) or []
+    except Exception as e:
+        logging.error(f"[POOL-PERM] grant of {username} on {cluster_id}/{vmid} unread: {e}")
+        return False
+    return 'pool.admin' in perms or permission in perms
+
+
 def user_vm_access(user: dict, cluster_id: str, permission: str = 'vm.view'):
     """user_can_access_vm for many guests of one cluster. Returns allowed(vmid, vm_type=None),
     which gives that function's answer for each guest (allowed.everything, where it is set:
@@ -1978,6 +2027,8 @@ def user_vm_access(user: dict, cluster_id: str, permission: str = 'vm.view'):
         return lambda vmid, vm_type=None: False
     if acts_as_admin(user):
         return lambda vmid, vm_type=None: True
+    if denied_outright(user, permission):
+        return lambda vmid, vm_type=None: False
 
     username = user.get('username', '')
     acls = get_vm_acls()
@@ -2195,6 +2246,9 @@ def user_can_access_vmware_vm(user: dict, vmware_id: str, vm_id: str, permission
 # ROLE TEMPLATES - MK jan 2026
 # MK: preset roles for common use cases
 # LW: updated jan 2026 - tenant_admin was missing some perms
+# MK Dec 2026 - every per-VM backup route asks vm.backup on top of its backup.* permission
+# (backup now, restore, delete, the PBS restores). The templates that are there to back up
+# carried backup.create without it, and a role made from them backed up nothing.
 # =============================================================================
 
 ROLE_TEMPLATES = {
@@ -2246,7 +2300,7 @@ ROLE_TEMPLATES = {
         'name': 'Tenant User',
         'description': 'Basic VM stuff - start/stop/console',
         'permissions': [
-            'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.snapshot',
+            'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.snapshot', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view',
@@ -2286,7 +2340,7 @@ ROLE_TEMPLATES = {
         'name': 'Backup Operator', 
         'description': 'Backups only - for backup admins',
         'permissions': [
-            'vm.view',
+            'vm.view', 'vm.backup',
             'storage.view', 'storage.upload',
             'backup.view', 'backup.create', 'backup.restore', 'backup.delete', 'backup.schedule', 'backup.config',
         ]
@@ -2295,7 +2349,7 @@ ROLE_TEMPLATES = {
         'name': 'Storage Administrator',
         'description': 'Storage + backup management',
         'permissions': [
-            'vm.view',
+            'vm.view', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view', 'storage.upload', 'storage.delete', 'storage.config', 'storage.create', 'storage.download',
@@ -2359,7 +2413,7 @@ ROLE_TEMPLATES = {
         'description': 'Dev access - own VMs + snapshots',
         'permissions': [
             'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console',
-            'vm.snapshot', 'vm.clone', 'vm.config',
+            'vm.snapshot', 'vm.clone', 'vm.config', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view', 'storage.upload',

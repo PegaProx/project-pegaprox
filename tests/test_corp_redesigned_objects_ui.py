@@ -9,6 +9,10 @@ with the existing presets and say when a read failed, when a range holds no samp
 stopped guest has none. Runs against the fake server of tests/test_ha_ui.py and skips without
 Playwright. LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 import time
@@ -18,6 +22,8 @@ import pytest
 from test_corp_redesigned_dashboard_ui import STATUS, _bytes, _crumbs, _DashServer
 from test_corp_redesigned_guard_ui import DETERMINISTIC, FIXED, METRICS, VM, _GuardApp
 from test_ha_ui import BASE, NODE_METRICS
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 LAYOUT = 'corporate-redesigned'
 
@@ -350,6 +356,7 @@ def test_runtime_the_vm_charts_follow_the_time_range_and_say_when_they_failed(op
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_back_in_classic_corporate_the_monitor_tab_falls_back_to_the_summary(open_app):
     """Monitor is a tab of the preview only. When classic Corporate takes over while it is open
     (no longer picked in My Profile, but an admin may pin it: the refusal of another pick

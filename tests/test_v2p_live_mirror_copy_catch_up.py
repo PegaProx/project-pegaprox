@@ -16,6 +16,7 @@ import inspect
 import pegaprox.core.v2p as v2p
 
 import test_v2p_tpm_and_folder_copy as farm
+import gevent
 
 
 def _no_mirror(monkeypatch, catch_up_ok=True):
@@ -95,7 +96,7 @@ def test_the_helper_reads_the_path_of_an_imported_volume_and_stops_at_the_first_
 def _imported(monkeypatch, path, block=True, is_file=False):
     """the node of an imported volume whose `pvesm path` says `path`"""
     import time
-    monkeypatch.setattr(time, 'sleep', lambda s: None)
+    monkeypatch.setattr(time, 'sleep', lambda s: gevent.sleep(0))
     sent, synced = [], []
 
     def node(mgr, n, cmd, timeout=600, **kw):

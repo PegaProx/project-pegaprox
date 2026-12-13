@@ -184,7 +184,11 @@ def test_callers_who_get_the_whole_list_share_one_body_per_snapshot(api, seed, w
 def test_a_filtered_caller_never_gets_the_whole_list(api, seed, whole_lists):
     root = seed.user('root', role='admin')
     carol = seed.user('carol', role='user')      # confined by a VM-ACL
-    dave = seed.user('dave', role='user')        # the tenant's operator, ACL'd guests hidden
+    # a role that views no guest: the unconfined branch filters every row away for it
+    rbac.save_custom_roles({'global': {'blind': {'name': 'blind', 'permissions': ['cluster.view']}},
+                            'tenants': {}})
+    rbac.invalidate_roles_cache()
+    erin = seed.user('erin', role='blind')
     seed.vm_acl('c1', 101, users=['carol'])
     rbac.invalidate_vm_acls_cache()
     rows = _guests(30)
@@ -197,7 +201,7 @@ def test_a_filtered_caller_never_gets_the_whole_list(api, seed, whole_lists):
     for user, expected in (
             (carol, [r['vmid'] for r in rows
                      if rbac.user_can_access_vm(carol, 'c1', r['vmid'], 'vm.view', r['type'])]),
-            (dave, [r['vmid'] for r in rows if r['vmid'] != 101])):
+            (erin, [])):
         for headers in ({}, {'If-None-Match': tags},
                         {'If-None-Match': tags, 'Accept-Encoding': 'gzip'}):
             got = api.as_user(user).get(RES, headers=headers)
@@ -205,6 +209,24 @@ def test_a_filtered_caller_never_gets_the_whole_list(api, seed, whole_lists):
             assert [r['vmid'] for r in _json_of(got)] == expected, user['username']
             assert len(expected) < len(rows)
             assert got.headers.get('ETag') is None, user['username']
+
+
+def test_the_tenants_operator_gets_the_whole_list_an_acl_row_hides_nothing(api, seed, whole_lists):
+    """The tenant's operator was filtered here once: a guest with an ACL row for carol was
+    hidden from dave. An ACL row grants, it takes nothing away (MK Dec 2026), so dave gets
+    the whole list, its tag and the 304 like the admin."""
+    seed.user('carol', role='user')
+    dave = seed.user('dave', role='user')
+    seed.vm_acl('c1', 101, users=['carol'])
+    rbac.invalidate_vm_acls_cache()
+    rows = _guests(30)
+    _manager(api, rows)
+
+    got = api.as_user(dave).get(RES)
+    assert got.status_code == 200 and len(_json_of(got)) == 30
+    assert got.headers.get('ETag')
+    again = api.as_user(dave).get(RES, headers={'If-None-Match': got.headers['ETag']})
+    assert again.status_code == 304
 
 
 def test_the_tag_answers_304_until_the_bytes_change(api, seed, whole_lists):

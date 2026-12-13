@@ -198,9 +198,12 @@ def right_sizing(cluster_id):
     # NS Aug 2026 (AI-pentest) — the metrics history is cluster-wide; filter the per-VM sizing output
     # to VMs the caller can actually read, so a pool-/ACL-scoped user doesn't get every cluster VM's
     # name/node/CPU/mem stats. Admin & cluster-wide are scope-wins (user_can_access_vm returns True).
+    # MK Dec 2026 - one read of the account for the whole history (user_vm_access): per guest
+    # the full gate held the hub 2-10 s for a non-admin at 10k guests
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm
+    from pegaprox.utils.rbac import user_vm_access
     _authz_u = build_authz_user(request.session.get('user', ''), request.session)
+    _may_view = user_vm_access(_authz_u, cluster_id, 'vm.view')
     counts = {'oversized_cpu': 0, 'oversized_mem': 0, 'undersized_cpu': 0,
               'undersized_mem': 0, 'idle': 0, 'no_data': 0, 'ok': 0}
     for vmid, e in by_vm.items():
@@ -208,7 +211,7 @@ def right_sizing(cluster_id):
             _vmid_i = int(vmid)
         except (TypeError, ValueError):
             _vmid_i = None
-        if _vmid_i is None or not user_can_access_vm(_authz_u, cluster_id, _vmid_i, 'vm.view'):
+        if _vmid_i is None or not _may_view(_vmid_i):
             continue
         if e['running'] < min_samples or e['samples'] < min_samples or e.get('unreadable'):
             counts['no_data'] += 1

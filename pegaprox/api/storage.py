@@ -3281,8 +3281,9 @@ def delete_backup_job(cluster_id, job_id):
         #
         # ...but _authz_backup_targets is the WRITE gate: it short-circuits only on admin and then
         # rejects every all=1/pool/exclude job. Applied unconditionally it 403s an unconfined
-        # tenant_admin deleting the cluster-wide job PVE creates by default, and locks out
-        # backup_operator entirely (that template has backup.delete but not vm.backup). The read
+        # tenant_admin deleting the cluster-wide job PVE creates by default, and locks out a
+        # backup_operator role entirely (one made from that template before Dec 2026 has
+        # backup.delete but not vm.backup). The read
         # sibling above hit this exact wall and narrowed to caller_is_scoped; do the same here
         # instead of repeating it. An unconfined owning-tenant caller keeps the route.
         from pegaprox.api.helpers import caller_is_scoped as _cis

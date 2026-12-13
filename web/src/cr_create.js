@@ -1083,7 +1083,8 @@
                         <CrCwF w={w} field="cd_mode" label={t('crCwCdMedia')} group>
                             <CrCwSeg field="cd_mode" value={f.cd_mode} label={t('crCwCdMedia')} onPick={(v) => w.set('cd_mode', v)} options={[
                                 { v: 'iso', label: t('crCwCdIso'), disabled: noIsoStorage },
-                                { v: 'cdrom', label: t('crCwCdPhysical') },
+                                // LW Dec 2026 - the node's own drive is for admins, the server refuses it to anyone else
+                                ...(w.isAdmin ? [{ v: 'cdrom', label: t('crCwCdPhysical') }] : []),
                                 { v: 'none', label: t('noMedia') },
                             ]} />
                         </CrCwF>
@@ -2744,7 +2745,7 @@
 
             const w = {
                 t, kind, f, at, rd, reload, images, hw, nodeRows, pools, clusterTags, haGroups, range, preset, osNote,
-                canHa, canPool, canStart, canImport, rootRefused, drivers, preview: pv, diskGib, onBlueprints,
+                canHa, canPool, canStart, canImport, isAdmin: !!isAdmin, rootRefused, drivers, preview: pv, diskGib, onBlueprints,
                 set, setMany, setWith, setDisk, addDisk, removeDisk, setOs, setDrivers, applyPreset, checkVmid, go, editIn, templates,
                 onRetry: onConfirm ? runPreview : null,
                 onRootAccept: onConfirm && rootRefused && !rootAck ? () => { rootErr.current = null; setRootAck(true); setSrvErr(null); } : null,

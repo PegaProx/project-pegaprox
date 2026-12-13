@@ -1,4 +1,8 @@
 """Cluster display names are literal text in the copied update report (#1192)."""
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import pytest
 
 from test_ha_ui import browser  # noqa: F401
@@ -7,7 +11,7 @@ from test_update_list_copy_ui_1192 import (  # noqa: F401 - ui is a fixture
 )
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 @pytest.mark.parametrize('name', ['finance-$&', 'finance-$$', "finance-$'", 'finance-$`'])
 def test_runtime_cluster_names_are_copied_literally(ui, layout, name):
     other = dict(CLUSTER, id='cluster_other', name='Other', display_name='Other')

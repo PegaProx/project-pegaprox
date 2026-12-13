@@ -36,6 +36,7 @@ import time
 from datetime import datetime
 
 from pegaprox.core import ocfs2_probe
+from pegaprox.core.preflight import GUEST_IDENTITY_PVE
 
 SEVERITIES = ('critical', 'warning', 'info', 'refusal')
 
@@ -189,6 +190,21 @@ def pve_versions(probes, versions=None):
 
 def _vstr(v):
     return '.'.join(str(x) for x in v) if v else 'unknown'
+
+
+def mixed_versions_text(known):
+    """The text of mixed_pve_versions for {node: (major, minor, patch)} of more than one version.
+    MK Dec 2026 - a guest that ran on pve-manager 9.2.33 or newer keeps its guest identity, and
+    Proxmox VE moves it to an older node neither live nor offline (core/preflight.py)."""
+    text = ('Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
+            + '): live migration to the older ones is refused and HA can move a guest back and forth.')
+    older = sorted(n for n, v in known.items() if v < GUEST_IDENTITY_PVE)
+    if older and max(known.values()) >= GUEST_IDENTITY_PVE:
+        text += (f" A guest that ran on a node of {_vstr(GUEST_IDENTITY_PVE)} or newer keeps its guest identity, and "
+                 f"Proxmox VE refuses to move it to {', '.join(older)} offline as well, until "
+                 f"{'that node runs' if len(older) == 1 else 'they run'} {_vstr(GUEST_IDENTITY_PVE)} or newer; HA "
+                 f"cannot place it there either.")
+    return text
 
 
 def _node_entry(cluster_nodes, node):
@@ -682,11 +698,8 @@ def preflight(nodes, probes, cluster_nodes, *, cluster_name=None, max_nodes=MAX_
             items.append(item('pve_version_too_old', 'refusal',
                               f'{node} runs Proxmox VE {_vstr(v)}; OCFS2 datastores need 9.0 or newer.', node=node))
     if len(set(known.values())) > 1:
-        lo = min(known.values())
-        items.append(item('mixed_pve_versions', 'warning',
-                          'Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
-                          + f'): live migration from a newer node to {_vstr(lo)} is refused and HA can move a guest back '
-                          f'and forth.', versions={n: _vstr(v) for n, v in known.items()}))
+        items.append(item('mixed_pve_versions', 'warning', mixed_versions_text(known),
+                          versions={n: _vstr(v) for n, v in known.items()}))
 
     series = {n: _kernel_series(p['host']['kernel']) for n, p in readable.items() if _ok(p, 'host')}
     if len(set(s for s in series.values() if s)) > 1:
@@ -1308,12 +1321,11 @@ def storage_items(on_mounts, versions, *, preflight=False, domain_nodes=None, cl
                             f'The storage {sid} is not marked shared: migration and HA copy or refuse its disks.',
                             storage=sid))
         content = sorted({c.strip() for c in str(e.get('content') or '').split(',') if c.strip()})
-        # snippets: the hookscript of the VM start guard lies there (ocfs2_vmguard)
-        odd = [c for c in content if c not in ('images', 'snippets')]
+        odd = [c for c in content if c != 'images']
         if odd:
             out.append(item('storage_content_unsupported', 'warning',
-                            f"The storage {sid} also takes {', '.join(odd)}; on OCFS2 only images (and the snippets "
-                            f"of the VM start guard) are supported.", storage=sid, content=content))
+                            f"The storage {sid} also takes {', '.join(odd)}; on OCFS2 only images are supported.",
+                            storage=sid, content=content))
         nodes = storage_nodes(e) or set(cluster_node_names or ())
         if domain_nodes is not None:
             outside = sorted(n for n in nodes if n not in set(domain_nodes))
@@ -2832,9 +2844,7 @@ def _version_items(look):
             look.unknown.append(_unknown(n, 'Proxmox VE version', look.readable[n]['packages'].get('error')))
     known = {n: v for n, v in vers.items() if v}
     if len(set(known.values())) > 1:
-        return [item('mixed_pve_versions', 'warning',
-                     'Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
-                     + '): live migration to the older ones is refused and HA can loop.')]
+        return [item('mixed_pve_versions', 'warning', mixed_versions_text(known))]
     return []
 
 

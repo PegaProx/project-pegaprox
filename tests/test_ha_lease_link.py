@@ -282,3 +282,54 @@ def test_the_address_check_of_a_kept_call_is_kept_for_a_while(member, kept, monk
     ha._peer_call('POST', member.url, member.fp, '/api/ha/peer/renew', json_body={}, timeout=3)
     ha._peer_call('POST', member.url, member.fp, '/api/ha/peer/renew', json_body={}, timeout=3)
     assert len(checks) == 4
+
+
+
+
+# --- a kept connection numbered above 1023 (MK Dec 2026) ---------------------------------------
+
+@pytest.fixture
+def links_past_1023(monkeypatch):
+    """Every connection a link makes is numbered 1100 or higher, as on a busy instance (about
+    1130 descriptors at 25 users). select() refuses those."""
+    import fcntl
+    resource = pytest.importorskip('resource')
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 1400
+    if hard != resource.RLIM_INFINITY and hard < want:
+        pytest.skip(f'hard descriptor limit {hard}')
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, want), hard))
+    real = socket.create_connection
+    made = []
+
+    def create_connection(*a, **kw):
+        low = real(*a, **kw)
+        try:
+            high = socket.socket(fileno=fcntl.fcntl(low.fileno(), fcntl.F_DUPFD, 1100))
+            high.settimeout(low.gettimeout())
+        finally:
+            low.close()
+        made.append(high.fileno())
+        return high
+    monkeypatch.setattr(socket, 'create_connection', create_connection)
+    try:
+        yield made
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_a_connection_past_descriptor_1023_is_kept_and_used_again(member, kept, links_past_1023):
+    """The check for a connection the member closed was select([sock], [], [], 0): past 1023
+    it raised, that read as stale, and every lease call made a TCP and TLS handshake anew."""
+    for _ in range(5):
+        assert _call(member).status_code == 200
+    assert links_past_1023 and min(links_past_1023) >= 1100
+    assert member.connections == 1, f'{member.connections} connections for 5 calls'
+
+
+def test_a_closed_connection_past_descriptor_1023_is_still_not_used_again(member, kept, links_past_1023):
+    member.close_after = True
+    for _ in range(3):
+        assert _call(member).status_code == 200
+        time.sleep(0.05)
+    assert member.connections == 3 and len(member.requests) == 3

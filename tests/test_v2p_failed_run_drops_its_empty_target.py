@@ -10,6 +10,7 @@ import pytest
 
 import test_v2p_tpm_and_folder_copy as farm
 from pegaprox.core import v2p
+import gevent
 
 VMID = farm.VMID
 
@@ -90,7 +91,7 @@ def _check(monkeypatch, task, running=False, **pve_kw):
     pve = _Pve([], {}, **pve_kw)
     pve.running = running
     monkeypatch.setattr(v2p, 'cluster_managers', {'pve-cl': pve})
-    monkeypatch.setattr(v2p.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(v2p.time, 'sleep', lambda s: gevent.sleep(0))
     return v2p._drop_empty_target(task), pve
 
 

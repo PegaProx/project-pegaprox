@@ -220,14 +220,15 @@ def test_runtime_a_node_outside_maintenance_asks_again_and_sends_force(open_app)
 
 
 def test_runtime_the_variant_sends_what_the_classic_section_sends(open_app):
-    # the classic Update Manager of classic Corporate, driven to the same two requests (its confirm() accepted)
-    classic = open_app(layout='corporate', storage={'updateCheck_c1': json.dumps({'time': '2026-10-30T08:00:00.000Z',
-                                                                                    'summary': U._check_answer()['summary'],
-                                                                                    'nodes': U._check_answer()['nodes']})})
+    # the classic Update Manager, driven to the same two requests (its confirm() accepted). Modern draws
+    # it in Settings, classic Corporate did as well until 1.6 retired it
+    classic = open_app(layout='modern', storage={'updateCheck_c1': json.dumps({'time': '2026-10-30T08:00:00.000Z',
+                                                                                 'summary': U._check_answer()['summary'],
+                                                                                 'nodes': U._check_answer()['nodes']})})
     classic.server.node_answer['pve1'] = NOT_IN_MAINT
     page = classic.page
     page.on('dialog', lambda d: d.accept())
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.get_by_text('Testi').first.click()
     page.locator('button', has_text=re.compile(r'^\s*Settings\s*$')).last.click()
     _need(page, '[data-update-manager] h3', 'classic Settings has its Update Manager')
     page.locator('[data-update-manager] h3').first.click()          # the classic card opens on its header

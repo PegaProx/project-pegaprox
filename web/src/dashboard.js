@@ -8,6 +8,19 @@
         // backups) deliberately don't pass a timeout and are therefore unaffected.
         const POLL_TIMEOUT_MS = 12000;
 
+        // LW Dec 2026 - a poll that a hidden tab skips. A tab left in the background asked every
+        // cluster for its status and its whole guest list each 30 s, the same as one in front.
+        // The round it missed runs once when the tab is shown again, so the page is current the
+        // moment someone looks; the event stream stays on all the time. Returns the stop.
+        function pollWhileShown(fn, ms) {
+            let missed = false;
+            const tick = () => { if (document.hidden) missed = true; else fn(); };
+            const shown = () => { if (!document.hidden && missed) { missed = false; fn(); } };
+            const id = setInterval(tick, ms);
+            document.addEventListener('visibilitychange', shown);
+            return () => { clearInterval(id); document.removeEventListener('visibilitychange', shown); };
+        }
+
         /**
          * Combine a datastore's GC schedule with only the PBS jobs targeting that store.
          * All inputs come from the PBS datastore and jobs reads already used by this view.
@@ -2259,6 +2272,33 @@
             if (form.agent === false) return 'v2pTwoStageNeedsAgent';
             if (!drivers) return 'v2pTwoStageNeedsDrivers';
             return '';
+        }
+
+        // LW Dec 2026 (#1248) - Windows 11 and Server 2025 by the guest's name in ESXi; the OS type
+        // picked here does not change the guest. The server's review checks ESXi's guest id as well
+        function v2pBindsVioscsiLate(source) {
+            const s = source || {};
+            return [s.guest_OS, s.guest_os].some(v => /\bwindows\s+(11|server\s+2025)\b/i.test(String(v || '')));
+        }
+
+        // such a guest with its boot disk on VirtIO SCSI from the first boot, which it does not survive:
+        // no two-stage boot, and no Live Mirror booting a guest prepared in ESXi on SATA first
+        // (core/v2p_twostage.plan_view says the same in the review)
+        function v2pVioscsiFirstBoot(form, source) {
+            const o = String(form.ostype || '').toLowerCase();
+            if ((o && o !== 'auto' && !o.startsWith('win')) || !v2pBindsVioscsiLate(source)) return false;
+            const mirror = form.transfer_mode === 'sshfs_boot';
+            const drivers = (form.install_virtio_drivers !== false && !mirror) || !!form.guest_prep;
+            if (!v2pTwoStageBlock(form, drivers) && form.two_stage_boot !== false) return false;
+            if (mirror && form.guest_prep) return false;
+            const src = (source && source.hardware) || {};
+            const bus = ['', 'auto'].includes(String(form.disk_bus || '')) ? String(src.disk_bus || 'scsi') : form.disk_bus;
+            if (bus !== 'scsi') return false;
+            const hw = String(form.scsihw || 'auto');
+            // auto: VirtIO SCSI single with the preparation in the guest (which the server refuses for
+            // these guests, v2p_twostage.guest_refusal), else the source's controller
+            const used = hw === 'auto' ? (form.guest_prep ? 'virtio-scsi-single' : String(src.scsi_controller_pve || '')) : hw;
+            return used === 'virtio-scsi-single' || used === 'virtio-scsi-pci';
         }
 
         // the script of the preparation in the guest, for a run by hand; false when it did not come
@@ -12927,6 +12967,8 @@
             const [drDrillPolling, setDrDrillPolling] = useState(false);
             const [expandedEvent, setExpandedEvent] = useState(null);
             const [guestPick, setGuestPick] = useState(null);
+            // LW Dec 2026 (#806) - the typed confirmation of a failback, a discard or a word on authority
+            const [srConfirm, setSrConfirm] = useState(null);
             const [sourceVms, setSourceVms] = useState([]);
             const [replJobs, setReplJobs] = useState([]);
             const [sourceBridges, setSourceBridges] = useState([]);
@@ -13084,11 +13126,21 @@
                     creatingPlan.current = false;
                 }
             };
+            // LW Dec 2026 (#806) - a plan or guest that is failed over keeps its copy at the source from
+            // running; removing it needs the plan's name typed, the server says which guests
+            const srForced = async (r, url) => {
+                const e = r ? await r.clone().json().catch(() => ({})) : {};
+                if (!(r && r.status === 409 && e.code === 'SR_FAILED_OVER')) return r;
+                const name = prompt(`${e.error}\n\n${t('srDeleteFailedOver')}`);
+                if (!name) return null;
+                return authFetch(`${url}${url.includes('?') ? '&' : '?'}force=1&confirm=${encodeURIComponent(name)}`, { method: 'DELETE' });
+            };
             const handleDeletePlan = async (planId, force) => {
                 const msg = force ? (t('forceDeletePlan') || 'Force-delete this stuck plan?') : (t('deletePlan') + '?');
                 if (!confirm(msg)) return;
                 const url = force ? `${API_URL}/site-recovery/plans/${planId}?force=1` : `${API_URL}/site-recovery/plans/${planId}`;
-                const r = await authFetch(url, { method: 'DELETE' });
+                const r = await srForced(await authFetch(url, { method: 'DELETE' }), `${API_URL}/site-recovery/plans/${planId}`);
+                if (r === null) return;
                 if (r && r.ok) { addToast('Plan deleted'); setSelectedPlan(null); fetchPlans(); }
                 else { const e = r ? await r.json().catch(() => ({})) : {}; addToast(e.error || 'Delete failed', 'error'); }
             };
@@ -13106,7 +13158,14 @@
             // LW Oct 2026 - emergency failover and failback of single guests. The picker hands
             // over the guests ticked; all of them is the whole plan, sent without a list as before
             const startPicked = (planId, action, vmids, all) => {
-                if (!confirm(action === 'failback' ? t('srConfirmFailback') : t('confirmEmergency'))) return;
+                // a failback deletes the stale copies at the source, a discard leaves them: both are
+                // confirmed with the plan's name in their own dialog (#806)
+                if (action === 'failback' || action === 'discard') {
+                    setGuestPick(null);
+                    setSrConfirm({ action, vmids });
+                    return;
+                }
+                if (!confirm(t('confirmEmergency'))) return;
                 setGuestPick(null);
                 handleAction(planId, action, null, all ? null : { vmids });
             };
@@ -13333,8 +13392,11 @@
                 else { const e = r ? await r.json().catch(() => ({})) : {}; addToast(e.error || 'Failed', 'error'); }
             };
             const handleRemoveVm = async (vmId) => {
-                const r = await authFetch(`${API_URL}/site-recovery/plans/${planDetail.id}/vms/${vmId}`, { method: 'DELETE' });
-                if (r && r.ok) fetchPlanDetail(planDetail.id); else addToast('Remove failed', 'error');
+                const url = `${API_URL}/site-recovery/plans/${planDetail.id}/vms/${vmId}`;
+                const r = await srForced(await authFetch(url, { method: 'DELETE' }), url);
+                if (r === null) return;
+                if (r && r.ok) fetchPlanDetail(planDetail.id);
+                else { const e = r ? await r.json().catch(() => ({})) : {}; addToast(e.error || 'Remove failed', 'error'); }
             };
             const handleUpdateVm = async (vmId, field, value) => {
                 const r = await authFetch(`${API_URL}/site-recovery/plans/${planDetail.id}/vms/${vmId}`, { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ [field]: value }) });
@@ -13383,6 +13445,7 @@
                                 <h2 className="text-lg font-semibold flex items-center gap-2"><Icons.Shield className="w-5 h-5 text-proxmox-orange" />{pd.name}</h2>
                                 <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${statusColors[pd.status] || 'bg-gray-500/20 text-gray-400'}`}>{pd.status}</span>
                                 <SrFailoverBadge plan={pd} total={(pd.vms || []).length} t={t} />
+                                <SrAuthorityBadge plan={pd} t={t} source={getClusterName(pd.source_cluster)} />
                             </div>
                             <div className="flex items-center gap-2 flex-wrap">
                                 {canFailover && <button onClick={() => handleReadiness(pd.id)} disabled={actionRunning} className="px-3 py-1.5 text-xs rounded-lg bg-gray-600/50 text-gray-300 hover:bg-gray-600 disabled:opacity-40">{t('readinessCheck')}</button>}
@@ -13402,6 +13465,12 @@
                                 <div className="w-full bg-gray-700 rounded-full h-2"><div className="bg-proxmox-orange rounded-full h-2 transition-all" style={{width: `${srProgress.progress || 0}%`}}></div></div>
                             </div>
                         )}
+
+                        <SrAuthorityBanner pd={pd} t={t} canFailover={canFailover} canManage={canManage}
+                            busy={actionRunning || srBusy(pd.status)} names={getClusterName}
+                            onFailback={() => setGuestPick('failback')} onDiscard={() => setGuestPick('discard')}
+                            onFence={() => handleAction(pd.id, 'fence')} onRearm={() => handleAction(pd.id, 'rearm')}
+                            onReview={(vmids, side) => setSrConfirm({ action: 'authority', vmids, side })} />
 
                         {/* sub-tabs */}
                         <div className="flex items-center gap-1 border-b border-proxmox-border pb-1">
@@ -13444,13 +13513,14 @@
                                             {gIdx > 0 && <span className="text-xs text-gray-500 flex items-center gap-1"><Icons.Clock className="w-3 h-3" />{t('bootDelay')}: {groupVms[0]?.boot_delay || 30}s</span>}
                                         </div>
                                         <table className="w-full text-sm">
-                                            <thead><tr className="text-left text-gray-500 text-xs"><th className="px-4 py-2">VMID</th><th className="py-2">{t('name')||'Name'}</th><th className="py-2">{t('srGuestLocation')}</th><th className="py-2">{t('bootGroup')}</th><th className="py-2">{t('bootDelay')}</th><th className="py-2">{t('srLinkedJob')}</th><th className="py-2">{t('rpo')}</th><th className="py-2 w-10"></th></tr></thead>
+                                            <thead><tr className="text-left text-gray-500 text-xs"><th className="px-4 py-2">VMID</th><th className="py-2">{t('name')||'Name'}</th><th className="py-2">{t('srGuestLocation')}</th><th className="py-2">{t('srSourceCopy')}</th><th className="py-2">{t('bootGroup')}</th><th className="py-2">{t('bootDelay')}</th><th className="py-2">{t('srLinkedJob')}</th><th className="py-2">{t('rpo')}</th><th className="py-2 w-10"></th></tr></thead>
                                             <tbody>
                                                 {groupVms.map(vm => (
                                                     <tr key={vm.id} className="border-t border-proxmox-border/30 hover:bg-proxmox-hover/30">
                                                         <td className="px-4 py-2 font-mono text-xs">{vm.vmid}</td>
                                                         <td className="py-2">{vm.vm_name || '-'}</td>
                                                         <td className="py-2" data-sr-guest-location={vm.vmid}><SrGuestPlace vm={vm} t={t} target={drName} /></td>
+                                                        <td className="py-2" data-sr-guest-copy={vm.vmid}><SrSourceCopy vm={vm} t={t} /></td>
                                                         <td className="py-2">{editingVm?.id === vm.id && editingVm?.field === 'boot_group'
                                                             ? <input type="number" className="w-16 bg-proxmox-dark border border-proxmox-border rounded px-1 py-0.5 text-xs" defaultValue={vm.boot_group} autoFocus onBlur={e => handleUpdateVm(vm.id, 'boot_group', parseInt(e.target.value))} onKeyDown={e => e.key === 'Enter' && handleUpdateVm(vm.id, 'boot_group', parseInt(e.target.value))} />
                                                             : <span className="cursor-pointer hover:text-proxmox-orange" onClick={() => canManage && setEditingVm({id: vm.id, field: 'boot_group'})}>{vm.boot_group}</span>
@@ -13627,6 +13697,11 @@
                             <SrGuestPicker plan={pd} action={guestPick} t={t} onCancel={() => setGuestPick(null)}
                                 onStart={(vmids, all) => startPicked(pd.id, guestPick, vmids, all)} />
                         )}
+                        {srConfirm && canFailover && (
+                            <SrConfirmDialog plan={pd} action={srConfirm.action} vmids={srConfirm.vmids} side={srConfirm.side} t={t}
+                                names={getClusterName} onCancel={() => setSrConfirm(null)}
+                                onGo={(body) => { const a = srConfirm.action; setSrConfirm(null); handleAction(pd.id, a, null, body); }} />
+                        )}
 
                         {/* ---- Readiness check results modal ---- */}
                         {showReadinessModal && (
@@ -13779,7 +13854,7 @@
                                 <div key={plan.id} onClick={() => setSelectedPlan(plan.id)} className="bg-proxmox-card border border-proxmox-border rounded-xl p-4 cursor-pointer hover:border-proxmox-orange/50 transition-colors">
                                     <div className="flex items-center justify-between mb-3"><h3 className="font-medium text-sm">{plan.name}</h3><span className={`px-2 py-0.5 rounded-full text-xs ${statusColors[plan.status] || 'bg-gray-500/20 text-gray-400'}`}>{plan.status}</span></div>
                                     <div className="text-xs text-gray-500 space-y-1"><p>{getClusterName(plan.source_cluster)} → {getClusterName(plan.target_cluster)}</p><p>{plan.vm_count} {t('protectedVMs')}</p>{plan.last_failover && <p>Last failover: {fmtDate(plan.last_failover)}</p>}</div>
-                                    {plan.failed_over_count > 0 && <div className="mt-2"><SrFailoverBadge plan={plan} total={plan.vm_count} t={t} /></div>}
+                                    {plan.failed_over_count > 0 && <div className="mt-2 flex flex-wrap gap-1"><SrFailoverBadge plan={plan} total={plan.vm_count} t={t} /><SrAuthorityBadge plan={plan} t={t} source={getClusterName(plan.source_cluster)} /></div>}
                                     {canManage && <div className="mt-3 flex justify-end"><button onClick={(e) => { e.stopPropagation(); handleDeletePlan(plan.id, srActive(plan.status)); }} className="text-red-400 hover:text-red-300 text-xs"><Icons.Trash2 className="w-3.5 h-3.5" /></button></div>}
                                 </div>
                             ))}
@@ -13836,8 +13911,13 @@
         const SR_PICK_SHOWN = 200;
         function SrGuestPicker({ plan, action, t, onCancel, onStart }) {
             const back = action === 'failback';
+            const discard = action === 'discard';
             const guests = plan.vms || [];
-            const takes = (vm) => !!vm.failed_over === back;
+            // LW Dec 2026 (#806) - a failback deletes the stale copy at the source and a discard leaves
+            // it: either only once PegaProx has seen that copy fenced (or gone)
+            const takes = (vm) => (back || discard)
+                ? !!vm.failed_over && (vm.fence_state === 'fenced' || vm.fence_state === 'gone') && !vm.sr_phase
+                : !vm.failed_over;
             const eligible = useMemo(() => guests.filter(takes), [guests, back]);
             const [picked, setPicked] = useState(() => new Set(eligible.map(v => v.vmid)));
             const [filter, setFilter] = useState('');
@@ -13854,11 +13934,12 @@
             return (
                 <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60" onClick={onCancel}>
                     <div data-sr-pick={action} className="bg-proxmox-dark border border-proxmox-border rounded-xl p-6 w-full max-w-lg space-y-4" onClick={e => e.stopPropagation()}>
-                        <h3 className={`font-semibold flex items-center gap-2 ${back ? 'text-purple-400' : 'text-red-400'}`}>
-                            {back ? <Icons.RotateCcw className="w-5 h-5" /> : <Icons.Zap className="w-5 h-5" />}
-                            {back ? t('failback') : t('emergencyFailover')}<span className="text-gray-400 font-normal">- {plan.name}</span>
+                        <h3 className={`font-semibold flex items-center gap-2 ${back ? 'text-purple-400' : discard ? 'text-gray-200' : 'text-red-400'}`}>
+                            {back ? <Icons.RotateCcw className="w-5 h-5" /> : discard ? <Icons.Shield className="w-5 h-5" /> : <Icons.Zap className="w-5 h-5" />}
+                            {back ? t('failback') : discard ? t('srDiscardTitle') : t('emergencyFailover')}<span className="text-gray-400 font-normal">- {plan.name}</span>
                         </h3>
-                        <p className="text-xs text-gray-400">{back ? t('srPickFailbackHint') : t('srPickEmergencyHint')}</p>
+                        <p className="text-xs text-gray-400">{back ? t('srPickFailbackHint') : discard ? t('srDiscardPickHint') : t('srPickEmergencyHint')}</p>
+                        {(back || discard) && guests.some(v => v.failed_over && !takes(v)) && <p className="text-xs text-yellow-400" data-sr-pick-unfenced>{t('srNotFencedYet')}</p>}
                         <div className="flex items-center gap-3">
                             <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer shrink-0">
                                 <input type="checkbox" className="rounded" data-sr-pick-all checked={allOn} disabled={!matching.length}
@@ -13884,7 +13965,7 @@
                                                 <td className="py-1.5 font-mono text-xs">{vm.vmid}</td>
                                                 <td className="py-1.5">{vm.vm_name || '-'}</td>
                                                 <td className="py-1.5 text-xs text-gray-400">{vm.boot_group ?? 0}</td>
-                                                <td className="py-1.5 pr-4"><SrGuestPlace vm={vm} t={t} /></td>
+                                                <td className="py-1.5 pr-4"><SrGuestPlace vm={vm} t={t} />{(back || discard) && vm.failed_over ? <> <SrSourceCopy vm={vm} t={t} /></> : null}</td>
                                             </tr>
                                         );
                                     })}
@@ -13900,12 +13981,242 @@
                                 <button onClick={onCancel} className="px-3 py-1.5 text-sm text-gray-400 hover:text-white">{t('cancel')}</button>
                                 <button data-sr-pick-start disabled={!count}
                                     onClick={() => onStart(eligible.filter(v => picked.has(v.vmid)).map(v => v.vmid), count === eligible.length)}
-                                    className={`px-4 py-1.5 text-sm rounded-lg text-white disabled:opacity-40 ${back ? 'bg-purple-600 hover:bg-purple-700' : 'bg-red-600 hover:bg-red-700'}`}>
-                                    {fillText(back ? t('srPickStartFailback') : t('srPickStartEmergency'), { n: count })}
+                                    className={`px-4 py-1.5 text-sm rounded-lg text-white disabled:opacity-40 ${back ? 'bg-purple-600 hover:bg-purple-700' : discard ? 'bg-gray-600 hover:bg-gray-500' : 'bg-red-600 hover:bg-red-700'}`}>
+                                    {fillText(back ? t('srPickStartFailback') : discard ? t('srDiscardStart') : t('srPickStartEmergency'), { n: count })}
                                 </button>
                             </div>
                         </div>
                     </div>
+                </div>
+            );
+        }
+
+        // LW Dec 2026 (#806) - which copy counts after a failover. A plan's guests carry the duty to
+        // their copy at the source (fence_state); the plan the counts of it (authority). Red: a
+        // copy the source cluster answers for is not fenced, or both copies took writes. Amber:
+        // the site is still away, or an earlier version's marks wait for a review
+        const SR_FENCE_TONE = { owed: 'text-yellow-400', fenced: 'text-green-400', failed: 'text-red-400',
+                                gone: 'text-gray-400', review: 'text-yellow-400', release: 'text-blue-400' };
+        function srFenceSummary(plan) {
+            const a = plan.authority || {};
+            const c = a.fence_counts || {};
+            const n = plan.failed_over_count || 0;
+            if (!n) return null;
+            if (c.diverged) return { tone: 'bg-red-500/20 text-red-400', key: 'srFenceDiverged', n: c.diverged };
+            if (c.failed || (c.owed && a.source_reachable)) return { tone: 'bg-red-500/20 text-red-400', key: 'srFenceNotFenced', n: (c.failed || 0) + (a.source_reachable ? (c.owed || 0) : 0) };
+            if (c.owed) return { tone: 'bg-yellow-500/20 text-yellow-400', key: 'srFenceWaiting', n: c.owed };
+            if (c.review) return { tone: 'bg-yellow-500/20 text-yellow-400', key: 'srFenceReview', n: c.review };
+            return { tone: 'bg-green-500/20 text-green-400', key: 'srFenceOk', n: (c.fenced || 0) + (c.gone || 0) };
+        }
+        function SrAuthorityBadge({ plan, t, source }) {
+            const s = srFenceSummary(plan);
+            if (!s) return null;
+            return (
+                <span data-sr-fence-badge={s.key} className={`px-2 py-0.5 rounded-full text-xs font-medium ${s.tone}`}>
+                    {fillText(t(s.key), { n: s.n, total: plan.failed_over_count, cluster: source })}
+                </span>
+            );
+        }
+
+        // the state of one guest's copy at the source, for the guest table of a plan
+        function SrSourceCopy({ vm, t }) {
+            if (!vm.failed_over) return <span className="text-xs text-gray-500">-</span>;
+            const st = vm.fence_state || 'owed';
+            return (
+                <span className="text-xs" data-sr-source-copy={st} title={vm.fence_note || ''}>
+                    <span className={SR_FENCE_TONE[st] || 'text-gray-400'}>{t('srCopy_' + st)}</span>
+                    {vm.source_diverged ? <span className="ml-1 px-1.5 py-0.5 rounded bg-red-500/20 text-red-400" data-sr-diverged>{t('srCopyDiverged')}</span> : null}
+                    {vm.fence_note && st !== 'fenced' && st !== 'gone' ? <span className="block text-gray-500 truncate max-w-xs">{vm.fence_note}</span> : null}
+                </span>
+            );
+        }
+
+        // above the tabs of a plan while any of its guests is failed over: which side counts since
+        // when, how far the fence of the copies at the source is, and the ways back
+        function SrAuthorityBanner({ pd, t, canFailover, canManage, busy, names, onFailback, onDiscard, onFence, onRearm, onReview }) {
+            if (!pd.failed_over_count) return null;
+            const a = pd.authority || {};
+            const c = a.fence_counts || {};
+            const src = names(pd.source_cluster), tgt = names(pd.target_cluster);
+            const vms = pd.vms || [];
+            const review = vms.filter(v => v.failed_over && v.fence_state === 'review');
+            const red = c.diverged || c.failed || (c.owed && a.source_reachable);
+            return (
+                <div className="space-y-2" data-sr-authority={red ? 'alert' : (c.owed || c.review) ? 'waiting' : 'ok'}>
+                    <div className={`rounded-lg p-3 border ${red ? 'bg-red-500/10 border-red-500/30' : 'bg-purple-500/10 border-purple-500/30'}`}>
+                        <div className="flex items-start gap-2">
+                            <Icons.Shield className={`w-4 h-4 mt-0.5 shrink-0 ${red ? 'text-red-400' : 'text-purple-400'}`} />
+                            <div className="text-sm space-y-1 flex-1 min-w-0">
+                                <p className="text-gray-200">{fillText(t('srAuthBanner'), { cluster: tgt, n: pd.failed_over_count, time: a.since ? fmtDate(a.since) : '-' })}</p>
+                                <p className="text-gray-400 text-xs" data-sr-fence-counts>{fillText(t('srAuthCopies'), { cluster: src, fenced: (c.fenced || 0) + (c.gone || 0), waiting: c.owed || 0, failed: c.failed || 0 })}</p>
+                                {!a.source_reachable && c.owed > 0 && <p className="text-yellow-400 text-xs">{fillText(t('srAuthUnreachable'), { cluster: src })}</p>}
+                                {c.diverged > 0 && <p className="text-red-400 text-xs" data-sr-diverged-note>{fillText(t('srAuthDiverged'), { n: c.diverged })}</p>}
+                                <p className="text-gray-500 text-xs">{fillText(t('srAuthWayBack'), { cluster: src })}</p>
+                                {pd.status === 'failed' && !!pd.auto_failover && <p className="text-yellow-400 text-xs">{t('srRearmHint')}</p>}
+                            </div>
+                        </div>
+                        {(canFailover || canManage) && (
+                            <div className="flex flex-wrap gap-2 mt-3 justify-end">
+                                {canFailover && <button data-sr-banner-action="failback" disabled={busy} onClick={onFailback} className="px-3 py-1 text-xs rounded-lg bg-purple-500/20 text-purple-300 hover:bg-purple-500/30 disabled:opacity-40">{t('srFailbackEllipsis')}</button>}
+                                {canFailover && <button data-sr-banner-action="discard" disabled={busy} onClick={onDiscard} className="px-3 py-1 text-xs rounded-lg bg-gray-600/50 text-gray-200 hover:bg-gray-600 disabled:opacity-40">{t('srDiscardEllipsis')}</button>}
+                                {canFailover && (c.owed > 0 || c.failed > 0) && a.source_reachable && <button data-sr-banner-action="fence" disabled={busy} onClick={onFence} className="px-3 py-1 text-xs rounded-lg bg-red-500/20 text-red-300 hover:bg-red-500/30 disabled:opacity-40">{t('srRetryFence')}</button>}
+                                {canManage && pd.status === 'failed' && !!pd.auto_failover && <button data-sr-banner-action="rearm" disabled={busy} onClick={onRearm} className="px-3 py-1 text-xs rounded-lg bg-green-500/20 text-green-300 hover:bg-green-500/30 disabled:opacity-40">{t('srRearm')}</button>}
+                            </div>
+                        )}
+                    </div>
+                    {review.length > 0 && (
+                        <div className="rounded-lg p-3 border bg-yellow-500/10 border-yellow-500/30" data-sr-review={review.length}>
+                            <p className="text-sm text-yellow-300">{fillText(t('srReviewTitle'), { n: review.length })}</p>
+                            <p className="text-xs text-gray-400 mt-1">{t('srReviewHint')}</p>
+                            {canFailover && (
+                                <div className="flex flex-wrap gap-2 mt-2 justify-end">
+                                    <button data-sr-review-side="target" disabled={busy} onClick={() => onReview(review.map(v => v.vmid), 'target')} className="px-3 py-1 text-xs rounded-lg bg-purple-500/20 text-purple-300 hover:bg-purple-500/30 disabled:opacity-40">{fillText(t('srReviewTarget'), { cluster: tgt })}</button>
+                                    <button data-sr-review-side="source" disabled={busy} onClick={() => onReview(review.map(v => v.vmid), 'source')} className="px-3 py-1 text-xs rounded-lg bg-gray-600/50 text-gray-200 hover:bg-gray-600 disabled:opacity-40">{fillText(t('srReviewSource'), { cluster: src })}</button>
+                                </div>
+                            )}
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        // what a failback, a discard or a word on authority asks before it goes: the stale copies a
+        // failback deletes, the mode of a discard, a separate yes for guests whose copies both took
+        // writes, and the plan's name typed
+        function SrConfirmDialog({ plan, action, vmids, side, t, names, onCancel, onGo }) {
+            const [typed, setTyped] = useState('');
+            const [mode, setMode] = useState('keep');
+            const [offline, setOffline] = useState(false);
+            const [ackDiverged, setAckDiverged] = useState(false);
+            const picked = (plan.vms || []).filter(v => vmids.includes(v.vmid));
+            const stale = picked.filter(v => v.fence_state === 'fenced');
+            const diverged = picked.filter(v => v.source_diverged);
+            const src = names(plan.source_cluster), tgt = names(plan.target_cluster);
+            const ok = typed === plan.name && (!diverged.length || ackDiverged || action === 'authority');
+            const go = () => {
+                const body = { vmids, confirm: typed };
+                if (action === 'discard') body.mode = mode;
+                if (action === 'failback' && offline) body.offline = true;
+                if (action === 'authority') body.side = side;
+                if (diverged.length && action !== 'authority') body.accept_diverged = true;
+                onGo(body);
+            };
+            const title = action === 'failback' ? t('failback') : action === 'discard' ? t('srDiscardTitle') : t('srAuthorityTitle');
+            return (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60" onClick={onCancel}>
+                    <div data-sr-confirm={action} className="bg-proxmox-dark border border-proxmox-border rounded-xl p-6 w-full max-w-lg space-y-4" onClick={e => e.stopPropagation()}>
+                        <h3 className="font-semibold flex items-center gap-2"><Icons.Shield className="w-5 h-5 text-proxmox-orange" />{title}<span className="text-gray-400 font-normal">- {plan.name}</span></h3>
+                        {action === 'failback' && (
+                            <>
+                                <p className="text-sm text-gray-300">{t('srConfirmFailback')}</p>
+                                {stale.length > 0 && (
+                                    <div className="text-sm" data-sr-confirm-stale>
+                                        <p className="text-gray-300">{fillText(t('srFailbackDeletes'), { cluster: src })}</p>
+                                        <p className="font-mono text-xs text-red-300 mt-1">{stale.map(v => v.vmid).join(', ')}</p>
+                                    </div>
+                                )}
+                                <div className="space-y-1 text-sm">
+                                    <label className="flex items-center gap-2"><input type="radio" checked={!offline} onChange={() => setOffline(false)} />{t('srFailbackLive')}</label>
+                                    <label className="flex items-center gap-2"><input type="radio" data-sr-offline checked={offline} onChange={() => setOffline(true)} />{t('srFailbackOffline')}</label>
+                                </div>
+                            </>
+                        )}
+                        {action === 'discard' && (
+                            <div className="space-y-2 text-sm">
+                                <p className="text-gray-400 text-xs">{fillText(t('srDiscardHint'), { cluster: tgt })}</p>
+                                <label className="flex items-center gap-2"><input type="radio" data-sr-mode="keep" checked={mode === 'keep'} onChange={() => setMode('keep')} />{fillText(t('srDiscardKeep'), { cluster: src })}</label>
+                                <label className="flex items-center gap-2"><input type="radio" data-sr-mode="delete" checked={mode === 'delete'} onChange={() => setMode('delete')} />{fillText(t('srDiscardDelete'), { cluster: src })}</label>
+                            </div>
+                        )}
+                        {action === 'authority' && (
+                            <p className="text-sm text-gray-300">{fillText(side === 'target' ? t('srAuthorityTarget') : t('srAuthoritySource'), { cluster: side === 'target' ? tgt : src })}</p>
+                        )}
+                        {diverged.length > 0 && action !== 'authority' && (
+                            <label className="flex items-start gap-2 text-sm text-red-300" data-sr-ack-diverged>
+                                <input type="checkbox" className="mt-1" checked={ackDiverged} onChange={e => setAckDiverged(e.target.checked)} />
+                                <span>{t('srAcceptDiverged')} ({diverged.map(v => v.vmid).join(', ')})</span>
+                            </label>
+                        )}
+                        <div>
+                            <p className="text-xs text-gray-400 mb-1">{t('srTypePlanName')}: <span className="font-mono text-gray-200">{plan.name}</span></p>
+                            <input data-sr-confirm-name value={typed} onChange={e => setTyped(e.target.value)} className="w-full bg-proxmox-card border border-proxmox-border rounded-lg p-2 text-sm" />
+                        </div>
+                        <div className="flex justify-end gap-2">
+                            <button onClick={onCancel} className="px-3 py-1.5 text-sm text-gray-400 hover:text-white">{t('cancel')}</button>
+                            <button data-sr-confirm-go disabled={!ok} onClick={go} className="px-4 py-1.5 text-sm rounded-lg text-white bg-proxmox-orange hover:bg-proxmox-orange/80 disabled:opacity-40">{t('srTypedGo')}</button>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // a start the server wants confirmed (a detached copy, a replica): asked, and sent again with
+        // the yes; any other answer comes back as it was
+        async function srStartAgain(r, url, t, authFetch) {
+            if (!r || r.status !== 409) return r;
+            const why = await r.clone().json().catch(() => ({}));
+            if ((why.code !== 'SR_DETACHED_CONFIRM' && why.code !== 'SR_REPLICA_CONFIRM') || !confirm(`${why.error}\n\n${t('srStartAnyway')}`)) return r;
+            return authFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sr_confirm: true }) });
+        }
+
+        // the guest views: which copy this guest is, from GET /site-recovery/roles/<cluster> (one read
+        // per cluster, kept for a while: nothing in it changes by the second) and from its tags
+        const SR_ROLES_TTL = 20000;
+        const srRolesRead = {};
+        function useSrRole(clusterId, vmid) {
+            const { getAuthHeaders } = useAuth();
+            const [roles, setRoles] = useState(() => (srRolesRead[clusterId] || {}).data || null);
+            useEffect(() => {
+                if (!clusterId) return undefined;
+                let gone = false;
+                const read = async () => {
+                    const held = srRolesRead[clusterId];
+                    if (held && Date.now() - held.at < SR_ROLES_TTL) { if (!gone) setRoles(held.data); return; }
+                    try {
+                        const r = await fetch(`${API_URL}/site-recovery/roles/${encodeURIComponent(clusterId)}`, { credentials: 'include', headers: getAuthHeaders() });
+                        const data = r && r.ok ? await r.json() : {};
+                        srRolesRead[clusterId] = { at: Date.now(), data };
+                        if (!gone) setRoles(data);
+                    } catch (e) { /* none known: the server still refuses a start of a held copy */ }
+                };
+                read();
+                const iv = setInterval(read, SR_ROLES_TTL);
+                return () => { gone = true; clearInterval(iv); };
+            }, [clusterId]);
+            return roles ? (roles[String(vmid)] || null) : null;
+        }
+        function srGuestKind(vm, role) {
+            if (role) return role.role;
+            const tags = String(vm?.tags || '').split(/[;,]/).map(s => s.trim());
+            if (tags.includes('pegaprox-sr-detached')) return 'source_detached';
+            if (tags.includes('pegaprox-replica') && !tags.includes('pegaprox-sr-active')) return 'replica';
+            return null;
+        }
+        // the text Start is disabled with on a held copy, '' for any other guest
+        function srStartBlocked(role, t) {
+            if (!role || role.role !== 'source_held') return '';
+            return fillText(t(role.fence_state === 'review' ? 'srHeldReview' : 'srHeldNotAuthoritative'),
+                { cluster: role.cluster_name || role.cluster, vmid: role.vmid, plan: role.plan, date: role.since ? fmtDate(role.since) : '-' });
+        }
+        function SrGuestBanner({ vm, role, t, cr }) {
+            const kind = srGuestKind(vm, role);
+            if (!kind) return null;
+            const tone = kind === 'source_held' ? 'error' : kind === 'authoritative_copy' ? 'info' : 'neutral';
+            let text;
+            if (kind === 'source_held') text = srStartBlocked(role, t);
+            else if (kind === 'authoritative_copy') text = fillText(t('srCopyAuthoritative'), { cluster: role.cluster_name || role.cluster, vmid: role.vmid, plan: role.plan });
+            else text = t(kind === 'replica' ? 'srCopyReplica' : 'srCopyDetached');
+            if (cr) {
+                return (
+                    <div className={`cr-callout${tone === 'error' ? ' cr-callout-error' : tone === 'info' ? ' cr-callout-info' : ''}`} role="status" data-sr-guest-banner={kind}>
+                        <Icons.Shield className="w-4 h-4" /><div>{text}{kind === 'source_held' && role.diverged ? <span className="cr-muted"> {t('srCopyDiverged')}</span> : null}</div>
+                    </div>
+                );
+            }
+            const cls = tone === 'error' ? 'bg-red-500/10 border-red-500/30 text-red-300' : tone === 'info' ? 'bg-purple-500/10 border-purple-500/30 text-purple-300' : 'bg-gray-500/10 border-gray-500/30 text-gray-300';
+            return (
+                <div className={`mx-4 mt-3 rounded-lg border p-3 text-sm flex items-start gap-2 ${cls}`} role="status" data-sr-guest-banner={kind}>
+                    <Icons.Shield className="w-4 h-4 mt-0.5 shrink-0" /><div>{text}</div>
                 </div>
             );
         }
@@ -14976,6 +15287,22 @@
                 if (!fed) return can(permission);
                 return (!haReadOnly || haReadPermission(permission)) && (!!fed.admin || (fed.perms || []).includes(permission));
             };
+            // LW Dec 2026 - linked mode: what this site keeps for its own clusters (schedules, scripts,
+            // templates, the timeline, change windows) is kept for another site's cluster at that
+            // site, which runs it. The view says so and leads there, where it showed an empty list
+            const fedKeptThere = (cluster) => cluster && cluster.fed ? (
+                <div className="flex items-center gap-2 flex-wrap p-4 rounded-lg border border-proxmox-border text-sm text-gray-400" data-fed-kept-there>
+                    <span className="flex flex-shrink-0" style={{zoom: 0.8}}><Icons.Globe /></span>
+                    <span>{String(t('linkedKeptAtSite')).replace('{site}', cluster.fed.site)}</span>
+                    {fedSiteHref(cluster.fed.url, cluster.id) && (
+                        <a href={fedSiteHref(cluster.fed.url, cluster.id)} target="_blank" rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-blue-400 hover:underline">
+                            {String(t('linkedOpenAtSite')).replace('{site}', cluster.fed.site)}
+                            <Icons.ExternalLink className="w-3 h-3" />
+                        </a>
+                    )}
+                </div>
+            ) : null;
             // #625: the node HA parts of the HA settings write through routes that want
             // ha.config; with ha.view alone they show what is set and change nothing
             const haWrite = can('ha.config');
@@ -15479,6 +15806,8 @@
             // NS: hover tooltip for sidebar items
             const [sidebarTooltip, setSidebarTooltip] = useState(null);
             const tooltipTimer = useRef(null);
+            // LW Dec 2026 - the sorted guest list of the inline tree per cluster (renderInlineNodeTree)
+            const sidebarGuestLists = useRef({});
 
             // LW: Feb 2026 - clear VM/Node selection on cluster/tab change, auto-expand selected
             // NS: Mar 2026 - don't nuke sidebar selection when cluster changes to match the already-selected item
@@ -15537,11 +15866,6 @@
             const [showTaskBar, setShowTaskBar] = useState(true);  // localStorage.getItem('showTaskBar') !== 'false'
             const [actionLoading, setActionLoading] = useState({});
             const [warningBannerDismissed, setWarningBannerDismissed] = useState(false);
-            // LW Nov 2026 - classic Corporate only gets fixes from now on. The bar under its header
-            // says so until it is closed in this browser, the header button stays
-            const [corpClassicNoticeClosed, setCorpClassicNoticeClosed] = useState(() => {
-                try { return localStorage.getItem('corp-classic-notice') === 'closed'; } catch (_) { return false; }
-            });
             // LW Nov 2026 - the kind and severity the alert strip of Corporate Redesigned opens the Timeline with
             const [crTimelinePick, setCrTimelinePick] = useState(null);
             // LW: Feb 2026 - corporate sidebar resize
@@ -15717,7 +16041,12 @@
             const [clusterAlerts, setClusterAlerts] = useState([]);
             const [showAlertModal, setShowAlertModal] = useState(false);
             // NS Apr 2026 #213 — channels loaded lazily when modal opens
-            const [alertChannels, setAlertChannels] = useState([]);
+            // LW Dec 2026 - kept with the cluster they were asked for (see loadAlertChannels): the dialog
+            // offers the channels of the selected cluster, never those another one answered with
+            const [alertChannelsOf, setAlertChannelsOf] = useState({ cid: null, list: [], wait: false });
+            const alertChannelsAsk = useRef(0);
+            const alertChannelsMine = !!alertChannelsOf.cid && alertChannelsOf.cid === selectedCluster?.id;
+            const alertChannels = alertChannelsMine ? alertChannelsOf.list : [];
             const [pickedChannels, setPickedChannels] = useState(['email']);
             const [activeAlerts, setActiveAlerts] = useState([]);  // NS #501 — firing incidents
             const [activeAlertsAway, setActiveAlertsAway] = useState(false);  // kept by the leader only (#625)
@@ -15733,6 +16062,8 @@
             EVENT_ALERT_METRICS.push('restore_test_age');
             // one alert per QNetd host the cluster votes through, for the cluster as a whole
             EVENT_ALERT_METRICS.push('qnetd');
+            // LW Dec 2026 (#806) - the copies a failover left on the cluster that are not fenced
+            EVENT_ALERT_METRICS.push('site_recovery');
             const [sessionExpired, setSessionExpired] = useState(false);  // our own 401 -> clear "session expired" overlay instead of silent failure
             const [clusterAffinityRules, setClusterAffinityRules] = useState([]);
             const [showAffinityModal, setShowAffinityModal] = useState(false);
@@ -15899,7 +16230,24 @@
                     if (timer) clearTimeout(timer);
                 }
             }, [getAuthHeaders]);
-            
+
+            // LW Dec 2026 - what the account may do on each guest of a cluster, as the per-VM check
+            // of the guest routes decides it: an ACL row or a pool grant counts there, a denial of the
+            // account wins (GET .../guest-permissions). The guest menu asks it; until a cluster's
+            // answer is here, and for an entry that reaches beyond the guest, the account's own list
+            const [guestPerms, setGuestPerms] = useState({});
+            const guestPermsAt = useRef({});
+            const loadGuestPerms = React.useCallback(async (cid, maxAge = 30000) => {
+                if (!cid || Date.now() - (guestPermsAt.current[cid] || 0) < maxAge) return;
+                guestPermsAt.current[cid] = Date.now();
+                const res = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/guest-permissions`);
+                if (!res || !res.ok) return;
+                const body = await res.json().catch(() => null);
+                if (body && Array.isArray(body.all) && body.guests && typeof body.guests === 'object') {
+                    setGuestPerms(prev => ({ ...prev, [cid]: { all: body.all, guests: body.guests } }));
+                }
+            }, [authFetch]);
+
             // Keep ref in sync with state
             // NS: this is a hack for the websocket callback closure issue
             // NS: Reset ref IMMEDIATELY when cluster changes to prevent cross-cluster data leaks
@@ -15907,6 +16255,17 @@
                 // First update the ref synchronously
                 selectedClusterRef.current = selectedCluster;
             }, [selectedCluster]);
+
+            // the selected cluster's guest permissions, and those of the cluster a guest menu opens in
+            // when they are older than half a minute. LW Dec 2026 - another site's cluster too: the
+            // relay asks its site, which decides there with its own ACL rows and pools
+            useEffect(() => {
+                if (selectedCluster) loadGuestPerms(selectedCluster.id, 0);
+            }, [selectedCluster?.id, loadGuestPerms]);
+            useEffect(() => {
+                const cid = ctxMenu && ctxMenu.type === 'vm' && ctxMenu.target ? ctxMenu.target._clusterId : null;
+                if (cid) loadGuestPerms(cid);
+            }, [ctxMenu, loadGuestPerms]);
 
             // LW Nov 2026 - linked mode: another site opens one of this site's clusters here with
             // ?cluster=<id> (fedSiteHref). Taken once, when the clusters have loaded, and dropped
@@ -16158,7 +16517,7 @@
 
             // LW: Feb 2026 - corporate inline inventory tree: nodes + VMs flat under cluster
             const renderInlineNodeTree = (clusterId) => {
-                if (!isCorporate || !expandedSidebarClusters[clusterId]) return null;
+                if (!isCorporate || !expandedSidebarClusters[clusterId]) { delete sidebarGuestLists.current[clusterId]; return null; }
 
                 // LW: use selectedCluster data or cached sidebar data
                 const isSelected = selectedCluster && selectedCluster.id === clusterId;
@@ -16186,10 +16545,6 @@
                 });
 
                 const sortedNodes = Object.values(allNodes).sort((a, b) => a.name.localeCompare(b.name));
-                // LW: all VMs/CTs across all nodes, sorted alphabetically
-                const allVms = (cResources || [])
-                    .filter(r => r.type === 'qemu' || r.type === 'lxc')
-                    .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
 
                 // LW: Mar 2026 - sidebar quick-filter + NS: type filter
                 const searchLower = sidebarSearchDebounced.toLowerCase();
@@ -16197,8 +16552,19 @@
                 const showVms = sidebarTypeFilter === 'all' || sidebarTypeFilter === 'vms';
                 const showCts = sidebarTypeFilter === 'all' || sidebarTypeFilter === 'cts';
                 const filteredNodes = !showNodes ? [] : (searchLower ? sortedNodes.filter(n => n.name.toLowerCase().includes(searchLower)) : sortedNodes);
-                const preFilteredVms = allVms.filter(v => (showVms && v.type === 'qemu') || (showCts && v.type === 'lxc'));
-                const filteredVms = searchLower ? preFilteredVms.filter(v => (v.name || '').toLowerCase().includes(searchLower) || String(v.vmid).includes(searchLower)) : preFilteredVms;
+                // LW: all VMs/CTs across all nodes, sorted alphabetically
+                // LW Dec 2026 - once per guest list, search and type filter, not with every render
+                let guests = sidebarGuestLists.current[clusterId];
+                if (!guests || guests.res !== cResources || guests.q !== searchLower || guests.type !== sidebarTypeFilter) {
+                    const allVms = (cResources || [])
+                        .filter(r => r.type === 'qemu' || r.type === 'lxc')
+                        .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+                    const preFilteredVms = allVms.filter(v => (showVms && v.type === 'qemu') || (showCts && v.type === 'lxc'));
+                    guests = { res: cResources, q: searchLower, type: sidebarTypeFilter, total: allVms.length,
+                        shown: searchLower ? preFilteredVms.filter(v => (v.name || '').toLowerCase().includes(searchLower) || String(v.vmid).includes(searchLower)) : preFilteredVms };
+                    sidebarGuestLists.current[clusterId] = guests;
+                }
+                const filteredVms = guests.shown;
 
                 // NS: Mar 2026 - show spinner while cluster data is being fetched
                 if (loadingSidebarClusters[clusterId]) {
@@ -16210,7 +16576,7 @@
                     );
                 }
 
-                if (sortedNodes.length === 0 && allVms.length === 0) return null;
+                if (sortedNodes.length === 0 && guests.total === 0) return null;
 
                 // LW: keyboard nav helper, all items in one flat list
                 const treeNavDown = (e) => {
@@ -16227,10 +16593,63 @@
                 };
 
                 const crTree = isCorpRedesigned;
+                // LW Dec 2026 - a long guest list draws the rows near the view (SideRowWindow, cr.js);
+                // then every row of the group says its place, as the drawn ones alone would count wrong
+                const windowed = filteredVms.length > SIDE_ROWS.from;
+                const qShown = showNodes && qdeviceByCluster[clusterId]?.present && (!searchLower || 'qdevice'.includes(searchLower));
+                const lead = filteredNodes.length + (qShown ? 1 : 0);
+                const setSize = windowed && crTree ? lead + filteredVms.length : undefined;
+                const guestRow = (vm, i) => {
+                    const vmRunning = vm.status === 'running';
+                    const isVmSelected = selectedSidebarVm?.vmid === vm.vmid && selectedSidebarVm?._clusterId === clusterId;
+                    return (
+                        <div
+                            key={`vm-${clusterId}-${vm.vmid}`}
+                            tabIndex={0}
+                            onClick={() => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }}
+                            onContextMenu={(e) => { e.preventDefault(); setCtxMenu({type: 'vm', target: {...vm, _clusterId: clusterId}, position: {x: e.clientX, y: e.clientY}}); }}
+                            role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isVmSelected : undefined}
+                            aria-setsize={setSize} aria-posinset={setSize ? lead + i + 1 : undefined}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter') { e.preventDefault(); if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }
+                                else if (e.key === 'ArrowDown') treeNavDown(e);
+                                else if (e.key === 'ArrowUp') treeNavUp(e);
+                                else if (crTree) crTreeKey(e);
+                            }}
+                            className="corp-tree-child flex items-center gap-1.5 pl-1 pr-2 py-0.5 text-[13px] leading-5 cursor-pointer"
+                            data-vmid={vm.name ? vm.vmid : undefined}
+                            style={isVmSelected ? {background: 'rgba(73,175,217,0.10)', borderLeft: '2px solid var(--corp-accent)', color: 'var(--color-text)'} : {color: 'var(--corp-text-secondary)'}}
+                            onMouseEnter={(e) => {
+                                if (!isVmSelected) { e.currentTarget.style.background = 'var(--color-hover)'; e.currentTarget.style.color = 'var(--color-text)'; }
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                clearTimeout(tooltipTimer.current);
+                                tooltipTimer.current = setTimeout(() => setSidebarTooltip({type:'vm', data: vm, pos: {x: rect.right + 8, y: rect.top}}), 400);
+                            }}
+                            onMouseLeave={(e) => {
+                                if (!isVmSelected) { e.currentTarget.style.background = ''; e.currentTarget.style.color = 'var(--corp-text-secondary)'; }
+                                clearTimeout(tooltipTimer.current); setSidebarTooltip(null);
+                            }}
+                        >
+                            <span className="relative flex-shrink-0" style={{width: '16px', height: '16px'}}>
+                                {vm.type === 'lxc'
+                                    ? <Icons.Box className="w-4 h-4" style={{color: vmRunning ? 'var(--corp-accent)' : 'var(--corp-text-muted)'}} />
+                                    : <Icons.Monitor className="w-4 h-4" style={{color: vmRunning ? 'var(--color-success)' : 'var(--corp-text-muted)'}} />
+                                }
+                                {vmRunning && <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full" style={{background: vm.type === 'lxc' ? 'var(--corp-accent)' : 'var(--color-success)'}} />}
+                            </span>
+                            {isSidebarGuestTemplate(vm) && (
+                                <span className="flex-shrink-0" title="Template" style={{color: '#e9ecef'}}>
+                                    <Icons.Template className="w-3.5 h-3.5" />
+                                </span>
+                            )}
+                            <span className="truncate flex-1">{highlightMatch(vm.name || `${vm.type === 'lxc' ? 'CT' : 'VM'} ${vm.vmid}`, sidebarSearchDebounced)}</span>
+                        </div>
+                    );
+                };
                 return (
                     <div className="ml-5 corp-inline-tree" role={crTree ? 'group' : undefined}>
                         {/* Nodes first */}
-                        {filteredNodes.map(({ name: nodeName, metrics: nodeMetrics, online: nodeOnline }) => {
+                        {filteredNodes.map(({ name: nodeName, metrics: nodeMetrics, online: nodeOnline }, ni) => {
                             const isMaint = nodeMetrics?.maintenance_mode;
                             const isUpdating = nodeMetrics?.is_updating;
                             const statusSuffix = isMaint ? ` (${t('maintenance')})` : isUpdating ? ` (${t('updating')})` : !nodeOnline ? ' (Offline)' : '';
@@ -16243,6 +16662,7 @@
                                     onClick={() => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarNode({ name: nodeName, clusterId }); setSelectedSidebarVm(null); setSelectedSidebarDatastore(null); setActiveTab('overview'); }}
                                     onContextMenu={(e) => { e.preventDefault(); setCtxMenu({type: 'node', target: {nodeName, clusterId, online: nodeOnline, maintenance: isMaint}, position: {x: e.clientX, y: e.clientY}}); }}
                                     role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isNodeSelected : undefined}
+                                    aria-setsize={setSize} aria-posinset={setSize ? ni + 1 : undefined}
                                     onKeyDown={(e) => {
                                         if (e.key === 'Enter') { e.preventDefault(); if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarNode({ name: nodeName, clusterId }); setSelectedSidebarVm(null); setSelectedSidebarDatastore(null); setActiveTab('overview'); }
                                         else if (e.key === 'ArrowDown') treeNavDown(e);
@@ -16276,7 +16696,7 @@
                             );
                         })}
                         {/* LW Oct 2026 (#1137) - the QDevice right after the nodes, only where the cluster has one */}
-                        {showNodes && qdeviceByCluster[clusterId]?.present && (!searchLower || 'qdevice'.includes(searchLower)) && (() => {
+                        {qShown && (() => {
                             const isQSelected = selectedSidebarQdevice === clusterId;
                             const openQ = () => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarNode(null); setSelectedSidebarVm(null); setSelectedSidebarDatastore(null); setSelectedSidebarQdevice(clusterId); setActiveTab('overview'); };
                             return (
@@ -16287,6 +16707,7 @@
                                     tabIndex={0}
                                     onClick={openQ}
                                     role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isQSelected : undefined}
+                                    aria-setsize={setSize} aria-posinset={setSize ? lead : undefined}
                                     onKeyDown={(e) => {
                                         if (e.key === 'Enter') { e.preventDefault(); openQ(); }
                                         else if (e.key === 'ArrowDown') treeNavDown(e);
@@ -16304,52 +16725,9 @@
                             );
                         })()}
                         {/* Then VMs/CTs at same level */}
-                        {filteredVms.map(vm => {
-                            const vmRunning = vm.status === 'running';
-                            const isVmSelected = selectedSidebarVm?.vmid === vm.vmid && selectedSidebarVm?._clusterId === clusterId;
-                            return (
-                                <div
-                                    key={`vm-${clusterId}-${vm.vmid}`}
-                                    tabIndex={0}
-                                    onClick={() => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }}
-                                    onContextMenu={(e) => { e.preventDefault(); setCtxMenu({type: 'vm', target: {...vm, _clusterId: clusterId}, position: {x: e.clientX, y: e.clientY}}); }}
-                                    role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isVmSelected : undefined}
-                                    onKeyDown={(e) => {
-                                        if (e.key === 'Enter') { e.preventDefault(); if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }
-                                        else if (e.key === 'ArrowDown') treeNavDown(e);
-                                        else if (e.key === 'ArrowUp') treeNavUp(e);
-                                        else if (crTree) crTreeKey(e);
-                                    }}
-                                    className="corp-tree-child flex items-center gap-1.5 pl-1 pr-2 py-0.5 text-[13px] leading-5 cursor-pointer"
-                                    data-vmid={vm.name ? vm.vmid : undefined}
-                                    style={isVmSelected ? {background: 'rgba(73,175,217,0.10)', borderLeft: '2px solid var(--corp-accent)', color: 'var(--color-text)'} : {color: 'var(--corp-text-secondary)'}}
-                                    onMouseEnter={(e) => {
-                                        if (!isVmSelected) { e.currentTarget.style.background = 'var(--color-hover)'; e.currentTarget.style.color = 'var(--color-text)'; }
-                                        const rect = e.currentTarget.getBoundingClientRect();
-                                        clearTimeout(tooltipTimer.current);
-                                        tooltipTimer.current = setTimeout(() => setSidebarTooltip({type:'vm', data: vm, pos: {x: rect.right + 8, y: rect.top}}), 400);
-                                    }}
-                                    onMouseLeave={(e) => {
-                                        if (!isVmSelected) { e.currentTarget.style.background = ''; e.currentTarget.style.color = 'var(--corp-text-secondary)'; }
-                                        clearTimeout(tooltipTimer.current); setSidebarTooltip(null);
-                                    }}
-                                >
-                                    <span className="relative flex-shrink-0" style={{width: '16px', height: '16px'}}>
-                                        {vm.type === 'lxc'
-                                            ? <Icons.Box className="w-4 h-4" style={{color: vmRunning ? 'var(--corp-accent)' : 'var(--corp-text-muted)'}} />
-                                            : <Icons.Monitor className="w-4 h-4" style={{color: vmRunning ? 'var(--color-success)' : 'var(--corp-text-muted)'}} />
-                                        }
-                                        {vmRunning && <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full" style={{background: vm.type === 'lxc' ? 'var(--corp-accent)' : 'var(--color-success)'}} />}
-                                    </span>
-                                    {isSidebarGuestTemplate(vm) && (
-                                        <span className="flex-shrink-0" title="Template" style={{color: '#e9ecef'}}>
-                                            <Icons.Template className="w-3.5 h-3.5" />
-                                        </span>
-                                    )}
-                                    <span className="truncate flex-1">{highlightMatch(vm.name || `${vm.type === 'lxc' ? 'CT' : 'VM'} ${vm.vmid}`, sidebarSearchDebounced)}</span>
-                                </div>
-                            );
-                        })}
+                        {windowed
+                            ? <SideRowWindow count={filteredVms.length} render={(a, b) => filteredVms.slice(a, b).map((vm, k) => guestRow(vm, a + k))} />
+                            : filteredVms.map(guestRow)}
                     </div>
                 );
             };
@@ -16932,6 +17310,13 @@
                             setGlobalSearchResults({ query, count: 0, results: [], tag_suggestions: [], syntaxError: body });
                             setGlobalSearchIndex(0);
                         }
+                    } else {
+                        // LW Dec 2026 - this site's search failed: the other sites' matches are still ours to show
+                        const there = remoteSearchMatches(query);
+                        if (there.length) {
+                            setGlobalSearchResults({ query, count: there.length, results: there, tag_suggestions: [] });
+                            setGlobalSearchIndex(0);
+                        }
                     }
                 } catch (err) {
                     console.error('Global search error:', err);
@@ -17161,7 +17546,9 @@
             const toggleGuestFavorite = (vm) => toggleFavorite('vm', vm._clusterId || selectedCluster?.id, vm.vmid, vm.type === 'lxc' ? 'lxc' : 'qemu');
             const toggleNodeFavorite = (clusterId, nodeName) => toggleFavorite('node', clusterId, null, null, nodeName);
             // a star writes the caller's own row: not where this standby refuses writes (#625)
-            const favMenuItems = (on, onClick) => haReadOnly ? [] : [{
+            // LW Dec 2026 - the favorites are this site's: a node or guest of another site's cluster
+            // (cid) has no star here, the server would refuse its id
+            const favMenuItems = (on, onClick, cid) => haReadOnly || (cid && allClusters.some(c => c.id === cid && c.fed)) ? [] : [{
                 label: on ? t('favRemove') : t('favAdd'),
                 icon: <Icons.Star className={`w-3.5 h-3.5 ${on ? 'fill-yellow-400 text-yellow-400' : ''}`} />,
                 onClick,
@@ -17681,6 +18068,35 @@
                 }
             };
 
+            // the channels a rule of the selected cluster may name. LW Dec 2026 - asked as a route of that
+            // cluster: the site that leads it stores and fires the rule, so another site's cluster gets
+            // that site's channels through the relay (this site's ids name nothing there).
+            // Each opening asks anew and counts its ask. An answer or a failure for a dialog closed since,
+            // or for an earlier opening, changes nothing: a slow site's late answer replaced the channels
+            // of the cluster the dialog was opened for next, and a rule saved with one of its ids was
+            // stored and never delivered (no channel of that id where the rule fires)
+            const loadAlertChannels = async () => {
+                const cid = selectedClusterRef.current?.id || null;
+                const ask = ++alertChannelsAsk.current;
+                setAlertChannelsOf({ cid, list: [], wait: !!cid });
+                if (!cid) return;
+                let list = [];
+                try {
+                    const r = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/alert-channels`);
+                    if (r && r.ok) { const j = await r.json(); if (Array.isArray(j)) list = j; }
+                } catch (e) { /* keep dropdown usable even if load fails */ }
+                if (ask !== alertChannelsAsk.current) return;
+                setAlertChannelsOf({ cid, list, wait: false });
+            };
+            // a closed dialog's ask is over, and the dialog belongs to the cluster it was opened for:
+            // another one picked meanwhile closes it
+            useEffect(() => {
+                if (showAlertModal) return;
+                alertChannelsAsk.current++;
+                setAlertChannelsOf(prev => (prev.cid ? { cid: null, list: [], wait: false } : prev));
+            }, [showAlertModal]);
+            useEffect(() => { setShowAlertModal(false); setEditingAlert(null); }, [selectedCluster?.id]);
+
             // #618 — open the create-modal pre-filled with an existing alert's config
             const openEditAlert = async (alert) => {
                 setEditingAlert(alert);
@@ -17690,10 +18106,7 @@
                     ? alert.escalation.map(s => ({ after_minutes: s.after_minutes, channels: Array.isArray(s.channels) ? s.channels : [] }))
                     : []);
                 setShowAlertModal(true);
-                try {
-                    const r = await fetch('/api/alert-channels', { credentials: 'include' });
-                    if (r.ok) { const j = await r.json(); setAlertChannels(Array.isArray(j) ? j : []); }
-                } catch (e) { /* keep dropdown usable even if load fails */ }
+                loadAlertChannels();
             };
 
             const deleteClusterAlert = async (alertId) => {
@@ -17841,6 +18254,7 @@
                 if (alert.metric === 'restart_loop') return t('restartLoopSummary').replace('{n}', n).replace('{m}', alert.restart_window_minutes || 15);
                 if (alert.metric === 'qdevice') return t('qdeviceAlertSummary');
                 if (alert.metric === 'qnetd') return t('qnetdAlertSummary');
+                if (alert.metric === 'site_recovery') return t('srAlertSummary').replace('{n}', n);
                 if (alert.metric === 'ceph_osd_latency') return t('cephOsdLatencySummary').replace('{n}', n);
                 if (alert.metric === 'replication_rpo') return Number(n) > 0 ? t('replicationRpoSummary').replace('{n}', n) : t('replicationRpoSummaryAuto');
                 if (alert.metric === 'restore_test_age') {
@@ -18308,7 +18722,8 @@
                     loadActiveAlerts(selectedCluster.id);  // NS #501
                     loadAlertMutes(selectedCluster.id);
                     loadClusterAffinityRules(selectedCluster.id);
-                    loadCustomScripts(selectedCluster.id);
+                    // another site's scripts are kept at that site (fedKeptThere), which refuses them here
+                    if (!selectedCluster.fed) loadCustomScripts(selectedCluster.id);
                 }
             }, [activeTab, selectedCluster?.id]);
             
@@ -18745,7 +19160,7 @@
                         }, 5 * 60 * 1000);  // 5 minutes
                     };
                     
-                    eventSource.onmessage = (event) => {
+                    const onFrame = (event) => {
                         // NS May 2026 — track last-message-at for the watchdog
                         lastSseMessageAt.current = Date.now();
                         try {
@@ -18915,8 +19330,15 @@
                                     });
                                 }
                                 
-                                // Show toast for other users' actions
-                                if (action.user && action.user !== currentUser) {
+                                // LW Dec 2026 - a start whose task failed, the VM start guard's refusal among
+                                // them: said to everyone who sees the guest, whoever asked for it
+                                const startEnd = { start_refused: 'vmStartRefused', start_failed: 'vmStartFailed' }[action.action];
+                                if (startEnd) {
+                                    const what = `${action.resource_type === 'qemu' ? 'VM' : 'CT'} ${action.resource_id}`;
+                                    const err = action.details && action.details.error ? `: ${action.details.error}` : '';
+                                    addToast(`${what} - ${t(startEnd)}${err}`, 'error');
+                                } else if (action.user && action.user !== currentUser) {
+                                    // Show toast for other users' actions
                                     const actionNames = {
                                         'start': t('started'), 'stop': t('stopped'),
                                         'shutdown': t('stopped'), 'reboot': t('restarted'),
@@ -19073,6 +19495,10 @@
                             console.error('SSE message error:', e);
                         }
                     };
+                    // LW Dec 2026 - one render per frame. Outside a React event each state set of a
+                    // frame rendered the whole page on its own, a resources frame twice and a metrics
+                    // frame three times, and both come about once a second
+                    eventSource.onmessage = (event) => ReactDOM.unstable_batchedUpdates(() => onFrame(event));
                     
                     eventSource.onerror = (error) => {
                         console.error('SSE error:', error);
@@ -19131,8 +19557,7 @@
             useEffect(() => {
                 fetchClusters();
                 fetchClusterGroups();
-                const interval = setInterval(fetchClusters, 30000);
-                return () => clearInterval(interval);
+                return pollWhileShown(fetchClusters, 30000);
             }, []);
 
             // LW: Feb 2026 - PBS fetch functions
@@ -20628,7 +21053,8 @@
                     // Auto-refresh polling
                     // NS: If SSE is connected, we poll less frequently as backup only
                     // SSE provides real-time updates, polling is just a fallback
-                    const taskInterval = setInterval(() => {
+                    // LW Dec 2026 - none of them while the tab is hidden (pollWhileShown)
+                    const stopTasks = pollWhileShown(() => {
                         // Skip polling if SSE just updated us (within last 3 seconds)
                         if (Date.now() - taskUpdateTimestamp.current < 3000) {
                             return;
@@ -20636,21 +21062,21 @@
                         fetchTasks(selectedCluster.id);
                     }, 5000);
 
-                    const resourceInterval = setInterval(() => {
+                    const stopResources = pollWhileShown(() => {
                         fetchClusterMetrics(selectedCluster.id);
                         fetchClusterResources(selectedCluster.id);
                         fetchClusterPools(selectedCluster.id);  // NS: piggyback pool refresh
                         fetchClusterDatastores(selectedCluster.id);  // NS: storage figures went stale — datastores weren't in the refresh loop, only fetched on select
                     }, 15000);
 
-                    const logsInterval = setInterval(() => {
+                    const stopLogs = pollWhileShown(() => {
                         fetchMigrationLogs(selectedCluster.id);
                     }, 30000);
 
                     return () => {
-                        clearInterval(taskInterval);
-                        clearInterval(resourceInterval);
-                        clearInterval(logsInterval);
+                        stopTasks();
+                        stopResources();
+                        stopLogs();
                     };
                 }
             }, [selectedCluster?.id]);
@@ -20722,6 +21148,15 @@
             }, [remoteClusters]);
             useEffect(() => { if (remoteIdsKey) fetchClusters(); }, [remoteIdsKey]);
 
+            // LW Dec 2026 - the guest list of another site's cluster (all of its guests, for the top guests
+            // and the topology) goes to that site for every open tab: it is read again once 80 s have passed,
+            // in the third round of 30 s even when the first read came between two rounds, and not while
+            // the tab is hidden. A remote cluster not read yet is read at once; the rounds between count
+            // the guests it had. Its datacenter status is small and read every round: the pages call one
+            // older than 75 s not current and leave the cluster out of their sums
+            const REMOTE_GUESTS_MS = 80000;
+            const remoteOverviewRef = useRef({});
+
             const fetchClusters = async () => {
                 try {
                     const response = await authFetch(`${API_URL}/clusters`);
@@ -20746,6 +21181,7 @@
                         // stalled every cluster behind it and made the whole overview lag.
                         // Run the clusters concurrently (each still does its two reads in order).
                         const readOne = async (cluster) => {
+                            const started = Date.now();
                             // NS May 2026 — skip clusters that recently 503'd/timed out until cooldown
                             const failState = clusterFailureRef.current[cluster.id];
                             if (failState && failState.skip_until > Date.now()) {
@@ -20782,19 +21218,27 @@
                                     if (!(said && Array.isArray(said.unread))) bumpBackoff();
                                 }
 
+                                // another site's guest list read lately is used again (REMOTE_GUESTS_MS);
+                                // the status above was read all the same
+                                const held = cluster.fed ? remoteOverviewRef.current[cluster.id] : null;
+                                if (held && (document.hidden || started - held.at < REMOTE_GUESTS_MS)) {
+                                    held.guests.forEach(g => allGuests.push(g));
+                                    return;
+                                }
+
                                 // get vms/cts for the top guests table + topology
                                 const resourcesResp = await authFetch(`${API_URL}/clusters/${cluster.id}/resources`, { timeout: POLL_TIMEOUT_MS });
                                 if (resourcesResp && resourcesResp.ok) {
                                     const resources = await resourcesResp.json();
                                     // NS: save all resources per cluster for topology view
                                     setAllClusterGuests(prev => ({...prev, [cluster.id]: resources}));
-                                    resources.filter(r => r.type === 'qemu' || r.type === 'lxc').forEach(r => {
-                                        allGuests.push({
-                                            ...r,
-                                            cluster_id: cluster.id,
-                                            cluster_name: cluster.display_name || cluster.name
-                                        });
-                                    });
+                                    const guests = resources.filter(r => r.type === 'qemu' || r.type === 'lxc').map(r => ({
+                                        ...r,
+                                        cluster_id: cluster.id,
+                                        cluster_name: cluster.display_name || cluster.name
+                                    }));
+                                    guests.forEach(g => allGuests.push(g));
+                                    if (cluster.fed) remoteOverviewRef.current[cluster.id] = { at: started, guests };
                                 }
                             } catch (e) {
                                 console.log(`Failed to fetch data for cluster ${cluster.id}:`, e);
@@ -21603,10 +22047,10 @@
                 // LW: Feb 2026 - track task for corporate panel
                 const taskId = addRecentTask(`${action} VM`, resource.name || `VM ${resource.vmid}`, 'running');
                 try {
-                    const response = await authFetch(
-                        `${API_URL}/clusters/${cId}/vms/${resource.node}/${resource.type}/${resource.vmid}/${action}`,
-                        { method: 'POST' }
-                    );
+                    const actionUrl = `${API_URL}/clusters/${cId}/vms/${resource.node}/${resource.type}/${resource.vmid}/${action}`;
+                    // LW Dec 2026 (#806) - a copy Site Recovery detached and a replica start only when asked
+                    // twice; the copy a failover left at the source does not start from here at all
+                    const response = await authFetch(actionUrl, { method: 'POST' }).then(r => srStartAgain(r, actionUrl, t, authFetch));
 
                     if (response && response.ok) {
                         addToast(`${action} ${t('successful') || 'successful'}: ${resource.name || resource.vmid}`);
@@ -22187,7 +22631,7 @@
                             { perm: 'vm.migrate', label: t('nodeGuestsMigrateAll'), icon: <Icons.ArrowRight />, onClick: () => setNodeGuests({ action: 'migrateall', clusterId, node: nodeName }), disabled: !online },
                         ]},
                         { separator: true },
-                        ...favMenuItems(isFavorite('node', clusterId, null, nodeName), () => toggleNodeFavorite(clusterId, nodeName)),
+                        ...favMenuItems(isFavorite('node', clusterId, null, nodeName), () => toggleNodeFavorite(clusterId, nodeName), clusterId),
                         { label: t('refreshData') || 'Refresh', icon: <Icons.RefreshCw className="w-3.5 h-3.5" />, onClick: () => { fetchSidebarClusterData(clusterId); } },
                     ];
                 }
@@ -22263,6 +22707,8 @@
                         items.push({
                             perm: 'vm.config',
                             label: t('fixQemuArgs') || 'Fix QEMU args (after disk-bus change)',
+                            // QEMU args are root@pam's on PVE: the route keeps asking the role
+                            beyond: true,
                             icon: <Icons.Wrench className="w-3.5 h-3.5" />,
                             onClick: async () => {
                                 // LW #424 - the args: line PVE writes here blocks live- and
@@ -22291,7 +22737,7 @@
 
                     // cross-cluster only if multiple clusters
                     if (allClusters.length > 1) {
-                        items.push({ perm: 'vm.migrate', label: t('crossClusterMigrate') || 'Cross-Cluster', icon: <Icons.Globe className="w-3.5 h-3.5" />, onClick: () => {
+                        items.push({ perm: 'vm.migrate', label: t('crossClusterMigrate') || 'Cross-Cluster', beyond: true, icon: <Icons.Globe className="w-3.5 h-3.5" />, onClick: () => {
                             if (isCorporate) { setDashCrossClusterVm(vm); }
                             else { selectAndNav(); setPendingVmAction({ vm, action: 'crossCluster' }); }
                         }});
@@ -22355,7 +22801,7 @@
                         { perm: 'vm.snapshot', label: t('snapshot') || 'Snapshot', icon: <Icons.Camera className="w-3.5 h-3.5" />, onClick: () => {
                             setDashSnapshotVm(vm);
                         }},
-                        ...favMenuItems(isFavorite('vm', cId, vm.vmid), () => toggleGuestFavorite(vm)),
+                        ...favMenuItems(isFavorite('vm', cId, vm.vmid), () => toggleGuestFavorite(vm), cId),
                         { separator: true },
                         { perm: 'vm.delete', label: t('delete') || 'Delete', icon: <Icons.Trash className="w-3.5 h-3.5" />, onClick: () => {
                             if (isCorporate) { setDashDeleteVm(vm); }
@@ -22380,6 +22826,17 @@
             // menu where this instance opens consoles, and a serving member does so with its
             // leader away too, while can() keeps only the reading permissions then.
             const menuAllows = (i) => !i.perm || (i.console ? holds(i.perm) : can(i.perm));
+            // LW Dec 2026 - an entry of a guest asks what the account may do on that guest (guestPerms),
+            // the standby rule as above; beyond: it reaches past the guest (another cluster), where the
+            // account's own list still decides, as it does until the cluster's answer is here. For a
+            // guest of another site that list is the site's (fallback), and an entry that only leads
+            // to the site (here) is this site's
+            const guestAllows = (vm, fallback = menuAllows) => (i) => {
+                const gp = vm && guestPerms[vm._clusterId];
+                if (!i.perm || i.beyond || i.here || !gp || !CR_GUEST_PERMS.includes(i.perm)) return fallback(i);
+                const has = gp.all.includes(i.perm) || (gp.guests[String(vm.vmid)] || []).includes(i.perm);
+                return has && (i.console || !haReadOnly || haReadPermission(i.perm));
+            };
             const buildContextMenuItems = (type, target) => {
                 // LW Nov 2026 - linked mode: for another site's cluster, node, pool or guest an entry
                 // also asks what that site lets the account do there
@@ -22389,11 +22846,13 @@
                 // here); an entry that only leads to the site (here) is this site's
                 const siteAllows = (i) => i.here ? menuAllows(i) : (!i.perm || siteCan(i.perm, { fed: site }));
                 const raw = buildContextMenuItemsRaw(type, target);
-                const kept = site ? raw.filter(siteAllows) : raw.filter(menuAllows);
+                const allows = type === 'vm' ? guestAllows(target, site ? siteAllows : menuAllows)
+                    : site ? siteAllows : menuAllows;
+                const kept = raw.filter(allows);
                 const out = [];
                 for (const item of kept) {
                     if (item.submenu) {
-                        const sub = site ? item.submenu.filter(siteAllows) : item.submenu.filter(menuAllows);
+                        const sub = item.submenu.filter(allows);
                         if (!sub.length) continue;          // no children left, drop the parent
                         out.push({ ...item, submenu: sub });
                         continue;
@@ -22810,23 +23269,6 @@
                     )}
                 </div>
             );
-            // not under a pinned Corporate: the server refuses the switch there (#1189)
-            const offerCorpRedesigned = isCorporate && !isCorpRedesigned && !layoutLocked;
-            // the palette stays, the redesign is Corporate underneath. useLayout paints it again
-            // for the new layout from corp-theme, so a 'system' choice survives the switch
-            const switchToCorpRedesigned = async () => {
-                const result = await updatePreferences({ ui_layout: 'corporate-redesigned' });
-                if (result.success) addToast(`${t('layoutStyle')}: ${t('layoutCorporateRedesigned')}`, 'success');
-                else addToast(result.error || t('saveError'), 'error');
-            };
-            const hdrCorpSwitch = offerCorpRedesigned && (
-                <button type="button" data-corp-switch="" onClick={switchToCorpRedesigned}
-                    className="flex items-center gap-1 px-2 py-0.5 rounded border border-proxmox-border text-[12px] text-gray-300 hover:text-white hover:border-proxmox-orange/50 transition-colors whitespace-nowrap"
-                    title={t('corpClassicSwitchTitle')}>
-                    {t('layoutCorporateRedesigned')}
-                    <Icons.ArrowRight className="w-3.5 h-3.5" />
-                </button>
-            );
             const hdrThemeToggle = isCorporate && (
                 <button
                     onClick={() => {
@@ -22854,7 +23296,7 @@
                         // user's own layout: the stored theme is that layout's and would
                         // paint it in a Corporate palette once the lock is lifted. The
                         // pinned Corporate goes by corp-theme in this browser anyway.
-                        if (layoutLocked && user?.ui_layout !== 'corporate' && user?.ui_layout !== 'corporate-redesigned') return;
+                        if (layoutLocked && user?.ui_layout !== 'corporate-redesigned') return;
                         fetch(`${API_URL}/user/preferences`, {
                             method: 'PUT', credentials: 'include',
                             headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
@@ -23238,8 +23680,6 @@
                                     {/* NS: Global Search - now with tag search + ctrl+k, LW: fixed width in corporate */}
                                     {hdrSearch}
 
-                                    {hdrCorpSwitch}
-                                    
                                     {/* light/dark toggle for corporate */}
                                     {hdrThemeToggle}
 
@@ -23324,26 +23764,6 @@
                             <CrAlertStrip clusters={clusters} status={allClusterMetrics} selectedId={selectedCluster?.id || null}
                                 nodes={clusterMetrics} sideData={sidebarClusterData} haAlerts={nodeAlerts} live={wsConnected} nav={crTaskNav} />
                         </CrBoundary>
-                    )}
-
-                    {offerCorpRedesigned && !corpClassicNoticeClosed && (
-                        <div className="corp-info-banner" data-corp-classic-notice="">
-                            <div className="flex items-center gap-2">
-                                <Icons.Info className="w-4 h-4 flex-shrink-0" />
-                                <span>{t('corpClassicDeprecated')}</span>
-                            </div>
-                            <div className="flex items-center gap-2 flex-shrink-0">
-                                <button type="button" className="corp-info-action" onClick={switchToCorpRedesigned}>
-                                    {t('corpClassicSwitchNow')}
-                                </button>
-                                <button type="button" className="corp-info-dismiss" onClick={() => {
-                                    setCorpClassicNoticeClosed(true);
-                                    try { localStorage.setItem('corp-classic-notice', 'closed'); } catch (_) {}
-                                }}>
-                                    {t('dismiss') || 'DISMISS'}
-                                </button>
-                            </div>
-                        </div>
                     )}
 
                     {/* LW: Feb 2026 - corporate warning banner */}
@@ -25581,7 +26001,8 @@
                                                 </div>
                                                 
                                                 {/* Schedules Sub-Tab */}
-                                                {automationSubTab === 'schedules' && (
+                                                {automationSubTab === 'schedules' && fedKeptThere(selectedCluster)}
+                                                {automationSubTab === 'schedules' && !selectedCluster?.fed && (
                                                     <div className="space-y-4">
                                                         <div className="flex justify-between items-center">
                                                             <p className="text-sm text-gray-400">{t('schedulesDesc') || 'Automatically start, stop, reboot or snapshot VMs on a schedule'}</p>
@@ -25712,13 +26133,7 @@
                                                                     setShowAlertModal(true);
                                                                     setPickedChannels(['email']);
                                                                     setEscSteps([]);  // NS #501
-                                                                    try {
-                                                                        const r = await fetch('/api/alert-channels', { credentials: 'include' });
-                                                                        if (r.ok) {
-                                                                            const j = await r.json();
-                                                                            setAlertChannels(Array.isArray(j) ? j : []);
-                                                                        }
-                                                                    } catch (e) { /* keep dropdown usable even if load fails */ }
+                                                                    loadAlertChannels();
                                                                 }}
                                                                 className="flex items-center gap-2 px-4 py-2 bg-proxmox-orange hover:bg-orange-600 rounded-lg text-sm"
                                                             >
@@ -25951,7 +26366,8 @@
                                                 )}
                                                 
                                                 {/* Custom Scripts Sub-Tab */}
-                                                {automationSubTab === 'scripts' && (
+                                                {automationSubTab === 'scripts' && fedKeptThere(selectedCluster)}
+                                                {automationSubTab === 'scripts' && !selectedCluster?.fed && (
                                                     <div className="space-y-4">
                                                         <div className="flex justify-between items-center">
                                                             <p className="text-sm text-gray-400">{t('scriptsDesc') || 'Run custom .sh or .py scripts on cluster nodes with permission control'}</p>
@@ -26117,19 +26533,20 @@
 
                                                 {/* LW Nov 2026 (#1220) - Corporate Redesigned: Blueprints & Images, the blueprints deployed to any cluster,
                                                     the images of the library and what was deployed or built (cr_images.js) in place of the library cards */}
-                                                {automationSubTab === 'templates' && isCorpRedesigned && selectedCluster?.id && (
+                                                {automationSubTab === 'templates' && fedKeptThere(selectedCluster)}
+                                                {automationSubTab === 'templates' && isCorpRedesigned && selectedCluster?.id && !selectedCluster.fed && (
                                                     <CrBoundary key={selectedCluster.id} id="blueprints">
                                                         <CrBlueprintsTab cluster={selectedCluster} clusters={clusters} authFetch={authFetch} addToast={addToast}
                                                             canRead={holds('vm.create')} canWrite={siteCan('vm.create')} isAdmin={isAdmin} nav={crTaskNav} />
                                                     </CrBoundary>
                                                 )}
                                                 {/* LW Nov 2026 (#1220) - Modern: the blueprints above the library cards (blueprints.js) */}
-                                                {automationSubTab === 'templates' && !isCorporate && selectedCluster?.id && (
+                                                {automationSubTab === 'templates' && !isCorporate && selectedCluster?.id && !selectedCluster.fed && (
                                                     <Blueprints key={selectedCluster.id} cluster={selectedCluster} clusters={clusters} authFetch={authFetch} addToast={addToast}
                                                         canRead={holds('vm.create')} canWrite={siteCan('vm.create')} nav={mdBpNav} />
                                                 )}
                                                 {/* NS May 2026 — Cloud-Init Template Library sub-tab */}
-                                                {automationSubTab === 'templates' && !isCorpRedesigned && (
+                                                {automationSubTab === 'templates' && !isCorpRedesigned && !selectedCluster?.fed && (
                                                     <TemplatesLibraryTab
                                                         clusterId={selectedCluster?.id}
                                                         clusterName={selectedCluster?.name}
@@ -27521,7 +27938,8 @@
                                             without admin rights. Available with admin.audit OR
                                             node.maintenance permission. */}
                                         {/* LW Oct 2026 - the flight recorder of the cluster */}
-                                        {activeTab === 'timeline' && (
+                                        {activeTab === 'timeline' && fedKeptThere(selectedCluster)}
+                                        {activeTab === 'timeline' && !selectedCluster.fed && (
                                             <div className={isCorporate ? 'p-1' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-6'}>
                                                 <TimelineView
                                                     key={selectedCluster.id}
@@ -27598,7 +28016,8 @@
                                                         user={user}
                                                     />
                                                 )}
-                                                {complianceSub === 'changes' && (
+                                                {complianceSub === 'changes' && fedKeptThere(selectedCluster)}
+                                                {complianceSub === 'changes' && !selectedCluster?.fed && (
                                                     <ChangesTab
                                                         clusterId={selectedCluster?.id}
                                                         authFetch={authFetch}
@@ -31137,6 +31556,15 @@
                                                                             <option value="virtio">VirtIO Block</option>
                                                                         </select>
                                                                     </div>
+                                                                    {/* LW Dec 2026 (#1248) - right under the controller and bus that make it: no block,
+                                                                        the choice stays the user's */}
+                                                                    {v2pVioscsiFirstBoot(vmwareMigrateForm, vmwareMigrationPlan.source) && (
+                                                                        <div className="col-span-2 p-2 rounded border border-yellow-500/40" style={{background:'rgba(234,179,8,0.07)'}} data-v2p-vioscsi-first-boot>
+                                                                            <p className="text-xs text-yellow-300 font-semibold mb-1">{t('v2pVioscsiBootWarnTitle')}</p>
+                                                                            {/* the preparation in the guest takes the pvscsi driver along with the ESXi guest tools */}
+                                                                            <p className="text-xs text-yellow-200/80">{vmwareMigrateForm.guest_prep ? t('v2pVioscsiBootWarnPrep') : t('v2pVioscsiBootWarnBody')}</p>
+                                                                        </div>
+                                                                    )}
                                                                     <div>
                                                                         <label className="text-xs text-gray-500 mb-1 block">VGA Display</label>
                                                                         <select value={vmwareMigrateForm.vga} onChange={e => setVmwareMigrateForm(f => ({...f, vga: e.target.value}))} className="w-full bg-proxmox-dark border border-proxmox-border rounded-lg px-3 py-2 text-sm text-white">
@@ -34050,7 +34478,7 @@
                                     </div>
                                     
                                     {/* Target Type Selection */}
-                                    {alertMetricSel !== 'ceph_health' && alertMetricSel !== 'qnetd' && (
+                                    {alertMetricSel !== 'ceph_health' && alertMetricSel !== 'qnetd' && alertMetricSel !== 'site_recovery' && (
                                     <div className="grid grid-cols-2 gap-3">
                                         <div>
                                             <label className="block text-sm text-gray-400 mb-1">{t('targetType') || 'Apply to'}</label>
@@ -34093,6 +34521,7 @@
                                                 <option value="restore_test_age">{t('restoreTestAgeTitle')}</option>
                                                 {/* LW Oct 2026 - an administrator's rule, like the QNetd hosts it watches */}
                                                 {(isAdmin || alertMetricSel === 'qnetd') && <option value="qnetd">{t('qnetdAlertTitle')}</option>}
+                                                <option value="site_recovery">{t('srAlertTitle')}</option>
                                             </select>
                                         </div>
                                         {alertMetricSel === 'rolling_update' ? (
@@ -34113,6 +34542,7 @@
                                                     : alertMetricSel === 'replication_rpo' ? t('replicationRpoHelp')
                                                     : alertMetricSel === 'restore_test_age' ? t('restoreTestAgeHelp')
                                                     : alertMetricSel === 'qnetd' ? `${t('qnetdAlertHelp')} ${t('qnetdAlertAdminNote')}`
+                                                    : alertMetricSel === 'site_recovery' ? t('srAlertHelp')
                                                     : t('alertSnapHelp')}
                                             </div>
                                         ) : <>
@@ -34308,7 +34738,8 @@
                                             ))}
                                             {alertChannels.length === 0 && (
                                                 <div className="text-xs text-gray-500 px-2 py-1">
-                                                    {t('noWebhooksConfigured') || 'No webhook channels configured. Add some in Settings → Alerts.'}
+                                                    {alertChannelsMine && alertChannelsOf.wait ? t('loading')
+                                                        : (t('noWebhooksConfigured') || 'No webhook channels configured. Add some in Settings → Alerts.')}
                                                 </div>
                                             )}
                                         </div>
@@ -35521,9 +35952,8 @@
                                 {t('layoutSelectionDesc') || 'Choose your preferred interface style. You can change this anytime under My Profile \u2192 Layout Style.'}
                             </p>
 
-                            {/* LW Nov 2026 - Corporate Redesigned takes the place of classic Corporate, which
-                                only someone already on it still sees here */}
-                            <div className={`grid grid-cols-1 sm:grid-cols-2 ${user?.ui_layout === 'corporate' ? 'md:grid-cols-4' : 'md:grid-cols-3'} gap-4 mb-4`}>
+                            {/* LW Dec 2026 - Corporate Redesigned took the place of classic Corporate, which is gone with 1.6 */}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 mb-4">
                                 {/* Modern */}
                                 <button
                                     onClick={() => pickLayout('modern')}
@@ -35551,40 +35981,6 @@
                                     </div>
                                 </button>
 
-                                {/* Corporate */}
-                                {user?.ui_layout === 'corporate' && (
-                                    <button
-                                        onClick={() => pickLayout('corporate')}
-                                        disabled={saving}
-                                        className={`p-4 rounded-xl border-2 transition-all hover:scale-[1.03] text-left ${
-                                            user?.ui_layout === 'corporate'
-                                                ? 'border-proxmox-orange ring-2 ring-proxmox-orange/30'
-                                                : 'border-proxmox-border hover:border-gray-500'
-                                        } disabled:opacity-60`}
-                                    >
-                                        <div className="h-20 rounded mb-3 relative overflow-hidden bg-proxmox-dark border border-proxmox-border">
-                                            <div className="absolute left-0 top-0 bottom-0 w-6 bg-proxmox-card border-r border-proxmox-border">
-                                                <div className="mt-2 ml-1.5 space-y-1">
-                                                    <div className="w-3 h-0.5 bg-gray-500" />
-                                                    <div className="w-2.5 h-0.5 bg-gray-600 ml-1" />
-                                                    <div className="w-2.5 h-0.5 bg-gray-600 ml-1" />
-                                                    <div className="w-3 h-0.5 bg-gray-500" />
-                                                    <div className="w-2.5 h-0.5 bg-gray-600 ml-1" />
-                                                </div>
-                                            </div>
-                                            <div className="absolute right-2 top-2 left-8 h-2.5 bg-proxmox-card border-b border-proxmox-border flex items-end gap-1.5 px-1">
-                                                <div className="w-4 h-0.5 bg-proxmox-orange" />
-                                                <div className="w-4 h-0.5 bg-gray-600" />
-                                                <div className="w-4 h-0.5 bg-gray-600" />
-                                            </div>
-                                            <div className="absolute right-2 top-6 left-8 bottom-2 bg-proxmox-card border border-proxmox-border" />
-                                        </div>
-                                        <div className="text-center">
-                                            <span className="text-sm font-medium text-white">{t('layoutCorporate') || 'Corporate'}</span>
-                                            <p className="text-xs text-gray-500 mt-0.5">{t('layoutCorporateDesc') || 'Enterprise style, dense'}</p>
-                                        </div>
-                                    </button>
-                                )}
                                 {/* LW Nov 2026 - Corporate Redesigned, offered from the first login on as under My Profile */}
                                 <button
                                     onClick={() => pickLayout('corporate-redesigned')}

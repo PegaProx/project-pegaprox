@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 from pegaprox.globals import cluster_managers
-from pegaprox.core import ha, nodejobs, ocfs2_eval, ocfs2_files, ocfs2_jobs, ocfs2_state
+from pegaprox.core import ha, nodejobs, ocfs2_eval, ocfs2_files, ocfs2_jobs, ocfs2_state, start_tasks
 from pegaprox.utils.sanitization import valid_upid
 
 log = logging.getLogger(__name__)
@@ -1367,6 +1367,8 @@ def _plan_guests_recover(p, reaches):
                        'status': str(r.get('status') or '')[:16], 'storages': sorted(sids)})
     p.facts.update(target=target, guests=guests)
     p.basis.update(guests=[[g['vmid'], g['node'], g['status']] for g in guests])
+    # what the route vets the caller on: the guests this plan stops, moves and starts
+    p.ctx.update(guests=[{'vmid': g['vmid'], 'type': 'qemu'} for g in guests])
     p.add(FL._item('recover_confirmed_stop', 'info',
                    'A guest starts on the target only after Proxmox VE confirms it stopped; one that does not stop '
                    'stays where it is and is named.'))
@@ -1400,17 +1402,24 @@ def _post(mgr, path, data):
     return upid, None
 
 
-def _wait(mgr, node, upid, deadline):
-    """None when the task ended OK within `deadline` seconds, else why not."""
+def _ended(mgr, node, upid, deadline):
+    """(None, None) when the task ended OK within `deadline` seconds, (None, its exit status)
+    when it ended otherwise, (why, None) when it did not end by then."""
     end = _mono() + deadline
     while True:
         st, data = _pve_read(mgr, f"/nodes/{quote(node, safe='')}/tasks/{quote(upid, safe='')}/status")
         if st == 200 and isinstance(data, dict) and data.get('status') == 'stopped':
             ex = str(data.get('exitstatus') or '')
-            return None if ex == 'OK' else nodejobs.short(ex or 'the task ended without a status', 200)
+            return None, (None if ex == 'OK' else ex or 'the task ended without a status')
         if _mono() >= end:
-            return f'the task did not end within {deadline} s'
+            return f'the task did not end within {deadline} s', None
         _sleep(TASK_EVERY)
+
+
+def _wait(mgr, node, upid, deadline):
+    """None when the task ended OK within `deadline` seconds, else why not."""
+    why, failed = _ended(mgr, node, upid, deadline)
+    return why or (nodejobs.short(failed, 200) if failed else None)
 
 
 def _state(mgr, node, vmid):
@@ -1470,7 +1479,18 @@ def run_guests_recover(run, plan):
             run.log(f'move-{v}', 'ok', f'VM {v} is on {target}')
             run.check(f'start-{v}')
             upid, why = _post(mgr, f"/nodes/{quote(target, safe='')}/qemu/{v}/status/start", {})
-            why = why or _wait(mgr, target, upid, START_WAIT)
+            failed = None
+            if not why:
+                why, failed = _ended(mgr, target, upid, START_WAIT)
+            if failed:
+                # MK Dec 2026 - the task failed: what it said, the VM start guard's line where the
+                # guard refused it (another node holds the disks), audited as a start that did
+                # not come up
+                refused, why = start_tasks.said(mgr, target, upid, failed)
+                start_tasks.audit(run.user, run.cluster_id, FL._label(mgr, run.cluster_id), target, v, 'qemu',
+                                  refused, why, 'guests-recover of the OCFS2 datastores', ip=run.ip)
+                if refused:
+                    why = f'the VM start guard refused it: {why}'
             if why or _state(mgr, target, v) != 'running':
                 run.log(f'start-{v}', 'failed', f'VM {v} did not start on {target}: {why or "it does not run"}')
                 left.append(f'{v} (stopped on {target})')

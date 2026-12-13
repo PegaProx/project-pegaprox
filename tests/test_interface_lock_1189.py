@@ -3,7 +3,7 @@
 Settings > Server carries three keys, saved through POST /api/settings/server (JSON and
 the form-data branch the UI uses) and read back by GET:
 
-  ui_layout_lock    '' (users choose) | modern | corporate | cloud
+  ui_layout_lock    '' (users choose) | modern | corporate-redesigned | cloud
   ui_language_lock  '' (users choose) | de en it fr es pt ko zh pl
   ui_lock_admins    false by default: administrators are exempt unless this is on
 
@@ -94,12 +94,12 @@ def test_off_by_default_and_read_back_by_the_settings_route(api, admin):
 
 
 def test_a_json_save_lands_and_reads_back(api, admin):
-    r = admin.post('/api/settings/server', json={'ui_layout_lock': 'corporate',
+    r = admin.post('/api/settings/server', json={'ui_layout_lock': 'corporate-redesigned',
                                                  'ui_language_lock': 'en', 'ui_lock_admins': True})
     assert r.status_code == 200, r.get_data(as_text=True)
     got = admin.get('/api/settings/server').get_json()
-    assert (got['ui_layout_lock'], got['ui_language_lock'], got['ui_lock_admins']) == ('corporate', 'en', True)
-    assert api.anon().get('/api/interface/lock').get_json() == {'layout': 'corporate', 'language': 'en',
+    assert (got['ui_layout_lock'], got['ui_language_lock'], got['ui_lock_admins']) == ('corporate-redesigned', 'en', True)
+    assert api.anon().get('/api/interface/lock').get_json() == {'layout': 'corporate-redesigned', 'language': 'en',
                                                                 'admins': True}
 
 
@@ -115,10 +115,10 @@ def test_the_form_the_ui_sends_lands_too(admin):
 
 
 def test_a_save_without_the_keys_leaves_the_lock_alone(admin, db):
-    _pin(db, 'corporate', 'en', True)
+    _pin(db, 'corporate-redesigned', 'en', True)
     assert admin.post('/api/settings/server', json={'session_timeout': 7200}).status_code == 200
     assert _form(admin, {'domain': '', 'port': '5000'}).status_code == 200
-    assert _stored() == {'ui_layout_lock': 'corporate', 'ui_language_lock': 'en', 'ui_lock_admins': True}
+    assert _stored() == {'ui_layout_lock': 'corporate-redesigned', 'ui_language_lock': 'en', 'ui_lock_admins': True}
 
 
 @pytest.mark.parametrize('multipart', [False, True], ids=['json', 'form'])
@@ -129,7 +129,7 @@ def test_a_stringy_false_never_turns_the_admins_on(admin, db, value, multipart):
     assert r.status_code == 200, r.get_data(as_text=True)
     assert _stored()['ui_lock_admins'] is False
     # and it turns them off again
-    _pin(db, 'corporate', '', True)
+    _pin(db, 'corporate-redesigned', '', True)
     r = _form(admin, body) if multipart else admin.post('/api/settings/server', json=body)
     assert r.status_code == 200 and _stored()['ui_lock_admins'] is False
 
@@ -152,7 +152,7 @@ BAD = [
     ('ui_lock_admins', -1), ('ui_lock_admins', 1.0), ('ui_lock_admins', None),
     ('ui_lock_admins', ['true']), ('ui_lock_admins', {}),
 ]
-GOOD = {'ui_layout_lock': 'corporate', 'ui_language_lock': 'en', 'ui_lock_admins': False}
+GOOD = {'ui_layout_lock': 'corporate-redesigned', 'ui_language_lock': 'en', 'ui_lock_admins': False}
 
 
 @pytest.mark.parametrize('key,value', BAD, ids=[f'{k}={v!r}' for k, v in BAD])
@@ -230,16 +230,16 @@ def test_a_restored_value_outside_the_lists_blocks_no_save_of_the_tab(admin, db)
 
 
 def test_a_good_stored_lock_reads_back_as_it_is(admin, db):
-    _pin(db, 'corporate', 'pl', True)
+    _pin(db, 'corporate-redesigned', 'pl', True)
     got = admin.get('/api/settings/server').get_json()
-    assert {k: got[k] for k in LOCK_KEYS} == {'ui_layout_lock': 'corporate', 'ui_language_lock': 'pl',
+    assert {k: got[k] for k in LOCK_KEYS} == {'ui_layout_lock': 'corporate-redesigned', 'ui_language_lock': 'pl',
                                               'ui_lock_admins': True}
 
 
 @pytest.mark.parametrize('role', ['user', 'viewer'])
 def test_only_admin_settings_may_save_or_read_it(api, db, role):
     other = api.as_user(_seed_user(db, 'mallory', role=role))
-    r = other.post('/api/settings/server', json={'ui_layout_lock': 'corporate'})
+    r = other.post('/api/settings/server', json={'ui_layout_lock': 'corporate-redesigned'})
     assert r.status_code == 403
     assert _form(other, {'ui_language_lock': 'en'}).status_code == 403
     assert other.get('/api/settings/server').status_code == 403
@@ -247,7 +247,7 @@ def test_only_admin_settings_may_save_or_read_it(api, db, role):
 
 
 def test_an_anonymous_save_is_refused(api):
-    r = api.anon().post('/api/settings/server', json={'ui_layout_lock': 'corporate'})
+    r = api.anon().post('/api/settings/server', json={'ui_layout_lock': 'corporate-redesigned'})
     assert r.status_code == 401
     assert _stored()['ui_layout_lock'] == ''
 
@@ -256,13 +256,13 @@ def test_a_change_is_audited_and_a_save_that_keeps_it_is_not(admin, db):
     def lines():
         return [r[0] for r in db.conn.execute(
             "SELECT details FROM audit_log WHERE action = 'settings.interface_lock' ORDER BY id")]
-    admin.post('/api/settings/server', json={'ui_layout_lock': 'corporate', 'ui_language_lock': 'en'})
-    assert lines() == ['Interface lock: layout users choose -> corporate, language users choose -> en']
-    admin.post('/api/settings/server', json={'ui_layout_lock': 'corporate', 'ui_lock_admins': 'false'})
+    admin.post('/api/settings/server', json={'ui_layout_lock': 'corporate-redesigned', 'ui_language_lock': 'en'})
+    assert lines() == ['Interface lock: layout users choose -> corporate-redesigned, language users choose -> en']
+    admin.post('/api/settings/server', json={'ui_layout_lock': 'corporate-redesigned', 'ui_lock_admins': 'false'})
     assert len(lines()) == 1
     _form(admin, {'domain': '', 'port': '5000', 'ui_layout_lock': '', 'ui_language_lock': 'en',
                   'ui_lock_admins': 'true'})
-    assert lines()[-1] == 'Interface lock: layout corporate -> users choose, administrators included'
+    assert lines()[-1] == 'Interface lock: layout corporate-redesigned -> users choose, administrators included'
     # a refused save is not audited either
     admin.post('/api/settings/server', json={'ui_layout_lock': 'nope'})
     assert len(lines()) == 2
@@ -291,11 +291,11 @@ def test_the_lock_is_audited_where_the_syslog_toggle_saves_it(admin, db, syslog_
     from pegaprox.api.helpers import load_server_settings
     syslog = load_server_settings().get('syslog_enabled', True)
     r = admin.post('/api/settings/server', content_type='multipart/form-data', data={
-        'ui_layout_lock': 'corporate', 'ui_language_lock': 'en', 'ui_lock_admins': 'true',
+        'ui_layout_lock': 'corporate-redesigned', 'ui_language_lock': 'en', 'ui_lock_admins': 'true',
         'syslog_enabled': 'false' if syslog else 'true', 'ssl_cert': (io.BytesIO(b'not a cert'), 'c.pem')})
     assert r.status_code == 400 and 'certificate' in r.get_json()['error']
-    assert _stored() == {'ui_layout_lock': 'corporate', 'ui_language_lock': 'en', 'ui_lock_admins': True}
-    assert _lock_lines(db) == ['Interface lock: layout users choose -> corporate, '
+    assert _stored() == {'ui_layout_lock': 'corporate-redesigned', 'ui_language_lock': 'en', 'ui_lock_admins': True}
+    assert _lock_lines(db) == ['Interface lock: layout users choose -> corporate-redesigned, '
                                'language users choose -> en, administrators included']
 
     syslog = load_server_settings().get('syslog_enabled', True)
@@ -303,7 +303,7 @@ def test_the_lock_is_audited_where_the_syslog_toggle_saves_it(admin, db, syslog_
                                                  'syslog_enabled': not syslog, 'ldap_port': 'abc'})
     assert r.status_code == 500
     assert _stored()['ui_layout_lock'] == 'modern'
-    assert _lock_lines(db)[-1] == 'Interface lock: layout corporate -> modern, language en -> fr'
+    assert _lock_lines(db)[-1] == 'Interface lock: layout corporate-redesigned -> modern, language en -> fr'
     assert len(syslog_toggle) == 2   # both saves went through the toggle
 
 
@@ -340,19 +340,19 @@ def test_a_caller_limited_to_a_tenant_cannot_pin_it_for_everyone(api, db, delega
     assert _stored(('domain',))['domain'] != 'gx.example'
     assert not _lock_lines(db)
     # nor lift or widen one an unconfined admin set
-    _pin(db, 'corporate', 'en')
+    _pin(db, 'corporate-redesigned', 'en')
     for change in ({'ui_layout_lock': ''}, {'ui_lock_admins': 'true'}, {'ui_language_lock': 'de'}):
         r = _form(delegate, change) if multipart else delegate.post('/api/settings/server', json=change)
         assert r.status_code == 403, (change, r.get_data(as_text=True))
-    assert _stored() == {'ui_layout_lock': 'corporate', 'ui_language_lock': 'en', 'ui_lock_admins': False}
+    assert _stored() == {'ui_layout_lock': 'corporate-redesigned', 'ui_language_lock': 'en', 'ui_lock_admins': False}
 
 
 @pytest.mark.parametrize('multipart', [False, True], ids=['json', 'form'])
 def test_the_delegate_still_saves_the_tab_without_changing_the_lock(db, delegate, multipart):
     """The counter-check: the form sends the lock with every save of the tab. As it stands it
     is no change, and the rest of the save goes through as before for this caller."""
-    _pin(db, 'corporate', 'en')
-    body = {'ui_layout_lock': 'corporate', 'ui_language_lock': 'en', 'ui_lock_admins': 'false',
+    _pin(db, 'corporate-redesigned', 'en')
+    body = {'ui_layout_lock': 'corporate-redesigned', 'ui_language_lock': 'en', 'ui_lock_admins': 'false',
             'domain': 'gx.example', 'port': '5000'}
     if not multipart:
         body['ui_lock_admins'] = False
@@ -375,13 +375,13 @@ def test_the_tenant_gate_is_what_refuses_the_delegate(api, db, delegate, monkeyp
 def test_the_public_route_answers_three_values_and_nothing_else(api, admin, db):
     mark = 'leakcheck'
     r = admin.post('/api/settings/server', json={
-        'ui_layout_lock': 'corporate', 'ui_language_lock': 'fr', 'domain': mark + '-host.example',
+        'ui_layout_lock': 'corporate-redesigned', 'ui_language_lock': 'fr', 'domain': mark + '-host.example',
         'smtp_host': mark + '-mail.example', 'smtp_password': mark + '-smtp',
         'oidc_client_secret': mark + '-oidc', 'ldap_bind_password': mark + '-ldap'})
     assert r.status_code == 200, r.get_data(as_text=True)
     r = api.anon().get('/api/interface/lock')
     assert r.status_code == 200
-    assert r.get_json() == {'layout': 'corporate', 'language': 'fr', 'admins': False}
+    assert r.get_json() == {'layout': 'corporate-redesigned', 'language': 'fr', 'admins': False}
     assert 'no-store' in r.headers.get('Cache-Control', '')
     body = r.get_data(as_text=True)
     for leaked in (mark, 'smtp', 'oidc', 'ldap', 'domain'):
@@ -452,7 +452,7 @@ def _put(client, body):
     ({'language': 'en', 'ui_layout': 'modern', 'layout_chosen': True}, 'ui_layout'),
 ])
 def test_a_held_user_cannot_move_away_from_the_lock_and_nothing_is_saved(api, db, body, field):
-    _pin(db, 'corporate', 'en')
+    _pin(db, 'corporate-redesigned', 'en')
     alice = api.as_user(_person(db, 'alice', layout='modern', language='de'))
     before = _rows(db)
     r = _put(alice, body)
@@ -464,19 +464,19 @@ def test_a_held_user_cannot_move_away_from_the_lock_and_nothing_is_saved(api, db
 def test_the_refusal_carries_the_lock(api, db):
     """The page follows it from here when its own read of the public route failed (#1189):
     a first-login picker would otherwise refuse every pick without a word."""
-    _pin(db, 'corporate', 'pl')
+    _pin(db, 'corporate-redesigned', 'pl')
     alice = api.as_user(_person(db, 'alice'))
     for body in ({'ui_layout': 'modern', 'layout_chosen': True}, {'language': 'de'}):
         r = _put(alice, body)
         assert (r.status_code, _code(r)) == LOCKED
-        assert r.get_json()['lock'] == {'layout': 'corporate', 'language': 'pl', 'admins': False}
+        assert r.get_json()['lock'] == {'layout': 'corporate-redesigned', 'language': 'pl', 'admins': False}
         assert r.get_json()['lock'] == api.anon().get('/api/interface/lock').get_json()
 
 
 def test_the_pinned_value_itself_and_the_other_fields_go_through(api, db):
-    _pin(db, 'corporate', 'en')
+    _pin(db, 'corporate-redesigned', 'en')
     alice = api.as_user(_person(db, 'alice', layout='modern', language='de'))
-    r = _put(alice, {'ui_layout': 'corporate', 'language': 'en', 'layout_chosen': True})
+    r = _put(alice, {'ui_layout': 'corporate-redesigned', 'language': 'en', 'layout_chosen': True})
     assert r.status_code == 200, r.get_data(as_text=True)
     r = _put(alice, {'theme': 'nord', 'taskbar_auto_expand': False, 'sidebar_show_vmid': 'true',
                      'layout_chosen': False})
@@ -487,7 +487,7 @@ def test_the_pinned_value_itself_and_the_other_fields_go_through(api, db):
 
 
 @pytest.mark.parametrize('lock,body', [
-    (('corporate', ''), {'language': 'pl'}),
+    (('corporate-redesigned', ''), {'language': 'pl'}),
     (('', 'en'), {'ui_layout': 'cloud'}),
     (('', ''), {'ui_layout': 'cloud', 'language': 'pl'}),
 ], ids=['layout-only', 'language-only', 'no-lock'])
@@ -502,14 +502,14 @@ def test_what_is_not_pinned_stays_the_users_choice(api, db, lock, body):
 
 @pytest.mark.parametrize('role', ['viewer', 'ops'])
 def test_every_role_but_admin_is_held(api, db, role):
-    _pin(db, 'corporate', 'en')
+    _pin(db, 'corporate-redesigned', 'en')
     other = api.as_user(_person(db, 'olga', role=role))
     assert _code(_put(other, {'ui_layout': 'modern'})) == 'UI_LOCKED'
     assert _code(_put(other, {'language': 'de'})) == 'UI_LOCKED'
 
 
 def test_an_admin_is_exempt_by_default(api, db):
-    _pin(db, 'corporate', 'en', admins=False)
+    _pin(db, 'corporate-redesigned', 'en', admins=False)
     root = api.as_user(_person(db, 'root', role='admin'))
     r = _put(root, {'ui_layout': 'cloud', 'language': 'de'})
     assert r.status_code == 200, r.get_data(as_text=True)
@@ -517,14 +517,14 @@ def test_an_admin_is_exempt_by_default(api, db):
 
 
 def test_an_admin_is_held_when_the_lock_says_so(api, db):
-    _pin(db, 'corporate', 'en', admins=True)
+    _pin(db, 'corporate-redesigned', 'en', admins=True)
     root = api.as_user(_person(db, 'root', role='admin'))
     before = _rows(db)
     for body in ({'ui_layout': 'modern'}, {'language': 'de'}):
         r = _put(root, body)
         assert (r.status_code, _code(r)) == LOCKED
     assert _rows(db) == before
-    assert _put(root, {'ui_layout': 'corporate', 'language': 'en'}).status_code == 200
+    assert _put(root, {'ui_layout': 'corporate-redesigned', 'language': 'en'}).status_code == 200
 
 
 @pytest.mark.parametrize('admins', [False, True], ids=['admins-exempt', 'admins-held'])
@@ -533,7 +533,7 @@ def test_an_admins_token_bound_to_a_lower_role_goes_by_the_owner(api, db, admins
     interactive session's role back from the DB, a token keeps the role it was made with.
     The preferences are the account's, so the owner's stored role decides."""
     from pegaprox.utils.auth import create_api_token
-    _pin(db, 'corporate', 'en', admins=admins)
+    _pin(db, 'corporate-redesigned', 'en', admins=admins)
     _person(db, 'root', role='admin')
     token = create_api_token('root', 'ci', role='viewer')['token']
     r = api.anon().put('/api/user/preferences', json={'ui_layout': 'modern'},
@@ -549,21 +549,21 @@ def test_an_admin_a_tenant_mapping_lowers_is_exempt_as_the_browser_sees_it(api, 
     """auth_check reports the stored role, and the browser shows the switchers by it. The
     server goes by the same role, so the page and the guard agree on who is held."""
     from pegaprox.utils.rbac import acts_as_admin
-    _pin(db, 'corporate', 'en')
+    _pin(db, 'corporate-redesigned', 'en')
     capped = _person(db, 'lowered', role='admin', tenant_permissions={'default': {'role': 'viewer'}})
     assert acts_as_admin(capped) is False
     client = api.as_user(capped)
     assert client.get('/api/auth/check').get_json()['user']['role'] == 'admin'
     assert _put(client, {'ui_layout': 'cloud'}).status_code == 200
     # held once the lock says so, like every admin
-    _pin(db, 'corporate', 'en', admins=True)
+    _pin(db, 'corporate-redesigned', 'en', admins=True)
     assert _code(_put(client, {'ui_layout': 'modern'})) == 'UI_LOCKED'
 
 
 def test_an_api_token_is_held_like_the_session(api, db):
     """The browser hides the switch; the guard is here, for every way into the route."""
     from pegaprox.utils.auth import create_api_token
-    _pin(db, 'corporate', 'en')
+    _pin(db, 'corporate-redesigned', 'en')
     _person(db, 'alice')
     token = create_api_token('alice', 'ci')['token']
     r = api.anon().put('/api/user/preferences', json={'ui_layout': 'modern'},
@@ -572,14 +572,14 @@ def test_an_api_token_is_held_like_the_session(api, db):
 
 
 def test_the_preferences_read_still_answers_the_users_own_choice(api, db):
-    _pin(db, 'corporate', 'en')
+    _pin(db, 'corporate-redesigned', 'en')
     alice = api.as_user(_person(db, 'alice', layout='cloud', language='ko'))
     got = alice.get('/api/user/preferences').get_json()
     assert (got['ui_layout'], got['language']) == ('cloud', 'ko')
 
 
 def test_a_body_that_is_not_an_object_is_a_400(api, db):
-    _pin(db, 'corporate', 'en')
+    _pin(db, 'corporate-redesigned', 'en')
     alice = api.as_user(_person(db, 'alice'))
     assert _put(alice, ['ui_layout']).status_code == 400
 
@@ -589,10 +589,10 @@ def test_a_body_that_is_not_an_object_is_a_400(api, db):
 def test_setting_and_lifting_the_lock_leaves_every_user_row_as_it_was(api, admin, db):
     _person(db, 'alice', layout='cloud', language='ko')
     _person(db, 'bob', layout='modern', language='')
-    _person(db, 'carol', role='viewer', layout='corporate', language='pl')
+    _person(db, 'carol', role='viewer', layout='corporate-redesigned', language='pl')
     _person(db, 'dave', role='admin', layout='classic', language='fr')
     before = _rows(db)
-    assert admin.post('/api/settings/server', json={'ui_layout_lock': 'corporate',
+    assert admin.post('/api/settings/server', json={'ui_layout_lock': 'corporate-redesigned',
                                                     'ui_language_lock': 'en',
                                                     'ui_lock_admins': True}).status_code == 200
     assert _rows(db) == before
@@ -609,11 +609,11 @@ def test_setting_and_lifting_the_lock_leaves_every_user_row_as_it_was(api, admin
 # --- e) the counter-checks -------------------------------------------------------------------
 
 REFUSALS = [
-    ('user', ('corporate', 'en', False), {'ui_layout': 'modern'}),
-    ('user', ('corporate', 'en', False), {'language': 'de'}),
-    ('user', ('corporate', 'en', False), {'theme': 'nord', 'ui_layout': 'cloud'}),
+    ('user', ('corporate-redesigned', 'en', False), {'ui_layout': 'modern'}),
+    ('user', ('corporate-redesigned', 'en', False), {'language': 'de'}),
+    ('user', ('corporate-redesigned', 'en', False), {'theme': 'nord', 'ui_layout': 'cloud'}),
     ('viewer', ('', 'en', False), {'language': 'zh'}),
-    ('admin', ('modern', 'en', True), {'ui_layout': 'corporate'}),
+    ('admin', ('modern', 'en', True), {'ui_layout': 'corporate-redesigned'}),
     ('admin', ('modern', 'en', True), {'language': 'it'}),
 ]
 
@@ -647,9 +647,9 @@ def test_each_refusal_is_gone_with_the_guard_taken_out(api, db, monkeypatch, rol
 def test_the_admin_exemption_is_the_flags(api, db):
     """The admin that goes through with admins off is refused with it on, nothing else changed."""
     root = api.as_user(_person(db, 'root', role='admin'))
-    _pin(db, 'corporate', 'en', admins=False)
+    _pin(db, 'corporate-redesigned', 'en', admins=False)
     assert _put(root, {'ui_layout': 'modern'}).status_code == 200
-    _pin(db, 'corporate', 'en', admins=True)
+    _pin(db, 'corporate-redesigned', 'en', admins=True)
     assert _code(_put(root, {'ui_layout': 'cloud'})) == 'UI_LOCKED'
 
 

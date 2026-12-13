@@ -118,8 +118,6 @@ AIO_TEXT = ('Disks on OCFS2 over multipath fail with io_uring once their qcow2 g
             'disks it creates there aio=native, and the status lists every other disk that still runs '
             'io_uring until it is switched and the VM stopped and started.')
 PLAN_CHANGED = 'The state changed since the plan was made: make a new plan'
-# what PegaProx makes the storage of a datastore take
-STORAGE_CONTENT = 'images,snippets'
 TYPED_WRONG = 'typed: what the plan asks you to type, in its order'
 # what Proxmox VE itself makes qcow2 disks with on a directory: each image has its full length
 # from the start, which keeps the guests clear of the kernel issue of growing images
@@ -1360,9 +1358,6 @@ def _references(mgr, reads, nodes, sids, storages):
         if got is None and not ocfs2_eval.storage_disabled(entry):
             items.append(_item('refs_unreadable', 'refusal', f'The content of the storage {sid} could not be read.'))
         for v in got or ():
-            # the hookscript of the VM start guard is the nodes' own copy; a VM that names it is a guest that uses it
-            if v.get('content') == 'snippets' and v.get('volid') == f'{sid}:snippets/{ocfs2_files.SNIPPET}':
-                continue
             if v.get('content') in ('images', 'rootdir', 'iso', 'vztmpl', 'backup', 'snippets', 'import'):
                 found['volumes'].append(str(v.get('volid'))[:200])
     if found['volumes']:
@@ -2786,9 +2781,8 @@ def _targets_step(run, trail, shells, nodes, d, targets):
 
 
 def _storage_create(run, trail, mgr, sid, nodes, mode, preallocation=DEFAULT_PREALLOCATION):
-    # qcow2: both snapshot modes need it; a raw file on a directory takes none. snippets for the
-    # hookscript of the VM start guard (ocfs2_vmguard), which lies on the datastore
-    body = {'storage': sid, 'type': 'dir', 'path': ocfs2_files.mountpoint(sid), 'content': STORAGE_CONTENT,
+    # qcow2: both snapshot modes need it; a raw file on a directory takes none
+    body = {'storage': sid, 'type': 'dir', 'path': ocfs2_files.mountpoint(sid), 'content': 'images',
             'is_mountpoint': 'yes', 'shared': 1, 'preallocation': preallocation, 'format': 'qcow2',
             'nodes': ','.join(sorted(nodes))}
     if mode == 'volume-chain':

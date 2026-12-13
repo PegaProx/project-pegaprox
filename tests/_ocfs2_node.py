@@ -479,11 +479,12 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     return b
 
 
-def vmlock_lines(switch=None, holders=None, running=None, now=CLOCK):
-    """The vmlock section: no switch file (the guard is on), no holder and no QEMU by default.
-    holders {vmid: (alive, {KEY: value} of its state)}, running {vmid: start epoch or None}."""
+def vmlock_lines(switch=None, holders=None, running=None, now=CLOCK, snippet='ok'):
+    """The vmlock section: no switch file (the guard is on), the snippet in place, no holder and
+    no QEMU by default. holders {vmid: (alive, {KEY: value} of its state)}, running {vmid: start
+    epoch or None}."""
     out = ['switch 0'] if switch is None else ['switch 1'] + [f's {ln}' for ln in switch]
-    out.append(f'now {now}')
+    out += [f'now {now}', f'snippet {snippet}']
     for v, (alive, kv) in sorted((holders or {}).items()):
         out.append(f'holder {v} {1 if alive else 0}')
         out += [f'kv {k}={val}' for k, val in kv.items()]
@@ -644,7 +645,7 @@ REAL_TOOLS = ('bash', 'sh', 'awk', 'head', 'tail', 'sed', 'grep', 'tr', 'cut', '
               'timeout', 'sleep', 'seq', 'wc', 'readlink', 'stat', 'dd', 'perl', 'env', 'mkdir', 'touch')
 _ROOTED = re.compile(r'(?<![A-Za-z0-9_.])/(sys|etc|lib/modules|proc|run/udev|var/lib/iscsi|boot|run/pegaprox'
                      r'|run/pegaprox-ocfs2|var/lib/pegaprox|var/lib/pegaprox-ocfs2|var/log/pegaprox|dlm'
-                     r'|run/qemu-server)/')
+                     r'|run/qemu-server|usr/lib/pegaprox)/')
 
 
 def dirs(path):

@@ -4039,7 +4039,8 @@
                             trusted_proxies: data.trusted_proxies || '',
                             proxy_bind_address: data.proxy_bind_address || '',
                             default_theme: data.default_theme || 'proxmoxDark',
-                            ui_layout_lock: data.ui_layout_lock || '',
+                            // a pin on classic Corporate (an older server) is the redesign now
+                            ui_layout_lock: currentUiLayout(data.ui_layout_lock || ''),
                             ui_language_lock: data.ui_language_lock || '',
                             ui_lock_admins: data.ui_lock_admins === true,
                             login_background: data.login_background || '',
@@ -4868,6 +4869,10 @@
                     'cluster.deleted': t('clusterDeleted'),
                     'cluster.config_changed': t('clusterConfigChanged'),
                     'vm.started': t('vmStarted'),
+                    // LW Dec 2026 - a start is asked for; one whose task failed comes after it
+                    'vm.start_requested': t('vmStartRequested'),
+                    'vm.start_refused': t('vmStartRefused'),
+                    'vm.start_failed': t('vmStartFailed'),
                     'vm.stopped': t('vmStopped'),
                     'vm.restarted': t('vmRestarted'),
                     'vm.created': t('vmCreated'),
@@ -8454,11 +8459,8 @@
                                                 >
                                                     <option value="">{t('uiLockUsersChoose') || 'Users choose'}</option>
                                                     <option value="modern">{t('layoutModern') || 'Modern'}</option>
-                                                    {/* LW Nov 2026 - classic Corporate only while it is the pin, the redesign takes its place */}
-                                                    {serverSettings.ui_layout_lock === 'corporate' && (
-                                                        <option value="corporate">{t('layoutCorporate') || 'Corporate'}</option>
-                                                    )}
-                                                    {/* LW Nov 2026 - the redesign can be pinned too (ui_layout_lock takes it) */}
+                                                    {/* LW Nov 2026 - the redesign can be pinned too (ui_layout_lock takes it).
+                                                        LW Dec 2026 - and it is the only Corporate, classic Corporate is gone with 1.6 */}
                                                     <option value="corporate-redesigned">{t('layoutCorporateRedesigned')}</option>
                                                     <option value="cloud">Cloud ({t('preview') || 'Preview'})</option>
                                                 </select>
@@ -11146,8 +11148,8 @@
                             disabled={flipDisabled || askOn || askOff}
                             className={`toggle-switch flex-shrink-0 disabled:opacity-50 disabled:cursor-not-allowed ${on ? 'active' : ''}`} />
                     </div>
-                    <div className="flex items-start gap-2 text-xs text-yellow-300">
-                        <Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedSwitchExperimental')}</span>
+                    <div className="flex items-start gap-2 text-xs text-gray-400" data-fed-switch-stays>
+                        <Icons.AlertCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedSwitchStaysOn')}</span>
                     </div>
                     {forced && <p className="text-xs text-gray-400" data-fed-switch-forced>{fedFill(t('fedSwitchForced'), { value: on ? '1' : '0' })}</p>}
                     {!forced && on && blockers.length > 0 && (
@@ -11186,7 +11188,9 @@
                 </div>
             );
 
-            // ---- disaster recovery: its own switch, refused off while a cluster is enrolled
+            // ---- disaster recovery: its own switch, refused off while a cluster is enrolled.
+            // LW Dec 2026 - no part of the federation any more, and the server refuses to switch it on:
+            // the card shows only where it is on from an earlier release, to wind it down there
             async function flipDr(value) {
                 setBusy('dr'); setDrError('');
                 const r = await fedSend('POST', 'dr', { enabled: value }, t('fedActionFailed'));
@@ -11201,7 +11205,7 @@
                 if (r.code !== 'AUTH') { setDrError(r.error); addToast(r.error, 'error'); }
             }
             const drBlocked = drOn && Array.isArray(dr.disable_blockers) && dr.disable_blockers.length > 0;
-            const drCard = on && dr && (
+            const drCard = on && dr && drOn && (
                 <div className={HA_GROUP_CARD} data-fed-dr={drOn ? 'on' : 'off'}>
                     <div className="flex items-start justify-between gap-3">
                         <div>
@@ -11218,7 +11222,7 @@
                             <Icons.Power className="w-3.5 h-3.5" />{busy === 'dr' ? t('fedWorking') : (drOn ? t('fedDrOff') : t('fedDrOn'))}
                         </button>
                     </div>
-                    {!drOn && <p className="text-xs text-yellow-300 flex items-start gap-2"><Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedDrNote')}</span></p>}
+                    <p className="text-xs text-yellow-300 flex items-start gap-2" data-fed-dr-retired><Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedDrRetired')}</span></p>
                     {dr.forced && <p className="text-xs text-gray-400" data-fed-dr-forced>{fedFill(t('fedDrForced'), { value: drOn ? '1' : '0' })}</p>}
                     {drBlocked && <p className="text-xs text-gray-400" data-fed-dr-blocked>{t('fedDrBlocked')}</p>}
                     {drError && <p className="text-sm text-red-300" role="alert" data-fed-dr-error>{drError}</p>}
