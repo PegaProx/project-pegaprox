@@ -45784,6 +45784,265 @@
         ]
       }
     },
+    "/api/site-recovery/plans/{plan_id}/discard": {
+      "post": {
+        "operationId": "site_recovery.discard_failed_over_post",
+        "tags": [
+          "site_recovery"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The guests stay on the target for good. Body {vmids, mode: delete|keep, confirm: <plan name>, accept_diverged?}: the copy at the source is deleted, or kept stopped and detached (tag pegaprox-sr-detached, out of PVE HA, onboot 0, NICs down); the guest leaves the plan and its replication job is switched off.",
+        "parameters": [
+          {
+            "name": "plan_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "site_recovery.failover"
+        ]
+      }
+    },
+    "/api/site-recovery/plans/{plan_id}/authority": {
+      "post": {
+        "operationId": "site_recovery.set_authority_post",
+        "tags": [
+          "site_recovery"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Which copy counts, said by an admin. Body {vmids, side: target|source, confirm}. target: a mark from an earlier version (review) is confirmed, its copy at the source gets fenced. source: the failover is undone - only for a copy on the target that never started (an interrupted run, a click by mistake), or a review mark whose copy there is stopped; the copy at the source is released from its fence.",
+        "parameters": [
+          {
+            "name": "plan_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "site_recovery.failover"
+        ]
+      }
+    },
+    "/api/site-recovery/plans/{plan_id}/fence": {
+      "post": {
+        "operationId": "site_recovery.fence_now_post",
+        "tags": [
+          "site_recovery"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Fence the copies at the source now (all failed-over guests whose fence is owed or failed, or the ones of an optional {vmids}).",
+        "parameters": [
+          {
+            "name": "plan_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "site_recovery.failover"
+        ]
+      }
+    },
+    "/api/site-recovery/plans/{plan_id}/rearm": {
+      "post": {
+        "operationId": "site_recovery.rearm_plan_post",
+        "tags": [
+          "site_recovery"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "A plan whose last run failed takes auto-failover again (#806: a failed run leaves it off until an admin looked).",
+        "parameters": [
+          {
+            "name": "plan_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "site_recovery.manage"
+        ]
+      }
+    },
+    "/api/site-recovery/roles/{cluster_id}": {
+      "get": {
+        "operationId": "site_recovery.guest_roles_get",
+        "tags": [
+          "site_recovery"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "{vmid: {...}} of the guests of a cluster site recovery holds (#806): the copies a failover left at the source and the copies running in their place. For the guest views; only guests the caller may view.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ]
+      }
+    },
     "/api/site-recovery/plans/{plan_id}/events": {
       "get": {
         "operationId": "site_recovery.get_plan_events_get",
