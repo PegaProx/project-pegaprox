@@ -25758,16 +25758,19 @@ echo DONE""",
                 # a guest left out keeps what the last sweep found
                 if node in gave_up or self._is_node_blocked(node)[0]:
                     return None
-                before = len(unanswered)
+                # this guest's own calls without an answer: the shared list grows meanwhile by
+                # the other guests' calls, which say nothing about this one
+                mine = []
                 vm_type = r.get('type', 'qemu')
                 if vm_type == 'lxc':
-                    ips = self._fetch_lxc_ips(node, vmid, unanswered=unanswered)
+                    ips = self._fetch_lxc_ips(node, vmid, unanswered=mine)
                     result = (node, vmid, ips, None, None)
                 else:
-                    ips, agent = self._probe_qemu_agent(node, vmid, unanswered=unanswered)
-                    disk = self._fetch_qemu_disk_usage(node, vmid) if len(unanswered) == before else {}
+                    ips, agent = self._probe_qemu_agent(node, vmid, unanswered=mine)
+                    disk = self._fetch_qemu_disk_usage(node, vmid) if not mine else {}
                     result = (node, vmid, ips, disk, agent)
-                if len(unanswered) > before:
+                if mine:
+                    unanswered.extend(mine)
                     if unanswered.count(node) >= self.SWEEP_NODE_UNANSWERED and node not in gave_up:
                         gave_up.add(node)
                         self.logger.warning(f"[IP cache] node {node} did not answer "
