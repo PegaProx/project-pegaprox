@@ -6255,13 +6255,21 @@ def _readable_now(sock):
     above 1023, which a busy instance passes, and the ValueError read as stale: every kept
     connection numbered that high was closed unused, and each lease call paid a TCP and TLS
     handshake again (3 ms of CPU on each side instead of 0.3). The kernel's poll has no such
-    ceiling; gevent's patched poll never looks at a timeout of 0, so this is the original."""
+    ceiling; gevent's patched poll never looks at a timeout of 0, so this is the original.
+    Windows has no poll at all, and its select() no such ceiling: there it is select() again."""
     import select as _select
     try:
         from gevent import monkey as _gmonkey
         poll = _gmonkey.get_original('select', 'poll')
     except Exception:
-        poll = _select.poll
+        poll = getattr(_select, 'poll', None)
+    if poll is None:
+        try:
+            sel = _gmonkey.get_original('select', 'select')
+        except Exception:
+            sel = _select.select
+        # one the member closed reads as readable here too (EOF)
+        return bool(sel([sock], [], [], 0)[0])
     p = poll()
     p.register(sock.fileno(), _select.POLLIN | _select.POLLPRI)
     # an error or a hang-up comes back whatever was asked for, and is no connection to use
@@ -7207,6 +7215,9 @@ def _ask_members(timeout, refused=None):
                 logging.warning(f"[HA] member {rec.get('url') or mid} refuses our calls: {err}")
                 continue
             _note_lease_gone(mid)
+            # MK Dec 2026 - what it last said about the virtual IP no longer counts either:
+            # the leader's checks and the HA page read it as not said, as after a restart
+            _vip('note_unheard', mid)
             if isinstance(err, PeerRefused):
                 if refused is not None:
                     refused[mid] = err.status
@@ -10867,7 +10878,7 @@ def lease_status(st=None, checks=None):
     findings = checks['findings'] if checks is not None else auto_findings(st)
     clusters = checks['clusters'] if checks is not None else _cluster_checks(st, _site_layout(st, body))[0]
     out = {
-        'mode': ha_vote.MODE_MANUAL if removed else mode(st), 'lease_s': body.get('lease_s'),
+        'mode': ha_vote.MODE_MANUAL if removed else mode(st), 'lease_s': body.get('lease_s'), 'take_s': None,
         'voters': len(voters),
         'majority': ha_vote.majority(len(voters)) if voters else 0,
         'leader': bool(st.get('leader')), 'holds_lease': False, 'acting': is_active(),
@@ -10886,6 +10897,9 @@ def lease_status(st=None, checks=None):
     if node is not None:
         holds = node.lease_mode() and node.holds_lease()
         out.update(holds_lease=holds, voted_for=node.st.get('voted_for'))
+        # MK Dec 2026 - the takeover wait of a vote won here (Make leader names it): by the
+        # longest lease still in the config chain, so a shorter lease_s cuts it only later
+        out['take_s'] = round(node._w_take())
         if holds:
             out.update(holder=me, lease_left=round(max(0.0, node.lease_until - clock), 1))
             if not node.is_active() and node.acting_from < float('inf'):

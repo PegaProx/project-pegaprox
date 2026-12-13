@@ -1583,7 +1583,7 @@ def set_vip():
     HA_NO_LEASE on a leader without its lease; 409 HA_VIP_REFUSED with findings when one
     blocks (VIP_IS_MEMBER, VIP_IN_USE, VIP_NOWHERE), 409 HA_VIP_CONFIRM when a warning is
     not in accept (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER,
-    VIP_ARP_FLUX, VIP_NOT_PROBED); 409 HA_VIP_CHANGED when another save came in while
+    VIP_ARP_FLUX, VIP_NOT_PROBED, VIP_GATEWAYS_UNKNOWN); 409 HA_VIP_CHANGED when another save came in while
     this one was checked, or since the status in seen (nothing changed, check again); 500 when the state could not
     be written (nothing changed)."""
     denied = _refuse_confined_admin()
