@@ -35,4 +35,6 @@ jobs:
           .venv/bin/pip install --upgrade pip
           .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
       - name: Run test suite
-        run: .venv/bin/python -m pytest tests/ -q
+        # NS Dec 2026 - four workers, one test file per worker (module fixtures stay whole):
+        # the serial run took over an hour, locally the same split takes minutes
+        run: .venv/bin/python -m pytest tests/ -q -n 4 --dist loadfile

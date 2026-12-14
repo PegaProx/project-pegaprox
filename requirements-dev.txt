@@ -4,3 +4,5 @@
 # NS Jul 2026 — >=9.0.3 patches CVE-2025-71176 (insecure /tmp/pytest-of-{user} tmpdir,
 # TOCTOU local priv-esc/DoS). Dev/CI-only; never ships in the appliance.
 pytest>=9.0.3
+# NS Dec 2026 - the suite runs in four workers in CI (test.yml), as it does locally
+pytest-xdist>=3.8.0
