@@ -721,32 +721,10 @@ def load_sessions():
         logging.info(f"Loaded {len(active_sessions)} sessions from SQLite")
         
     except Exception as e:
-        logging.warning(f"Failed to load sessions from database: {e}")
-        # Try legacy fallback
-        _load_sessions_legacy()
-
-
-def _load_sessions_legacy():
-    """Legacy sessions loader - used as fallback"""
-    global active_sessions
-    fernet = get_fernet()
-    
-    if fernet and os.path.exists(SESSIONS_FILE_ENCRYPTED):
-        try:
-            with open(SESSIONS_FILE_ENCRYPTED, 'rb') as f:
-                encrypted = f.read()
-            decrypted = fernet.decrypt(encrypted)
-            active_sessions = json.loads(decrypted.decode('utf-8'))
-            logging.info(f"Loaded {len(active_sessions)} sessions from legacy encrypted file")
-        except Exception as e:
-            logging.debug(f"Could not load legacy encrypted sessions: {e}")
-    elif os.path.exists(SESSIONS_FILE):
-        try:
-            with open(SESSIONS_FILE, 'r') as f:
-                active_sessions = json.load(f)
-            logging.info(f"Loaded {len(active_sessions)} sessions from legacy JSON file")
-        except Exception as e:
-            logging.debug(f"Could not load legacy sessions file: {e}")
+        # MK Dec 2026 - no session then, and everyone signs in again. This used to read
+        # sessions.enc or sessions.json, which the move to SQLite left in place: the
+        # sessions of back then, a revoked one included, came back with no expiry pruned
+        logging.error(f"Failed to load sessions from database: {e} - starting without sessions")
 
 def create_session(username: str, role: str, remember: bool = False) -> str:
     """Create a new session for a user
