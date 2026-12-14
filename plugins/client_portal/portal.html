@@ -695,9 +695,17 @@ async function loadVMs(){
         S.vms=d.vms||[];
         // a guest that started or stopped has other addresses and agent data now
         S.vms.forEach(v=>{const k=keyOf(v);if(was[k]&&was[k]!==v.status)delete S.details[k];});
-        // details read before the guest agent answered: read again once the list has addresses
+        // details whose addresses the list no longer agrees with (read before the agent
+        // answered, or the guest got another address): read again
         S.vms.forEach(v=>{const k=keyOf(v),kept=S.details[k];
-            if(v.status==='running'&&Array.isArray(v.ips)&&v.ips.length&&kept&&kept.data&&!(kept.data.ipv4||[]).length&&!(kept.data.ipv6||[]).length)delete S.details[k];});
+            if(v.status!=='running'||!Array.isArray(v.ips)||!v.ips.length||!kept||!kept.data)return;
+            const had=[].concat(kept.data.ipv4||[],kept.data.ipv6||[]).map(x=>String(x).split('/')[0]);
+            if(v.ips.some(ip=>had.indexOf(String(ip).split('/')[0])<0))delete S.details[k];});
+        // a guest that left the list takes what was read of it along: its VMID may come back
+        // as another guest
+        const here={};S.vms.forEach(v=>{here[keyOf(v)]=1;});
+        [S.details,S.snaps].forEach(st=>Object.keys(st).forEach(k=>{if(!here[k])delete st[k];}));
+        Object.keys(S.rrd).forEach(k=>{if(!here[k.split('|')[0]])delete S.rrd[k];});
         S.quota=(d.quota&&typeof d.quota==='object')?d.quota:null;
         S.usage=(d.usage&&typeof d.usage==='object')?d.usage:null;
     }}catch(e){}
@@ -714,7 +722,8 @@ const qs = (v) => `cluster_id=${encodeURIComponent(v.cluster_id)}&vmid=${encodeU
 // One lazy GET into a cache slot: {loading}, {data, at} or {error}. A refetch keeps the old
 // data on screen until the new answer is in.
 async function fetchInto(store,k,url,pick){
-    store[k]=Object.assign({},store[k],{loading:true,error:null});
+    const tok={};
+    store[k]=Object.assign({},store[k],{loading:true,error:null,tok});
     let out;
     try{
         const r=await api(url);
@@ -724,6 +733,8 @@ async function fetchInto(store,k,url,pick){
             out=(r.ok&&d&&typeof d==='object'&&!d.error)?{data:pick?pick(d):d,at:Date.now()}:{error:(d&&typeof d.error==='string'&&d.error)||'Not available right now'};
         }
     }catch(e){out={error:'No connection to the server'};}
+    // the slot was cleared (a power change, an eject) or asked again since: this is stale
+    if(!store[k]||store[k].tok!==tok)return;
     store[k]=out;
     if(S.screen==='dashboard')render();
 }
@@ -731,6 +742,7 @@ function ensureDetails(v){const k=keyOf(v);if(!S.details[k])fetchInto(S.details,
 function ensureSnaps(v){const k=keyOf(v),e=S.snaps[k];if(e&&(e.loading||e.error||(e.at&&Date.now()-e.at<60000)))return;fetchInto(S.snaps,k,`${P}/vm/snapshots?${qs(v)}`,d=>({list:Array.isArray(d.snapshots)?d.snapshots:[],max:safeNum(d.max)||5}));}
 function ensureRrd(v,range){
     const k=keyOf(v)+'|'+range, e=S.rrd[k];
+    Object.keys(S.rrd).forEach(x=>{if(x.split('|')[0]!==keyOf(v))delete S.rrd[x];});
     if(e&&(e.loading||e.error||(e.at&&Date.now()-e.at<60000)))return;
     fetchInto(S.rrd,k,`${P}/vm/rrd?${qs(v)}&timeframe=${encodeURIComponent(range)}`,d=>Array.isArray(d.points)?d.points:[]);
 }
@@ -858,11 +870,13 @@ function osText(v,d){
 }
 function osFamily(v,d){return(d&&d.os_family)||v.os_family||'';}
 function connectOf(v,d,ip){
-    if(!ip.v4.length)return null;
-    if(osFamily(v,d)==='windows')return{label:'Connect with Remote Desktop',cmd:'mstsc /v:'+ip.v4[0],port:3389};
+    const a=ip.v4[0]||ip.v6[0];
+    if(!a)return null;
+    if(osFamily(v,d)==='windows')return{label:'Connect with Remote Desktop',cmd:'mstsc /v:'+(ip.v4[0]?a:'['+a+']'),port:3389};
     const user=d&&typeof d.ciuser==='string'&&/^[a-z_][a-z0-9_.-]{0,31}$/i.test(d.ciuser)?d.ciuser:'';
-    return{label:'Connect with SSH',cmd:'ssh '+(user?user+'@':'')+ip.v4[0],port:22,user};
+    return{label:'Connect with SSH',cmd:'ssh '+(user?user+'@':'')+a,port:22,user};
 }
+const firstIp=(ip)=>ip.v4[0]||ip.v6[0]||'';
 const isoName = (volid) => { const s=String(volid||''); return s.slice(Math.max(s.lastIndexOf('/'),s.indexOf(':'))+1)||s; };
 
 // filter helpers
@@ -882,13 +896,10 @@ function getFilteredVMs(){
 }
 
 function quotaInfo(){
-    let q=S.quota,u=S.usage;
-    if(!q){
-        // older plugin: the create dialogs carry the same numbers
-        const o=[S.vmOpts,S.ctOpts].find(x=>x&&x.quota&&typeof x.quota==='object');
-        if(!o)return null;
-        q=o.quota;u=o.usage;
-    }
+    // the list leaves it out without a quota, or while it cannot be counted whole: then
+    // nothing is shown, not the numbers the create dialogs read at sign-in
+    const q=S.quota;let u=S.usage;
+    if(!q)return null;
     u=u||{};
     const out={q:{vms:safeNum(q.vms||q.max_vms),cores:safeNum(q.cores||q.max_cores),memory_gb:safeNum(q.memory_gb||q.max_memory_gb),disk_gb:safeNum(q.disk_gb||q.max_disk_gb)},
                u:{vms:safeNum(u.vms||u.used_vms),cores:safeNum(u.cores||u.used_cores),memory_gb:safeNum(u.memory_gb||u.used_memory_gb),disk_gb:safeNum(u.disk_gb||u.used_disk_gb)}};
@@ -1151,7 +1162,7 @@ function renderRow(v){
     const k=keyOf(v), on=v.status==='running', sel=k===S.sel;
     const jCid = jsArg(v.cluster_id);
     const os=v.os_label?String(v.os_label).slice(0,60):'';
-    const ip=S.cfg.show_ip_addresses?ipsOf(v,(S.details[k]||{}).data).v4[0]:'';
+    const ip=S.cfg.show_ip_addresses?firstIp(ipsOf(v,(S.details[k]||{}).data)):'';
     return`<div class="vm-row${sel?' is-sel':''}" role="listitem">
         <button class="vm-pick" data-fk="${esc('sel:'+k)}" aria-current="${sel?'true':'false'}" onclick="pSel(${jCid},${v.vmid})">
             <span class="dot ${on?'on':'off'}" aria-hidden="true"></span>
@@ -1196,7 +1207,7 @@ function renderCard(v){
     const meta=[];
     if(v.os_label)meta.push(String(v.os_label).slice(0,40));
     if(v.maxdisk)meta.push(fmtSize(v.maxdisk));
-    const ip=S.cfg.show_ip_addresses?ipsOf(v,(S.details[k]||{}).data).v4[0]:'';
+    const ip=S.cfg.show_ip_addresses?firstIp(ipsOf(v,(S.details[k]||{}).data)):'';
     const open=S.cardMenu===k;
     return`<div class="vm-card" role="listitem">
         <div class="c-top">
@@ -1414,7 +1425,7 @@ function renderDisksTab(v,de){
     if(S.cfg.allow_iso_mount&&v.type==='qemu'){
         const e=S.isos.all||{}, jCid=jsArg(v.cluster_id);
         const cd=d?(d.cdrom?isoName(d.cdrom):''):null;
-        h+=`<section class="panel box"><div class="box-h"><h2>ISO in the CD drive</h2>${cd?`<button class="btn btn-sm" onclick="pUnmountIso(${jCid},${v.vmid})">Eject</button>`:''}</div>
+        h+=`<section class="panel box"><div class="box-h"><h2>ISO in the CD drive</h2>${cd&&d.cdrom_drive?`<button class="btn btn-sm" onclick="pUnmountIso(${jCid},${v.vmid},${jsArg(d.cdrom_drive)})">Eject</button>`:''}</div>
             <div class="item item-lg">${IC.disc}<span class="grow ${cd?'mono':'note'}">${cd===null?'Loading...':(cd?esc(cd):'The drive is empty.')}</span></div>`;
         if(e.error)h+=failLine(e.error,'isos');
         else if(!e.data)h+=skelItem();
@@ -1427,7 +1438,7 @@ function renderDisksTab(v,de){
 
 function renderDeleteTab(v){
     return`<section class="panel box box-danger"><h2>Delete this server</h2>
-        <p class="note">The server, its disks and its backups are gone for good. Type <b>${esc(v.name)}</b> to confirm.</p>
+        <p class="note">The server, its disks and its snapshots are gone for good. Backups made of it are not deleted. Type <b>${esc(v.name)}</b> to confirm.</p>
         <div class="del-row"><input id="dcn" class="input mono" autocomplete="off" aria-label="Type the server's name to confirm" data-name="${esc(v.name)}" placeholder="${esc(v.name)}" oninput="document.getElementById('dbtn').disabled=(this.value.trim()!==this.dataset.name)">
         <button id="dbtn" class="btn btn-danger" disabled onclick="submitDestroy()">Delete for good</button></div>
     </section>`;
@@ -1514,7 +1525,7 @@ function renderGraphs(v){
         const last=(vals)=>{const i=lastIdx(vals);return i<0?null:vals[i];};
         const cpu=pts.map(p=>{const x=num(p.cpu);return x==null?null:Math.min(x,1)*100;});
         const mem=pts.map(p=>num(p.mem));
-        const memMax=last(pts.map(p=>num(p.maxmem)))||0;
+        const memMax=Math.max(0,...pts.map(p=>num(p.maxmem)||0),...mem.map(x=>x||0));
         const dr=pts.map(p=>num(p.diskread)), dw=pts.map(p=>num(p.diskwrite));
         const ni=pts.map(p=>{const x=num(p.netin);return x==null?null:x*8;}), no=pts.map(p=>{const x=num(p.netout);return x==null?null:x*8;});
         const sum=(a,b)=>{const x=last(a),y=last(b);return x==null&&y==null?null:(x||0)+(y||0);};
@@ -1748,7 +1759,7 @@ function renderDestroyModal(){
     return`<div class="modal-bg" onclick="closeModal()">
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mt" style="max-width:28rem" onclick="event.stopPropagation()">
         ${modalHead('Delete '+m.name,true)}
-        <p class="note">This permanently deletes the ${what} <b>${esc(m.name)}</b> (ID ${esc(''+m.vmid)}) and purges its disks and backups. <b>This cannot be undone.</b></p>
+        <p class="note">This permanently deletes the ${what} <b>${esc(m.name)}</b> (ID ${esc(''+m.vmid)}) with its disks and snapshots. Backups made of it are not deleted. <b>This cannot be undone.</b></p>
         <div class="field"><label for="dcn">Type the exact name <b>${esc(m.name)}</b> to confirm</label>
             <input id="dcn" class="input mono" autocomplete="off" data-name="${esc(m.name)}" placeholder="${esc(m.name)}" oninput="document.getElementById('dbtn').disabled=(this.value.trim()!==this.dataset.name)"></div>
         <button id="dbtn" class="btn btn-danger-fill" disabled onclick="submitDestroy()">Delete permanently</button>
@@ -1782,13 +1793,13 @@ function renderIsoModal(){
     const vm=m.vm;
     const isos=m.isos||[];
     const jCid=jsArg(vm.cluster_id);
-    const de=S.details[keyOf(vm)], cd=de&&de.data&&de.data.cdrom;
+    const de=S.details[keyOf(vm)], cd=de&&de.data&&de.data.cdrom, cdd=de&&de.data&&de.data.cdrom_drive;
     return`<div class="modal-bg" onclick="closeModal()">
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mt" style="max-width:32rem" onclick="event.stopPropagation()">
         ${modalHead('Mount ISO - '+vm.name)}
         ${cd?`<p class="note">In the CD drive now: <span class="mono">${esc(isoName(cd))}</span></p>`:''}
         ${isos.length===0?`<div class="empty"><p>No ISOs available</p><p class="note">Ask your administrator to configure allowed ISOs</p></div>`:`<div class="scroll-list">${renderIsoList(vm,isos)}</div>`}
-        <button class="btn" onclick="pUnmountIso(${jCid},${vm.vmid})">Eject / Unmount CD-ROM</button>
+        ${cdd?`<button class="btn" onclick="pUnmountIso(${jCid},${vm.vmid},${jsArg(cdd)})">Eject / Unmount CD-ROM</button>`:''}
     </div></div>`;
 }
 
@@ -1956,12 +1967,20 @@ async function initVNC(container){
     }catch(e){const p=document.createElement('p');p.style.cssText='color:#F2A3A3;padding:20px';p.textContent=e.message;container.replaceChildren(p);if(overlay)overlay.style.display='none';}
 }
 
-function pushView(){try{history.pushState({portal:1},'');}catch(e){}}
-window.addEventListener('popstate',()=>{
-    if(S.view==='server')S.view='list';
-    else if(S.phoneDetail)S.phoneDetail=false;
-    else return;
-    render();window.scrollTo(0,0);
+// every history entry keeps the view it stands for, so Forward finds the server page again
+const viewState=()=>({portal:1,view:S.view,sel:S.sel,tab:S.tab,pd:S.phoneDetail?1:0});
+function pushView(){try{history.pushState(viewState(),'');}catch(e){}}
+try{if(!(history.state&&history.state.portal))history.replaceState({portal:1,view:'list',sel:null,tab:'overview',pd:0},'');}catch(e){}
+window.addEventListener('popstate',(ev)=>{
+    const st=ev.state&&ev.state.portal?ev.state:{view:'list',pd:0};
+    const was=[S.view,S.sel,S.tab,S.phoneDetail].join('|');
+    S.view=st.view==='server'?'server':'list';
+    if(st.sel)S.sel=st.sel;
+    if(st.tab)S.tab=st.tab;
+    S.phoneDetail=!!st.pd;
+    if(S.view==='server'&&!curVm())S.view='list';
+    if([S.view,S.sel,S.tab,S.phoneDetail].join('|')===was)return;
+    S.cardMenu=null;render();window.scrollTo(0,0);
 });
 
 // global handlers for onclick attrs
@@ -1978,8 +1997,8 @@ window.pMountIso=async function(c,v,iso){
     if(r&&r.ok){const d=await r.json();if(d.success){toast('ISO mounted','success');const vm=findVm(c,v);if(vm)delete S.details[keyOf(vm)];if(S.modal&&S.modal.type==='isos')S.modal=null;render();}else toast(d.error||'Mount failed','error');}
     else if(r){const d=await r.json().catch(()=>({}));toast(d.error||'Mount failed','error');}
 };
-window.pUnmountIso=async function(c,v){
-    const r=await api(`${P}/vm/iso-unmount`,{method:'POST',body:{cluster_id:c,vmid:v}});
+window.pUnmountIso=async function(c,v,drive){
+    const r=await api(`${P}/vm/iso-unmount`,{method:'POST',body:drive?{cluster_id:c,vmid:v,drive}:{cluster_id:c,vmid:v}});
     if(r&&r.ok){const d=await r.json();if(d.success){toast('ISO unmounted','success');const vm=findVm(c,v);if(vm)delete S.details[keyOf(vm)];if(S.modal&&S.modal.type==='isos')S.modal=null;render();}else toast(d.error||'Failed','error');}
     else if(r){const d=await r.json().catch(()=>({}));toast(d.error||'Failed','error');}
 };
@@ -2036,7 +2055,8 @@ window.pOpenServer=function(c,v){
     pushView();render();window.scrollTo(0,0);
 };
 window.pBack=function(){
-    if(history.state&&history.state.portal){history.back();return;}
+    const st=history.state;
+    if(st&&st.portal&&(st.view==='server'||st.pd)){history.back();return;}
     if(S.view==='server')S.view='list';else S.phoneDetail=false;
     render();window.scrollTo(0,0);
 };
@@ -2084,6 +2104,19 @@ document.addEventListener('click',(e)=>{
     if(S.menu&&(!t.closest('.acct')||t.closest('.menu-item'))){S.menu=false;changed=true;}
     if(S.cardMenu&&(!t.closest('.c-more-wrap')||t.closest('.menu-item'))){S.cardMenu=null;changed=true;}
     if(changed&&S.screen==='dashboard')render();
+});
+// MK Dec 2026 - Tab stays inside an open dialog: the page behind it is not reachable
+document.addEventListener('keydown',(e)=>{
+    if(e.key!=='Tab')return;
+    const dlg=[...document.querySelectorAll('[aria-modal="true"]')].pop();
+    // the console hands its keys to the guest
+    if(!dlg||dlg.classList.contains('console'))return;
+    const f=[...dlg.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]):not([type=hidden]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])')].filter(x=>x.offsetParent!==null||x===document.activeElement);
+    if(!f.length){e.preventDefault();return;}
+    const first=f[0],lastEl=f[f.length-1];
+    if(!dlg.contains(document.activeElement)){e.preventDefault();first.focus();}
+    else if(e.shiftKey&&document.activeElement===first){e.preventDefault();lastEl.focus();}
+    else if(!e.shiftKey&&document.activeElement===lastEl){e.preventDefault();first.focus();}
 });
 document.addEventListener('keydown',(e)=>{
     if(e.key!=='Escape')return;

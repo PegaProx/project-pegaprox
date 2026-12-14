@@ -74,6 +74,8 @@ def estate(api, seed, monkeypatch):
         seed.vm_acl('c1', vmid, ['cust'])
     monkeypatch.setattr(portal, '_load_config', lambda: {'show_ip_addresses': False, 'show_resource_usage': True})
     monkeypatch.setattr(portal, '_os_seen', {})
+    monkeypatch.setattr(portal, '_os_gen', {})
+    monkeypatch.setattr(portal, '_quota_shown', {})
     monkeypatch.setattr(rbac, '_quota_holds', {})
     return made
 
@@ -202,6 +204,63 @@ def test_a_guest_the_portal_made_or_deleted_leaves_no_os_behind(monkeypatch):
     assert portal._os_known('c1', 100, 'qemu', 2.0, 'same') == (False, None)
 
 
+def test_a_guest_listed_for_an_action_only_gives_no_os(api, estate, seed):
+    # MK Dec 2026 - an ACL row with vm.start and no vm.view: the guest is in the list for
+    # the button, its config is not read for this caller
+    seed.vm_acl('c1', 101, ['cust'], inherit_role=False, permissions=['vm.start'])
+    out = _list(api)
+
+    by_id = {v['vmid']: v for v in out['vms']}
+    assert 101 in by_id and 'os_label' not in by_id[101] and 'os_family' not in by_id[101]
+    assert '101' not in _config_reads(estate['c1'])
+    assert by_id[100]['os_label'] == 'Windows 10 / Server 2016-2019'
+
+
+def test_a_read_past_the_deadline_lets_the_next_list_move_on(api, estate, monkeypatch):
+    from pegaprox.utils import concurrent
+    real = concurrent.run_per_node
+    calls = []
+
+    def slow_first(jobs, **kw):
+        calls.append(sorted(jobs))
+        # the first guest's read never comes back in time
+        return {k: v for k, v in real(jobs, **kw).items() if not k.endswith('/100')}
+    monkeypatch.setattr(concurrent, 'run_per_node', slow_first)
+    monkeypatch.setattr(portal, '_OS_READS_AT_ONCE', 1)
+
+    _list(api)
+    _list(api)
+
+    # the second list read the next guest, not 100 again
+    assert calls[0] == ['c1/100'] and calls[1] == ['c1/101'], calls
+
+
+def test_a_read_that_started_before_a_delete_puts_nothing_back(api, estate, monkeypatch):
+    from pegaprox.utils import concurrent
+    real = concurrent.run_per_node
+
+    def forgotten_meanwhile(jobs, **kw):
+        got = real(jobs, **kw)
+        portal._os_forget('c1', 100)   # the portal deleted 100 while the read ran
+        return got
+    monkeypatch.setattr(concurrent, 'run_per_node', forgotten_meanwhile)
+
+    _list(api)
+
+    assert ('c1', 100) not in portal._os_seen
+    assert ('c1', 101) in portal._os_seen
+
+
+def test_a_vmid_given_to_a_guest_of_the_same_name_and_other_size_is_read_again(api, estate):
+    _list(api)
+    rows = [dict(r) for r in ROWS]
+    rows[0]['maxdisk'] = 80 * 1024 ** 3
+    estate['c1'].get_vm_resources.return_value = rows
+    _list(api)
+
+    assert _config_reads(estate['c1']).count('100') == 2
+
+
 def test_a_broken_os_read_does_not_cost_the_list(api, estate, monkeypatch):
     def boom(*a, **kw):
         raise RuntimeError('broken')
@@ -222,6 +281,24 @@ def test_a_tenant_with_a_quota_sees_it_and_its_usage(api, estate, seed):
     # counted the way the create form counts it
     q = rbac.check_tenant_quota('t_cust', add_vms=0)
     assert out['usage'] == {k: q['usage'][k] for k in out['usage']}
+
+
+def test_the_list_only_looks_at_the_quota_and_reads_it_once_a_minute(api, estate, seed, monkeypatch):
+    _quota(seed, quota_max_vms=10)
+    asked = []
+    real = rbac.check_tenant_quota
+
+    def check(*a, **kw):
+        asked.append(kw.get('observe'))
+        return real(*a, **kw)
+    monkeypatch.setattr(rbac, 'check_tenant_quota', check)
+
+    first = _list(api)
+    second = _list(api)
+
+    # a display retires no create hold, and two lists in a minute read it once
+    assert asked == [True]
+    assert first['quota'] == second['quota']
 
 
 def test_a_tenant_without_a_quota_sees_none(api, estate):
@@ -293,6 +370,10 @@ def test_the_ownership_callers_read_no_config_and_no_quota(api, estate, seed, mo
     ('https://exa mple.com', ''),
     ('https://example.com/\nx', ''),
     ('https://[::1', ''),
+    ('https://user:secret@example.com/support', ''),
+    ('https://token@example.com/', ''),
+    ('https://example.com:abc/', ''),
+    ('https://example.com:8443/help', 'https://example.com:8443/help'),
     ('', ''),
     (None, ''),
     (42, ''),

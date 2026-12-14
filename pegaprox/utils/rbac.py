@@ -699,7 +699,7 @@ def filter_clusters_for_user(clusters: dict, user: dict) -> dict:
 
 
 def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk_gb=0, force=False,
-                       counted=None):
+                       counted=None, observe=False):
     """#502 — sum a tenant's current resource usage across its clusters and decide
     whether adding (add_cores, add_mem_gb, add_vms, add_disk_gb) would exceed its quota.
     Returns {'ok', 'enforce', 'violations', 'usage', 'quota'}. FAIL-OPEN: any error
@@ -714,7 +714,11 @@ def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk
     (the boot disk of a VM, the rootfs of a container), and what an earlier check let
     through that the cluster does not show yet is counted on top (the holds below, under
     'pending' in the answer). counted: a dict to fill with {cluster: {vmid: footprint}} of
-    the clusters that were read."""
+    the clusters that were read.
+
+    MK Dec 2026 - observe=True for a display: the holds are counted as they stand and none
+    is retired. Only a check that places holds under quota_tenant_lock may retire them,
+    else a display that sampled the cluster before a hold was placed could end it early."""
     try:
         global tenants_db
         # NS #502 — always refresh: the cached global goes stale after a quota edit,
@@ -763,7 +767,7 @@ def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk
                         pass
             if rows is not None:
                 seen[cid] = rows
-        pending = _pending_usage(tenant_id, seen)
+        pending = _pending_usage(tenant_id, seen, retire=not observe)
         used_vms += pending['vms']
         used_cores += pending['cores']
         used_mem += pending['memory_gb']
@@ -925,6 +929,11 @@ def _read_disk_allocations(mgr):
     from pegaprox.utils.concurrent import run_per_node
     got = run_per_node({f'{n}/{s}': (lambda _k, n=n, s=s: _content(n, s)) for n, s in lists},
                        max_concurrent=8, timeout=60)
+    # MK Dec 2026 - a storage whose list did not answer counted as empty, and the smaller sum
+    # was kept for the whole TTL: without every list the read did not answer, and the last
+    # whole one stands (guest_disk_allocations)
+    if len(got) < len(lists) or any(got.get(f'{n}/{s}') is None for n, s in lists):
+        return None
     vols = {}
     for where, items in got.items():
         for v in (items or []):
@@ -1168,20 +1177,22 @@ def quota_release_key(key):
             _quota_holds.pop(tok, None)
 
 
-def _pending_usage(tenant_id, seen):
+def _pending_usage(tenant_id, seen, retire=True):
     """What the tenant's holds add to what check_tenant_quota read. seen: {cluster: {vmid:
-    footprint}} of the clusters it read; a cluster it could not read keeps its holds."""
+    footprint}} of the clusters it read; a cluster it could not read keeps its holds.
+    retire=False: a hold that is done is left out of the sum but stays."""
     tot = {d: 0.0 for d in _HOLD_DIMS}
     now = time.time()
+    drop = _quota_holds.pop if retire else (lambda *a: None)
     for tok, h in list(_quota_holds.items()):
         if h['tenant'] != tenant_id:
             continue
         if h['until'] < now:
-            _quota_holds.pop(tok, None)
+            drop(tok, None)
             continue
         try:
             if h['alive'] is not None and not h['alive']():
-                _quota_holds.pop(tok, None)
+                drop(tok, None)
                 continue
         except Exception:
             pass
@@ -1191,7 +1202,7 @@ def _pending_usage(tenant_id, seen):
             if h['grow']:
                 fp = rows.get(next(iter(h['vmids'])))
                 if fp is None:
-                    _quota_holds.pop(tok, None)          # the guest went
+                    drop(tok, None)          # the guest went
                     continue
                 # what of the growth the guest does not show yet
                 add = {d: max(0.0, h['base'][d] + h['adds'][d] - _num(fp.get(d)))
@@ -1202,7 +1213,7 @@ def _pending_usage(tenant_id, seen):
                 share = len(left) / float(h['total'] or 1)
                 add = {d: h['adds'][d] * share for d in _HOLD_DIMS}
             if not any(add.values()):
-                _quota_holds.pop(tok, None)
+                drop(tok, None)
                 continue
         for d in _HOLD_DIMS:
             tot[d] += add[d]

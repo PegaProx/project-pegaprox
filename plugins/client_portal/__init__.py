@@ -22,7 +22,7 @@ from flask import request, jsonify, send_file
 from pegaprox.api.plugins import register_plugin_route
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.rbac import (load_vm_acls, user_can_access_vm, get_user_permissions,
-                                 get_user_pool_vmids, acl_grants_user, has_permission)
+                                 get_user_pool_vmids, acl_grants_user, has_permission, user_vm_access)
 from pegaprox.utils.auth import load_users
 
 
@@ -132,8 +132,11 @@ def _web_link(value):
     if any(c.isspace() or c in '"\'<>\\`' or unicodedata.category(c)[0] == 'C' for c in value):
         return ''
     try:
-        if not urlparse(value).hostname:
+        parts = urlparse(value)
+        # a user and password in it would go to every customer
+        if not parts.hostname or parts.username is not None or parts.password is not None:
             return ''
+        parts.port   # raises on a port that is no number
     except ValueError:
         return ''
     return value
@@ -169,6 +172,7 @@ def _get_my_vms(extras=False):
     for cluster_id, mgr in cluster_managers.items():
         if not mgr.is_connected:
             continue
+        viewable = None
 
         cluster_acls = all_acls.get(cluster_id, {})
         # find VMIDs where this user has access
@@ -251,7 +255,12 @@ def _get_my_vms(extras=False):
                     pass
 
             result.append(vm_info)
-            listed.append((cluster_id, mgr, vm, vm_info))
+            # MK Dec 2026 - an ACL row may grant an action without vm.view: such a guest is
+            # listed for that action, but its config (the OS) is not read for the caller
+            if viewable is None:
+                viewable = user_vm_access(user, cluster_id, 'vm.view')
+            if viewable(vmid, vm.get('type')):
+                listed.append((cluster_id, mgr, vm, vm_info))
 
     out = {'vms': result, 'user': username}
     if not extras:
@@ -315,8 +324,20 @@ def _os_of(vm_type, ostype):
 _OS_TTL = 300
 _OS_KEPT = 10000
 _OS_READS_AT_ONCE = 64
-_os_seen = {}     # (cluster_id, vmid) -> (monotonic time, guest type, ostype or None, name)
+_os_seen = {}     # (cluster_id, vmid) -> (monotonic time, guest type, ostype or None, signature)
+# MK Dec 2026 - a read that started before the guest was made, deleted or read afresh by
+# the details must not put back what it saw: each of those moves the key's generation on
+_os_gen = {}
+# a config read that ran past the deadline is tried again after a minute, so the next list
+# moves on to the guests after it
+_OS_RETRY = 60
 _os_seen_guard = threading.Lock()
+
+
+def _os_sig(row):
+    """What tells a guest from the next one on its VMID without reading its config: the
+    name and the sizes of the resource row"""
+    return '|'.join(str(row.get(k) or '') for k in ('name', 'maxcpu', 'maxmem', 'maxdisk'))
 
 
 def _os_known(cluster_id, vmid, vm_type, now, name=''):
@@ -334,12 +355,27 @@ def _os_forget(cluster_id, vmid):
     """The portal deleted or made the guest `vmid`: whatever was read for the id is gone"""
     with _os_seen_guard:
         _os_seen.pop((cluster_id, vmid), None)
+        _os_gen[(cluster_id, vmid)] = _os_gen.get((cluster_id, vmid), 0) + 1
 
 
-def _os_remember(cluster_id, vmid, vm_type, ostype, now=None, name=''):
+def _os_generation(cluster_id, vmid):
+    with _os_seen_guard:
+        return _os_gen.get((cluster_id, vmid), 0)
+
+
+def _os_remember(cluster_id, vmid, vm_type, ostype, now=None, name='', gen=None):
+    """Keep what was read. gen: the generation the read started at, and nothing is kept
+    when the key moved on since; None for a read that is the newest by itself (details)."""
     now = time.monotonic() if now is None else now
     with _os_seen_guard:
-        _os_seen.pop((cluster_id, vmid), None)
+        key = (cluster_id, vmid)
+        if gen is not None and _os_gen.get(key, 0) != gen:
+            return
+        if gen is None:
+            _os_gen[key] = _os_gen.get(key, 0) + 1
+        if len(_os_gen) > 2 * _OS_KEPT:
+            _os_gen.clear()   # only ever compared for equality: a reset costs one read at most
+        _os_seen.pop(key, None)
         if len(_os_seen) >= _OS_KEPT:
             for key in [k for k, v in _os_seen.items() if now - v[0] >= _OS_TTL]:
                 del _os_seen[key]
@@ -356,12 +392,13 @@ def _add_os_labels(listed):
     known, todo = {}, {}
     for cluster_id, mgr, row, info in listed:
         key = (cluster_id, info['vmid'])
-        hit, ostype = _os_known(cluster_id, info['vmid'], info['type'], now, str(row.get('name') or ''))
+        hit, ostype = _os_known(cluster_id, info['vmid'], info['type'], now, _os_sig(row))
         if hit:
             known[key] = ostype
         elif len(todo) < _OS_READS_AT_ONCE and info['type'] in ('qemu', 'lxc') \
                 and _NODE.fullmatch(str(row.get('node') or '')):
-            todo[f'{cluster_id}/{info["vmid"]}'] = (key, mgr, row['node'], info['type'], str(row.get('name') or ''))
+            todo[f'{cluster_id}/{info["vmid"]}'] = (key, mgr, row['node'], info['type'], _os_sig(row),
+                                                    _os_generation(cluster_id, info['vmid']))
     if todo:
         from pegaprox.utils.concurrent import run_per_node
 
@@ -370,13 +407,16 @@ def _add_os_labels(listed):
             # a tuple, so a read that never ran (None) is told apart from an unread config
             return ('read', raw.get('ostype') if raw is not None else None)
         got = run_per_node({name: (lambda _n, m=mgr, n=node, t=vt, v=key[1]: read(m, n, t, v))
-                            for name, (key, mgr, node, vt, _gn) in todo.items()},
+                            for name, (key, mgr, node, vt, _sig, _gen) in todo.items()},
                            max_concurrent=8, timeout=10, whole=True)
-        for name, (key, mgr, node, vt, gname) in todo.items():
+        for name, (key, mgr, node, vt, sig, gen) in todo.items():
             res = got.get(name)
             if res is None:
-                continue   # cut off by the deadline: asked again by the next list
-            _os_remember(key[0], key[1], vt, res[1], now, name=gname)
+                # cut off by the deadline: tried again in a minute, the next lists go on
+                # with the guests after it
+                _os_remember(key[0], key[1], vt, None, now - _OS_TTL + _OS_RETRY, name=sig, gen=gen)
+                continue
+            _os_remember(key[0], key[1], vt, res[1], now, name=sig, gen=gen)
             known[key] = _clean_ostype(res[1])
     for cluster_id, mgr, row, info in listed:
         family, label = _os_of(info['type'], known.get((cluster_id, info['vmid'])))
@@ -387,6 +427,13 @@ def _add_os_labels(listed):
 _QUOTA_SHOWN = ('vms', 'cores', 'memory_gb', 'disk_gb')
 
 
+# MK Dec 2026 - the list reloads every 30 s per open portal: what it shows of the quota is
+# read once a minute per tenant, and only looked at - the reconciliation of the create
+# holds stays with the checks that place them (check_tenant_quota observe=True)
+_QUOTA_SHOWN_FOR = 60
+_quota_shown = {}     # tenant -> (monotonic time, answer)
+
+
 def _quota_and_usage(user):
     """The quota of the caller's tenant and its usage, from check_tenant_quota as the create
     forms read them: (quota, usage), or None for a tenant without a quota. None as well when
@@ -395,8 +442,20 @@ def _quota_and_usage(user):
     than the tenant uses."""
     from pegaprox.utils import rbac
     tenant_id = rbac.quota_tenant(user)
+    now = time.monotonic()
+    hit = _quota_shown.get(tenant_id)
+    if hit and now - hit[0] < _QUOTA_SHOWN_FOR:
+        return hit[1]
+    got = _quota_read(rbac, tenant_id)
+    if len(_quota_shown) > 1000:
+        _quota_shown.clear()
+    _quota_shown[tenant_id] = (now, got)
+    return got
+
+
+def _quota_read(rbac, tenant_id):
     counted = {}
-    q = rbac.check_tenant_quota(tenant_id, add_vms=0, counted=counted)
+    q = rbac.check_tenant_quota(tenant_id, add_vms=0, counted=counted, observe=True)
     quota = q.get('quota') or {}
     if not any((quota.get(k) or 0) > 0 for k in _QUOTA_SHOWN):
         return None
@@ -548,8 +607,8 @@ _ANY_CDROM = re.compile(r'(?:ide|sata|scsi)\d+')
 
 
 def _iso_of(raw):
-    """The ISO in the VM's CD-ROM drive, ide2 (where the portal mounts one) first; None for an
-    empty drive, the node's own drive and a path of the node."""
+    """(ISO, drive) of the VM's CD-ROM drive, ide2 (where the portal mounts one) first; (None,
+    None) for an empty drive, the node's own drive and a path of the node."""
     from pegaprox.api.blueprints import _volume
     keys = sorted((k for k in raw if isinstance(k, str) and _ANY_CDROM.fullmatch(k)), key=lambda k: k != 'ide2')
     for key in keys:
@@ -557,8 +616,8 @@ def _iso_of(raw):
         if isinstance(line, str) and 'media=cdrom' in line.split(',')[1:]:
             vol = _volume(line)
             if _ISO_VOLID.fullmatch(vol) and not any(unicodedata.category(c)[0] == 'C' for c in vol):
-                return vol
-    return None
+                return vol, key
+    return None, None
 
 
 def _agent_on(raw):
@@ -603,7 +662,8 @@ def _guest_addresses(mgr, node, vm_type, vmid):
     for iface in ifaces if isinstance(ifaces, list) else []:
         if not isinstance(iface, dict) or iface.get('name') == 'lo':
             continue
-        for addr in iface.get('ip-addresses') or []:
+        addrs = iface.get('ip-addresses')
+        for addr in addrs if isinstance(addrs, list) else []:
             if isinstance(addr, dict):
                 _shown_address(addr.get('ip-address', ''), v4, v6)
         if vm_type == 'lxc':
@@ -645,7 +705,7 @@ def _vm_details():
     cluster_id = request.args.get('cluster_id')
     ostype = _clean_ostype(raw.get('ostype'))
     # the list reads the same key: what is read here is fresh, so it goes there too
-    _os_remember(cluster_id, vmid, vm_type, ostype, name=str(row.get('name') or ''))
+    _os_remember(cluster_id, vmid, vm_type, ostype, name=_os_sig(row))
 
     out = {'vmid': vmid, 'type': vm_type, 'ostype': ostype}
     family, label = _os_of(vm_type, ostype)
@@ -664,7 +724,9 @@ def _vm_details():
         out['memory_mb'] = _num_or(row.get('maxmem')) // (1024 * 1024)
     out['disks'] = _disks_of(raw, vm_type)
     if vm_type == 'qemu':
-        out['cdrom'] = _iso_of(raw)
+        out['cdrom'], drive = _iso_of(raw)
+        # the drive the eject goes to; a SCSI one the portal does not write
+        out['cdrom_drive'] = drive if drive and _CDROM_DRIVE.match(drive) else None
         ciuser = _plain_text(raw.get('ciuser'), 64)
         if ciuser:
             out['ciuser'] = ciuser
@@ -692,7 +754,7 @@ def _rrd_number(value, digits):
         return None
     try:
         n = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return round(n, digits) if math.isfinite(n) else None
 
@@ -1201,6 +1263,9 @@ def _mount_iso():
         if vm_type != 'qemu':
             return {'error': 'ISO mount only supported for QEMU VMs'}, 400
 
+        refused = _cdrom_slot_refused(mgr, node, int(vmid), drive, empty_ok=True)
+        if refused:
+            return refused
         url = f"https://{mgr.host}:8006/api2/json/nodes/{node}/qemu/{vmid}/config"
         resp = mgr._api_post(url, data={drive: f'{iso_volid},media=cdrom'})
         if resp.status_code == 200:
@@ -1210,6 +1275,21 @@ def _mount_iso():
         return {'error': f'Mount failed: {resp.text[:200]}'}, 500
     except Exception as e:
         return {'error': str(e)}, 500
+
+
+def _cdrom_slot_refused(mgr, node, vmid, drive, empty_ok):
+    """None when `drive` of the VM is a CD-ROM drive (or free, with empty_ok), else the answer.
+    MK Dec 2026 - the mount and the eject wrote "<iso or none>,media=cdrom" to the slot named
+    without a look at it: on a slot that holds a disk that detached the disk."""
+    raw = _guest_config(mgr, node, 'qemu', vmid)
+    if raw is None:
+        return {'error': 'Cannot read the VM configuration right now - try again shortly'}, 503
+    line = raw.get(drive)
+    if line is None and empty_ok:
+        return None
+    if isinstance(line, str) and 'media=cdrom' in line.split(',')[1:]:
+        return None
+    return {'error': f'{drive} is not a CD-ROM drive of this VM'}, 400
 
 
 def _unmount_iso():
@@ -1248,6 +1328,11 @@ def _unmount_iso():
         if not vm:
             return {'error': 'VM not found'}, 404
         node = vm.get('node')
+        if vm.get('type', 'qemu') != 'qemu':
+            return {'error': 'ISO mount only supported for QEMU VMs'}, 400
+        refused = _cdrom_slot_refused(mgr, node, int(vmid), drive, empty_ok=False)
+        if refused:
+            return refused
         url = f"https://{mgr.host}:8006/api2/json/nodes/{node}/qemu/{vmid}/config"
         resp = mgr._api_post(url, data={drive: 'none,media=cdrom'})
         if resp.status_code == 200:

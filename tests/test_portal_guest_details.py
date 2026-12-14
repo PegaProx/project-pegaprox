@@ -64,9 +64,9 @@ AGENT_IFACES = [
         {'ip-address': '169.254.3.4', 'ip-address-type': 'ipv4', 'prefix': 16}]},
 ]
 # the guest owner writes this: a bidi override, an escape sequence, a line break, and far too long
-OS_NAME = 'Windows Server 2022‮ Datacenter\x1b[31m\n' + 'x' * 200
+OS_NAME = 'Windows Server 2022\u202e Datacenter\x1b[31m\n' + 'x' * 200
 DETAIL_KEYS = {'vmid', 'type', 'ostype', 'os_family', 'os_label', 'os_name', 'cores', 'sockets',
-               'memory_mb', 'disks', 'cdrom', 'ciuser', 'ipv4', 'ipv6'}
+               'memory_mb', 'disks', 'cdrom', 'cdrom_drive', 'ciuser', 'ipv4', 'ipv6'}
 RRD_KEYS = {'t', 'cpu', 'mem', 'maxmem', 'diskread', 'diskwrite', 'netin', 'netout'}
 
 
@@ -175,7 +175,7 @@ def test_the_os_name_the_guest_reports_is_one_plain_line(api, estate):
     name = out['os_name']
     assert isinstance(name, str) and 0 < len(name) <= 80
     assert name.startswith('Windows Server 2022 Datacenter')
-    assert not any(c in name for c in '‮\x1b\n\r'), repr(name)
+    assert not any(c in name for c in '\u202e\x1b\n\r'), repr(name)
 
 
 def test_the_details_of_a_container(api, estate):
@@ -272,6 +272,31 @@ def test_the_arguments_are_checked_before_pve_is_asked(api, estate, handler, que
     assert estate._api_get.call_args_list == []
 
 
+def test_the_drive_the_iso_is_in_comes_along(api, estate):
+    out, status = _call(api, portal._vm_details, cluster_id=CLUSTER, vmid='100')
+
+    assert status == 200 and (out['cdrom'], out['cdrom_drive']) == ('local:iso/virtio-win.iso', 'ide2'), out
+
+
+def test_a_malformed_address_list_costs_nothing_else(api, estate):
+    bad = [{'name': 'eth0', 'ip-addresses': 1},
+           {'name': 'eth1', 'ip-addresses': [{'ip-address': '203.0.113.10'}]}]
+    estate._api_get.side_effect = lambda url, **kw: (_ok(data={'result': bad}) if url.endswith('/network-get-interfaces')
+                                                     else _pve(url, **kw))
+    out, status = _call(api, portal._vm_details, cluster_id=CLUSTER, vmid='100')
+
+    assert status == 200 and out['ipv4'] == ['203.0.113.10'], out
+
+
+def test_a_sample_too_big_for_a_number_is_null(api, estate):
+    huge = [{'time': 1765700000, 'cpu': 10 ** 400, 'mem': 1}, {'time': 10 ** 400, 'cpu': 0.5}]
+    estate._api_get.side_effect = lambda url, **kw: (_ok(data=huge) if url.endswith('/rrddata') else _pve(url, **kw))
+    out, status = _call(api, portal._vm_rrd, cluster_id=CLUSTER, vmid='100', timeframe='hour')
+
+    assert status == 200 and [p['t'] for p in out['points']] == [1765700000], out
+    assert out['points'][0]['cpu'] is None and out['points'][0]['mem'] == 1
+
+
 @pytest.mark.parametrize('handler', [portal._vm_details, portal._vm_rrd], ids=['details', 'rrd'])
 def test_a_customer_cannot_tell_a_cluster_that_exists_from_one_that_does_not(api, estate, handler):
     # MK Dec 2026 - the right is asked before the cluster is looked up, as the power and
@@ -283,7 +308,13 @@ def test_a_customer_cannot_tell_a_cluster_that_exists_from_one_that_does_not(api
 
 
 def test_both_routes_are_registered_and_reach_the_page(api, db, estate, monkeypatch):
+    import sys
     import pegaprox.api.plugins as plugins
+    # load_plugin puts its own module under this name: the one the other tests imported comes back
+    if 'plugins.client_portal' in sys.modules:
+        monkeypatch.setitem(sys.modules, 'plugins.client_portal', sys.modules['plugins.client_portal'])
+    else:
+        monkeypatch.delitem(sys.modules, 'plugins.client_portal', raising=False)
     monkeypatch.setattr(plugins, '_loaded_plugins', dict(plugins._loaded_plugins))
     monkeypatch.setattr(plugins, '_plugin_routes', dict(plugins._plugin_routes))
     ok, err = plugins.load_plugin(api.app, 'client_portal')

@@ -49,7 +49,11 @@ def test_the_switch_reaches_the_page(monkeypatch, cfg, shown):
 @pytest.fixture
 def pve(monkeypatch):
     """A connected cluster c1 with VM 100 on n1; _api_post records what would reach PVE."""
-    mgr = SimpleNamespace(is_connected=True, host='192.0.2.10', config=SimpleNamespace(name='c1'),
+    config = {'ide2': f'{ISO},media=cdrom', 'scsi0': 'local-lvm:vm-100-disk-0,size=8G',
+              'sata1': 'local-lvm:vm-100-disk-1,size=32G'}
+    got = SimpleNamespace(status_code=200, json=lambda: {'data': dict(config)})
+    mgr = SimpleNamespace(is_connected=True, host='192.0.2.10', api_port=8006, config=SimpleNamespace(name='c1'),
+                          _api_get=mock.Mock(return_value=got),
                           get_vm_resources=lambda: [{'vmid': 100, 'node': 'n1', 'type': 'qemu'}],
                           get_node_status=lambda: {'n1': {'status': 'online'}},
                           get_iso_list=lambda node, storage: [{'volid': ISO, 'size': 1}],
@@ -114,3 +118,32 @@ def test_every_cdrom_slot_is_taken(pve, monkeypatch, drive):
     res, status = _call(ROUTES['mount'][0], dict(ROUTES['mount'][1], drive=drive))
     assert status == 200, res
     assert list(pve._api_post.call_args.kwargs['data']) == [drive]
+
+
+# MK Dec 2026 - both wrote "<iso or none>,media=cdrom" into the slot named without a look at
+# it: on a slot that holds a disk that took the disk off the VM
+@pytest.mark.parametrize('route', ['mount', 'unmount'])
+def test_a_slot_that_holds_a_disk_is_left_alone(pve, monkeypatch, route):
+    monkeypatch.setattr(portal, '_load_config', lambda: dict(LISTED, allow_iso_mount=True))
+    handler, body = ROUTES[route]
+    res, status = _call(handler, dict(body, drive='sata1'))
+
+    assert status == 400 and 'not a CD-ROM drive' in res['error'], res
+    assert not pve._api_post.called
+
+
+def test_an_empty_slot_has_nothing_to_eject(pve, monkeypatch):
+    monkeypatch.setattr(portal, '_load_config', lambda: dict(LISTED, allow_iso_mount=True))
+    res, status = _call(ROUTES['unmount'][0], dict(ROUTES['unmount'][1], drive='sata3'))
+
+    assert status == 400 and not pve._api_post.called, res
+
+
+@pytest.mark.parametrize('route', ['mount', 'unmount'])
+def test_nothing_is_written_while_the_config_cannot_be_read(pve, monkeypatch, route):
+    monkeypatch.setattr(portal, '_load_config', lambda: dict(LISTED, allow_iso_mount=True))
+    pve._api_get.return_value = SimpleNamespace(status_code=500, json=lambda: {})
+    handler, body = ROUTES[route]
+    res, status = _call(handler, body)
+
+    assert status == 503 and not pve._api_post.called, res
