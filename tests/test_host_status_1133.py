@@ -375,13 +375,15 @@ def test_a_helper_gives_its_name_back_before_it_wakes_the_sampler(host, monkeypa
         # the three that answered at once woke the sampler while the first was still out
         assert len(out_when_set) == 3 and all('config' in out for out in out_when_set), out_when_set
         gates[0].set()
-        _wait_until(lambda: not mod._sizes_out)
+        # waited for is the wake-up itself, not the empty set: a helper paused between giving
+        # its name back and waking the sampler would leave the fourth record out for a moment
+        _wait_until(lambda: len(out_when_set) == 4)
         # the one that was out: its name went before the sampler heard of it
-        assert len(out_when_set) == 4 and out_when_set[3] == [], out_when_set
+        assert out_when_set[3] == [], out_when_set
         assert capfd.readouterr().err.count('a mount that hangs') == 1
     finally:
         gates[0].set()
-        _wait_until(lambda: not mod._sizes_out)
+        _wait_until(lambda: len(out_when_set) >= 4 and not mod._sizes_out)
 
 
 def test_the_size_reads_share_one_time_of_waiting(host, monkeypatch, capfd):
@@ -397,11 +399,12 @@ def test_the_size_reads_share_one_time_of_waiting(host, monkeypatch, capfd):
     monkeypatch.setattr(mod, '_sizes_out', set())
     # when a helper answers, in seconds from the sample; one that is not named never does
     answered = {'config': 0.25, 'logs': 0, 'db_bytes': 0}
-    names, asked = iter(READS), []
+    names, asked, made = iter(READS), [], []    # made: the real event of every helper
     real_event = mod._Event
 
     def seen():
         name, event = next(names), real_event()
+        made.append(event)
 
         def wait(seconds, event=event, when=answered.get(name)):
             asked.append(seconds)
@@ -413,16 +416,22 @@ def test_the_size_reads_share_one_time_of_waiting(host, monkeypatch, capfd):
         return types.SimpleNamespace(wait=wait, set=event.set)
     monkeypatch.setattr(mod, '_Event', seen)
     capfd.readouterr()
-    sample, _ = mod.read()
-    assert asked == pytest.approx([0.3, 0.05, 0.0, 0.0]), \
-        'the first read is given the whole time and each one behind it what is left of it'
-    assert [name for name, _, _ in mod._SIZE_READS] == list(READS)
-    assert host.clock[0] == pytest.approx(T0 + 0.3), 'the waits took more than one SIZES_WAIT'
-    assert (sample['disk_total_config'], sample['disk_free_config']) == (1000, 400)
-    assert (sample['disk_free_logs'], sample['db_bytes']) == (600, 140)
-    assert (sample['disk_total_database'], sample['disk_free_database']) == (None, None)
-    said = capfd.readouterr().err
-    assert said.count('a mount that hangs') == 1 and 'the database file system' in said, said
+    try:
+        sample, _ = mod.read()
+        assert asked == pytest.approx([0.3, 0.05, 0.0, 0.0]), \
+            'the first read is given the whole time and each one behind it what is left of it'
+        assert [name for name, _, _ in mod._SIZE_READS] == list(READS)
+        assert host.clock[0] == pytest.approx(T0 + 0.3), 'the waits took more than one SIZES_WAIT'
+        assert (sample['disk_total_config'], sample['disk_free_config']) == (1000, 400)
+        assert (sample['disk_free_logs'], sample['db_bytes']) == (600, 140)
+        assert (sample['disk_total_database'], sample['disk_free_database']) == (None, None)
+        said = capfd.readouterr().err
+        assert said.count('a mount that hangs') == 1 and 'the database file system' in said, said
+    finally:
+        # the database is said to run out of time, on the clock of the test; its helper is out
+        # all the same, and is waited for here so that it is home before the patches go off
+        for event in made:
+            event.wait(5)
 
 
 def test_a_size_helper_that_cannot_be_had_costs_its_values_and_no_other(host, monkeypatch, capfd):
