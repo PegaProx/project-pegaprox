@@ -1104,6 +1104,15 @@ def create_multi_vnet():
         return denied
     atomic = body.get('atomic', True) is not False
 
+    # MK Dec 2026 - a name this instance already holds is refused before anything goes to
+    # the clusters. The check under the name lock after the fan-out was the only one: a
+    # second span of that name built its vnet on the members, and then got 409 with nothing
+    # recorded of what it built. That one stays for two creates racing the same name.
+    dup = get_db().query_one('SELECT id FROM multi_cluster_vnets WHERE name = ?', (defn['name'],))
+    if dup:
+        return jsonify({'error': f"a cross-cluster vnet named '{defn['name']}' already exists",
+                        'existing_id': dict(dup).get('id')}), 409
+
     # --- pre-flight: every member must be reachable, SDN-installed, conflict-free.
     # A create must not build a partial/inconsistent span, so bail before writing.
     preflight = {}
