@@ -183,6 +183,8 @@ memory, disk size and the root password, within `max_cores`, `max_memory_mb` and
 `max_disk_gb`. The container goes to `storage` with one network card on `bridge`, set to
 DHCP. The form has no SSH key field.
 
+- The customer needs `vm.clone`, as for a VM, which a viewer does not have. Without it the
+  button is not shown and the create is refused with 403.
 - The cluster has to be one their tenant's quota counts, as for a VM: one of the tenant's
   clusters, or any cluster for the default tenant, and one the customer can reach. A
   cluster they reach only through a pool does not count. Without that the button is not

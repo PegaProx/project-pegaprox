@@ -225,9 +225,18 @@ A mirrored admin cannot change the federation of this instance (pair, remove, le
 enroll, adopt, take over, map) or start a catch-up, an account pull or a lease round, and
 it does not administer this instance's accounts, tenants and roles either: creating,
 changing or deleting a user, setting its password, resetting its second factor or its
-OIDC sign-in binding, resetting the password age of every account, restoring a
+OIDC sign-in binding, resetting the password age of every account, making or restoring a
 configuration backup, and the tenant and role pages answer `403 FED_MIRROR_ADMIN`.
 Otherwise it could create a local admin and make those changes under that account.
+The export goes with them: it carries every local account with its password hash and
+second factor.
+
+Nor does it change the [HA group](#ha-groups) of this instance: a pairing code for a
+standby or a witness, joining, promoting, Make leader, Force leader, re-admitting, and
+removing or unpairing a member or the witness answer `403 FED_MIRROR_ADMIN` as well. A
+standby receives the field key, every account and the federation identity with the sync,
+so a host of its own in the group would act as this member. It still reads the status of
+the group.
 
 For the same reason it does not change who signs in here through LDAP or OIDC, or with
 which role:
@@ -623,9 +632,10 @@ the list the others hold at a later sync, once the members of the list before th
 that answer with another list are a majority of it. A confirmation that got lost does not
 undo a change a majority took: the instance that made it takes it over from the others. A
 member that missed its own removal (its leave whose answer got lost, or a removal while it
-was down) lets go once one member answers it `410 FED_REMOVED` from a later member list than
-its own, two sites included; a removal of the other site as gone for good then says so
-(`FED_REMOVED_THERE`).
+was down) lets go once a majority of its member list answers it `410 FED_REMOVED`. With two
+sites, where the majority cannot be reached without it, the other site's answer from a later
+member list than its own is enough; a removal of the other site as gone for good then says so
+(`FED_REMOVED_THERE`). With three or more sites one member's answer alone is never enough.
 One change runs at a time: on one instance a second change is refused with `FED_BUSY`
 while the first is under way, and a member that keeps the lock on the member list for
 more than 30 seconds is made to wait, so it cannot block its own removal.
@@ -812,7 +822,7 @@ control call never passes as a relayed one, nor the other way round.
 | `FED_FULL` | four sites already |
 | `FED_NO_QUORUM` | no majority answered or agreed, or a takeover is not known at every site yet; check the network between the sites. Right after a change of the member list, every lease waits 35 seconds |
 | `FED_BUSY` | another change of the member list is under way on this instance; try again in a moment |
-| `FED_MIRROR_ADMIN` | a mirrored admin changes neither the federation nor the accounts, tenants and roles of this instance, nor who signs in through LDAP or OIDC and with which role, nor restores a backup; use an account of this instance |
+| `FED_MIRROR_ADMIN` | a mirrored admin changes neither the federation nor the accounts, tenants and roles of this instance, nor who signs in through LDAP or OIDC and with which role, nor the members of its HA group, nor makes or restores a backup; use an account of this instance |
 | `FED_TOO_FEW_SITES` | enrolling needs a second site |
 | `FED_OWNER_ALIVE` | the owner of the cluster answers: hand the cluster over there, then take it over here |
 | `FED_OWNER_RECENT` | the owner was in contact less than 35 seconds ago; try again after the time the answer names |
