@@ -22883,6 +22883,27 @@
                 document.body
             );
 
+            // Session expired - a 401 of PegaProx's own (server restart, idle timeout, revoked token;
+            // #1142: its code says so) surfaces this instead of silently failing every poll.
+            // LW Dec 2026 - the prompt is then all that is drawn, in every layout. It used to lie
+            // over the app as an overlay, and the inventory loaded before stayed in the page behind
+            // it: readable once the overlay was removed, and still clickable. Cloud returned before
+            // the overlay and never showed it. Every hook is above this line.
+            if (sessionExpired) return ReactDOM.createPortal(
+                <div data-session-expired className="fixed inset-0 flex items-center justify-center p-4 bg-proxmox-darker text-white" style={{ zIndex: 100000 }}>
+                    <div className="bg-proxmox-card border border-proxmox-border rounded-xl w-full max-w-sm p-7 text-center">
+                        <div className="mx-auto mb-4 rounded-full bg-yellow-500/15 flex items-center justify-center" style={{ width: 52, height: 52 }}>
+                            <Icons.Lock className="w-6 h-6 text-yellow-400" />
+                        </div>
+                        <h3 className="text-lg font-semibold mb-5">{t('sessionExpired') || 'Session expired'}</h3>
+                        <button onClick={() => { setSessionExpired(false); logout(); }} className="w-full px-4 py-2.5 bg-proxmox-orange hover:bg-orange-600 rounded-lg font-medium">
+                            {t('login') || 'Log in'}
+                        </button>
+                    </div>
+                </div>,
+                document.body
+            );
+
             // NS 2026-06-05 — Cloud skin (Preview): the whole console layout is its own
             // self-contained shell (cloud.js). Mount it instead of the Modern/Corporate
             // chrome. onExitCloud flips back to Modern so the user is never locked in.
@@ -34201,24 +34222,6 @@
 
                     {/* Toast Notifications — rendered via portal to document.body to avoid corporate layout z-index/overflow issues */}
                     {toastPortal}
-
-                    {/* Session-expired overlay - a 401 of PegaProx's own (server restart, idle timeout,
-                        revoked token; #1142: its code says so) surfaces this instead of silently failing
-                        every poll. Portal to body so it sits above the whole app regardless of layout z-index. */}
-                    {sessionExpired && ReactDOM.createPortal(
-                        <div data-session-expired className="fixed inset-0 flex items-center justify-center p-4" style={{ zIndex: 100000, background: 'rgba(0,0,0,0.8)', backdropFilter: 'blur(2px)' }}>
-                            <div className="bg-proxmox-card border border-proxmox-border rounded-xl w-full max-w-sm p-7 text-center">
-                                <div className="mx-auto mb-4 rounded-full bg-yellow-500/15 flex items-center justify-center" style={{ width: 52, height: 52 }}>
-                                    <Icons.Lock className="w-6 h-6 text-yellow-400" />
-                                </div>
-                                <h3 className="text-lg font-semibold mb-5">{t('sessionExpired') || 'Session expired'}</h3>
-                                <button onClick={() => { setSessionExpired(false); logout(); }} className="w-full px-4 py-2.5 bg-proxmox-orange hover:bg-orange-600 rounded-lg font-medium">
-                                    {t('login') || 'Log in'}
-                                </button>
-                            </div>
-                        </div>,
-                        document.body
-                    )}
 
                     {/* Schedule Modal - MK Jan 2026 */}
                     {showScheduleModal && (
