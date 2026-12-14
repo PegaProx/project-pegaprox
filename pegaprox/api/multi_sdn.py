@@ -262,16 +262,75 @@ def _validate_definition(body):
     return defn, None
 
 
-def _controller_body(defn):
+def _member_of(defn, cid):
+    """What was adopted on cluster cid, kept with the definition of an adopted span
+    (api/multi_sdn_adopt.py): {exitnodes, peers}. {} for a span built here, and for a
+    member that was not adopted; what each member holds is its own, and a rebuild from the
+    definition keeps it."""
+    members = defn.get('members') if defn.get('adopted') and isinstance(defn, dict) else None
+    member = members.get(cid) if isinstance(members, dict) else None
+    return member if isinstance(member, dict) else {}
+
+
+# MK Dec 2026 (#1194) - what a snapshot may hold: a node name, an address, a MAC, an MTU.
+# The snapshot is the record's and nobody edits it by hand, but it goes into the body of a
+# request to a cluster all the same, so it is looked at before it does
+_SNAP_NODE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,62}$')
+_SNAP_MAC_RE = re.compile(r'^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$')
+
+
+def _snapshot_peers(member):
+    """The peers of an adopted member as the body of a controller takes them, or None where
+    the snapshot holds no list of addresses."""
+    peers = member.get('peers') if member else None
+    if not isinstance(peers, list) or not peers:
+        return None
+    try:
+        return [str(ipaddress.ip_address(str(peer))) for peer in peers]
+    except ValueError:
+        return None
+
+
+def _snapshot_exits(member):
+    """The exit nodes of an adopted member as the body of a zone takes them, or None where
+    the snapshot holds no list of node names."""
+    exits = member.get('exitnodes') if member else None
+    if not isinstance(exits, list) or not exits:
+        return None
+    return exits if all(isinstance(e, str) and _SNAP_NODE_RE.match(e) for e in exits) else None
+
+
+def _snapshot_mtu(options):
+    """The MTU of an adopted zone, or None where the snapshot holds none a record can keep."""
+    mtu = options.get('mtu')
+    if isinstance(mtu, bool) or not isinstance(mtu, (int, str)) or not re.fullmatch(r'\d{4,5}', str(mtu).strip()):
+        return None
+    return int(mtu) if 1280 <= int(mtu) <= 65516 else None
+
+
+# MK Dec 2026 (#1194) - the options that are one member's own come from its snapshot
+def _controller_body(defn, cid=None):
     b = {'controller': defn['controller'], 'type': 'evpn', 'asn': defn['asn']}
-    if defn['peers']:
-        b['peers'] = ','.join(defn['peers'])
+    peers = _snapshot_peers(_member_of(defn, cid)) or defn['peers']
+    if peers:
+        b['peers'] = ','.join(peers)
     return b
 
 
-def _zone_body(defn):
-    return {'zone': defn['zone'], 'type': 'evpn',
-            'controller': defn['controller'], 'vrf-vxlan': defn['vrf_vxlan']}
+def _zone_body(defn, cid=None):
+    b = {'zone': defn['zone'], 'type': 'evpn',
+         'controller': defn['controller'], 'vrf-vxlan': defn['vrf_vxlan']}
+    options = defn.get('zone_options') if defn.get('adopted') and isinstance(defn.get('zone_options'), dict) else {}
+    # MK Dec 2026 (#1194) - the gateway MAC and the MTU of the zone, as they were adopted
+    if isinstance(options.get('mac'), str) and _SNAP_MAC_RE.match(options['mac']):
+        b['mac'] = options['mac']
+    mtu = _snapshot_mtu(options)
+    if mtu is not None:
+        b['mtu'] = mtu
+    exits = _snapshot_exits(_member_of(defn, cid))
+    if exits:
+        b['exitnodes'] = ','.join(exits)
+    return b
 
 
 def _vnet_body(defn):
@@ -376,7 +435,7 @@ def _apply_on_cluster(cid, defn):
     if have_ctrl:
         _step('controller (exists)', True)
     else:
-        ok, e = _sdn_post(mgr, 'controllers', _controller_body(defn))
+        ok, e = _sdn_post(mgr, 'controllers', _controller_body(defn, cid))
         if not _step('controller', ok, e):
             result['error'] = f"controller: {e}"
             return result
@@ -386,7 +445,7 @@ def _apply_on_cluster(cid, defn):
     if have_zone:
         _step('zone (exists)', True)
     else:
-        ok, e = _sdn_post(mgr, 'zones', _zone_body(defn))
+        ok, e = _sdn_post(mgr, 'zones', _zone_body(defn, cid))
         if not _step('zone', ok, e):
             result['error'] = f"zone: {e}"
             return result
@@ -633,6 +692,11 @@ def _live_status_on_cluster(cid, defn):
         diffs.append(f"tag={v.get('tag')}≠{defn.get('vni')}")
     if str(v.get('alias') or '') != str(defn.get('alias') or ''):
         diffs.append(f"alias='{v.get('alias')}'≠'{defn.get('alias')}'")
+    if defn.get('adopted'):
+        # MK Dec 2026 (#1194) - a span that was adopted is compared with its snapshot too:
+        # the options of the zone, the peers and the subnets, each as that member holds them
+        from pegaprox.api.multi_sdn_adopt import differences
+        diffs += differences(mgr, defn, cid)
     st['status'] = 'drift' if diffs else 'in_sync'
     st['detail'] = '; '.join(diffs)
     return st
@@ -1466,6 +1530,9 @@ def _persist_members(db, vid, defn, new_members, per_cluster, user):
     (kept honest), and per_cluster_status; refresh the rollup + updated_at."""
     new_defn = dict(defn)
     new_defn['member_clusters'] = new_members
+    # MK Dec 2026 (#1194) - the snapshot of a member that left goes with it
+    if isinstance(new_defn.get('members'), dict):
+        new_defn['members'] = {c: m for c, m in new_defn['members'].items() if c in new_members}
     now = datetime.now().isoformat()
     db.execute('UPDATE multi_cluster_vnets SET member_clusters = ?, desired_state = ?, '
                'per_cluster_status = ?, status = ?, updated_at = ? WHERE id = ?',
