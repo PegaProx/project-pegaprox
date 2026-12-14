@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 16
+# PegaProx OCFS2 node bundle 17
 #
 # pegaprox-ocfs2-trim.service, from its timer once a night on every node of the domain:
 # returns the free space of each datastore to the array with fstrim. One fstrim trims the
@@ -82,12 +82,14 @@ reclaim_key() {
         *) return 1 ;;
     esac
 }
-# the stamp on the volume, which every node of the domain writes
+# the stamp on the volume, which every node of the domain writes. Its AT goes into $(( )),
+# where a leading zero makes it octal and an 8 or 9 after it ends the whole run: a stamp with
+# one is no stamp, as with NEXT
 # shellcheck disable=SC2317,SC2329
 stamp_key() {
     case $1 in
         FORMAT) echo '^1$' ;;
-        AT) echo '^[0-9]{1,12}$' ;;
+        AT) echo '^(0|[1-9][0-9]{0,11})$' ;;
         NODE) echo "$NODE_RX" ;;
         BYTES) echo '^[0-9]{1,20}$' ;;
         *) return 1 ;;
