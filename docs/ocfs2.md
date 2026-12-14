@@ -335,8 +335,12 @@ A live migration does not wait for it: on the target the holder follows. It take
 once the config of the VM is on the target and the source let go of them, which it does a
 second or two after its QEMU quit. A node that crashed holding an image keeps it until the
 others evicted it (the dead time): on two test nodes with a dead time of 60 s the other node
-got the lock 63 s after the crash, right after the eviction. A start inside that time is refused, and HA's next try goes
-through.
+got the lock 63 s after the crash, right after the eviction. A start on another node inside
+that time does not get the image: its request for the lock waits for the recovery of the dead
+node (in the lab a request that should not wait at all came back only with the eviction, 71 s
+after the crash, with "send CREATE LOCK" errors in the kernel log meanwhile). The guard's holder
+gives up when its start timeout (10 s per image plus 30 s) runs out first, and the start fails
+with that timeout rather than the guard's line. HA's next try after the eviction goes through.
 
 `pegaprox-ocfs2-vmlock.timer` runs a reconcile a minute after the boot and every minute: a
 VM that runs on the node without a holder (started before the guard, or without its
