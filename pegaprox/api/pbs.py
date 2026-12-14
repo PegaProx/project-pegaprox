@@ -203,6 +203,11 @@ def update_pbs_server(pbs_id):
     ok, err = check_pbs_access(pbs_id)  # NS Aug 2026 (Aikido) — object-level authz on write
     if not ok:
         return err
+    # MK Dec 2026 - the entry is the server for every tenant it is linked to: one of them
+    # renaming it, unlinking the others or pointing it at another host acts on all of them
+    _wide = require_pbs_wide(pbs_id, 'changing the server')
+    if _wide:
+        return _wide
     data = request.json or {}
 
     # MK Sep 2026 (audit) — linked_clusters is the authorization list check_pbs_access reads,
@@ -316,6 +321,9 @@ def delete_pbs_server(pbs_id):
     ok, err = check_pbs_access(pbs_id)  # NS Aug 2026 (Aikido) — object-level authz on delete
     if not ok:
         return err
+    _wide = require_pbs_wide(pbs_id, 'removing the server')
+    if _wide:
+        return _wide
     if pbs_id in pbs_managers:
         name = pbs_managers[pbs_id].name
         del pbs_managers[pbs_id]

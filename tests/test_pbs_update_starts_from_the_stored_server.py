@@ -13,7 +13,9 @@ live manager from the body alone. After any partial update the two disagreed:
   credentials for the next start to send there.
 
 A real row and a real manager; only the login is stubbed, and it records where
-it would have gone. MK
+it would have gone. The caller holds both clusters the server is linked to: since
+Dec 2026 a caller who holds only some of them changes nothing on it
+(test_pbs_server_entry_needs_the_whole_server.py). MK
 """
 import pytest
 
@@ -69,7 +71,8 @@ def shared_pbs(api, seed, logins):
 
 @pytest.fixture
 def tenant_admin(api, seed, shared_pbs):
-    return api.as_user(seed.user('a_admin', role='user', tenant_id='tenant_a',
+    seed.tenant('tenant_ab', clusters=['cluster_1', 'cluster_2'])
+    return api.as_user(seed.user('ab_admin', role='user', tenant_id='tenant_ab',
                                  permissions=['pbs.config', 'pbs.view']))
 
 
