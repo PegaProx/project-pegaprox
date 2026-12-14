@@ -8,6 +8,8 @@
     "max_snapshots_per_vm": 5,
     "custom_logo_url": "",
     "theme_color": "#e57000",
+    "support_url": "",
+    "terms_url": "",
     "allow_iso_mount": false,
     "iso_storage": "",
     "allowed_isos": [],
