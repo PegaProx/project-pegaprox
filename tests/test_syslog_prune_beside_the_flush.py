@@ -10,6 +10,7 @@ runs in a thread of its own, one at a time, and commits every _PRUNE_SLICE rows.
 MK Dec 2026
 """
 import datetime
+import time as _time_module
 import queue
 import threading
 
@@ -80,6 +81,38 @@ def test_the_retention_delete_commits_a_slice_at_a_time(syslog_db, monkeypatch):
     deleted = [n for n in per_commit if n]
     assert sum(deleted) == 1050
     assert max(deleted) <= 100, f'one transaction deleted {max(deleted)} rows'
+
+
+def test_the_first_prune_runs_soon_after_the_start_of_a_freshly_booted_host(monkeypatch):
+    # MK Dec 2026 - the monotonic clock counts from the boot: a host up for minutes waited an
+    # hour for its first prune, and the test below never saw one on a fresh CI runner
+    monkeypatch.setattr(sl, '_stop_event', threading.Event())
+    monkeypatch.setattr(sl, '_LOG_QUEUE', queue.Queue(maxsize=100))
+    # two minutes after the boot, for the drain loop only: the queue's own waits keep the
+    # real clock
+    class _Booted:
+        def __getattr__(self, name):
+            return getattr(_time_module, name)
+
+        @staticmethod
+        def monotonic():
+            return 120.0
+    monkeypatch.setattr(sl, 'time', _Booted())
+    pruned = []
+    monkeypatch.setattr(sl, '_flush_batch', lambda batch: None)
+    monkeypatch.setattr(sl, '_prune_old_logs', lambda: pruned.append(1))
+
+    loop = gevent.spawn(sl._drain_loop)
+    try:
+        sl._LOG_QUEUE.put_nowait(('first',))
+        for _ in range(500):
+            if pruned:
+                break
+            gevent.sleep(0.01)
+        assert pruned, 'no prune after the start of a host booted two minutes ago'
+    finally:
+        sl._stop_event.set()
+        loop.join(timeout=5)
 
 
 def test_the_flushes_go_on_while_a_prune_runs(monkeypatch):

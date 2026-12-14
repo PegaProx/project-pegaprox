@@ -279,7 +279,10 @@ def _drain_loop():
         else:
             fn(*args)
 
-    last_prune = 0.0   # 0 → prune shortly after start, then hourly
+    # MK Dec 2026 - None: prune shortly after start, then hourly. It was 0.0, measured against
+    # the monotonic clock, which counts from the boot: on a host up for less than an hour the
+    # first prune waited for the hour to pass
+    last_prune = None
     pruning = []       # the prune under way: beside the flushes, never two at once
 
     def _prune_job():
@@ -308,7 +311,7 @@ def _drain_loop():
                 # tying the budget to it would let one stuck flush stall ingestion.
                 _release_queue_bytes(batch)
                 _offhub(_flush_batch, (batch,))
-            if not pruning and time.monotonic() - last_prune > 3600:
+            if not pruning and (last_prune is None or time.monotonic() - last_prune > 3600):
                 last_prune = time.monotonic()
                 pruning.append(1)
                 threading.Thread(target=_prune_job, daemon=True, name='syslog-prune').start()
