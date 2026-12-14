@@ -75,7 +75,8 @@ def _load_config():
         with open(cfg_path) as f:
             return json.load(f)
     except Exception:
-        return {"allowed_actions": ["vm.view", "vm.start", "vm.stop", "vm.console"]}
+        # the shipped config.json's actions; reboot asks vm.restart on the guest as well
+        return {"allowed_actions": ["vm.view", "vm.start", "vm.stop", "vm.restart", "vm.console"]}
 
 
 def _portal_user(username):

@@ -1,6 +1,6 @@
 {
     "portal_title": "Client Portal",
-    "allowed_actions": ["vm.view", "vm.start", "vm.stop", "vm.console"],
+    "allowed_actions": ["vm.view", "vm.start", "vm.stop", "vm.restart", "vm.console"],
     "show_resource_usage": true,
     "show_ip_addresses": true,
     "allow_password_change": true,
