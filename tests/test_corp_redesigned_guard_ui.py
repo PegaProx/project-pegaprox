@@ -52,8 +52,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # e5b2a3ad the storage balancing without its experimental banner, d11a4d2c the "All disks"
 # box next to the inventory export in the Modern header, also behind an open dialog, and
 # 488988a8 the OCFS2 view of its own with Datacenter > Storage in the kit of the redesign, whose
-# hint under the Cloud storage config tabs now names Datacenter > OCFS2
-BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', '488988a8')
+# hint under the Cloud storage config tabs now names Datacenter > OCFS2. MK Dec 2026 - b7092969
+# is the bump to 1.6.0, whose version shows in the footer and under the Settings title
+BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', 'b7092969')
 
 # 2026-10-30 09:00:00 UTC, what Date.now() says in every guarded page
 FIXED = calendar.timegm((2026, 10, 30, 9, 0, 0))
