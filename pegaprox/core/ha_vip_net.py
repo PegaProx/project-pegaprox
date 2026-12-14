@@ -680,10 +680,20 @@ def arp_probe_of(frame, addr, own):
     return sha.hex(':')
 
 
+def _on_link(frame):
+    """Whether an ICMPv6 neighbour discovery frame was sent on this link (RFC 4861 7.1:
+    hop limit 255, code 0). A router forwards one from elsewhere with a lower hop limit,
+    and that one says nothing about who holds an address here."""
+    return frame[21] == 255 and frame[55] == 0
+
+
 def na_answer(frame, addr, own):
     """The MAC a received neighbour advertisement for `addr` comes from (its target
-    link-layer option, or the Ethernet source), None when it is not one or one of `own`."""
+    link-layer option, or the Ethernet source), None when it is not one, was not sent on
+    this link, or is one of `own`."""
     if len(frame) < 78 or frame[12:14] != b'\x86\xdd' or frame[20] != 58 or frame[54] != ICMP6_NA:
+        return None
+    if not _on_link(frame):
         return None
     if frame[62:78] != ipaddress.ip_address(addr).packed:
         return None
@@ -705,6 +715,8 @@ def dad_probe_of(frame, addr, own):
     """The MAC of another host whose duplicate address detection for `addr` `frame` is (a
     neighbour solicitation from ::), None for anything else or one of `own`."""
     if len(frame) < 78 or frame[12:14] != b'\x86\xdd' or frame[20] != 58 or frame[54] != ICMP6_NS:
+        return None
+    if not _on_link(frame):
         return None
     if frame[22:38] != b'\0' * 16 or frame[62:78] != ipaddress.ip_address(addr).packed:
         return None

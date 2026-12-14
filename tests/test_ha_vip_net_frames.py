@@ -334,6 +334,60 @@ def test_another_hosts_probe_for_the_address_is_told_apart_from_an_answer():
     assert net.dad_probe_of(probe6, '2001:db8::101', [MAC]) is None
 
 
+def _changed(frame, at, value):
+    out = bytearray(frame)
+    out[at] = value
+    return bytes(out)
+
+
+def test_a_neighbour_message_from_off_the_link_names_no_holder_and_no_rival():
+    """RFC 4861 7.1: an advertisement or solicitation counts only when it was sent on this
+    link (hop limit 255, code 0). A router forwards one from elsewhere with a lower hop
+    limit: taken as an answer, a host anywhere could keep the address from being claimed."""
+    mine = bytes.fromhex('525400aa0010')
+    other = '52:54:00:bb:00:01'
+    na, probe6 = net.na_frame(other, VIP6), net.ns_probe_frame(other, VIP6)
+    assert net.na_answer(na, VIP6, mine) == other
+    assert net.dad_probe_of(probe6, VIP6, [MAC]) == other
+    for hops in (254, 64, 1):
+        assert net.na_answer(_changed(na, 21, hops), VIP6, mine) is None
+        assert net.dad_probe_of(_changed(probe6, 21, hops), VIP6, [MAC]) is None
+    assert net.na_answer(_changed(na, 55, 1), VIP6, mine) is None
+    assert net.dad_probe_of(_changed(probe6, 55, 1), VIP6, [MAC]) is None
+
+
+class _Link:
+    """The frame socket of a probe: hands back the frames it was given, then times out."""
+
+    def __init__(self, frames):
+        self.frames, self.sent = list(frames), []
+
+    def send(self, frame):
+        self.sent.append(frame)
+
+    def settimeout(self, left):
+        pass
+
+    def recvfrom(self, size):
+        if not self.frames:
+            raise socket.timeout()
+        return self.frames.pop(0), ('eth0', net.ETH_P_IPV6, 0, 1, b'')
+
+    def close(self):
+        pass
+
+
+def test_a_probe_hears_no_holder_in_an_advertisement_a_router_forwarded(monkeypatch):
+    other = '52:54:00:bb:00:01'
+    on_link = net.na_frame(other, VIP6)
+    for frames, said in (([on_link], [other]), ([_changed(on_link, 21, 63)], [])):
+        link = _Link(frames)
+        monkeypatch.setattr(net, '_frame_socket', lambda *a, **k: link)
+        assert net.probe('eth0', MAC, VIP6, count=1, listen=1,
+                         clock=itertools.count(0, 0.25).__next__) == said
+        assert len(link.sent) == 1
+
+
 def test_a_look_is_a_plain_request_from_an_address_of_this_host():
     four = net.arp_request_frame(MAC, '192.0.2.5', VIP4)
     assert four.hex() == ('ffffffffffff' '525400aa0010' '0806' '0001' '0800' '06' '04' '0001'
