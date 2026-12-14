@@ -14,15 +14,39 @@ change counts at once, no restart needed.
 | Key | Default | What it does |
 |---|---|---|
 | `portal_title` | `Client Portal` | The title of the page |
-| `allowed_actions` | `vm.view`, `vm.start`, `vm.stop`, `vm.console` | Which power actions and the console the portal offers: `vm.start`, `vm.stop` (stop and shutdown), `vm.restart` (reboot), `vm.console`. The customer needs the right on the guest as well |
+| `allowed_actions` | `vm.view`, `vm.start`, `vm.stop`, `vm.restart`, `vm.console` | Which power actions and the console the portal offers: `vm.start`, `vm.stop` (stop and shutdown), `vm.restart` (reboot), `vm.console`. The customer needs the right on the guest as well. An install from before 1.6 keeps its own list: add `vm.restart` there to offer reboot |
 | `show_resource_usage`, `show_ip_addresses` | on | What the guest list shows |
 | `allow_password_change` | on | A local account may change its password in the portal |
 | `allow_snapshots`, `max_snapshots_per_vm` | on in the shipped file, `5` | Snapshots of the customer's guests, at most this many per guest |
 | `custom_logo_url`, `theme_color` | none, `#e57000` | The look of the page |
 | `allow_iso_mount`, `iso_storage`, `allowed_isos` | off | Mounting an ISO: every ISO on the storage `iso_storage`, or the volumes listed |
 | `allow_destroy` | off | A customer may delete a guest of their own, after typing its name |
-| `allow_ct_create`, `ct_create` | off | Containers from the templates listed, on the cluster, node, storage and bridge given, see below |
-| `allow_vm_create`, `vm_create` | off | VMs cloned from the templates listed, see below |
+| `allow_ct_create`, `ct_create` | off | Containers from the templates listed, on the cluster, node, storage and bridge given, see below. The customer needs `vm.clone` |
+| `allow_vm_create`, `vm_create` | off | VMs cloned from the templates listed, see below. The customer needs `vm.clone` |
+
+## What a customer account needs
+
+A customer signs in with a PegaProx account of their own. Tick **Portal Only** for it, so the
+account reaches `/portal` and nothing else. The account needs:
+
+- `plugins.view`, because every call of the portal goes through the plugin API. The built-in
+  Viewer and User roles have it.
+- Its guests: a VM ACL row or a resource pool grant that names them, carrying the rights for
+  what the portal offers there:
+
+| In the portal | Offered by | Right on the guest |
+|---|---|---|
+| Start | `vm.start` in `allowed_actions` | `vm.start` |
+| Stop, Shutdown | `vm.stop` in `allowed_actions` | `vm.stop` |
+| Reboot | `vm.restart` in `allowed_actions` | `vm.restart` |
+| Console | `vm.console` in `allowed_actions` | `vm.console` |
+| Snapshots | `allow_snapshots` | `vm.snapshot` |
+| Mount an ISO | `allow_iso_mount` | `vm.config` (QEMU guests) |
+| Delete | `allow_destroy` | `vm.stop`, on a guest of their own, its name typed |
+
+- To create containers or VMs: `vm.clone` in the account's role. The built-in User role has
+  it, Viewer does not: a customer with the Viewer role uses the guests they are given and
+  creates none. The cluster and quota rules of the two sections below apply as well.
 
 ## Customers create VMs from your templates
 
