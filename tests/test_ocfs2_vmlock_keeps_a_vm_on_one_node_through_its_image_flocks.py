@@ -468,7 +468,7 @@ def test_the_snippet_starts_the_vm_where_the_guard_is_missing_or_fails(nodes):
     snip = os.path.join(PKG, F.SNIPPET)
     with open(snip) as fh:
         head = fh.read().split('\n')[:3]
-    assert head[:2] == ['#!/bin/bash', '# PegaProx OCFS2 node bundle 16']
+    assert head[:2] == ['#!/bin/bash', '# PegaProx OCFS2 node bundle 17']
     # an older node bundle: no guard at all
     os.unlink(a.path('usr/lib/pegaprox/ocfs2-vmlock'))
     out = a.run_file(F.SNIPPET, '100', 'pre-start')
@@ -529,7 +529,7 @@ def test_a_snippet_that_is_not_the_one_of_the_node_scripts_is_written_again(node
         os.symlink(a.path('etc/keep'), a.path(SNIPPET_AT))
     else:
         # a newer bundle line is no reason to keep it: the node scripts say what runs
-        a.f(SNIPPET_AT, text.replace('node bundle 16', 'node bundle 17'), 0o755)
+        a.f(SNIPPET_AT, text.replace('node bundle 17', 'node bundle 18'), 0o755)
     out = a.vmlock('snippet')
     assert out.returncode == 0 and 'is in place' in out.stdout
     assert not os.path.islink(a.path(SNIPPET_AT)) and a.read(SNIPPET_AT) == text
@@ -550,7 +550,7 @@ def test_no_snippet_into_a_directory_another_user_can_change(nodes):
 def test_the_copy_of_bundle_15_on_a_datastore_goes_once_no_vm_names_it(nodes):
     a, _b = nodes
     with open(os.path.join(PKG, F.SNIPPET)) as fh:
-        old = fh.read().replace('node bundle 16', 'node bundle 15')
+        old = fh.read().replace('node bundle 17', 'node bundle 15')
     a.f(OLD_AT, old, 0o755)
     conf = 'etc/pve/nodes/node2/qemu-server/100.conf'
     a.f(conf, f'cores: 2\nhookscript: ocfsdata:snippets/{F.SNIPPET}\nscsi0: ocfsdata:100/vm-100-disk-0.qcow2\n')
