@@ -223,7 +223,7 @@ def _peer_or_refuse(acting=False):
         return who, None
     if kind in ('removed', 'ended'):
         # the epoch of the view held here: one later than the caller's own is a removal it
-        # missed, and it lets go on that alone (federation._check_removed_by)
+        # missed, and with two sites it lets go on that alone (federation._check_removed_by)
         body = {'code': 'FED_REMOVED', 'epoch': federation.view_epoch(),
                 'error': 'This instance was removed from the federation - leave it and pair '
                          'again'}

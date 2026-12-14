@@ -3316,16 +3316,22 @@ def removed_at_later_view():
     proof enough: we were taken out in a change we missed (our own leave whose answer got
     lost, or a removal while this instance was down). A member that is behind instead (it
     missed the change that took us in again) holds an older view and does not count."""
+    # MK Dec 2026 - the epoch is a bare number in the answer, no commit comes with it. With
+    # two sites the other one can carry on alone anyway (valid_end); with three or more one
+    # member's word would remove us without a majority, so the majority of 410s decides there
+    if len(view_ids()) != 2:
+        return []
     mine = view_epoch()
     held = _runtime['removed_epoch']
     return [iid for iid in removed_by_some() if held.get(iid, -1) > mine]
 
 
 def _check_removed_by():
-    """A majority of the view says this instance was removed, or one member says so from a
-    later view than ours: it lets go. With two sites the majority alone could never be
-    reached, as this instance cannot vote on its own removal. An end record a member
-    answered with goes first: it also names the clusters this instance has to stop."""
+    """A majority of the view says this instance was removed, or with two sites the other
+    one says so from a later view than ours: it lets go. With two sites the majority alone
+    could never be reached, as this instance cannot vote on its own removal. An end record
+    a member answered with goes first: it also names the clusters this instance has to
+    stop."""
     if (_runtime.get('ended_by') or {}) and take_end():
         return True
     said = removed_by_some()
