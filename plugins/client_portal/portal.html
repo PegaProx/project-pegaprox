@@ -780,6 +780,9 @@ async function openConsole(vm){
 
 // LW: ISO mount for portal customers
 async function loadIsos(vm){
+    // the dialog offers Eject for the drive the details name: they are read first when missing
+    const k=keyOf(vm);
+    if(!(S.details[k]&&S.details[k].data))await fetchInto(S.details,k,`${P}/vm/details?${qs(vm)}`);
     try{
         const r=await api(`${P}/vm/isos`);
         if(r&&r.ok){const d=await r.json();S.modal={type:'isos',vm,isos:d.isos||[]};render();}
@@ -2060,7 +2063,12 @@ window.pBack=function(){
     if(S.view==='server')S.view='list';else S.phoneDetail=false;
     render();window.scrollTo(0,0);
 };
-window.pTab=function(id){S.tab=id;render();};
+window.pTab=function(id){
+    S.tab=id;
+    // the entry of this server page keeps the tab, so Back and Forward come back to it
+    try{if(history.state&&history.state.portal&&S.view==='server')history.replaceState(viewState(),'');}catch(e){}
+    render();
+};
 window.pRange=function(r){S.range=r;render();};
 window.pFilter=function(f){S.filterStatus=f;render();};
 window.pMenu=function(){

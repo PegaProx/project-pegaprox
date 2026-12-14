@@ -91,6 +91,7 @@ def test_a_check_retires_a_hold_that_landed(monkeypatch):
 
 def test_check_tenant_quota_observe_hands_retire_false_on(monkeypatch):
     seen = []
+    monkeypatch.setattr(rbac, 'tenants_db', {})   # check_tenant_quota puts its read here
     monkeypatch.setattr(rbac, 'load_tenants', lambda: {'t_obs': {'quota_max_vms': 5}})
     monkeypatch.setattr(rbac, 'get_user_clusters', lambda user: [])
     monkeypatch.setattr(rbac, '_pending_usage', lambda tenant, seen_rows, retire=True: seen.append(retire) or

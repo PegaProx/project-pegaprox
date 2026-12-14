@@ -74,7 +74,7 @@ def estate(api, seed, monkeypatch):
         seed.vm_acl('c1', vmid, ['cust'])
     monkeypatch.setattr(portal, '_load_config', lambda: {'show_ip_addresses': False, 'show_resource_usage': True})
     monkeypatch.setattr(portal, '_os_seen', {})
-    monkeypatch.setattr(portal, '_os_gen', {})
+    monkeypatch.setattr(portal, '_os_invalidated', {})
     monkeypatch.setattr(portal, '_quota_shown', {})
     monkeypatch.setattr(rbac, '_quota_holds', {})
     return made
@@ -204,16 +204,33 @@ def test_a_guest_the_portal_made_or_deleted_leaves_no_os_behind(monkeypatch):
     assert portal._os_known('c1', 100, 'qemu', 2.0, 'same') == (False, None)
 
 
-def test_a_guest_listed_for_an_action_only_gives_no_os(api, estate, seed):
-    # MK Dec 2026 - an ACL row with vm.start and no vm.view: the guest is in the list for
-    # the button, its config is not read for this caller
+def test_a_guest_granted_for_an_action_alone_is_not_listed(api, estate, seed):
+    # MK Dec 2026 - an ACL row with vm.start and no vm.view: the inventory does not show
+    # the guest, and neither does the portal - nothing of it is read for the caller
     seed.vm_acl('c1', 101, ['cust'], inherit_role=False, permissions=['vm.start'])
     out = _list(api)
 
     by_id = {v['vmid']: v for v in out['vms']}
-    assert 101 in by_id and 'os_label' not in by_id[101] and 'os_family' not in by_id[101]
+    assert 101 not in by_id, by_id[101]
     assert '101' not in _config_reads(estate['c1'])
+    assert not [c for c in estate['c1']._api_get.call_args_list if '/101/' in c.args[0]]
     assert by_id[100]['os_label'] == 'Windows 10 / Server 2016-2019'
+
+
+def test_a_pool_grant_shows_its_members(api, estate, seed):
+    # a grant on a pool carries the view of its members (#793), whatever action it names:
+    # vm.view cannot be stored in a pool grant. The portal lists them as the inventory does
+    import time
+    pooled = {'vmid': 300, 'type': 'lxc', 'node': 'pve1', 'name': 'pooled', 'status': 'stopped', 'maxcpu': 1,
+              'maxmem': 512 * 1024 ** 2, 'maxdisk': 4 * 1024 ** 3}
+    estate['c1'].get_vm_resources.return_value = [dict(r) for r in ROWS] + [pooled]
+    seed.pool('c1', 'pool_1', 'cust', ['vm.start'])
+    with rbac._pool_cache_lock:
+        rbac._pool_membership_cache['c1'] = {'data': {'300:lxc': 'pool_1'}, 'timestamp': time.time(),
+                                             'refreshing': False}
+    out = _list(api)
+
+    assert 300 in {v['vmid'] for v in out['vms']}
 
 
 def test_a_read_past_the_deadline_lets_the_next_list_move_on(api, estate, monkeypatch):
@@ -299,6 +316,24 @@ def test_the_list_only_looks_at_the_quota_and_reads_it_once_a_minute(api, estate
     # a display retires no create hold, and two lists in a minute read it once
     assert asked == [True]
     assert first['quota'] == second['quota']
+
+
+def test_lists_at_the_same_moment_share_one_quota_read(monkeypatch):
+    import gevent
+    monkeypatch.setattr(portal, '_quota_shown', {})
+    reads = []
+
+    def slow(rbac_mod, tenant_id):
+        reads.append(tenant_id)
+        gevent.sleep(0.2)
+        return ({'vms': 6}, {'vms': 5})
+    monkeypatch.setattr(portal, '_quota_read', slow)
+    monkeypatch.setattr(rbac, 'quota_tenant', lambda user: 't_cust')
+
+    jobs = [gevent.spawn(portal._quota_and_usage, {'username': 'cust'}) for _ in range(5)]
+    gevent.joinall(jobs, timeout=5)
+
+    assert reads == ['t_cust'] and all(j.value == ({'vms': 6}, {'vms': 5}) for j in jobs)
 
 
 def test_a_tenant_without_a_quota_sees_none(api, estate):

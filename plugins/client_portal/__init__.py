@@ -199,6 +199,15 @@ def _get_my_vms(extras=False):
             vmid = vm.get('vmid')
             if vmid not in user_vmids:
                 continue
+            # MK Dec 2026 - an ACL row may name the account for an action alone (vm.start
+            # without vm.view): the guest was listed with its state, usage and addresses all
+            # the same, where the inventory does not show it. Listed only with vm.view now,
+            # asked before anything of it is read. A pool grant carries the view of its
+            # members (#793), as it does in the inventory.
+            if viewable is None:
+                viewable = user_vm_access(user, cluster_id, 'vm.view')
+            if not viewable(vmid, vm.get('type')):
+                continue
 
             vm_info = {
                 'vmid': vmid,
@@ -255,12 +264,7 @@ def _get_my_vms(extras=False):
                     pass
 
             result.append(vm_info)
-            # MK Dec 2026 - an ACL row may grant an action without vm.view: such a guest is
-            # listed for that action, but its config (the OS) is not read for the caller
-            if viewable is None:
-                viewable = user_vm_access(user, cluster_id, 'vm.view')
-            if viewable(vmid, vm.get('type')):
-                listed.append((cluster_id, mgr, vm, vm_info))
+            listed.append((cluster_id, mgr, vm, vm_info))
 
     out = {'vms': result, 'user': username}
     if not extras:
@@ -326,8 +330,11 @@ _OS_KEPT = 10000
 _OS_READS_AT_ONCE = 64
 _os_seen = {}     # (cluster_id, vmid) -> (monotonic time, guest type, ostype or None, signature)
 # MK Dec 2026 - a read that started before the guest was made, deleted or read afresh by
-# the details must not put back what it saw: each of those moves the key's generation on
-_os_gen = {}
+# the details must not put back what it saw: each of those notes when it happened, and a
+# list's read is kept only when it started after that. A list's reads end within their
+# 10 s deadline, so what is older than _OS_INVALID_KEPT can go.
+_os_invalidated = {}  # (cluster_id, vmid) -> monotonic time
+_OS_INVALID_KEPT = 120
 # a config read that ran past the deadline is tried again after a minute, so the next list
 # moves on to the guests after it
 _OS_RETRY = 60
@@ -351,30 +358,31 @@ def _os_known(cluster_id, vmid, vm_type, now, name=''):
     return False, None
 
 
+def _os_invalidate(key, at):
+    _os_invalidated[key] = at
+    if len(_os_invalidated) > _OS_KEPT:
+        for k in [k for k, t in _os_invalidated.items() if at - t > _OS_INVALID_KEPT]:
+            del _os_invalidated[k]
+
+
 def _os_forget(cluster_id, vmid):
     """The portal deleted or made the guest `vmid`: whatever was read for the id is gone"""
     with _os_seen_guard:
         _os_seen.pop((cluster_id, vmid), None)
-        _os_gen[(cluster_id, vmid)] = _os_gen.get((cluster_id, vmid), 0) + 1
+        _os_invalidate((cluster_id, vmid), time.monotonic())
 
 
-def _os_generation(cluster_id, vmid):
-    with _os_seen_guard:
-        return _os_gen.get((cluster_id, vmid), 0)
-
-
-def _os_remember(cluster_id, vmid, vm_type, ostype, now=None, name='', gen=None):
-    """Keep what was read. gen: the generation the read started at, and nothing is kept
-    when the key moved on since; None for a read that is the newest by itself (details)."""
+def _os_remember(cluster_id, vmid, vm_type, ostype, now=None, name='', started=None):
+    """Keep what was read. started: when a list's read began, and nothing is kept when the
+    guest was made, deleted or read afresh since; None for a read that is the newest by
+    itself (details)."""
     now = time.monotonic() if now is None else now
     with _os_seen_guard:
         key = (cluster_id, vmid)
-        if gen is not None and _os_gen.get(key, 0) != gen:
+        if started is not None and _os_invalidated.get(key, float('-inf')) >= started:
             return
-        if gen is None:
-            _os_gen[key] = _os_gen.get(key, 0) + 1
-        if len(_os_gen) > 2 * _OS_KEPT:
-            _os_gen.clear()   # only ever compared for equality: a reset costs one read at most
+        if started is None:
+            _os_invalidate(key, time.monotonic())
         _os_seen.pop(key, None)
         if len(_os_seen) >= _OS_KEPT:
             for key in [k for k, v in _os_seen.items() if now - v[0] >= _OS_TTL]:
@@ -397,26 +405,26 @@ def _add_os_labels(listed):
             known[key] = ostype
         elif len(todo) < _OS_READS_AT_ONCE and info['type'] in ('qemu', 'lxc') \
                 and _NODE.fullmatch(str(row.get('node') or '')):
-            todo[f'{cluster_id}/{info["vmid"]}'] = (key, mgr, row['node'], info['type'], _os_sig(row),
-                                                    _os_generation(cluster_id, info['vmid']))
+            todo[f'{cluster_id}/{info["vmid"]}'] = (key, mgr, row['node'], info['type'], _os_sig(row))
     if todo:
         from pegaprox.utils.concurrent import run_per_node
+        started = time.monotonic()
 
         def read(mgr, node, vm_type, vmid):
             raw = _guest_config(mgr, node, vm_type, vmid)
             # a tuple, so a read that never ran (None) is told apart from an unread config
             return ('read', raw.get('ostype') if raw is not None else None)
         got = run_per_node({name: (lambda _n, m=mgr, n=node, t=vt, v=key[1]: read(m, n, t, v))
-                            for name, (key, mgr, node, vt, _sig, _gen) in todo.items()},
+                            for name, (key, mgr, node, vt, _sig) in todo.items()},
                            max_concurrent=8, timeout=10, whole=True)
-        for name, (key, mgr, node, vt, sig, gen) in todo.items():
+        for name, (key, mgr, node, vt, sig) in todo.items():
             res = got.get(name)
             if res is None:
                 # cut off by the deadline: tried again in a minute, the next lists go on
                 # with the guests after it
-                _os_remember(key[0], key[1], vt, None, now - _OS_TTL + _OS_RETRY, name=sig, gen=gen)
+                _os_remember(key[0], key[1], vt, None, now - _OS_TTL + _OS_RETRY, name=sig, started=started)
                 continue
-            _os_remember(key[0], key[1], vt, res[1], now, name=sig, gen=gen)
+            _os_remember(key[0], key[1], vt, res[1], now, name=sig, started=started)
             known[key] = _clean_ostype(res[1])
     for cluster_id, mgr, row, info in listed:
         family, label = _os_of(info['type'], known.get((cluster_id, info['vmid'])))
@@ -432,6 +440,8 @@ _QUOTA_SHOWN = ('vms', 'cores', 'memory_gb', 'disk_gb')
 # holds stays with the checks that place them (check_tenant_quota observe=True)
 _QUOTA_SHOWN_FOR = 60
 _quota_shown = {}     # tenant -> (monotonic time, answer)
+_quota_shown_locks = {}
+_quota_shown_guard = threading.Lock()
 
 
 def _quota_and_usage(user):
@@ -442,15 +452,22 @@ def _quota_and_usage(user):
     than the tenant uses."""
     from pegaprox.utils import rbac
     tenant_id = rbac.quota_tenant(user)
-    now = time.monotonic()
     hit = _quota_shown.get(tenant_id)
-    if hit and now - hit[0] < _QUOTA_SHOWN_FOR:
+    if hit and time.monotonic() - hit[0] < _QUOTA_SHOWN_FOR:
         return hit[1]
-    got = _quota_read(rbac, tenant_id)
-    if len(_quota_shown) > 1000:
-        _quota_shown.clear()
-    _quota_shown[tenant_id] = (now, got)
-    return got
+    # one read per tenant at a time: the others wait for it and take its answer
+    with _quota_shown_guard:
+        lock = _quota_shown_locks.setdefault(tenant_id, threading.Lock())
+    with lock:
+        hit = _quota_shown.get(tenant_id)
+        now = time.monotonic()
+        if hit and now - hit[0] < _QUOTA_SHOWN_FOR:
+            return hit[1]
+        got = _quota_read(rbac, tenant_id)
+        if len(_quota_shown) > 1000:
+            _quota_shown.clear()
+        _quota_shown[tenant_id] = (now, got)
+        return got
 
 
 def _quota_read(rbac, tenant_id):

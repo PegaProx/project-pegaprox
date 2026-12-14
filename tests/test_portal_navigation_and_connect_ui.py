@@ -96,6 +96,8 @@ def test_only_plain_addresses_and_user_names_reach_the_command(portal):
     vm = _vm(100, 'alpha', ips=['1.2.3.4;rm -rf /', '$(id)', '192.0.2.7'])
     det = dict(_details(100, ipv4=['10.0.0.1 && reboot']), ciuser='root;reboot')
     p = portal([vm], details={100: det})
+    # the disk row comes from the details only: the user name has reached the page by then
+    p.page.wait_for_selector('#detail >> text=scsi0', timeout=5000)
     p.page.wait_for_selector('#detail .cmd', timeout=5000)
 
     cmd = p.page.locator('#detail .cmd button').get_attribute('data-copy')
@@ -130,3 +132,53 @@ def test_a_quota_the_list_leaves_out_is_not_shown(portal):
 
     assert p.page.locator('.quota-line').count() == 0
     assert 'Quota:' not in p.page.locator('header').inner_text()
+
+
+def test_back_and_forward_keep_the_tab(portal):
+    p = portal([_vm(100, 'alpha')], cfg={'allow_snapshots': True},
+               extra={API + '/vm/snapshots': {'snapshots': [], 'max': 5}})
+    p.open_server_page()
+    p.page.locator('[role=tab]', has_text='Snapshots').click()
+    p.page.wait_for_selector('[role=tab][aria-selected="true"]:has-text("Snapshots")', timeout=5000)
+
+    p.page.go_back()
+    p.page.wait_for_selector('#detail', timeout=5000)
+    p.page.go_forward()
+
+    p.page.wait_for_selector('[role=tab][aria-selected="true"]:has-text("Snapshots")', timeout=5000)
+
+
+class _HeldDetails(_Posting):
+    """The details answer only when the test lets them, as on a busy cluster; everything
+    else answers at once"""
+
+    def __init__(self, *a, **kw):
+        self.held = []
+        super().__init__(*a, **kw)
+
+    def _handle(self, route):
+        if '/vm/details' in route.request.url:
+            self.held.append(route)
+            return None
+        return super()._handle(route)
+
+    def release(self):
+        while self.held:
+            super()._handle(self.held.pop(0))
+
+
+def test_the_iso_dialog_waits_for_the_drive_it_ejects(browser):
+    det = dict(_details(100), cdrom='local:iso/rescue.iso', cdrom_drive='ide2')
+    p = _HeldDetails(browser, [_vm(100, 'alpha')], cfg={'allow_iso_mount': True}, details={100: det},
+                     extra={API + '/vm/isos': {'isos': [{'volid': 'local:iso/other.iso', 'name': 'other.iso', 'size': 1}]}})
+    try:
+        p.page.locator('#detail button', has_text='Choose ISO').click()
+        p.page.wait_for_timeout(600)          # the ISO list is in, the details are not
+        p.release()
+        p.page.wait_for_selector('.modal-card', timeout=8000)
+        p.page.wait_for_timeout(600)
+        p.release()
+
+        assert p.page.locator('.modal-card button', has_text='Eject').count() == 1
+    finally:
+        p.ctx.close()
