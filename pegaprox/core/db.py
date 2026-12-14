@@ -5142,14 +5142,16 @@ class PegaProxDB:
         # and more of SQLite on the one thread of PegaProx: it goes first, two thousand rows per
         # statement and each committed on its own, so the one transaction of everything else
         # stays as it is. Over the index of the cluster: it seeks the rows of the cluster and
-        # walks none of the others, so a cluster without a history costs one lookup
-        while True:
-            cursor.execute('DELETE FROM smart_history WHERE rowid IN (SELECT rowid FROM smart_history '
-                           f'WHERE cluster_id = ? LIMIT {_SMART_DELETE_BATCH})', (cluster_id,))
-            self.conn.commit()
-            if not cursor.rowcount:
-                break
-            _let_the_hub_breathe()
+        # walks none of the others, so a cluster without a history costs one lookup. A database
+        # whose table could not be made at its start loses its cluster all the same
+        if self.query_one("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'smart_history'") is not None:
+            while True:
+                cursor.execute('DELETE FROM smart_history WHERE rowid IN (SELECT rowid FROM smart_history '
+                               f'WHERE cluster_id = ? LIMIT {_SMART_DELETE_BATCH})', (cluster_id,))
+                self.conn.commit()
+                if not cursor.rowcount:
+                    break
+                _let_the_hub_breathe()
         cursor.execute('DELETE FROM clusters WHERE id = ?', (cluster_id,))
         # table names come from sqlite_master (not user input) → safe to interpolate; cluster_id is bound
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
@@ -5279,25 +5281,31 @@ class PegaProxDB:
     def add_smart_samples(self, cluster_id, node, rows):
         """rows: [(disk, devpath, ts, health, wearout, reallocated, pending, media_errors,
         temperature, hours)], one transaction. The numbers are ints or None; None health and
-        devpath are stored as ''."""
+        devpath are stored as ''. How many rows were stored is the answer: a row lands only
+        while the row of its cluster is there, so a cluster removed while its nodes were being
+        read keeps no history, which a later cluster of the same id would inherit."""
         if not rows:
-            return
+            return 0
         cursor = self.conn.cursor()
         try:
+            # MK Dec 2026 (#1132) - the look at the cluster is in the statement, where no read of
+            # the collector can lie between it and the insert
             cursor.executemany(
                 'INSERT INTO smart_history (cluster_id, node, disk, devpath, ts, health, wearout, '
                 'reallocated, pending, media_errors, temperature, hours) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM clusters WHERE id = ?)',
                 [(cluster_id, node, disk, devpath or '', ts, health or '', wearout, reallocated,
-                  pending, media_errors, temperature, hours)
+                  pending, media_errors, temperature, hours, cluster_id)
                  for disk, devpath, ts, health, wearout, reallocated, pending, media_errors,
                  temperature, hours in rows])
+            stored = cursor.rowcount
         except Exception:
             # MK Dec 2026 (#1132) - a row SQLite refuses must not leave the rows before it in an
             # open transaction, where the next commit of anyone would land them
             self.conn.rollback()
             raise
         self.conn.commit()
+        return stored
 
     def smart_history(self, cluster_id, node, disk, since, limit=2000, until=None):
         """The newest `limit` samples of one disk with ts >= since, and <= until where given,
