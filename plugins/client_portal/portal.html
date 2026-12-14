@@ -11,119 +11,339 @@
     <title>Client Portal</title>
     <link rel="stylesheet" href="/static/css/tailwind.min.css">
     <style>
-        :root { --accent: #e57000; --bg: #0d1117; --card: #161b22; --border: #30363d; --text: #e6edf3; --muted: #8b949e; --bar-bg: #21262d; --hover-bg: #1c2128; }
-        [data-theme="light"] { --bg: #f6f8fa; --card: #ffffff; --border: #d0d7de; --text: #1f2328; --muted: #656d76; --bar-bg: #e1e4e8; --hover-bg: #f3f4f6; }
-        body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; margin: 0; transition: background 0.25s, color 0.25s; }
-        /* NS: Tailwind CDN fallbacks -- these get overridden when CDN loads */
-        .flex { display: flex; } .flex-1 { flex: 1 1 0%; } .flex-col { flex-direction: column; } .flex-wrap { flex-wrap: wrap; }
-        .items-center { align-items: center; } .justify-center { justify-content: center; } .justify-between { justify-content: space-between; }
-        .grid { display: grid; } .gap-2 { gap: 0.5rem; } .gap-3 { gap: 0.75rem; } .gap-4 { gap: 1rem; }
-        .grid-cols-1 { grid-template-columns: 1fr; }
-        @media(min-width:768px){ .md\:grid-cols-2 { grid-template-columns: repeat(2,1fr); } }
-        @media(min-width:1280px){ .xl\:grid-cols-3 { grid-template-columns: repeat(3,1fr); } }
-        .p-2 { padding: 0.5rem; } .p-3 { padding: 0.75rem; } .p-4 { padding: 1rem; } .p-5 { padding: 1.25rem; } .p-8 { padding: 2rem; }
-        .px-4 { padding-left: 1rem; padding-right: 1rem; } .px-5 { padding-left: 1.25rem; padding-right: 1.25rem; }
-        .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; } .py-1\.5 { padding-top: 0.375rem; padding-bottom: 0.375rem; }
-        .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; } .py-2\.5 { padding-top: 0.625rem; padding-bottom: 0.625rem; }
-        .pt-3 { padding-top: 0.75rem; }
-        .mb-1 { margin-bottom: 0.25rem; } .mb-2 { margin-bottom: 0.5rem; } .mb-3 { margin-bottom: 0.75rem; }
-        .mb-4 { margin-bottom: 1rem; } .mb-6 { margin-bottom: 1.5rem; }
-        .mt-1 { margin-top: 0.25rem; } .mt-2 { margin-top: 0.5rem; }
-        .mx-4 { margin-left: 1rem; margin-right: 1rem; } .mx-auto { margin-left: auto; margin-right: auto; }
-        .w-full { width: 100%; } .max-w-sm { max-width: 24rem; } .max-w-lg { max-width: 32rem; } .max-w-4xl { max-width: 56rem; }
-        .max-h-60 { max-height: 15rem; } .min-h-screen { min-height: 100vh; }
-        .overflow-hidden { overflow: hidden; } .overflow-y-auto { overflow-y: auto; }
-        .text-center { text-align: center; } .text-right { text-align: right; }
-        .text-xs { font-size: 0.75rem; line-height: 1rem; } .text-sm { font-size: 0.875rem; line-height: 1.25rem; }
-        .text-lg { font-size: 1.125rem; line-height: 1.75rem; } .text-xl { font-size: 1.25rem; line-height: 1.75rem; }
-        .font-medium { font-weight: 500; } .font-semibold { font-weight: 600; } .font-bold { font-weight: 700; }
-        .rounded-lg { border-radius: 0.5rem; } .rounded-xl { border-radius: 0.75rem; }
-        .rounded-t-xl { border-radius: 0.75rem 0.75rem 0 0; } .rounded-b-xl { border-radius: 0 0 0.75rem 0.75rem; }
-        .rounded-full { border-radius: 9999px; } .border-t { border-top: 1px solid; }
-        .space-y-2 > * + * { margin-top: 0.5rem; } .space-y-3 > * + * { margin-top: 0.75rem; }
-        .animate-spin { animation: spin 1s linear infinite; }
+        /* MK Dec 2026 - colours of the redesigned portal, dark is the default.
+           Every text pair here measures 4.5:1 or more against the panel it sits on. */
+        :root {
+            --accent: #e57000; --accent-ink: #111216;
+            --bg: #0C0D10; --panel: #111318; --panel2: #0C0D10; --border: #23262D; --text: #E8E9EC; --muted: #A1A7B0;
+            --btn: #15171C; --btn-border: #2A2E36; --track: #23262D; --row-sel: #181B21; --chip-sel: #2A2E36; --tab-sel: #1C1F26;
+            --danger: #F2A3A3; --danger-line: #D9534F; --danger-fill: #B3261E;
+            --ok: #1F9D60; --off: #8A909B; --c-mem: #4F6EF7; --c-disk: #2BA37A; --c-net: #9B6CF0;
+            --shadow: 0 16px 48px rgba(0,0,0,0.55);
+            --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+            color-scheme: dark;
+        }
+        [data-theme="light"] {
+            --bg: #F4F5F7; --panel: #FFFFFF; --panel2: #F7F8FA; --border: #E2E5EA; --text: #15171B; --muted: #59606C;
+            --btn: #FFFFFF; --btn-border: #D3D8DF; --track: #E7EAEE; --row-sel: #F1F3F6; --chip-sel: #FFFFFF; --tab-sel: #F1F3F6;
+            --danger: #B3261E; --shadow: 0 16px 48px rgba(20,24,32,0.16);
+            color-scheme: light;
+        }
+        *, *::before, *::after { box-sizing: border-box; }
+        html { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; -webkit-text-size-adjust: 100%; }
+        body { margin: 0; min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 1fr auto;
+               background: var(--bg); color: var(--text); font-family: inherit; font-size: 14px; line-height: 1.45; transition: background 0.2s, color 0.2s; }
+        h1, h2, h3, p { margin: 0; font-size: inherit; font-weight: inherit; }
+        button, input, select { font: inherit; color: inherit; margin: 0; }
+        button { cursor: pointer; }
+        a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+        a:hover { opacity: 0.85; }
+        .mono, code { font-family: var(--mono); }
+        :focus { outline: none; }
+        :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        ::placeholder { color: var(--muted); opacity: 1; }
+        [hidden] { display: none !important; }
+        .sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+        .grow { flex: 1; min-width: 0; }
+        .muted { color: var(--muted); }
+        .wrap { width: 100%; max-width: 1280px; margin: 0 auto; padding-left: 32px; padding-right: 32px; }
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-        /* component styles */
-        .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; transition: border-color 0.2s, box-shadow 0.2s, background 0.25s; }
-        .card:hover { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(229,112,0,0.1); }
-        .card-running { border-top: 2px solid var(--accent); }
-        .btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 8px; font-size: 13px; cursor: pointer; transition: all 0.15s; border: none; font-weight: 500; line-height: 1.4; }
-        .btn-accent { background: var(--accent); color: white; }
-        .btn-accent:hover { filter: brightness(1.15); }
-        .btn-danger { background: #da3633; color: white; }
-        .btn-danger:hover { background: #b62324; }
-        .btn-ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); }
-        .btn-ghost:hover { background: var(--border); color: var(--text); }
-        .btn:disabled { opacity: 0.4; cursor: not-allowed; }
-        .input { width: 100%; padding: 10px 14px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; color: var(--text); font-size: 14px; outline: none; box-sizing: border-box; transition: background 0.25s, border-color 0.25s, color 0.25s; }
-        .input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(229,112,0,0.15); }
-        .bar { height: 6px; background: var(--bar-bg); border-radius: 3px; overflow: hidden; }
-        .bar-fill { height: 100%; border-radius: 3px; transition: width 0.5s ease; }
-        .badge { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 2px 8px; border-radius: 12px; font-weight: 600; }
-        .badge-running { background: rgba(63,185,80,0.15); color: #3fb950; }
-        .badge-stopped { background: rgba(139,148,158,0.15); color: #8b949e; }
-        .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: flex; align-items: center; justify-content: center; z-index: 100; backdrop-filter: blur(4px); }
-        .toast { position: fixed; top: 16px; right: 16px; max-width: min(28rem, calc(100vw - 32px)); padding: 10px 18px; border-radius: 8px; font-size: 13px; z-index: 200; color: white; animation: fadeIn 0.25s; box-shadow: 0 4px 12px rgba(0,0,0,0.3); }
-        @keyframes fadeIn { from { opacity: 0; transform: translateY(-8px); } }
-        .login-bg { background: radial-gradient(ellipse at 50% 0%, rgba(229,112,0,0.08) 0%, transparent 60%); }
-        .login-card { box-shadow: 0 8px 32px rgba(0,0,0,0.4); }
-        [data-theme="light"] .login-card { box-shadow: 0 8px 32px rgba(0,0,0,0.1); }
-        #pegaprox-branding { background: var(--bg); border-top: 1px solid var(--border); padding: 10px; text-align: center; font-size: 11px; color: #484f58; transition: background 0.25s; }
-        #pegaprox-branding a { color: var(--accent); text-decoration: none; }
-        .vm-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
-        .vm-meta { display: flex; align-items: center; gap: 6px; }
-        .vm-actions { display: flex; gap: 8px; flex-wrap: wrap; padding-top: 8px; border-top: 1px solid var(--border); margin-top: 12px; }
-
-        /* skeleton loader */
         @keyframes shimmer { 0% { background-position: -400px 0; } 100% { background-position: 400px 0; } }
-        .skeleton-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-        .skeleton-line { height: 12px; border-radius: 4px; background: linear-gradient(90deg, var(--border) 25%, var(--hover-bg) 37%, var(--border) 63%); background-size: 800px 100%; animation: shimmer 1.5s infinite linear; }
-        .skeleton-bar { height: 6px; border-radius: 3px; margin-top: 6px; background: linear-gradient(90deg, var(--border) 25%, var(--hover-bg) 37%, var(--border) 63%); background-size: 800px 100%; animation: shimmer 1.5s infinite linear; }
-        .skeleton-badge { width: 72px; height: 18px; border-radius: 12px; background: linear-gradient(90deg, var(--border) 25%, var(--hover-bg) 37%, var(--border) 63%); background-size: 800px 100%; animation: shimmer 1.5s infinite linear; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(-6px); } }
 
-        /* dashboard summary */
-        .dash-summary { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 16px; background: var(--card); border: 1px solid var(--border); border-radius: 10px; font-size: 13px; transition: background 0.25s; }
-        .dash-summary .sum-badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 12px; font-weight: 600; font-size: 12px; }
-        .dash-summary .sum-stat { color: var(--muted); display: inline-flex; align-items: center; gap: 4px; }
-        .dash-summary .sum-stat b { color: var(--text); font-weight: 600; }
+        #app { grid-row: 1; grid-column: 1; min-width: 0; display: flex; flex-direction: column; }
+        .accent-bar { height: 4px; background: var(--accent); flex: none; }
 
-        /* search/filter bar */
-        .filter-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; }
-        .filter-bar .search-input { flex: 1; min-width: 180px; padding: 7px 12px 7px 32px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; color: var(--text); font-size: 13px; outline: none; box-sizing: border-box; transition: background 0.25s, border-color 0.15s; }
-        .filter-bar .search-input:focus { border-color: var(--accent); }
-        .filter-bar .search-wrap { position: relative; flex: 1; min-width: 180px; }
-        .filter-bar .search-icon { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 13px; pointer-events: none; }
-        .filter-btn { padding: 5px 12px; border-radius: 8px; border: 1px solid var(--border); background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; font-weight: 500; transition: all 0.15s; }
-        .filter-btn:hover { background: var(--border); color: var(--text); }
-        .filter-btn.active { background: var(--accent); color: white; border-color: var(--accent); }
-        .filter-count { color: var(--muted); font-size: 12px; white-space: nowrap; margin-left: auto; }
+        /* header */
+        .top { background: var(--panel); border-bottom: 1px solid var(--border); }
+        .top-in { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; padding-top: 14px; padding-bottom: 14px; }
+        .brand { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+        .brand-title { font-weight: 700; font-size: 16px; overflow-wrap: anywhere; }
+        .brand-sub { font-size: 13px; color: var(--muted); }
+        .top-link { font-size: 14px; color: var(--muted); }
+        .pill { display: inline-flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 999px; font-size: 13px; color: var(--muted); white-space: nowrap; }
+        .pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+        .acct { position: relative; }
+        .acct-btn { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 12px; background: var(--btn); border: 1px solid var(--btn-border); border-radius: 10px; font-size: 14px; color: var(--text); }
+        .acct-btn:hover { background: var(--row-sel); }
+        .avatar { width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; flex: none; }
+        .menu { position: absolute; right: 0; top: calc(100% + 6px); min-width: 230px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); padding: 6px; z-index: 60; display: flex; flex-direction: column; }
+        .menu-item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--text); text-align: left; font-size: 14px; text-decoration: none; }
+        .menu-item:hover { background: var(--row-sel); opacity: 1; }
+        .menu-item.is-danger { color: var(--danger); }
+        .menu-note { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 10px; color: var(--muted); font-size: 13px; }
+        .menu-sep { height: 1px; background: var(--border); margin: 6px 4px; }
 
-        /* confirm modal */
-        .confirm-modal { width: 100%; max-width: 22rem; margin: 0 16px; padding: 24px; text-align: center; }
-        .confirm-icon { font-size: 36px; margin-bottom: 12px; line-height: 1; }
-        .confirm-msg { color: var(--text); font-size: 14px; margin-bottom: 20px; line-height: 1.5; }
-        .confirm-btns { display: flex; gap: 10px; justify-content: center; }
-        .confirm-btns .btn { min-width: 90px; justify-content: center; }
+        /* buttons */
+        .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--btn-border); background: var(--btn); color: var(--text); font-size: 14px; font-weight: 500; line-height: 1.2; white-space: nowrap; text-decoration: none; transition: background 0.15s, filter 0.15s; }
+        .btn:hover:not(:disabled) { background: var(--row-sel); }
+        .btn-primary { background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
+        .btn-primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+        .btn-danger { background: transparent; border-color: var(--danger-line); color: var(--danger); font-weight: 600; }
+        .btn-danger:hover:not(:disabled) { background: rgba(217,83,79,0.1); }
+        .btn-danger-fill { background: var(--danger-fill); border-color: transparent; color: #fff; font-weight: 600; }
+        .btn-danger-fill:hover:not(:disabled) { background: var(--danger-fill); filter: brightness(1.1); }
+        .btn-sm { min-height: 36px; padding: 0 12px; border-radius: 8px; font-size: 13px; }
+        .btn-xs { min-height: 32px; padding: 0 10px; border-radius: 7px; font-size: 12px; background: transparent; }
+        .btn:disabled, .ibtn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .btn-link { background: none; border: 0; padding: 0 2px; min-height: 32px; color: var(--muted); font-size: 13px; text-decoration: underline; text-underline-offset: 2px; justify-self: start; }
+        .btn-link:hover { color: var(--text); }
+        .btn-link.is-danger { color: var(--danger); }
+        .ibtn { width: 40px; height: 40px; flex: none; padding: 0; border-radius: 9px; border: 1px solid var(--btn-border); background: var(--btn); color: var(--text); display: inline-flex; align-items: center; justify-content: center; }
+        .ibtn:hover:not(:disabled) { background: var(--row-sel); }
+        .ibtn-sm { width: 36px; height: 36px; border-radius: 8px; }
+        .ibtn-lg { width: 44px; height: 44px; border-radius: 10px; }
+        .spinner { width: 16px; height: 16px; border: 2px solid var(--btn-border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
 
-        /* VNC overlay + fullscreen */
-        .vnc-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: #000; z-index: 2; color: var(--muted); flex-direction: column; gap: 10px; }
+        /* list page */
+        .main { flex: 1; padding-top: 28px; padding-bottom: 40px; display: flex; flex-direction: column; gap: 24px; }
+        .page-head { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px; }
+        .page-head .grow { flex: 1 1 320px; }
+        .title { font-size: 28px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.2; }
+        .lead { margin-top: 6px; color: var(--muted); font-size: 14px; }
+        .head-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+        .quota-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 22px; padding: 12px 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; font-size: 13px; color: var(--muted); }
+        .quota-line b { color: var(--text); font-weight: 600; }
+        .quota-line .ql { color: var(--text); font-weight: 600; }
+        .split { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; }
+        .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; }
+        .list-panel { flex: 999 1 560px; min-width: 0; overflow: hidden; }
+        .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+        .seg { display: flex; gap: 4px; background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 3px; }
+        .seg button { min-height: 36px; padding: 0 12px; border-radius: 7px; border: 0; background: transparent; color: var(--muted); font-size: 13px; font-weight: 600; white-space: nowrap; }
+        .seg button:hover { color: var(--text); }
+        .seg button[aria-pressed="true"] { background: var(--chip-sel); color: var(--text); }
+        [data-theme="light"] .seg button[aria-pressed="true"] { box-shadow: 0 1px 2px rgba(20,24,32,0.12), 0 0 0 1px var(--border); }
+        .search { flex: 1 1 200px; display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; color: var(--muted); }
+        .search:focus-within { border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 1px; }
+        .search input { flex: 1; min-width: 0; background: transparent; border: 0; padding: 8px 0; font-size: 13px; color: var(--text); }
+        .search input:focus-visible { outline: none; }
+        .vm-row { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 14px 16px; border-bottom: 1px solid var(--border); transition: background 0.15s; }
+        .vm-row:hover { background: var(--row-sel); }
+        .vm-row.is-sel { background: var(--row-sel); box-shadow: inset 3px 0 0 var(--accent); }
+        .vm-pick { flex: 1 1 220px; min-width: 0; display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--text); text-align: left; }
+        .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; display: inline-block; }
+        .dot.on { background: var(--ok); }
+        .dot.off { border: 2px solid var(--off); }
+        .pick-txt { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+        .pick-name { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 15px; font-weight: 600; }
+        .vm-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .kind { flex: none; font-size: 11px; font-weight: 700; line-height: 1.4; color: var(--muted); border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px; }
+        .pick-sub { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .vm-ip { flex: 0 1 130px; min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .mini { flex: 0 1 180px; min-width: 130px; display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--muted); }
+        .mini > div { display: flex; align-items: center; gap: 8px; }
+        .mini .lbl { width: 32px; flex: none; }
+        .track { flex: 1; height: 4px; border-radius: 2px; background: var(--track); overflow: hidden; }
+        .track-lg { height: 5px; border-radius: 3px; }
+        .fill { display: block; height: 100%; border-radius: inherit; }
+        .row-acts { display: flex; gap: 6px; margin-left: auto; }
+        .list-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 10px 16px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+        .list-foot .grow { flex: 1 1 200px; }
+        .empty { padding: 56px 24px; text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 8px; }
+        .empty h2 { font-size: 17px; font-weight: 600; color: var(--text); }
+        .skel { height: 12px; border-radius: 4px; background: linear-gradient(90deg, var(--track) 25%, var(--row-sel) 40%, var(--track) 60%); background-size: 800px 100%; animation: shimmer 1.4s linear infinite; }
+
+        /* details */
+        .detail { flex: 1 1 380px; min-width: 0; padding: 20px; display: flex; flex-direction: column; gap: 20px; }
+        .d-head { display: flex; align-items: center; gap: 12px; }
+        .d-head .dot { width: 12px; height: 12px; }
+        .d-head h2 { font-size: 20px; font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
+        .d-sub { font-size: 13px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+        .vm-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+        .vm-actions .span2 { grid-column: span 2; }
+        .sec { display: flex; flex-direction: column; gap: 8px; }
+        .sec-h { display: flex; align-items: center; gap: 10px; min-height: 36px; }
+        .cap { flex: 1; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700; }
+        .cmd { display: flex; align-items: center; gap: 8px; background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 8px 8px 8px 12px; }
+        .cmd .mono { flex: 1; min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
+        .kv { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 6px 10px; font-size: 12px; }
+        .kv .k { color: var(--muted); }
+        .kv .v { overflow-wrap: anywhere; }
+        .item { display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; font-size: 13px; }
+        .item-lg { padding: 12px 14px; font-size: 14px; }
+        .item svg { flex: none; }
+        .item-name { font-weight: 600; overflow-wrap: anywhere; }
+        .item-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+        .item-lg .item-sub { font-size: 13px; }
+        .bus { width: 56px; flex: none; color: var(--muted); }
+        .note { font-size: 13px; color: var(--muted); }
+        .danger-zone { border-top: 1px solid var(--border); padding-top: 16px; display: flex; align-items: center; gap: 12px; }
+        .back { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 4px 0 0; border: 0; background: none; color: var(--muted); font-size: 14px; align-self: flex-start; }
+        .back:hover { color: var(--text); }
+
+        /* server page */
+        .srv-head { padding: 20px; display: flex; flex-wrap: wrap; gap: 20px; align-items: center; }
+        .srv-id { flex: 1 1 360px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+        .srv-name { display: flex; align-items: center; gap: 12px; min-width: 0; }
+        .srv-name .dot { width: 12px; height: 12px; }
+        .srv-name h1 { font-size: 26px; font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; min-width: 0; }
+        .srv-name .kind { font-size: 12px; padding: 2px 8px; border-radius: 6px; }
+        .srv-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--muted); }
+        .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+        .ip-chip { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; border-radius: 9px; border: 1px solid var(--btn-border); background: var(--panel2); color: var(--text); max-width: 100%; }
+        .ip-chip .t { font-size: 11px; font-weight: 700; color: var(--muted); }
+        .ip-chip .mono { font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
+        .srv-acts { display: flex; gap: 8px; }
+        .srv-body { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; }
+        .tabs { flex: 1 1 200px; padding: 8px; display: flex; flex-direction: column; gap: 2px; }
+        .tab { min-height: 44px; padding: 0 12px; border-radius: 9px; border: 0; background: transparent; color: var(--muted); font-size: 14px; font-weight: 500; text-align: left; display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+        .tab::before { content: ""; width: 4px; height: 18px; border-radius: 2px; background: transparent; flex: none; }
+        .tab:hover { color: var(--text); }
+        .tab[aria-selected="true"] { background: var(--tab-sel); color: var(--text); font-weight: 700; }
+        .tab[aria-selected="true"]::before { background: var(--accent); }
+        .tab-body { flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+        .box { padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+        .box h2 { font-size: 16px; font-weight: 700; }
+        .box-h { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+        .box-h h2 { flex: 1; }
+        .box-row { flex-direction: row; flex-wrap: wrap; gap: 20px; }
+        .box-row > div { flex: 1 1 280px; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+        .box-danger { border-color: var(--danger-line); }
+        .res { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+        .res-h { display: flex; gap: 8px; }
+        .res-h .k { flex: 1; color: var(--muted); }
+        .res-h .v { font-weight: 600; }
+        .res .track { flex: none; }
+        .del-row { display: flex; flex-wrap: wrap; gap: 10px; }
+        .del-row .input { flex: 1 1 220px; width: auto; }
+
+        /* graphs */
+        .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 12px; }
+        .chart { position: relative; background: var(--panel2); border: 1px solid var(--border); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+        .chart-h { display: flex; align-items: baseline; gap: 8px; }
+        .chart-now { font-size: 18px; font-weight: 700; }
+        .chart svg { width: 100%; height: auto; display: block; overflow: visible; touch-action: pan-y; }
+        .chart .gl line { stroke: var(--border); stroke-width: 1; }
+        .chart text { fill: var(--muted); font-size: 11px; font-family: inherit; }
+        .chart .xh { stroke: var(--muted); stroke-width: 1; }
+        .chart-f { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); }
+        .key { display: inline-block; width: 14px; height: 2px; border-radius: 1px; vertical-align: middle; margin-right: 6px; }
+        .tip { position: absolute; top: 44px; pointer-events: none; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px; font-size: 12px; box-shadow: var(--shadow); white-space: nowrap; z-index: 5; display: flex; flex-direction: column; gap: 2px; }
+        .tip b { font-weight: 700; }
+        .tip .when { color: var(--muted); }
+
+        /* phone cards */
+        .cards { display: flex; flex-direction: column; gap: 10px; }
+        .vm-card { position: relative; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+        .c-top { display: flex; align-items: center; gap: 10px; }
+        .c-name { flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; padding: 0; border: 0; background: none; color: var(--text); text-align: left; font-size: 15px; font-weight: 600; }
+        .c-meta { display: flex; gap: 8px; font-size: 12px; color: var(--muted); }
+        .c-meta .mono { color: var(--text); }
+        .c-acts { display: flex; gap: 8px; }
+        .c-acts .btn { flex: 1; padding: 0 8px; font-size: 13px; font-weight: 600; }
+        .c-more-wrap { position: relative; flex: none; }
+        .c-more-wrap .ibtn { width: 44px; height: 44px; border-radius: 10px; }
+        .c-menu { top: calc(100% + 6px); }
+
+        /* modals */
+        .modal-bg { position: fixed; inset: 0; z-index: 100; background: rgba(5,6,8,0.62); display: flex; align-items: center; justify-content: center; padding: 16px; animation: fadeIn 0.15s; }
+        .modal-card { width: 100%; max-width: 30rem; max-height: calc(100vh - 32px); overflow-y: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow); padding: 22px; display: flex; flex-direction: column; gap: 16px; }
+        .modal-h { display: flex; align-items: center; gap: 12px; }
+        .modal-h h2 { flex: 1; min-width: 0; font-size: 18px; font-weight: 700; overflow-wrap: anywhere; }
+        .modal-h h2.is-danger { color: var(--danger); }
+        .form { display: flex; flex-direction: column; gap: 14px; }
+        .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+        .field label, .field .lbl { font-size: 12px; font-weight: 600; color: var(--muted); }
+        .row3 { display: flex; gap: 8px; }
+        .row3 > .field { flex: 1; }
+        .input { width: 100%; min-height: 44px; padding: 0 12px; background: var(--panel2); border: 1px solid var(--btn-border); border-radius: 10px; color: var(--text); font-size: 14px; transition: border-color 0.15s; }
+        .input:focus { border-color: var(--accent); }
+        .hint { font-size: 12px; color: var(--muted); }
+        .quota-note { font-size: 12px; color: var(--muted); }
+        .alert { padding: 10px 12px; border-radius: 10px; font-size: 13px; border: 1px solid var(--danger-line); color: var(--danger); background: rgba(217,83,79,0.08); }
+        .scroll-list { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+        .confirm-modal { max-width: 24rem; text-align: center; align-items: center; }
+        .confirm-icon { width: 44px; height: 44px; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: var(--row-sel); color: var(--text); }
+        .confirm-icon.is-danger { color: var(--danger); }
+        .confirm-msg { font-size: 14px; line-height: 1.5; white-space: pre-line; overflow-wrap: anywhere; }
+        .confirm-btns { display: flex; gap: 10px; justify-content: center; width: 100%; }
+        .confirm-btns .btn { flex: 1; }
+        .toasts { position: fixed; top: 16px; right: 16px; z-index: 200; display: flex; flex-direction: column; gap: 8px; max-width: min(28rem, calc(100vw - 32px)); }
+        .toast { padding: 12px 16px 12px 14px; border-radius: 10px; font-size: 13px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 4px solid var(--tc, #4F6EF7); box-shadow: var(--shadow); animation: fadeIn 0.2s; }
+
+        /* console */
+        .console { width: 100%; max-width: 80rem; height: calc(100vh - 48px); display: flex; flex-direction: column; }
+        .console-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; background: var(--panel); border: 1px solid var(--border); border-bottom: 0; border-radius: 12px 12px 0 0; font-size: 13px; }
+        #vnc-wrap { flex: 1; min-height: 0; position: relative; border: 1px solid var(--border); border-top: 0; border-radius: 0 0 12px 12px; overflow: hidden; background: #000; }
+        .vnc-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: #000; z-index: 2; color: #A1A7B0; flex-direction: column; gap: 10px; }
         .vnc-overlay .vnc-spinner { width: 32px; height: 32px; border: 3px solid #333; border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
         .vnc-status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; }
-        .vnc-status-dot.connected { background: #3fb950; }
+        .vnc-status-dot.connected { background: #1F9D60; }
         .vnc-status-dot.connecting { background: #e3b341; }
-        .vnc-status-dot.disconnected { background: #da3633; }
+        .vnc-status-dot.disconnected { background: #D9534F; }
 
-        /* last refreshed footer */
-        .refresh-footer { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 6px 16px; font-size: 11px; color: var(--muted); }
+        /* login */
+        .login { flex: 1; display: flex; align-items: center; justify-content: center; padding: 40px 16px; }
+        .login-card { width: 100%; max-width: 400px; padding: 28px; display: flex; flex-direction: column; gap: 18px; box-shadow: var(--shadow); }
+        .login-head { text-align: center; }
+        .login-head h1 { font-size: 22px; font-weight: 700; }
+        .login-head p { margin-top: 6px; color: var(--muted); font-size: 14px; }
+        .or { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; }
+        .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 
-        /* theme toggle */
-        .theme-toggle { background: transparent; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; padding: 4px 8px; font-size: 16px; line-height: 1; color: var(--muted); transition: all 0.15s; display: inline-flex; align-items: center; }
-        .theme-toggle:hover { background: var(--border); color: var(--text); }
+        /* footer: the hoster's line, with the PegaProx notice laid over its right end */
+        #site-foot { grid-row: 2; grid-column: 1; background: var(--panel); border-top: 1px solid var(--border); }
+        #site-foot:empty { display: none; }
+        #site-foot .in { display: flex; align-items: center; min-height: 60px; padding-top: 12px; padding-bottom: 12px; padding-right: calc(48px + var(--brand-w, 470px)); font-size: 13px; color: var(--muted); }
+        #pegaprox-branding { grid-row: 2; grid-column: 1; justify-self: end; align-self: center; width: fit-content; max-width: calc(100% - 32px);
+                             margin: 12px max(32px, calc((100% - 1280px) / 2 + 32px)) 12px 16px; padding: 6px 14px; border: 1px solid var(--border); border-radius: 999px;
+                             background: var(--panel); font-size: 12px; line-height: 1.5; color: var(--muted); text-align: center; transition: background 0.2s; }
+        #pegaprox-branding a { color: var(--text); font-weight: 600; text-decoration: none; }
+        #pegaprox-branding a:hover { text-decoration: underline; }
+        body.is-login #pegaprox-branding { justify-self: center; margin: 0 16px 24px; }
+        @media (max-width: 900px) {
+            body { grid-template-rows: 1fr auto auto; }
+            #site-foot .in { padding-right: 32px; justify-content: center; text-align: center; }
+            #pegaprox-branding { grid-row: 3; justify-self: center; margin: 14px 16px 18px; }
+            body.is-login #pegaprox-branding { grid-row: 2; }
+        }
+
+        /* phone */
+        @media (max-width: 640px) {
+            .wrap { padding-left: 16px; padding-right: 16px; }
+            .top-in { gap: 12px; padding-top: 10px; padding-bottom: 10px; }
+            .brand-sub, .top-link, .top .pill, .acct-name, .acct-btn .chev { display: none; }
+            .acct-btn { padding: 0; width: 44px; height: 44px; border-radius: 50%; border: 0; background: transparent; justify-content: center; }
+            .acct-btn .avatar { width: 44px; height: 44px; font-size: 13px; }
+            .top #br { width: 44px; height: 44px; }
+            .main { padding-top: 14px; padding-bottom: 24px; gap: 12px; }
+            .title { font-size: 22px; }
+            .lead { margin-top: 2px; font-size: 13px; }
+            .page-head { align-items: center; gap: 10px; }
+            .page-head .grow { flex: 1 1 150px; }
+            .quota-line { gap: 4px 14px; padding: 10px 12px; font-size: 12px; }
+            .toolbar { padding: 0; border: 0; }
+            .seg { flex: 1 1 100%; }
+            .seg button { flex: 1; min-height: 44px; }
+            .search { min-height: 44px; }
+            .btn-sm, .btn-xs, .btn-link, .back { min-height: 44px; }
+            .ibtn, .ibtn-sm { width: 44px; height: 44px; }
+            .ip-chip { min-height: 44px; }
+            .detail { padding: 16px; }
+            .srv-head { padding: 16px; gap: 14px; }
+            .srv-name h1 { font-size: 22px; }
+            .srv-acts { width: 100%; }
+            .srv-acts .btn { flex: 1; }
+            .tabs { flex-direction: row; overflow-x: auto; flex-basis: 100%; }
+            .tab { flex: none; }
+            .tab::before { display: none; }
+            .box { padding: 16px; }
+            .row3 { flex-direction: column; }
+            .modal-card { padding: 18px; }
+            .console { height: calc(100vh - 32px); }
+            #site-foot .in { padding-right: 16px; }
+            #pegaprox-branding { border-radius: 14px; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { animation-duration: 0.01ms !important; transition: none !important; }
+        }
     </style>
 </head>
-<body class="min-h-screen flex flex-col">
+<body>
 
-<div id="app" class="flex-1 flex flex-col"></div>
+<div id="app"></div>
+<div id="site-foot"></div>
 
 <!-- REQUIRED LEGAL NOTICE — do not remove, hide, disable, or alter.
      This "Powered by PegaProx" attribution is a REQUIRED author attribution under
@@ -172,6 +392,9 @@ function safeNum(v, max){
     return n;
 }
 
+// MK Dec 2026 - a support or terms link from config.json is a link only when it is a web address
+const safeUrl = (u) => (typeof u === 'string' && /^https?:\/\//i.test(u.trim())) ? u.trim() : '';
+
 // branding check - LW
 function checkBrand(){
     const f=document.getElementById('pegaprox-branding');
@@ -188,10 +411,44 @@ if(savedTheme === 'light') document.documentElement.setAttribute('data-theme', '
 
 const API=window.location.origin;
 const P=`${API}/api/plugins/client_portal/api`;
-let S={screen:'login',user:null,sid:sessionStorage.getItem('portal-sid'),vms:[],cfg:{},loading:false,err:null,modal:null,searchQuery:'',filterStatus:'all',lastRefresh:null,theme:savedTheme,oidcEnabled:false,oidcButtonText:'Sign in with SSO'};
+let S={screen:'login',user:null,sid:sessionStorage.getItem('portal-sid'),vms:[],cfg:{},loading:false,err:null,modal:null,searchQuery:'',filterStatus:'all',lastRefresh:null,theme:savedTheme,oidcEnabled:false,oidcButtonText:'Sign in with SSO',
+    // the selected guest, which page shows it, and what was fetched for it (kept for the session)
+    sel:null,view:'list',tab:'overview',range:'day',phoneDetail:false,menu:false,cardMenu:null,
+    quota:null,usage:null,details:{},snaps:{},rrd:{},isos:{},pols:{}};
 
 // confirm modal state
 let pendingConfirm = null;
+
+const phoneMq = window.matchMedia('(max-width: 640px)');
+const isPhone = () => phoneMq.matches;
+
+const svgIcon = (d, size) => `<svg width="${size||16}" height="${size||16}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${d}</svg>`;
+const IC = {
+    power: svgIcon('<path d="M12 3v9"/><path d="M6.4 7.4a8 8 0 1 0 11.2 0"/>'),
+    console: svgIcon('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>'),
+    play: svgIcon('<path d="M7 4v16l13-8z"/>', 14),
+    plus: svgIcon('<path d="M12 5v14M5 12h14"/>'),
+    copy: svgIcon('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>', 15),
+    down: svgIcon('<path d="m6 9 6 6 6-6"/>', 14),
+    left: svgIcon('<path d="m15 18-6-6 6-6"/>'),
+    more: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>',
+    disk: svgIcon('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 15h.01M11 15h6"/>'),
+    disc: svgIcon('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/>'),
+    search: svgIcon('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>', 15),
+    sun: svgIcon('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
+    moon: svgIcon('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>'),
+    key: svgIcon('<circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.8-9.8M17 6l3 3M14.5 8.5l2 2"/>'),
+    shield: svgIcon('<path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/>'),
+    check: svgIcon('<path d="m5 12 5 5 9-10"/>'),
+    out: svgIcon('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>'),
+    refresh: svgIcon('<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>', 14),
+    x: svgIcon('<path d="M18 6 6 18M6 6l12 12"/>'),
+    warn: svgIcon('<path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17h.01"/>', 22),
+    help: svgIcon('<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7M12 17h.01"/>', 22),
+    server: svgIcon('<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>', 36),
+    full: svgIcon('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
+    ext: svgIcon('<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>'),
+};
 
 async function api(url,opt={}){
     const h={...opt.headers};
@@ -201,12 +458,15 @@ async function api(url,opt={}){
 }
 
 function toast(m,t='info',ms=3500){
-    const colors={error:'#da3633',success:'#238636',info:'#1f6feb'};
+    const colors={error:'#D9534F',success:'#1F9D60',info:'#4F6EF7'};
+    let box=document.getElementById('toasts');
+    if(!box){box=document.createElement('div');box.id='toasts';box.className='toasts';document.body.appendChild(box);}
     const e=document.createElement('div');
     e.className='toast';
-    e.style.background=colors[t]||colors.info;
+    e.setAttribute('role',t==='error'?'alert':'status');
+    e.style.setProperty('--tc',colors[t]||colors.info);
     e.textContent=m;
-    document.body.appendChild(e);
+    box.appendChild(e);
     setTimeout(()=>e.remove(),ms);
 }
 
@@ -228,17 +488,72 @@ function fmtTime(d){
     return d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'});
 }
 
+// sizes the plugin sends in GB (vm/details, quota)
+function fmtGB(gb){
+    const n=safeNum(gb);
+    if(n>=1024)return(n/1024).toFixed(n%1024?1:0)+' TB';
+    return(n>=10||Number.isInteger(n)?Math.round(n):n.toFixed(1))+' GB';
+}
+function fmtMem(b){
+    const n=safeNum(b);
+    if(n<1073741824)return Math.round(n/1048576)+' MB';
+    return dec(n/1073741824)+' GB';
+}
+// one decimal where it says something: 12.5, 8, 140
+const dec = (x) => { const r=Math.round(x*10)/10; return (r>=100||Number.isInteger(r))?String(Math.round(r)):r.toFixed(1); };
+// rates in decimal units, so the axis ticks come out as round numbers
+function fmtRate(b){
+    const n=safeNum(b);
+    if(n>=1e9)return dec(n/1e9)+' GB/s';
+    if(n>=1e6)return dec(n/1e6)+' MB/s';
+    if(n>=1e3)return dec(n/1e3)+' KB/s';
+    return Math.round(n)+' B/s';
+}
+function fmtBits(b){
+    const n=safeNum(b);
+    if(n>=1e9)return dec(n/1e9)+' Gbit/s';
+    if(n>=1e6)return dec(n/1e6)+' Mbit/s';
+    if(n>=1e3)return dec(n/1e3)+' kbit/s';
+    return Math.round(n)+' bit/s';
+}
+const fmtSize = (bytes) => fmtGB(safeNum(bytes)/1073741824);
+// the page is English, so are its day and month names
+const DL = 'en-GB';
+function fmtWhen(ts){
+    const n=safeNum(ts);
+    if(!n)return'';
+    const d=new Date(n*1000), now=new Date();
+    const hm=d.toLocaleTimeString(DL, {hour:'2-digit',minute:'2-digit'});
+    const day0=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate()).getTime();
+    const ago=Math.round((day0(now)-day0(d))/86400000);
+    if(ago===0)return'Today, '+hm;
+    if(ago===1)return'Yesterday, '+hm;
+    if(ago>1&&ago<7)return d.toLocaleDateString(DL, {weekday:'short'})+', '+hm;
+    return d.toLocaleDateString(DL, {day:'numeric',month:'short',year:'numeric'});
+}
+
+// text on the accent: the darker or the lighter ink, whichever reads better on the hoster's colour
+function inkFor(color){
+    const m=/^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(color||'').trim());
+    if(!m)return'#111216';
+    let h=m[1];if(h.length===3)h=h.split('').map(c=>c+c).join('');
+    const lin=i=>{const c=parseInt(h.substr(i,2),16)/255;return c<=0.03928?c/12.92:Math.pow((c+0.055)/1.055,2.4);};
+    const L=0.2126*lin(0)+0.7152*lin(2)+0.0722*lin(4);
+    return (L+0.05)/0.0565 >= 1.05/(L+0.05) ? '#111216' : '#FFFFFF';
+}
+
 function toggleTheme(){
     S.theme = S.theme === 'dark' ? 'light' : 'dark';
     localStorage.setItem('portal-theme', S.theme);
     if(S.theme === 'light') document.documentElement.setAttribute('data-theme', 'light');
     else document.documentElement.removeAttribute('data-theme');
+    S.menu=false;
     render();
 }
 
 // custom confirm dialog - replaces native confirm()
-function showConfirm(message, onConfirm, destructive){
-    pendingConfirm = { message, onConfirm, destructive: !!destructive };
+function showConfirm(message, onConfirm, destructive, okLabel){
+    pendingConfirm = { message, onConfirm, destructive: !!destructive, okLabel: okLabel || 'Confirm', back: document.activeElement };
     renderConfirmModal();
 }
 
@@ -250,18 +565,22 @@ function renderConfirmModal(){
     const div = document.createElement('div');
     div.id = 'confirm-modal-bg';
     div.className = 'modal-bg';
-    setHTMLSafe(div, `<div class="card confirm-modal" onclick="event.stopPropagation()">
-        <div class="confirm-icon">${pendingConfirm.destructive ? '&#x26A0;' : '&#x2753;'}</div>
-        <div class="confirm-msg">${esc(pendingConfirm.message)}</div>
+    const bad = pendingConfirm.destructive;
+    setHTMLSafe(div, `<div class="modal-card confirm-modal" role="alertdialog" aria-modal="true" aria-describedby="confirm-msg" onclick="event.stopPropagation()">
+        <div class="confirm-icon ${bad ? 'is-danger' : ''}">${bad ? IC.warn : IC.help}</div>
+        <div class="confirm-msg" id="confirm-msg">${esc(pendingConfirm.message)}</div>
         <div class="confirm-btns">
-            <button class="btn btn-ghost" id="confirm-cancel">Cancel</button>
-            <button class="btn ${pendingConfirm.destructive ? 'btn-danger' : 'btn-accent'}" id="confirm-ok">Confirm</button>
+            <button class="btn" id="confirm-cancel">Cancel</button>
+            <button class="btn ${bad ? 'btn-danger-fill' : 'btn-primary'}" id="confirm-ok">${esc(pendingConfirm.okLabel)}</button>
         </div>
     </div>`);
     document.body.appendChild(div);
-    div.onclick = () => { pendingConfirm = null; div.remove(); };
-    document.getElementById('confirm-cancel').onclick = () => { pendingConfirm = null; div.remove(); };
+    const back = pendingConfirm.back;
+    const close = () => { pendingConfirm = null; div.remove(); if(back && back.isConnected) back.focus({preventScroll:true}); };
+    div.onclick = close;
+    document.getElementById('confirm-cancel').onclick = close;
     document.getElementById('confirm-ok').onclick = () => { const cb = pendingConfirm.onConfirm; pendingConfirm = null; div.remove(); cb(); };
+    document.getElementById(bad ? 'confirm-cancel' : 'confirm-ok').focus();
 }
 
 // AUTH
@@ -301,7 +620,10 @@ function logout(){
     // is torn down regardless of whether the call succeeds, so a network failure cannot leave the
     // user looking signed in.
     fetch(`${API}/api/auth/logout`,{method:'POST',credentials:'include'}).catch(function(){}).then(function(){
-        S.sid=null;S.user=null;S.vms=[];S.screen='login';S.err=null;S.modal=null;S.pending2fa=null;S.searchQuery='';S.filterStatus='all';sessionStorage.removeItem('portal-sid');render();
+        S.sid=null;S.user=null;S.vms=[];S.screen='login';S.err=null;S.modal=null;S.pending2fa=null;S.searchQuery='';S.filterStatus='all';sessionStorage.removeItem('portal-sid');
+        S.sel=null;S.view='list';S.tab='overview';S.phoneDetail=false;S.menu=false;S.cardMenu=null;
+        S.quota=null;S.usage=null;S.details={};S.snaps={};S.rrd={};S.isos={};S.pols={};
+        render();
     });
 }
 
@@ -368,26 +690,79 @@ async function checkSess(){
 async function loadCfg(){try{const r=await api(`${P}/config`);if(r&&r.ok)S.cfg=await r.json();}catch(e){} try{const ro=await api(`${P}/ct/create-options`);if(ro&&ro.ok)S.ctOpts=await ro.json();}catch(e){} try{const rv=await api(`${P}/vm/create-options`);if(rv&&rv.ok)S.vmOpts=await rv.json();}catch(e){} try{const rd=await api(`${P}/vm/destroy-options`);if(rd&&rd.ok)S.destroyOpts=await rd.json();}catch(e){}}
 async function loadVMs(){
     S.loading=true;render();
-    try{const r=await api(`${P}/my-vms`);if(r&&r.ok){const d=await r.json();if(d.redirect){window.location.href=d.redirect;return;}S.vms=d.vms||[];}}catch(e){}
-    S.loading=false;S.lastRefresh=new Date();render();
+    try{const r=await api(`${P}/my-vms`);if(r&&r.ok){const d=await r.json();if(d.redirect){window.location.href=d.redirect;return;}
+        const was={};S.vms.forEach(v=>{was[keyOf(v)]=v.status;});
+        S.vms=d.vms||[];
+        // a guest that started or stopped has other addresses and agent data now
+        S.vms.forEach(v=>{const k=keyOf(v);if(was[k]&&was[k]!==v.status)delete S.details[k];});
+        // details read before the guest agent answered: read again once the list has addresses
+        S.vms.forEach(v=>{const k=keyOf(v),kept=S.details[k];
+            if(v.status==='running'&&Array.isArray(v.ips)&&v.ips.length&&kept&&kept.data&&!(kept.data.ipv4||[]).length&&!(kept.data.ipv6||[]).length)delete S.details[k];});
+        S.quota=(d.quota&&typeof d.quota==='object')?d.quota:null;
+        S.usage=(d.usage&&typeof d.usage==='object')?d.usage:null;
+    }}catch(e){}
+    S.loading=false;S.lastRefresh=new Date();
+    if(S.sel&&!curVm()){S.sel=null;S.view='list';S.phoneDetail=false;}
+    render();
+}
+
+const keyOf = (v) => v.cluster_id + '/' + v.vmid;
+const findVm = (c,v) => S.vms.find(x=>x.cluster_id===c&&x.vmid===v);
+function curVm(){ return S.sel ? (S.vms.find(x=>keyOf(x)===S.sel)||null) : null; }
+const qs = (v) => `cluster_id=${encodeURIComponent(v.cluster_id)}&vmid=${encodeURIComponent(v.vmid)}`;
+
+// One lazy GET into a cache slot: {loading}, {data, at} or {error}. A refetch keeps the old
+// data on screen until the new answer is in.
+async function fetchInto(store,k,url,pick){
+    store[k]=Object.assign({},store[k],{loading:true,error:null});
+    let out;
+    try{
+        const r=await api(url);
+        if(!r)out={error:'No connection to the server'};
+        else{
+            const d=await r.json().catch(()=>null);
+            out=(r.ok&&d&&typeof d==='object'&&!d.error)?{data:pick?pick(d):d,at:Date.now()}:{error:(d&&typeof d.error==='string'&&d.error)||'Not available right now'};
+        }
+    }catch(e){out={error:'No connection to the server'};}
+    store[k]=out;
+    if(S.screen==='dashboard')render();
+}
+function ensureDetails(v){const k=keyOf(v);if(!S.details[k])fetchInto(S.details,k,`${P}/vm/details?${qs(v)}`);}
+function ensureSnaps(v){const k=keyOf(v),e=S.snaps[k];if(e&&(e.loading||e.error||(e.at&&Date.now()-e.at<60000)))return;fetchInto(S.snaps,k,`${P}/vm/snapshots?${qs(v)}`,d=>({list:Array.isArray(d.snapshots)?d.snapshots:[],max:safeNum(d.max)||5}));}
+function ensureRrd(v,range){
+    const k=keyOf(v)+'|'+range, e=S.rrd[k];
+    if(e&&(e.loading||e.error||(e.at&&Date.now()-e.at<60000)))return;
+    fetchInto(S.rrd,k,`${P}/vm/rrd?${qs(v)}&timeframe=${encodeURIComponent(range)}`,d=>Array.isArray(d.points)?d.points:[]);
+}
+function ensureIsos(){if(!S.isos.all)fetchInto(S.isos,'all',`${P}/vm/isos`,d=>Array.isArray(d.isos)?d.isos:[]);}
+function ensurePolicies(){if(!S.pols.all)fetchInto(S.pols,'all',`${P}/snapshot-policies`,d=>Array.isArray(d.policies)?d.policies:[]);}
+
+// what the page on screen needs for the selected guest; nothing is asked before a guest is shown
+function afterRender(){
+    if(S.screen!=='dashboard')return;
+    const v=curVm();
+    if(!v)return;
+    if(S.view!=='server'&&isPhone()&&!S.phoneDetail)return;
+    ensureDetails(v);
+    if(S.cfg.allow_snapshots&&(S.view!=='server'||S.tab==='snapshots'))ensureSnaps(v);
+    if(S.view==='server'){
+        if(S.tab==='graphs')ensureRrd(v,S.range);
+        if(S.tab==='disks'&&S.cfg.allow_iso_mount&&v.type==='qemu')ensureIsos();
+        if(S.tab==='snapshots')ensurePolicies();
+    }
 }
 
 async function vmAction(vm,action){
-    try{const r=await api(`${P}/vm/power`,{method:'POST',body:{cluster_id:vm.cluster_id,vmid:vm.vmid,action}});if(r&&r.ok){const d=await r.json();if(d.success){toast(`${action} — ${vm.name}`,'success');setTimeout(loadVMs,2000);}else toast(d.error||'Failed','error');}
+    const doing={start:'Starting',shutdown:'Shutting down',reboot:'Rebooting',stop:'Stopping'}[action]||action;
+    try{const r=await api(`${P}/vm/power`,{method:'POST',body:{cluster_id:vm.cluster_id,vmid:vm.vmid,action}});if(r&&r.ok){const d=await r.json();if(d.success){toast(`${doing} ${vm.name}`,'success');setTimeout(loadVMs,2000);}else toast(d.error||'Failed','error');}
     }catch(e){toast('Error','error');}
 }
 
 async function openConsole(vm){
-    try{const r=await api(`${P}/vm/console?cluster_id=${vm.cluster_id}&vmid=${vm.vmid}`);
+    try{const r=await api(`${P}/vm/console?${qs(vm)}`);
     if(r&&r.ok){const d=await r.json();if(d.success){S.modal={type:'console',vm,ticket:d.ticket,ws_token:d.ws_token,port:d.port,host:d.host,node:d.node,vncStatus:'connecting'};render();}else toast(d.error,'error');}
     // LW Oct 2026 (#625) - a standby that does not open consoles says why (409)
     else if(r){let msg='Console not available here';try{const d=await r.json();if(d&&d.error)msg=d.error;}catch(_){}toast(msg,'error');}
-    }catch(e){toast('Error','error');}
-}
-
-async function loadSnapshots(vm){
-    try{const r=await api(`${P}/vm/snapshots?cluster_id=${vm.cluster_id}&vmid=${vm.vmid}`);
-    if(r&&r.ok){const d=await r.json();S.modal={type:'snapshots',vm,snapshots:d.snapshots||[],max:d.max||5};render();}
     }catch(e){toast('Error','error');}
 }
 
@@ -396,13 +771,24 @@ async function loadIsos(vm){
     try{
         const r=await api(`${P}/vm/isos`);
         if(r&&r.ok){const d=await r.json();S.modal={type:'isos',vm,isos:d.isos||[]};render();}
+        else if(r){const d=await r.json().catch(()=>({}));toast(d.error||'Error loading ISOs','error');}
     }catch(e){toast('Error loading ISOs','error');}
 }
 
+// PVE wants a snapshot name, so an empty field gets one that says when it was taken
+function autoSnapName(){
+    const d=new Date(), p=n=>String(n).padStart(2,'0');
+    return `snap-${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+}
+
 async function createSnapshot(vm,name,desc){
+    if(!name)name=autoSnapName();
+    const b=document.getElementById('snap-go');if(b)b.disabled=true;
     try{const r=await api(`${P}/vm/snapshots`,{method:'POST',body:{cluster_id:vm.cluster_id,vmid:vm.vmid,name,description:desc}});
-    if(r&&r.ok){const d=await r.json();if(d.success){toast('Snapshot created','success');loadSnapshots(vm);}else toast(d.error,'error');}
+    if(r&&r.ok){const d=await r.json();if(d.success){toast('Snapshot created','success');delete S.snaps[keyOf(vm)];if(S.modal&&S.modal.type==='snapcreate')S.modal=null;render();return;}else toast(d.error||'Snapshot failed','error');}
+    else if(r){const d=await r.json().catch(()=>({}));toast(d.error||'Snapshot failed','error');}
     }catch(e){toast('Error','error');}
+    if(b)b.disabled=false;
 }
 
 async function deleteSnapshot(vm,snapname){
@@ -410,10 +796,10 @@ async function deleteSnapshot(vm,snapname){
         (async()=>{
             try{
                 const r=await api(`${P}/vm/snapshot-delete`,{method:'POST',body:{cluster_id:vm.cluster_id,vmid:vm.vmid,snapname}});
-                if(r&&r.ok){const d=await r.json();if(d.success){toast('Snapshot deleted','success');loadSnapshots(vm);}else toast(d.error||'Delete failed','error');}
+                if(r&&r.ok){const d=await r.json();if(d.success){toast('Snapshot deleted','success');delete S.snaps[keyOf(vm)];render();}else toast(d.error||'Delete failed','error');}
             }catch(e){toast('Error','error');}
         })();
-    }, true);
+    }, true, 'Delete');
 }
 
 async function rollbackSnapshot(vm,snapname){
@@ -421,10 +807,10 @@ async function rollbackSnapshot(vm,snapname){
         (async()=>{
             try{
                 const r=await api(`${P}/vm/snapshot-rollback`,{method:'POST',body:{cluster_id:vm.cluster_id,vmid:vm.vmid,snapname}});
-                if(r&&r.ok){const d=await r.json();if(d.success){toast(`Rollback to "${snapname}" started`,'success');S.modal=null;render();setTimeout(loadVMs,3000);}else toast(d.error||'Rollback failed','error');}
+                if(r&&r.ok){const d=await r.json();if(d.success){toast(`Rollback to "${snapname}" started`,'success');delete S.snaps[keyOf(vm)];render();setTimeout(loadVMs,3000);}else toast(d.error||'Rollback failed','error');}
             }catch(e){toast('Error','error');}
         })();
-    }, true);
+    }, true, 'Roll back');
 }
 
 async function changePassword(cur,newPwd){
@@ -452,241 +838,778 @@ async function verify2FA(code){
     }catch(e){toast('Error','error');}
 }
 
+// guest facts: what vm/details adds on top of the list
+const IPV4=/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+const IPV6=/^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$/i;
+// MK Dec 2026 - the addresses come from the guest agent, which the guest controls. Only what
+// parses as an address is shown, so the copied ssh/mstsc line cannot carry anything else.
+function ipsOf(v,d){
+    const v4=[],v6=[];
+    const add=(list,re,out)=>(Array.isArray(list)?list:[]).forEach(x=>{const ip=String(x||'').split('/')[0].trim();if(re.test(ip)&&out.indexOf(ip)<0)out.push(ip);});
+    // the details first, then what the list reported since: a guest that just started
+    // gets its addresses in the 30s list before its kept details would ever show them
+    if(d){add(d.ipv4,IPV4,v4);add(d.ipv6,IPV6,v6);}
+    add(v.ips,IPV4,v4);add(v.ips,IPV6,v6);
+    return{v4,v6};
+}
+function osText(v,d){
+    const t=(d&&(d.os_name||d.os_label))||v.os_label||'';
+    return String(t).slice(0,80);
+}
+function osFamily(v,d){return(d&&d.os_family)||v.os_family||'';}
+function connectOf(v,d,ip){
+    if(!ip.v4.length)return null;
+    if(osFamily(v,d)==='windows')return{label:'Connect with Remote Desktop',cmd:'mstsc /v:'+ip.v4[0],port:3389};
+    const user=d&&typeof d.ciuser==='string'&&/^[a-z_][a-z0-9_.-]{0,31}$/i.test(d.ciuser)?d.ciuser:'';
+    return{label:'Connect with SSH',cmd:'ssh '+(user?user+'@':'')+ip.v4[0],port:22,user};
+}
+const isoName = (volid) => { const s=String(volid||''); return s.slice(Math.max(s.lastIndexOf('/'),s.indexOf(':'))+1)||s; };
+
 // filter helpers
 function getFilteredVMs(){
     let vms = S.vms;
     if(S.filterStatus === 'running') vms = vms.filter(v => v.status === 'running');
     else if(S.filterStatus === 'stopped') vms = vms.filter(v => v.status !== 'running');
     if(S.searchQuery){
-        const q = S.searchQuery.toLowerCase();
-        vms = vms.filter(v => (v.name||'').toLowerCase().includes(q) || String(v.vmid).includes(q));
+        const q = S.searchQuery.toLowerCase().trim();
+        vms = vms.filter(v => {
+            if((v.name||'').toLowerCase().includes(q) || String(v.vmid).includes(q)) return true;
+            const d=(S.details[keyOf(v)]||{}).data;
+            return (v.ips||[]).concat(d&&Array.isArray(d.ipv4)?d.ipv4:[]).some(ip=>String(ip).toLowerCase().includes(q));
+        });
     }
     return vms;
 }
 
+function quotaInfo(){
+    let q=S.quota,u=S.usage;
+    if(!q){
+        // older plugin: the create dialogs carry the same numbers
+        const o=[S.vmOpts,S.ctOpts].find(x=>x&&x.quota&&typeof x.quota==='object');
+        if(!o)return null;
+        q=o.quota;u=o.usage;
+    }
+    u=u||{};
+    const out={q:{vms:safeNum(q.vms||q.max_vms),cores:safeNum(q.cores||q.max_cores),memory_gb:safeNum(q.memory_gb||q.max_memory_gb),disk_gb:safeNum(q.disk_gb||q.max_disk_gb)},
+               u:{vms:safeNum(u.vms||u.used_vms),cores:safeNum(u.cores||u.used_cores),memory_gb:safeNum(u.memory_gb||u.used_memory_gb),disk_gb:safeNum(u.disk_gb||u.used_disk_gb)}};
+    return(out.q.vms||out.q.cores||out.q.memory_gb||out.q.disk_gb)?out:null;
+}
+
 // RENDER
+let shownModal = null;   // the S.modal the modal layer was drawn for
+let CH = {};             // chart data for the hover readout
+
+function applyTheme(){
+    const root=document.documentElement;
+    if(S.cfg.theme_color)root.style.setProperty('--accent',S.cfg.theme_color);
+    root.style.setProperty('--accent-ink',inkFor(S.cfg.theme_color||'#e57000'));
+}
+
+// MK Dec 2026 - every change redraws the page, so focus, the caret and a half-typed field are
+// carried over by id (or data-fk) instead of being lost on each auto refresh
+function keepUi(){
+    const app=document.getElementById('app'), el=document.activeElement, k={vals:{}};
+    if(el&&el!==document.body&&app.contains(el)){
+        k.id=el.id||null;k.fk=(el.dataset&&el.dataset.fk)||null;
+        try{if(typeof el.selectionStart==='number'){k.s=el.selectionStart;k.e=el.selectionEnd;}}catch(_){}
+    }
+    app.querySelectorAll('input[id]').forEach(i=>{if(i.type!=='password'&&i.id!=='vm-search')k.vals[i.id]={v:i.value,n:i.dataset.name||''};});
+    return k;
+}
+function restoreUi(k){
+    const root=document.getElementById('modal-root');
+    if(pendingConfirm||(root&&root.contains(document.activeElement)))k.id=k.fk=null;
+    Object.keys(k.vals).forEach(id=>{const i=document.getElementById(id);if(i&&!i.value&&(i.dataset.name||'')===k.vals[id].n)i.value=k.vals[id].v;});
+    const dcn=document.getElementById('dcn'),dbtn=document.getElementById('dbtn');
+    if(dcn&&dbtn)dbtn.disabled=(dcn.value.trim()!==dcn.dataset.name);
+    let el=k.id?document.getElementById(k.id):null;
+    if(!el&&k.fk)el=Array.from(document.querySelectorAll('#app [data-fk]')).find(x=>x.dataset.fk===k.fk)||null;
+    if(el&&el!==document.activeElement){
+        el.focus({preventScroll:true});
+        if(k.s!=null){try{el.setSelectionRange(k.s,k.e);}catch(_){}}
+    }
+}
+
 function render(){
     if(!checkBrand())return;
     const a=document.getElementById('app');
-    if(S.cfg.theme_color)document.documentElement.style.setProperty('--accent',S.cfg.theme_color);
+    applyTheme();
+    document.body.classList.toggle('is-login', S.screen==='login');
+    const kept=keepUi();
     if(S.screen==='login') setHTMLSafe(a, renderLogin());
-    else setHTMLSafe(a, renderDash() + (S.modal ? renderModal() : ''));
+    else setHTMLSafe(a, renderDash());
+    renderFoot();
+    if(S.modal!==shownModal) renderModalLayer(kept);
+    restoreUi(kept);
     bind();
+    afterRender();
+}
+
+// the modal layer is only redrawn when the modal changes, so a background refresh never
+// resets a form being typed into or reconnects an open console
+function renderModalLayer(kept){
+    let root=document.getElementById('modal-root');
+    if(!root){root=document.createElement('div');root.id='modal-root';document.body.appendChild(root);}
+    const was=shownModal;
+    shownModal=S.modal;
+    setHTMLSafe(root, S.modal&&S.screen!=='login'?renderModal():'');
+    if(S.modal){
+        // where the focus goes back to when it closes; the account menu is shut by then
+        if(!S.modal._back)S.modal._back={id:(kept.id==='bpw'||kept.id==='b2fa')?'bacct':kept.id,fk:kept.fk};
+        const first=root.querySelector('[autofocus], input:not([type=hidden]), select, .modal-card button, .console button');
+        if(first)first.focus({preventScroll:true});
+    }else if(was&&was._back){
+        kept.id=was._back.id;kept.fk=was._back.fk;kept.s=null;
+    }
+}
+
+function renderFoot(){
+    const f=document.getElementById('site-foot');
+    if(!f)return;
+    if(S.screen==='login'){if(f.firstChild)f.replaceChildren();return;}
+    const c=S.cfg, sup=safeUrl(c.support_url), terms=safeUrl(c.terms_url);
+    setHTMLSafe(f, `<div class="wrap in"><span>${esc(c.portal_title||'Client Portal')}${sup?` · <a href="${esc(sup)}" target="_blank" rel="noopener noreferrer">Support</a>`:''}${terms?` · <a href="${esc(terms)}" target="_blank" rel="noopener noreferrer">Terms</a>`:''}</span></div>`);
+    const b=document.getElementById('pegaprox-branding');
+    if(b)document.body.style.setProperty('--brand-w', b.offsetWidth+'px');
 }
 
 function renderLogin(){
     const c=S.cfg;
     // 2FA code entry step
     if(S.pending2fa){
-        return`<div class="flex-1 flex items-center justify-center p-4 login-bg">
-        <div class="card login-card p-8 w-full max-w-sm">
-            <div class="text-center mb-6">
-                <h1 class="text-xl font-bold">Two-Factor Authentication</h1>
-                <p class="text-sm mt-2" style="color:var(--muted)">Enter the 6-digit code from your authenticator app</p>
+        return`<div class="accent-bar"></div><div class="login">
+        <div class="panel login-card">
+            <div class="login-head">
+                <h1>Two-Factor Authentication</h1>
+                <p>Enter the 6-digit code from your authenticator app</p>
             </div>
-            ${S.err?`<div class="mb-4 p-3 rounded-lg text-sm" style="background:rgba(218,54,51,0.1);border:1px solid rgba(218,54,51,0.3);color:#f85149">${esc(S.err)}</div>`:''}
-            <form id="tf" class="space-y-3">
-                <div>
-                    <label class="text-xs font-medium mb-1" style="display:block;color:var(--muted)">Authentication Code</label>
-                    <input id="tc" class="input" placeholder="000000" maxlength="6" pattern="[0-9]{6}" required autofocus style="text-align:center;font-size:20px;letter-spacing:8px">
+            ${S.err?`<div class="alert" role="alert">${esc(S.err)}</div>`:''}
+            <form id="tf" class="form">
+                <div class="field">
+                    <label for="tc">Authentication code</label>
+                    <input id="tc" class="input mono" placeholder="000000" maxlength="6" pattern="[0-9]{6}" inputmode="numeric" autocomplete="one-time-code" required autofocus style="text-align:center;font-size:20px;letter-spacing:8px">
                 </div>
-                <button class="btn btn-accent w-full py-2" type="submit" style="justify-content:center" ${S.loading?'disabled':''}>Verify</button>
-                <button type="button" class="btn btn-ghost w-full py-2" style="justify-content:center" onclick="pBackToLogin()">Back to Login</button>
+                <button class="btn btn-primary" type="submit" ${S.loading?'disabled':''}>Verify</button>
+                <button type="button" class="btn" onclick="pBackToLogin()">Back to Login</button>
             </form>
         </div></div>`;
     }
-    return`<div class="flex-1 flex items-center justify-center p-4 login-bg">
-    <div class="card login-card p-8 w-full max-w-sm">
-        <div class="text-center mb-6">
-            ${c.custom_logo_url?`<img src="${esc(c.custom_logo_url)}" alt="" style="max-height:40px;margin:0 auto 10px">`:''}
-            <h1 class="text-xl font-bold">${esc(c.portal_title||'Client Portal')}</h1>
-            <p class="text-sm mt-2" style="color:var(--muted)">Sign in to manage your services</p>
+    return`<div class="accent-bar"></div><div class="login">
+    <div class="panel login-card">
+        <div class="login-head">
+            ${c.custom_logo_url?`<img src="${esc(c.custom_logo_url)}" alt="" style="max-height:44px;max-width:200px;margin:0 auto 12px">`:''}
+            <h1>${esc(c.portal_title||'Client Portal')}</h1>
+            <p>Sign in to manage your services</p>
         </div>
-        ${S.err?`<div class="mb-4 p-3 rounded-lg text-sm" style="background:rgba(218,54,51,0.1);border:1px solid rgba(218,54,51,0.3);color:#f85149">${esc(S.err)}</div>`:''}
-        <form id="lf" class="space-y-3">
-            <div>
-                <label class="text-xs font-medium mb-1" style="display:block;color:var(--muted)">Username</label>
-                <input id="lu" class="input" placeholder="Enter your username" required autofocus>
+        ${S.err?`<div class="alert" role="alert">${esc(S.err)}</div>`:''}
+        <form id="lf" class="form">
+            <div class="field">
+                <label for="lu">Username</label>
+                <input id="lu" class="input" placeholder="Enter your username" autocomplete="username" required autofocus>
             </div>
-            <div>
-                <label class="text-xs font-medium mb-1" style="display:block;color:var(--muted)">Password</label>
-                <input id="lp" class="input" type="password" placeholder="Enter your password" required>
+            <div class="field">
+                <label for="lp">Password</label>
+                <input id="lp" class="input" type="password" placeholder="Enter your password" autocomplete="current-password" required>
             </div>
-            <button class="btn btn-accent w-full py-2" type="submit" style="justify-content:center;margin-top:8px" ${S.loading?'disabled':''}>${S.loading?'Signing in...':'Sign In'}</button>
+            <button class="btn btn-primary" type="submit" ${S.loading?'disabled':''}>${S.loading?'Signing in...':'Sign In'}</button>
         </form>
         ${S.oidcEnabled?`
-        <div style="margin-top:16px;text-align:center">
-            <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">
-                <div style="flex:1;height:1px;background:var(--border)"></div>
-                <span style="color:var(--muted);font-size:11px">or</span>
-                <div style="flex:1;height:1px;background:var(--border)"></div>
-            </div>
-            <button class="btn btn-ghost w-full py-2" style="justify-content:center" onclick="startOidcLogin()" ${S.loading?'disabled':''}>
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:6px"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-                ${esc(S.oidcButtonText)}
-            </button>
-        </div>`:''}
+        <div class="or">or</div>
+        <button class="btn" onclick="startOidcLogin()" ${S.loading?'disabled':''}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            ${esc(S.oidcButtonText)}
+        </button>`:''}
     </div></div>`;
 }
 
-function renderDashSummary(){
-    const running = S.vms.filter(v => v.status === 'running');
-    const stopped = S.vms.filter(v => v.status !== 'running');
-    // aggregate resource usage from running VMs
-    let totalCpu = 0, cpuCount = 0;
-    let usedMem = 0, totalMem = 0;
-    let usedDisk = 0, totalDisk = 0;
-    running.forEach(v => {
-        if(v.cpu_percent != null){ totalCpu += v.cpu_percent; cpuCount++; }
-        if(v.maxmem){ usedMem += (v.mem_percent||0)/100 * v.maxmem; totalMem += v.maxmem; }
-        if(v.maxdisk){ usedDisk += (v.disk||0); totalDisk += v.maxdisk; }
-    });
-    const avgCpu = cpuCount ? (totalCpu/cpuCount).toFixed(1) : '0.0';
-
-    return `<div class="dash-summary">
-        <span class="sum-badge badge-running">&#x25CF; ${running.length} Running</span>
-        <span class="sum-badge badge-stopped">&#x25CB; ${stopped.length} Stopped</span>
-        <span style="flex:1"></span>
-        ${cpuCount?`<span class="sum-stat">CPU avg: <b>${esc(avgCpu)}%</b></span>`:''}
-        ${totalMem?`<span class="sum-stat">RAM: <b>${esc(fmtBytes(usedMem))}</b> / ${esc(fmtBytes(totalMem))}</span>`:''}
-        ${totalDisk?`<span class="sum-stat">Disk: <b>${esc(fmtBytes(usedDisk))}</b> / ${esc(fmtBytes(totalDisk))}</span>`:''}
-    </div>`;
+function initials(name){
+    const parts=String(name||'').split(/[\s._@-]+/).filter(Boolean);
+    if(!parts.length)return'?';
+    return((parts[0][0]||'')+(parts.length>1?parts[1][0]:(parts[0][1]||''))).toUpperCase();
 }
 
-function renderFilterBar(){
-    const filtered = getFilteredVMs();
-    return `<div class="filter-bar">
-        <div class="search-wrap">
-            <span class="search-icon">&#x1F50D;</span>
-            <input type="text" class="search-input" id="vm-search" placeholder="Search by name..." value="${esc(S.searchQuery)}">
+function renderTop(){
+    const c=S.cfg, me=S.user?.display_name||S.user?.username||'';
+    const sup=safeUrl(c.support_url), qi=quotaInfo();
+    let menu='';
+    if(c.allow_password_change)menu+=`<button id="bpw" class="menu-item" role="menuitem">${IC.key}Change password</button>`;
+    menu+=!S.user?.totp_enabled?`<button id="b2fa" class="menu-item" role="menuitem">${IC.shield}Set up two-factor</button>`:`<div class="menu-note">${IC.check}Two-factor is on</div>`;
+    menu+=`<button id="btheme" class="menu-item" role="menuitem">${S.theme==='dark'?IC.sun+'Light theme':IC.moon+'Dark theme'}</button>`;
+    if(sup&&isPhone())menu+=`<a class="menu-item" role="menuitem" href="${esc(sup)}" target="_blank" rel="noopener noreferrer">${IC.ext}Support</a>`;
+    menu+=`<div class="menu-sep"></div><button id="bo" class="menu-item" role="menuitem">${IC.out}Log out</button>`;
+    return`<div class="accent-bar"></div>
+    <header class="top"><div class="wrap top-in">
+        ${c.custom_logo_url?`<img src="${esc(c.custom_logo_url)}" alt="" style="height:40px;width:auto;max-width:160px;object-fit:contain">`:''}
+        <div class="brand"><div class="brand-title">${esc(c.portal_title||'Client Portal')}</div><div class="brand-sub">Customer area</div></div>
+        ${sup?`<a class="top-link" href="${esc(sup)}" target="_blank" rel="noopener noreferrer">Support</a>`:''}
+        ${qi&&qi.q.vms?`<div class="pill"><i></i>Quota: ${qi.u.vms} of ${qi.q.vms} servers</div>`:''}
+        <button id="br" class="ibtn" title="Refresh" aria-label="Refresh the server list"${S.loading?' disabled':''}>${IC.refresh}</button>
+        <div class="acct">
+            <button id="bacct" class="acct-btn" aria-label="Account menu: ${esc(me)}" aria-haspopup="menu" aria-expanded="${S.menu?'true':'false'}" onclick="pMenu()">
+                <span class="avatar" aria-hidden="true">${esc(initials(me))}</span><span class="acct-name">${esc(me)}</span><span class="chev">${IC.down}</span>
+            </button>
+            <div class="menu" role="menu" aria-label="Account" ${S.menu?'':'hidden'}>${menu}</div>
         </div>
-        <button class="filter-btn ${S.filterStatus==='all'?'active':''}" data-filter="all">All</button>
-        <button class="filter-btn ${S.filterStatus==='running'?'active':''}" data-filter="running">Running</button>
-        <button class="filter-btn ${S.filterStatus==='stopped'?'active':''}" data-filter="stopped">Stopped</button>
-        <span class="filter-count">Showing ${filtered.length} of ${S.vms.length} VMs</span>
-    </div>`;
-}
-
-function renderSkeletonCards(){
-    let cards = '';
-    for(let i=0; i<3; i++){
-        cards += `<div class="skeleton-card">
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">
-                <div style="display:flex;align-items:center;gap:8px">
-                    <div class="skeleton-badge"></div>
-                    <div class="skeleton-line" style="width:${100+i*20}px"></div>
-                </div>
-                <div class="skeleton-line" style="width:60px"></div>
-            </div>
-            <div style="margin-bottom:10px">
-                <div class="skeleton-line" style="width:40%;margin-bottom:8px"></div>
-                <div class="skeleton-bar" style="width:100%"></div>
-            </div>
-            <div>
-                <div class="skeleton-line" style="width:35%;margin-bottom:8px"></div>
-                <div class="skeleton-bar" style="width:100%"></div>
-            </div>
-        </div>`;
-    }
-    return `<div style="flex:1;padding:20px"><div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">${cards}</div></div>`;
-}
-
-function renderRefreshFooter(){
-    const timeStr = S.lastRefresh ? fmtTime(S.lastRefresh) : '--:--:--';
-    return `<div class="refresh-footer">Last refreshed: ${esc(timeStr)} &middot; Auto-refresh: 30s</div>`;
+    </div></header>`;
 }
 
 function renderDash(){
-    const c=S.cfg,al=c.allowed_actions||[];
-    const themeIcon = S.theme === 'dark' ? '&#x2600;' : '&#x1F319;';
-    let hdr=`<div style="background:var(--card);border-bottom:1px solid var(--border);padding:10px 20px;display:flex;align-items:center;justify-content:space-between;transition:background 0.25s">
-        <div style="display:flex;align-items:center;gap:12px">
-            ${c.custom_logo_url?`<img src="${esc(c.custom_logo_url)}" alt="" style="height:24px">`:''}
-            <span class="font-semibold text-sm">${esc(c.portal_title||'Client Portal')}</span>
-        </div>
-        <div style="display:flex;align-items:center;gap:8px">
-            <span class="text-sm" style="color:var(--muted)">${esc(S.user?.display_name||S.user?.username||'')}</span>
-            ${!S.user?.totp_enabled?`<button id="b2fa" class="btn btn-ghost text-xs py-1" title="Setup 2FA" style="font-size:13px">&#x1f512; 2FA</button>`:`<span class="text-xs" style="color:#3fb950" title="2FA enabled">&#x2713; 2FA</span>`}
-            ${c.allow_password_change?`<button id="bpw" class="btn btn-ghost text-xs py-1" title="Change Password" style="font-size:14px">&#x1f511;</button>`:''}
-            ${S.ctOpts&&S.ctOpts.enabled?`<button class="btn btn-accent text-xs py-1" title="Create Container" onclick="pCreateCt()">&#x2795; Container</button>`:''}
-            ${S.vmOpts&&S.vmOpts.enabled?`<button class="btn btn-accent text-xs py-1" title="Create VM" onclick="pCreateVm()">&#x2795; VM</button>`:''}
-            <button id="btheme" class="theme-toggle" title="Toggle theme">${themeIcon}</button>
-            <button id="br" class="btn btn-ghost text-xs py-1">&#8635;</button>
-            <button id="bo" class="btn btn-ghost text-xs py-1">Logout</button>
-        </div>
+    let body;
+    const v=curVm();
+    if(S.view==='server'&&v)body=renderServer(v);
+    else{S.view='list';body=renderList();}
+    return renderTop()+`<main class="main wrap">${body}</main>`;
+}
+
+function leadText(){
+    if(isPhone()){
+        const on=S.vms.filter(v=>v.status==='running').length;
+        return S.vms.length?`${on} of ${S.vms.length} running`:'';
+    }
+    const al=S.cfg.allowed_actions||[], can=[];
+    if(al.includes('vm.start')||al.includes('vm.stop'))can.push('start and stop them');
+    if(al.includes('vm.console'))can.push('open the console');
+    if(S.cfg.allow_snapshots)can.push('take snapshots');
+    return'Your virtual machines and containers'+(can.length?': '+can.join(', ')+'.':'.');
+}
+
+function renderQuotaLine(){
+    const qi=quotaInfo();
+    if(!qi)return'';
+    const part=(u,q,what)=>q?`<span><b>${Math.round(u)}</b> / ${q} ${what}</span>`:'';
+    return`<div class="quota-line" aria-label="Quota"><span class="ql">Quota</span>${part(qi.u.vms,qi.q.vms,'servers')}${part(qi.u.cores,qi.q.cores,'vCPU')}${part(qi.u.memory_gb,qi.q.memory_gb,'GB memory')}${part(qi.u.disk_gb,qi.q.disk_gb,'GB disk')}</div>`;
+}
+
+function renderToolbar(){
+    const all=S.vms.length, on=S.vms.filter(v=>v.status==='running').length;
+    const segs=[['all','All',all],['running','Running',on],['stopped','Stopped',all-on]];
+    return`<div class="toolbar">
+        <div class="seg" role="group" aria-label="Show">${segs.map(([id,label,n])=>`<button aria-pressed="${S.filterStatus===id?'true':'false'}" onclick="pFilter(${jsArg(id)})">${label} ${n}</button>`).join('')}</div>
+        <label class="search">${IC.search}<input type="text" id="vm-search" aria-label="Search servers" placeholder="Search by name, IP or VMID" value="${esc(S.searchQuery)}" autocomplete="off"></label>
     </div>`;
+}
 
-    if(S.loading && !S.vms.length) return hdr + renderSkeletonCards();
-    if(!S.vms.length)return hdr+`<div style="flex:1;display:flex;align-items:center;justify-content:center;color:var(--muted)"><div style="text-align:center"><div style="font-size:48px;margin-bottom:16px;opacity:0.3">&#x1f4bb;</div><p class="text-lg font-medium">No virtual machines assigned</p><p class="text-sm mt-2">Contact your administrator to get started.</p></div></div>`;
+function renderList(){
+    const phone=isPhone();
+    let create='';
+    if(S.ctOpts&&S.ctOpts.enabled)create+=`<button class="btn" title="Create Container" data-fk="newct" onclick="pCreateCt()">${IC.plus}Container</button>`;
+    if(S.vmOpts&&S.vmOpts.enabled)create+=`<button class="btn btn-primary" title="Create VM" data-fk="newvm" onclick="pCreateVm()">${IC.plus}${phone?'VM':'Virtual machine'}</button>`;
+    const lead=leadText();
+    const head=`<div class="page-head"><div class="grow"><h1 class="title">Your servers</h1>${lead?`<p class="lead">${esc(lead)}</p>`:''}</div>${create?`<div class="head-actions">${create}</div>`:''}</div>${renderQuotaLine()}`;
 
-    const filtered = getFilteredVMs();
-    const cards=filtered.map(v=>{
-        const on=v.status==='running';
-        // NS May 2026: safeNum() bounds wire data (0..100) before it lands in
-        // a CSS attribute. Defensive cast guards against malformed Proxmox
-        // payload from injecting CSS via width:N% or color:X.
-        const cpu=safeNum(v.cpu_percent,100).toFixed(1),mem=safeNum(v.mem_percent,100).toFixed(1);
-        const memGB=fmtBytes(v.maxmem);
-        const diskPct=v.maxdisk?safeNum((v.disk||0)/v.maxdisk*100,100).toFixed(1):'0';
-        const ips=(v.ips||[]).map(ip=>esc(ip)).join(', ')||'No IP';
-        const uptime=on?formatUptime(v.uptime):'';
-        // NS: escape cluster_id + name for onclick attrs
-        // MK Nov 2026 - as jsArg string literals, so a quote in the name stays part of the name
-        const jCid = jsArg(v.cluster_id), jName = jsArg(v.name);
-        const escName = esc(v.name);
-        let acts='';
-        if(on){
-            if(al.includes('vm.console'))acts+=`<button class="btn btn-ghost text-xs" onclick="pConsole(${jCid},${v.vmid})">&#x1f5a5; Console</button>`;
-            if(al.includes('vm.stop'))acts+=`<button class="btn btn-danger text-xs" onclick="pAction(${jCid},${v.vmid},'shutdown',${jName})">&#x23FB; Shutdown</button>`;
-            if(al.includes('vm.stop'))acts+=`<button class="btn btn-danger text-xs" style="opacity:0.7" onclick="pAction(${jCid},${v.vmid},'stop',${jName})">&#x26A0; Force Stop</button>`;
-            // MK Nov 2026 (#1239) - reboot is vm.restart on the server, so the button asks the same
-            if(al.includes('vm.restart'))acts+=`<button class="btn btn-ghost text-xs" onclick="pAction(${jCid},${v.vmid},'reboot',${jName})">&#8635; Reboot</button>`;
-        }else{
-            if(al.includes('vm.start'))acts+=`<button class="btn btn-accent text-xs" onclick="pAction(${jCid},${v.vmid},'start',${jName})">&#x25B6; Start</button>`;
-        }
-        if(c.allow_snapshots)acts+=`<button class="btn btn-ghost text-xs" onclick="pSnaps(${jCid},${v.vmid})">&#x1f4f8; Snapshots</button>`;
-        if(c.allow_iso_mount&&v.type==='qemu')acts+=`<button class="btn btn-ghost text-xs" onclick="pIso(${jCid},${v.vmid})">&#x1f4bf; ISO</button>`;
-        if(S.destroyOpts&&S.destroyOpts.enabled)acts+=`<button class="btn btn-danger text-xs" style="opacity:0.85" onclick="pDestroy(${jCid},${v.vmid})">&#x1f5d1; Destroy</button>`;
+    if(S.loading&&!S.vms.length){
+        const rows=[0,1,2,3].map(i=>`<div class="vm-row"><div class="grow" style="display:flex;flex-direction:column;gap:8px"><div class="skel" style="width:${140+i*24}px"></div><div class="skel" style="width:90px;height:10px"></div></div><div class="skel" style="width:110px"></div></div>`).join('');
+        return head+`<section class="panel list-panel" aria-busy="true" aria-label="Servers">${rows}</section>`;
+    }
+    if(!S.vms.length)return head+`<section class="panel empty">${IC.server}<h2>No servers yet</h2><p>No virtual machines are assigned to this account. Contact your administrator to get started.</p></section>`;
 
-        return`<div class="card ${on?'card-running':''}" style="padding:16px">
-            <div class="vm-header">
-                <div class="vm-meta">
-                    <span class="badge ${on?'badge-running':'badge-stopped'}">${on?'&#x25CF; Running':'&#x25CB; Stopped'}</span>
-                    <span class="font-medium">${escName}</span>
-                </div>
-                <span class="text-xs" style="color:var(--muted)">${v.type==='lxc'?'Container':'VM'}${uptime?' &middot; '+esc(uptime):''}</span>
+    const filtered=getFilteredVMs();
+    let cur=curVm();
+    if(phone){
+        if(S.phoneDetail&&cur)return`<button class="back" onclick="pBack()">${IC.left}All servers</button><aside id="detail" class="panel detail" aria-label="Server details">${renderDetail(cur)}</aside>`;
+        const cards=filtered.map(renderCard).join('')||`<div class="panel empty"><p>No server matches.</p></div>`;
+        return head+renderToolbar()+`<div class="cards vm-list" role="list">${cards}</div>`;
+    }
+    if(!cur||filtered.indexOf(cur)<0){cur=filtered[0]||null;if(cur)S.sel=keyOf(cur);}
+    const rows=filtered.map(renderRow).join('')||`<div class="empty"><p>No server matches this filter.</p></div>`;
+    const when=S.lastRefresh?fmtTime(S.lastRefresh):'--:--:--';
+    return head+`<div class="split">
+        <section class="panel list-panel" aria-label="Servers">
+            ${renderToolbar()}
+            <div class="vm-list" role="list">${rows}</div>
+            <div class="list-foot"><span class="grow">Showing ${filtered.length} of ${S.vms.length} · Last refreshed ${esc(when)} · Auto-refresh 30s</span></div>
+        </section>
+        ${cur?`<aside id="detail" class="panel detail" aria-label="Server details">${renderDetail(cur)}</aside>`:''}
+    </div>`;
+}
+
+function usageBars(v){
+    if(v.cpu_percent==null&&v.mem_percent==null)return'';
+    const cpu=safeNum(v.cpu_percent,100), mem=safeNum(v.mem_percent,100);
+    const disk=v.maxdisk&&v.disk>0?safeNum(v.disk/v.maxdisk*100,100):null;
+    const bar=(lbl,p,color)=>`<div><span class="lbl">${lbl}</span><span class="track"><span class="fill" style="width:${p.toFixed(1)}%;background:${color}"></span></span></div>`;
+    const said=`CPU ${cpu.toFixed(0)}%, RAM ${mem.toFixed(0)}%`+(disk!=null?`, disk ${disk.toFixed(0)}%`:'');
+    return`<div class="mini" title="${esc(said)}"><span class="sr">${esc(said)}</span>${bar('CPU',cpu,'var(--accent)')}${bar('RAM',mem,'var(--c-mem)')}${disk!=null?bar('Disk',disk,'var(--c-disk)'):''}</div>`;
+}
+
+// icon buttons of a list row: power and console
+function rowActs(v){
+    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const jCid = jsArg(v.cluster_id), jName = jsArg(v.name), nm = esc(v.name);
+    let acts='';
+    if(on){
+        if(al.includes('vm.stop'))acts+=`<button class="ibtn" title="Shut down" aria-label="Shut down ${nm}" onclick="pAction(${jCid},${v.vmid},'shutdown',${jName})">${IC.power}</button>`;
+        if(al.includes('vm.console'))acts+=`<button class="ibtn" title="Console" aria-label="Open the console of ${nm}" onclick="pConsole(${jCid},${v.vmid})">${IC.console}</button>`;
+    }else{
+        if(al.includes('vm.start'))acts+=`<button class="ibtn" title="Start" aria-label="Start ${nm}" onclick="pAction(${jCid},${v.vmid},'start',${jName})">${IC.power}</button>`;
+        if(al.includes('vm.console'))acts+=`<button class="ibtn" disabled title="The console opens while the server runs" aria-label="Console of ${nm}, not available while it is stopped">${IC.console}</button>`;
+    }
+    return acts;
+}
+
+function renderRow(v){
+    const k=keyOf(v), on=v.status==='running', sel=k===S.sel;
+    const jCid = jsArg(v.cluster_id);
+    const os=v.os_label?String(v.os_label).slice(0,60):'';
+    const ip=S.cfg.show_ip_addresses?ipsOf(v,(S.details[k]||{}).data).v4[0]:'';
+    return`<div class="vm-row${sel?' is-sel':''}" role="listitem">
+        <button class="vm-pick" data-fk="${esc('sel:'+k)}" aria-current="${sel?'true':'false'}" onclick="pSel(${jCid},${v.vmid})">
+            <span class="dot ${on?'on':'off'}" aria-hidden="true"></span>
+            <span class="pick-txt">
+                <span class="pick-name"><span class="vm-name">${esc(v.name)}</span><span class="kind" title="${v.type==='lxc'?'Container':'Virtual machine'}">${v.type==='lxc'?'CT':'VM'}</span></span>
+                <span class="pick-sub"><span class="sr">${on?'Running':'Stopped'}, </span>${os?esc(os)+' · ':''}<span class="mono">VMID ${esc(String(v.vmid))}</span></span>
+            </span>
+        </button>
+        ${S.cfg.show_ip_addresses?`<div class="vm-ip mono">${ip?esc(ip):''}</div>`:''}
+        ${usageBars(v)}
+        <div class="row-acts">${rowActs(v)}</div>
+    </div>`;
+}
+
+// phone card: Console, Start or Shut down, and a menu for the rest
+function cardActs(v){
+    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const jCid = jsArg(v.cluster_id), jName = jsArg(v.name);
+    let acts='';
+    if(on){
+        if(al.includes('vm.console'))acts+=`<button class="btn" onclick="pConsole(${jCid},${v.vmid})">Console</button>`;
+        if(al.includes('vm.stop'))acts+=`<button class="btn" onclick="pAction(${jCid},${v.vmid},'shutdown',${jName})">Shut down</button>`;
+    }else{
+        if(al.includes('vm.start'))acts+=`<button class="btn" onclick="pAction(${jCid},${v.vmid},'start',${jName})">Start</button>`;
+    }
+    return acts;
+}
+function cardMenu(v){
+    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const jCid = jsArg(v.cluster_id), jName = jsArg(v.name);
+    let acts=`<button class="menu-item" role="menuitem" onclick="pSel(${jCid},${v.vmid})">Details</button><button class="menu-item" role="menuitem" onclick="pOpenServer(${jCid},${v.vmid})">Server page</button>`;
+    if(on){
+        if(al.includes('vm.restart'))acts+=`<button class="menu-item" role="menuitem" onclick="pAction(${jCid},${v.vmid},'reboot',${jName})">Reboot</button>`;
+        if(al.includes('vm.stop'))acts+=`<button class="menu-item is-danger" role="menuitem" onclick="pAction(${jCid},${v.vmid},'stop',${jName})">Force stop</button>`;
+    }
+    if(S.destroyOpts&&S.destroyOpts.enabled)acts+=`<button class="menu-item is-danger" role="menuitem" onclick="pDestroy(${jCid},${v.vmid})">Delete</button>`;
+    return`<div class="menu c-menu" role="menu" aria-label="More for ${esc(v.name)}">${acts}</div>`;
+}
+function renderCard(v){
+    const k=keyOf(v), on=v.status==='running';
+    const jCid = jsArg(v.cluster_id);
+    const meta=[];
+    if(v.os_label)meta.push(String(v.os_label).slice(0,40));
+    if(v.maxdisk)meta.push(fmtSize(v.maxdisk));
+    const ip=S.cfg.show_ip_addresses?ipsOf(v,(S.details[k]||{}).data).v4[0]:'';
+    const open=S.cardMenu===k;
+    return`<div class="vm-card" role="listitem">
+        <div class="c-top">
+            <span class="dot ${on?'on':'off'}" aria-hidden="true"></span>
+            <button class="c-name" data-fk="${esc('sel:'+k)}" onclick="pSel(${jCid},${v.vmid})"><span class="vm-name">${esc(v.name)}</span><span class="sr">, ${on?'running':'stopped'}</span></button>
+            <span class="kind">${v.type==='lxc'?'CT':'VM'}</span>
+        </div>
+        <div class="c-meta"><span class="grow">${esc(meta.join(' · ')||('VMID '+v.vmid))}</span>${ip?`<span class="mono">${esc(ip)}</span>`:''}</div>
+        <div class="c-acts">${cardActs(v)}
+            <div class="c-more-wrap">
+                <button class="ibtn" data-fk="${esc('more:'+k)}" aria-label="More actions for ${esc(v.name)}" aria-haspopup="menu" aria-expanded="${open?'true':'false'}" onclick="pCardMenu(${jCid},${v.vmid})">${IC.more}</button>
+                ${open?cardMenu(v):''}
             </div>
-            ${c.show_resource_usage&&on?`<div style="margin-bottom:12px">
-                <div style="margin-bottom:8px">
-                    <div style="display:flex;justify-content:space-between;margin-bottom:3px"><span class="text-xs" style="color:var(--muted)">CPU (${esc(String(v.maxcpu||'?'))} cores)</span><span class="text-xs" style="color:${parseFloat(cpu)>80?'#da3633':'var(--text)'}">${esc(cpu)}%</span></div>
-                    <div class="bar"><div class="bar-fill" style="width:${cpu}%;background:${parseFloat(cpu)>80?'#da3633':'#3fb950'}"></div></div>
-                </div>
-                <div style="margin-bottom:8px">
-                    <div style="display:flex;justify-content:space-between;margin-bottom:3px"><span class="text-xs" style="color:var(--muted)">RAM (${esc(memGB)})</span><span class="text-xs" style="color:${parseFloat(mem)>80?'#da3633':'var(--text)'}">${esc(mem)}%</span></div>
-                    <div class="bar"><div class="bar-fill" style="width:${mem}%;background:${parseFloat(mem)>80?'#da3633':'#58a6ff'}"></div></div>
-                </div>
-                ${v.maxdisk?`<div>
-                    <div style="display:flex;justify-content:space-between;margin-bottom:3px"><span class="text-xs" style="color:var(--muted)">Disk (${esc(fmtBytes(v.maxdisk))})</span><span class="text-xs" style="color:${parseFloat(diskPct)>80?'#da3633':'var(--text)'}">${esc(diskPct)}%</span></div>
-                    <div class="bar"><div class="bar-fill" style="width:${diskPct}%;background:${parseFloat(diskPct)>80?'#da3633':'#bc8cff'}"></div></div>
-                </div>`:''}
-            </div>`:''}
-            ${c.show_ip_addresses?`<div class="text-xs" style="color:var(--muted);margin-bottom:4px;padding:4px 0">&#x1F310; ${ips}</div>`:''}
-            ${acts?`<div class="vm-actions">${acts}</div>`:''}
-        </div>`;
-    }).join('');
-
-    return hdr+`<div style="flex:1;padding:20px">
-        ${renderDashSummary()}
-        ${renderFilterBar()}
-        <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">${cards}</div>
-        ${renderRefreshFooter()}
+        </div>
     </div>`;
+}
+
+// the detail panel's buttons: console first, then what the state allows
+function panelActs(v){
+    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const jCid = jsArg(v.cluster_id), jName = jsArg(v.name);
+    let acts='';
+    if(on){
+        if(al.includes('vm.console'))acts+=`<button class="btn btn-primary span2" data-fk="console" onclick="pConsole(${jCid},${v.vmid})">${IC.console}Open console</button>`;
+        if(al.includes('vm.restart'))acts+=`<button class="btn" onclick="pAction(${jCid},${v.vmid},'reboot',${jName})">Reboot</button>`;
+        if(al.includes('vm.stop'))acts+=`<button class="btn" onclick="pAction(${jCid},${v.vmid},'shutdown',${jName})">Shut down</button>`;
+        if(al.includes('vm.stop'))acts+=`<button class="btn-link is-danger span2" onclick="pAction(${jCid},${v.vmid},'stop',${jName})">Not responding? Force stop</button>`;
+    }else{
+        if(al.includes('vm.start'))acts+=`<button class="btn btn-primary span2" onclick="pAction(${jCid},${v.vmid},'start',${jName})">${IC.play}Start</button>`;
+    }
+    return acts;
+}
+
+function failLine(msg,kind){
+    return`<div class="item"><div class="grow note">${esc(msg)}</div><button class="btn btn-xs" onclick="pRetry(${jsArg(kind)})">Try again</button></div>`;
+}
+const skelItem = () => `<div class="item"><div class="grow" style="display:flex;flex-direction:column;gap:6px"><div class="skel" style="width:60%"></div><div class="skel" style="width:35%;height:10px"></div></div></div>`;
+
+function cmdBox(cmd){
+    return`<div class="cmd"><span class="mono">${esc(cmd)}</span><button class="ibtn ibtn-sm" title="Copy" aria-label="Copy the command" data-copy="${esc(cmd)}" onclick="pCopy(this)">${IC.copy}</button></div>`;
+}
+
+function connectBlock(v,d){
+    if(!S.cfg.show_ip_addresses)return'';
+    const ip=ipsOf(v,d), cn=connectOf(v,d,ip);
+    let h=`<div class="sec"><h3 class="cap">${cn?esc(cn.label):'Addresses'}</h3>`;
+    if(cn)h+=cmdBox(cn.cmd);
+    if(ip.v4.length||ip.v6.length){
+        h+=`<div class="kv mono">${ip.v4.length?`<span class="k">IPv4</span><span class="v">${ip.v4.map(x=>esc(x)).join('<br>')}</span>`:''}${ip.v6.length?`<span class="k">IPv6</span><span class="v">${ip.v6.map(x=>esc(x)).join('<br>')}</span>`:''}</div>`;
+    }else{
+        h+=`<p class="note">${v.status==='running'?'No address reported yet.':'Addresses show while the server is running.'}</p>`;
+    }
+    return h+'</div>';
+}
+
+function diskItems(de){
+    if(de.error)return failLine('Disk details are not available right now.','details');
+    if(!de.data)return skelItem();
+    const disks=Array.isArray(de.data.disks)?de.data.disks:[];
+    if(!disks.length)return'<p class="note">No disks reported.</p>';
+    return disks.map(x=>`<div class="item">${IC.disk}<span class="mono bus">${esc(x.id)}</span><span class="grow item-name">${x.size_gb==null?'Size unknown':esc(fmtGB(x.size_gb))}</span><span class="item-sub">${esc(x.storage)}</span></div>`).join('');
+}
+
+function renderSnapList(m){
+    const snaps=m.snapshots||[];
+    const jCid = jsArg(m.vm.cluster_id);
+    if(!snaps.length)return'<p class="note">No snapshots yet.</p>';
+    return snaps.map(s=>`<div class="item">
+        <div class="grow"><div class="item-name">${esc(s.name)}</div><div class="item-sub">${esc(fmtWhen(s.snaptime))}${s.snaptime&&s.description?' · ':''}${esc(s.description||'')}</div></div>
+        <button class="btn btn-xs" aria-label="Roll back to ${esc(s.name)}" onclick="pRollback(${jCid},${m.vm.vmid},${jsArg(s.name)})" title="Rollback to this snapshot">Roll back</button>
+        <button class="btn btn-xs" aria-label="Delete snapshot ${esc(s.name)}" onclick="pDeleteSnap(${jCid},${m.vm.vmid},${jsArg(s.name)})" title="Delete snapshot">Delete</button>
+    </div>`).join('');
+}
+
+function snapsBlock(v,big){
+    const e=S.snaps[keyOf(v)]||{};
+    const jCid = jsArg(v.cluster_id);
+    const list=e.data?e.data.list:[], max=e.data?e.data.max:0, full=!!e.data&&list.length>=max;
+    let h=`<div class="${big?'box-h':'sec-h'}">${big?'<h2>':'<h3 class="cap">'}Snapshots${e.data?` · ${list.length} of ${max}`:''}${big?'</h2>':'</h3>'}
+        <button class="btn ${big?'btn-primary btn-sm':'btn-sm'}" data-fk="snapnew" ${e.data&&!full?'':'disabled'} onclick="pSnapNew(${jCid},${v.vmid})">Take snapshot</button></div>`;
+    if(e.error)h+=failLine(e.error,'snaps');
+    else if(!e.data)h+=skelItem();
+    else{
+        h+=renderSnapList({vm:v,snapshots:list,max});
+        if(full)h+=`<p class="note">That is the most this server can keep. Delete one to take a new snapshot.</p>`;
+    }
+    return h;
+}
+
+function renderDetail(v){
+    const c=S.cfg, on=v.status==='running', k=keyOf(v);
+    const de=S.details[k]||{}, d=de.data||null;
+    const jCid = jsArg(v.cluster_id);
+    const os=osText(v,d);
+    let h=`<div class="d-head">
+        <span class="dot ${on?'on':'off'}" aria-hidden="true"></span>
+        <div class="grow"><h2 class="vm-title">${esc(v.name)}</h2><div class="d-sub">${on?'Running':'Stopped'}${os?' · '+esc(os):''}</div></div>
+        <button class="btn btn-sm" onclick="pOpenServer(${jCid},${v.vmid})">Server page</button>
+    </div>`;
+    const acts=panelActs(v);
+    if(acts)h+=`<div class="vm-actions">${acts}</div>`;
+    h+=connectBlock(v,d);
+    h+=`<div class="sec"><h3 class="cap">Disks</h3>${diskItems(de)}</div>`;
+    if(c.allow_snapshots)h+=`<div class="sec">${snapsBlock(v,false)}</div>`;
+    if(c.allow_iso_mount&&v.type==='qemu'){
+        const cd=d?(d.cdrom?isoName(d.cdrom):'empty'):'';
+        h+=`<div class="item">${IC.disc}<div class="grow"><div>Mount an ISO</div>${cd?`<div class="item-sub">CD drive: ${esc(cd)}</div>`:''}</div><button class="btn btn-sm" data-fk="iso" onclick="pIso(${jCid},${v.vmid})">Choose ISO</button></div>`;
+    }
+    if(S.destroyOpts&&S.destroyOpts.enabled)h+=`<div class="danger-zone"><div class="grow note">Delete this server and its disks. You type its name to confirm.</div><button class="btn btn-danger btn-sm" data-fk="destroy" onclick="pDestroy(${jCid},${v.vmid})">Delete</button></div>`;
+    return h;
+}
+
+// SERVER PAGE
+function serverTabs(v){
+    const c=S.cfg, tabs=[['overview','Overview']];
+    if(c.show_resource_usage!==false)tabs.push(['graphs','Graphs']);
+    if(c.allow_snapshots)tabs.push(['snapshots','Snapshots']);
+    tabs.push(['disks',c.allow_iso_mount&&v.type==='qemu'?'Disks and ISO':'Disks']);
+    if(S.destroyOpts&&S.destroyOpts.enabled)tabs.push(['delete','Delete']);
+    return tabs;
+}
+
+function srvActs(v){
+    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const jCid = jsArg(v.cluster_id), jName = jsArg(v.name), nm = esc(v.name);
+    let acts='';
+    if(on){
+        if(al.includes('vm.console'))acts+=`<button class="btn btn-primary" data-fk="console" onclick="pConsole(${jCid},${v.vmid})">${IC.console}Console</button>`;
+        if(al.includes('vm.stop'))acts+=`<button class="ibtn ibtn-lg" title="Shut down" aria-label="Shut down ${nm}" onclick="pAction(${jCid},${v.vmid},'shutdown',${jName})">${IC.power}</button>`;
+    }else{
+        if(al.includes('vm.start'))acts+=`<button class="btn btn-primary" onclick="pAction(${jCid},${v.vmid},'start',${jName})">${IC.play}Start</button>`;
+    }
+    return acts;
+}
+
+function renderServer(v){
+    const on=v.status==='running', k=keyOf(v), de=S.details[k]||{}, d=de.data||null;
+    const tabs=serverTabs(v);
+    if(!tabs.some(([id])=>id===S.tab))S.tab='overview';
+    const facts=[on?'Running'+(v.uptime>=60?', up '+formatUptime(v.uptime):''):'Stopped'];
+    const os=osText(v,d);if(os)facts.push(os);
+    const size=[];
+    const vcpu=d&&d.cores?safeNum(d.cores)*(safeNum(d.sockets)||1):safeNum(v.maxcpu);
+    if(vcpu)size.push(vcpu+' vCPU');
+    if(d&&d.memory_mb)size.push(fmtGB(safeNum(d.memory_mb)/1024)+' RAM');else if(v.maxmem)size.push(fmtBytes(v.maxmem)+' RAM');
+    const dsum=d&&Array.isArray(d.disks)?d.disks.reduce((a,x)=>a+safeNum(x.size_gb),0):0;
+    if(dsum)size.push(fmtGB(dsum)+' disk');else if(v.maxdisk)size.push(fmtBytes(v.maxdisk)+' disk');
+    if(size.length)facts.push(size.join(' · '));
+    const ip=S.cfg.show_ip_addresses?ipsOf(v,d):{v4:[],v6:[]};
+    const chips=[['IPv4',ip.v4[0]],['IPv6',ip.v6[0]]].filter(([,x])=>x).map(([t,x])=>`<button class="ip-chip" aria-label="Copy ${t} ${esc(x)}" data-copy="${esc(x)}" onclick="pCopy(this)"><span class="t">${t}</span><span class="mono">${esc(x)}</span>${IC.copy}</button>`).join('');
+    const acts=srvActs(v);
+    let body;
+    if(S.tab==='graphs')body=renderGraphs(v);
+    else if(S.tab==='snapshots')body=`<section class="panel box">${snapsBlock(v,true)}<p class="note">A snapshot keeps the state of the server at one moment. You can roll back to it later.</p></section>${policiesBox(v)}`;
+    else if(S.tab==='disks')body=renderDisksTab(v,de);
+    else if(S.tab==='delete')body=renderDeleteTab(v);
+    else body=renderOverview(v,d);
+    return`<button class="back" onclick="pBack()">${IC.left}Your servers</button>
+    <section class="panel srv-head" aria-label="Server summary">
+        <div class="srv-id">
+            <div class="srv-name"><span class="dot ${on?'on':'off'}" aria-hidden="true"></span><h1 class="vm-title">${esc(v.name)}</h1><span class="kind">${v.type==='lxc'?'CT':'VM'}</span></div>
+            <div class="srv-meta">${facts.map(f=>`<span>${esc(f)}</span>`).join('')}<span class="mono">VMID ${esc(String(v.vmid))}</span></div>
+        </div>
+        ${chips?`<div class="chips">${chips}</div>`:''}
+        ${acts?`<div class="srv-acts">${acts}</div>`:''}
+    </section>
+    <div class="srv-body">
+        <nav class="panel tabs" role="tablist" aria-label="Server sections">${tabs.map(([id,label])=>`<button class="tab" role="tab" aria-selected="${S.tab===id?'true':'false'}" data-fk="${esc('tab:'+id)}" onclick="pTab(${jsArg(id)})">${label}</button>`).join('')}</nav>
+        <div class="tab-body" role="tabpanel" aria-label="${esc((tabs.find(([id])=>id===S.tab)||[])[1]||'')}">${body}</div>
+    </div>`;
+}
+
+function powerBox(v,d){
+    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const jCid = jsArg(v.cluster_id), jName = jsArg(v.name);
+    const os=osFamily(v,d)==='windows'?'Windows':'the operating system';
+    let acts='';
+    if(on){
+        if(al.includes('vm.restart'))acts+=`<div class="item item-lg"><div class="grow"><div class="item-name">Reboot</div><div class="item-sub">Restarts ${os}. The disks stay as they are.</div></div><button class="btn btn-sm" onclick="pAction(${jCid},${v.vmid},'reboot',${jName})">Reboot</button></div>`;
+        if(al.includes('vm.stop'))acts+=`<div class="item item-lg"><div class="grow"><div class="item-name">Shut down</div><div class="item-sub">Asks ${os} to shut down cleanly.</div></div><button class="btn btn-sm" onclick="pAction(${jCid},${v.vmid},'shutdown',${jName})">Shut down</button></div>`;
+        if(al.includes('vm.stop'))acts+=`<div class="item item-lg"><div class="grow"><div class="item-name">Force stop</div><div class="item-sub">Cuts the power at once. Use it when a shutdown does not finish. Unsaved data is lost.</div></div><button class="btn btn-sm btn-danger" onclick="pAction(${jCid},${v.vmid},'stop',${jName})">Force stop</button></div>`;
+    }else{
+        if(al.includes('vm.start'))acts+=`<div class="item item-lg"><div class="grow"><div class="item-name">Start</div><div class="item-sub">Boots the server.</div></div><button class="btn btn-sm" onclick="pAction(${jCid},${v.vmid},'start',${jName})">Start</button></div>`;
+    }
+    return acts?`<section class="panel box"><h2>Power</h2>${acts}</section>`:'';
+}
+
+function renderOverview(v,d){
+    const ip=S.cfg.show_ip_addresses?ipsOf(v,d):null, cn=ip?connectOf(v,d,ip):null;
+    let left='';
+    if(ip){
+        left=`<div><h2>${cn?esc(cn.label):'Addresses'}</h2>`;
+        if(cn)left+=cmdBox(cn.cmd)+`<div class="kv mono"><span class="k">Port</span><span class="v">${cn.port}</span>${cn.user?`<span class="k">User</span><span class="v">${esc(cn.user)}</span>`:''}</div>`;
+        else left+=`<p class="note">${v.status==='running'?'No address reported yet.':'Addresses show while the server is running.'}</p>`;
+        if(ip.v6.length)left+=`<div class="kv mono"><span class="k">IPv6</span><span class="v">${ip.v6.map(x=>esc(x)).join('<br>')}</span></div>`;
+        left+='</div>';
+    }
+    let right='';
+    if(v.cpu_percent!=null||v.mem_percent!=null){
+        const res=(k,val,p,color)=>`<div class="res"><div class="res-h"><span class="k">${k}</span><span class="v">${esc(val)}</span></div><div class="track track-lg"><span class="fill" style="width:${safeNum(p,100).toFixed(1)}%;background:${color}"></span></div></div>`;
+        const vcpu=d&&d.cores?safeNum(d.cores)*(safeNum(d.sockets)||1):safeNum(v.maxcpu);
+        const mem=v.mem!=null?safeNum(v.mem):safeNum(v.mem_percent)/100*safeNum(v.maxmem);
+        const dsum=d&&Array.isArray(d.disks)?d.disks.reduce((a,x)=>a+safeNum(x.size_gb),0):0;
+        const dtotal=dsum?fmtGB(dsum):(v.maxdisk?fmtSize(v.maxdisk):'');
+        // QEMU guests report no disk usage, so their disk line shows the size alone
+        const disk=!dtotal?'':v.disk>0&&v.maxdisk?res('Disk',`${fmtSize(v.disk)} of ${dtotal}`,v.disk/v.maxdisk*100,'var(--c-disk)'):`<div class="res"><div class="res-h"><span class="k">Disk</span><span class="v">${esc(dtotal)}</span></div></div>`;
+        right=`<div><h2>Resources</h2>${res('CPU',`${safeNum(v.cpu_percent,100).toFixed(0)} % of ${vcpu||'?'} vCPU`,v.cpu_percent,'var(--accent)')}${v.maxmem?res('Memory',`${fmtMem(mem)} of ${fmtMem(v.maxmem)}`,v.mem_percent,'var(--c-mem)'):''}${disk}</div>`;
+    }
+    return(left||right?`<section class="panel box box-row">${left}${right}</section>`:'')+powerBox(v,d);
+}
+
+function renderDisksTab(v,de){
+    const d=de.data||null;
+    let h=`<section class="panel box"><h2>${S.cfg.allow_iso_mount&&v.type==='qemu'?'Disks and installation media':'Disks'}</h2>${diskItems(de)}</section>`;
+    if(S.cfg.allow_iso_mount&&v.type==='qemu'){
+        const e=S.isos.all||{}, jCid=jsArg(v.cluster_id);
+        const cd=d?(d.cdrom?isoName(d.cdrom):''):null;
+        h+=`<section class="panel box"><div class="box-h"><h2>ISO in the CD drive</h2>${cd?`<button class="btn btn-sm" onclick="pUnmountIso(${jCid},${v.vmid})">Eject</button>`:''}</div>
+            <div class="item item-lg">${IC.disc}<span class="grow ${cd?'mono':'note'}">${cd===null?'Loading...':(cd?esc(cd):'The drive is empty.')}</span></div>`;
+        if(e.error)h+=failLine(e.error,'isos');
+        else if(!e.data)h+=skelItem();
+        else if(!e.data.length)h+=`<p class="note">No ISOs available. Ask your administrator to configure allowed ISOs.</p>`;
+        else h+=`<div class="lbl note">Available ISOs</div><div class="scroll-list">${renderIsoList(v,e.data)}</div>`;
+        h+='</section>';
+    }
+    return h;
+}
+
+function renderDeleteTab(v){
+    return`<section class="panel box box-danger"><h2>Delete this server</h2>
+        <p class="note">The server, its disks and its backups are gone for good. Type <b>${esc(v.name)}</b> to confirm.</p>
+        <div class="del-row"><input id="dcn" class="input mono" autocomplete="off" aria-label="Type the server's name to confirm" data-name="${esc(v.name)}" placeholder="${esc(v.name)}" oninput="document.getElementById('dbtn').disabled=(this.value.trim()!==this.dataset.name)">
+        <button id="dbtn" class="btn btn-danger" disabled onclick="submitDestroy()">Delete for good</button></div>
+    </section>`;
+}
+
+function policiesBox(v){
+    const e=S.pols.all;
+    if(!e||!Array.isArray(e.data))return'';
+    const mine=e.data.filter(p=>p&&p.cluster_id===v.cluster_id&&p.target_type==='vm'&&String(p.target_value||'').split(',').map(x=>x.trim()).indexOf(String(v.vmid))>=0);
+    if(!mine.length)return'';
+    const when=p=>{
+        const out=[String(p.schedule||'')+(p.schedule_at?' at '+p.schedule_at:'')];
+        if(safeNum(p.retention_count))out.push('keeps '+safeNum(p.retention_count));
+        if(safeNum(p.retention_days))out.push('for '+safeNum(p.retention_days)+' days');
+        if(p.last_run_at)out.push('last run '+String(p.last_run_at)+(p.last_run_status?' ('+String(p.last_run_status)+')':''));
+        return out.filter(Boolean).join(' · ');
+    };
+    return`<section class="panel box"><h2>Automatic snapshots</h2><p class="note">Your hoster takes these on a schedule.</p>${mine.map(p=>`<div class="item"><div class="grow"><div class="item-name">${esc(p.name)}</div><div class="item-sub">${esc(when(p))}</div></div></div>`).join('')}</section>`;
+}
+
+// GRAPHS - inline SVG, one axis per chart
+function niceMax(x){
+    if(!(x>0))return 1;
+    const e=Math.pow(10,Math.floor(Math.log10(x))), f=x/e;
+    // steps whose half is a round number too, the middle gridline is labelled
+    return([1,2,3,4,5,6,8,10].find(m=>f<=m))*e;
+}
+function fmtTick(t){
+    const d=new Date(safeNum(t)*1000);
+    if(S.range==='hour'||S.range==='day')return d.toLocaleTimeString(DL, {hour:'2-digit',minute:'2-digit'});
+    if(S.range==='week')return d.toLocaleDateString(DL, {weekday:'short',day:'numeric'});
+    return d.toLocaleDateString(DL, {month:'short',day:'numeric'});
+}
+const fmtTipTime = (t) => new Date(safeNum(t)*1000).toLocaleString(DL, {weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+const lastIdx = (vals) => { for(let i=vals.length-1;i>=0;i--)if(vals[i]!=null)return i; return -1; };
+
+const G={W:320,H:132,L:52,R:10,T:8,B:22};
+// MK Dec 2026 - the viewBox is as wide as the chart is drawn, so the axis text keeps its size
+// instead of growing and shrinking with the card. Measured on what is on screen now.
+function chartWidth(){
+    const svg=document.querySelector('.chart svg');
+    if(svg&&svg.clientWidth)return Math.round(svg.clientWidth);
+    const tb=document.querySelector('.tab-body');
+    const inner=(tb?tb.clientWidth:320)-(isPhone()?32:40)-2;
+    const cols=inner>=692?2:1;
+    return Math.max(240,Math.round((inner-(cols-1)*12)/cols-30));
+}
+function chartSvg(ch,times){
+    const pw=G.W-G.L-G.R, ph=G.H-G.T-G.B, n=times.length;
+    let peak=0;ch.series.forEach(s=>s.vals.forEach(x=>{if(x!=null&&x>peak)peak=x;}));
+    const top=ch.top?ch.top(peak):niceMax(peak);
+    const X=i=>G.L+(n>1?i*pw/(n-1):pw/2), Y=x=>G.T+ph-Math.min(x,top)/top*ph;
+    ch.X=X;ch.Y=Y;ch.top=()=>top;
+    let grid='';
+    [0,0.5,1].forEach(f=>{const y=(G.T+ph-f*ph).toFixed(1);grid+=`<line x1="${G.L}" x2="${G.W-G.R}" y1="${y}" y2="${y}"/><text x="${G.L-6}" y="${y}" dy="3.5" text-anchor="end">${esc(f?ch.fmt(top*f):'0')}</text>`;});
+    const ticks=n>2?[0,Math.floor((n-1)/2),n-1]:(n?[0,n-1]:[]);
+    ticks.forEach((i,j)=>{grid+=`<text x="${X(i).toFixed(1)}" y="${G.H-5}" text-anchor="${j===0?'start':j===ticks.length-1?'end':'middle'}">${esc(fmtTick(times[i]))}</text>`;});
+    let lines='';
+    ch.series.forEach(s=>{
+        // a gap in the data is a gap in the line
+        let seg=[];const segs=[];
+        s.vals.forEach((x,i)=>{if(x==null){if(seg.length)segs.push(seg);seg=[];}else seg.push(X(i).toFixed(1)+','+Y(x).toFixed(1));});
+        if(seg.length)segs.push(seg);
+        segs.forEach(p=>{lines+=p.length>1?`<polyline points="${p.join(' ')}" fill="none" style="stroke:${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`:`<circle cx="${p[0].split(',')[0]}" cy="${p[0].split(',')[1]}" r="1.5" style="fill:${s.color}"/>`;});
+        const li=lastIdx(s.vals);
+        if(li>=0)lines+=`<circle cx="${X(li).toFixed(1)}" cy="${Y(s.vals[li]).toFixed(1)}" r="3.5" style="fill:${s.color};stroke:var(--panel2)" stroke-width="2"/>`;
+    });
+    return`<svg viewBox="0 0 ${G.W} ${G.H}" role="img" aria-label="${esc(ch.aria)}" tabindex="0"><g class="gl">${grid}</g>${lines}<line class="xh" x1="0" x2="0" y1="${G.T}" y2="${G.T+ph}" visibility="hidden"/><g class="xh-dots"></g></svg>`;
+}
+
+function renderGraphs(v){
+    const e=S.rrd[keyOf(v)+'|'+S.range]||{};
+    const ranges=[['hour','1h','hour'],['day','24h','24 hours'],['week','7d','7 days'],['month','30d','30 days']];
+    const span=(ranges.find(([id])=>id===S.range)||ranges[1])[2];
+    let h=`<section class="panel box"><div class="box-h"><h2>Usage</h2><div class="seg" role="group" aria-label="Time range">${ranges.map(([id,label])=>`<button aria-pressed="${S.range===id?'true':'false'}" onclick="pRange(${jsArg(id)})">${label}</button>`).join('')}</div></div>`;
+    CH={};
+    G.W=chartWidth();
+    if(e.error&&!e.data)h+=failLine(e.error,'rrd');
+    else if(!e.data)h+=`<div class="charts">${[0,1,2,3].map(()=>`<div class="chart"><div class="skel" style="width:40%"></div><div class="skel" style="height:96px;margin-top:8px"></div></div>`).join('')}</div>`;
+    else{
+        const pts=e.data.filter(p=>p&&typeof p==='object');
+        const num=x=>(x==null||x===''||!isFinite(+x))?null:Math.max(0,+x);
+        const times=pts.map(p=>safeNum(p.t));
+        const last=(vals)=>{const i=lastIdx(vals);return i<0?null:vals[i];};
+        const cpu=pts.map(p=>{const x=num(p.cpu);return x==null?null:Math.min(x,1)*100;});
+        const mem=pts.map(p=>num(p.mem));
+        const memMax=last(pts.map(p=>num(p.maxmem)))||0;
+        const dr=pts.map(p=>num(p.diskread)), dw=pts.map(p=>num(p.diskwrite));
+        const ni=pts.map(p=>{const x=num(p.netin);return x==null?null:x*8;}), no=pts.map(p=>{const x=num(p.netout);return x==null?null:x*8;});
+        const sum=(a,b)=>{const x=last(a),y=last(b);return x==null&&y==null?null:(x||0)+(y||0);};
+        const pct=x=>Math.round(x)+' %';
+        const vcpu=(()=>{const d=(S.details[keyOf(v)]||{}).data;return d&&d.cores?safeNum(d.cores)*(safeNum(d.sockets)||1):safeNum(v.maxcpu);})();
+        const specs=[
+            {id:'cpu',label:'CPU',series:[{name:'CPU',color:'var(--accent)',vals:cpu}],top:p=>Math.min(100,niceMax(Math.max(p,5))),fmt:pct,now:last(cpu),nowFmt:pct,note:vcpu?`of ${vcpu} vCPU`:''},
+            {id:'mem',label:'Memory',series:[{name:'Used',color:'var(--c-mem)',vals:mem}],top:p=>memMax||niceMax(p),fmt:fmtMem,now:last(mem),nowFmt:fmtMem,note:memMax?`of ${fmtMem(memMax)}`:''},
+            {id:'disk',label:'Disk I/O',series:[{name:'Read',color:'var(--c-disk)',vals:dr},{name:'Write',color:'var(--c-mem)',vals:dw}],fmt:fmtRate,now:sum(dr,dw),nowFmt:fmtRate,note:'read and write'},
+            {id:'net',label:'Network',series:[{name:'In',color:'var(--c-net)',vals:ni},{name:'Out',color:'var(--c-disk)',vals:no}],fmt:fmtBits,now:sum(ni,no),nowFmt:fmtBits,note:'in and out'},
+        ];
+        if(!pts.length||specs.every(ch=>ch.series.every(s=>lastIdx(s.vals)<0))){
+            h+=`<p class="note">No data for the last ${span} yet.</p>`;
+        }else{
+            h+=`<div class="charts">${specs.map(ch=>{
+                let peak=0;ch.series.forEach(s=>s.vals.forEach(x=>{if(x!=null&&x>peak)peak=x;}));
+                ch.aria=`${ch.label} over the last ${span}`+(ch.now!=null?`, now ${ch.nowFmt(ch.now)}`:'')+`, peak ${ch.fmt(peak)}`;
+                const svg=chartSvg(ch,times);
+                CH[ch.id]={ch,times};
+                const legend=ch.series.length>1?ch.series.map(s=>`<span><span class="key" style="background:${s.color}"></span>${s.name}</span>`).join(''):'';
+                return`<div class="chart" data-chart="${ch.id}">
+                    <div class="chart-h"><span class="cap">${ch.label}</span><span class="chart-now">${ch.now!=null?esc(ch.nowFmt(ch.now)):'-'}</span></div>
+                    ${svg}
+                    <div class="chart-f">${legend}<span class="grow" style="text-align:right">${esc(ch.note)}</span></div>
+                    <div class="tip" hidden></div>
+                </div>`;}).join('')}</div>`;
+        }
+    }
+    return h+'</section>';
+}
+
+// crosshair and readout: the pointer (or the arrow keys) pick a point in time, the readout
+// lists every series there
+function bindCharts(){
+    document.querySelectorAll('.chart[data-chart]').forEach(el=>{
+        const entry=CH[el.dataset.chart];if(!entry)return;
+        const ch=entry.ch, times=entry.times, n=times.length;
+        const svg=el.querySelector('svg'), xh=svg.querySelector('.xh'), dots=svg.querySelector('.xh-dots'), tip=el.querySelector('.tip');
+        let at=-1;
+        const hide=()=>{at=-1;xh.setAttribute('visibility','hidden');dots.replaceChildren();tip.hidden=true;};
+        const show=(i)=>{
+            if(!n)return;
+            i=Math.max(0,Math.min(n-1,i));at=i;
+            const x=ch.X(i);
+            xh.setAttribute('x1',x);xh.setAttribute('x2',x);xh.setAttribute('visibility','visible');
+            dots.replaceChildren();
+            const rows=[];
+            ch.series.forEach(s=>{
+                const val=s.vals[i];
+                if(val!=null){
+                    const dot=document.createElementNS('http://www.w3.org/2000/svg','circle');
+                    dot.setAttribute('cx',x);dot.setAttribute('cy',ch.Y(val));dot.setAttribute('r','4');
+                    dot.style.fill=s.color;dot.style.stroke='var(--panel2)';dot.setAttribute('stroke-width','2');
+                    dots.appendChild(dot);
+                }
+                rows.push([s,val]);
+            });
+            const when=document.createElement('span');when.className='when';when.textContent=fmtTipTime(times[i]);
+            const lines=rows.map(([s,val])=>{
+                const row=document.createElement('span');
+                const key=document.createElement('span');key.className='key';key.style.background=s.color;
+                const b=document.createElement('b');b.textContent=val==null?'no data':ch.fmt(val);
+                row.append(key,b,document.createTextNode(ch.series.length>1?' '+s.name:''));
+                return row;
+            });
+            tip.replaceChildren(when,...lines);
+            tip.hidden=false;
+            const r=svg.getBoundingClientRect(), px=x/G.W*r.width;
+            const left=Math.max(0,Math.min(el.clientWidth-tip.offsetWidth-4,px+14-(px>r.width*0.6?tip.offsetWidth+28:0)));
+            tip.style.left=left+'px';
+        };
+        svg.addEventListener('pointermove',(e)=>{
+            const r=svg.getBoundingClientRect(), ux=(e.clientX-r.left)/r.width*G.W;
+            show(Math.round((ux-G.L)/(G.W-G.L-G.R)*(n-1)));
+        });
+        svg.addEventListener('pointerleave',hide);
+        svg.addEventListener('blur',hide);
+        svg.addEventListener('focus',()=>show(n-1));
+        svg.addEventListener('keydown',(e)=>{
+            if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();show((at<0?n-1:at)+(e.key==='ArrowLeft'?-1:1));}
+            else if(e.key==='Home'){e.preventDefault();show(0);}
+            else if(e.key==='End'){e.preventDefault();show(n-1);}
+        });
+    });
+}
+
+// MODALS
+function modalHead(title,danger){
+    return`<div class="modal-h"><h2 id="mt" class="${danger?'is-danger':''}">${esc(title)}</h2><button class="ibtn ibtn-sm" aria-label="Close" onclick="closeModal()">${IC.x}</button></div>`;
 }
 
 function renderModal(){
     if(!S.modal)return'';
     if(S.modal.type==='console')return renderConsoleModal();
-    if(S.modal.type==='snapshots')return renderSnapshotsModal();
+    if(S.modal.type==='snapcreate')return renderSnapCreateModal();
     if(S.modal.type==='password')return renderPasswordModal();
     if(S.modal.type==='2fa-setup')return render2FAModal();
     if(S.modal.type==='isos')return renderIsoModal();
@@ -696,38 +1619,35 @@ function renderModal(){
     return'';
 }
 
-// #556 — self-service container creation (only when the hoster enabled it)
+// #556 - self-service container creation (only when the hoster enabled it)
 function pCreateCt(){S.modal={type:'createct'};render();}
 function renderCreateCtModal(){
     const o=S.ctOpts||{}, tmpls=o.templates||[], q=o.quota||{}, u=o.usage||{};
-    const qv=q.max_vms||q.vms, qc=q.max_cores||q.cores, qm=q.max_memory_gb||q.memory_gb, qd=q.max_disk_gb||q.disk_gb;
-    const uv=u.vms||u.used_vms||0, uc=u.cores||u.used_cores||0, um=Math.round(u.memory_gb||u.used_memory_gb||0), ud=Math.round(u.disk_gb||u.used_disk_gb||0);
-    const quotaLine=(qv||qc||qm||qd)?`<div class="text-xs mt-1" style="color:var(--muted)">Quota - VMs ${uv}/${qv||'∞'} · Cores ${uc}/${qc||'∞'} · Mem ${um}/${qm||'∞'} GB · Disk ${ud}/${qd||'∞'} GB</div>`:'';
-    const inp='padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px';
-    return`<div class="modal-backdrop" onclick="closeModal()">
-    <div class="card modal-card" onclick="event.stopPropagation()" style="max-width:460px;width:100%">
-        <div class="flex items-center justify-between mb-4">
-            <h2 class="text-lg font-bold">&#x2795; New Container</h2>
-            <button class="btn btn-ghost text-xs" onclick="closeModal()">&times;</button>
-        </div>
-        ${tmpls.length===0?`<div style="text-align:center;padding:20px;color:var(--muted)"><p>No templates available</p><p class="text-xs mt-2">Ask your administrator to allow container templates.</p></div>`:`
-        <div class="space-y-3">
-            <div><label class="text-xs" style="color:var(--muted)">Template</label>
-                <select id="ctT" class="w-full" style="${inp}">${tmpls.map(t=>`<option value="${esc(t)}">${esc((''+t).split('/').pop()||t)}</option>`).join('')}</select></div>
-            <div><label class="text-xs" style="color:var(--muted)">Hostname</label>
-                <input id="ctH" class="w-full" placeholder="my-container" style="${inp}"></div>
-            <div style="display:flex;gap:8px">
-                <div style="flex:1"><label class="text-xs" style="color:var(--muted)">Cores (1-${o.max_cores||2})</label>
-                    <input id="ctC" type="number" min="1" max="${o.max_cores||2}" value="1" class="w-full" style="${inp}"></div>
-                <div style="flex:1"><label class="text-xs" style="color:var(--muted)">RAM MB (128-${o.max_memory_mb||2048})</label>
-                    <input id="ctM" type="number" min="128" max="${o.max_memory_mb||2048}" value="512" class="w-full" style="${inp}"></div>
-                <div style="flex:1"><label class="text-xs" style="color:var(--muted)">Disk GB (1-${o.max_disk_gb||16})</label>
-                    <input id="ctD" type="number" min="1" max="${o.max_disk_gb||16}" value="8" class="w-full" style="${inp}"></div>
+    const qv=safeNum(q.max_vms||q.vms), qc=safeNum(q.max_cores||q.cores), qm=safeNum(q.max_memory_gb||q.memory_gb), qd=safeNum(q.max_disk_gb||q.disk_gb);
+    const uv=safeNum(u.vms||u.used_vms), uc=safeNum(u.cores||u.used_cores), um=Math.round(safeNum(u.memory_gb||u.used_memory_gb)), ud=Math.round(safeNum(u.disk_gb||u.used_disk_gb));
+    const quotaLine=(qv||qc||qm||qd)?`<div class="quota-note">Quota - VMs ${uv}/${qv||'∞'} · Cores ${uc}/${qc||'∞'} · Mem ${um}/${qm||'∞'} GB · Disk ${ud}/${qd||'∞'} GB</div>`:'';
+    const mc=safeNum(o.max_cores)||2, mm=safeNum(o.max_memory_mb)||2048, md=safeNum(o.max_disk_gb)||16;
+    return`<div class="modal-bg" onclick="closeModal()">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mt" onclick="event.stopPropagation()">
+        ${modalHead('New container')}
+        ${tmpls.length===0?`<div class="empty"><p>No templates available</p><p class="note">Ask your administrator to allow container templates.</p></div>`:`
+        <div class="form">
+            <div class="field"><label for="ctT">Template</label>
+                <select id="ctT" class="input">${tmpls.map(t=>`<option value="${esc(t)}">${esc((''+t).split('/').pop()||t)}</option>`).join('')}</select></div>
+            <div class="field"><label for="ctH">Hostname</label>
+                <input id="ctH" class="input" placeholder="my-container" autocomplete="off"></div>
+            <div class="row3">
+                <div class="field"><label for="ctC">Cores (1-${mc})</label>
+                    <input id="ctC" type="number" min="1" max="${mc}" value="1" class="input"></div>
+                <div class="field"><label for="ctM">RAM MB (128-${mm})</label>
+                    <input id="ctM" type="number" min="128" max="${mm}" value="512" class="input"></div>
+                <div class="field"><label for="ctD">Disk GB (1-${md})</label>
+                    <input id="ctD" type="number" min="1" max="${md}" value="8" class="input"></div>
             </div>
-            <div><label class="text-xs" style="color:var(--muted)">Root password (min 8 chars)</label>
-                <input id="ctP" type="password" class="w-full" style="${inp}"></div>
+            <div class="field"><label for="ctP">Root password (min 8 chars)</label>
+                <input id="ctP" type="password" autocomplete="new-password" class="input"></div>
             ${quotaLine}
-            <button class="btn btn-accent w-full" style="justify-content:center" onclick="submitCreateCt()">Create Container</button>
+            <button class="btn btn-primary" onclick="submitCreateCt()">Create Container</button>
         </div>`}
     </div></div>`;
 }
@@ -738,7 +1658,7 @@ async function submitCreateCt(){
         disk_gb:parseInt(g('ctD').value||'8'),password:g('ctP').value||''};
     const r=await api(`${P}/ct/create`,{method:'POST',body});
     if(r){const d=await r.json().catch(()=>({}));
-        if(r.ok&&d.success){toast(`Container "${d.hostname}" created (CT ${d.vmid})`,'success');S.modal=null;setTimeout(loadVMs,2500);}
+        if(r.ok&&d.success){toast(`Container "${d.hostname}" created (CT ${d.vmid})`,'success');S.modal=null;render();setTimeout(loadVMs,2500);}
         else toast(d.error||'Create failed','error');}
     else toast('Create failed','error');
 }
@@ -747,41 +1667,39 @@ async function submitCreateCt(){
 function pCreateVm(){S.modal={type:'createvm'};render();}
 function renderCreateVmModal(){
     const o=S.vmOpts||{}, tmpls=o.templates||[], q=o.quota||{}, u=o.usage||{};
-    const quotaLine=(q.vms||q.cores||q.memory_gb||q.disk_gb)?`<div class="text-xs mt-1" style="color:var(--muted)">Quota - VMs ${u.vms||0}/${q.vms||'∞'} · Cores ${u.cores||0}/${q.cores||'∞'} · Mem ${Math.round(u.memory_gb||0)}/${q.memory_gb||'∞'} GB · Disk ${Math.round(u.disk_gb||0)}/${q.disk_gb||'∞'} GB</div>`:'';
+    const quotaLine=(q.vms||q.cores||q.memory_gb||q.disk_gb)?`<div class="quota-note">Quota - VMs ${safeNum(u.vms)}/${safeNum(q.vms)||'∞'} · Cores ${safeNum(u.cores)}/${safeNum(q.cores)||'∞'} · Mem ${Math.round(safeNum(u.memory_gb))}/${safeNum(q.memory_gb)||'∞'} GB · Disk ${Math.round(safeNum(u.disk_gb))}/${safeNum(q.disk_gb)||'∞'} GB</div>`:'';
     // the disk can't be smaller than the template's, so the minimum follows the picked one (pVmTpl);
     // max_disk_gb is for all of the VM's disks, so the template's other disks lower the maximum
     const diskMin=t=>Math.max(1,t.disk_gb||1), minDisk=tmpls.length?diskMin(tmpls[0]):1;
     const diskMax=t=>Math.max(diskMin(t),t.disk_max_gb||o.max_disk_gb||32), maxDisk=tmpls.length?diskMax(tmpls[0]):(o.max_disk_gb||32);
     // vCPUs = cores x the template's sockets, and max_cores caps the vCPUs
     const maxCores=t=>Math.max(1,Math.floor((o.max_cores||2)/(t.sockets||1))), coresMax=tmpls.length?maxCores(tmpls[0]):(o.max_cores||2);
+    const mm=safeNum(o.max_memory_mb)||2048;
     return`<div class="modal-bg" onclick="closeModal()">
-    <div class="card" style="width:100%;max-width:32rem;margin:0 16px;padding:20px" onclick="event.stopPropagation()">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
-            <h2 class="font-semibold">&#x2795; New VM</h2>
-            <button class="btn btn-ghost text-xs" style="padding:2px 10px" onclick="closeModal()">&#x2715;</button>
-        </div>
-        ${tmpls.length===0?`<div style="text-align:center;padding:20px;color:var(--muted)"><p>No templates available</p><p class="text-xs mt-2">Try again shortly, or ask your administrator to allow VM templates.</p></div>`:`
-        <div class="space-y-3">
-            <div><label for="vmT" class="text-xs" style="color:var(--muted)">Template</label>
-                <select id="vmT" class="input text-sm" onchange="pVmTpl()">${tmpls.map(t=>`<option value="${esc(''+t.vmid)}" data-disk="${diskMin(t)}" data-diskmax="${diskMax(t)}" data-cores="${maxCores(t)}">${esc(t.name)}${t.disk_gb?` (${esc(''+t.disk_gb)} GB${t.other_disks_gb?` + ${esc(''+t.other_disks_gb)} GB on other disks`:''})`:''}${(t.sockets||1)>1?` · ${esc(''+t.sockets)} sockets`:''}</option>`).join('')}</select></div>
-            <div><label for="vmH" class="text-xs" style="color:var(--muted)">Hostname</label>
-                <input id="vmH" class="input text-sm" placeholder="my-vm"></div>
-            <div style="display:flex;gap:8px">
-                <div style="flex:1"><label id="vmCL" for="vmC" class="text-xs" style="color:var(--muted)">Cores (1-${coresMax})</label>
-                    <input id="vmC" type="number" min="1" max="${coresMax}" value="1" class="input text-sm"></div>
-                <div style="flex:1"><label for="vmM" class="text-xs" style="color:var(--muted)">RAM MB (512-${o.max_memory_mb||2048})</label>
-                    <input id="vmM" type="number" min="512" max="${o.max_memory_mb||2048}" value="${Math.min(1024,o.max_memory_mb||2048)}" class="input text-sm"></div>
-                <div style="flex:1"><label id="vmDL" for="vmD" class="text-xs" style="color:var(--muted)">Disk GB (${minDisk}-${maxDisk})</label>
-                    <input id="vmD" type="number" min="${minDisk}" max="${maxDisk}" value="${minDisk}" class="input text-sm"></div>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mt" style="max-width:32rem" onclick="event.stopPropagation()">
+        ${modalHead('New virtual machine')}
+        ${tmpls.length===0?`<div class="empty"><p>No templates available</p><p class="note">Try again shortly, or ask your administrator to allow VM templates.</p></div>`:`
+        <div class="form">
+            <div class="field"><label for="vmT">Template</label>
+                <select id="vmT" class="input" onchange="pVmTpl()">${tmpls.map(t=>`<option value="${esc(''+t.vmid)}" data-disk="${diskMin(t)}" data-diskmax="${diskMax(t)}" data-cores="${maxCores(t)}">${esc(t.name)}${t.disk_gb?` (${esc(''+t.disk_gb)} GB${t.other_disks_gb?` + ${esc(''+t.other_disks_gb)} GB on other disks`:''})`:''}${(t.sockets||1)>1?` · ${esc(''+t.sockets)} sockets`:''}</option>`).join('')}</select></div>
+            <div class="field"><label for="vmH">Hostname</label>
+                <input id="vmH" class="input" placeholder="my-vm" autocomplete="off"></div>
+            <div class="row3">
+                <div class="field"><label id="vmCL" for="vmC">Cores (1-${safeNum(coresMax)})</label>
+                    <input id="vmC" type="number" min="1" max="${safeNum(coresMax)}" value="1" class="input"></div>
+                <div class="field"><label for="vmM">RAM MB (512-${mm})</label>
+                    <input id="vmM" type="number" min="512" max="${mm}" value="${Math.min(1024,mm)}" class="input"></div>
+                <div class="field"><label id="vmDL" for="vmD">Disk GB (${safeNum(minDisk)}-${safeNum(maxDisk)})</label>
+                    <input id="vmD" type="number" min="${safeNum(minDisk)}" max="${safeNum(maxDisk)}" value="${safeNum(minDisk)}" class="input"></div>
             </div>
-            <div><label for="vmU" class="text-xs" style="color:var(--muted)">Login user name</label>
-                <input id="vmU" class="input text-sm" placeholder="admin" autocomplete="off"></div>
-            <div><label for="vmP" class="text-xs" style="color:var(--muted)">Password (min 8 chars)</label>
-                <input id="vmP" type="password" autocomplete="new-password" class="input text-sm"></div>
-            <div><label for="vmK" class="text-xs" style="color:var(--muted)">SSH public key (optional)</label>
-                <input id="vmK" class="input text-sm" placeholder="ssh-ed25519 AAAA..." autocomplete="off"></div>
+            <div class="field"><label for="vmU">Login user name</label>
+                <input id="vmU" class="input" placeholder="admin" autocomplete="off"></div>
+            <div class="field"><label for="vmP">Password (min 8 chars)</label>
+                <input id="vmP" type="password" autocomplete="new-password" class="input"></div>
+            <div class="field"><label for="vmK">SSH public key (optional)</label>
+                <input id="vmK" class="input mono" placeholder="ssh-ed25519 AAAA..." autocomplete="off"></div>
             ${quotaLine}
-            <button id="vmBtn" class="btn btn-accent w-full" style="justify-content:center" onclick="submitCreateVm()">Create VM</button>
+            <button id="vmBtn" class="btn btn-primary" onclick="submitCreateVm()">Create VM</button>
         </div>`}
     </div></div>`;
 }
@@ -821,37 +1739,42 @@ async function submitCreateVm(){
 function pDestroy(cid,vmid){
     const vm=(S.vms||[]).find(v=>String(v.vmid)===String(vmid)&&v.cluster_id===cid);
     if(!vm){toast('VM not found','error');return;}
+    S.cardMenu=null;
     S.modal={type:'destroy',cluster_id:cid,vmid:vmid,name:vm.name||('VM '+vmid),vtype:vm.type||'qemu'};render();
 }
 function renderDestroyModal(){
     const m=S.modal;
-    const inp='padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px';
-    return`<div class="modal-backdrop" onclick="closeModal()">
-    <div class="card modal-card" onclick="event.stopPropagation()" style="max-width:440px;width:100%">
-        <div class="flex items-center justify-between mb-4">
-            <h2 class="text-lg font-bold" style="color:var(--danger,#e5484d)">&#x1f5d1; Destroy ${esc(m.vtype)} — ${esc(m.name)}</h2>
-            <button class="btn btn-ghost text-xs" onclick="closeModal()">&times;</button>
-        </div>
-        <div class="space-y-3">
-            <div class="text-xs p-3 rounded-lg" style="background:var(--surface);color:var(--muted)">
-                This permanently deletes the ${esc(m.vtype)} <strong>${esc(m.name)}</strong> (ID ${esc(''+m.vmid)}) and purges its disks and backups. <strong>This cannot be undone.</strong>
-            </div>
-            <div><label class="text-xs" style="color:var(--muted)">Type the exact name <strong>${esc(m.name)}</strong> to confirm</label>
-                <input id="dcn" class="w-full" autocomplete="off" data-name="${esc(m.name)}" placeholder="${esc(m.name)}" style="${inp}" oninput="document.getElementById('dbtn').disabled=(this.value.trim()!==this.dataset.name)"></div>
-            <button id="dbtn" class="btn btn-danger w-full" style="justify-content:center" disabled onclick="submitDestroy()">Destroy permanently</button>
-        </div>
+    const what=m.vtype==='lxc'?'container':'virtual machine';
+    return`<div class="modal-bg" onclick="closeModal()">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mt" style="max-width:28rem" onclick="event.stopPropagation()">
+        ${modalHead('Delete '+m.name,true)}
+        <p class="note">This permanently deletes the ${what} <b>${esc(m.name)}</b> (ID ${esc(''+m.vmid)}) and purges its disks and backups. <b>This cannot be undone.</b></p>
+        <div class="field"><label for="dcn">Type the exact name <b>${esc(m.name)}</b> to confirm</label>
+            <input id="dcn" class="input mono" autocomplete="off" data-name="${esc(m.name)}" placeholder="${esc(m.name)}" oninput="document.getElementById('dbtn').disabled=(this.value.trim()!==this.dataset.name)"></div>
+        <button id="dbtn" class="btn btn-danger-fill" disabled onclick="submitDestroy()">Delete permanently</button>
     </div></div>`;
 }
 async function submitDestroy(){
-    const m=S.modal; if(!m)return;
+    // the dialog, or the Delete tab of the server page
+    let m=S.modal&&S.modal.type==='destroy'?S.modal:null;
+    if(!m&&S.view==='server'){const v=curVm();if(v)m={cluster_id:v.cluster_id,vmid:v.vmid,name:v.name};}
+    if(!m)return;
     const el=document.getElementById('dcn');
     const val=((el&&el.value)||'').trim();
     if(val!==m.name){toast('Name does not match','error');return;}
     const r=await api(`${P}/vm/destroy`,{method:'POST',body:{cluster_id:m.cluster_id,vmid:m.vmid,confirm_name:val}});
     if(r){const d=await r.json().catch(()=>({}));
-        if(r.ok&&d.success){toast('Guest destroyed','success');S.modal=null;setTimeout(loadVMs,2500);}
+        if(r.ok&&d.success){toast('Guest destroyed','success');S.modal=null;S.sel=null;S.view='list';S.phoneDetail=false;render();setTimeout(loadVMs,2500);}
         else toast(d.error||'Teardown failed','error');}
     else toast('Teardown failed','error');
+}
+
+function renderIsoList(vm,isos){
+    const jCid=jsArg(vm.cluster_id);
+    return isos.map(iso=>`<div class="item">${IC.disc}
+        <div class="grow"><div class="item-name iso-name">${esc(iso.name)}</div><div class="item-sub">${safeNum(iso.size)>0?`${(safeNum(iso.size)/1048576).toFixed(0)} MB`:'Size not known'}</div></div>
+        <button class="btn btn-sm" onclick="pMountIso(${jCid},${vm.vmid},${jsArg(iso.volid)})">Mount</button>
+    </div>`).join('');
 }
 
 function renderIsoModal(){
@@ -859,31 +1782,28 @@ function renderIsoModal(){
     const vm=m.vm;
     const isos=m.isos||[];
     const jCid=jsArg(vm.cluster_id);
-    return`<div class="modal-backdrop" onclick="closeModal()">
-    <div class="card modal-card" onclick="event.stopPropagation()" style="max-width:500px;width:100%">
-        <div class="flex items-center justify-between mb-4">
-            <h2 class="text-lg font-bold">&#x1f4bf; Mount ISO — ${esc(vm.name)}</h2>
-            <button class="btn btn-ghost text-xs" onclick="closeModal()">&times;</button>
-        </div>
-        ${isos.length===0?`<div style="text-align:center;padding:24px;color:var(--muted)">
-            <p>No ISOs available</p>
-            <p class="text-xs mt-2" style="color:var(--muted)">Ask your administrator to configure allowed ISOs</p>
-        </div>`:`
-        <div style="max-height:300px;overflow-y:auto" class="space-y-2">
-            ${isos.map(iso=>`
-                <div class="flex items-center justify-between p-3 rounded-lg" style="background:var(--surface)">
-                    <div>
-                        <div class="text-sm font-medium">${esc(iso.name)}</div>
-                        <div class="text-xs" style="color:var(--muted)">${iso.size>0?`${(iso.size/1048576).toFixed(0)} MB`:'—'}</div>
-                    </div>
-                    <button class="btn btn-accent text-xs" onclick="pMountIso(${jCid},${vm.vmid},${jsArg(iso.volid)})">Mount</button>
-                </div>
-            `).join('')}
-        </div>
-        <div class="mt-3 pt-3" style="border-top:1px solid var(--border)">
-            <button class="btn btn-ghost text-xs w-full" style="justify-content:center" onclick="pUnmountIso(${jCid},${vm.vmid})">Eject / Unmount CD-ROM</button>
-        </div>
-        `}
+    const de=S.details[keyOf(vm)], cd=de&&de.data&&de.data.cdrom;
+    return`<div class="modal-bg" onclick="closeModal()">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mt" style="max-width:32rem" onclick="event.stopPropagation()">
+        ${modalHead('Mount ISO - '+vm.name)}
+        ${cd?`<p class="note">In the CD drive now: <span class="mono">${esc(isoName(cd))}</span></p>`:''}
+        ${isos.length===0?`<div class="empty"><p>No ISOs available</p><p class="note">Ask your administrator to configure allowed ISOs</p></div>`:`<div class="scroll-list">${renderIsoList(vm,isos)}</div>`}
+        <button class="btn" onclick="pUnmountIso(${jCid},${vm.vmid})">Eject / Unmount CD-ROM</button>
+    </div></div>`;
+}
+
+function renderSnapCreateModal(){
+    const m=S.modal;
+    return`<div class="modal-bg" onclick="closeModal()">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mt" style="max-width:26rem" onclick="event.stopPropagation()">
+        ${modalHead('Take a snapshot')}
+        <p class="note">Keeps the state of <b>${esc(m.vm.name)}</b> as it is now, so you can roll back to it later.</p>
+        <form id="snapf" class="form">
+            <div class="field"><label for="snap-name">Name (optional)</label>
+                <input id="snap-name" class="input mono" maxlength="40" placeholder="before-update" autocomplete="off">
+                <div class="hint">Letters, digits, - and _, starting with a letter. Left empty, it is named after the date.</div></div>
+            <button id="snap-go" class="btn btn-primary" type="submit">Take snapshot</button>
+        </form>
     </div></div>`;
 }
 
@@ -898,23 +1818,20 @@ function renderConsoleModal(){
     const wsUrl=`${proto}//${window.location.host}/api/clusters/${encodeURIComponent(m.vm.cluster_id)}/vms/${encodeURIComponent(m.vm.node)}/${encodeURIComponent(m.vm.type)}/${m.vm.vmid}/vncwebsocket?token=${encodeURIComponent(m.ws_token||'')}${pvePass}`;
     const statusLabel = m.vncStatus === 'connected' ? 'Connected' : m.vncStatus === 'connecting' ? 'Connecting...' : 'Disconnected';
     const dotClass = m.vncStatus === 'connected' ? 'connected' : m.vncStatus === 'connecting' ? 'connecting' : 'disconnected';
-    // LW: #283 — larger console modal, responsive to viewport
+    // LW: #283 - larger console modal, responsive to viewport
     return`<div class="modal-bg" onclick="closeModal()">
-        <div style="width:calc(100% - 32px);max-width:80rem;margin:0 auto;height:calc(100vh - 48px)" onclick="event.stopPropagation()">
-            <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 16px;background:var(--card);border:1px solid var(--border);border-bottom:none;border-radius:12px 12px 0 0">
-                <div style="display:flex;align-items:center;gap:8px" class="text-sm">
-                    <span class="font-medium">${esc(m.vm.name)}</span>
-                    <span style="color:var(--muted)">&mdash; Console</span>
-                    <span class="text-xs" style="margin-left:8px"><span class="vnc-status-dot ${dotClass}"></span>${esc(statusLabel)}</span>
-                </div>
-                <div style="display:flex;align-items:center;gap:6px">
-                    <button class="btn btn-ghost text-xs" style="padding:2px 10px" onclick="pVncCtrlAltDel()" title="Send Ctrl+Alt+Del">Ctrl+Alt+Del</button>
-                    <button class="btn btn-ghost text-xs" style="padding:2px 10px" onclick="pVncFullscreen()" title="Fullscreen">&#x26F6;</button>
-                    <button class="btn btn-ghost text-xs" style="padding:2px 10px" onclick="closeModal()">&#x2715; Close</button>
-                </div>
+        <div class="console" role="dialog" aria-modal="true" aria-label="Console of ${esc(m.vm.name)}" onclick="event.stopPropagation()">
+            <div class="console-bar">
+                <span style="font-weight:600;overflow-wrap:anywhere">${esc(m.vm.name)}</span>
+                <span class="muted">Console</span>
+                <span class="muted" style="margin-left:6px"><span class="vnc-status-dot ${dotClass}"></span>${esc(statusLabel)}</span>
+                <span class="grow"></span>
+                <button class="btn btn-sm" onclick="pVncCtrlAltDel()" title="Send Ctrl+Alt+Del">Ctrl+Alt+Del</button>
+                <button class="ibtn ibtn-sm" onclick="pVncFullscreen()" title="Fullscreen" aria-label="Fullscreen">${IC.full}</button>
+                <button class="btn btn-sm" onclick="closeModal()">${IC.x}Close</button>
             </div>
-            <div id="vnc-wrap" style="height:calc(100% - 40px);position:relative;border:1px solid var(--border);border-top:none;border-radius:0 0 12px 12px;overflow:hidden;background:#000">
-                <div id="vnc-overlay" class="vnc-overlay"><div class="vnc-spinner"></div><span class="text-sm">Connecting to console...</span></div>
+            <div id="vnc-wrap">
+                <div id="vnc-overlay" class="vnc-overlay"><div class="vnc-spinner"></div><span>Connecting to console...</span></div>
                 <div id="vnc-container" style="width:100%;height:100%"
                      data-ws-url="${wsUrl}" data-vt="1"></div>
             </div>
@@ -922,60 +1839,24 @@ function renderConsoleModal(){
     </div>`;
 }
 
-function renderSnapshotsModal(){
-    const m=S.modal;
-    const snaps=m.snapshots||[];
-    const max=m.max||5;
-    const canCreate=snaps.length<max;
-    const jCid = jsArg(m.vm.cluster_id);
-    return`<div class="modal-bg" onclick="closeModal()">
-        <div class="card" style="width:100%;max-width:32rem;margin:0 16px;padding:20px" onclick="event.stopPropagation()">
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
-                <h2 class="font-semibold">&#x1f4f8; Snapshots &mdash; ${esc(m.vm.name)}</h2>
-                <button class="btn btn-ghost text-xs" style="padding:2px 10px" onclick="closeModal()">&#x2715;</button>
-            </div>
-            <div class="text-xs mb-3" style="color:var(--muted)">${snaps.length}/${max} snapshots used</div>
-            ${snaps.length?`<div class="space-y-2 mb-4 max-h-60 overflow-y-auto">${snaps.map(s=>`
-                <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--border)">
-                    <div style="flex:1;min-width:0"><div class="text-sm font-medium">${esc(s.name)}</div><div class="text-xs" style="color:var(--muted)">${esc(s.description||'')}</div></div>
-                    <div style="display:flex;align-items:center;gap:8px;margin-left:12px;flex-shrink:0">
-                        <span class="text-xs" style="color:var(--muted)">${s.snaptime?new Date(s.snaptime*1000).toLocaleDateString():''}</span>
-                        <button class="btn btn-ghost text-xs" style="padding:2px 8px" onclick="pRollback(${jCid},${m.vm.vmid},${jsArg(s.name)})" title="Rollback to this snapshot">&#x21A9; Revert</button>
-                        <button class="btn btn-ghost text-xs" style="padding:2px 8px;color:#da3633" onclick="pDeleteSnap(${jCid},${m.vm.vmid},${jsArg(s.name)})" title="Delete snapshot">&#x2715;</button>
-                    </div>
-                </div>`).join('')}</div>`:`<p class="text-sm mb-4" style="color:var(--muted)">No snapshots yet.</p>`}
-            ${canCreate?`<div style="border-top:1px solid var(--border);padding-top:12px">
-                <div class="text-xs font-medium mb-2">Create Snapshot</div>
-                <div style="display:flex;gap:8px">
-                    <input id="snap-name" class="input text-sm" style="flex:1;padding:6px 10px" placeholder="Name (optional)">
-                    <button class="btn btn-accent text-xs" onclick="pCreateSnap(${jCid},${m.vm.vmid})">Create</button>
-                </div>
-            </div>`:`<p class="text-xs text-center p-2 rounded-lg" style="background:rgba(218,54,51,0.1);color:#f85149">Snapshot limit reached (${max} max)</p>`}
-        </div>
-    </div>`;
-}
-
 function renderPasswordModal(){
     return`<div class="modal-bg" onclick="closeModal()">
-        <div class="card" style="width:100%;max-width:24rem;margin:0 16px;padding:20px" onclick="event.stopPropagation()">
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
-                <h2 class="font-semibold">Change Password</h2>
-                <button class="btn btn-ghost text-xs" style="padding:2px 10px" onclick="closeModal()">&#x2715;</button>
-            </div>
-            <form id="pwf" class="space-y-3">
-                <div>
-                    <label class="text-xs font-medium mb-1" style="display:block;color:var(--muted)">Current Password</label>
-                    <input id="pw-cur" class="input" type="password" placeholder="Enter current password" required>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mt" style="max-width:24rem" onclick="event.stopPropagation()">
+            ${modalHead('Change password')}
+            <form id="pwf" class="form">
+                <div class="field">
+                    <label for="pw-cur">Current password</label>
+                    <input id="pw-cur" class="input" type="password" autocomplete="current-password" placeholder="Enter current password" required>
                 </div>
-                <div>
-                    <label class="text-xs font-medium mb-1" style="display:block;color:var(--muted)">New Password</label>
-                    <input id="pw-new" class="input" type="password" placeholder="Enter new password" required>
+                <div class="field">
+                    <label for="pw-new">New password</label>
+                    <input id="pw-new" class="input" type="password" autocomplete="new-password" placeholder="Enter new password" required>
                 </div>
-                <div>
-                    <label class="text-xs font-medium mb-1" style="display:block;color:var(--muted)">Confirm Password</label>
-                    <input id="pw-conf" class="input" type="password" placeholder="Confirm new password" required>
+                <div class="field">
+                    <label for="pw-conf">Confirm password</label>
+                    <input id="pw-conf" class="input" type="password" autocomplete="new-password" placeholder="Confirm new password" required>
                 </div>
-                <button class="btn btn-accent w-full py-2" type="submit" style="justify-content:center;margin-top:4px">Update Password</button>
+                <button class="btn btn-primary" type="submit">Update Password</button>
             </form>
         </div>
     </div>`;
@@ -984,25 +1865,22 @@ function renderPasswordModal(){
 function render2FAModal(){
     const m=S.modal;
     return`<div class="modal-bg" onclick="closeModal()">
-        <div class="card" style="width:100%;max-width:24rem;margin:0 16px;padding:20px" onclick="event.stopPropagation()">
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
-                <h2 class="font-semibold">&#x1f512; Setup Two-Factor Auth</h2>
-                <button class="btn btn-ghost text-xs" style="padding:2px 10px" onclick="closeModal()">&#x2715;</button>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mt" style="max-width:24rem" onclick="event.stopPropagation()">
+            ${modalHead('Setup Two-Factor Auth')}
+            <p class="note">Scan this QR code with your authenticator app (Google Authenticator, Authy, etc.)</p>
+            <div style="display:flex;justify-content:center">
+                <img src="${esc(m.qr)}" alt="QR code for the authenticator app" style="max-width:200px;border-radius:8px;background:#fff;padding:6px">
             </div>
-            <p class="text-sm mb-3" style="color:var(--muted)">Scan this QR code with your authenticator app (Google Authenticator, Authy, etc.)</p>
-            <div style="text-align:center;margin-bottom:16px">
-                <img src="${esc(m.qr)}" alt="QR Code" style="max-width:200px;margin:0 auto;border-radius:8px">
+            <div class="item" style="flex-direction:column;align-items:flex-start;gap:4px">
+                <div class="item-sub">Manual entry key:</div>
+                <code style="font-size:12px;word-break:break-all">${esc(m.secret)}</code>
             </div>
-            <div style="margin-bottom:16px;padding:8px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--border)">
-                <div class="text-xs" style="color:var(--muted);margin-bottom:4px">Manual entry key:</div>
-                <code class="text-xs" style="color:var(--accent);word-break:break-all">${esc(m.secret)}</code>
-            </div>
-            <form id="tfa-form" class="space-y-3">
-                <div>
-                    <label class="text-xs font-medium mb-1" style="display:block;color:var(--muted)">Verification Code</label>
-                    <input id="tfa-code" class="input" placeholder="000000" maxlength="6" pattern="[0-9]{6}" required autofocus style="text-align:center;font-size:18px;letter-spacing:6px">
+            <form id="tfa-form" class="form">
+                <div class="field">
+                    <label for="tfa-code">Verification code</label>
+                    <input id="tfa-code" class="input mono" placeholder="000000" maxlength="6" pattern="[0-9]{6}" inputmode="numeric" autocomplete="one-time-code" required autofocus style="text-align:center;font-size:18px;letter-spacing:6px">
                 </div>
-                <button class="btn btn-accent w-full py-2" type="submit" style="justify-content:center">Enable 2FA</button>
+                <button class="btn btn-primary" type="submit">Enable 2FA</button>
             </form>
         </div>
     </div>`;
@@ -1014,11 +1892,11 @@ function bind(){
     // 2FA login form
     const tf=document.getElementById('tf');
     if(tf)tf.onsubmit=(e)=>{e.preventDefault();const code=document.getElementById('tc').value;if(S.pending2fa)login(S.pending2fa.u,S.pending2fa.p,code);};
-    const bo=document.getElementById('bo');if(bo)bo.onclick=logout;
+    const bo=document.getElementById('bo');if(bo)bo.onclick=()=>{S.menu=false;logout();};
     const br=document.getElementById('br');if(br)br.onclick=()=>loadVMs();
     // password change + 2FA setup
-    const bpw=document.getElementById('bpw');if(bpw)bpw.onclick=()=>{S.modal={type:'password'};render();};
-    const b2fa=document.getElementById('b2fa');if(b2fa)b2fa.onclick=()=>setup2FA();
+    const bpw=document.getElementById('bpw');if(bpw)bpw.onclick=()=>{S.menu=false;S.modal={type:'password'};render();};
+    const b2fa=document.getElementById('b2fa');if(b2fa)b2fa.onclick=()=>{S.menu=false;render();setup2FA();};
     // theme toggle
     const btheme=document.getElementById('btheme');if(btheme)btheme.onclick=toggleTheme;
     const pwf=document.getElementById('pwf');
@@ -1034,15 +1912,14 @@ function bind(){
     // 2FA verify form
     const tfaForm=document.getElementById('tfa-form');
     if(tfaForm)tfaForm.onsubmit=(e)=>{e.preventDefault();verify2FA(document.getElementById('tfa-code').value);};
+    const snapf=document.getElementById('snapf');
+    if(snapf)snapf.onsubmit=(e)=>{e.preventDefault();if(S.modal&&S.modal.type==='snapcreate')createSnapshot(S.modal.vm,(document.getElementById('snap-name').value||'').trim(),'');};
 
-    // search + filter bindings
+    // search; the filter buttons go through pFilter
     const searchInput = document.getElementById('vm-search');
-    if(searchInput){
-        searchInput.oninput = (e) => { S.searchQuery = e.target.value; render(); requestAnimationFrame(()=>{ const el=document.getElementById('vm-search'); if(el){el.focus();el.selectionStart=el.selectionEnd=el.value.length;} }); };
-    }
-    document.querySelectorAll('.filter-btn[data-filter]').forEach(btn => {
-        btn.onclick = () => { S.filterStatus = btn.dataset.filter; render(); };
-    });
+    if(searchInput)searchInput.oninput = (e) => { S.searchQuery = e.target.value; render(); };
+
+    bindCharts();
 
     // init noVNC if console modal open
     const vc=document.getElementById('vnc-container');
@@ -1051,7 +1928,7 @@ function bind(){
 
 async function initVNC(container){
     const wsUrl=container.dataset.wsUrl;
-    // MK: security audit — read ticket from JS state, not DOM attribute (prevents DOM-based XSS exfil)
+    // MK: security audit - read ticket from JS state, not DOM attribute (prevents DOM-based XSS exfil)
     const password=S.modal?.ticket||'';
     const overlay=document.getElementById('vnc-overlay');
     if(!window.RFB){
@@ -1060,7 +1937,7 @@ async function initVNC(container){
             window.RFB=m.default;
         }catch(e){
             try{const m=await import('https://cdn.jsdelivr.net/npm/@novnc/novnc@1.4.0/core/rfb.js');window.RFB=m.default;}
-            catch(e2){if(overlay)setHTMLSafe(overlay, '<p style="color:#da3633;padding:20px">Failed to load noVNC</p>');return;}
+            catch(e2){if(overlay)setHTMLSafe(overlay, '<p style="color:#F2A3A3;padding:20px">Failed to load noVNC</p>');return;}
         }
     }
     try{
@@ -1074,32 +1951,42 @@ async function initVNC(container){
         });
         rfb.addEventListener('disconnect',()=>{
             if(S.modal&&S.modal.type==='console')S.modal.vncStatus='disconnected';
-            setHTMLSafe(container, '<p style="color:var(--muted);padding:20px;text-align:center">Console disconnected</p>');
+            setHTMLSafe(container, '<p style="color:#A1A7B0;padding:20px;text-align:center">Console disconnected</p>');
         });
-    }catch(e){const p=document.createElement('p');p.style.cssText='color:#da3633;padding:20px';p.textContent=e.message;container.replaceChildren(p);if(overlay)overlay.style.display='none';}
+    }catch(e){const p=document.createElement('p');p.style.cssText='color:#F2A3A3;padding:20px';p.textContent=e.message;container.replaceChildren(p);if(overlay)overlay.style.display='none';}
 }
+
+function pushView(){try{history.pushState({portal:1},'');}catch(e){}}
+window.addEventListener('popstate',()=>{
+    if(S.view==='server')S.view='list';
+    else if(S.phoneDetail)S.phoneDetail=false;
+    else return;
+    render();window.scrollTo(0,0);
+});
 
 // global handlers for onclick attrs
 window.pAction=function(c,v,a,n){
     const destructive = (a === 'shutdown' || a === 'reboot' || a === 'stop');
-    const label = a === 'stop' ? 'Force Stop' : a.charAt(0).toUpperCase()+a.slice(1);
-    const extra = a === 'stop' ? '\n\nThis immediately kills the VM — unsaved data WILL be lost!' : '';
-    showConfirm(`${label} "${n}"?${extra}`, () => { const vm=S.vms.find(x=>x.cluster_id===c&&x.vmid===v);if(vm)vmAction(vm,a); }, destructive);
+    const label = {start:'Start',shutdown:'Shut down',reboot:'Reboot',stop:'Force stop'}[a] || a;
+    const extra = a === 'stop' ? '\n\nThis cuts the power at once - unsaved data WILL be lost!' : '';
+    showConfirm(`${label} "${n}"?${extra}`, () => { const vm=findVm(c,v);if(vm)vmAction(vm,a); }, destructive, label);
 };
-window.pConsole=function(c,v){const vm=S.vms.find(x=>x.cluster_id===c&&x.vmid===v);if(vm)openConsole(vm);};
-window.pSnaps=function(c,v){const vm=S.vms.find(x=>x.cluster_id===c&&x.vmid===v);if(vm)loadSnapshots(vm);};
-window.pIso=function(c,v){const vm=S.vms.find(x=>x.cluster_id===c&&x.vmid===v);if(vm)loadIsos(vm);};
+window.pConsole=function(c,v){const vm=findVm(c,v);if(vm)openConsole(vm);};
+window.pIso=function(c,v){const vm=findVm(c,v);if(vm)loadIsos(vm);};
 window.pMountIso=async function(c,v,iso){
     const r=await api(`${P}/vm/iso-mount`,{method:'POST',body:{cluster_id:c,vmid:v,iso:iso}});
-    if(r&&r.ok){const d=await r.json();if(d.success){toast('ISO mounted','success');const vm=S.vms.find(x=>x.cluster_id===c&&x.vmid===v);if(vm)loadIsos(vm);}else toast(d.error||'Mount failed','error');}
+    if(r&&r.ok){const d=await r.json();if(d.success){toast('ISO mounted','success');const vm=findVm(c,v);if(vm)delete S.details[keyOf(vm)];if(S.modal&&S.modal.type==='isos')S.modal=null;render();}else toast(d.error||'Mount failed','error');}
+    else if(r){const d=await r.json().catch(()=>({}));toast(d.error||'Mount failed','error');}
 };
 window.pUnmountIso=async function(c,v){
     const r=await api(`${P}/vm/iso-unmount`,{method:'POST',body:{cluster_id:c,vmid:v}});
-    if(r&&r.ok){const d=await r.json();if(d.success){toast('ISO unmounted','success');const vm=S.vms.find(x=>x.cluster_id===c&&x.vmid===v);if(vm)loadIsos(vm);}else toast(d.error||'Failed','error');}
+    if(r&&r.ok){const d=await r.json();if(d.success){toast('ISO unmounted','success');const vm=findVm(c,v);if(vm)delete S.details[keyOf(vm)];if(S.modal&&S.modal.type==='isos')S.modal=null;render();}else toast(d.error||'Failed','error');}
+    else if(r){const d=await r.json().catch(()=>({}));toast(d.error||'Failed','error');}
 };
-window.pCreateSnap=function(c,v){const vm=S.vms.find(x=>x.cluster_id===c&&x.vmid===v);const n=document.getElementById('snap-name')?.value||'';if(vm)createSnapshot(vm,n,'');};
-window.pRollback=function(c,v,snapname){const vm=S.vms.find(x=>x.cluster_id===c&&x.vmid===v);if(vm)rollbackSnapshot(vm,snapname);};
-window.pDeleteSnap=function(c,v,snapname){const vm=S.vms.find(x=>x.cluster_id===c&&x.vmid===v);if(vm)deleteSnapshot(vm,snapname);};
+window.pSnapNew=function(c,v){const vm=findVm(c,v);if(vm){S.modal={type:'snapcreate',vm};render();}};
+window.pCreateSnap=function(c,v){const vm=findVm(c,v);const n=(document.getElementById('snap-name')?.value||'').trim();if(vm)createSnapshot(vm,n,'');};
+window.pRollback=function(c,v,snapname){const vm=findVm(c,v);if(vm)rollbackSnapshot(vm,snapname);};
+window.pDeleteSnap=function(c,v,snapname){const vm=findVm(c,v);if(vm)deleteSnapshot(vm,snapname);};
 // #765 (grobe0ba) — the CT create/destroy handlers were defined in-IIFE (pCreateCt/submitCreateCt/
 // pDestroy/submitDestroy above) but never re-exported to window, so their inline onclick= resolved
 // against window, found nothing, and threw ReferenceError — the +Container / Destroy buttons did
@@ -1136,6 +2023,82 @@ window.pVncFullscreen=function(){
 window.pVncCtrlAltDel=function(){
     if(window._portalRfb)window._portalRfb.sendCtrlAltDel();
 };
+// list, detail and server page
+window.pSel=function(c,v){
+    const vm=findVm(c,v);if(!vm)return;
+    S.sel=keyOf(vm);S.cardMenu=null;
+    if(isPhone()&&!S.phoneDetail){S.phoneDetail=true;pushView();render();window.scrollTo(0,0);return;}
+    render();
+};
+window.pOpenServer=function(c,v){
+    const vm=findVm(c,v);if(!vm)return;
+    S.sel=keyOf(vm);S.view='server';S.tab='overview';S.cardMenu=null;
+    pushView();render();window.scrollTo(0,0);
+};
+window.pBack=function(){
+    if(history.state&&history.state.portal){history.back();return;}
+    if(S.view==='server')S.view='list';else S.phoneDetail=false;
+    render();window.scrollTo(0,0);
+};
+window.pTab=function(id){S.tab=id;render();};
+window.pRange=function(r){S.range=r;render();};
+window.pFilter=function(f){S.filterStatus=f;render();};
+window.pMenu=function(){
+    S.menu=!S.menu;render();
+    if(S.menu){const first=document.querySelector('.acct .menu .menu-item');if(first)first.focus();}
+};
+window.pCardMenu=function(c,v){
+    const vm=findVm(c,v);if(!vm)return;
+    const k=keyOf(vm);S.cardMenu=S.cardMenu===k?null:k;render();
+    if(S.cardMenu){const first=document.querySelector('.c-menu .menu-item');if(first)first.focus();}
+};
+window.pRetry=function(kind){
+    const v=curVm();if(!v)return;
+    const k=keyOf(v);
+    if(kind==='details')delete S.details[k];
+    else if(kind==='snaps')delete S.snaps[k];
+    else if(kind==='rrd')delete S.rrd[k+'|'+S.range];
+    else if(kind==='isos')delete S.isos.all;
+    render();
+};
+window.pCopy=function(btn){
+    const text=btn&&btn.dataset?btn.dataset.copy:'';
+    if(!text)return;
+    const done=()=>toast('Copied to the clipboard','success',2000);
+    const fallback=()=>{
+        const ta=document.createElement('textarea');
+        ta.value=text;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.opacity='0';
+        document.body.appendChild(ta);ta.select();
+        let ok=false;try{ok=document.execCommand('copy');}catch(e){}
+        ta.remove();btn.focus();
+        if(ok)done();else toast('Copy did not work here - select the text and copy it by hand','error');
+    };
+    if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(text).then(done,fallback);
+    else fallback();
+};
+
+// menus close on a click elsewhere, a picked entry, or Escape
+document.addEventListener('click',(e)=>{
+    const t=e.target;
+    let changed=false;
+    if(S.menu&&(!t.closest('.acct')||t.closest('.menu-item'))){S.menu=false;changed=true;}
+    if(S.cardMenu&&(!t.closest('.c-more-wrap')||t.closest('.menu-item'))){S.cardMenu=null;changed=true;}
+    if(changed&&S.screen==='dashboard')render();
+});
+document.addEventListener('keydown',(e)=>{
+    if(e.key!=='Escape')return;
+    if(pendingConfirm){const no=document.getElementById('confirm-cancel');if(no)no.click();return;}
+    if(S.menu||S.cardMenu){
+        const wasAcct=S.menu;S.menu=false;S.cardMenu=null;render();
+        const b=wasAcct?document.getElementById('bacct'):null;if(b)b.focus();
+        return;
+    }
+    if(S.modal&&S.modal.type!=='console')window.closeModal();
+});
+const onPhoneChange=()=>{if(S.screen==='dashboard'){S.cardMenu=null;render();}};
+let resizeTimer=null;
+window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(S.screen==='dashboard'&&S.view==='server'&&S.tab==='graphs')render();},200);});
+if(phoneMq.addEventListener)phoneMq.addEventListener('change',onPhoneChange);else if(phoneMq.addListener)phoneMq.addListener(onPhoneChange);
 
 // auto-refresh every 30s
 setInterval(()=>{if(S.screen==='dashboard'&&!S.loading&&!S.modal)loadVMs();},30000);
