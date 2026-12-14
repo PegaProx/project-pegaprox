@@ -111,11 +111,13 @@ The QNetd host of a QDevice is no Proxmox node. PegaProx sees it only through th
 | `pegaprox_database_bytes` | none | The database file with its write-ahead log. |
 | `pegaprox_host_sample_age_seconds` | none | The seconds since the newest sample was taken. A collector that hangs shows here, so alert on it: a sample older than a few minutes means every other series of the host has stopped moving. |
 
-PegaProx samples these once a minute (`background/host_status.py`) and a scrape hands out the newest sample, so a value is about a minute old. A value that could not be read has no series rather than a 0. The sizes of the file systems and of the database are read on a helper thread that is given five seconds: a mount that hangs costs those series and a warning in the log, and the others go on. No series says which member of an HA group answered, so scrape each member on its own address. `GET /api/host/status` gives the same values to an administrator, with the last 24 hours as a history.
+PegaProx samples these once a minute (`background/host_status.py`) and a scrape hands out the newest sample, so a value is about a minute old. A value that could not be read has no series rather than a 0. The sizes of the file systems and of the database are each read on a helper thread of its own, and together they are given five seconds: a mount that hangs costs the series of its place and a warning in the log, and the others go on. No series says which member of an HA group answered, so scrape each member on its own address. `GET /api/host/status` gives the same values to an administrator, with the last 24 hours as a history.
 
 These series follow the gate of the scrape, and behind it they go only to a scraper that names itself: an admin token or a token with `metrics.view`. A scrape that only `metrics_public` lets in gets every other series and none of these, only their families without samples, as `GET /api/host/status` shows the host only to an administrator who is not limited to a tenant or to specific clusters. With `metrics_public` on, a scrape that sends such a token still gets them. They name no path and no host.
 
 The values are those of the host, also where PegaProx runs in a container: a limit of the container's own (a CPU quota, a memory limit) is not a value here, so an alert on the memory of a limited container does not fire from these series.
+
+PegaProx does not evaluate these expressions itself and sends no alert from them: they are for Prometheus or Grafana to alert on.
 
 ```
 pegaprox_host_disk_free_bytes{place="database"} / pegaprox_host_disk_total_bytes{place="database"} < 0.1
