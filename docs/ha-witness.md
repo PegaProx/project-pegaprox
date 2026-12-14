@@ -229,9 +229,12 @@ The witness keeps itself up to date. When your leader runs a newer release and e
 data member has renewed the lease with it (so they have a majority without the
 witness), the leader tells the witness. The witness fetches the code from the leader -
 or, where it cannot reach the leader's own address, from the address it paired with or
-another data member it knows - checks the signature of a data member and the checksum,
-installs it next to the running code and restarts into it. A fetch that does not get
-through is tried again when the leader says it again (every five minutes).
+another data member it knows - checks that it is the leader's code and the checksum,
+installs it next to the running code and restarts into it. The leader's code is a bundle
+the leader signed, or one another data member serves under the very name (release and
+checksum) the leader gave it when it told the witness; anything else is refused. A fetch
+that does not get through is tried again when the leader says it again (every five
+minutes).
 
 A new release is on trial until it has run for three minutes answering on its port. If
 it stops before that, or is not healthy within four and a half minutes, the start counts
@@ -264,6 +267,35 @@ code (Docker) takes it by hand only.
   `docker exec pegaprox-witness python3 pegaprox_multi_cluster.py witness update --to-leader && docker restart pegaprox-witness`).
   That holds until the leader moves on to a newer release: running the installer again,
   or a newer image, does not bring the newer code back.
+
+## Whom it listens to
+
+The witness takes its orders only from the leader of its group: the word to update, the
+word to leave the group (Remove witness), and which members are out of the group. An
+order from any other member is refused (NOT_LEADER), and so is a code bundle such a member
+signed, unless the leader named that very bundle. The witness knows the leader by itself:
+
+- **Automatic mode:** the member whose lease it backs, the one it voted for in its current
+  term.
+- **Manual mode:** the member that made the voter config it holds (the leader that paired
+  it), or a member that told it since, in a signed order, that it is the active at a later
+  epoch - a member promoted by hand, or forced to lead. The members of a manual group
+  follow the active of the highest epoch the same way. A promoted member says so with its
+  first order, so its updates and Remove witness work right after the promotion.
+- **After the switch of a member promoted by hand:** the witness takes that member's voter
+  config with the switch, and follows it from then on.
+
+**A member that is removed, or leaves by itself.** The leader tells the witness that
+member's key is out of the group: right when you remove it, and with every look at the
+group until the witness took it (a witness that was down hears it when it is back). From
+then on the witness refuses that member's calls and any code bundle it signed, whatever
+voter config still names it - in manual mode a removal does not change the config the
+witness holds. A member that pairs again comes with a new key, which is not refused.
+
+A witness of an earlier release does not know this call. The removal goes through on the
+leader all the same, and the leader's HA page shows WITNESS_KEEPS_REMOVED until the
+witness runs this release: update it (`sudo pegaprox-witness update`), or remove it and
+add it again.
 
 ## Remove it
 
@@ -308,6 +340,20 @@ pegaprox-witness`, `docker logs pegaprox-witness`) says "was not taken" and why,
 member at all, and nothing more once it holds a newer config than the leader's. In each
 case: switch back to manual mode, use Remove witness and Add witness on the leader's HA
 page, and run the new line on the witness host.
+
+**WITNESS_KEEPS_REMOVED on the leader.** The witness did not take the list of the members
+that are out of the group. "does not know about removed members": it runs an earlier
+release - update it. "does not take this instance for the leader": it follows another
+member as the leader (see below).
+
+**The witness refuses the orders of the leader (NOT_LEADER).** It takes its orders from the
+leader it follows (see "Whom it listens to" above). After Force leader it still holds the
+automatic voter config of the group before, and follows the forced member only once it
+holds that member's voter config, which it takes with the next switch to automatic
+failover. Until then the forced member's updates and its Remove witness do not reach it
+("not told"): to take the witness out, remove it on the leader's HA page and run
+`sudo pegaprox-witness uninstall --force` on the witness host, or a new code with Add
+witness, which it takes once the group says it does not count it any more.
 
 **"does not match the pin in the code".** The certificate at the leader's address is
 not the leader's: a proxy in between, or the leader's certificate changed after the
