@@ -351,9 +351,15 @@ def _referenced(place):
     listed = ocfs2_health.pve_list(place.mgr, '/cluster/resources?type=vm', timeout=API_TIMEOUT)
     if listed is None:
         return None
-    if not any(str(r.get('vmid')) == str(place.vmid) for r in listed):
+    row = next((r for r in listed if str(r.get('vmid')) == str(place.vmid)), None)
+    if row is None:
         return set()
-    base = f"/nodes/{quote(place.node, safe='')}/qemu/{place.vmid}"
+    # MK Dec 2026 - read where the guest lives, not on the node of the call: the caller names
+    # that one, and a guest that is not there would read as unknown and keep every image
+    node, kind = row.get('node'), row.get('type')
+    if not isinstance(node, str) or not node or kind not in ('qemu', 'lxc'):
+        return None
+    base = f"/nodes/{quote(node, safe='')}/{kind}/{place.vmid}"
     st, cfg = _read(place.mgr, f'{base}/config')
     st2, rows = _read(place.mgr, f'{base}/pending')
     if st != 200 or not isinstance(cfg, dict) or st2 != 200 or not isinstance(rows, list):
