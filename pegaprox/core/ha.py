@@ -8976,7 +8976,9 @@ def _anchor_error(st, sender, cfg):
     if ha_vote.body_error(body):
         return 'it is no voter config'
     records = {rec['id']: rec for rec in body['voters']}
-    signer = records.get(cfg.get('by'))
+    # the body is checked, `by` is not: a list there is no key of the dict
+    by = cfg.get('by')
+    signer = records.get(by) if isinstance(by, str) else None
     if not signer or not signer.get('voter') or not _cfg_signed(
             signer['public_key'], bytes.fromhex(ha_vote.cfg_digest(cfg)), cfg.get('sig')):
         return 'none of its voters signed it'

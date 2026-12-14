@@ -826,7 +826,7 @@ class Witness:
             return 'its epoch is not above the one of the config held here'
         records = {rec['id']: rec for rec in body['voters']}
         by = cfg.get('by')
-        signer = records.get(by)
+        signer = records.get(by) if isinstance(by, str) else None
         if (not signer or not signer.get('voter') or by not in view.data
                 or signer['public_key'] != view.records[by]['public_key']
                 or not ha_wire.cfg_signed(signer['public_key'], bytes.fromhex(ha_vote.cfg_digest(cfg)),
