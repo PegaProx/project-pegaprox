@@ -860,11 +860,11 @@ def _ct_create_options():
     if user.get('effective_role', user.get('role')) == ROLE_ADMIN:
         return {'redirect': '/', 'reason': 'admin'}
     cfg = _load_config(); cc = cfg.get('ct_create') or {}
-    # no button for a caller the create refuses: a cluster outside its tenant, or one it
-    # reaches only through a pool (the create answers 403, or 503 when that cannot be asked)
+    # no button for a caller the create refuses: no vm.clone, a cluster outside its tenant, or
+    # one it reaches only through a pool (the create answers 403, or 503 when that cannot be asked)
     enabled = bool(cfg.get('allow_ct_create')) and bool(cc.get('cluster_id')) and bool(cc.get('node'))
     try:
-        enabled = enabled and _vm_target_in_tenant(user, cc['cluster_id'])
+        enabled = enabled and has_permission(user, 'vm.clone') and _vm_target_in_tenant(user, cc['cluster_id'])
     except Exception:
         logging.exception('[client_portal] could not resolve the caller\'s clusters')
         enabled = False
@@ -906,6 +906,11 @@ def _create_ct():
     cfg = _load_config(); cc = cfg.get('ct_create') or {}
     if not cfg.get('allow_ct_create') or not cc.get('cluster_id') or not cc.get('node'):
         return {'error': 'Container creation is not enabled'}, 403
+    # MK Dec 2026 - the same permission as the portal's VM create: a portal customer (role
+    # user) holds it, a viewer and an API token scoped to viewer do not. vm.create would shut
+    # out the customers themselves, the user role does not carry it
+    if not has_permission(user, 'vm.clone'):
+        return {'error': 'Permission denied'}, 403
 
     data = request.get_json(silent=True) or {}
     if not isinstance(data, dict):

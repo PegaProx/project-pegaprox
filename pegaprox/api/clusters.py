@@ -2588,10 +2588,12 @@ def get_guest_permissions(cluster_id):
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import acts_as_admin, vm_grant_carries
+    from pegaprox.utils.rbac import acts_as_admin, vm_grant_carries, denied_outright
     user = build_authz_user(request.session['user'], request.session)
     user['username'] = request.session['user']
     by_role = has_permission(user, 'backup.create')
+    # a denied backup.create holds over a grant on the guest, as on backup now (vms._role_or_grant)
+    by_grant = not denied_outright(user, 'backup.create')
 
     one = request.args.get('vmid')
     if one is not None:
@@ -2603,7 +2605,7 @@ def get_guest_permissions(cluster_id):
         if not user_can_access_vm(user, cluster_id, vmid, 'vm.view', kind):
             return jsonify({'vmid': vmid, 'permissions': []})
         held = [p for p in GUEST_ACTION_PERMS if user_can_access_vm(user, cluster_id, vmid, p, kind)
-                and (p != 'vm.backup' or by_role or vm_grant_carries(user, cluster_id, vmid, p, kind))]
+                and (p != 'vm.backup' or by_role or (by_grant and vm_grant_carries(user, cluster_id, vmid, p, kind)))]
         return jsonify({'vmid': vmid, 'permissions': held})
 
     if acts_as_admin(user):
@@ -2623,7 +2625,7 @@ def get_guest_permissions(cluster_id):
             continue
         for vmid, kind in guests:
             if may(vmid, kind) and (perm != 'vm.backup' or by_role
-                                   or vm_grant_carries(user, cluster_id, vmid, perm, kind)):
+                                   or (by_grant and vm_grant_carries(user, cluster_id, vmid, perm, kind))):
                 per_guest.setdefault(str(vmid), []).append(perm)
     return jsonify({'all': everywhere, 'guests': per_guest})
 

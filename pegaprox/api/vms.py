@@ -89,8 +89,11 @@ def _role_or_grant(user, cluster_id, vmid, role_perm, vm_perm, vm_type=None):
     guest), else None. MK Dec 2026 - the role keeps what it was asked before; an ACL row or a
     pool grant carrying vm_perm on this guest is enough without it, as on the routes whose
     two names are one. The per-VM check after it still decides the guest."""
-    from pegaprox.utils.rbac import vm_grant_carries
-    if has_permission(user, role_perm) or vm_grant_carries(user, cluster_id, vmid, vm_perm, vm_type):
+    from pegaprox.utils.rbac import vm_grant_carries, denied_outright
+    if has_permission(user, role_perm):
+        return None
+    # an account denied the role permission stays denied, whatever grant names the guest
+    if not denied_outright(user, role_perm) and vm_grant_carries(user, cluster_id, vmid, vm_perm, vm_type):
         return None
     return jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION',
                     'required': role_perm}), 403
