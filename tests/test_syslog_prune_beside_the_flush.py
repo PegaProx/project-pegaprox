@@ -92,7 +92,9 @@ def test_the_flushes_go_on_while_a_prune_runs(monkeypatch):
 
     def slow_prune():
         prune['running'] = True
-        for _ in range(500):           # up to 5 s, in the threadpool
+        # MK Dec 2026 - up to 30 s, released at the end: on a loaded CI runner the threadpool
+        # took over 3 s to start it, and the waits below stop as soon as they see their state
+        for _ in range(3000):
             if prune['release']:
                 break
             _real_sleep(0.01)
@@ -103,13 +105,13 @@ def test_the_flushes_go_on_while_a_prune_runs(monkeypatch):
     loop = gevent.spawn(sl._drain_loop)
     try:
         sl._LOG_QUEUE.put_nowait(('first',))
-        for _ in range(300):
+        for _ in range(2000):
             if flushed and prune['running']:
                 break
             gevent.sleep(0.01)
         assert flushed and prune['running'], (flushed, prune)
         sl._LOG_QUEUE.put_nowait(('second',))
-        for _ in range(300):
+        for _ in range(2000):
             if len(flushed) >= 2:
                 break
             gevent.sleep(0.01)
