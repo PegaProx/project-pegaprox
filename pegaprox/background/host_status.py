@@ -426,8 +426,8 @@ def _safe_file(parse, path):
     return _safe(reader)
 
 
-# what the sizes read, each on a helper thread of its own: its name, the fields it fills
-# and what it is called when it is said
+# MK Dec 2026 (#1133) - what the sizes read, each on a helper thread of its own: its name, the
+# fields it fills and what it is called when it is said
 _SIZE_READS = tuple((place, (f'disk_total_{place}', f'disk_free_{place}'), f'the {place} file system')
                     for place in PLACES) + (('db_bytes', ('db_bytes',), 'the database file'),)
 
@@ -464,7 +464,8 @@ def _sizes(where):
             continue
         waiting.append((said, box, done))
     for said, box, done in waiting:
-        # the helpers started together, so what is left of the time is what each of them had
+        # MK Dec 2026 (#1133) - the helpers started together, so what is left of the time is
+        # what each of them had
         if done.wait(max(0.0, end - _clock())):
             out.update(box['value'])
         else:
