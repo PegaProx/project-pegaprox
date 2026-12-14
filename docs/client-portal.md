@@ -32,8 +32,9 @@ account reaches `/portal` and nothing else. The account needs:
 
 - `plugins.view`, because every call of the portal goes through the plugin API. The built-in
   Viewer and User roles have it.
-- Its guests: a VM ACL row or a resource pool grant that names them, carrying the rights for
-  what the portal offers there:
+- Its guests: a VM ACL row or a resource pool grant that names them, carrying `vm.view` (a
+  row that inherits the account's role has it with Viewer and User) and the rights for what
+  the portal offers there:
 
 | In the portal | Offered by | Right on the guest |
 |---|---|---|
@@ -57,8 +58,11 @@ account reaches `/portal` and nothing else. The account needs:
   type the guest has in Proxmox VE (*Options > OS Type* of a VM, the distribution of a
   container): Windows (with the version for Windows 10 and 11), Linux, the container's
   distribution. Set it right on your templates, as the customer sees what it says. A change
-  shows within five minutes. The OS is shown only for guests the customer has `vm.view` on:
-  a guest granted for an action alone (say `vm.start`) is listed without it. With `show_resource_usage` and `show_ip_addresses` on, the list
+  shows within five minutes.
+- Only guests the customer may **view**: `vm.view` on the guest, through the role of its VM
+  ACL row or among the row's own permissions. A guest named for an action alone (a row with
+  only `vm.start`) is not listed, as it is not in the inventory either. A resource pool grant
+  shows the pool's members, whatever action it names. With `show_resource_usage` and `show_ip_addresses` on, the list
   shows the usage and the addresses as well.
 - **The quota** of their tenant next to what the tenant uses, counted as the create forms
   count it, when the tenant has one. Without a quota the list shows none, and neither while
