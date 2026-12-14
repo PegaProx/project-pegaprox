@@ -19,6 +19,7 @@ change counts at once, no restart needed.
 | `allow_password_change` | on | A local account may change its password in the portal |
 | `allow_snapshots`, `max_snapshots_per_vm` | on in the shipped file, `5` | Snapshots of the customer's guests, at most this many per guest |
 | `custom_logo_url`, `theme_color` | none, `#e57000` | The look of the page |
+| `support_url`, `terms_url` | none | Links the page shows to your support and to your terms. Only an `https://` or `http://` link with a host is passed on; anything else (a `javascript:` link, a bare host, a user name or password in the link, a port that is no number) is left out |
 | `allow_iso_mount`, `iso_storage`, `allowed_isos` | off | Mounting an ISO: every ISO on the storage `iso_storage`, or the volumes listed |
 | `allow_destroy` | off | A customer may delete a guest of their own, after typing its name |
 | `allow_ct_create`, `ct_create` | off | Containers from the templates listed, on the cluster, node, storage and bridge given, see below. The customer needs `vm.clone` |
@@ -36,6 +37,8 @@ account reaches `/portal` and nothing else. The account needs:
 
 | In the portal | Offered by | Right on the guest |
 |---|---|---|
+| Details of a guest | always | `vm.view` |
+| Its graphs | `show_resource_usage` | `vm.view` |
 | Start | `vm.start` in `allowed_actions` | `vm.start` |
 | Stop, Shutdown | `vm.stop` in `allowed_actions` | `vm.stop` |
 | Reboot | `vm.restart` in `allowed_actions` | `vm.restart` |
@@ -47,6 +50,55 @@ account reaches `/portal` and nothing else. The account needs:
 - To create containers or VMs: `vm.clone` in the account's role. The built-in User role has
   it, Viewer does not: a customer with the Viewer role uses the guests they are given and
   creates none. The cluster and quota rules of the two sections below apply as well.
+
+## What the customer sees
+
+- **The list** of their guests, each with its state and its OS. The OS comes from the OS
+  type the guest has in Proxmox VE (*Options > OS Type* of a VM, the distribution of a
+  container): Windows (with the version for Windows 10 and 11), Linux, the container's
+  distribution. Set it right on your templates, as the customer sees what it says. A change
+  shows within five minutes. The OS is shown only for guests the customer has `vm.view` on:
+  a guest granted for an action alone (say `vm.start`) is listed without it. With `show_resource_usage` and `show_ip_addresses` on, the list
+  shows the usage and the addresses as well.
+- **The quota** of their tenant next to what the tenant uses, counted as the create forms
+  count it, when the tenant has one. Without a quota the list shows none, and neither while
+  a cluster the quota counts does not answer, so it never shows less than the tenant uses.
+  It is read at most once a minute per tenant, and only looked at: the reservations the
+  creates hold stay as they are.
+- **The detail panel and the server page** of a guest: the OS, its cores, sockets and
+  memory, its disks with size and storage (not the CD-ROM and not the Cloud-Init drive), the
+  ISO in its CD-ROM drive, the Cloud-Init user, and its IPv4 and IPv6 addresses (from the
+  guest agent of a VM, the container's own; no loopback and no link-local ones). From those
+  the page offers a line to connect: Remote Desktop for a Windows guest, SSH for the others.
+  While the guest agent runs, the OS name the guest reports is shown too, as plain text of
+  at most 80 characters.
+- **Graphs** of the guest's CPU, memory, disk and network over the last hour, day, week or
+  month, as Proxmox VE averages them.
+- **Eject** for the ISO in an IDE or SATA CD-ROM drive (`allow_iso_mount`). Mounting and
+  ejecting write only a slot that is a CD-ROM drive (or, to mount, a free one); a slot that
+  holds a disk is refused.
+- **Delete** (`allow_destroy`) removes the guest with its disks and snapshots. Backups made
+  of it stay where they are.
+
+Details and graphs need `vm.view` on the guest, through its VM ACL row or a pool grant.
+They show nothing beyond the fields above: the guest's config also holds the
+Cloud-Init password, SSH keys, hook scripts, extra arguments, the description and the
+network lines, and none of that leaves PegaProx. Device passthrough and bind mounts of a
+container are not listed as disks, as they would show paths of the node. With
+`show_ip_addresses` off the details show no addresses, with `show_resource_usage` off there
+are no graphs.
+
+### Existing installs: add the links yourself
+
+An update never touches a plugin's `config.json` once it is there, so an install from
+before the links has no `support_url` and `terms_url`, and the page shows no such links.
+To show them, add the two keys to the file at the top level, next to `theme_color`, with
+your links:
+
+```json
+"support_url": "https://support.example.com",
+"terms_url": "https://example.com/terms"
+```
 
 ## Customers create VMs from your templates
 
