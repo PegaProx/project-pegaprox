@@ -1965,11 +1965,32 @@ def _worst(states):
     return 'off'
 
 
+def _shaped(block):
+    """Whether the fields of a member's block that the leader reads have the types
+    peer_block sends: lists of text, a dict per family, interfaces with a name and lists of
+    subnets. A field left out is fine, the readers take it as not said."""
+    def texts(v):
+        return v is None or (isinstance(v, list) and all(isinstance(x, str) for x in v))
+
+    def table(v, ok=lambda x: True):
+        return v is None or (isinstance(v, dict) and all(ok(x) for x in v.values()))
+    nets = block.get('nets')
+    return (all(texts(block.get(k)) for k in ('vips', 'gateways', 'cert_names'))
+            and all(table(block.get(k)) for k in ('privileges', 'observed', 'observed_at', 'observed_addr'))
+            and table(block.get('families'), lambda f: isinstance(f, dict) and isinstance(f.get('iface') or '', str))
+            and (nets is None or (isinstance(nets, list) and all(
+                isinstance(n, dict) and isinstance(n.get('iface'), str) and texts(n.get('v4')) and texts(n.get('v6'))
+                for n in nets))))
+
+
 def note_seen(member_id, block):
     """The vip block of a member's status answer, kept in memory (never in the state);
     the MACs of its interfaces also in the note, when they changed (_who_has)."""
     rt = runtime()
-    if not isinstance(block, dict) or block.get('v') != V:
+    # MK Dec 2026 - check() and the HA page read every member's block, and the holder's
+    # tick reads what each one observed: one field of another type made them fail for the
+    # whole group. Such a block reads as not said, as one of another version does
+    if not isinstance(block, dict) or block.get('v') != V or not _shaped(block):
         rt.seen.pop(member_id, None)
         return
     rt.seen[member_id] = {'at': time.monotonic(), 'block': block, 'when': ha._now()}
