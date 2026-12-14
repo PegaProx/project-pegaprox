@@ -215,8 +215,13 @@ def lease_view(st=None):
     out = {'role': st.get('role'), 'in_group': False, 'mode': None, 'active': False, 'holds': False,
            'lease_until': 0.0, 'acting_from': float('inf'), 'renewed_at': None, 'margin': 3.0,
            'epoch': int(st.get('epoch') or 0)}
-    if (st.get('role') == ha.ROLE_STANDALONE or not st.get('members') or st.get('removed')
-            or st.get('broken')):
+    # an active forced to lead that cut out every other member has none left, and is still
+    # the group the address was set for: the force dialog says the address follows it
+    forced = st.get('forced') if isinstance(st.get('forced'), dict) else {}
+    forced_alone = (st.get('role') == ha.ROLE_ACTIVE and not st.get('members')
+                    and forced.get('epoch') == int(st.get('epoch') or 0))
+    if (st.get('role') == ha.ROLE_STANDALONE or not (st.get('members') or forced_alone)
+            or st.get('removed') or st.get('broken')):
         return out
     out['in_group'] = True
     if ha._lease_mode(st):
@@ -445,7 +450,9 @@ class Core:
         else:
             self.carrier_lost = None
         if v['mode'] == 'auto':
-            if h['renewed_for'] is None or v['lease_until'] > h['renewed_for']:
+            # either way: a shorter lease (the admin cut its length) moves lease_until back
+            # at once, and the lifetime in the kernel follows it down, not only up
+            if h['renewed_for'] is None or v['lease_until'] != h['renewed_for']:
                 if r['life'] >= 1:
                     acts.append(('renew', r['life'], v['lease_until']))
         elif now - h['last_renew'] >= MANUAL_RENEW or now < h['last_renew']:
@@ -1178,8 +1185,9 @@ def _claim(rt, fam, core, addr, fact, gen, wanted=None):
                     core.held['renewed_for'] = v['lease_until']
                 if rt.closed or rt.gen != gen:
                     # a release ran meanwhile, from a signal handler on this thread that did
-                    # not wait for the lock: the address goes again before anything else
-                    _undo(rt, core, link['index'], addr)
+                    # not wait for the lock: the address goes again before anything else.
+                    # One that would not go keeps its note, as a lost answer to the add does
+                    unknown = not _undo(rt, core, link['index'], addr)
                     added = False
     if not added:
         if failed:
@@ -1211,14 +1219,18 @@ def _claim(rt, fam, core, addr, fact, gen, wanted=None):
 
 def _undo(rt, core, ifindex, addr):
     """Inside a section: what it just added or renewed goes again, and the core holds
-    nothing. Never raises."""
+    nothing. Never raises; False when the delete failed (the address may still be there,
+    the caller keeps its note)."""
+    gone = True
     try:
         rt.net.delete(ifindex, addr)
     except Exception:
-        pass
+        gone = False
+        rt.left_over = True
     core.held = None
     core.burst = []
     core.conflict = None
+    return gone
 
 
 def _renew(rt, fam, core, until, lease_until, gen):
@@ -1452,9 +1464,10 @@ def release_now(why, final=True, native=False, audit=True):
     its group. Synchronous, never yields while it deletes, takes no gevent lock: it runs
     on the hub, in a greenlet, in the signal handler and, with `native`, in the lease
     watchdog's thread, which logs nothing. Only ours is deleted, as _release_family does
-    it (one look at the host for all; none when it cannot be read). Never raises; returns
-    what it gave up, (addr, ifname), and (addr, ifname, error) for one whose delete
-    failed: the note keeps that one, and its kernel lifetime ends it.
+    it (one look at the host for all; no delete at all when it cannot be read). Never
+    raises; returns what it gave up, (addr, ifname), and (addr, ifname, error) for one
+    whose delete failed or was not sent: the note keeps that one, and its kernel lifetime
+    ends it.
 
     The signal handler runs on the thread of the greenlet it interrupts, maybe one in the
     middle of a section that holds rt.lock (a renewal's netlink call): that lock is never
@@ -1474,18 +1487,23 @@ def release_now(why, final=True, native=False, audit=True):
                 rt.gen += 1
                 if final:
                     rt.closed = True
-                present = None
+                present, unread = None, ''
                 if any(core.held for core in rt.cores.values()):
                     try:
                         present = rt.net.addresses()
-                    except Exception:
-                        present = None
+                    except Exception as e:
+                        unread = f'the host could not be read ({str(e)[:160] or type(e).__name__})'
                 for fam, core in rt.cores.items():
                     h = core.held
                     if h is None:
                         continue
                     err = ''
-                    if present is None or any(_owned(rec, h) for rec in present):
+                    if unread:
+                        # no delete on a guess: by address and interface alone it would also
+                        # take one this host put in place of ours, which no lifetime ends
+                        err = unread
+                        rt.left_over = True
+                    elif any(_owned(rec, h) for rec in present):
                         try:
                             rt.net.delete(h['ifindex'], h['addr'])
                         except Exception as e:
@@ -1528,13 +1546,17 @@ def left_group(why):
     (alone, the MACs of the members go), and the runtime, which goes on and finds no
     group, tries again."""
     gone = release_now(why, final=False)
-    failed = {g[0] for g in gone if len(g) > 2 and g[2]}
+    # what went now leaves the note; what stays in it is ours that is still on the host:
+    # a delete that failed now, and one that failed before (an address change) and is
+    # tried again by _drop_left_over, here and at the next start
+    done = {g[0] for g in gone if not (len(g) > 2 and g[2])}
     try:
-        if failed:
-            with _note_lock:
-                _write_note([e for e in _note_entries() if e.get('addr') in failed], macs={})
-        elif os.path.exists(_note_path()):
-            os.unlink(_note_path())
+        with _note_lock:
+            keep = [e for e in _note_entries() if e.get('addr') not in done]
+            if keep:
+                _write_note(keep, macs={})
+            elif os.path.exists(_note_path()):
+                os.unlink(_note_path())
     except OSError:
         pass
     poke()
@@ -1918,7 +1940,7 @@ def peer_block():
             fact = facts_for(rt, fam, cfg[fam], wanted, now)
             out['families'][fam] = {'iface': fact['ifname'], 'mac': fact['mac'], 'ready': fact['ready'],
                                     'why': fact['why'], 'state': core.state, 'candidates': fact['candidates'],
-                                    'held': core.held is not None}
+                                    'held': core.held is not None, 'addr': cfg[fam]}
             states.append(core.state)
             seen = core.observed
             # only a look at this very address, and a recent one: a member that stopped
@@ -1961,6 +1983,15 @@ def note_unheard(member_id):
     runtime().seen.pop(member_id, None)
 
 
+def note_refused(member_id):
+    """The member refused our status call for our clock: it is there, and what it said
+    stands for the HA page (who holds the address), but the leader's check of a new
+    address reads it as not said. Its next answer (note_seen) counts again."""
+    seen = runtime().seen.get(member_id)
+    if seen is not None:
+        seen['refused'] = True
+
+
 # --- what the leader checks before it sets the address ----------------------------------
 
 def _finding(code, level, text, member=None):
@@ -2001,7 +2032,11 @@ def _readiness(block, fam, addr, wanted):
         return True, '', found[0]
     if not found:
         return False, f'no interface is in a subnet with {addr}', ''
-    if isinstance(held, dict) and held.get('ready') and held.get('iface') in found:
+    # what the member said it would use, for this very address: for another one (the
+    # config before) its routing table may choose another interface. A member of an older
+    # release says no address and gets the warning
+    if (isinstance(held, dict) and held.get('ready') and held.get('addr') == addr
+            and held.get('iface') in found):
         return True, '', held['iface']
     return None, (f"several interfaces are in a subnet with {addr}: {', '.join(found)} - its routing table "
                   'chooses one at runtime, name one to be sure'), ''
@@ -2009,12 +2044,12 @@ def _readiness(block, fam, addr, wanted):
 
 def _member_reports(st):
     """{member id: block or None} for every data member; None where it answered without
-    a vip block (an older release) or has not answered yet."""
+    a vip block (an older release), has not answered yet, or refuses us for the clock."""
     rt = runtime()
     out = {}
     for mid in (st.get('members') or {}):
         seen = rt.seen.get(mid)
-        out[mid] = seen['block'] if seen else None
+        out[mid] = seen['block'] if seen and not seen.get('refused') else None
     return out
 
 
@@ -2407,7 +2442,9 @@ def metrics():
         if cfg is None or not cfg[fam]:
             continue
         core = rt.cores[fam] if rt is not None else None
-        out[fam] = (1 if core is not None and core.held else 0,
+        # held is the address set now: right after a change the runtime may still hold the
+        # one before, until its next tick gives that up
+        out[fam] = (1 if core is not None and core.held and core.held.get('addr') == cfg[fam] else 0,
                     1 if cfg['enabled'] and core is not None and (core.conflict or core.in_use) else 0)
     return out
 

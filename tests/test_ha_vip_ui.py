@@ -289,7 +289,7 @@ class _VipServer(_GroupServer):
         if any(f['level'] == 'warn' and f['code'] not in accept for f in findings):
             return 409, {'code': 'HA_VIP_CONFIRM', 'error': 'Confirm the warnings first', 'findings': findings}
         if self.vip_changed:
-            return 409, {'code': 'HA_VIP_CHANGED', 'error': 'The virtual IP was changed meanwhile - check it again'}
+            return 409, {'code': 'HA_VIP_CHANGED', 'error': 'The virtual IP was changed meanwhile - open the form again to see what holds now'}
         self.vip['config'] = {'enabled': body.get('enabled'), 'v4': body.get('v4'), 'v6': body.get('v6'),
                               'hostname': body.get('hostname'), 'announce_s': body.get('announce_s'),
                               'changed_at': _iso_ago(0)}
@@ -518,7 +518,7 @@ class _SlowSaveServer(_VipServer):
         seen = body.get('seen')
         if body.get('dry_run') is not True and isinstance(seen, dict) \
                 and bare(seen.get('config')) != bare(self.vip.get('config')):
-            return 409, {'code': 'HA_VIP_CHANGED', 'error': 'The virtual IP was changed meanwhile - check it again'}
+            return 409, {'code': 'HA_VIP_CHANGED', 'error': 'The virtual IP was changed meanwhile - open the form again to see what holds now'}
         return super().vip_route(body)
 
 

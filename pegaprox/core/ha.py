@@ -7213,6 +7213,9 @@ def _ask_members(timeout, refused=None):
                 # is there - the checks say CLOCK_SKEW for it, not VOTER_DOWN
                 _note_lease_clock(mid, err)
                 logging.warning(f"[HA] member {rec.get('url') or mid} refuses our calls: {err}")
+                # what it said about the virtual IP stays for the HA page; the check of a
+                # new address no longer reads it as ready (it may have restarted since)
+                _vip('note_refused', mid)
                 continue
             _note_lease_gone(mid)
             # MK Dec 2026 - what it last said about the virtual IP no longer counts either:
@@ -9386,14 +9389,10 @@ def _watchdog_due(rt, now):
 
 def _watchdog_leave(why):
     """Kill what this process started, say one line on fd 2, and take the exit path. The
-    virtual IP goes first, through the unpatched socket and without a log line."""
+    children go first: they may still act on a cluster, and nothing that waits comes
+    before them. Then the virtual IP, through the unpatched socket and without a log line
+    (its kernel lifetime ended with the lease already, past G this is only the cleanup)."""
     import signal
-    vip = sys.modules.get('pegaprox.core.ha_vip')
-    if vip is not None:
-        try:
-            vip.release_now(why, native=True)
-        except Exception:
-            pass
     own = os.getpgrp()
     groups = ()
     for _ in range(3):
@@ -9415,6 +9414,12 @@ def _watchdog_leave(why):
             elif pgrp > 1:
                 os.killpg(pgrp, signal.SIGKILL)
         except OSError:
+            pass
+    vip = sys.modules.get('pegaprox.core.ha_vip')
+    if vip is not None:
+        try:
+            vip.release_now(why, native=True)
+        except Exception:
             pass
     try:
         os.write(2, f'{time.strftime("%Y-%m-%d %H:%M:%S")} [HA] watchdog: {why} - leaving\n'.encode())
@@ -11349,6 +11354,9 @@ def accept_witness(code_secret, witness_id, url, fingerprint, public_key):
         url = valid_https_url(url) if isinstance(url, str) else ''
         if not url:
             raise HaError('The witness address must be https://host[:port][/path]')
+        if _vip('names_vip', url, st):
+            # the address moves with the lead: the leader would ask itself for the vote
+            raise HaError('The witness address is the virtual IP of the group - the witness needs one of its own')
         fp = fingerprint.strip().upper() if isinstance(fingerprint, str) else ''
         if fp and not _FP_RE.fullmatch(fp):
             raise HaError('The witness sent a malformed certificate fingerprint')
@@ -12924,7 +12932,7 @@ def set_member_site(member_id, site):
 VIP_LEADER_ERROR = 'The virtual IP is set on the leader of a group'
 VIP_PAIR_ERROR = ("Pair with the instance's own address, not the group's virtual IP: that one moves "
                   'with the lead')
-VIP_CHANGED_ERROR = 'The virtual IP was changed meanwhile - check it again'
+VIP_CHANGED_ERROR = 'The virtual IP was changed meanwhile - open the form again to see what holds now'
 
 
 class VipChanged(HaError):
@@ -12965,7 +12973,8 @@ def set_vip(cfg, interfaces, base=None):
         if cfg is not None and cfg.get('enabled'):
             # under the lock: a pairing code handed out meanwhile names this instance by
             # the address it was given
-            urls = [st.get('own_url')] + [rec.get('url') for rec in (st.get('members') or {}).values()]
+            urls = ([st.get('own_url')] + [rec.get('url') for rec in (st.get('members') or {}).values()]
+                    + [(_witness(st) or {}).get('url')])
             if any(_vip('names_vip', u, dict(st, vip=cfg)) for u in urls if u):
                 raise HaError('The virtual IP is the address or name of a member - it needs one of its own')
         me = st['instance_id']
