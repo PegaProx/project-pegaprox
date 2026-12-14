@@ -3530,6 +3530,9 @@
             const [activeTab, setActiveTab] = useState('summary');
             const [loading, setLoading] = useState(true);
             const [data, setData] = useState({});
+            // LW Dec 2026 - the newest request of each tab: a read that comes back after a newer
+            // one of its tab was sent is dropped
+            const tabSeq = useRef({});
             const isXcpng = clusterType === 'xcpng';
 
             // NS: Disk creation modal state - Dec 2025
@@ -3607,6 +3610,8 @@
                 // unmounted its terminal right after it mounted: two sessions per visit
                 // the timeline loads itself (TimelineView)
                 if (tab === 'shell' || tab === 'timeline') return;
+                const mine = (tabSeq.current[tab] || 0) + 1;
+                tabSeq.current[tab] = mine;
                 setLoading(true);
                 try {
                     const endpoints = {
@@ -3650,7 +3655,9 @@
                         ? fetch(u, { credentials: 'include', headers: authHeaders }).catch(() => null).then(readNodeDns)
                         : fetch(u, { credentials: 'include', headers: authHeaders }).then(r => { statuses[i] = r.status; return r.ok ? r.json() : null; }).catch(() => null)));
 
-                    const newData = { ...data };
+                    // what this tab read, merged into the state as it is when the answer comes:
+                    // a copy taken when the request left would put back what another tab read since
+                    const newData = {};
                     if (tab === 'summary') newData.summary = results[0];
                     else if (tab === 'network') {
                         newData.network = results[0];
@@ -3690,7 +3697,7 @@
                             denied: statuses[0] === 403
                         };
                     }
-                    setData(newData);
+                    if (tabSeq.current[tab] === mine) setData(d => ({ ...d, ...newData }));
                 } catch (e) { console.error(e); }
                 setLoading(false);
             };

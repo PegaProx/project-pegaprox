@@ -11897,7 +11897,12 @@
                 try {
                     const r = await fetch(`${API_URL}/ha/status`, { credentials: 'include', headers: getAuthHeaders() });
                     if (!r.ok) {
-                        setLoadError(await PegaProxApiErrors.message(r, t('pgHaLoadFailed')));
+                        const error = await PegaProxApiErrors.message(r, t('pgHaLoadFailed'));
+                        // in the same order as an answer: an older failure says nothing over a newer
+                        // status, and the status shown stays while a newer refresh fails
+                        if (seq < shownSeq.current) return;
+                        shownSeq.current = seq;
+                        setLoadError(error);
                         return;
                     }
                     const data = await r.json();
@@ -11916,6 +11921,8 @@
                     setJoinUrl(v => v || data.suggested_url || '');
                     setIntervalValue(v => v === '' ? String(data.interval || 30) : v);
                 } catch (e) {
+                    if (seq < shownSeq.current) return;
+                    shownSeq.current = seq;
                     setLoadError(t('pgHaLoadFailed'));
                 }
             };
@@ -14425,6 +14432,7 @@
             const [busy, setBusy] = useState('');
             const draft = useRef(0);                          // bumped by every edit: an answer to an older draft is dropped
             const seen = useRef(null);                        // the config and interfaces the form opened on
+            const opened = useRef(0);                         // bumped by every open and close of the form
 
             const state = HA_VIP_STATE[vip.state] ? vip.state : 'off';
             const own = vip.families && typeof vip.families === 'object' ? vip.families : {};
@@ -14449,6 +14457,7 @@
 
             const open = (on) => {
                 draft.current += 1;
+                opened.current += 1;
                 setFindings(null);
                 setTicked([]);
                 setPassword('');
@@ -14483,6 +14492,7 @@
                 setBusy(dry ? 'check' : 'save');
                 setRefused(null);
                 const asked = draft.current;
+                const form0 = opened.current;
                 const payload = dry ? { ...body(), dry_run: true }
                     : { ...body(), accept: ticked, ...(seen.current ? { seen: seen.current } : {}), ...(sso ? {} : { user_password: password }) };
                 let res;
@@ -14495,8 +14505,11 @@
                 // said and loaded; a newer draft stays open, on top of the config this save made
                 if (asked !== draft.current && !dry && res.ok) {
                     addToast?.(t(res.data.changed === false ? 'haVipUnchanged' : 'haVipSaved'), 'success');
+                    // only the form this save left from moves on to what it made: one closed and
+                    // opened again meanwhile shows the fields of before, and keeps the snapshot of
+                    // before with them, so its save is refused as stale instead of putting them back
                     const now = res.data.vip && typeof res.data.vip === 'object' ? res.data.vip : null;
-                    if (seen.current && now) {
+                    if (seen.current && now && form0 === opened.current) {
                         seen.current = { config: now.config && typeof now.config === 'object' ? now.config : null,
                             interfaces: { ...(now.interfaces && typeof now.interfaces === 'object' ? now.interfaces : {}) } };
                     }
@@ -14505,7 +14518,14 @@
                 }
                 // edited or closed meanwhile: this answer is about a draft that is gone
                 if (asked !== draft.current) return;
-                if (Array.isArray(res.data?.findings)) setFindings(res.data.findings);
+                if (Array.isArray(res.data?.findings)) {
+                    // a tick stands for the warnings it was given for: the same code about another
+                    // member is a new warning, and the admin ticks again
+                    const warned = (fs) => JSON.stringify((Array.isArray(fs) ? fs : [])
+                        .filter(f => f && f.level === 'warn').map(f => `${f.code}|${f.member || ''}`).sort());
+                    if (warned(findings) !== warned(res.data.findings)) setTicked([]);
+                    setFindings(res.data.findings);
+                }
                 if (!res.ok) {
                     setRefused({ code: res.code, error: res.error });
                     // another save came first: the card shows what holds now, Check runs again
@@ -14543,7 +14563,20 @@
                     <p className="text-sm text-gray-400">{t('haVipIntro')}</p>
                     {cfg ? (
                         <div className="space-y-1.5">
-                            {row(t('haVipAddresses'), <span className="font-mono" data-ha-vip-addresses>{[cfg.v4, cfg.v6].filter(Boolean).join(', ')}</span>)}
+                            {/* LW Dec 2026 - with both families each address says its own state: the badge
+                                above is the worse of the two, and IPv6 can be in use while IPv4 is held */}
+                            {row(t('haVipAddresses'), fams.length > 1 ? (
+                                <span className="inline-flex flex-col items-end gap-1" data-ha-vip-addresses>
+                                    {fams.map(f => (
+                                        <span key={f} className="inline-flex items-center gap-2" data-ha-vip-family={f}
+                                            data-ha-vip-family-state={own[f] && HA_VIP_STATE[own[f].state] ? own[f].state : ''}
+                                            title={own[f] && typeof own[f].why === 'string' ? own[f].why : undefined}>
+                                            <span className="font-mono">{cfg[f]}</span>
+                                            {own[f] && HA_VIP_STATE[own[f].state] && badge(own[f].state)}
+                                        </span>
+                                    ))}
+                                </span>
+                            ) : <span className="font-mono" data-ha-vip-addresses>{[cfg.v4, cfg.v6].filter(Boolean).join(', ')}</span>)}
                             {cfg.hostname && row(t('haVipHostname'), <a className="font-mono text-blue-300 hover:underline"
                                 href={`https://${cfg.hostname}${window.location.port ? ':' + window.location.port : ''}`}
                                 target="_blank" rel="noopener noreferrer" data-ha-vip-hostname>{cfg.hostname}</a>)}
