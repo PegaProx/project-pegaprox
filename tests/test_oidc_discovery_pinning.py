@@ -74,8 +74,10 @@ def test_a_name_only_group_match_is_called_out(caplog):
     """The bot PR wanted to drop display-name matching entirely, which is right about the
     risk - a display name is not unique and in most Entra tenants ordinary users may create
     groups - and wrong about the blast radius, since the field is called `group_dn` and
-    plenty of installs configured it that way on purpose. Removing it is a release decision.
-    Saying so on every match is not, so that part is here."""
+    plenty of installs configured it that way on purpose. Removing it was a release decision,
+    taken in Dec 2026: such a match grants nothing now
+    (test_oidc_an_entra_group_display_name_grants_no_role). Saying so stays, so an install
+    that still maps by name hears why its mapping does not apply."""
     import logging
     import pegaprox.utils.oidc as O
 
@@ -83,11 +85,12 @@ def test_a_name_only_group_match_is_called_out(caplog):
     groups = [{'id': '0f8fad5b-d9cb-469f-a165-70867728950e', 'name': 'Infra Admins'}]
 
     with caplog.at_level(logging.WARNING, logger='root'):
-        O.oidc_map_groups_to_role(cfg, groups)
+        out = O.oidc_map_groups_to_role(cfg, groups)
 
     warned = [r.getMessage() for r in caplog.records if 'display NAME' in r.getMessage()]
-    assert warned, 'a name-only match granted a role without saying so'
+    assert warned, 'a name-only match went by without a word'
     assert 'admin' in warned[0]
+    assert out['role'] != 'admin'
 
 
 def test_an_id_match_says_nothing(caplog):

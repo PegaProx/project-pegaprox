@@ -1899,6 +1899,61 @@ def _external_role_changes(data, settings):
     return sorted(changed + [k for k, v in after.items() if v != settings.get(k)])
 
 
+# (label, default role, admin group, group mappings, cleaner, group key of a mapping)
+_DIRECTORY_ADMIN_SETTINGS = (
+    ('LDAP', 'ldap_default_role', 'ldap_admin_group', 'ldap_group_mappings', _ldap_group_mappings, 'group_dn'),
+    ('OIDC', 'oidc_default_role', 'oidc_admin_group_id', 'oidc_group_mappings', _oidc_group_mappings, 'group_id'),
+)
+
+
+def _directory_admin_grants(data, settings):
+    """What of this save would newly make an LDAP or OIDC sign-in a global administrator:
+    the default role set to admin, an admin group named, a group mapping onto admin.
+
+    MK Dec 2026 - admin.settings can sit in a custom role, and with these three its holder
+    made every directory user an admin. Compared with what is stored, as the save stores
+    it: the settings page sends the whole form back. A group that makes an admin already,
+    as the admin group or in a mapping onto admin, is no new grant when the save moves it
+    from the one to the other. Taking a grant away is not refused."""
+    grants = []
+    if not isinstance(data, dict):
+        return grants
+    for kind, default_key, group_key, mappings_key, clean, map_key in _DIRECTORY_ADMIN_SETTINGS:
+        if default_key in data and EXTERNAL_ROLE_SETTINGS[default_key](data[default_key]) == ROLE_ADMIN \
+                and settings.get(default_key) != ROLE_ADMIN:
+            grants.append(f'the {kind} default role admin')
+        held = [str(settings.get(group_key) or '').strip()]
+        held += [m[map_key] for m in clean(settings.get(mappings_key)) or [] if m['role'] == ROLE_ADMIN]
+        held = {g.lower() for g in held if g}
+        mappings = clean(data[mappings_key]) if mappings_key in data else None
+        # mappings that are saved clear the admin group, as the save does
+        group = EXTERNAL_ROLE_SETTINGS[group_key](data[group_key]) if group_key in data and not mappings else ''
+        if group and group.lower() not in held:
+            grants.append(f'the {kind} admin group')
+        if any(m['role'] == ROLE_ADMIN and m[map_key].lower() not in held for m in mappings or []):
+            grants.append(f'an {kind} group mapping onto admin')
+    return grants
+
+
+def _refuse_directory_admin_grant(grants):
+    """403 unless the caller is an administrator by the role stored on its account (an API
+    token's own role for a token), whom no tenant or cluster list limits: the bar of the
+    OCFS2 switches. A custom role that carries admin.settings does not pass. Fails closed."""
+    try:
+        from pegaprox.api.ha import _unconfined
+        from pegaprox.utils.auth import build_authz_user
+        from pegaprox.utils.rbac import acts_as_admin
+        session = getattr(request, 'session', None) or {}
+        user = build_authz_user(session.get('user', ''), session)
+        if acts_as_admin(user) and _unconfined(user):
+            return None
+    except Exception as e:
+        logging.warning(f"[Settings] could not resolve who makes sign-ins grant admin: {e}")
+    return jsonify({'error': 'Only an administrator may make LDAP or OIDC sign-ins grant the admin '
+                             'role (' + ', '.join(grants) + '). Ask an administrator to save it.',
+                    'code': 'DIRECTORY_ADMIN_GRANT', 'grants': grants}), 403
+
+
 def _smart_history_changes(fields, settings):
     """({setting: value} of the SMART history settings this save changes, None), or ({}, the
     400 to answer) when the switch is not a clear yes or no or the interval no number of
@@ -2048,6 +2103,12 @@ def update_server_settings():
             # the rest of the form holds for every tenant too; the refusals above keep
             # their own answer
             refused = _refuse_confined_settings()
+            if refused:
+                return refused
+            # MK Dec 2026 - who becomes a global admin through LDAP or OIDC is an admin's say,
+            # not that of any holder of admin.settings. Refused as a whole, before anything lands
+            _grants = _directory_admin_grants(data, settings)
+            refused = _refuse_directory_admin_grant(_grants) if _grants else None
             if refused:
                 return refused
             # MK Nov 2026 - ldap3 goes by a scheme in the server field, over the LDAPS toggle
