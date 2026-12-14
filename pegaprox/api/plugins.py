@@ -248,6 +248,7 @@ def load_plugin(app, plugin_id):
         with _plugin_lock:
             _plugin_routes.pop(plugin_id, None)
             _loaded_plugins.pop(plugin_id, None)
+        _drop_plugin_handlers(plugin_id)
         if f'plugins.{plugin_id}' in sys.modules:
             del sys.modules[f'plugins.{plugin_id}']
         return False, str(e)
@@ -300,6 +301,24 @@ def stop_plugin_background(plugin_id, mod):
         _bg_running.discard(plugin_id)
 
 
+def _drop_plugin_handlers(plugin_id):
+    """Take the alert handlers of `plugin_id` out of the list every alert goes to.
+
+    MK Dec 2026 - a plugin hangs its handler in there itself (the notifications plugin does
+    in register()), and unloading dropped the routes and the module only: a disabled plugin
+    kept sending every alert until a restart, and the next load put its new function next to
+    the old one, so each alert went out twice. A handler is the plugin's by its module."""
+    from pegaprox.globals import _notification_handlers
+    mod_name = f'plugins.{plugin_id}'
+    for handler in list(_notification_handlers):
+        owner = str(getattr(handler, '__module__', '') or '')
+        if owner == mod_name or owner.startswith(mod_name + '.'):
+            try:
+                _notification_handlers.remove(handler)
+            except ValueError:
+                pass
+
+
 def unload_plugin(plugin_id):
     """Unload a plugin — remove routes and module"""
     mod = _loaded_plugins.get(plugin_id)
@@ -308,6 +327,7 @@ def unload_plugin(plugin_id):
     with _plugin_lock:
         _plugin_routes.pop(plugin_id, None)
         _loaded_plugins.pop(plugin_id, None)
+    _drop_plugin_handlers(plugin_id)
     mod_name = f'plugins.{plugin_id}'
     if mod_name in sys.modules:
         del sys.modules[mod_name]
