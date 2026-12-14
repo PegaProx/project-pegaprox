@@ -278,6 +278,29 @@ def test_a_vmid_given_to_a_guest_of_the_same_name_and_other_size_is_read_again(a
     assert _config_reads(estate['c1']).count('100') == 2
 
 
+def test_each_guest_names_the_rights_the_account_holds_on_it(api, estate, seed):
+    # MK Dec 2026 - the page offers a button only where the server would let it through
+    seed.vm_acl('c1', 102, ['cust'], inherit_role=False, permissions=['vm.view', 'vm.console'])
+    out = _list(api)
+
+    by_id = {v['vmid']: v for v in out['vms']}
+    assert by_id[102]['actions'] == ['vm.console'], by_id[102]
+    assert {'vm.start', 'vm.stop', 'vm.console'} <= set(by_id[100]['actions']), by_id[100]
+    assert set(by_id[100]['actions']) <= set(portal._PORTAL_RIGHTS)
+
+
+def test_the_list_leaves_a_silent_agent_alone_for_a_minute(api, estate, monkeypatch):
+    monkeypatch.setattr(portal, '_load_config', lambda: {'show_ip_addresses': True, 'show_resource_usage': True})
+    monkeypatch.setattr(portal, '_agent_quiet', {})
+    estate['c1']._api_get.side_effect = lambda url, **kw: _ok(500) if '/agent/' in url else _pve(url, **kw)
+    agent = lambda: [c for c in estate['c1']._api_get.call_args_list if '/agent/' in c.args[0]]
+
+    _list(api)
+    _list(api)
+
+    assert len(agent()) == 1, agent()
+
+
 def test_a_broken_os_read_does_not_cost_the_list(api, estate, monkeypatch):
     def boom(*a, **kw):
         raise RuntimeError('broken')

@@ -206,6 +206,7 @@ def _get_my_vms(extras=False):
             # members (#793), as it does in the inventory.
             if viewable is None:
                 viewable = user_vm_access(user, cluster_id, 'vm.view')
+                rights = {p: user_vm_access(user, cluster_id, p) for p in _PORTAL_RIGHTS}
             if not viewable(vmid, vm.get('type')):
                 continue
 
@@ -218,6 +219,9 @@ def _get_my_vms(extras=False):
                 'cluster_id': cluster_id,
                 'cluster_name': mgr.config.name,
                 'uptime': vm.get('uptime', 0),
+                # MK Dec 2026 - the rights the account holds on this guest, of those the
+                # portal's actions ask for: the page offers only what the server would allow
+                'actions': [p for p, ok in rights.items() if ok(vmid, vm.get('type'))],
             }
 
             if cfg.get('show_resource_usage', True):
@@ -235,10 +239,14 @@ def _get_my_vms(extras=False):
                     host = mgr.host
                     node = vm.get('node')
                     vt = vm.get('type', 'qemu')
-                    if vt == 'qemu':
+                    if vt == 'qemu' and _agent_silent(cluster_id, vmid):
+                        pass   # its agent did not answer a minute ago
+                    elif vt == 'qemu':
                         agent_resp = mgr._api_get(
                             f"https://{host}:8006/api2/json/nodes/{node}/qemu/{vmid}/agent/network-get-interfaces"
                         )
+                        if agent_resp.status_code != 200:
+                            _agent_did_not_answer(cluster_id, vmid)
                         if agent_resp.status_code == 200:
                             interfaces = agent_resp.json().get('data', {}).get('result', [])
                             ips = []
@@ -328,6 +336,10 @@ def _os_of(vm_type, ostype):
 _OS_TTL = 300
 _OS_KEPT = 10000
 _OS_READS_AT_ONCE = 64
+# the rights the actions of the portal ask for on a guest (power, console, snapshots, the
+# CD drive, the teardown), named per guest in the list
+_PORTAL_RIGHTS = ('vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.snapshot', 'vm.config')
+
 _os_seen = {}     # (cluster_id, vmid) -> (monotonic time, guest type, ostype or None, signature)
 # MK Dec 2026 - a read that started before the guest was made, deleted or read afresh by
 # the details must not put back what it saw: each of those notes when it happened, and a
@@ -662,18 +674,41 @@ def _shown_address(text, v4, v6):
         to.append(str(ip))
 
 
-def _guest_addresses(mgr, node, vm_type, vmid):
+# MK Dec 2026 - a VM whose config turns the guest agent on while no agent runs in it costs
+# every agent call several seconds of PVE's own wait: the details of such a VM took 6 s and
+# the list 3 s. One that did not answer is not asked again for a minute, by the list nor by
+# the details.
+_AGENT_QUIET_FOR = 60
+_agent_quiet = {}     # (cluster_id, vmid) -> monotonic time its agent did not answer
+
+
+def _agent_silent(cluster_id, vmid):
+    t = _agent_quiet.get((cluster_id, vmid))
+    return t is not None and time.monotonic() - t < _AGENT_QUIET_FOR
+
+
+def _agent_did_not_answer(cluster_id, vmid):
+    if len(_agent_quiet) > 10000:
+        _agent_quiet.clear()
+    _agent_quiet[(cluster_id, vmid)] = time.monotonic()
+
+
+def _guest_addresses(mgr, node, vm_type, vmid, cluster_id=None):
     """(ipv4, ipv6) of a running guest: the guest agent's interfaces for a VM, the container's
-    own for a container"""
+    own for a container. A VM whose agent did not answer is noted (_agent_silent)."""
     v4, v6 = [], []
     base = f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}"
     url = f"{base}/agent/network-get-interfaces" if vm_type == 'qemu' else f"{base}/interfaces"
     try:
         resp = mgr._api_get(url, timeout=8)
         if resp.status_code != 200:
+            if vm_type == 'qemu' and cluster_id is not None:
+                _agent_did_not_answer(cluster_id, vmid)
             return v4, v6
         data = resp.json().get('data')
     except Exception:
+        if vm_type == 'qemu' and cluster_id is not None:
+            _agent_did_not_answer(cluster_id, vmid)
         return v4, v6
     ifaces = (data or {}).get('result') if vm_type == 'qemu' and isinstance(data, dict) else data
     for iface in ifaces if isinstance(ifaces, list) else []:
@@ -750,12 +785,14 @@ def _vm_details():
 
     v4, v6 = [], []
     running = row.get('status') == 'running'
-    agent = vm_type == 'qemu' and running and _agent_on(raw)
+    cluster_id = request.args.get('cluster_id')
+    agent = vm_type == 'qemu' and running and _agent_on(raw) and not _agent_silent(cluster_id, vmid)
     # the hoster's switch for the list holds here too
     if running and _load_config().get('show_ip_addresses', True) and (vm_type == 'lxc' or agent):
-        v4, v6 = _guest_addresses(mgr, node, vm_type, vmid)
+        v4, v6 = _guest_addresses(mgr, node, vm_type, vmid, cluster_id)
     out['ipv4'], out['ipv6'] = v4, v6
-    if agent:
+    # an agent that just did not answer the addresses is not asked for the OS name either
+    if agent and not _agent_silent(cluster_id, vmid):
         name = _agent_os_name(mgr, node, vmid)
         if name:
             out['os_name'] = name

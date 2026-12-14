@@ -756,10 +756,10 @@ function afterRender(){
     if(!v)return;
     if(S.view!=='server'&&isPhone()&&!S.phoneDetail)return;
     ensureDetails(v);
-    if(S.cfg.allow_snapshots&&(S.view!=='server'||S.tab==='snapshots'))ensureSnaps(v);
+    if(S.cfg.allow_snapshots&&mayGuest(v,'vm.snapshot')&&(S.view!=='server'||S.tab==='snapshots'))ensureSnaps(v);
     if(S.view==='server'){
         if(S.tab==='graphs')ensureRrd(v,S.range);
-        if(S.tab==='disks'&&S.cfg.allow_iso_mount&&v.type==='qemu')ensureIsos();
+        if(S.tab==='disks'&&S.cfg.allow_iso_mount&&v.type==='qemu'&&mayGuest(v,'vm.config'))ensureIsos();
         if(S.tab==='snapshots')ensurePolicies();
     }
 }
@@ -880,6 +880,10 @@ function connectOf(v,d,ip){
     return{label:'Connect with SSH',cmd:'ssh '+(user?user+'@':'')+a,port:22,user};
 }
 const firstIp=(ip)=>ip.v4[0]||ip.v6[0]||'';
+// MK Dec 2026 - the list names per guest the rights the account holds there (actions): a
+// button the server would refuse is not offered. A guest without that list is offered what the
+// hoster allows.
+function mayGuest(v,perm){return !(v&&Array.isArray(v.actions))||v.actions.indexOf(perm)>=0;}
 const isoName = (volid) => { const s=String(volid||''); return s.slice(Math.max(s.lastIndexOf('/'),s.indexOf(':'))+1)||s; };
 
 // filter helpers
@@ -1148,7 +1152,7 @@ function usageBars(v){
 
 // icon buttons of a list row: power and console
 function rowActs(v){
-    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const al=(S.cfg.allowed_actions||[]).filter(p=>mayGuest(v,p)), on=v.status==='running';
     const jCid = jsArg(v.cluster_id), jName = jsArg(v.name), nm = esc(v.name);
     let acts='';
     if(on){
@@ -1182,7 +1186,7 @@ function renderRow(v){
 
 // phone card: Console, Start or Shut down, and a menu for the rest
 function cardActs(v){
-    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const al=(S.cfg.allowed_actions||[]).filter(p=>mayGuest(v,p)), on=v.status==='running';
     const jCid = jsArg(v.cluster_id), jName = jsArg(v.name);
     let acts='';
     if(on){
@@ -1194,14 +1198,14 @@ function cardActs(v){
     return acts;
 }
 function cardMenu(v){
-    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const al=(S.cfg.allowed_actions||[]).filter(p=>mayGuest(v,p)), on=v.status==='running';
     const jCid = jsArg(v.cluster_id), jName = jsArg(v.name);
     let acts=`<button class="menu-item" role="menuitem" onclick="pSel(${jCid},${v.vmid})">Details</button><button class="menu-item" role="menuitem" onclick="pOpenServer(${jCid},${v.vmid})">Server page</button>`;
     if(on){
         if(al.includes('vm.restart'))acts+=`<button class="menu-item" role="menuitem" onclick="pAction(${jCid},${v.vmid},'reboot',${jName})">Reboot</button>`;
         if(al.includes('vm.stop'))acts+=`<button class="menu-item is-danger" role="menuitem" onclick="pAction(${jCid},${v.vmid},'stop',${jName})">Force stop</button>`;
     }
-    if(S.destroyOpts&&S.destroyOpts.enabled)acts+=`<button class="menu-item is-danger" role="menuitem" onclick="pDestroy(${jCid},${v.vmid})">Delete</button>`;
+    if(S.destroyOpts&&S.destroyOpts.enabled&&mayGuest(v,'vm.stop'))acts+=`<button class="menu-item is-danger" role="menuitem" onclick="pDestroy(${jCid},${v.vmid})">Delete</button>`;
     return`<div class="menu c-menu" role="menu" aria-label="More for ${esc(v.name)}">${acts}</div>`;
 }
 function renderCard(v){
@@ -1230,7 +1234,7 @@ function renderCard(v){
 
 // the detail panel's buttons: console first, then what the state allows
 function panelActs(v){
-    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const al=(S.cfg.allowed_actions||[]).filter(p=>mayGuest(v,p)), on=v.status==='running';
     const jCid = jsArg(v.cluster_id), jName = jsArg(v.name);
     let acts='';
     if(on){
@@ -1314,12 +1318,12 @@ function renderDetail(v){
     if(acts)h+=`<div class="vm-actions">${acts}</div>`;
     h+=connectBlock(v,d);
     h+=`<div class="sec"><h3 class="cap">Disks</h3>${diskItems(de)}</div>`;
-    if(c.allow_snapshots)h+=`<div class="sec">${snapsBlock(v,false)}</div>`;
-    if(c.allow_iso_mount&&v.type==='qemu'){
+    if(c.allow_snapshots&&mayGuest(v,'vm.snapshot'))h+=`<div class="sec">${snapsBlock(v,false)}</div>`;
+    if(c.allow_iso_mount&&v.type==='qemu'&&mayGuest(v,'vm.config')){
         const cd=d?(d.cdrom?isoName(d.cdrom):'empty'):'';
         h+=`<div class="item">${IC.disc}<div class="grow"><div>Mount an ISO</div>${cd?`<div class="item-sub">CD drive: ${esc(cd)}</div>`:''}</div><button class="btn btn-sm" data-fk="iso" onclick="pIso(${jCid},${v.vmid})">Choose ISO</button></div>`;
     }
-    if(S.destroyOpts&&S.destroyOpts.enabled)h+=`<div class="danger-zone"><div class="grow note">Delete this server and its disks. You type its name to confirm.</div><button class="btn btn-danger btn-sm" data-fk="destroy" onclick="pDestroy(${jCid},${v.vmid})">Delete</button></div>`;
+    if(S.destroyOpts&&S.destroyOpts.enabled&&mayGuest(v,'vm.stop'))h+=`<div class="danger-zone"><div class="grow note">Delete this server and its disks. You type its name to confirm.</div><button class="btn btn-danger btn-sm" data-fk="destroy" onclick="pDestroy(${jCid},${v.vmid})">Delete</button></div>`;
     return h;
 }
 
@@ -1327,14 +1331,14 @@ function renderDetail(v){
 function serverTabs(v){
     const c=S.cfg, tabs=[['overview','Overview']];
     if(c.show_resource_usage!==false)tabs.push(['graphs','Graphs']);
-    if(c.allow_snapshots)tabs.push(['snapshots','Snapshots']);
-    tabs.push(['disks',c.allow_iso_mount&&v.type==='qemu'?'Disks and ISO':'Disks']);
-    if(S.destroyOpts&&S.destroyOpts.enabled)tabs.push(['delete','Delete']);
+    if(c.allow_snapshots&&mayGuest(v,'vm.snapshot'))tabs.push(['snapshots','Snapshots']);
+    tabs.push(['disks',c.allow_iso_mount&&v.type==='qemu'&&mayGuest(v,'vm.config')?'Disks and ISO':'Disks']);
+    if(S.destroyOpts&&S.destroyOpts.enabled&&mayGuest(v,'vm.stop'))tabs.push(['delete','Delete']);
     return tabs;
 }
 
 function srvActs(v){
-    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const al=(S.cfg.allowed_actions||[]).filter(p=>mayGuest(v,p)), on=v.status==='running';
     const jCid = jsArg(v.cluster_id), jName = jsArg(v.name), nm = esc(v.name);
     let acts='';
     if(on){
@@ -1384,7 +1388,7 @@ function renderServer(v){
 }
 
 function powerBox(v,d){
-    const al=S.cfg.allowed_actions||[], on=v.status==='running';
+    const al=(S.cfg.allowed_actions||[]).filter(p=>mayGuest(v,p)), on=v.status==='running';
     const jCid = jsArg(v.cluster_id), jName = jsArg(v.name);
     const os=osFamily(v,d)==='windows'?'Windows':'the operating system';
     let acts='';
@@ -1424,8 +1428,8 @@ function renderOverview(v,d){
 
 function renderDisksTab(v,de){
     const d=de.data||null;
-    let h=`<section class="panel box"><h2>${S.cfg.allow_iso_mount&&v.type==='qemu'?'Disks and installation media':'Disks'}</h2>${diskItems(de)}</section>`;
-    if(S.cfg.allow_iso_mount&&v.type==='qemu'){
+    let h=`<section class="panel box"><h2>${S.cfg.allow_iso_mount&&v.type==='qemu'&&mayGuest(v,'vm.config')?'Disks and installation media':'Disks'}</h2>${diskItems(de)}</section>`;
+    if(S.cfg.allow_iso_mount&&v.type==='qemu'&&mayGuest(v,'vm.config')){
         const e=S.isos.all||{}, jCid=jsArg(v.cluster_id);
         const cd=d?(d.cdrom?isoName(d.cdrom):''):null;
         h+=`<section class="panel box"><div class="box-h"><h2>ISO in the CD drive</h2>${cd&&d.cdrom_drive?`<button class="btn btn-sm" onclick="pUnmountIso(${jCid},${v.vmid},${jsArg(d.cdrom_drive)})">Eject</button>`:''}</div>

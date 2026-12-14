@@ -297,6 +297,24 @@ def test_a_sample_too_big_for_a_number_is_null(api, estate):
     assert out['points'][0]['cpu'] is None and out['points'][0]['mem'] == 1
 
 
+def test_an_agent_that_does_not_answer_is_left_alone_for_a_minute(api, estate, monkeypatch):
+    # MK Dec 2026 - an agent turned on in the config but not running costs PVE's own wait per
+    # call: the addresses that failed spare the OS name, and the next minute asks none
+    monkeypatch.setattr(portal, '_agent_quiet', {})
+    estate._api_get.side_effect = lambda url, **kw: (_ok(500) if '/agent/' in url else _pve(url, **kw))
+
+    first, status = _call(api, portal._vm_details, cluster_id=CLUSTER, vmid='100')
+    assert status == 200 and first['ipv4'] == [] and 'os_name' not in first
+    assert len(_asked(estate, '/agent/')) == 1, _asked(estate, '/agent/')
+
+    _call(api, portal._vm_details, cluster_id=CLUSTER, vmid='100')
+    assert len(_asked(estate, '/agent/')) == 1, 'asked again within the minute'
+
+    portal._agent_quiet[(CLUSTER, 100)] -= portal._AGENT_QUIET_FOR + 1
+    _call(api, portal._vm_details, cluster_id=CLUSTER, vmid='100')
+    assert len(_asked(estate, '/agent/')) == 2, 'asked again after the minute'
+
+
 @pytest.mark.parametrize('handler', [portal._vm_details, portal._vm_rrd], ids=['details', 'rrd'])
 def test_a_customer_cannot_tell_a_cluster_that_exists_from_one_that_does_not(api, estate, handler):
     # MK Dec 2026 - the right is asked before the cluster is looked up, as the power and

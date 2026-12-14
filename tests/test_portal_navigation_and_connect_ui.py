@@ -182,3 +182,17 @@ def test_the_iso_dialog_waits_for_the_drive_it_ejects(browser):
         assert p.page.locator('.modal-card button', has_text='Eject').count() == 1
     finally:
         p.ctx.close()
+
+
+@pytest.mark.parametrize('rights,shown', [([], set()), (['vm.console'], {'Open console'}),
+                                          (['vm.start', 'vm.stop', 'vm.restart', 'vm.console'],
+                                           {'Open console', 'Reboot', 'Shut down'})],
+                         ids=['viewer', 'console-only', 'all'])
+def test_the_panel_offers_only_what_the_account_may_do(portal, rights, shown):
+    # MK Dec 2026 - a viewer saw Reboot and Shut down, which the server then refused
+    p = portal([dict(_vm(100, 'alpha'), actions=rights)])
+    p.page.wait_for_selector('#detail', timeout=5000)
+
+    texts = p.page.locator('#detail').inner_text()
+    for label in ('Open console', 'Reboot', 'Shut down'):
+        assert (label in texts) is (label in shown), (label, rights, texts[:300])
