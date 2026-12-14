@@ -12412,6 +12412,56 @@ def _vnc_refusal(ws, message, code=1008):
         pass
 
 
+# MK Dec 2026 - a console asked about its account once, when it opened. A demotion, or a
+# permission, ACL or tenant taken away, left an open shell, terminal or VNC console as it
+# was, while the live streams ask again every 30 s (api/realtime.py). The consoles ask on
+# the same clock now. In the relay and not where rights change: they change in many
+# places, and a federation mirror's arrive from another site.
+CONSOLE_REAUTHZ_INTERVAL = 30
+
+
+class _RecheckedConsole:
+    """The browser's socket of a console, which asks `decide(user) -> (ok, why)` again for
+    the account behind `auth`, read from its own row, at most every
+    CONSOLE_REAUTHZ_INTERVAL seconds. On a no, refuse(ws) tells the page and receive()
+    raises: the relay ends as for a browser that went away, and what came with that read
+    never reaches the node or guest. An account that cannot be read is a no the second
+    time in a row, as for the streams."""
+
+    def __init__(self, ws, auth, decide, refuse):
+        self._ws, self._auth, self._decide, self._refuse = ws, auth, decide, refuse
+        self._due = time.monotonic() + CONSOLE_REAUTHZ_INTERVAL
+        self._misses = 0
+
+    def __getattr__(self, name):
+        return getattr(self._ws, name)
+
+    def receive(self, timeout=None):
+        data = self._ws.receive(timeout=timeout)
+        if time.monotonic() >= self._due and not self._still_allowed():
+            self._refuse(self._ws)
+            raise ConnectionAbortedError('the account may no longer use this console')
+        return data
+
+    def _still_allowed(self):
+        self._due = time.monotonic() + CONSOLE_REAUTHZ_INTERVAL
+        username = (self._auth or {}).get('user')
+        try:
+            user = resolve_authz_user(self._auth)
+            ok, why = self._decide(user) if user else (None, 'account not readable')
+        except Exception as e:
+            ok, why = None, type(e).__name__
+        # the relays hold no database connection while they run, see _vnc_relay
+        get_db().release_connection()
+        if ok is None:
+            self._misses += 1
+            return self._misses < 2
+        self._misses = 0
+        if not ok:
+            logging.info(f"[CONSOLE] hung up a console of '{_sl(username)}': {why}")
+        return bool(ok)
+
+
 # MK Nov 2026 - the one VNC console. It existed twice: here for reverse proxies, and as an
 # asyncio server on port+1 that every direct install used, with Stable Mode, the SSH tunnel
 # and the #312 keepalive only over there. The browser always comes here now, on the main
@@ -12495,6 +12545,9 @@ def vnc_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
         except Exception as _e:
             logging.warning(f"[VNC] crypto setup failed ({_e}) - plain mode")
 
+    ws = _RecheckedConsole(
+        ws, auth, lambda u: _console_authz(u, cluster_id, vmid, vm_type, by_session=not ws_token),
+        lambda w: _vnc_refusal(w, 'Permission denied'))
     _vnc_relay(ws, manager, cluster_id, node, vm_type, vmid, crypto_session)
 
 
@@ -13073,6 +13126,9 @@ def vm_terminal_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
         pve_auth = None
     if not pve_auth:
         return _text_console_refusal(ws, 'Console auth unavailable for this cluster (needs user/password auth)', 1011)
+    ws = _RecheckedConsole(
+        ws, auth, lambda u: _console_authz(u, cluster_id, vmid, vm_type, by_session=by_session),
+        lambda w: _text_console_refusal(w, 'Permission denied'))
     _terminal_relay(ws, mgr, node, vm_type, vmid, pve_host, pve_port, pve_ticket, pve_user, pve_auth)
 
 
@@ -13231,19 +13287,26 @@ _SHELL_KEY_MAX_ROUNDS = 128
 
 
 def _openssh_key_header(text):
-    """(key type, bcrypt rounds) of an OpenSSH private key, (None, 0) for another or a
-    broken one. Read before paramiko sees the key: it would run the key's own rounds once
-    for every class it tries."""
+    """(key type, bcrypt rounds, key text) of an OpenSSH private key, (None, 0, text) for
+    another kind of key, None for an OpenSSH one that cannot be read. Read before paramiko
+    sees the key: it would run the key's own rounds once for every class it tries.
+
+    MK Dec 2026 - paramiko finds the block its own way (the first line that starts with
+    the marker, Ed25519 from the second line on and past header lines, no END needed),
+    so the rounds read here were not always the rounds it ran. The key text handed back
+    is the block read here, written out again, and the only one paramiko gets."""
     import base64
     import struct
     begin, end = '-----BEGIN OPENSSH PRIVATE KEY-----', '-----END OPENSSH PRIVATE KEY-----'
-    if begin not in text or end not in text:
-        return None, 0
+    if begin not in text:
+        return None, 0, text
+    if end not in text:
+        return None
     try:
         blob = base64.b64decode(''.join(text.split(begin, 1)[1].split(end, 1)[0].split()))
         magic = b'openssh-key-v1\x00'
         if not blob.startswith(magic):
-            return None, 0
+            return None
         pos = len(magic)
 
         def string():
@@ -13263,9 +13326,11 @@ def _openssh_key_header(text):
         if kdf == b'bcrypt':
             salt_len = struct.unpack('>I', kdf_opts[:4])[0]
             rounds = struct.unpack('>I', kdf_opts[4 + salt_len:8 + salt_len])[0]
-        return key_type, rounds
     except Exception:
-        return None, 0
+        return None
+    b64 = base64.b64encode(blob).decode('ascii')
+    body = '\n'.join(b64[i:i + 70] for i in range(0, len(b64), 70))
+    return key_type, rounds, f'{begin}\n{body}\n{end}\n'
 
 
 def _shell_private_key(paramiko, text, passphrase=''):
@@ -13277,7 +13342,11 @@ def _shell_private_key(paramiko, text, passphrase=''):
     rounds took (the console server on port+2 only held itself). One class per key, the
     one its type names, and no more rounds than _SHELL_KEY_MAX_ROUNDS."""
     import io
-    key_type, rounds = _openssh_key_header(text)
+    header = _openssh_key_header(text)
+    if header is None:
+        logging.warning("[SHELL] refused an OpenSSH key that could not be read")
+        return None
+    key_type, rounds, text = header
     if rounds > _SHELL_KEY_MAX_ROUNDS:
         logging.warning(f"[SHELL] refused an SSH key with {rounds} bcrypt rounds "
                         f"(at most {_SHELL_KEY_MAX_ROUNDS})")
@@ -13309,6 +13378,25 @@ def _shell_private_key(paramiko, text, passphrase=''):
     except ImportError:
         pass
     return parse()
+
+
+def _node_shell_authz(user, cluster_id):
+    """(ok, what the page is told) of a node shell for `user` on `cluster_id`: node.shell,
+    the cluster, and not confined there. Asked when the shell opens and while it runs."""
+    from pegaprox.utils.rbac import get_user_clusters
+    from pegaprox.api.helpers import caller_is_scoped
+    # MK 2026-06-10 (RBAC): gate on the node.shell perm only - admin holds it via
+    # all-perms so the explicit admin bypass was redundant; a custom role with node.shell now works.
+    if 'node.shell' not in get_user_permissions(user):
+        return False, 'Permission denied'
+    allowed_clusters = get_user_clusters(user)
+    if allowed_clusters is not None and cluster_id not in allowed_clusters:
+        return False, 'Access denied to this cluster'
+    # confined to single VMs or a pool here (a portal user, say): no node shell, the same
+    # rule as the shell ticket route (require_unconfined)
+    if caller_is_scoped(user, cluster_id):
+        return False, 'Access denied: this action affects the whole cluster'
+    return True, None
 
 
 def _shell_say(ws, message):
@@ -13374,36 +13462,10 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
         except:
             pass
         return
-    user_perms = get_user_permissions(user)
-    # MK 2026-06-10 (RBAC): gate on the node.shell perm only — admin holds it via
-    # all-perms so the explicit admin bypass was redundant; a custom role with node.shell now works.
-    if 'node.shell' not in user_perms:
-        logging.error(f"SHELL WS: User {session['user']} lacks node.shell permission")
-        try:
-            ws.send('{"status":"error","message":"Permission denied"}')
-        except:
-            pass
-        return
-
-    # Check cluster access based on user's allowed clusters
-    from pegaprox.utils.rbac import get_user_clusters
-    allowed_clusters = get_user_clusters(user)
-    if allowed_clusters is not None and cluster_id not in allowed_clusters:
-        logging.error(f"SHELL WS: User {session['user']} denied access to cluster {cluster_id}")
-        try:
-            ws.send('{"status":"error","message":"Access denied to this cluster"}')
-        except:
-            pass
-        return
-    # confined to single VMs or a pool here (a portal user, say): no node shell, the same
-    # rule as the shell ticket route (require_unconfined)
-    from pegaprox.api.helpers import caller_is_scoped
-    if caller_is_scoped(user, cluster_id):
-        logging.error(f"SHELL WS: User {session['user']} is confined on cluster {cluster_id}")
-        try:
-            ws.send('{"status":"error","message":"Access denied: this action affects the whole cluster"}')
-        except:
-            pass
+    _ok, _why = _node_shell_authz(user, cluster_id)
+    if not _ok:
+        logging.error(f"SHELL WS: User {session['user']} refused a shell on cluster {cluster_id}: {_why}")
+        _shell_say(ws, _why)
         return
 
     logging.info(f"SHELL WS: User {session['user']} authenticated for shell on {cluster_id}/{node}")
@@ -13418,6 +13480,9 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
         except Exception:
             pass
         return
+    # asked again while the login dialog waits and while the shell runs
+    ws = _RecheckedConsole(ws, session, lambda u: _node_shell_authz(u, cluster_id),
+                           lambda w: _shell_say(w, 'Permission denied'))
 
     logging.info(f"")
     logging.info(f"========================================")

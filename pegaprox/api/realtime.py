@@ -577,6 +577,15 @@ def sse_updates():
             _bound = {'sid': token_data.get('sid'), 'token_id': token_data.get('token_id')}
             auth_method = 'token'
 
+    # MK Dec 2026 - the token is reused for its whole TTL, and revoking the API token it was
+    # minted with dropped none of them: streams kept opening on it, each one fed until its
+    # first re-check below. The API token has to stand when a stream opens too. A session's
+    # SSE tokens go with the session (end_session_channels).
+    if user and _bound.get('token_id') is not None and not _bound.get('sid') \
+            and _credential_alive(_bound) is not True:
+        logging.info(f"[SSE] refused a stream of '{_sl(user)}' - the API token its token was "
+                     "minted with is revoked, expired or cannot be read")
+        user = None
     # NS Mar 2026 - removed session_id fallback, token-only auth for SSE
     if not user:
         return jsonify({'error': 'Authentication required. Provide a valid SSE token.',
