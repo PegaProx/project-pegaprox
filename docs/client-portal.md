@@ -75,7 +75,13 @@ account reaches `/portal` and nothing else. The account needs:
   guest agent of a VM, the container's own; no loopback and no link-local ones). From those
   the page offers a line to connect: Remote Desktop for a Windows guest, SSH for the others.
   While the guest agent runs, the OS name the guest reports is shown too, as plain text of
-  at most 80 characters.
+  at most 80 characters. A VM whose agent is switched on but does not answer (not installed
+  in the guest, or not running) is not asked again for a minute, so its page does not wait
+  on Proxmox VE each time.
+- **Only the buttons the customer may use**: an action shows where the hoster offers it
+  (`allowed_actions`, `allow_snapshots`, `allow_iso_mount`, `allow_destroy`) and the
+  customer holds its right on that guest (the table above). A customer with the Viewer role
+  sees no power buttons, for example; the console only with `vm.console`.
 - **Graphs** of the guest's CPU, memory, disk and network over the last hour, day, week or
   month, as Proxmox VE averages them.
 - **Eject** for the ISO in an IDE or SATA CD-ROM drive (`allow_iso_mount`). Mounting and
