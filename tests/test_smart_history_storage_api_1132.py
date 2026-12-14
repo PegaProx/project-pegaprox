@@ -773,9 +773,13 @@ def test_an_admin_the_tenant_gate_confines_may_not_change_the_history(api, seed,
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: True)
     r = admin.post('/api/settings/server', json={'smart_history_enabled': True})
     assert r.status_code == 200 and _settings()[0] is True, r.data[:300]
-    # confined again: the switch as it stands goes through, off is refused as on was
+    # confined again: the switch as it stands is not what refuses the save, off is refused
+    # as on was. The save itself is refused all the same: none of the server settings is
+    # for an admin a tenant or a cluster list limits (test_a_tenant_limited_admin_changes_no_server_settings.py)
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: False)
-    assert admin.post('/api/settings/server', json={'smart_history_enabled': True, 'app_name': 'X'}).status_code == 200
+    r = admin.post('/api/settings/server', json={'smart_history_enabled': True, 'app_name': 'X'})
+    assert r.status_code == 403 and r.get_json().get('code') != 'SMART_HISTORY_ADMIN_ONLY', r.data[:300]
+    assert 'server settings' in r.get_json()['error'] and _settings()[0] is True
     for sent in (lambda: admin.post('/api/settings/server', json={'smart_history_enabled': False}),
                  lambda: admin.post('/api/settings/server', content_type='multipart/form-data',
                                     data={'smart_history_enabled': 'off'})):
@@ -1063,7 +1067,8 @@ def test_a_restore_whose_settings_did_not_land_changes_and_audits_nothing(api, s
 def test_every_change_of_the_interval_asks_the_administrator_switching_on_asks(api, seed, monkeypatch):
     """A shorter interval is more SMART reads on every cluster of the installation, and a
     longer one fewer for every tenant: neither is for an administrator a tenant or a cluster
-    list limits. The interval as it stands is, and the gate open all are."""
+    list limits. The interval as it stands is not what refuses them, and the gate open all
+    are."""
     import pegaprox.api.ha as ha_api
     admin = api.as_user(seed.user('root', role='admin'))
 
@@ -1079,8 +1084,14 @@ def test_every_change_of_the_interval_asks_the_administrator_switching_on_asks(a
         for other in (10, '5', 1, 30, '120', 999):
             r = sent(other)
             assert (r.status_code, r.get_json().get('code')) == (403, 'SMART_HISTORY_ADMIN_ONLY'), (other, r.data[:200])
-        # the interval as it stands is theirs, also written another way
-        assert sent('15').status_code == 200 and sent(15.4).status_code == 200
+        # the interval as it stands, also written another way, is not what refuses the save.
+        # The save is refused all the same, as every save of the server settings is to an
+        # admin a tenant or a cluster list limits: the form branch writes the domain, TLS
+        # and the proxy settings it carries or their defaults with it
+        for same in ('15', 15.4):
+            r = sent(same)
+            assert r.status_code == 403 and r.get_json().get('code') != 'SMART_HISTORY_ADMIN_ONLY', (same, r.data[:200])
+            assert 'server settings' in r.get_json()['error'], (same, r.data[:200])
         assert _settings() == (False, 15)
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: True)
     assert json(30).status_code == 200 and form('40').status_code == 200

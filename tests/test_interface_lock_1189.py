@@ -348,17 +348,30 @@ def test_a_caller_limited_to_a_tenant_cannot_pin_it_for_everyone(api, db, delega
 
 
 @pytest.mark.parametrize('multipart', [False, True], ids=['json', 'form'])
-def test_the_delegate_still_saves_the_tab_without_changing_the_lock(db, delegate, multipart):
+def test_the_lock_as_it_stands_is_not_what_refuses_the_delegate(db, delegate, multipart, monkeypatch):
     """The counter-check: the form sends the lock with every save of the tab. As it stands it
-    is no change, and the rest of the save goes through as before for this caller."""
+    is no change, so the lock does not refuse it. The rest of the save is the whole
+    installation's (the domain here), which a caller limited to a tenant does not change
+    either: the refusal is the one of the server settings, not the lock's, and nothing lands.
+    With the scope taken out the same save goes through, the lock as it stands included."""
     _pin(db, 'corporate-redesigned', 'en')
     body = {'ui_layout_lock': 'corporate-redesigned', 'ui_language_lock': 'en', 'ui_lock_admins': 'false',
             'domain': 'gx.example', 'port': '5000'}
     if not multipart:
         body['ui_lock_admins'] = False
-    r = _form(delegate, body) if multipart else delegate.post('/api/settings/server', json=body)
+
+    def send():
+        return _form(delegate, body) if multipart else delegate.post('/api/settings/server', json=body)
+    r = send()
+    assert r.status_code == 403, r.get_data(as_text=True)
+    assert 'server settings' in r.get_json()['error'] and 'interface lock' not in r.get_json()['error']
+    assert _stored(('domain',))['domain'] != 'gx.example'
+    import pegaprox.api.ha as ha_api
+    monkeypatch.setattr(ha_api, '_unconfined', lambda user: True)
+    r = send()
     assert r.status_code == 200, r.get_data(as_text=True)
     assert _stored(('domain',))['domain'] == 'gx.example'
+    assert _stored()['ui_layout_lock'] == 'corporate-redesigned' and not _lock_lines(db)
 
 
 def test_the_tenant_gate_is_what_refuses_the_delegate(api, db, delegate, monkeypatch):

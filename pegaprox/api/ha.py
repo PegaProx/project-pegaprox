@@ -63,6 +63,7 @@ from pegaprox.utils.audit import log_audit, get_client_ip
 from pegaprox.utils.ratelimit import SlidingWindow
 from pegaprox.utils.sanitization import sanitize_log_message
 from pegaprox.api.helpers import safe_error, effective_reverse_proxy
+from pegaprox.api.federation import refuse_mirror_caller
 
 bp = Blueprint('ha', __name__)
 
@@ -144,6 +145,18 @@ def _refuse_confined_admin():
         return jsonify({'error': 'Instance pairing is only available to administrators '
                                  'who are not limited to a tenant or to specific clusters'}), 403
     return None
+
+
+def _refuse_mirror():
+    """403 FED_MIRROR_ADMIN for an account mirrored from another federation member, on the
+    routes that hand out codes or add, promote, force or remove members and the witness.
+
+    MK Dec 2026 - a member of the group holds the field key, every account of this instance
+    and its federation identity, so who joins and who leads is for this instance's own
+    accounts, as pairing the federation is (api/federation.py)."""
+    return refuse_mirror_caller('Your account is mirrored from another site. Who joins, '
+                                "leads or leaves the HA group of this instance is decided by "
+                                "this instance's own accounts")
 
 
 def _unconfined(user):
@@ -619,6 +632,9 @@ def create_pairing_code():
     denied = _refuse_confined_admin()
     if denied:
         return denied
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     url = _https_url(_body().get('url'))
     if not url:
         return jsonify({'error': 'Enter the https:// address the standby will use to reach this instance'}), 400
@@ -660,6 +676,9 @@ def join_active():
     conversation with the active failed: unreachable, wrong certificate, or it refused
     the code."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     data = _body()
@@ -732,6 +751,9 @@ def promote_standby():
     the witness that answers says right now. While a switch is pending here, the error
     names the instance that started it and since when (auto.pending of the status)."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     data = _body()
@@ -821,6 +843,9 @@ def unpair_peer():
     denied = _refuse_confined_admin()
     if denied:
         return denied
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     if _body().get('confirm') != 'UNPAIR':
         return jsonify({'error': 'Type UNPAIR to confirm'}), 400
     p = ha.peer()
@@ -903,6 +928,9 @@ def remove_member(instance_id):
     where that would leave fewer than three votes, for the leader itself, and while a
     switch to automatic failover is pending."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     data = _body()
@@ -1026,6 +1054,9 @@ def readmit_member(instance_id):
     denied = _refuse_confined_admin()
     if denied:
         return denied
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     if not ha.lease_in_force():
         return jsonify({'error': 'This group is in manual mode - nobody is quarantined'}), 409
     denied = _refuse_without_reauth('re-admitting a member')
@@ -1074,6 +1105,9 @@ def make_leader():
     HA_MANUAL in a group in manual mode, HA_AUTO_NOT_SHIPPED while this release does not
     offer automatic failover, 503 HA_NO_LEASE on a leader without its lease."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     data = _body()
@@ -1127,6 +1161,9 @@ def force_leader():
     new epoch at once. 409 HA_FORCE_REFUSED with the reason where it is not offered or
     cut_out does not name exactly the members that do not answer."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     data = _body()
@@ -1361,6 +1398,9 @@ def set_mode():
     waits, HA_AUTO_NOT_SHIPPED while this release does not offer automatic failover,
     503 HA_NO_LEASE on an instance that does not hold the lease, 500 when the change
     could not be written (nothing changed)."""
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     denied = _refuse_confined_admin()
     if denied:
         return denied
@@ -1586,6 +1626,9 @@ def set_vip():
     VIP_ARP_FLUX, VIP_NOT_PROBED, VIP_GATEWAYS_UNKNOWN); 409 HA_VIP_CHANGED when another save came in while
     this one was checked, or since the status in seen (nothing changed, check again); 500 when the state could not
     be written (nothing changed)."""
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     denied = _refuse_confined_admin()
     if denied:
         return denied
@@ -1768,6 +1811,9 @@ def create_witness_code():
     which is what a witness votes in. In an automatic group only the instance a majority
     just confirmed makes one (503 HA_NO_LEASE)."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     data = _body()
@@ -2037,6 +2083,9 @@ def remove_witness():
     lease. The witness is told right away if it answers (told), and the members drop it
     with their next sync."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     if _body().get('confirm') != 'REMOVE':

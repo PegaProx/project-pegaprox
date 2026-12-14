@@ -236,6 +236,9 @@ def migrate_all_encryption():
     
     NS: Migrates all passwords to Argon2id and all secrets to AES-256-GCM
     """
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     if not ENCRYPTION_AVAILABLE:
         return jsonify({'error': 'Encryption not available'}), 400
     
@@ -1678,6 +1681,25 @@ def _refuse_confined_lock():
                              'to a tenant or to specific clusters'}), 403
 
 
+def _refuse_confined_settings():
+    """403 unless the caller sees every cluster and no tenant override lowers them where
+    they live, the bar of the interface lock and the banners. Fails closed.
+
+    MK Dec 2026 - every setting of this form holds for the whole installation: the sign-in
+    through LDAP and OIDC (who becomes a global admin), the password and session rules,
+    the listener and its certificate. admin.settings for one tenant is no say over them."""
+    try:
+        from pegaprox.api.ha import _unconfined
+        from pegaprox.utils.auth import build_authz_user
+        session = getattr(request, 'session', None) or {}
+        if _unconfined(build_authz_user(session.get('user', ''), session)):
+            return None
+    except Exception as e:
+        logging.warning(f"[Settings] could not resolve the caller's cluster scope: {e}")
+    return jsonify({'error': 'The server settings are set by administrators who are not limited '
+                             'to a tenant or to specific clusters'}), 403
+
+
 _OCFS2_SWITCH_LABELS = {ocfs2_state.SWITCH_ENABLED: 'OCFS2 datastores',
                         ocfs2_state.SWITCH_ONLINE_GROW: 'OCFS2 online grow',
                         ocfs2_state.SWITCH_ONLINE_REGIONS: 'OCFS2 online region changes',
@@ -2021,6 +2043,11 @@ def update_server_settings():
                 return jsonify({'error': lock_error}), 400
             # a save that changes nothing of it goes through for anyone the route lets in
             refused = _refuse_confined_lock() if lock_note else None
+            if refused:
+                return refused
+            # the rest of the form holds for every tenant too; the refusals above keep
+            # their own answer
+            refused = _refuse_confined_settings()
             if refused:
                 return refused
             # MK Nov 2026 - ldap3 goes by a scheme in the server field, over the LDAPS toggle
@@ -2447,6 +2474,10 @@ def update_server_settings():
                 refused = _refuse_confined_for_smart_history()
                 if refused:
                     return refused
+            # as in the JSON branch, before the uploads below write a file
+            refused = _refuse_confined_settings()
+            if refused:
+                return refused
             domain = request.form.get('domain', '')
             port = request.form.get('port', '5000')
             # MK Nov 2026 - no fallback for this one: 0 opens port 80 where that is allowed, so
@@ -2669,6 +2700,9 @@ def delete_login_background():
     """Remove custom login background — clean both locations (config/branding +
     legacy images/) in case an old install still has the file in the
     pre-2026-06-01 layout."""
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     from pathlib import Path as _Path
     for d in (BRANDING_DIR, IMAGES_DIR):
         for old in _Path(d).glob('login_bg.*'):
@@ -2682,6 +2716,9 @@ def delete_login_background():
 @require_auth(perms=['admin.settings'])
 def restart_server():
     """Restart the PegaProx server (admin only)"""
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     _busy = _refuse_restart_while_migrating(request.get_json(silent=True), 'restart')
     if _busy:
         return _busy
@@ -3223,6 +3260,13 @@ def backup_config():
     - include_users: Include user accounts (default: true)
     - include_audit: Include audit log (default: false)
     """
+    # MK Dec 2026 - the export carries every local account with its hash and second factor,
+    # and the secrets of the directory and the provider: not a mirrored admin's to take,
+    # as the restore is not (none while the federation is off)
+    denied = refuse_mirror_caller('Your account is mirrored from another site. A configuration '
+                                  "backup of this instance is made by this instance's own accounts")
+    if denied:
+        return denied
     try:
         logging.info("[Backup] Starting config backup...")
         data = request.json or {}
@@ -4304,6 +4348,9 @@ def update_ip_whitelist():
     - whitelist: list of IPs/CIDRs
     - blacklist: list of IPs/CIDRs
     """
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     try:
         data = request.json or {}
         settings = load_server_settings()
@@ -4642,6 +4689,9 @@ def rotate_encryption_key():
     
     The old key is backed up before rotation.
     """
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     usr = getattr(request, 'session', {}).get('user', 'system')
     
     # Confirm action
@@ -4882,6 +4932,9 @@ def add_cors_origin():
     Note: This is temporary (until server restart). For permanent origins,
     use the PEGAPROX_ALLOWED_ORIGINS environment variable.
     """
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     data = request.json or {}
     origin = data.get('origin', '').strip()
 
@@ -7774,6 +7827,9 @@ def get_timezones_api():
 @require_auth(perms=['admin.settings'])
 def test_ldap():
     """Test LDAP connection and optionally test user authentication"""
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     data = request.json or {}
     
     # NS: Build config from request data (for testing before save)

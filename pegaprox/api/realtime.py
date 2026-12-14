@@ -966,6 +966,11 @@ def test_smtp():
 
     NS: Uses the same send_email function for consistency
     """
+    # MK Dec 2026 - the mail server of the whole installation, as the settings form is
+    from pegaprox.api.settings import _refuse_confined_settings
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     data = request.json or {}
     test_email = data.get('email', '')
 
