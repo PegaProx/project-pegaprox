@@ -16191,6 +16191,16 @@ echo "AGENT_INSTALLED_OK"
                 # JB Nov 2026 - a node that got no reboot never goes down, and the wait now asks for that
                 rolling = getattr(self, '_rolling_update', None) or {}
                 in_run = rolling.get('status') == 'running' and rolling.get('current_node') == node_name
+                # MK Dec 2026 (#1219) - PegaProx sent this reboot: the watcher of the node status is told
+                # how long this update waits for the node, and pages the node as down only after that
+                if task.reboot_issued:
+                    try:
+                        from pegaprox.background.alerts import note_update_reboot
+                        note_update_reboot(self.id, node_name,
+                                          int((rolling.get('reboot_timeout') if in_run else None) or 600))
+                    except Exception as alert_error:
+                        self.logger.debug(
+                            f"Could not tell the node watcher of the update reboot of {node_name}: {alert_error}")
                 if not task.reboot_issued:
                     task.add_output(f"No reboot sent to {node_name}, nothing to wait for / Kein Neustart, kein Warten")
                 elif in_run and rolling.get('wait_for_reboot') is False:

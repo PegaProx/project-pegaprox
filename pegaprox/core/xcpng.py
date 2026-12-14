@@ -3761,6 +3761,15 @@ class XcpngManager:
                 # wait for node, unless the rolling update it is in asked not to
                 rolling = getattr(self, '_rolling_update', None) or {}
                 in_run = rolling.get('status') == 'running' and rolling.get('current_node') == node_name
+                # MK Dec 2026 (#1219) - PegaProx sent this reboot: the watcher of the node status is told
+                # how long this update waits for the host, and pages the host as down only after that
+                try:
+                    from pegaprox.background.alerts import note_update_reboot
+                    note_update_reboot(self.id, node_name,
+                                      int((rolling.get('reboot_timeout') if in_run else None) or 300))
+                except Exception as alert_error:
+                    self.logger.debug(
+                        f"Could not tell the node watcher of the update reboot of {node_name}: {alert_error}")
                 if in_run and rolling.get('wait_for_reboot') is False:
                     task.add_output(f"Not waiting for {node_name}")
                 else:

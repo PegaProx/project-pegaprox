@@ -804,9 +804,37 @@ def check_update_available_alert():
 # the current node status per cluster to the previous tick and fires an alert
 # on transition. A small streak counter keeps short flaps (single missed poll)
 # from spamming the on-call channel — default 3 consecutive misses = ~3 min.
-_node_last_status = {}   # (cluster_id, node_name) -> 'online' | 'offline'
+_node_last_status = {}   # (cluster_id, node_name) -> 'online' | 'offline' | 'rebooting'
 _node_offline_streak = {}  # (cluster_id, node_name) -> int
 _NODE_OFFLINE_FLAP_THRESHOLD = 3
+# MK Dec 2026 (#1219) - what the alert of a node is called by its status; any other status is a
+# recovery, as before
+_NODE_EVENT_NAMES = {'offline': 'DOWN', 'rebooting': 'rebooting for an update'}
+
+# MK Dec 2026 (#1219) - a reboot PegaProx handed to a node for an update is no outage. The update
+# says so (note_update_reboot) with the seconds it waits for the node; until they are over, and
+# one round of the watcher longer, a node that goes away is said to be rebooting for an update.
+# After that the note stays until the watcher sees the node online, so that one still away is
+# called down with the reason: the DOWN comes at the end of that time or when the streak of the
+# watcher is long enough, whichever is later, and it says why the node is away.
+_node_reboot_hold = {}   # (cluster_id, node_name) -> (monotonic seconds until the hold is over, seconds waited)
+_REBOOT_HOLD_LONGER = 60   # one round of the watcher (alert_check_loop)
+
+
+def note_update_reboot(cluster_id, node, waited):
+    """PegaProx has handed a reboot to a node for an update and waits `waited` seconds for the
+    node to come back. Until that time is over, and one round of the watcher longer, a node that
+    goes away is said to be rebooting for an update and not to be down; after it, a node still
+    away is called down with that reason (check_node_status_transitions)."""
+    waited = int(waited)
+    _node_reboot_hold[(cluster_id, node)] = (time.monotonic() + waited + _REBOOT_HOLD_LONGER, waited)
+
+
+def _hold_gone(key, hold):
+    """Take the note the watcher read off a node, and only that one: a note that came in
+    between stays."""
+    if _node_reboot_hold.get(key) == hold:
+        _node_reboot_hold.pop(key, None)
 
 
 def check_node_status_transitions():
@@ -819,6 +847,9 @@ def check_node_status_transitions():
 
     threshold = int(settings.get('alert_node_status_flap_threshold') or _NODE_OFFLINE_FLAP_THRESHOLD)
     recipients = settings.get('alert_email_recipients') or []
+    # MK Dec 2026 (#1219) - one time for the round: whether the hold of a reboot is over is one
+    # answer for every node
+    now = time.monotonic()
 
     for cluster_id, mgr in list(cluster_managers.items()):
         try:
@@ -835,12 +866,40 @@ def check_node_status_transitions():
                 continue
             key = (cluster_id, node)
             prev = _node_last_status.get(key)
+            # MK Dec 2026 (#1219) - the note of a reboot for an update. While its time lasts a node
+            # that goes away is said to reboot; is the node seen online after that time, the note
+            # is spent
+            hold = _node_reboot_hold.get(key)
+            until, waited = hold if hold else (0.0, 0)
+            if status == 'online' and hold and now >= until:
+                _hold_gone(key, hold)
 
             # track streak
             if status == 'offline':
                 _node_offline_streak[key] = _node_offline_streak.get(key, 0) + 1
             else:
                 _node_offline_streak[key] = 0
+
+            # MK Dec 2026 (#1219) - away while the update that rebooted it waits for it: said once, as
+            # a warning, where the critical alert would be
+            if prev == 'online' and status == 'offline' and _node_offline_streak[key] >= threshold and now < until:
+                _emit_node_status_event(cluster_id, node, 'rebooting',
+                                         f"Node {node} is rebooting for an update on cluster {cluster_id}. "
+                                         f"Expected back within {waited} seconds", 'warning', recipients)
+                _node_last_status[key] = 'rebooting'
+                continue
+
+            # MK Dec 2026 (#1219) - the update gave the node up, and so does the watcher: the
+            # critical alert, and it says why the node is away. Also where that time ended before
+            # the streak was long enough for the warning: the down alert is then the first word
+            if (prev == 'online' and status == 'offline' and _node_offline_streak[key] >= threshold and hold) \
+                    or (prev == 'rebooting' and status == 'offline' and now >= until):
+                _emit_node_status_event(cluster_id, node, 'offline',
+                                         f"Node {node} is offline on cluster {cluster_id}: it did not come "
+                                         f"back from its reboot for an update", 'critical', recipients)
+                _node_last_status[key] = 'offline'
+                _hold_gone(key, hold)
+                continue
 
             # online -> offline: only fire once the streak crosses the flap threshold
             if prev == 'online' and status == 'offline' and _node_offline_streak[key] >= threshold:
@@ -850,12 +909,14 @@ def check_node_status_transitions():
                 _node_last_status[key] = 'offline'
                 continue
 
-            # offline -> online recovery
-            if prev == 'offline' and status == 'online':
+            # offline -> online recovery; from a reboot for an update, said so
+            if prev in ('offline', 'rebooting') and status == 'online':
+                from_reboot = ': it is back from its reboot for an update' if prev == 'rebooting' else ''
                 _emit_node_status_event(cluster_id, node, 'online',
-                                         f"Node {node} recovered on cluster {cluster_id}",
+                                         f"Node {node} recovered on cluster {cluster_id}{from_reboot}",
                                          'info', recipients)
                 _node_last_status[key] = 'online'
+                _hold_gone(key, hold)
                 continue
 
             # first time we see this node — seed without firing
@@ -866,7 +927,7 @@ def check_node_status_transitions():
 
 def _emit_node_status_event(cluster_id, node, new_status, message, severity, recipients):
     alert_data = {
-        'alert_name': f"Node {node} {'DOWN' if new_status == 'offline' else 'recovered'}",
+        'alert_name': f"Node {node} {_NODE_EVENT_NAMES.get(new_status, 'recovered')}",
         'metric': 'node_status',
         'target_type': 'node',
         'target_name': node,
