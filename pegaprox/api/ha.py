@@ -985,11 +985,16 @@ def remove_member(instance_id):
     except Exception as e:
         logging.warning(f"[HA] could not tell {rec.get('url') or instance_id} it was removed: {e}")
     reached = sum(1 for err in others.values() if err is None)
+    # the witness, which takes its key no more from then on (a later look at the group
+    # tells it again where this does not get through)
+    witness = {'told': ', the witness told', 'unknown': ', the witness runs a release that does not know '
+               'about removed members', 'refused': ', the witness did not take it'}.get(
+        ha.tell_witness_removed(force=True), ', the witness not told yet' if ha.witness() else '')
     log_audit(_user(), 'ha.member_removed',
               f"removed {rec.get('url') or instance_id} from the group "
               f"({'told' if told else 'not told'}"
               f"{', confirmed as shut down for good' if shut_down else ''}, "
-              f"{reached} of {len(others)} other member(s) told, this instance is {ha.role()} now)")
+              f"{reached} of {len(others)} other member(s) told{witness}, this instance is {ha.role()} now)")
     return jsonify({'success': True, 'told': told, 'members': ha.public_status()['members']})
 
 

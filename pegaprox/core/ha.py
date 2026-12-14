@@ -3094,8 +3094,15 @@ def forget_peer(peer_id, whole_group=False):
             return ''
         was = st['role']
         zone = group_timezone()
-        ms.pop(peer_id)
+        rec = ms.pop(peer_id)
         new = dict(st, members=ms)
+        if _public_key(rec.get('public_key')):
+            # MK Dec 2026 - it took no tombstone with it, and in a manual group the voter
+            # config a witness holds still names it: its key goes to the witness as one
+            # out of the group (tell_witness_removed). It pairs again with a new one
+            gone = dict(st.get('departed') or {})
+            gone[peer_id] = {'public_key': rec['public_key'], 'epoch': int(st.get('epoch') or 0), 'at': _now()}
+            new['departed'] = dict(sorted(gone.items(), key=lambda kv: str(kv[1].get('at') or ''))[-MAX_TOMBSTONES:])
         if new.get('source') not in ms:
             new['source'] = None
         alone = not ms and was == ROLE_ACTIVE
@@ -7677,7 +7684,7 @@ _WITNESS_KEYS = ('instance_id', 'url', 'fingerprint', 'public_key', 'site')
 # what a group decided, in the state file of each of its instances: gone when the
 # instance is on its own again, and never taken into the next group
 _GROUP_KEYS = ('lease', 'leader', 'witness', 'witness_pairing', 'timezone', 'group_mode', 'agent_vmid',
-               'site', 'may_lead', 'leader_seen', 'vip', 'vip_iface')
+               'site', 'may_lead', 'leader_seen', 'vip', 'vip_iface', 'departed')
 # a vote round and a renewal both have two seconds (ha_vote.Timings)
 LEASE_CALL_TIMEOUT = 2
 # MK Dec 2026 - a member that left this many renewals in a row unanswered and answers one
@@ -8413,6 +8420,8 @@ class _LeaseRuntime:
         # clusters whose write still runs, and the one pass that may run
         self.claims = {'at': None, 'seen': {}, 'jobs': set(), 'busy': threading.Lock()}
         self.witness_told = None        # (what the witness was told of an update, when)
+        # ((witness id, digest of the list), outcome, why, when) of tell_witness_removed
+        self.witness_removed = None
         self.clock_alert = None         # when the last clock jump alert went out (monotonic)
 
 
@@ -8779,6 +8788,14 @@ def _lease_event(rt, name, info):
     elif name == 'adopt_refused':
         logging.warning(f"[HA] {me}: the voter config from member {_label(info.get('from'))} "
                         f"was not taken: {info.get('why')}")
+    elif name == 'vote_refused':
+        # once per member: a sender that keeps asking says so once
+        key = ('vote_refused', info.get('candidate'))
+        if key not in rt.said:
+            rt.said.add(key)
+            logging.warning(f"[HA] {me}: member {_label(info.get('candidate'))} asked for votes at epoch "
+                            f"{info.get('epoch')} and cannot lead by the voter config: refused, this "
+                            "instance goes on leading")
     else:
         logging.debug(f"[HA] {me}: lease {name}: {info}")
 
@@ -9859,6 +9876,9 @@ def _group_checks(st=None, lease_s=ha_vote.LEASE_DEFAULT):
                                     f"{label} runs release {seen.get('release') or 'unknown'}, this "
                                     f'instance {PEGAPROX_VERSION}. Every member has to run the '
                                     'same release.', mid))
+            kept = _witness_keeps_removed(st, rt, label, mid) if mid == wid else None
+            if kept is not None:
+                out.append(kept)
             skew = seen.get('skew')
             if skew is None or abs(skew) > ha_vote.SKEW_LIMIT:
                 off = 'an unknown time' if skew is None else f'{abs(skew):.0f} s'
@@ -11211,8 +11231,8 @@ def _lease_housekeeping():
         rt.seen.pop(mid, None)
     for mid in [m for m in rt.gone if m not in known]:
         rt.gone.pop(mid, None)
-    for step in (announce_fingerprint, measure_reach, _ask_witness, _witness_update_check, lease_start,
-                 lambda: _say_downgraded(rt), _switch_back_again, _witness_into_config):
+    for step in (announce_fingerprint, measure_reach, _ask_witness, _witness_update_check, tell_witness_removed,
+                 lease_start, lambda: _say_downgraded(rt), _switch_back_again, _witness_into_config):
         try:
             step()
         except Exception as e:
@@ -11767,9 +11787,11 @@ def _witness_update_check():
         others = [{'instance_id': mid, 'url': m['url'], 'fingerprint': m.get('fingerprint') or ''}
                   for mid, m in sorted((st.get('members') or {}).items())
                   if isinstance(m, dict) and m.get('url') and m.get('voter') is not False]
+        # epoch: in manual mode the witness follows the active of the highest one, as the
+        # members do (witness.py, Witness.leader): a member promoted by hand says so
         body = {'release': PEGAPROX_VERSION, 'wire': ha_wire.WITNESS_WIRE, 'update': update,
                 'url': st.get('own_url') or '', 'fingerprint': st.get('own_fingerprint') or '',
-                'voters': others[:8]}
+                'voters': others[:8], 'epoch': int(st.get('epoch') or 0)}
         if name:
             body['name'] = name
         resp = call_witness(rec, 'POST', WITNESS_UPDATE_PATH, json_body=body, timeout=10)
@@ -11783,6 +11805,108 @@ def _witness_update_check():
     except Exception as e:
         logging.info(f"[HA] could not tell the witness about release {PEGAPROX_VERSION}: {_error_text(e)}")
         return None
+
+
+# MK Dec 2026 - in manual mode nothing changes the voter config the witness holds when a
+# member is removed (remove_member leaves it alone there), and its key went on signing
+# for a data voter at the witness: an order to leave the group, an update from an address
+# of its choice with a bundle it signed. The leader names the members that are out of the
+# group with their keys in a call of its own (witness.py, Witness._members_removed): right
+# after a removal, and with every look at the group until the witness took the list. A
+# witness of an earlier release answers 404: the removal goes through here all the same,
+# and the checks of the group say what the witness still takes (WITNESS_KEEPS_REMOVED).
+WITNESS_REMOVED_PATH = '/api/ha/peer/members-removed'
+WITNESS_RETELL = 3600
+
+
+def _witness_removed_list(st):
+    """[{instance_id, public_key}] of the members out of the group that a witness must not
+    take the word of: the tombstones, and the members that left by themselves (departed,
+    forget_peer). A member paired again since comes with another key."""
+    out = {}
+    for field in ('tombstones', 'departed'):
+        recs = st.get(field) if isinstance(st.get(field), dict) else {}
+        for mid, t in recs.items():
+            key = t.get('public_key') if isinstance(t, dict) else None
+            if isinstance(mid, str) and _ID_RE.fullmatch(mid) and _public_key(key):
+                out[(mid, key)] = {'instance_id': mid, 'public_key': key}
+    return [out[k] for k in sorted(out)]
+
+
+def tell_witness_removed(force=False):
+    """Leader: the witness hears which members are out of the group (_witness_removed_list),
+    once per list it took, and again every WITNESS_TELL_EVERY while it did not; `force`
+    right now (after a removal), else only while it answered the last look. Returns
+    'told', 'unknown' (a witness of a release that does not know the call), 'refused' (it
+    did not take this instance for its leader, or could not write) or None (nothing to
+    tell, nothing said, no answer). Never raises."""
+    try:
+        st = _load()
+        rec = _witness(st)
+        if st['role'] != ROLE_ACTIVE or rec is None or not rec.get('url') or st.get('removed'):
+            return None
+        entries = _witness_removed_list(st)
+        if not entries:
+            return None
+        rt = _rt()
+        said = (rec['instance_id'], hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest())
+        last = rt.witness_removed
+        if not force:
+            seen = rt.seen.get(rec['instance_id']) or {}
+            if seen.get('mark') != LEASE_MARK or time.monotonic() - seen.get('at', -1e9) > LEASE_SEEN_FRESH:
+                return None
+            # a list it took goes again now and then (a witness put back from a copy), one
+            # it did not every WITNESS_TELL_EVERY
+            if last is not None and last[0] == said and time.monotonic() - last[3] < (
+                    WITNESS_RETELL if last[1] == 'told' else WITNESS_TELL_EVERY):
+                return None
+        try:
+            resp = call_witness(rec, 'POST', WITNESS_REMOVED_PATH,
+                                json_body={'epoch': int(st.get('epoch') or 0), 'removed': entries}, timeout=10)
+        except Exception as e:
+            logging.info(f"[HA] could not tell the witness which members are out of the group: {_error_text(e)}")
+            return None
+        try:
+            ans = resp.json() if resp.status_code == 200 else None
+        except Exception:
+            ans = None
+        ans = ans if isinstance(ans, dict) else {}
+        if resp.status_code == 200 and ans.get('success') is True:
+            outcome, why = 'told', ''
+        elif resp.status_code == 404:
+            outcome, why = 'unknown', 'it runs a release that does not know about removed members'
+        else:
+            outcome = 'refused'
+            why = ('it does not take this instance for the leader of the group' if ans.get('reason') == 'NOT_LEADER'
+                   else _peer_error(resp, 'it refused') if resp.status_code != 200
+                   else f"it refused ({ans.get('reason') or 'no reason given'})")
+        if (last is None or last[:2] != (said, outcome)) and outcome != 'told':
+            logging.warning(f"[HA] the witness {rec['url']} did not take the list of the members that are out of "
+                            f"the group: {why}")
+        rt.witness_removed = (said, outcome, why, time.monotonic())
+        return outcome
+    except Exception as e:
+        logging.info(f"[HA] could not tell the witness which members are out of the group: {_error_text(e)}")
+        return None
+
+
+def _witness_keeps_removed(st, rt, label, mid):
+    """WITNESS_KEEPS_REMOVED for the checks of the group while the witness did not take the
+    list of the members out of the group (tell_witness_removed), None otherwise."""
+    last = rt.witness_removed
+    entries = _witness_removed_list(st)
+    if last is None or last[0][0] != mid or last[1] not in ('unknown', 'refused') or not entries:
+        return None
+    command = witness_boot.update_command((rt.seen.get(mid) or {}).get('install'))
+    text = (f"{label} did not take the list of the {len(entries)} member key(s) that are out of the group: "
+            f"{last[2]}. Where the voter config it holds still names one of them (a manual group, or a "
+            "config it did not get yet), it takes that member's word as before. ")
+    if last[1] == 'unknown':
+        text += (f'Update the witness ({command})' if command else 'Update the witness') + \
+            ', or remove it here and add it again.'
+    else:
+        text += 'Remove it here and add it again if this does not clear within a few minutes.'
+    return _finding('WITNESS_KEEPS_REMOVED', 'warn', text, mid)
 
 
 def check_not_a_witness_dir(path=None):
