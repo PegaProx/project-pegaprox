@@ -124,7 +124,10 @@ pegaprox_host_disk_free_bytes{place="database"} / pegaprox_host_disk_total_bytes
 pegaprox_host_memory_available_bytes / pegaprox_host_memory_total_bytes < 0.1
 pegaprox_process_open_fds / pegaprox_process_max_fds > 0.8
 pegaprox_host_sample_age_seconds > 300
+absent_over_time(pegaprox_host_sample_age_seconds{instance="pegaprox-a.example:5000"}[5m])
 ```
+
+`pegaprox_host_sample_age_seconds` has no series before the first sample, so a collector that hangs before it ever took one does not show in the rule on the age. The rule on the missing series covers that: write one per scrape target that sends a token and so should have the host series, with that target's labels, as `absent_over_time` only knows the labels written in the expression. A scrape that only `metrics_public` lets in never has the series, so it gets no such rule.
 
 ## Grafana Dashboard
 You can simply import the dashboard or JSON file to your Grafana instance.

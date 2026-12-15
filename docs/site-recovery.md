@@ -71,7 +71,12 @@ interval (5 minutes by default), the one of the UI only while a browser has it o
 Before the source cluster has quorum nothing can be written there, and Proxmox VE starts
 nothing either. At quorum it starts its onboot and HA guests at once, at the same moment
 PegaProx's next pass comes. A stale copy can therefore run for a few seconds; the first
-write PegaProx sends cuts its network, then it is stopped. It cannot stay in service.
+write PegaProx sends cuts its network, then it is stopped. That holds while Proxmox VE takes
+the writes: one it refuses (a lock on the guest, a permission the cluster account lacks)
+leaves the copy running with its network up, and it is not stopped either. The guest's
+fence then shows as failed with the answer of Proxmox VE, the `site_recovery` alert rule
+fires for it, and every pass tries again. Until its fence reads fenced, take the copy for
+one that can still serve clients: fix what Proxmox VE refused, or stop it there by hand.
 
 ### Both copies took writes
 
@@ -83,8 +88,9 @@ much as an hour. A copy started again with the fence's `link_down` still on its 
 ran without network and does not count. PegaProx keeps the target authoritative, stops the copy
 at the source like any other, marks the guest as diverged and raises it in the log, the audit
 (one line per plan, naming the guests) and the `site_recovery` alert rule. A failback or a
-discard of such a guest asks for a separate yes: the writes of the copy that is not kept are
-lost. They can be salvaged by hand from the stopped copy before that, for example from a clone
+discard of such a guest asks for a separate yes, given for each such guest: the writes of the
+copy that is not kept are lost. A guest that diverges after the yes was given is refused until
+it gets one of its own. They can be salvaged by hand from the stopped copy before that, for example from a clone
 of it.
 
 ## What PegaProx refuses meanwhile
@@ -143,7 +149,9 @@ typed. Per guest, in this order:
    added at home as it was.
 
 Whatever stops the way back after step 2 starts the copy on the target again: the guest runs
-where it counts. A failed migration leaves the guest on the target, where it still counts. A
+where it counts. Should Proxmox VE refuse that start, the copy on the target still counts but
+stays shut down, and the guest's result says so: start it on the target by hand. A failed
+migration leaves the guest on the target, where it still counts. A
 migration whose end PegaProx could not read keeps its step open, and the fence pass settles it
 from the task as Proxmox VE has it, after a restart too.
 
@@ -159,6 +167,13 @@ is taken back. A copy that ran is refused: that is a failback or a discard. A co
 saw start is never undone, whatever its node's task list says later. For the others the task
 list is read from ten minutes before the failover: the node's clock is not PegaProx's, and one
 a few seconds behind filed a start after the failover as one from before it.
+
+A guest that still waits for its review (a mark of an earlier version, see
+[The update to this version](#the-update-to-this-version)) is the exception: saying that its
+source copy counts needs only the copy on the target stopped, and its task list is not read.
+That copy may have run and taken writes after the failover all the same, and a stopped copy is
+no proof that it did not. Check it for newer data before the source counts again: the next
+replication copies the source over it, and what only the copy on the target held is gone.
 
 ## When a step answers an error
 
@@ -211,8 +226,18 @@ The fence writes on the source cluster: network cards and options (`VM.Config.Ne
 `haConfig` feature of the role recipe in `proxmox-permissions.md`). A failback and a discard
 with delete also need `VM.Allocate`. In PegaProx the actions need `site_recovery.failover`
 (re-arm: `site_recovery.manage`); every caller also needs `vm.delete` on each copy a failback
-or a discard deletes, and `vm.config` on each it detaches, confined to some guests or not. The
-deletes and the end of a failback are audited under the user who started it.
+or a discard deletes, and `vm.config` on each it detaches, confined to some guests or not. On
+the guests themselves, also for every caller:
+
+- **Fence now**, and confirming the copy on the target of a guest that waits for review, need
+  `vm.stop` and `vm.config` on each copy at the source: the fence stops it and changes its
+  config.
+- **Undoing a failover** (the source copy counts again) needs `vm.config` on the copy at the
+  source and on the copy on the target, which becomes a replica again.
+- **A forced removal** of a plan or of a guest from it needs `vm.config` on each fenced copy at
+  the source it detaches.
+
+The deletes and the end of a failback are audited under the user who started it.
 
 ## Alerts
 
@@ -225,8 +250,8 @@ an earlier version waits for its review.
 
 | Route | Permission | Body |
 | --- | --- | --- |
-| `POST /api/site-recovery/plans/<id>/failback` | `site_recovery.failover` | `vmids?`, `confirm` (the plan's name, when a stale copy is deleted), `accept_diverged?`, `offline?` |
-| `POST /api/site-recovery/plans/<id>/discard` | `site_recovery.failover` | `vmids`, `mode` (`delete` or `keep`), `confirm`, `accept_diverged?` |
+| `POST /api/site-recovery/plans/<id>/failback` | `site_recovery.failover` | `vmids?`, `confirm` (the plan's name, when a stale copy is deleted), `accept_diverged_vmids?` (each guest whose copies both took writes), `offline?` |
+| `POST /api/site-recovery/plans/<id>/discard` | `site_recovery.failover` | `vmids`, `mode` (`delete` or `keep`), `confirm`, `accept_diverged_vmids?` (each guest whose copies both took writes) |
 | `POST /api/site-recovery/plans/<id>/authority` | `site_recovery.failover` | `vmids`, `side` (`target` or `source`), `confirm` |
 | `POST /api/site-recovery/plans/<id>/fence` | `site_recovery.failover` | `vmids?` |
 | `POST /api/site-recovery/plans/<id>/rearm` | `site_recovery.manage` | none |

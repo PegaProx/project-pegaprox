@@ -41,7 +41,7 @@ What a filled snapshot carries:
 | Part | Filled from the RRD | Left out |
 |---|---|---|
 | Node | CPU and memory in percent, cores, memory size | temperature, hardware health |
-| Cluster totals | CPU and memory, over the filled nodes | the guest counts where the guests are not filled |
+| Cluster totals | CPU and memory, over the filled nodes | the guest counts where the guests are not filled, or only some of them have a point at that time |
 | Guests | type, running, CPU and memory in percent, cores, memory size | the node it ran on (the RRD of a guest does not say) |
 | Storage | | all of it |
 

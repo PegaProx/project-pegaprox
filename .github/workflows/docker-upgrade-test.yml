@@ -75,38 +75,62 @@ jobs:
         run: |
           set -eu
           H=(-H 'X-Requested-With: XMLHttpRequest' -H "Origin: $U" -H 'Content-Type: application/json')
+          # NS Dec 2026 - every answer of the seed is checked: what did not go in on the released
+          # image cannot be missed after the upgrade. A check stands on a line of its own, or
+          # ends an || with an exit: on the left of an && a failure does not end the step
+          want() { echo "$1: $2"; [ "$2" = 200 ] || { echo "$1 answered $2"; exit 1; }; }
           docker run -d --name pp -p 127.0.0.1:5000:5000 -v ppcfg:/app/config -v pplogs:/app/logs "$OLD_IMAGE"
           for i in $(seq 1 90); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && break; sleep 2; done
-          curl -sk "${H[@]}" -X POST "$U/api/auth/setup" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" | tee /tmp/setup.json
-          curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w 'login %{http_code}\n'
+          want setup "$(curl -sk "${H[@]}" -X POST "$U/api/auth/setup" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /tmp/setup.json -w '%{http_code}')"
+          want 'admin login' "$(curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')"
           for u in viewer1:viewer corpuser:user; do
-            curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/users" -d "{\"username\":\"${u%%:*}\",\"password\":\"$PW\",\"role\":\"${u##*:}\"}" -o /dev/null -w "user ${u%%:*} %{http_code}\n"
+            want "user ${u%%:*}" "$(curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/users" -d "{\"username\":\"${u%%:*}\",\"password\":\"$PW\",\"role\":\"${u##*:}\"}" -o /dev/null -w '%{http_code}')"
           done
-          curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/auth/tokens" -d '{"name":"upgrade-check","expires_in_days":1}' | jq -r '.token // empty' > /tmp/token
+          # a token with an expiry (the field is expires_days), so the upgrade has one to keep
+          want token "$(curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/auth/tokens" -d '{"name":"upgrade-check","expires_days":1}' -o /tmp/token.json -w '%{http_code}')"
+          jq -r '.token // empty' /tmp/token.json > /tmp/token
+          jq -r '.expires_at // empty' /tmp/token.json > /tmp/token-expires
+          rm -f /tmp/token.json
           test -s /tmp/token
-          curl -sk -c /tmp/cj2 "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"corpuser\",\"password\":\"$PW\"}" -o /dev/null
-          curl -sk -b /tmp/cj2 "${H[@]}" -X PUT "$U/api/user/preferences" -d '{"ui_layout":"corporate","layout_chosen":true}' -o /dev/null -w 'layout %{http_code}\n'
-          curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" | jq -c '[(.users? // .)[] | [.username, .role]] | sort' > /tmp/users-before.json
+          echo "token expires at $(cat /tmp/token-expires)"
+          test -s /tmp/token-expires
+          want 'corpuser login' "$(curl -sk -c /tmp/cj2 "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"corpuser\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')"
+          want layout "$(curl -sk -b /tmp/cj2 "${H[@]}" -X PUT "$U/api/user/preferences" -d '{"ui_layout":"corporate","layout_chosen":true}' -o /dev/null -w '%{http_code}')"
+          want 'layout read back' "$(curl -sk -b /tmp/cj2 "${H[@]}" "$U/api/user/preferences" -o /tmp/prefs.json -w '%{http_code}')"
+          lay=$(jq -r '.ui_layout // empty' /tmp/prefs.json)
+          echo "layout of the account on the released image: $lay"
+          test "$lay" = corporate
+          want users "$(curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" -o /tmp/users.json -w '%{http_code}')"
+          jq -c '[(.users? // .)[] | [.username, .role]] | sort' /tmp/users.json > /tmp/users-before.json
           cat /tmp/users-before.json
+          jq -e 'any(.[]; . == ["admin", "admin"]) and any(.[]; . == ["corpuser", "user"]) and any(.[]; . == ["viewer1", "viewer"])' /tmp/users-before.json >/dev/null \
+            || { echo 'the seeded accounts are not all in the list'; exit 1; }
           docker stop -t 30 pp && docker rm pp
 
       - name: The image to test, on the same volumes
         run: |
           set -eu
           H=(-H 'X-Requested-With: XMLHttpRequest' -H "Origin: $U" -H 'Content-Type: application/json')
+          want() { echo "$1: $2"; [ "$2" = 200 ] || { echo "$1 answered $2"; exit 1; }; }
           docker run -d --name pp -p 127.0.0.1:5000:5000 -v ppcfg:/app/config -v pplogs:/app/logs "$NEW_IMAGE"
           ok=no
           for i in $(seq 1 120); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && { ok=yes; break; }; sleep 2; done
           if [ "$ok" != yes ]; then docker ps -a; docker logs pp | tail -80; exit 1; fi
-          code=$(curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')
-          echo "admin login after the upgrade: $code"; test "$code" = 200
-          curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" | jq -c '[(.users? // .)[] | [.username, .role]] | sort' > /tmp/users-after.json
-          diff /tmp/users-before.json /tmp/users-after.json && echo 'users unchanged'
-          code=$(curl -sk "${H[@]}" -H "Authorization: Bearer $(cat /tmp/token)" "$U/api/clusters" -o /dev/null -w '%{http_code}')
-          echo "API token after the upgrade: $code"; test "$code" = 200
-          curl -sk -c /tmp/cj2 "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"corpuser\",\"password\":\"$PW\"}" -o /dev/null
-          lay=$(curl -sk -b /tmp/cj2 "${H[@]}" "$U/api/user/preferences" | jq -r '.ui_layout')
-          echo "layout of the account on classic Corporate: $lay"; test "$lay" != corporate
+          want 'admin login after the upgrade' "$(curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')"
+          want users "$(curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" -o /tmp/users.json -w '%{http_code}')"
+          jq -c '[(.users? // .)[] | [.username, .role]] | sort' /tmp/users.json > /tmp/users-after.json
+          diff /tmp/users-before.json /tmp/users-after.json
+          echo 'users unchanged'
+          want 'API token after the upgrade' "$(curl -sk "${H[@]}" -H "Authorization: Bearer $(cat /tmp/token)" "$U/api/clusters" -o /dev/null -w '%{http_code}')"
+          want tokens "$(curl -sk -b /tmp/cj "${H[@]}" "$U/api/auth/tokens" -o /tmp/tokens.json -w '%{http_code}')"
+          exp=$(jq -r '[.tokens[]? | select(.name == "upgrade-check") | .expires_at // empty][0] // empty' /tmp/tokens.json)
+          echo "token expires at $exp"
+          test "$exp" = "$(cat /tmp/token-expires)"
+          want 'corpuser login after the upgrade' "$(curl -sk -c /tmp/cj2 "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"corpuser\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')"
+          want layout "$(curl -sk -b /tmp/cj2 "${H[@]}" "$U/api/user/preferences" -o /tmp/prefs.json -w '%{http_code}')"
+          lay=$(jq -r '.ui_layout // empty' /tmp/prefs.json)
+          echo "layout of the account on classic Corporate: $lay"
+          test "$lay" = corporate-redesigned
           tb=$(docker logs pp 2>&1 | grep -ciE 'traceback|migration failed' || true)
           echo "tracebacks in the log: $tb"; test "$tb" = 0
 

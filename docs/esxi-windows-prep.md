@@ -3,8 +3,12 @@
 A Windows guest moved from ESXi to Proxmox VE needs more than its disks: the VirtIO drivers,
 its static IPv4 configuration on the new network adapter, the ESXi guest tools gone, and the
 disks on VirtIO SCSI. PegaProx does all of it on its own for every Windows guest. Nothing has
-to be typed in and nothing in the guest has to be done by hand; the source VM on ESXi is not
-changed, so giving a migration up needs nothing but powering the source on again.
+to be typed in and nothing in the guest has to be done by hand. The preparation described here
+works on the copy and leaves the source VM on ESXi unchanged, so giving such a migration up
+needs nothing but powering the source on again. The optional preparation in the running guest
+(see [With a Windows login](#with-a-windows-login-optional)) does change the source: it
+releases the static IPv4 and uninstalls the ESXi guest tools there, and that section says how
+the guest gets both back.
 
 ## What happens
 

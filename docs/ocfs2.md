@@ -328,7 +328,7 @@ sends as `vm.start_requested`, follows the task, and audits a refused one as
 schedule, the start of every guest of a node, its own HA recovery, a failover of a site, the
 guest recovery of the datastores); another failed start as `vm.start_failed` with the end of
 the task. The task list shows the failed task, and the live view gets the guest's state again. The holder keeps the images while the VM runs here and lets go once its QEMU is gone,
-or did not come up within 60 s; it reads the disks of the VM every 30 s and takes one plugged in
+or did not come up within 60 s of the holder letting the start go on; it reads the disks of the VM every 30 s and takes one plugged in
 later. Its `flock` does not get in the way of QEMU's own locks.
 
 A live migration does not wait for it: on the target the holder follows. It takes the images
@@ -339,8 +339,14 @@ got the lock 63 s after the crash, right after the eviction. A start on another 
 that time does not get the image: its request for the lock waits for the recovery of the dead
 node (in the lab a request that should not wait at all came back only with the eviction, 71 s
 after the crash, with "send CREATE LOCK" errors in the kernel log meanwhile). The guard's holder
-gives up when its start timeout (10 s per image plus 30 s) runs out first, and the start fails
-with that timeout rather than the guard's line. HA's next try after the eviction goes through.
+gives up when its start timeout (10 s per image plus 30 s) runs out first; the hook then looks
+at the images itself for 10 s at the most, and refuses the start when they do not answer
+(`its images did not answer within 10 s`) or another node holds one. HA's next try after the
+eviction goes through. A refusal of the holder stays a refusal even when the other node lets
+go right after it, and an image that is there but does not open on the node refuses the start
+as well (`cannot be opened on this node`): the holder never lets a start go on without every
+image it found. One that is not there yet (Proxmox VE makes a cloud-init drive at the start)
+is taken at the holder's next look.
 
 `pegaprox-ocfs2-vmlock.timer` runs a reconcile a minute after the boot and every minute: a
 VM that runs on the node without a holder (started before the guard, or without its
@@ -482,7 +488,11 @@ At boot, in this order:
    became of the units before it. When a datastore is not mounted, it puts the node into
    HA maintenance with a marker, so HA does not start a guest there that cannot run (a
    domain option, on by default). When everything is mounted and passes an O_DIRECT
-   probe, it lifts only the maintenance it set.
+   probe, it lifts only the maintenance it set. The probes of all datastores run side by
+   side, 20 s at most together. A maintenance request that gets no answer within 30 s is
+   ended and keeps its marker, since it may still reach the manager; the marker of a lifted
+   maintenance goes once a run of the gate finds the node out of maintenance, and each run
+   asks again until then.
 5. `pegaprox-ocfs2-retry.timer` fires 3 minutes after boot and then 2 minutes after the
    end of each run, every 10 minutes once the node is up for half an hour. A run that
    waits for a missing region LUN takes the SAN unit's 120 s itself, so the runs start
@@ -524,7 +534,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 17`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 18`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -1033,11 +1043,12 @@ timeouts through the QEMU guest agent, on demand:
   disk only while it is below the recommendation, plus the disks there now that are below
   it; on Windows `TimeOutValue`, which the disk driver reads at its next start. A longer
   timeout, set by hand or by another rule, is never lowered, and a guest that already
-  waits long enough is left alone. Only what reads back counts as done. No command goes
-  into a guest after the call has answered; a change that was sent and did not report
-  back as set (no answer in time, or an agent error or an answer PegaProx cannot read
-  once Proxmox VE took it) is listed as `unconfirmed`, so check that guest again. Every
-  guest is audited.
+  waits long enough is left alone. Only what reads back counts as done. No new command
+  goes into a guest after the call has answered, but one the guest agent took already can
+  still finish there after the answer; a change that was sent and did not report back as
+  set (no answer in time, or an agent error or an answer PegaProx cannot read once
+  Proxmox VE took it) is listed as `unconfirmed`, so check that guest again. Every guest
+  is audited.
 
 The status shows `guest_timeouts_unchecked` until this PegaProx checked the domain (the
 result lives in memory and is gone after a restart), then `guest_timeouts_short` for the
@@ -1249,6 +1260,7 @@ to carry one yet:
 | `kernel_pin_admin` | The node carries a permanent pin PegaProx did not set. A check pins on its own and keeps a pin when the kernel fails; yours would then look like PegaProx's. | Remove it with `proxmox-boot-tool kernel unpin`, or check the kernel on another node. |
 | `refs_unreadable` | The guests of the cluster could not be listed. | Plan again. |
 | `kq_no_target` | No other node can take the guests of the node: the others are offline, in maintenance or kept out of balancing. | Bring a node back or take it into balancing again. |
+| `kq_no_datastore` | The domain has no datastore: the check writes and reads on one. | Add a datastore first. |
 | `kq_capacity` | A warning only: moving the guests takes other nodes past the memory threshold of maintenance. | Make room first, or go on. |
 <!-- /kq-refusals -->
 
@@ -1421,7 +1433,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 17`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 18`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1652,10 +1664,13 @@ guests. The ways out, as measured in the lab:
   old.qcow2 new.qcow2`, then the new file in place of the old one;
 - with the guest stopped, in place: read the size the image can grow to with
   `qemu-img measure -O qcow2 old.qcow2` (its fully allocated size) and extend the file to it
-  with `truncate -s <size> old.qcow2`. No data is written; qcow2 takes its next clusters from
-  inside the file. This was tested with the image closed only. It repairs nothing that was
-  lost before, and growth past that size, such as internal snapshots, is exposed again
-  (`snapshots_expose_writes`, see
+  with `truncate -s '>'<size> old.qcow2`. The `>` makes truncate extend only: measure leaves
+  out what internal snapshots take, so the file of an image that has them (`qemu-img snapshot
+  -l old.qcow2` lists them) can be longer than that size already, and a plain `-s <size>` would
+  cut off clusters still in use; truncate leaves such a file as it is. No data is written;
+  qcow2 takes its next clusters from inside the file. This was tested with the image closed
+  only. It repairs nothing that was lost before, and growth past that size, such as internal
+  snapshots, is exposed again (`snapshots_expose_writes`, see
   [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain)).
 
 `qemu-img resize --preallocation=metadata` does not help: it preallocates only the new range.
@@ -1700,7 +1715,11 @@ Space freed inside a guest goes back to the array in two steps:
    trim at any time of the day counts the same way, so after a trim by hand (or by the
    unit started by hand) every node skips the next night. It runs at idle I/O priority. In the lab `fstrim` returned 85.4 GiB in 0.6 s, and an
    appending writer on another node saw at most 3 ms meanwhile. Per datastore it can be
-   off (`space_reclaim`).
+   off (`space_reclaim`). A datastore PegaProx holds offline (a filesystem check, a slot
+   change) is left alone (`offline`), and a hold that comes during a pass ends it before
+   its next part. The datastores take turns at going first, one further each UTC day, and a
+   run begins a datastore only while its whole 2 hours still fit into the 6 hours the unit
+   gives the run; one left out goes first on a later night.
 
    While `fstrim` runs, every write that allocates space waits on every node of the
    volume, overwrites do not. On an array that takes discards slowly that is minutes: in
@@ -1867,7 +1886,8 @@ its way out. It held through every window move and through levels of 84.8 to 87.
 no disk at 78.0 to 78.8 % and opened at 77.1 %. While it held, adding a disk, a config
 update that adds one, a snapshot, a full clone and a disk move onto the datastore answered
 409 with `OCFS2_FILL_LOCKED`, creating a VM or a container there 400 with the same code,
-and nothing was written.
+and nothing was written. That 400 is from the build the lab ran: creates answer 409 with
+`OCFS2_FILL_LOCKED` now as well, their previews included.
 
 **A lost write at 98 % full.** In the same lab a guest once lost a write it had been told
 was done, at 98 % full, and read old data of a deleted file in its place. The fill level had
@@ -2335,6 +2355,7 @@ journalctl -b -u pegaprox-ocfs2-san -u o2cb -u 'pegaprox-ocfs2@*' -u pegaprox-oc
 | `this node is not in cluster.conf of <cluster>` | SAN unit | The node is no member. Add it through the panel ([Add or remove a node](#add-or-remove-a-node)). |
 | `region LUNs still missing after <seconds>s: <wwids>` | SAN unit | A region LUN did not show up within 120 s, a rescan of the sessions to the domain's targets included (`rescanned <n> iSCSI session(s) ...` before it). The gate sets HA maintenance; the retry timer mounts once the LUN is back. [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone). |
 | `the OCFS2 superblocks of this node could not be read (exit <rc>)` | SAN unit | `mounted.ocfs2` failed. Check ocfs2-tools and the paths. |
+| `the OCFS2 superblocks of this node fill more than 1 MiB of lines; a copy of a region LUN could hide past them` | SAN unit | The node sees more OCFS2 devices than the unit reads, so it cannot tell whether a copy of a region LUN is among them. Remove the devices (LUNs, snapshots) this node does not need. |
 | `region LUN <wwid> went away` | SAN unit | The map vanished while the unit read it. Look at the paths. |
 | `region LUN <wwid> is no global heartbeat region of <cluster>` | SAN unit | Another filesystem sits on a region LUN. Never format it by hand; open a support bundle. |
 | `region LUN <wwid> carries <uuid>, expected <uuid>` | SAN unit | The LUN carries another region than PegaProx formatted: a LUN swap on the array. Fix the mapping. |
@@ -2370,6 +2391,7 @@ journalctl -b -u pegaprox-ocfs2-san -u o2cb -u 'pegaprox-ocfs2@*' -u pegaprox-oc
 | `o2cb runs <cluster> with another configuration than PegaProx set up` | datastore unit | o2cb started with another file. Reboot the node once nothing of the domain is mounted there. |
 | `region <uuid> runs on <device> here, another device than <device>, the map of <wwid>` | datastore unit | The region runs on a path or a copy. Reboot the node once its maps are right. |
 | `mount <mountpoint> failed (exit <rc>): <output>` | datastore unit | Read the output and the kernel log. "Internal logic failure ... error 22" means the node runs another region set than the others ([A node does not mount](#a-node-does-not-mount)). |
+| `<mountpoint> could not be unmounted again (exit <rc>); it stays mounted until PegaProx takes it down` | datastore unit | PegaProx took the datastore offline (a filesystem check, a slot change) while this start mounted it, and the one umount after it failed. The offline job finds the node in the slot map and stops; once nothing uses the mount, run the job again. |
 | `<mountpoint> is no OCFS2 mount after mounting` | datastore unit | Read the kernel log. |
 | `<mountpoint> is mounted, but not from <wwid>` | datastore unit | As above. |
 | `<file> is missing` | either unit | A file PegaProx renders is not there. Repair regions writes domain.conf again; for a datastore's `.conf` open a support bundle. |

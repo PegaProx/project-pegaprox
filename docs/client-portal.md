@@ -84,13 +84,18 @@ account reaches `/portal` and nothing else. The account needs:
   sees no power buttons, for example; the console only with `vm.console`.
 - **Graphs** of the guest's CPU, memory, disk and network over the last hour, day, week or
   month, as Proxmox VE averages them.
-- **Eject** for the ISO in an IDE or SATA CD-ROM drive (`allow_iso_mount`). Mounting and
-  ejecting write only a slot that is a CD-ROM drive (or, to mount, a free one); a slot that
-  holds a disk is refused.
+- **Eject** for the ISO in an IDE or SATA CD-ROM drive (`allow_iso_mount`), and for a disc
+  that is no ISO of a storage (the node's own drive, a path of the node): the page says that
+  a disc is in the drive, without its name. Mounting and ejecting write only a slot that is a
+  CD-ROM drive (or, to mount, a free one); a slot that holds a disk is refused. The
+  Cloud-Init drive is never offered.
 - **Delete** (`allow_destroy`) removes the guest with its disks and snapshots. Backups made
   of it stay where they are.
 
 Details and graphs need `vm.view` on the guest, through its VM ACL row or a pool grant.
+Everything that changes a guest or the account (a create, a power action, a snapshot
+rollback or delete, a delete, an ISO mount or eject, a password change) answers `POST` only,
+any other method gets `405`.
 They show nothing beyond the fields above: the guest's config also holds the
 Cloud-Init password, SSH keys, hook scripts, extra arguments, the description and the
 network lines, and none of that leaves PegaProx. Device passthrough and bind mounts of a
@@ -170,6 +175,8 @@ the form loads is listed anyway; the create refuses it until it can be read.)
 - It has a Cloud-Init drive, and a boot disk with a `size=` in its config.
 - It brings no Cloud-Init user data of its own (`cicustom` with `user=`): PVE would use it
   in place of the login the customer asked for. Vendor, network and meta snippets are fine.
+  These two are asked of the clone's own config again after the clone: a clone without a
+  Cloud-Init drive, or with such user data, is deleted again.
 - Its sockets alone fit `max_cores`, and its boot disk plus its other disks fit
   `max_disk_gb`. A template with data disks gets the boot disk only up to what they leave.
 - **It is yours.** No VM ACL row names it, it lies in no tenant's VMID range
@@ -240,10 +247,16 @@ Every portal VM create leaves an audit line: `portal.vm_created` when it worked,
 `portal.vm_create_failed` with the reason when not. Both also show in the task bar of the
 cluster, a failed one as failed.
 
-- A VM whose configuration, resize or ACL grant fails is deleted again.
+- A VM whose configuration, resize or ACL grant fails is deleted again. If that delete fails
+  too, the VM stays on the node without an owner: the customer is told to contact you, and
+  the `portal.vm_create_failed` line names its VMID and says that removing it failed. Look
+  at the VM there and remove it yourself.
 - A clone that fails is left to Proxmox VE, which removes a failed clone itself. If
   PegaProx stopped waiting for it (after 30 minutes) it may still finish; the audit line
-  names the VMID to look at.
+  names the VMID to look at. Until that is settled the tenant quota counts the size asked
+  for on that VMID: while Proxmox VE lists the VMID below that size, what is missing counts,
+  and the count ends once the VM shows at its size, once no guest has that VMID any more,
+  or after 6 hours.
 
 ### What the form refuses
 

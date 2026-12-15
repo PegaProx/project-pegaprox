@@ -16,6 +16,9 @@ services:
     ports:
       - "5000:5000"   # web UI + API + consoles (VNC, shell, terminal)
       # NS Nov 2026 - 5001/5002 only answer consoles for setups that still send them there
+      # NS Dec 2026 - a reverse proxy on this host that still sends consoles to 5001/5002
+      # (older nginx configs do) needs these two lines back before the container is made
+      # again from this file, or the single upstream of examples/nginx.conf instead
       # - "5001:5001"
       # - "5002:5002"
       # NS Nov 2026 - http://host:5000 is redirected to https://host:5000 with nothing set.
