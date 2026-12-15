@@ -20,7 +20,7 @@ from test_ha_ui import (  # noqa: F401  (browser and open_app are fixtures)
 
 EM_DASH = chr(0x2014)
 KEYS = ('vmAclGroups', 'vmAclGroupAdd', 'vmAclGroupRemove', 'vmAclGroupsHint', 'vmAclRowGroups',
-        'vmAclSaveFailed', 'directoryGroupExample')
+        'vmAclSaveFailed', 'vmAclDeleteFailed', 'directoryGroupExample')
 ACLS = [{'vmid': 100, 'users': ['ann'], 'groups': ['Team-Web', 'CN=Ops,OU=Groups,DC=corp'],
          'permissions': [], 'inherit_role': True},
         {'vmid': 101, 'users': ['ann'], 'groups': [], 'permissions': ['vm.view'], 'inherit_role': False}]
@@ -90,13 +90,13 @@ def test_the_new_classes_are_in_the_static_tailwind_build(editor):
 def test_the_bundle_was_rebuilt():
     bundle = _read('web', 'index.html')
     for needle in ('data-vm-acl-groups', 'data-vm-acl-group', 'data-vm-acl-row-groups', "t('vmAclGroupsHint')",
-                   'vm-acl-group-input'):
+                   'vm-acl-group-input', 'data-vm-acl-group-list', "t('vmAclDeleteFailed')"):
         assert needle in bundle, needle
 
 
 # -- runtime -----------------------------------------------------------------------------------
 
-def _open(open_app, layout, put=(200, {'success': True})):
+def _open(open_app, layout, put=(200, {'success': True}), acls=None, delete=(200, {'success': True, 'deleted': True})):
     users = [{'username': 'ann', 'display_name': 'Ann', 'role': 'user'},
              {'username': 'bob', 'display_name': 'Bob', 'role': 'viewer'}]
     perms = [{'permission': p, 'description': p} for p in ('vm.view', 'vm.start', 'vm.console')]
@@ -105,9 +105,10 @@ def _open(open_app, layout, put=(200, {'success': True})):
     app = open_app(role='standalone', layout=layout, clusters=[dict(CLUSTER)], extra={
         ('GET', '/api/users'): (200, users),
         ('GET', '/api/permissions'): (200, perms),
-        ('GET', '/api/clusters/c1/vm-acls'): (200, ACLS),
+        ('GET', '/api/clusters/c1/vm-acls'): (200, ACLS if acls is None else acls),
         ('GET', '/api/clusters/c1/vms'): (200, vms),
         PUT_100: put, PUT_101: put,
+        ('DELETE', '/api/clusters/c1/vm-acls/100'): delete,
     })
     page = app.page
     app.open_settings()
@@ -208,4 +209,112 @@ def test_runtime_the_dialog_speaks_german(open_app):
     assert 'Verzeichnisgruppen aus LDAP oder OIDC' in groups.inner_text()
     assert page.locator('#vm-acl-group-input').get_attribute('placeholder') == 'z. B. Entwickler'
     assert groups.get_by_role('button', name='Gruppe Team-Web entfernen').count() == 1
+    assert not app.errors, app.errors
+
+
+# -- what the review of the first version found (MK Dec 2026) ----------------------------------
+
+def test_runtime_a_vm_picked_under_add_opens_with_the_row_it_has(open_app):
+    """Add VM Permission lists every VM, the ones with a row as well. Picking one opened a blank
+    row, and its save took the VM from the row's accounts and groups."""
+    app, page = _open(open_app, 'corporate-redesigned')
+    page.get_by_role('button', name='Add VM Permission').first.click()
+    page.locator('[data-vm-acl-groups]').wait_for(timeout=3000)
+    assert _chips(page) == []
+    page.locator('[data-vm-acl-dialog] select').select_option('100')
+    assert _chips(page) == ['Team-Web', 'CN=Ops,OU=Groups,DC=corp']
+    assert page.locator('label', has_text='Ann').locator('input[type=checkbox]').is_checked()
+    page.get_by_role('button', name='Save', exact=True).last.click()
+    assert _wait_for_toast(page, 'VM permissions saved')
+    assert app.server.bodies['/api/clusters/c1/vm-acls/100'][-1] == {
+        'users': ['ann'], 'groups': ['Team-Web', 'CN=Ops,OU=Groups,DC=corp'], 'permissions': [],
+        'inherit_role': True}
+    assert not app.errors, app.errors
+
+
+def test_runtime_an_edit_right_after_a_save_opens_the_saved_row(open_app):
+    """The list was reloaded after a save, and an Edit before that reload came back opened the
+    row as it was: its save took the groups just added away again."""
+    app, page = _open(open_app, 'corporate-redesigned')
+    _edit(page, 'web-1')
+    page.get_by_role('button', name='Remove group CN=Ops,OU=Groups,DC=corp').click()
+    page.locator('#vm-acl-group-input').fill('db-admins')
+    held = []
+    page.route('**/api/clusters/c1/vm-acls', lambda route: held.append(route))
+    page.get_by_role('button', name='Save', exact=True).last.click()
+    assert _wait_for_toast(page, 'VM permissions saved')
+    assert held, 'the reload after the save is on its way'
+    _edit(page, 'web-1')
+    assert _chips(page) == ['Team-Web', 'db-admins']
+    assert '2 groups' in page.locator('[data-vm-acl-row-groups="100"]').inner_text()
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_refused_delete_says_why_and_keeps_the_row(open_app):
+    app, page = _open(open_app, 'corporate-redesigned', delete=(403, {'error': REFUSED}))
+    page.on('dialog', lambda d: d.accept())
+    row = page.locator('div.flex.items-center.justify-between', has_text='web-1').last
+    row.get_by_role('button', name='Delete').click()
+    assert _wait_for_toast(page, REFUSED)
+    assert ('DELETE', '/api/clusters/c1/vm-acls/100') in app.server.calls
+    assert not any('VM permissions removed' in t for t in _toasts(page))
+    assert page.locator('[data-vm-acl-row-groups="100"]').count() == 1
+    assert not app.errors, app.errors
+
+
+def test_runtime_fifty_long_groups_keep_save_in_the_window(open_app):
+    """A row may name 50 groups, and a DN runs long: the names wrapped without end and pushed
+    Save and Cancel out of the window."""
+    names = [f'CN=Department-{i:02d}-with-a-long-group-name,OU=Departments,OU=Groups,DC=corp,DC=example,DC=com'
+             for i in range(50)]
+    acls = [dict(ACLS[0], groups=names), ACLS[1]]
+    app, page = _open(open_app, 'corporate-redesigned', acls=acls)
+    _edit(page, 'web-1')
+    assert len(_chips(page)) == 50
+    height = page.evaluate('() => window.innerHeight')
+    for name in ('Save', 'Cancel'):
+        box = page.get_by_role('button', name=name, exact=True).last.bounding_box()
+        assert box and 0 <= box['y'] and box['y'] + box['height'] <= height, (name, box, height)
+    chip_list = page.locator('[data-vm-acl-group-list]')
+    assert chip_list.evaluate('el => el.scrollHeight > el.clientHeight')
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_group_name_with_dollar_signs_is_named_as_it_is(open_app):
+    """The remove button's label put the name in with String.replace, which reads $& in it."""
+    app, page = _open(open_app, 'corporate-redesigned')
+    _edit(page, 'web-1')
+    box = page.locator('#vm-acl-group-input')
+    box.fill('Ops$&')
+    box.press('Enter')
+    button = page.locator('[data-vm-acl-group="Ops$&"] button')
+    assert button.get_attribute('aria-label') == 'Remove group Ops$&'
+    assert button.get_attribute('title') == 'Remove group Ops$&'
+    assert not app.errors, app.errors
+
+
+_CONTRAST = """el => {
+    const rgba = c => (c.match(/[\\d.]+/g) || []).map(Number);
+    const lum = ([r, g, b]) => {
+        const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    let n = el, bg = null;
+    while (n && !bg) {
+        const c = rgba(getComputedStyle(n).backgroundColor);
+        if (c.length >= 3 && (c.length < 4 || c[3] > 0)) bg = c;
+        n = n.parentElement;
+    }
+    const a = lum(rgba(getComputedStyle(el).color)), b = lum(bg || [0, 0, 0]);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}"""
+
+
+@pytest.mark.parametrize('layout', ['corporate-redesigned', 'modern'])
+def test_runtime_the_group_hint_reads_at_the_contrast_text_needs(open_app, layout):
+    """WCAG asks 4.5:1 of small text; the hint under the field had less."""
+    app, page = _open(open_app, layout)
+    _edit(page, 'web-1')
+    ratio = page.locator('[data-vm-acl-groups-hint]').evaluate(_CONTRAST)
+    assert ratio >= 4.5, ratio
     assert not app.errors, app.errors

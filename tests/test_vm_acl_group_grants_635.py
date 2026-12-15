@@ -621,3 +621,237 @@ def test_the_portal_lists_the_guests_granted_by_name_when_the_groups_do_not_read
     body = r.get_json()
     assert [v['vmid'] for v in body['vms']] == [101]
     assert (body['partial'], body['partial_code']) == (True, 'GROUPS_UNREAD')
+
+
+# --- the review of the first version ----------------------------------------------------------
+# MK Dec 2026 - what the review of the first version found, each red without its fix.
+
+def _unread_groups(monkeypatch, calls=None):
+    """The account rows do not read: every read of the directory groups raises."""
+    def unread(*a, **kw):
+        if calls is not None:
+            calls.append(a[0] if a else None)
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(rbac.get_db(), 'directory_group_keys', unread)
+
+
+def test_a_tenant_admins_save_does_not_write_over_a_group_put_on_the_row_meanwhile(acme, seed, db, monkeypatch):
+    """dora's save was weighed against the row without a group. A global admin's group landing
+    before her write was written over (her `groups: []` cleared it); the write goes through
+    only while the row is the one she was weighed against."""
+    seed.vm_acl(CID, 102, users=['ann'])
+    rbac.invalidate_vm_acls_cache()
+    real = rbac.user_can_access_vm
+    landed = []
+
+    def meanwhile(u, cid, vmid, permission='vm.view', vm_type=None):
+        if permission == 'vm.config' and not landed:
+            landed.append(1)
+            db.save_vm_acl(CID, '102', {'users': ['ann'], 'groups': ['Team-Web'], 'inherit_role': True,
+                                        'permissions': []})
+            rbac.invalidate_vm_acls_cache()
+        return real(u, cid, vmid, permission, vm_type)
+    monkeypatch.setattr(rbac, 'user_can_access_vm', meanwhile)
+
+    r = acme.put(f'{ACL}/102', json={'users': ['ann'], 'groups': [], 'inherit_role': True, 'permissions': []})
+
+    assert landed and r.status_code == 409, r.data
+    assert r.get_json()['code'] == 'ACL_CHANGED'
+    assert db.get_all_vm_acls()[CID]['102']['groups'] == ['Team-Web']
+
+
+def test_a_tenant_admins_delete_does_not_take_a_group_put_on_the_row_meanwhile(acme, seed, db, monkeypatch):
+    import pegaprox.api.users as users_api
+    seed.vm_acl(CID, 102, users=['ann'])
+    rbac.invalidate_vm_acls_cache()
+    real = users_api._authz_object_write
+
+    def meanwhile(*a, **kw):
+        out = real(*a, **kw)
+        db.save_vm_acl(CID, '102', {'users': ['ann'], 'groups': ['Team-Web'], 'inherit_role': True,
+                                    'permissions': []})
+        rbac.invalidate_vm_acls_cache()
+        return out
+    monkeypatch.setattr(users_api, '_authz_object_write', meanwhile)
+
+    r = acme.delete(f'{ACL}/102')
+
+    assert r.status_code == 409, r.data
+    assert db.get_all_vm_acls()[CID]['102']['groups'] == ['Team-Web']
+
+
+def test_a_save_writes_its_own_row_and_no_other(api, seed, lab, db):
+    """The route wrote the whole cached table back: a row changed in the database after the
+    cache was filled came back as the cache had it."""
+    seed.vm_acl(CID, 101, users=['ann'], groups=['Team-Web'])
+    rbac.invalidate_vm_acls_cache()
+    assert rbac.get_vm_acls()[CID]['101']['groups'] == ['Team-Web']
+    # revoked by a write the cache has not seen yet
+    db.save_vm_acl(CID, '101', {'users': ['ann'], 'groups': [], 'inherit_role': True, 'permissions': []})
+
+    _grant(api, seed, vmid=100, users=['ann'], groups=())
+
+    assert db.get_all_vm_acls()[CID]['101']['groups'] == []
+
+
+def test_the_vm_access_list_shows_a_tenant_admin_the_guests_of_their_tenant_only(acme, api, seed, db):
+    """alma is acme's and in Team-Web; a row on globex's cluster names the group. dora (acme's
+    admin) was shown that row with globex's cluster, guest and rights."""
+    seed.user('alma', role='user', tenant_id='acme', directory_groups=[DN])
+    seed.vm_acl(CID, 100, users=[], groups=['Team-Web'])
+    seed.vm_acl('c_home', 200, users=[], groups=['Team-Web'])
+    seed.vm_acl('c_home', 201, users=['alma'])
+    rbac.invalidate_vm_acls_cache()
+
+    r = acme.get('/api/users/alma/vm-access')
+    assert r.status_code == 200, r.data
+    assert [(e['cluster_id'], e['vmid']) for e in r.get_json()] == [(CID, 100)]
+    every = _admin(api, seed).get('/api/users/alma/vm-access').get_json()
+    assert sorted((e['cluster_id'], e['vmid']) for e in every) == [('c_home', 200), ('c_home', 201), (CID, 100)]
+
+
+def test_the_audit_log_shows_a_member_the_guests_they_may_view(api, seed, lab):
+    """The row of VM 100 grants its group vm.start alone: its members do not see the guest,
+    and its audit entries (who, from where) were theirs to read all the same."""
+    from pegaprox.utils.audit import log_audit
+    _grant(api, seed, vmid=100, inherit_role=False, permissions=['vm.start'])
+    _grant(api, seed, vmid=101)
+    jdoe = api.as_user(seed.user('jdoe', role='grp_base', directory_groups=[DN]))
+    log_audit('op', 'vm.start', 'Started VM 100', cluster=CID)
+    log_audit('op', 'vm.start', 'Started VM 101', cluster=CID)
+
+    r = jdoe.get(f'/api/clusters/{CID}/audit')
+    assert r.status_code == 200, r.data
+    details = ' | '.join(e.get('details', '') for e in r.get_json())
+    assert 'VM 101' in details
+    assert 'VM 100' not in details
+
+
+def test_a_denied_view_hides_the_audit_of_a_group_guest(api, seed, lab):
+    from pegaprox.utils.audit import log_audit
+    _grant(api, seed, vmid=101)
+    jdoe = api.as_user(seed.user('jdoe', role='grp_base', denied=['vm.view'], directory_groups=[DN]))
+    log_audit('op', 'vm.start', 'Started VM 101', cluster=CID)
+    details = ' | '.join(e.get('details', '') for e in jdoe.get(f'/api/clusters/{CID}/audit').get_json())
+    assert 'VM 101' not in details
+
+
+def test_a_vmware_group_row_holds_a_denial_and_the_role_of_a_token(db, seed):
+    """A row naming the group inherits, so it carries vmware.vm.manage. A token minted as a
+    viewer, or an account with vmware.vm.power denied, got it from the row all the same; a
+    migration's "remove the source" asks vmware.vm.manage."""
+    seed.vm_acl('vmware:vw1', 'vm-42', users=[], groups=['Team-Web'])
+    rbac.invalidate_vm_acls_cache()
+    u = seed.user('jdoe', role='grp_base', directory_groups=[DN])
+    token = dict(u, effective_role='viewer')
+    held = seed.user('jane', role='grp_base', denied=['vmware.vm.power'], directory_groups=[DN])
+
+    assert rbac.user_can_access_vmware_vm(u, 'vw1', 'vm-42', 'vmware.vm.manage') is True
+    assert rbac.user_can_access_vmware_vm(token, 'vw1', 'vm-42', 'vmware.vm.view') is True
+    assert rbac.user_can_access_vmware_vm(token, 'vw1', 'vm-42', 'vmware.vm.manage') is False
+    assert rbac.user_can_access_vmware_vm(held, 'vw1', 'vm-42', 'vmware.vm.power') is False
+    assert rbac.user_can_access_vmware_vm(held, 'vw1', 'vm-42', 'vmware.vm.view') is True
+
+
+def test_the_grants_by_name_hold_when_the_groups_do_not_read(db, seed, monkeypatch):
+    """A row naming the account (and a group as well) needs no group to answer. The backup
+    gate, the VM list and the ESXi gate read the groups first and said no to it."""
+    seed.vm_acl(CID, 100, users=['jdoe'], groups=['Team-Db'])
+    seed.vm_acl(CID, 101, users=[], groups=['Team-Web'])
+    seed.vm_acl('vmware:vw1', 'vm-1', users=['jdoe'])
+    seed.vm_acl('vmware:vw1', 'vm-2', users=[], groups=['Team-Web'])
+    rbac.invalidate_vm_acls_cache()
+    u = seed.user('jdoe', role='user', directory_groups=[DN])
+    _unread_groups(monkeypatch)
+
+    assert rbac.vm_grant_carries(u, CID, 100, 'vm.backup') is True
+    assert rbac.vm_grant_carries(u, CID, 101, 'vm.backup') is False
+    assert rbac.get_user_vms(u, CID) == [100]
+    assert rbac.user_can_access_vmware_vm(u, 'vw1', 'vm-1', 'vmware.vm.view') is True
+    # a group's row decides no, and the account is confined to the rows naming it
+    assert rbac.user_can_access_vmware_vm(u, 'vw1', 'vm-2', 'vmware.vm.view') is False
+    assert rbac.user_can_access_vmware_vm(u, 'vw1', 'vm-3', 'vmware.vm.view') is False
+
+
+def test_the_groups_list_never_reads_as_no_restriction_when_unread(db, seed, monkeypatch):
+    seed.vm_acl(CID, 101, users=[], groups=['Team-Web'])
+    rbac.invalidate_vm_acls_cache()
+    u = seed.user('jdoe', role='user', directory_groups=[DN])
+    _unread_groups(monkeypatch)
+    assert rbac.get_user_vms(u, CID) == []
+
+
+def test_a_failed_read_of_the_groups_is_tried_once_per_request(api, seed, db, monkeypatch):
+    for vmid in (100, 101, 102):
+        seed.vm_acl(CID, vmid, users=[], groups=['Team-Web'])
+    rbac.invalidate_vm_acls_cache()
+    u = seed.user('jdoe', role='user', directory_groups=[DN])
+    calls = []
+    _unread_groups(monkeypatch, calls)
+
+    with api.app.test_request_context('/'):
+        assert [rbac.vm_grant_carries(u, CID, v, 'vm.backup') for v in (100, 101, 102)] == [False] * 3
+        with pytest.raises(Exception):
+            rbac.acl_group_keys('jdoe')
+    assert len(calls) == 1
+    # the next request reads again
+    with api.app.test_request_context('/'):
+        assert rbac.vm_grant_carries(u, CID, 100, 'vm.backup') is False
+    assert len(calls) == 2
+
+
+def test_an_open_console_ends_when_the_directory_drops_the_group(api, seed, acme, db):
+    """The socket is one request for as long as it is open, and its first check kept the
+    groups the account had. The check every 30 s read them from that memo, so the member the
+    directory dropped kept the console of the group's VM."""
+    from pegaprox.api.vms import _RecheckedConsole, _console_authz
+    _grant(api, seed)
+    seed.user('gail', role='user', tenant_id='globex', directory_groups=[DN])
+    refused = []
+
+    class _Socket:
+        def receive(self, timeout=None):
+            return None
+
+    with api.app.test_request_context('/'):
+        console = _RecheckedConsole(_Socket(), {'user': 'gail'},
+                                    lambda u: _console_authz(u, CID, 100), refused.append)
+        assert console._still_allowed() is True
+        # her next sign-in brought another group
+        seed.user('gail', role='user', tenant_id='globex', directory_groups=[OTHER_DN])
+        assert console._still_allowed() is False
+
+
+def test_a_vmware_list_looks_through_the_rows_of_its_server_once(seed, monkeypatch):
+    """The ESXi inventory frame asked the gate guest by guest, and each call looked through
+    every row of the server twice: quadratic in its guests."""
+    import pegaprox.utils.realtime as rt
+    seed.user('jdoe', role='user', directory_groups=[DN])
+    rows = _CountedRows({f'vm-{i}': {'users': [f'u{i}'], 'groups': [], 'permissions': [],
+                                     'inherit_role': True} for i in range(2000)})
+    rows['vm-7'] = {'users': [], 'groups': ['Team-Web'], 'permissions': [], 'inherit_role': True}
+    snap = rbac._AclSnapshot({'vmware:vw1': rows})
+    rows.looks = 0
+    monkeypatch.setattr(rbac, 'get_vm_acls', lambda: snap)
+    data = {'vmware_id': 'vw1', 'vms': [{'vm': f'vm-{i}', 'name': f'g{i}'} for i in range(300)]}
+
+    frame = rt._filtered_vmware_vms_frame(data, 'jdoe', time.time())
+
+    assert [v['vm'] for v in json.loads(frame)['data']['vms']] == ['vm-7']
+    assert rows.looks == 1
+
+
+def test_a_group_list_over_the_cap_is_refused_at_the_first_name_over_it():
+    from pegaprox.api.users import _acl_group_names, _ACL_GROUPS_PER_ROW
+
+    class _Read(list):
+        read = 0
+
+        def __iter__(self):
+            for name in super().__iter__():
+                self.read += 1
+                yield name
+    names = _Read(f'g{i}' for i in range(10000))
+    groups, err = _acl_group_names(names)
+    assert groups is None and 'At most' in err
+    assert names.read == _ACL_GROUPS_PER_ROW + 1

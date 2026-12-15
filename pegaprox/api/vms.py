@@ -12574,6 +12574,11 @@ class _RecheckedConsole:
         self._due = time.monotonic() + CONSOLE_REAUTHZ_INTERVAL
         username = (self._auth or {}).get('user')
         try:
+            # MK Dec 2026 - the socket is one request for as long as it is open: what its last
+            # check kept of the account's groups and pool grants is read again, or a member the
+            # directory dropped kept the console of its group's VM (#635)
+            from pegaprox.utils.rbac import forget_request_authz_memos
+            forget_request_authz_memos()
             user = resolve_authz_user(self._auth)
             ok, why = self._decide(user) if user else (None, 'account not readable')
         except Exception as e:

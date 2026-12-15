@@ -12,7 +12,7 @@ from flask import Blueprint, jsonify, request
 from pegaprox.constants import *
 from pegaprox.globals import *
 from pegaprox.models.permissions import *
-from pegaprox.core.db import get_db, current_ui_layout
+from pegaprox.core.db import get_db, current_ui_layout, VmAclChanged
 from pegaprox.utils.sanitization import sanitize_username, sanitize_log_message as _sl
 
 from pegaprox.utils.auth import (
@@ -33,7 +33,7 @@ from pegaprox.utils.rbac import (
     load_vm_acls, save_vm_acls, get_vm_acls, invalidate_vm_acls_cache,
     user_can_access_vm, get_user_vms,
     get_pool_membership_cache, invalidate_pool_cache, get_vm_pool_cached,
-    DEFAULT_TENANT_ID, ROLE_TEMPLATES, acts_as_admin, store_unavailable,
+    DEFAULT_TENANT_ID, ROLE_TEMPLATES, acts_as_admin,
 )
 from pegaprox.api.helpers import load_server_settings, save_server_settings, get_login_settings, check_cluster_access, safe_error, caller_acts_as_admin, find_user_key, unambiguous_account, ui_lock, ui_lock_holds, UI_LOCKED
 
@@ -199,8 +199,9 @@ def _acl_group_names(value):
             continue
         seen.add(name.lower())
         out.append(name)
-    if len(out) > _ACL_GROUPS_PER_ROW:
-        return None, f'At most {_ACL_GROUPS_PER_ROW} groups per VM - grant a pool to more'
+        # MK Dec 2026 - refused at the first name over the cap, not after reading them all
+        if len(out) > _ACL_GROUPS_PER_ROW:
+            return None, f'At most {_ACL_GROUPS_PER_ROW} groups per VM - grant a pool to more'
     return out, None
 
 
@@ -2382,7 +2383,10 @@ def set_vm_acl(cluster_id, vmid):
     and permissions. Without a `groups` key the row keeps the groups it has.
 
     A group, and a change to a row that names one, needs a global admin: a group carries no
-    tenant. The same holds for a row that names an account of another tenant or '*'."""
+    tenant. The same holds for a row that names an account of another tenant or '*'.
+
+    The row is written only while it is the one these checks read: 409 with code ACL_CHANGED,
+    and nothing written, when another write changed it meanwhile."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     
@@ -2406,13 +2410,16 @@ def set_vm_acl(cluster_id, vmid):
             return jsonify({'error': f'Invalid permission: {p}'}), 400
 
     # MK Dec 2026 - the row as it stands: a change to it revokes what it grants now,
-    # which is weighed below as the grant is (#635)
-    _acls_now = get_vm_acls()
-    if store_unavailable(_acls_now):
+    # which is weighed below as the grant is. Read from the database, and the write further
+    # down goes through only while the row still stands so (#635)
+    try:
+        _stored = get_db().get_vm_acl(cluster_id, vmid)
+    except Exception as e:
+        logging.error(f"[VM-ACL] the row of {cluster_id}/{vmid} did not read: {e}")
         return jsonify({'error': 'The VM ACLs could not be read - try again',
                         'code': 'ACL_READ_FAILED'}), 503
-    _existing = (_acls_now.get(cluster_id, {}) or {}).get(str(vmid), {}) or {}
-    _had_groups = list(_existing.get('groups') or []) if isinstance(_existing, dict) else []
+    _existing = _stored or {}
+    _had_groups = list(_existing.get('groups') or [])
     if 'groups' in data:
         groups, _gerr = _acl_group_names(data.get('groups'))
         if _gerr:
@@ -2428,7 +2435,7 @@ def set_vm_acl(cluster_id, vmid):
     _effective = list(ACL_INHERITED_VM_PERMISSIONS) if inherit_role else list(permissions)
     # MK Dec 2026 - the members the row has now count as well: replacing the row takes the
     # VM from them, the way the delete route already weighs them (#635)
-    _had_users = list(_existing.get('users') or []) if isinstance(_existing, dict) else []
+    _had_users = list(_existing.get('users') or [])
     _err = _authz_object_write(cluster_id,
                                subjects=list(dict.fromkeys(list(users) + _had_users)),
                                groups=list(dict.fromkeys(groups + _had_groups)),
@@ -2442,24 +2449,26 @@ def set_vm_acl(cluster_id, vmid):
     if not _ucav(_caller, cluster_id, vmid, 'vm.config'):
         return jsonify({'error': 'Access denied to this VM'}), 403
 
-    acls = get_vm_acls()
-    if cluster_id not in acls:
-        acls[cluster_id] = {}
-    
-    acls[cluster_id][str(vmid)] = {
-        'users': users,
-        'groups': groups,
-        'permissions': permissions,
-        'inherit_role': inherit_role,
-        'modified': datetime.now().isoformat(),
-        'modified_by': request.session['user']
-    }
-    
-    _saved = save_vm_acls(acls)
-    invalidate_vm_acls_cache()
-    if not _saved:
+    # MK Dec 2026 - this row and no other, and only while it is the one weighed above. The
+    # whole cached table was written back here, so a row another admin had just changed came
+    # back as it was (#635)
+    try:
+        get_db().save_vm_acl_if(cluster_id, str(vmid), _stored, {
+            'users': users,
+            'groups': groups,
+            'permissions': permissions,
+            'inherit_role': inherit_role,
+        })
+    except VmAclChanged:
+        invalidate_vm_acls_cache()
+        return jsonify({'error': 'The permissions of this VM changed meanwhile - reload them and '
+                                 'try again', 'code': 'ACL_CHANGED'}), 409
+    except Exception as e:
+        logging.error(f"Failed to save the VM ACL of {cluster_id}/{vmid}: {e}")
+        invalidate_vm_acls_cache()
         return jsonify({'error': 'Could not save the VM ACL - check the server logs',
                         'code': 'ACL_WRITE_FAILED'}), 500
+    invalidate_vm_acls_cache()
     
     cluster_name = cluster_managers[cluster_id].config.name if cluster_id in cluster_managers else cluster_id
     _gnote = f", groups: {', '.join(groups)}" if groups else ''
@@ -2475,17 +2484,20 @@ def set_vm_acl(cluster_id, vmid):
 @require_auth(perms=['admin.users'])
 def delete_vm_acl(cluster_id, vmid):
     """Remove VM-specific ACL (use default permissions). The audit line names the accounts and
-    groups the row granted the VM to. A row naming a group needs a global admin."""
+    groups the row granted the VM to. A row naming a group needs a global admin. 409 with code
+    ACL_CHANGED, and nothing removed, when the row changed after it was checked."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     # sec (Sep 2026): same gap as the pool-permission delete - the row's own members were
     # never weighed, so a tenant-scoped admin could drop an ACL granting access to another
     # tenant's user. Read the row first and hand its members to the gate.
-    _acls_now = get_vm_acls()
-    if store_unavailable(_acls_now):
+    try:
+        _stored = get_db().get_vm_acl(cluster_id, vmid)
+    except Exception as e:
+        logging.error(f"[VM-ACL] the row of {cluster_id}/{vmid} did not read: {e}")
         return jsonify({'error': 'The VM ACLs could not be read - try again',
                         'code': 'ACL_READ_FAILED'}), 503
-    _existing = (_acls_now.get(cluster_id, {}) or {}).get(str(vmid), {}) or {}
+    _existing = _stored or {}
     # and its groups: dropping a group's row revokes across every tenant its members are in
     _err = _authz_object_write(cluster_id, subjects=list(_existing.get('users') or []),
                                groups=list(_existing.get('groups') or []))
@@ -2496,7 +2508,14 @@ def delete_vm_acl(cluster_id, vmid):
     # Now we delete directly from DB
     try:
         db = get_db()
-        deleted = db.delete_vm_acl(cluster_id, vmid)
+        # MK Dec 2026 - only while the row is the one weighed above: a group put on it
+        # meanwhile is no tenant admin's to take away (#635)
+        try:
+            deleted = db.delete_vm_acl_if(cluster_id, vmid, _stored)
+        except VmAclChanged:
+            invalidate_vm_acls_cache()
+            return jsonify({'error': 'The permissions of this VM changed meanwhile - reload them '
+                                     'and try again', 'code': 'ACL_CHANGED'}), 409
         
         if deleted:
             invalidate_vm_acls_cache()

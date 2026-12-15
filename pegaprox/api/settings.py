@@ -4574,7 +4574,9 @@ def get_audit_log_api():
 @bp.route('/api/clusters/<cluster_id>/audit', methods=['GET'])
 @require_auth(perms=['cluster.view'])
 def get_cluster_audit_log_api(cluster_id):
-    """Get audit log entries for a specific cluster, optionally filtered by vmid"""
+    """Get audit log entries for a specific cluster, optionally filtered by vmid. A caller
+    confined to some guests of the cluster (by VM rows, their groups' rows or pool grants)
+    gets the entries of the guests they may view."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     
@@ -4699,6 +4701,12 @@ def get_cluster_audit_log_api(cluster_id):
         for _v, _a in _rows.items():
             if acl_names_user(_a, _au.get('username', ''), _gk) and str(_v).lstrip('-').isdigit():
                 _acc.add(int(_v))
+        # MK Dec 2026 - a guest whose entries they may read is one they may view: a row naming
+        # them (or now their whole group) for vm.start alone, a denied vm.view or a token
+        # without it showed who did what on that guest from where (#635)
+        from pegaprox.utils.rbac import user_vm_access
+        _may_view = user_vm_access(_au, cluster_id, 'vm.view')
+        _acc = {_v for _v in _acc if _may_view(_v)}
 
         def _mentions_accessible(_d):
             for _vid in _acc:

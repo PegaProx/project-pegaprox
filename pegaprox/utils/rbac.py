@@ -1360,6 +1360,32 @@ def _group_names(groups) -> tuple:
     return tuple(sorted(g for g in (groups or ()) if isinstance(g, str)))
 
 
+# the memos one request keeps of what it read for the authorization of its calls
+_REQUEST_AUTHZ_MEMOS = ('_acl_group_keys_memo', '_acl_group_scope_memo', '_acl_scoped_memo',
+                        '_pool_perms_memo')
+
+
+def forget_request_authz_memos():
+    """Drop what this request has kept of group memberships, ACL scopes and pool grants.
+
+    MK Dec 2026 - for a request that lives on and asks again: an open console is one request
+    for hours and checks the account every 30 s. Its first check kept the groups the account
+    had then, so a member the directory dropped kept the console of the group's VM, and a
+    pool grant revoked kept it as well. Every other request asks once and ends. (#635)"""
+    for name in _REQUEST_AUTHZ_MEMOS:
+        memo = _request_memo(name)
+        if memo:
+            memo.clear()
+
+
+class _GroupsUnread:
+    """A memo entry: the groups of the account did not read in this request."""
+    __slots__ = ('error',)
+
+    def __init__(self, error):
+        self.error = error
+
+
 def acl_group_keys(username: str, groups=None) -> frozenset:
     """The spellings a group named on a VM-ACL row is matched against for `username`: the
     groups its last sign-in stored (plus `groups`, the ones an in-flight account carries),
@@ -1367,14 +1393,25 @@ def acl_group_keys(username: str, groups=None) -> frozenset:
 
     MK Dec 2026 - one indexed read of the account row, memoised for the request like
     _pool_perms_for, so a loop over the ACL rows of a cluster asks it once. Raises when the
-    row cannot be read: whoever asks knows whether that has to mean "no grant" or "confined". (#635)"""
+    row cannot be read: whoever asks knows whether that has to mean "no grant" or "confined".
+    A failed read is kept for the request as well: a list asked it again per guest, and every
+    gate of the request gives the same answer that way. The next request reads again. (#635)"""
     if not username:
         return frozenset()
     key = (username, _group_names(groups))
     memo = _request_memo('_acl_group_keys_memo')
     if memo is not None and key in memo:
-        return memo[key]
-    keys = frozenset(get_db().directory_group_keys(username, list(key[1])))
+        hit = memo[key]
+        if isinstance(hit, _GroupsUnread):
+            raise LookupError(f"the directory groups of '{username}' did not read in this "
+                              f"request: {hit.error}")
+        return hit
+    try:
+        keys = frozenset(get_db().directory_group_keys(username, list(key[1])))
+    except Exception as e:
+        if memo is not None:
+            memo[key] = _GroupsUnread(e)
+        raise
     if memo is not None:
         memo[key] = keys
     return keys
@@ -2226,13 +2263,16 @@ def vm_grant_carries(user: dict, cluster_id: str, vmid: int, permission: str, vm
     if acls_unavailable(acls):
         return False
     row = (acls.get(cluster_id) or {}).get(str(vmid))
-    try:
-        named = bool(row) and acl_grants_user(row, username,
-                                              acl_group_keys_for([row], username, user.get('groups')))
-    except Exception as e:
-        # the row may name them through a group and then decides alone: no answer is no
-        logging.error(f"[VM-ACL] directory groups of '{username}' unread on {cluster_id}/{vmid}: {e}")
-        return False
+    # MK Dec 2026 - the row naming the account or '*' first: that answer needs no group, and
+    # a failed read of the groups took it away as well (#635)
+    named = bool(row) and acl_grants_user(row, username, frozenset())
+    if not named and acl_row_groups(row):
+        try:
+            named = _row_names_a_group_of(row, username, acl_group_keys(username, user.get('groups')))
+        except Exception as e:
+            # the row may name them through a group and then decides alone: no answer is no
+            logging.error(f"[VM-ACL] directory groups of '{username}' unread on {cluster_id}/{vmid}: {e}")
+            return False
     if named:
         if row.get('inherit_role', True):
             return permission in ACL_INHERITED_VM_PERMISSIONS
@@ -2386,8 +2426,12 @@ def get_user_vms(user: dict, cluster_id: str) -> list:
     try:
         gkeys = acl_group_keys_for(cluster_acls.values(), username, user.get('groups'))
     except Exception as e:
-        logging.error(f"[VM-ACL] directory groups of '{username}' unread - no VMs listed on {cluster_id}: {e}")
-        return []
+        # MK Dec 2026 - the rows naming the account or '*' need no group and stay; never None
+        # ("no restriction") on a read that failed (#635)
+        logging.error(f"[VM-ACL] directory groups of '{username}' unread - only the VMs granted "
+                      f"by name listed on {cluster_id}: {e}")
+        return [int(vmid) for vmid, acl in cluster_acls.items()
+                if acl_grants_user(acl, username, frozenset())]
     allowed_vms = []
     for vmid, acl in cluster_acls.items():
         if acl_grants_user(acl, username, gkeys):
@@ -2401,6 +2445,11 @@ def get_user_vms(user: dict, cluster_id: str) -> list:
 # Similar to Proxmox VM ACLs but for VMware VMs
 # Security fix: Prevent unauthorized VM operations
 # =============================================================================
+
+# what a VMware ACL row that inherits hands out
+ACL_INHERITED_VMWARE_PERMISSIONS = ('vmware.vm.view', 'vmware.vm.power', 'vmware.vm.manage',
+                                    'vmware.vm.snapshot', 'vmware.vm.migrate', 'vmware.vm.console')
+
 
 def user_can_access_vmware_vm(user: dict, vmware_id: str, vm_id: str, permission: str = 'vmware.vm.view') -> bool:
     """Check if user can access a specific VMware VM
@@ -2423,19 +2472,45 @@ def user_can_access_vmware_vm(user: dict, vmware_id: str, vm_id: str, permission
     
     Returns:
         bool: True if user has access, False otherwise
+
+    MK Dec 2026 - the decision lives in vmware_vm_access, which a list asks once for all of
+    its guests; one guest is the same question asked for one. (#635)
     """
+    return vmware_vm_access(user, vmware_id, permission)(vm_id)
+
+
+def vmware_vm_access(user: dict, vmware_id: str, permission: str = 'vmware.vm.view'):
+    """user_can_access_vmware_vm for many guests of one VMware server: returns allowed(vm_id).
+    What does not depend on the guest (the tenant gate, the rows naming the account, its
+    groups, its role) is worked out once here.
+
+    MK Dec 2026 - the lists asked user_can_access_vmware_vm guest by guest, and each call
+    looked through every row of the server for the ones naming the account (twice since a row
+    may name a group): quadratic in the guests of a server. A denial on the account and the
+    role of an API token hold as they do on a cluster: a row naming the account's group
+    handed vmware.vm.manage to a token minted for migrating only, and the migration's
+    "remove the source" asks exactly that. (#635)"""
+    def no(vm_id):
+        return False
+    if not user:
+        return no
+    # the ceiling depends on the token's role alone, as in user_vm_access
+    if not _within_token_role(user, permission):
+        return no
     # NS Aug 2026 (Aikido pentest) — effective_role (token-scoped) wins over the stored role,
     # exactly like the Proxmox twin user_can_access_vm above; otherwise an admin-owned but
     # viewer-scoped API token gets the full-admin VMware VM bypass here.
     if acts_as_admin(user):
-        return True
+        return lambda vm_id: True
+    if denied_outright(user, permission):
+        return no
 
     username = user.get('username', '')
     acls = get_vm_acls()
     if acls_unavailable(acls):
         logging.error(f"[VM-ACL] ACL store unavailable - denying {permission} for "
-                      f"'{username}' on vmware:{vmware_id}/{vm_id}")
-        return False
+                      f"'{username}' on the guests of vmware:{vmware_id}")
+        return no
 
     # Gate on the VMware server's tenant reach BEFORE anything else. NS Jul 2026 (CodeAnt BOLA)
     # added this for the no-ACL fallback only: the general role permission previously granted ANY
@@ -2461,50 +2536,65 @@ def user_can_access_vmware_vm(user: dict, vmware_id: str, vm_id: str, permission
     except Exception as _e:
         logging.error(f"[VMWARE-ACL] tenant gate could not run for {vmware_id}, denying "
                       f"{permission} for '{username}': {_e}")
-        return False
+        return no
     if _linked and _uc is not None and not any(c in _uc for c in _linked):
         logging.debug(f"[VMWARE-ACL] {username} cannot reach any linked cluster of "
                       f"{vmware_id} - deny {permission}")
-        return False
+        return no
 
     # VMware ACLs are stored under vmware_id as the cluster key
-    vmware_acls = acls.get(f'vmware:{vmware_id}', {})
-    vm_acl = vmware_acls.get(str(vm_id), {})
-    # MK Dec 2026 - a row naming a group of the account grants and confines here as on a
-    # cluster; groups that cannot be read are no answer, and no answer is no (#635)
-    try:
-        gkeys = acl_group_keys_for(vmware_acls.values(), username, user.get('groups'))
-    except Exception as e:
-        logging.error(f"[VMWARE-ACL] directory groups of '{username}' unread, denying "
-                      f"{permission} on vmware:{vmware_id}/{vm_id}: {e}")
-        return False
-    
-    if vm_acl:
-        # one definition of what a row grants, wildcard included (acl_grants_user)
-        if acl_grants_user(vm_acl, username, gkeys):
-            if vm_acl.get('inherit_role', True):
-                # inherit_role=True: FULL VM access
-                vmware_permissions = ['vmware.vm.view', 'vmware.vm.power', 'vmware.vm.manage', 
-                                     'vmware.vm.snapshot', 'vmware.vm.migrate', 'vmware.vm.console']
-                return permission in vmware_permissions
-            else:
-                # inherit_role=False: use ONLY the VM-specific permissions
-                vm_perms = vm_acl.get('permissions', [])
-                return permission in vm_perms
-    
+    key = f'vmware:{vmware_id}'
+    vmware_acls = acls.get(key) or {}
+    # a row naming a group of the account grants and confines here as on a cluster. Groups
+    # that cannot be read: a row naming a group decides its guest as no, and the account
+    # counts as confined to the rows naming it (as user_vm_access has it)
+    gkeys, groups_unread = _acl_group_scope(acls, key, user)
+    # a guest whose own row names the account (or '*', or one of its groups) is decided by
+    # that row and nothing else
+    by_row = {}
     # MK Aug 2026 (sec-report, symplasson) — mirror the Proxmox user_can_access_vm scope-wins
     # guard: a user EXPLICITLY scoped to specific VMware VMs via a vmware:<id> ACL must stay
     # confined to those VMs, not inherit every VM on the server once their tenant reaches a
     # linked cluster. Without this the tenant gate above only stops cross-tenant reach, never
     # per-VM scope, so a scoped user could substitute a foreign vm_id (power/config/delete/…).
-    scoped_ids = [str(v) for v, a in vmware_acls.items()
-                  if username in (a.get('users') or []) or _row_names_a_group_of(a, username, gkeys)]
-    if scoped_ids and str(vm_id) not in scoped_ids:
-        logging.debug(f"[VMWARE-ACL] {username} is VMware-ACL-scoped on {vmware_id}; VM {vm_id} not in {scoped_ids} → deny {permission}")
-        return False
-
+    scoped_ids = set()
+    unreadable = False
+    for v, vm_acl in vmware_acls.items():
+        if not isinstance(vm_acl, dict):
+            # only the legacy JSON fallback hands one over: a store that did not load
+            unreadable = True
+            continue
+        if not vm_acl:
+            continue
+        if acl_grants_user(vm_acl, username, gkeys):
+            if vm_acl.get('inherit_role', True):
+                # inherit_role=True: FULL VM access
+                by_row[str(v)] = permission in ACL_INHERITED_VMWARE_PERMISSIONS
+            else:
+                # inherit_role=False: use ONLY the VM-specific permissions
+                by_row[str(v)] = permission in (vm_acl.get('permissions') or [])
+        elif groups_unread and acl_row_groups(vm_acl):
+            by_row[str(v)] = False
+        if acl_names_user(vm_acl, username, gkeys):
+            scoped_ids.add(str(v))
+    if unreadable:
+        logging.error(f"[VMWARE-ACL] an ACL row of {vmware_id} is unreadable - denying {permission} "
+                      f"for '{username}' on every guest its own row does not grant")
+        return lambda vm_id: by_row.get(str(vm_id)) is True
+    confined = bool(scoped_ids) or groups_unread
     # No VM-specific ACL - use general permissions (now tenant-gated + scope-confined)
-    return has_permission(user, permission)
+    role_grants = has_permission(user, permission)
+
+    def allowed(vm_id):
+        decided = by_row.get(str(vm_id))
+        if decided is not None:
+            return decided
+        if confined and str(vm_id) not in scoped_ids:
+            logging.debug(f"[VMWARE-ACL] {username} is VMware-ACL-scoped on {vmware_id}; VM {vm_id} "
+                          f"not among its {len(scoped_ids)} → deny {permission}")
+            return False
+        return role_grants
+    return allowed
 
 
 # =============================================================================

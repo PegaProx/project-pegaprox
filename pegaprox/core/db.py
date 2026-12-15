@@ -214,6 +214,23 @@ def _acl_row_groups(value):
     return [g.strip() for g in value if isinstance(g, str) and g.strip()]
 
 
+def _vm_acl_of(row) -> dict:
+    """A vm_acls row as the ACL code reads it: users, permissions, inherit_role, groups."""
+    keys = row.keys()
+    return {
+        'users': json.loads(row['users'] or '[]'),
+        'permissions': json.loads(row['permissions'] or '[]'),
+        # default True for legacy rows (pre-column) to preserve behaviour
+        'inherit_role': bool(row['inherit_role']) if 'inherit_role' in keys else True,
+        # the directory groups the row grants to as well
+        'groups': _acl_row_groups(row['member_groups'] if 'member_groups' in keys else '[]'),
+    }
+
+
+class VmAclChanged(Exception):
+    """The VM ACL row is no longer the one the write was authorized against. MK Dec 2026 (#635)"""
+
+
 # auth_source values whose rows carry directory groups. The groups come from the LDAP
 # result or the IdP's claims at sign-in and from nowhere else, so a local account never
 # has any - whatever the column holds, and whatever a restored backup put there.
@@ -7100,16 +7117,55 @@ class PegaProxDB:
             cluster_id = row['cluster_id']
             if cluster_id not in acls:
                 acls[cluster_id] = {}
-            acls[cluster_id][row['vmid']] = {
-                'users': json.loads(row['users'] or '[]'),
-                'permissions': json.loads(row['permissions'] or '[]'),
-                # default True for legacy rows (pre-column) to preserve behaviour
-                'inherit_role': bool(row['inherit_role']) if 'inherit_role' in row.keys() else True,
-                # the directory groups the row grants to as well
-                'groups': _acl_row_groups(row['member_groups'] if 'member_groups' in row.keys() else '[]'),
-            }
+            acls[cluster_id][row['vmid']] = _vm_acl_of(row)
         
         return acls
+
+    def get_vm_acl(self, cluster_id: str, vmid) -> Optional[dict]:
+        """The stored ACL row of one VM as get_all_vm_acls gives it, None when it has none.
+        Raises when it cannot read. MK Dec 2026 (#635)"""
+        row = self.conn.execute('SELECT * FROM vm_acls WHERE cluster_id = ? AND vmid = ?',
+                                (cluster_id, str(vmid))).fetchone()
+        return _vm_acl_of(row) if row else None
+
+    def _vm_acl_write_txn(self, cluster_id: str, vmid, expected, work):
+        """work(cursor) in one write transaction, run only while the VM's row is still
+        `expected` (None: no row); VmAclChanged, with nothing written, when it is not.
+
+        MK Dec 2026 - the ACL routes authorize a write against the row as it stands, and a
+        change landing between that read and the write went unseen: a tenant admin's save
+        wrote over a group a global admin had just put on the row, a delete took it away. The
+        read and the write are one transaction now, taken up front by BEGIN IMMEDIATE, and
+        nothing in here yields. (#635)"""
+        conn = self.conn
+        began = not conn.in_transaction
+        if began:
+            conn.execute('BEGIN IMMEDIATE')
+        try:
+            row = conn.execute('SELECT * FROM vm_acls WHERE cluster_id = ? AND vmid = ?',
+                               (cluster_id, str(vmid))).fetchone()
+            now = _vm_acl_of(row) if row else None
+            if now != (dict(expected) if expected is not None else None):
+                raise VmAclChanged(f'the ACL row of {cluster_id}/{vmid} changed')
+            out = work(conn.cursor())
+            conn.commit()
+        except Exception:
+            if began:
+                conn.rollback()
+            raise
+        return out
+
+    def save_vm_acl_if(self, cluster_id: str, vmid, expected, data: dict):
+        """save_vm_acl, while the stored row of the VM is still `expected`."""
+        self._vm_acl_write_txn(cluster_id, vmid, expected,
+                               lambda cur: self._write_vm_acl(cur, cluster_id, str(vmid), data))
+
+    def delete_vm_acl_if(self, cluster_id: str, vmid, expected) -> bool:
+        """delete_vm_acl, while the stored row of the VM is still `expected`."""
+        def _work(cur):
+            cur.execute('DELETE FROM vm_acls WHERE cluster_id = ? AND vmid = ?', (cluster_id, str(vmid)))
+            return cur.rowcount > 0
+        return self._vm_acl_write_txn(cluster_id, vmid, expected, _work)
     
     def save_vm_acl(self, cluster_id: str, vmid: str, data: dict):
         """Save VM ACL, with the groups the row names.
@@ -7118,7 +7174,11 @@ class PegaProxDB:
         legacy file) keeps the groups stored for that VM: INSERT OR REPLACE cleared them, so a
         merge restore of an older backup took the VM from every group it was granted to. A new
         row without the key names none, and a writer that means "no group" says groups=[]. (#635)"""
-        cursor = self.conn.cursor()
+        self._write_vm_acl(self.conn.cursor(), cluster_id, vmid, data)
+        self.conn.commit()
+
+    @staticmethod
+    def _write_vm_acl(cursor, cluster_id: str, vmid: str, data: dict):
         cursor.execute('''
             INSERT INTO vm_acls (cluster_id, vmid, users, permissions, inherit_role, member_groups)
             VALUES (?, ?, ?, ?, ?, ?)
@@ -7136,7 +7196,6 @@ class PegaProxDB:
             json.dumps(_acl_row_groups(data.get('groups'))),
             1 if 'groups' in data else 0,
         ))
-        self.conn.commit()
     
     def save_all_vm_acls(self, acls: dict):
         """Save all VM ACLs"""
