@@ -80,6 +80,9 @@ class MaintenanceTask:
         self.left_to_ha = []
         # MK Dec 2026 - how a node of an OCFS2 domain left it for this maintenance (core/ocfs2_maint.py)
         self.ocfs2 = None
+        # MK Dec 2026 (#1216) - how many guests move at once in this evacuation, 1 as they
+        # always did; said by the route and held to its bounds by the manager
+        self.evacuation_parallel = 1
 
     def to_dict(self):
         return {

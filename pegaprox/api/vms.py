@@ -104,7 +104,7 @@ from pegaprox.api.helpers import node_shell_address, node_shell_refusal
 from pegaprox.api.helpers import xapi_permission_missing, upstream_failure, tenant_quota_gate, guest_size, quota_hold_alive
 from pegaprox.api.helpers import UPSTREAM_AUTH, UPSTREAM_AUTH_STATUSES, pve_refusal
 from pegaprox.api.helpers import pve_read_failed, pve_unreachable, _checkbox
-from pegaprox.api.helpers import evacuation_options, evacuation_options_said, guest_storage_totals
+from pegaprox.api.helpers import evacuation_options, evacuation_options_said, evacuation_at_once, guest_storage_totals
 from pegaprox.api.helpers import (sees_whole_maintenance, maintenance_without_guests,
                                   node_map_for_caller, caller_guest_nodes, require_guest_node,
                                   _request_caller)
@@ -3615,8 +3615,14 @@ def set_maintenance_mode(cluster_id, node_name):
         # node: its templates move with it, and the negative affinity rules over its guests
         # are off until it leaves maintenance. Both off unless asked for, Proxmox only.
         migrate_templates, relax_anti_affinity = evacuation_options(mgr, data)
+        # MK Dec 2026 (#1216) - how many guests move off the node at once, 1 as they always did
+        try:
+            evacuation_parallel = evacuation_at_once(mgr, data)
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
         if skip_evacuation:
             migrate_templates = relax_anti_affinity = False
+            evacuation_parallel = 1
         # MK Dec 2026 - a node of an OCFS2 domain goes only while the domain can spare it; a
         # domain below three nodes takes the node name typed as the admin's word. The domain
         # stays held for the node from the gate until the manager has it in maintenance, so a
@@ -3638,14 +3644,17 @@ def set_maintenance_mode(cluster_id, node_name):
                                               allow_local_disks=getattr(mgr.config, 'balance_local_disks', False),
                                               **_maintenance_extras(mgr, migrate_templates=migrate_templates,
                                                                     relax_anti_affinity=relax_anti_affinity,
-                                                                    who=usr))
+                                                                    who=usr,
+                                                                    **({'evacuation_parallel': evacuation_parallel}
+                                                                       if evacuation_parallel > 1 else {})))
 
         if skip_evacuation:
             log_audit(usr, 'node.maintenance_entered', f"Node {node_name} entered maintenance mode (skip_evacuation=True)", cluster=mgr.config.name)
             broadcast_action('maintenance_enter', 'node', node_name, {'status': 'completed', 'skip_evacuation': True}, cluster_id, usr)
         else:
             log_audit(usr, 'node.maintenance_entered', f"Node {node_name} entered maintenance mode"
-                      + evacuation_options_said(migrate_templates, relax_anti_affinity), cluster=mgr.config.name)
+                      + evacuation_options_said(migrate_templates, relax_anti_affinity, evacuation_parallel),
+                      cluster=mgr.config.name)
             broadcast_action('maintenance_enter', 'node', node_name, {'status': 'evacuating'}, cluster_id, usr)
 
         return jsonify({

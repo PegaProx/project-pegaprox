@@ -1626,11 +1626,26 @@ def evacuation_options(mgr, data):
             is_pve and data.get('relax_anti_affinity') is True)
 
 
-def evacuation_options_said(migrate_templates, relax_anti_affinity):
-    """': what the options change' for an audit line, '' with both off."""
+def evacuation_options_said(migrate_templates, relax_anti_affinity, evacuation_parallel=1):
+    """': what the options change' for an audit line, '' with all of them as they usually are."""
     said = [o for o, on in (('templates move with the evacuation', migrate_templates),
-                            ('negative affinity rules give way until it ends', relax_anti_affinity)) if on]
+                            ('negative affinity rules give way until it ends', relax_anti_affinity),
+                            (f'{evacuation_parallel} guests of a node move at once', evacuation_parallel > 1)) if on]
     return f": {'; '.join(said)}" if said else ''
+
+
+def evacuation_at_once(mgr, data):
+    """MK Dec 2026 (#1216) - how many guests of a node move at once in its evacuation, from a
+    request body: a whole number from 1 to the bound of the bulk migration, and 1 unless one
+    more than that is asked for. 1 on XCP-ng, whose one command moves the guests itself.
+    ValueError for anything that is no such number. A schedule has no field for it."""
+    from pegaprox.core import bulk_migrate
+    value = (data or {}).get('evacuation_parallel')
+    if value is None:
+        return 1
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= bulk_migrate.PARALLEL_MAX:
+        raise ValueError(f'evacuation_parallel must be a whole number from 1 to {bulk_migrate.PARALLEL_MAX}')
+    return value if getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox' else 1
 
 
 def rolling_log(mgr, msg):
@@ -1655,6 +1670,11 @@ def rolling_options_intro(mgr):
         rolling_log(mgr, "Negative affinity: guests that must run apart may share a node until the run ends. "
                          "Proxmox HA rules are switched off before the first evacuation and back on at the end; "
                          "PegaProx's own rules are enforced again by the balancer after the run")
+    # MK Dec 2026 (#1216) - said when more than one guest moves at once, with what that means
+    if (state.get('evacuation_parallel') or 1) > 1:
+        rolling_log(mgr, f"Evacuation: {state['evacuation_parallel']} guests of a node move at once. The target of "
+                         "each is picked one guest at a time, and a move that is under way is not seen by the "
+                         "next pick")
 
 
 def rolling_node_templates(mgr, vms_here):
