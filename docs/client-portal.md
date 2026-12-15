@@ -2,7 +2,8 @@
 
 The Client Portal plugin gives the customers of a hoster a page of their own at `/portal`.
 A customer signs in there and sees only the guests granted to them, by a VM ACL row or a
-resource pool. Admins who open it are sent to the dashboard.
+resource pool, to their account or to a directory group they are in. Admins who open it are
+sent to the dashboard.
 
 What customers may do is set in the plugin's `config.json`: in PegaProx under
 **Settings > Plugins** with the *Edit config.json* button of Client Portal, or as the file
@@ -32,9 +33,10 @@ account reaches `/portal` and nothing else. The account needs:
 
 - `plugins.view`, because every call of the portal goes through the plugin API. The built-in
   Viewer and User roles have it.
-- Its guests: a VM ACL row or a resource pool grant that names them, carrying `vm.view` (a
-  row that inherits the account's role has it with Viewer and User) and the rights for what
-  the portal offers there:
+- Its guests: a VM ACL row or a resource pool grant that names them, or a directory group
+  they are in (see [Grant a guest to a directory group](#grant-a-guest-to-a-directory-group)),
+  carrying `vm.view` (a row that inherits the account's role has it with Viewer and User) and
+  the rights for what the portal offers there:
 
 | In the portal | Offered by | Right on the guest |
 |---|---|---|
@@ -51,6 +53,60 @@ account reaches `/portal` and nothing else. The account needs:
 - To create containers or VMs: `vm.clone` in the account's role. The built-in User role has
   it, Viewer does not: a customer with the Viewer role uses the guests they are given and
   creates none. The cluster and quota rules of the two sections below apply as well.
+
+## Grant a guest to a directory group
+
+Where many people share guests, grant them to a group of your directory (LDAP or OIDC)
+instead of account by account. In **Settings > Permissions > VM Permissions**, the row of
+a VM names accounts and, under *Groups with access*, groups: type the name, press Enter or
+**Add group**, and save. **Pool Permissions** does the same for every guest of a resource
+pool, with a group as the subject.
+
+- **Every member gets the guest** with what the row grants: the fixed set of a row that
+  inherits (start, stop, reboot, console, snapshots, config, backup and more), or the row's
+  own permissions. In the portal and in the main interface alike, as an account named on
+  the row does.
+- **Who is a member** is what the account's last sign-in brought from the directory, stored
+  with the account. Someone taken out of the group loses the guest at their next sign-in,
+  and every session they have open from then on. A local account is in no group.
+- **How a name matches**: case does not count. A bare name (`Team-Web`) matches a group DN
+  whose first part is that name (`CN=Team-Web,OU=Groups,DC=corp,DC=local`) and a group path
+  that ends in it (`/Org/Team-Web`, as Keycloak sends it), so two groups of that name in
+  different OUs both match. A full DN matches only that DN. Each name goes in once, at most
+  50 per VM.
+- **A group's row confines its members** as a row naming the account does: on that cluster
+  they reach the guests their rows and pool grants name, and not the others their role
+  would show them.
+- **What the account carries still holds**: a permission denied to the account is denied on
+  the guest too, an API token stays inside its own role, and a Portal Only account gets the
+  guest and nothing beyond its grants.
+- **Only an administrator who is not limited to a tenant** grants a VM to a group, and only
+  they change or delete a row that names one: a group carries no tenant, and its members
+  may sit in several. A member from another tenant reaches the granted guest on that
+  cluster and nothing else there.
+- With `allow_destroy` on, every member with `vm.stop` on the guest may delete it, as with
+  a pool grant. Give the row its own permissions without `vm.stop` where the guest is shared.
+
+Through the API, the row's `groups` go with `PUT /api/clusters/<cluster>/vm-acls/<vmid>`
+next to `users`; a write without `groups` keeps the ones the row has, an empty list removes
+them. `GET /api/users/<name>/vm-access` says for each guest whether it came by the account
+(`via: user`), by a group (`via: group`, with the row's groups that matched) or by `*`.
+The audit log names the groups of a row that is saved, and the accounts and groups of a row
+that is removed.
+
+A config backup made before groups existed has rows without `groups`. Restored in merge
+mode, such a row keeps the groups the VM has here; in overwrite mode the table is emptied
+first, so the rows come back without groups.
+
+When the groups of an account cannot be read (its row in the PegaProx database did not
+read), the rows that name a group grant it nothing and confine it on their cluster, as an
+answer the server does not have is no. The portal then still lists the guests granted to
+the account by name or by a pool, and its list answer carries `"partial": true` with
+`"partial_code": "GROUPS_UNREAD"`, so the list is not taken for all the customer has.
+
+A standby of a PegaProx high availability group refuses the sign-in of a directory user
+whose directory dropped a group that its copy of the account still holds and that a VM row
+or a pool grant names: that copy would keep granting what the group no longer gives.
 
 ## What the customer sees
 
@@ -92,7 +148,8 @@ account reaches `/portal` and nothing else. The account needs:
 - **Delete** (`allow_destroy`) removes the guest with its disks and snapshots. Backups made
   of it stay where they are.
 
-Details and graphs need `vm.view` on the guest, through its VM ACL row or a pool grant.
+Details and graphs need `vm.view` on the guest, through its VM ACL row or a pool grant
+(to the account or to one of its groups).
 Everything that changes a guest or the account (a create, a power action, a snapshot
 rollback or delete, a delete, an ISO mount or eject, a password change) answers `POST` only,
 any other method gets `405`.
