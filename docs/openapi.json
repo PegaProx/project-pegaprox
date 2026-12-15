@@ -48649,7 +48649,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Persist a user-defined cloud-init template. Body shape mirrors the built-in catalog entries: name, image_url required; the rest gets sane defaults if omitted.",
+        "summary": "Persist a user-defined cloud-init template. Body shape mirrors the built-in catalog entries: name, image_url required; the rest gets sane defaults if omitted. sha256: the checksum a download is held against.",
         "requestBody": {
           "required": false,
           "content": {
@@ -48675,6 +48675,60 @@
       }
     },
     "/api/templates/custom/{tpl_id}": {
+      "put": {
+        "operationId": "templates_lib.update_custom_template_put",
+        "tags": [
+          "templates_lib"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Change a custom image: the whole object, as POST takes it (name, image_url, sha256, description, distro, version, default_user, cores, memory, disk_gb, tags). MK Dec 2026 (#1220)",
+        "description": "The id stays, so the blueprints that name the image keep it. A template a cluster built\nfrom it stays what it is: blueprint deploys there go on cloning it until it is deleted,\nthe next build takes the new URL. An image_url sent back as the catalog shows it (a\nlogin in it as ****) keeps the stored one. Only its creator or an admin changes it, and\na new image_url or sha256 of an image that blueprints of other accounts name only an\nadmin (403 code IMAGE_IN_USE with blueprints, their number); the audit entry names\nthose blueprints. Answers {template, url_changed, in_use: {blueprints, templates,\ntemplates_unread}}: templates counts those built from the image that the last guest\nlist of their cluster still has, templates_unread those on clusters not read yet.",
+        "parameters": [
+          {
+            "name": "tpl_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.create"
+        ]
+      },
       "delete": {
         "operationId": "templates_lib.delete_custom_template_delete",
         "tags": [
@@ -48965,7 +49019,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Save a blueprint: source_kind (library, or template: an existing PVE template picked per cluster at the deploy), os (linux/windows; a library image is linux), template_id (a library image, '' for a template source), cores, memory (MB), disk_gb (0 keeps the image's size), cpu, nics [{bridge, vlan, model, firewall}] (1 to 4; for a template source 0 to 4, none keeps the template's own), ciuser, sshkeys, ip_mode (dhcp/static/none), nameserver, searchdomain, ciupgrade, tags, start. Windows keeps no ciuser, sshkeys or searchdomain, and ciupgrade stays on.",
+        "summary": "Save a blueprint: source_kind (library, or template: an existing PVE template picked per cluster at the deploy), os (linux/windows; a library image is linux), template_id (a library image, '' for a template source), cores, memory (MB), disk_gb (0 keeps the image's size), cpu, nics [{bridge, vlan, model, firewall}] (1 to 4; for a template source 0 to 4, none keeps the template's own), ciuser, sshkeys, ip_mode (dhcp/static/none), nameserver, searchdomain, ciupgrade, tags, start, ha_enabled, ha_max_restart and ha_max_relocate (0 to 10, 1 each by default), ha_group ('' or the name of an HA group), locked (what a deploy may not change: any of cores, memory, cpu, disk_gb, nics, ciuser, sshkeys, ip_mode, nameserver, searchdomain, ciupgrade, tags, ha). Windows keeps no ciuser, sshkeys or searchdomain, and ciupgrade stays on.",
         "requestBody": {
           "required": false,
           "content": {
@@ -49161,7 +49215,8 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "One VM from a blueprint. Body: {cluster_id, node, storage, name, vmid?, ipconfig0? (only and required with ip_mode static), cipassword? (required for Windows), start?, template_vmid? (a template blueprint: required until one is remembered for the cluster)}. A library blueprint clones the library's template of the image on that node or shared storage, or builds one on the node first; a template blueprint clones the PVE template, remembered for the cluster when the caller may edit the blueprint. A clone from another node goes into shared storage only, as PVE has it. The NIC bridges have to be on the node or SDN VNets, a Windows deploy needs qemu-server 8.2.4 on it. 202 with the deployment to poll and warnings: [str] (also in its log).",
+        "summary": "One VM from a blueprint. Body: {cluster_id, node, storage, name, vmid?, ipconfig0? (only and required with ip_mode static), cipassword? (required for Windows), start?, template_vmid? (a template blueprint: required until one is remembered for the cluster)}. A library blueprint clones the library's template of the image on that node or shared storage, or builds one on the node first; a template blueprint clones the PVE template, remembered for the cluster when the caller may edit the blueprint. A clone from another node goes into shared storage only, as PVE has it. The NIC bridges have to be on the node or SDN VNets, a Windows deploy needs qemu-server 8.2.4 on it.",
+        "description": "For this one VM the body may change what the blueprint gives, in the keys a blueprint\nhas: cores, memory, cpu, disk_gb, nics, ciuser, sshkeys, ip_mode, nameserver,\nsearchdomain, ciupgrade, tags, ha_enabled, ha_max_restart, ha_max_relocate, ha_group. A\nkey left out keeps the blueprint's value; one the blueprint locks is a 400 when it\ndiffers. pool? puts the VM into that resource pool (pool.assign), access? {users,\npermissions, inherit_role} writes its VM ACL row (admin.users, and never more than the\ncaller may grant). start true needs vm.start and HA ha.config, as for a create (403 code\nMISSING_PERMISSION with required); start left out takes the blueprint's, and an account\nwithout vm.start gets the VM stopped with a warning. A blueprint that locks HA on is a 403\nnaming ha.config to an account without it.\n202 with the deployment to poll, warnings: [str] (also in its log), changed: [keys],\nstart, ha, access (booleans) and pool.",
         "parameters": [
           {
             "name": "bp_id",

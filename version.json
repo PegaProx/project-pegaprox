@@ -19,6 +19,7 @@
     "docker-compose.vip.yml",
     "docker-compose.yml",
     "docs/SECURITY.md",
+    "docs/blueprints.md",
     "docs/client-portal.md",
     "docs/clusters.md",
     "docs/esxi-windows-prep.md",
