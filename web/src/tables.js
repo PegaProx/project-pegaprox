@@ -1330,40 +1330,63 @@
         // LW Dec 2026 - which columns a guest list shows (#1225). The choice is the account's and lives on
         // the server (/api/user/list-columns), per list and per view: every guest, VMs only, containers
         // only. A view without a choice of its own shows what 'all' shows. The browser keeps a copy to
-        // draw the list before the server answers; once it answers, its choice wins. Where it holds none,
-        // the Resources list takes the agent and disk I/O pick it kept before (pegaprox-vmcols-<user>).
-        // A choice the server could not keep (a standby that does not forward) is marked _local and stays
-        // in this browser over what the server says, and the menu says so
+        // draw the list before the server answers; once it answers, its choice wins, except for a view
+        // changed here since the read began. Where the server holds no choice for all guests, the
+        // Resources list takes the agent and disk I/O pick it kept before (pegaprox-vmcols-<user>), until
+        // that view is set back to the defaults. A view the server could not keep (a standby that does
+        // not forward) is marked in _local and stays in this browser over what the server says, and the
+        // menu says so
+        const GUEST_LIST_VIEWS = ['all', 'qemu', 'lxc'];
+        // the saves of one list go out one after the other, in the order of the clicks: two at once could
+        // land the other way round, and the older choice would be the one kept
+        const LIST_COLS_SAVES = {};
         function useGuestListColumns(list, view, authFetch, username) {
             const cacheKey = `${LIST_COLS_CACHE}-${username || '_'}-${list}`;
-            const before = () => {
-                if (list !== 'resources') return {};
+            const legacyKey = `pegaprox-vmcols-${username || '_'}`;
+            const withLegacy = (lists) => {
+                if (list !== 'resources' || lists.all) return lists;
                 try {
-                    const old = JSON.parse(localStorage.getItem(`pegaprox-vmcols-${username || '_'}`) || 'null');
-                    if (Array.isArray(old) && old.length) return { all: { agent: old.includes('agent'), diskio: old.includes('diskio') } };
+                    const old = JSON.parse(localStorage.getItem(legacyKey) || 'null');
+                    if (Array.isArray(old) && old.length) return { ...lists, all: { agent: old.includes('agent'), diskio: old.includes('diskio') } };
                 } catch (e) {}
-                return {};
+                return lists;
             };
+            const localOf = (v) => (v && v._local && typeof v._local === 'object' && !Array.isArray(v._local)) ? v._local : {};
             const [saved, setSaved] = useState(() => {
                 try {
                     const v = JSON.parse(localStorage.getItem(cacheKey) || 'null');
                     if (v && typeof v === 'object' && !Array.isArray(v)) return v;
                 } catch (e) {}
-                return before();
+                return withLegacy({});
             });
             const store = (next) => {
                 try { localStorage.setItem(cacheKey, JSON.stringify(next)); } catch (e) {}
                 return next;
             };
+            // how many changes this list has seen here, and per view the number of its last one
+            const edits = useRef({ n: 0, at: {} });
             useEffect(() => {
                 if (!authFetch) return;
                 let gone = false;
+                const began = edits.current.n;
                 (async () => {
                     const res = await authFetch(`${API_URL}/user/list-columns`);
                     const body = res && res.ok ? await res.json().catch(() => null) : null;
                     if (gone || !body || !body.lists || typeof body.lists !== 'object') return;
                     const mine = body.lists[list];
-                    setSaved(prev => (prev && prev._local) ? prev : store(mine && typeof mine === 'object' ? mine : before()));
+                    const server = withLegacy(mine && typeof mine === 'object' && !Array.isArray(mine) ? mine : {});
+                    setSaved(prev => {
+                        const local = localOf(prev);
+                        const next = {};
+                        GUEST_LIST_VIEWS.forEach(v => {
+                            // changed here since the read began, or not kept on the server: this browser's
+                            const mineHere = local[v] || (edits.current.at[v] || 0) > began;
+                            const pick = mineHere ? prev[v] : server[v];
+                            if (pick && typeof pick === 'object') next[v] = pick;
+                        });
+                        if (Object.keys(local).length) next._local = local;
+                        return store(next);
+                    });
                 })();
                 return () => { gone = true; };
             }, [list, username]);
@@ -1374,33 +1397,44 @@
                 Object.keys(out).forEach(k => { if (typeof pick[k] === 'boolean') out[k] = pick[k]; });
                 return out;
             }, [list, view, saved]);
-            const send = async (body) => {
+            const change = (body, apply) => {
+                const v = view;
+                const n = ++edits.current.n;
+                edits.current.at[v] = n;
+                setSaved(prev => store(apply(prev)));
                 if (!authFetch) return;
-                const res = await authFetch(`${API_URL}/user/list-columns`, {
-                    method: 'PUT', quiet: true, headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ list, view, ...body }),
-                });
-                const kept = !!(res && res.ok);
-                setSaved(prev => {
-                    const next = { ...prev };
-                    if (kept) delete next._local; else next._local = true;
-                    return store(next);
-                });
+                const last = LIST_COLS_SAVES[cacheKey] || Promise.resolve();
+                LIST_COLS_SAVES[cacheKey] = last.then(async () => {
+                    const res = await authFetch(`${API_URL}/user/list-columns`, {
+                        method: 'PUT', quiet: true, headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ list, view: v, ...body }),
+                    });
+                    // a later change of the view says whether its choice is kept, not this one
+                    if (edits.current.at[v] !== n) return;
+                    const kept = !!(res && res.ok);
+                    setSaved(prev => {
+                        const local = { ...localOf(prev) };
+                        if (kept) delete local[v]; else local[v] = true;
+                        const next = { ...prev };
+                        if (Object.keys(local).length) next._local = local; else delete next._local;
+                        return store(next);
+                    });
+                }).catch(() => {});
             };
             const toggle = (id) => {
                 const next = { ...shown, [id]: !shown[id] };
-                setSaved(prev => store({ ...prev, [view]: next }));
-                send({ columns: next });
+                change({ columns: next }, prev => ({ ...prev, [view]: next }));
             };
             const reset = () => {
-                setSaved(prev => {
+                // back to the defaults for good: the pick of the old menu does not come back either
+                if (list === 'resources' && view === 'all') { try { localStorage.removeItem(legacyKey); } catch (e) {} }
+                change({ reset: true }, prev => {
                     const next = { ...prev };
                     delete next[view];
-                    return store(next);
+                    return next;
                 });
-                send({ reset: true });
             };
-            return { shown, toggle, reset, own: !!saved[view], local: !!saved._local };
+            return { shown, toggle, reset, own: !!saved[view], local: !!localOf(saved)[view] };
         }
 
         // the column picker of a guest list: what each column is, for the account's choice above
@@ -1418,7 +1452,7 @@
                 return () => { document.removeEventListener('mousedown', away); document.removeEventListener('keydown', esc); };
             }, [open]);
             const text = {
-                cluster: [t('cluster')], node: [t('node')], type: [t('type')], cpu: ['CPU'], mem: ['RAM'], disk: [t('disk')],
+                cluster: [t('cluster')], node: [t('node')], type: [t('type')], cpu: ['CPU'], mem: [t('ram')], disk: [t('disk')],
                 uptime: [t('uptime')], ip: [t('ipAddress')], tags: [t('tags')],
                 agent: [t('listColAgent'), t('listColAgentHint')], diskio: [t('listColDiskIo'), t('listColDiskIoHint')],
                 pool: [t('pool'), t('colPickPoolHint')], notes: [t('notes'), t('colPickNotesHint')],
@@ -1501,8 +1535,13 @@
                 const r = btn.current.getBoundingClientRect();
                 const width = Math.min(448, window.innerWidth - 16);
                 const left = Math.max(8, Math.min(r.left, window.innerWidth - 8 - width));
-                // below the cell, or above it where the window ends
-                setAt(window.innerHeight - r.bottom > 240 ? { left, width, top: r.bottom + 4 } : { left, width, bottom: window.innerHeight - r.top + 4 });
+                // below the cell where the panel fits there, else on the side with more room, and never
+                // taller than that room: in a short window it scrolls instead of leaving the screen
+                const tall = Math.min(320, Math.round(window.innerHeight * 0.6));
+                const below = window.innerHeight - r.bottom - 12, above = r.top - 12;
+                setAt(below >= tall || below >= above
+                    ? { left, width, top: r.bottom + 4, max: Math.max(40, Math.min(tall, below)) }
+                    : { left, width, bottom: window.innerHeight - r.top + 4, max: Math.max(40, Math.min(tall, above)) });
             };
             // the hidden copy sizes the column: as wide as the line up to 320 pixels where the row has room,
             // down to 6rem where it has not, so the notes give way before another column wraps. The line
@@ -1520,7 +1559,7 @@
                 {at && ReactDOM.createPortal(
                     <div ref={panel} data-notes-panel role="dialog" aria-label={t('notes')}
                         className="fixed z-50 bg-proxmox-card border border-proxmox-border rounded-lg shadow-xl p-3 text-xs text-gray-200 overflow-auto whitespace-pre-wrap break-words"
-                        style={{ left: at.left, width: at.width, top: at.top, bottom: at.bottom, maxHeight: 'min(320px, 60vh)' }}>
+                        style={{ left: at.left, width: at.width, top: at.top, bottom: at.bottom, maxHeight: at.max }}>
                         {text}
                         {cut && <div data-notes-cut className="mt-2 italic text-gray-500">{t('guestNotesCut')}</div>}
                     </div>,
@@ -1749,24 +1788,43 @@
                 const m = /^notes:\s*(.+)$/i.exec(search.trim());
                 return m ? m[1].trim().toLowerCase().slice(0, 200) : '';
             })();
+            // the clusters the list shows and how many guests: the search asks again when they change (the
+            // rows come after the field was typed in, a guest was added), not at every update of the figures
+            const notesScope = useMemo(() => {
+                const cids = [...new Set((resources || []).map(r => r._clusterId || clusterId))].filter(Boolean).sort();
+                if (!cids.length && clusterId) cids.push(clusterId);
+                return `${cids.join(',')}|${(resources || []).length}`;
+            }, [resources, clusterId]);
             const [notesHits, setNotesHits] = useState(null);
+            const [notesSearchTick, setNotesSearchTick] = useState(0);
             useEffect(() => {
-                if (!notesQuery || !authFetch) { setNotesHits(null); return; }
+                const cids = notesScope.split('|')[0].split(',').filter(Boolean);
+                // no cluster to ask yet: still searching, never "searched every guest"
+                if (!notesQuery || !authFetch || !cids.length) { setNotesHits(null); return; }
                 let gone = false;
                 const timer = setTimeout(async () => {
                     const ids = new Set();
-                    let pending = 0, failed = false;
-                    for (const cid of [...new Set((resources || []).map(r => r._clusterId || clusterId))]) {
+                    let pending = 0, cut = 0, unsupported = 0, failed = false;
+                    for (const cid of cids) {
                         const res = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/guest-notes?q=${encodeURIComponent(notesQuery)}`);
                         const body = res && res.ok ? await res.json().catch(() => null) : null;
+                        // an XCP-ng pool: its notes are not read, so not searched either
+                        if (body && body.supported === false) { unsupported++; continue; }
                         if (!body || !Array.isArray(body.matches)) { failed = true; continue; }
                         body.matches.forEach(v => ids.add(`${cid}:${v}`));
                         pending += Number(body.pending) || 0;
+                        cut += Number(body.cut) || 0;
                     }
-                    if (!gone) setNotesHits({ q: notesQuery, ids, pending, failed });
+                    if (!gone) setNotesHits({ q: notesQuery, ids, pending, cut, unsupported, none: unsupported === cids.length, failed });
                 }, 350);
                 return () => { gone = true; clearTimeout(timer); };
-            }, [notesQuery, clusterId]);
+            }, [notesQuery, notesScope, notesSearchTick]);
+            // a search that could not look at every guest asks again every minute: the index reads on
+            useEffect(() => {
+                if (!notesHits || notesHits.q !== notesQuery || !(notesHits.pending || notesHits.failed)) return;
+                const id = setInterval(() => { if (!document.hidden) setNotesSearchTick(n => n + 1); }, 60000);
+                return () => clearInterval(id);
+            }, [notesQuery, notesHits]);
 
             const filterLabels = {
                 all: t('all'),
@@ -2067,7 +2125,10 @@
             const showNotes = viewMode === 'table' && on('notes');
             const [notesOf, setNotesOf] = useState({});
             const [notesTick, setNotesTick] = useState(0);
-            const notesPage = showNotes ? paginatedResources.map(notesKey).join(',') : '';
+            // a guest as its notes go by: another guest on the same id (another name or kind) is asked anew
+            // and never shows what was read for the one before
+            const noteId = (r) => `${r._clusterId || clusterId}:${r.vmid}:${r.type}:${r.name || ''}`;
+            const notesPage = showNotes ? paginatedResources.map(noteId).join(',') : '';
             useEffect(() => {
                 if (!showNotes) return;
                 const id = setInterval(() => { if (!document.hidden) setNotesTick(n => n + 1); }, 60000);
@@ -2076,23 +2137,26 @@
             useEffect(() => {
                 if (!notesPage || !authFetch) return;
                 let gone = false;
+                const onPage = new Set(paginatedResources.map(noteId));
                 const byCluster = {};
                 paginatedResources.forEach(r => {
                     const cid = r._clusterId || clusterId;
-                    (byCluster[cid] = byCluster[cid] || []).push(r.vmid);
+                    (byCluster[cid] = byCluster[cid] || []).push(r);
                 });
-                Object.entries(byCluster).forEach(async ([cid, ids]) => {
-                    const res = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/guest-notes?vmids=${ids.join(',')}`);
+                Object.entries(byCluster).forEach(async ([cid, rows]) => {
+                    const res = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/guest-notes?vmids=${rows.map(r => r.vmid).join(',')}`);
                     const body = res && res.ok ? await res.json().catch(() => null) : null;
                     if (gone) return;
                     setNotesOf(prev => {
-                        const next = { ...prev };
-                        ids.forEach(v => {
-                            const k = `${cid}:${v}`;
-                            // a read that failed leaves what an earlier one brought
+                        // the guests of this page only: what earlier pages brought goes
+                        const next = {};
+                        Object.keys(prev).forEach(k => { if (onPage.has(k)) next[k] = prev[k]; });
+                        rows.forEach(r => {
+                            const k = noteId(r);
+                            // a read that failed leaves what an earlier one brought for this very guest
                             if (!body) { if (!next[k] || next[k].state !== 'ok') next[k] = { state: 'failed' }; }
                             else if (body.supported === false) next[k] = { state: 'unsupported' };
-                            else next[k] = (body.notes || {})[String(v)] || { state: 'pending' };
+                            else next[k] = (body.notes || {})[String(r.vmid)] || { state: 'pending' };
                         });
                         return next;
                     });
@@ -2343,8 +2407,11 @@
                         <div data-notes-search className={`text-xs text-gray-500 ${isCorporate ? 'px-2 py-1' : ''}`}>
                             {!notesHits || notesHits.q !== notesQuery ? t('guestNotesSearching')
                                 : notesHits.failed ? t('guestNotesFailed')
-                                : notesHits.pending ? fillText(t('guestNotesSearchPending'), { n: notesHits.pending })
-                                : t('guestNotesSearchAll')}
+                                : notesHits.none ? t('guestNotesUnsupported')
+                                : [notesHits.pending ? fillText(t('guestNotesSearchPending'), { n: notesHits.pending }) : '',
+                                    notesHits.cut ? fillText(t('guestNotesSearchCut'), { n: notesHits.cut }) : '',
+                                    notesHits.unsupported ? t('guestNotesUnsupported') : ''].filter(Boolean).join(' · ')
+                                    || t('guestNotesSearchAll')}
                         </div>
                     )}
 
@@ -2881,7 +2948,7 @@
                                                         <span className="text-sm text-gray-300 truncate block" style={{maxWidth:'min(140px, 12vw)'}} title={resource.pool || undefined}>{resource.pool || '-'}</span>
                                                     </td>
                                                 )}
-                                                {on('notes') && <td className="px-4 py-3" data-col="notes"><GuestNotesCell {...(notesOf[notesKey(resource)] || {})} /></td>}
+                                                {on('notes') && <td className="px-4 py-3" data-col="notes"><GuestNotesCell {...(notesOf[noteId(resource)] || {})} /></td>}
                                                 <td className="px-4 py-3">
                                                     <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium ${
                                                         resource.status === 'running'
