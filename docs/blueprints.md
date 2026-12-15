@@ -72,6 +72,8 @@ deploy is no way to find out which names exist. A template build and the clone c
 the job weighs the rule again right before it writes it: when the deploying account lost
 `admin.users` or a permission of the rule in the meantime, or an account it names was deleted, made
 again under the same name or moved to another tenant, the deploy fails at Access and writes no rule.
+The pool is weighed the same way: an account that lost `pool.assign`, or is gone, puts the VM into
+no pool, and the deploy fails at Access.
 
 The tenant quota counts a VM cloned from a library template that is already on the cluster with the
 disk that template has, which an edit of the image does not change.
