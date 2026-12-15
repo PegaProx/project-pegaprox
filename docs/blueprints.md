@@ -37,18 +37,22 @@ password. Three folded groups follow:
 
 - **Settings for this VM**: the blueprint's hardware, NICs, Cloud-Init and tags, filled in. A change
   goes into this one VM; the blueprint stays as it is. What the blueprint locks is shown and cannot
-  be changed.
+  be changed. A setting emptied here (keys, tags, DNS, the CPU type, the Cloud-Init user, the IP
+  mode set to none) is removed from the VM, so it does not keep what the template has there; a
+  setting the blueprint itself leaves empty keeps the template's, as before.
 - **High availability**: HA on or off with its limits and group. The HA groups of the cluster are
-  read when the group is opened.
-- **Access**: a resource pool the VM goes into when it is cloned (what the pool grants, LDAP and OIDC
-  groups included, reaches the VM), and accounts that get a permission rule on the new VM: full
-  control (the default of a VM rule), operate (view, console, start, stop, restart) or view (view and
-  console). The pools and accounts are read when the group is opened. The rule is written once the
-  VM is there; a deploy that fails before writes none.
+  read when the group is opened. An account without `ha.config` cannot switch HA on here; where the
+  blueprint has it on, switching it off is the way to deploy.
+- **Access**: a resource pool the VM goes into (what the pool grants, LDAP and OIDC groups included,
+  reaches the VM), and accounts that get a permission rule on the new VM: full control (the default
+  of a VM rule), operate (view, console, start, stop, restart) or view (view and console). The level
+  starts at the first one the account may hand out itself. The pools and accounts are read when the
+  group is opened. The pool and the rule are written once the VM is configured, so nobody gets a VM
+  the template's settings are still on; a deploy that fails before writes neither.
 
 The deploy runs on the server: the template (built first where needed), the full clone, the
-settings, the disk size, the accounts, HA, the start. With HA and a start, the HA stack starts the VM.
-Its progress shows in the dialog and under **Recent deploys**.
+settings, the disk size, the pool and the accounts, HA, the start. With HA and a start, the HA stack
+starts the VM. Its progress shows in the dialog and under **Recent deploys**.
 
 ### What a deploy asks of the account
 
@@ -61,6 +65,16 @@ A deploy asks what the routes that do each part on their own ask:
 | putting it into HA | `ha.config` |
 | putting it into a pool | `pool.assign` |
 | handing it to accounts | `admin.users`; never more than the account holds itself, and only to accounts of its own tenant unless it is a global admin |
+
+A name that is no account, and one of another tenant for an account below a global admin, get the
+same answer (400, `field: access`), and only an account that may hand out VMs at all is told: a
+deploy is no way to find out which names exist. A template build and the clone can take a while, so
+the job weighs the rule again right before it writes it: when the deploying account lost
+`admin.users` or a permission of the rule in the meantime, or an account it names was deleted, made
+again under the same name or moved to another tenant, the deploy fails at Access and writes no rule.
+
+The tenant quota counts a VM cloned from a library template that is already on the cluster with the
+disk that template has, which an edit of the image does not change.
 
 Without `vm.start` the dialog leaves the VM stopped. Over the API, a deploy that leaves `start` out
 takes the blueprint's choice; for an account without `vm.start` the VM then stays stopped, and the
@@ -93,8 +107,9 @@ was changed from the blueprint. **Empty VM instead** goes back to the wizard as 
   `ip_mode`, `nameserver`, `searchdomain`, `ciupgrade`, `tags`, `ha`) are part of the object.
 - `POST /api/blueprints/<id>/deploy` takes, next to where to, any of those setting keys for this VM
   (a key left out keeps the blueprint's value), `pool` and `access: {users, permissions,
-  inherit_role}` as the VM ACL route takes it. It answers 202 with `changed`, `start` (whether the job
-  starts the VM), `ha`, `access`, `pool` and `warnings`.
+  inherit_role}` as the VM ACL route takes it. A key sent empty removes that setting from the VM. It
+  answers 202 with `changed`, `start` (whether the job starts the VM), `ha`, `access`, `pool` and
+  `warnings`.
 
 ## Custom images of the library
 
@@ -103,20 +118,25 @@ image URL, SHA-256 checksum, default user, cores, memory, disk size, tags. Its i
 blueprints that name it keep working. Templates a cluster already built from the image stay what
 they are, and blueprint deploys there go on cloning them until they are deleted; the next build takes
 the new URL. With a checksum, a download that has another one is not imported. A login in the image
-URL is shown as `****`; sent back unchanged, the stored one stays. Only the one who added an image, or
-an admin, changes it (`PUT /api/templates/custom/<id>`). Adding, changing and deleting a custom image is
-in the audit log.
+URL is shown as `****`; sent back exactly as the catalog shows it now, the stored one stays. A changed
+URL that still has `****` for its login is refused (400, `code: IMAGE_URL_MASKED`): type the whole URL
+with its login. An image URL or checksum someone else saved after you read the image is not written
+over (409, `code: IMAGE_CHANGED`): open the image again. Only the one who added an image, or an admin,
+changes it (`PUT /api/templates/custom/<id>`). Adding, changing and deleting a custom image is in the
+audit log. A build that has started takes the image as it was when the deploy was asked for.
 
 The library is one catalog for every tenant, and a blueprint names its image by id: whatever the
 image URL serves is what the next template build on a cluster imports for every blueprint on it.
 So a new image URL or checksum of an image that blueprints of other accounts use is an admin's
-change. The one who added the image gets a 403 that says how many such blueprints there are, and
-the audit entry of the change lists the blueprints on the image by name. Name, description, sizes
+change, also when such a blueprint is saved while the change is on its way. The one who added the
+image gets a 403 (`code: IMAGE_IN_USE`) that says how many of those blueprints they can see; one of
+another tenant is not counted for them. The audit entry of the change lists the blueprints on the
+image by name. Name, description, sizes
 and tags stay theirs to change. A checksum pins the content: without one, the server at the URL
 decides what a build gets, so set one for an image others build on.
 
 The answer of a change counts what uses the image: `in_use.blueprints` (the blueprints you see),
-`in_use.templates` (templates built from it on clusters you reach that the last guest list of the
-cluster still has, each once however often it was rebuilt) and `in_use.templates_unread` (built ones
-on clusters whose guest list PegaProx has not read since it started, so it cannot tell whether they
-are still there).
+`in_use.templates` (templates built from it that you may see and that the last guest list of the
+cluster still has, each once however often it was rebuilt; a VMID a later build of another image
+took counts for that image) and `in_use.templates_unread` (built ones on clusters whose guest list
+PegaProx has not read since it started, so it cannot tell whether they are still there).
