@@ -37819,7 +37819,7 @@
           }
         },
         "summary": "Mark a control of a cluster compensated, or change the mark that holds (#728).",
-        "description": "Body: justification (required, up to 2000 characters, line breaks allowed), evidence\n(text or a link, up to 2000), review_by (YYYY-MM-DD from today up to ten years ahead,\nor '' for none; from the day after it the mark has expired), version (the version the\nform was filled from, 0 for none: when another one was stored meanwhile the answer is\n409 with current). A change keeps the fields its body leaves out. Each change stores a\nnew version and is audited; a body that changes nothing stores nothing (changed is\nempty). 404 for a control the hardening check of this cluster does not have. Takes\nwhat the custom hardening profiles take: node.maintenance, admin.settings and no\ntenant or cluster list limiting the caller.",
+        "description": "Body: justification (required, up to 2000 characters, line breaks allowed), evidence\n(text or a link, up to 2000), review_by (YYYY-MM-DD from today up to ten years ahead,\nor '' for none; from the day after it the mark has expired), version (the version the\nform was filled from, 0 for none: when another one was stored meanwhile the answer is\n409 with current). A change keeps the fields its body leaves out. Each change stores a\nnew version and is audited; a body that changes nothing stores nothing (changed is\nempty). The audit line names control, version and review date, not the text. 400 for\na body that is not a JSON object, 404 for a control the hardening check of this\ncluster does not have. Takes what the custom hardening profiles take:\nnode.maintenance, admin.settings and no tenant or cluster list limiting the caller.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -37881,7 +37881,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Withdraw the mark of a control on a cluster (#728): a new version says so, with the reason the body may give (up to 500 characters), and the history stays. The control counts as failed again where its check fails. version as for the PUT. 404 when no mark holds. Audited; takes what the PUT takes.",
+        "summary": "Withdraw the mark of a control on a cluster (#728): a new version says so, with the reason the body may give (up to 500 characters), and the history stays. The control counts as failed again where its check fails. version as for the PUT. No body is a withdrawal without version check and reason; a body that is not a JSON object is a 400. 404 when no mark holds. Audited without the reason; takes what the PUT takes.",
         "parameters": [
           {
             "name": "cluster_id",

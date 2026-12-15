@@ -31,13 +31,21 @@ the check passed stays passed, and a node that did not answer stays not checked.
 
 Nothing about a mark is changed in place. Marking a control, changing the justification,
 the evidence or the review date, and withdrawing the mark each store the next version. The
-dialog of a control shows all of them, newest first, with who and when; a withdrawal keeps
-the reason that was given for it. Every version is also written to the audit log
+dialog of a control shows the newest 200 of them, newest first, with who and when; older
+versions stay stored, and the dialog says when there are more. A withdrawal keeps the
+reason that was given for it. Every version is also written to the audit log
 (`compliance.compensation_marked`, `compliance.compensation_changed`,
-`compliance.compensation_withdrawn`), with the cluster it belongs to.
+`compliance.compensation_withdrawn`), with the cluster it belongs to, the control, the
+version and the review date. The justification, the evidence and the reason are not in
+the audit line: the cluster's audit log can be read with `cluster.view`, the marks only by
+whoever may see them (below). The version in the line leads to the full text in the
+history.
 
 When two admins edit the same control at the same time, the second save is refused with
-the version the first one stored, so nobody overwrites a change they have not seen.
+the version the first one stored, so nobody overwrites a change they have not seen. The
+dialog then offers **Load the newer version**, which fills the form from the newest
+version; it offers it as well when the page has read a newer version since the dialog was
+opened.
 
 ## On the dashboard (Corporate Redesigned)
 
@@ -57,7 +65,8 @@ the version the first one stored, so nobody overwrites a change they have not se
 If the marks cannot be read, the page says so and every failed control is shown as failed;
 nothing is marked compensated on a guess.
 
-The Modern and Cloud layouts show the number of compensated results on each framework card.
+The Modern and Cloud layouts show the number of compensated results on each framework card,
+and the same notice with Retry when the marks cannot be read.
 
 ## In the PDF report
 
@@ -72,6 +81,11 @@ when, and the version. Expired marks are listed in a table of their own as count
 failed again. When the marks could not be read when the report was made, the report says
 that none was applied.
 
+The report is drawn with the built-in PDF font, which has the Latin characters (German,
+French, Spanish and the like) but no Chinese, Korean or Cyrillic ones. A justification in
+those scripts reads in the dashboard but not in the PDF; this holds for every text of the
+PDF reports of PegaProx.
+
 ## Who may do what
 
 - **See** the marks and their history: whoever may run the hardening check of that
@@ -84,10 +98,16 @@ that none was applied.
 ## Standby instances, backups and deleted clusters
 
 - The marks with all their versions are shared with the standbys of a PegaProx HA group;
-  a change made on a standby is handed to the active instance like any other.
+  a change made on a standby is handed to the active instance like any other. The page
+  that made it shows it at once, before the standby's own copy has caught up.
 - A configuration backup carries every version. A restore brings back the versions this
   instance does not have, for the clusters it has. When the history of a control here went
-  another way since the backup, it is kept as it is here and the restore names it.
+  another way since the backup, it is kept as it is here and the restore names it. A
+  history with a version that does not read, or with the same version twice, is left out
+  whole and named, so a withdrawn mark never comes back without its withdrawal; an entry
+  that names no cluster and control leaves out all marks of the backup. The restore writes
+  one audit line per cluster (`compliance.compensation_restored`) with the restoring admin
+  and the controls and versions it brought back.
 - Deleting a cluster from PegaProx deletes its marks; the audit log keeps the entries.
 
 ## API
@@ -97,4 +117,4 @@ that none was applied.
 | GET | `/api/clusters/{cluster_id}/compliance/compensations` | The marks of a cluster (the version that holds per control), whether each is active or expired, `today` and `can_manage`. |
 | GET | `/api/clusters/{cluster_id}/compliance/compensations/{control_id}/history` | Every version of one control, newest first. |
 | PUT | `/api/clusters/{cluster_id}/compliance/compensations/{control_id}` | Mark or change: `justification`, `evidence`, `review_by` (`YYYY-MM-DD` or empty), `version` (the version the change was made on, 0 for none; 409 when another one was stored meanwhile). |
-| DELETE | `/api/clusters/{cluster_id}/compliance/compensations/{control_id}` | Withdraw, with an optional `reason` and `version`. |
+| DELETE | `/api/clusters/{cluster_id}/compliance/compensations/{control_id}` | Withdraw, with an optional `reason` and `version`. No body withdraws without the version check; a body that is not a JSON object is refused (400), as for the PUT. |
