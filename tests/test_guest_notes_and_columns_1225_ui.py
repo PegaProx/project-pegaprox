@@ -49,6 +49,10 @@ class _NotesServer(_Server):
         self.urls.append(req.url)
         if req.method != 'GET':
             self.sent.append((req.method, bare, json.loads(raw) if raw else None))
+            # a view whose choice the server turns down (a write that fails)
+            if bare == COLS and raw and json.loads(raw).get('view') in getattr(self, 'fail_views', ()):
+                return route.fulfill(status=500, headers={'Content-Type': 'application/json'},
+                                     body=json.dumps({'error': 'The column choice could not be saved'}))
             if self.role == 'standby':
                 return route.fulfill(status=409, headers={'Content-Type': 'application/json'}, body=json.dumps(
                     {'error': 'This is a standby instance.', 'code': 'HA_STANDBY'}))
@@ -70,7 +74,7 @@ def _index():
 def app_for(browser, api, seed):  # noqa: F811
     apps = []
 
-    def _open(user=None, **kw):
+    def _open(user=None, clock=False, **kw):
         who = user or seed.user('admin', role='admin')
         _Clusters(api, GUESTS_C1, GUESTS_C2)
         _index()
@@ -78,7 +82,7 @@ def app_for(browser, api, seed):  # noqa: F811
         kw.setdefault('metrics', METRICS)
         kw.setdefault('resources', [dict(g) for g in RESOURCES])
         kw.setdefault('role', 'standalone')
-        app = _App(browser, _NotesServer(api.as_user(who), **kw))
+        app = _App(browser, _NotesServer(api.as_user(who), **kw), clock=clock)
         app.user = who['username']
         apps.append(app)
         return app
@@ -419,12 +423,253 @@ def test_runtime_the_picker_in_german(app_for):
     assert not app.errors, app.errors
 
 
+# --- the choice when reads and saves cross, or a save fails ----------------------------------------
+
+# holds the answers to the requests whose URL holds `part` (and, given, whose method is `method`) in the
+# page for `ms`, and counts those it held and let go
+HOLD = '''({part, method, ms}) => { const real = window.fetch; window.__held = 0; window.__released = 0;
+    window.fetch = async (...a) => { const r = await real(...a);
+        const m = ((a[1] && a[1].method) || 'GET').toUpperCase();
+        if (String(a[0]).includes(part) && (!method || m === method)) {
+            window.__held++; await new Promise(ok => setTimeout(ok, ms)); window.__released++; }
+        return r; }; }'''
+# sends the first PUT of the column choice `ms` late: the next one would reach the server first
+DELAY_FIRST_PUT = '''ms => { const real = window.fetch; window.__late = false;
+    window.fetch = async (...a) => {
+        const m = ((a[1] && a[1].method) || 'GET').toUpperCase();
+        if (String(a[0]).includes('/user/list-columns') && m === 'PUT' && !window.__late) {
+            window.__late = true; await new Promise(ok => setTimeout(ok, ms)); }
+        return real(...a); }; }'''
+HAS_COL = '''c => [...document.querySelectorAll("table thead th[data-col]")].some(t => t.dataset.col === c)'''
+
+
+def _headers(page):
+    return page.locator('table thead th[data-col]').evaluate_all('ts => ts.map(t => t.dataset.col)')
+
+
+def test_runtime_a_late_first_read_does_not_undo_a_change(app_for):
+    # MK Dec 2026 - the list reads the account's choice as it opens. A change made before that read
+    # answers stays: the answer was read before the change was saved
+    app = app_for(layout='modern')
+    page = app.page
+    page.evaluate(HOLD, {'part': '/user/list-columns', 'method': 'GET', 'ms': 2500})
+    _open_table(app, 'modern')
+    assert page.evaluate('window.__held') >= 1 and page.evaluate('window.__released') == 0
+    _pick(app, 'notes')
+    page.locator('[data-all-guests-row="c1:100"] [data-notes="ok"]').wait_for(timeout=5000)
+    assert list_columns.load(app.user)['all_guests']['all']['notes'] is True
+    page.wait_for_function('() => window.__released >= window.__held', timeout=8000)
+    page.wait_for_timeout(300)
+    assert page.locator('th[data-col="notes"]').count() == 1
+    stored = page.evaluate(f"() => JSON.parse(localStorage.getItem('pegaprox-listcols-{app.user}-all_guests'))")
+    assert stored['all']['notes'] is True and '_local' not in stored
+    assert not app.errors, app.errors
+
+
+def test_runtime_quick_changes_are_kept_in_the_order_they_were_made(app_for):
+    # MK Dec 2026 - two clicks, the first save slow on its way: the server keeps the second
+    app = app_for(layout='modern')
+    page = app.page
+    _open_table(app, 'modern')
+    page.evaluate(DELAY_FIRST_PUT, 1500)
+    _pick(app, 'notes', 'pool')
+    page.locator('[data-all-guests-row="c1:100"] [data-notes="ok"]').wait_for(timeout=5000)
+    for _ in range(50):
+        if len(_puts(app)) == 2:
+            break
+        page.wait_for_timeout(100)
+    page.wait_for_timeout(300)
+    puts = _puts(app)
+    assert [(b['columns']['notes'], b['columns']['pool']) for b in puts] == [(True, False), (True, True)], puts
+    stored = list_columns.load(app.user)['all_guests']['all']
+    assert stored['notes'] is True and stored['pool'] is True
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_view_the_server_did_not_keep_stays_marked_when_another_is_saved(app_for):
+    # MK Dec 2026 - the save of the VM view fails, the one of all guests goes through: the VM view's
+    # choice is still this browser's own, and a new visit does not trade it for the server's
+    app = app_for(layout='modern')
+    app.server.fail_views = ('qemu',)
+    page = app.page
+    _resources(app, 'modern')
+    page.locator('button', has_text=re.compile(r'^VM$')).first.click()
+    assert _pick(app, 'agent') == 'Columns for virtual machines'
+    page.locator('[data-col-picker]').first.click()
+    page.locator('[data-col-local]').wait_for(timeout=3000)
+    page.keyboard.press('Escape')
+    page.locator('button', has_text=re.compile(r'^All$')).first.click()
+    assert _pick(app, 'pool') == 'Columns for all guests'
+    page.wait_for_function(HAS_COL, arg='pool', timeout=5000)
+    for _ in range(50):
+        if 'all' in list_columns.load(app.user).get('resources', {}):
+            break
+        page.wait_for_timeout(100)
+    page.wait_for_timeout(300)
+    # all guests are kept on the server, so that view says nothing
+    page.locator('[data-col-picker]').first.click()
+    page.locator('[data-col-menu]').wait_for(timeout=3000)
+    assert page.locator('[data-col-local]').count() == 0
+    page.keyboard.press('Escape')
+    assert list(list_columns.load(app.user)['resources']) == ['all']
+    page.reload(wait_until='load')
+    app.wait_for_app()
+    _resources(app, 'modern')
+    page.locator('button', has_text=re.compile(r'^VM$')).first.click()
+    page.wait_for_function(HAS_COL, arg='agent', timeout=5000)
+    page.wait_for_timeout(800)
+    assert 'agent' in _headers(page)
+    page.locator('[data-col-picker]').first.click()
+    page.locator('[data-col-local]').wait_for(timeout=3000)
+    assert not app.errors, app.errors
+
+
+def test_runtime_back_to_the_defaults_keeps_the_pick_of_the_old_menu_away(app_for):
+    # MK Dec 2026 - the agent and disk I/O pick of the menu before, kept in the browser, shows until
+    # the account picks; set back to the defaults, it does not come back on the next visit
+    app = app_for(layout='modern')
+    page = app.page
+    legacy = f'pegaprox-vmcols-{app.user}'
+    page.evaluate(f"() => localStorage.setItem('{legacy}', JSON.stringify(['agent']))")
+    page.reload(wait_until='load')
+    app.wait_for_app()
+    _resources(app, 'modern')
+    page.wait_for_function(HAS_COL, arg='agent', timeout=5000)
+    page.locator('[data-col-picker]').first.click()
+    page.locator('[data-col-reset]').click()
+    page.keyboard.press('Escape')
+    page.wait_for_function('c => !(' + HAS_COL + ')(c)', arg='agent', timeout=5000)
+    page.wait_for_timeout(300)
+    page.reload(wait_until='load')
+    app.wait_for_app()
+    _resources(app, 'modern')
+    page.wait_for_timeout(1000)
+    assert 'agent' not in _headers(page)
+    # the old menu's pick is gone from the browser too
+    assert page.evaluate(f"() => localStorage.getItem('{legacy}')") is None
+    assert not app.errors, app.errors
+
+
+def test_runtime_another_guest_on_the_id_never_shows_the_notes_read_for_the_one_before(app_for):
+    # MK Dec 2026 - web01 goes, a new guest gets its id: the list asks for the notes of the new one
+    # instead of showing those of web01 under its name
+    from pegaprox.globals import cluster_managers
+    app = app_for(layout='modern', clock=True)
+    page = app.page
+    _resources(app, 'modern')
+    _pick(app, 'notes')
+    _row(page, 'web01').locator('[data-notes="ok"]').wait_for(timeout=5000)
+    asked = len([u for u in app.server.urls if '/guest-notes?vmids=' in u])
+    app.server.resources = [dict(g, name='web99') if g['vmid'] == 100 else dict(g) for g in app.server.resources]
+    cluster_managers['c1'].get_vm_resources.return_value = [
+        dict(g, name='web99') if g['vmid'] == 100 else dict(g) for g in GUESTS_C1]
+    page.clock.run_for(16000)
+    page.get_by_text('web99', exact=True).first.wait_for(timeout=8000)
+    cell = _row(page, 'web99').locator('td[data-col="notes"] [data-notes]')
+    for _ in range(50):
+        if cell.count() and cell.get_attribute('data-notes') == 'pending':
+            break
+        page.wait_for_timeout(100)
+    assert cell.get_attribute('data-notes') == 'pending'
+    assert len([u for u in app.server.urls if '/guest-notes?vmids=' in u]) > asked
+    assert 'Owner: team A' not in page.locator('table tbody').inner_text()
+    assert not app.errors, app.errors
+
+
+def test_runtime_notes_search_typed_before_the_rows_came_looks_again_once_they_are_there(app_for):
+    # MK Dec 2026 - notes: typed while the list of the cluster is still empty, the rows after it
+    app = app_for(layout='modern', clock=True, resources=[])
+    page = app.page
+    page.get_by_text('Testi').first.click()
+    page.locator('button', has_text='Resources').first.click()
+    target = page.locator('input[placeholder="Search by name or ID..."]').first
+    target.wait_for(timeout=8000)
+    target.fill('notes:sundays')
+    page.locator('[data-notes-search]').wait_for(timeout=3000)
+    page.wait_for_timeout(800)
+    app.server.resources = [dict(g) for g in RESOURCES]
+    page.clock.run_for(16000)
+    page.get_by_text('web01').first.wait_for(timeout=8000)
+    if page.locator('button[title="List View"]').count():
+        page.locator('button[title="List View"]').first.click()
+    page.wait_for_function(ONLY_WEB01, timeout=8000)
+    page.wait_for_function('() => /: 2$/.test(document.querySelector("[data-notes-search]").innerText)', timeout=6000)
+    assert not app.errors, app.errors
+
+
+def test_runtime_notes_search_of_a_pool_without_notes_says_so(app_for):
+    # MK Dec 2026 - the server reads no notes of an XCP-ng pool: its search says that, not that
+    # every guest was searched
+    from pegaprox.globals import cluster_managers
+    app = app_for(layout='corporate')
+    page = app.page
+    _resources(app, 'corporate')
+    cluster_managers['c1'].cluster_type = 'xcpng'
+    page.locator('input[placeholder="Search by name or ID..."]').first.fill('notes:sundays')
+    page.wait_for_function('() => { const s = document.querySelector("[data-notes-search]"); '
+                           'return s && !/Searching/.test(s.innerText); }', timeout=6000)
+    assert page.locator('[data-notes-search]').inner_text() == 'Notes are read for Proxmox VE guests only'
+    assert not app.errors, app.errors
+
+
+def test_runtime_notes_search_says_where_it_saw_the_start_of_the_notes_only(app_for):
+    app = app_for(layout='modern')
+    guest_index.ingest('c1', 'qemu', 101, {'name': 'db01', 'description': 'x' * 3000 + ' sundays'}, 'running', 'pve2')
+    page = app.page
+    _resources(app, 'modern')
+    page.locator('input[placeholder="Search by name or ID..."]').first.fill('notes:sundays')
+    page.wait_for_function(ONLY_WEB01, timeout=6000)
+    page.wait_for_function('() => /2048/.test(document.querySelector("[data-notes-search]").innerText)', timeout=6000)
+    assert page.locator('[data-notes-search]').inner_text() == (
+        'Guests whose notes are not read yet, so not searched: 2 · '
+        'Guests whose notes are longer than 2048 characters and were searched in their first 2048 only: 1')
+    assert not app.errors, app.errors
+
+
+def test_runtime_long_notes_open_inside_a_short_window(app_for):
+    # MK Dec 2026 - a row near the top of a short window: the panel goes where it has the room and
+    # scrolls, its start never above the window
+    long_notes = '\n'.join(f'line {i}: maintenance contact and the steps after a restart' for i in range(60))
+    app = app_for(layout='modern')
+    guest_index.ingest('c1', 'qemu', 100, {'name': 'web01', 'description': long_notes}, 'running', 'pve1')
+    page = app.page
+    _open_table(app, 'modern')
+    _pick(app, 'notes')
+    note = page.locator('[data-all-guests-row="c1:100"] [data-notes="ok"]')
+    note.wait_for(timeout=5000)
+    height = 420
+    page.set_viewport_size({'width': 1600, 'height': height})
+    note.evaluate('el => el.scrollIntoView({block: "center"})')
+    page.wait_for_timeout(300)
+    top, bottom = note.evaluate('el => [el.getBoundingClientRect().top, el.getBoundingClientRect().bottom]')
+    # less than 240 pixels below the row and less room above it than a panel of 60% of the window: on
+    # top of the row it left the window
+    assert height - bottom <= 240 and top < 0.6 * height, (top, bottom, height)
+    note.click()
+    page.locator('[data-notes-panel]').wait_for(timeout=3000)
+    box = page.evaluate('''() => { const p = document.querySelector('[data-notes-panel]'); const r = p.getBoundingClientRect();
+        return {top: r.top, bottom: r.bottom, scrolls: p.scrollHeight > p.clientHeight, inner: window.innerHeight}; }''')
+    assert box['top'] >= 0 and box['bottom'] <= box['inner'], (top, box)
+    assert box['scrolls'], box
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_memory_column_is_named_in_the_language_of_the_page(app_for):
+    app = app_for(layout='corporate', language='fr')
+    page = app.page
+    page.locator('[data-corp-tool="guests"]').click()
+    page.locator('[data-all-guests-row]').first.wait_for(timeout=10000)
+    page.locator('[data-col-picker]').first.click()
+    assert page.locator('[data-col-toggle="mem"]').inner_text().strip() == 'Mémoire vive'
+    assert not app.errors, app.errors
+
+
 # --- the source ----------------------------------------------------------------------------------
 
 KEYS = ['colPickForAll', 'colPickForVms', 'colPickForCts', 'colPickSameAsAll', 'colPickDefaults', 'colPickLocalOnly',
         'colPickPoolHint', 'colPickNotesHint', 'guestNotesPending', 'guestNotesPendingHint', 'guestNotesUnsupported',
         'guestNotesFailed', 'guestNotesEmpty', 'guestNotesCut', 'guestNotesSearching', 'guestNotesSearchPending',
-        'guestNotesSearchAll']
+        'guestNotesSearchAll', 'guestNotesSearchCut']
 
 
 def _new_code():
@@ -446,8 +691,9 @@ def test_every_new_key_is_in_every_language_once_and_used():
             lines = re.findall(r'^ +' + key + r': (.+)$', blocks[lang], re.M)
             assert len(lines) == 1, (lang, key, len(lines))
             assert '\u2014' not in lines[0] and '\u2013' not in lines[0], (lang, key)
-        holder = re.findall(r'^ +guestNotesSearchPending: (.+)$', blocks[lang], re.M)[0]
-        assert holder.count('{n}') == 1, lang
+        for key in ('guestNotesSearchPending', 'guestNotesSearchCut'):
+            holder = re.findall(r'^ +' + key + r': (.+)$', blocks[lang], re.M)[0]
+            assert holder.count('{n}') == 1, (lang, key)
     used = set(re.findall(r"t\('((?:colPick|guestNotes)[A-Za-z]*)'\)", _read('web', 'src', 'tables.js')))
     assert used == set(KEYS), sorted(used ^ set(KEYS))
 

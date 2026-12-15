@@ -35,9 +35,10 @@ def parse(body):
     if not isinstance(body, dict):
         raise ValueError('Expected a JSON object')
     list_id, view = body.get('list'), body.get('view', 'all')
-    if list_id not in LISTS:
+    # a list or an object is no key of LISTS (and no dict key at all)
+    if not isinstance(list_id, str) or list_id not in LISTS:
         raise ValueError(f"list is one of {', '.join(LISTS)}")
-    if view not in VIEWS:
+    if not isinstance(view, str) or view not in VIEWS:
         raise ValueError(f"view is one of {', '.join(VIEWS)}")
     if body.get('reset') is True:
         if 'columns' in body:
@@ -80,15 +81,24 @@ def load(username):
 
 
 def save(username, list_id, view, columns):
-    """Keep a choice (parse), or with columns None drop the view's own choice."""
+    """Keep a choice (parse), or with columns None drop the view's own choice. Raises where
+    the database does not take it, and leaves nothing of it open on the shared connection:
+    a later commit of anything else must not write it after all."""
     conn = get_db().conn
-    if columns is None:
-        conn.execute('DELETE FROM user_list_columns WHERE username = ? AND list = ? AND view = ?',
-                     (username, list_id, view))
-    else:
-        conn.execute(
-            'INSERT OR REPLACE INTO user_list_columns (username, list, view, columns, updated_at) '
-            'VALUES (?, ?, ?, ?, ?)',
-            (username, list_id, view, json.dumps(columns, separators=(',', ':')),
-             datetime.now(timezone.utc).isoformat(timespec='seconds')))
-    conn.commit()
+    try:
+        if columns is None:
+            conn.execute('DELETE FROM user_list_columns WHERE username = ? AND list = ? AND view = ?',
+                         (username, list_id, view))
+        else:
+            conn.execute(
+                'INSERT OR REPLACE INTO user_list_columns (username, list, view, columns, updated_at) '
+                'VALUES (?, ?, ?, ?, ?)',
+                (username, list_id, view, json.dumps(columns, separators=(',', ':')),
+                 datetime.now(timezone.utc).isoformat(timespec='seconds')))
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise

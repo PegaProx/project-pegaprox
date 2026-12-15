@@ -233,8 +233,9 @@ def test_runtime_the_columns_start_off_and_are_picked_per_user(open_app):
     want = {'type': True, 'node': True, 'ip': True, 'cpu': True, 'mem': True, 'disk': True, 'agent': True,
             'diskio': True, 'pool': False, 'notes': False}
     assert app.server.bodies['/api/user/list-columns'][-1] == {'list': 'resources', 'view': 'all', 'columns': want}
-    # this fake server does not know the route: the choice stays in the browser, marked as such
-    assert json.loads(page.evaluate("localStorage.getItem('pegaprox-listcols-admin-resources')")) == {'all': want, '_local': True}
+    # this fake server does not know the route: the choice stays in the browser, marked as such for its view
+    assert json.loads(page.evaluate("localStorage.getItem('pegaprox-listcols-admin-resources')")) == {
+        'all': want, '_local': {'all': True}}
     # the picker belongs to the table view
     page.locator('button[title="Grid View"]').first.click()
     assert page.locator('[data-col-picker]').count() == 0

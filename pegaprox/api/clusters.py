@@ -4592,9 +4592,12 @@ def get_guest_page():
     come from the guest search index, which reads the guest configs in the background, not
     from Proxmox VE per request: notes_state 'ok' with the notes as last read ('' for a guest
     without any, notes_cut true where only the first 2048 characters were kept), 'pending'
-    with notes null where the config was not read yet, 'unsupported' for a guest of an
+    with notes null where the config was not read yet, or was read before the guest last
+    started, in another state, on another node or from a guest of another name (the guest
+    on the id may be a new one; it is read again first), 'unsupported' for a guest of an
     XCP-ng pool. notes:<text> in q finds guests by their notes.
     """
+    import time
     from pegaprox.background import alert_events
     from pegaprox.utils.concurrent import run_concurrent
     from pegaprox.utils.search_query import SearchSyntaxError
@@ -4622,15 +4625,17 @@ def get_guest_page():
         rows = mgr.get_vm_resources(max_age=60 if xen else _GUEST_PAGE_AGE)
         if rows is None or getattr(rows, 'unavailable', False):
             return None
+        # the moment the list came, which the Notes column judges the index against (#1225)
         return [g for g in rows if isinstance(g, dict) and g.get('type') in ('qemu', 'lxc')
-                and str(g.get('vmid', '')).isdigit()]
+                and str(g.get('vmid', '')).isdigit()], time.monotonic()
 
     results = run_concurrent([lambda m=mgr: _read(m) for _, mgr, _ in reach], timeout=20)
-    seen, managers = [], {}
-    for (cid, mgr, entry), rows in zip(reach, results):
-        if rows is None:
+    seen, managers, listed = [], {}, {}
+    for (cid, mgr, entry), got in zip(reach, results):
+        if got is None:
             entry['state'] = 'unreadable'
             continue
+        rows, listed[cid] = got
         rows = scope_vm_rows(cid, rows)
         ips, tags = _agent_cache(mgr, '_ip_cache'), alert_events.guest_tags(cid, rows)
         seen += [_guest_page_row(cid, entry['cluster_name'], g, ips, tags) for g in rows]
@@ -4662,17 +4667,18 @@ def get_guest_page():
             xen = getattr(managers[g['cluster_id']], 'cluster_type', 'proxmox') == 'xcpng'
             g['can'] = _guest_page_can(user, g['cluster_id'], xen, g, may)
         if want['notes']:
-            _page_notes(page, managers)
+            _page_notes(page, managers, listed)
     return jsonify({'guests': page, 'total': len(left), 'count': len(seen), 'offset': want['offset'],
                     'limit': want['limit'], 'status_counts': status_counts, 'tags': all_tags,
                     'clusters': out_clusters})
 
 
-def _page_notes(rows, managers):
+def _page_notes(rows, managers, listed):
     """MK Dec 2026 (#1225) - the Notes column of All Guests: the notes of the rows of one page,
-    from the guest search index (guest_index.notes_of). One copy of the index per cluster and
-    a lookup per row of the page, nothing asked of Proxmox VE. A guest of an XCP-ng pool is
-    'unsupported': the index reads Proxmox configs only."""
+    from the guest search index (guest_index.notes_of, each row judged against `listed`, the
+    moment the list of its cluster came). One copy of the index per cluster and a lookup per
+    row of the page, nothing asked of Proxmox VE. A guest of an XCP-ng pool is 'unsupported':
+    the index reads Proxmox configs only."""
     from pegaprox.background import guest_index
     indexes = {}
     for g in rows:
@@ -4682,7 +4688,7 @@ def _page_notes(rows, managers):
             continue
         if cid not in indexes:
             indexes[cid] = guest_index.snapshot(cid)
-        state, text, cut = guest_index.notes_of(indexes[cid].get((g['type'], g['vmid'])), g['name'])
+        state, text, cut = guest_index.notes_of(indexes[cid].get((g['type'], g['vmid'])), g, listed.get(cid))
         g['notes'], g['notes_state'], g['notes_cut'] = text, state, cut
 
 
@@ -4706,12 +4712,16 @@ def get_guest_notes(cluster_id):
     for an XCP-ng pool, whose guests have no notes here) and, with vmids, notes: per VMID
     {state, text, cut}. state 'ok' with text as last read ('' for a guest without notes,
     cut true where only the first 2048 characters were kept), 'pending' with text null
-    where the config was not read yet. A guest the caller may not see, or one the guest
-    list of the cluster does not show, is left out. With q, matches (the VMIDs whose notes
-    hold the text, ascending) and pending (how many guests the caller sees whose notes are
-    not read yet, so may hold it unseen). 503 where the cluster is not connected or its
-    guest list cannot be read.
+    where the config was not read yet, or was read before the guest last started, in
+    another state, on another node or from a guest of another name (the guest on the id
+    may be a new one; it is read again first). A guest the caller may not see, or one the
+    guest list of the cluster does not show, is left out. With q, matches (the VMIDs whose
+    notes hold the text, ascending), pending (how many guests the caller sees whose notes
+    are not read yet, so may hold it unseen) and cut (how many of the others do not hold it
+    in the first 2048 characters, the part kept of notes that are longer, so may hold it
+    further on). 503 where the cluster is not connected or its guest list cannot be read.
     """
+    import time
     from pegaprox.background import guest_index
     from pegaprox.utils.concurrent import HubTurns
     ok, err = check_cluster_access(cluster_id)
@@ -4735,9 +4745,11 @@ def get_guest_notes(cluster_id):
         if raw_ids:
             out['notes'] = {}
         if q:
-            out['matches'], out['pending'] = [], 0
+            out['matches'], out['pending'], out['cut'] = [], 0, 0
         return jsonify(out)
     listed = mgr.get_vm_resources(max_age=_GUEST_PAGE_AGE)
+    # the moment the list came: a guest is judged against the uptime it shows (stands_for)
+    listed_at = time.monotonic()
     if listed is None or getattr(listed, 'unavailable', False):
         # which guests the caller may see is not known: nothing is handed out
         return jsonify({'error': 'The guest list of the cluster cannot be read', 'offline': True}), 503
@@ -4752,21 +4764,24 @@ def get_guest_notes(cluster_id):
             g = by_id.get(vmid)
             if g is None:
                 continue
-            state, text, cut = guest_index.notes_of(index.get((g['type'], vmid)), g.get('name'))
+            state, text, cut = guest_index.notes_of(index.get((g['type'], vmid)), g, listed_at)
             notes[str(vmid)] = {'state': state, 'text': text, 'cut': cut}
         out['notes'] = notes
     if q:
         turns = HubTurns()     # a substring per guest, 10k of them on a large cluster
-        matches, pending = [], 0
+        matches, pending, cut_off = [], 0, 0
         for g in rows:
             turns.take()
             vmid = int(g['vmid'])
             entry = index.get((g['type'], vmid))
-            if guest_index.notes_of(entry, g.get('name'))[0] != 'ok':
+            if guest_index.notes_of(entry, g, listed_at)[0] != 'ok':
                 pending += 1
             elif q in (entry.get('notes_lc') or ''):
                 matches.append(vmid)
-        out['matches'], out['pending'] = sorted(matches), pending
+            elif entry.get('notes_cut'):
+                # only the start of these notes is known: the text may stand further on
+                cut_off += 1
+        out['matches'], out['pending'], out['cut'] = sorted(matches), pending, cut_off
     return jsonify(out)
 
 

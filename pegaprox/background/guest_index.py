@@ -290,17 +290,22 @@ def same_guest(entry, name):
     return not known or not name or known == name
 
 
-def notes_of(entry, name):
-    """(state, notes, cut) of a guest the resource list shows under `name`, for the Notes
+def notes_of(entry, row, listed_at=None):
+    """(state, notes, cut) of the guest a row of the resource list shows, for the Notes
     column of the guest lists. 'ok' with the notes as the index last read them, '' where the
     guest has none, and cut True where they were longer than NOTES_MAX. 'pending' with None
-    where the index holds no read of the config yet: never asked, only failed reads, or read
-    from a guest of another name, which is how a VMID that went to a new guest shows (the
-    refresher reads it again first). MK Dec 2026 (#1225) - the same check as the search, so
-    a guest the column shows notes for is the one notes: finds by them, and 'not read yet'
-    is never shown as 'no notes'."""
+    where the index holds no read of the config yet (never asked, only failed reads) or one
+    it would not hand out for this row (stands_for, against `listed_at`, the moment the list
+    of the row came): read from a guest of another name, or of none where this one has a
+    name, before the guest last started, in another state or on another node. That is how a
+    VMID that went to a new guest shows, and the refresher reads such a guest again first.
+    MK Dec 2026 (#1225) - the rule the disk export hands out a list by, so the notes of the
+    guest that had the id before never reach whoever may see the new one, and 'not read
+    yet' is never shown as 'no notes'. A stopped guest made anew on the id outside PegaProx,
+    on the same node and under the same name, keeps the old notes until it is read again,
+    as it keeps the old disks."""
     entry = entry or {}
-    if 'read' not in entry or not same_guest(entry, name):
+    if 'read' not in entry or not stands_for(entry, row, listed_at):
         return 'pending', None, False
     return 'ok', entry.get('notes') or '', bool(entry.get('notes_cut'))
 

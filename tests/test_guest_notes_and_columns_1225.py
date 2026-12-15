@@ -29,12 +29,19 @@ def _notes_url(cid='c1', **q):
     return f'/api/clusters/{cid}/guest-notes?' + '&'.join(f'{k}={v}' for k, v in q.items())
 
 
-def _read(cid, vmid, name, notes, vm_type='qemu'):
-    """A config the index took, as the drift sweep or an opened config hands it one."""
-    cfg = {'name' if vm_type == 'qemu' else 'hostname': name}
+def _read(cid, vmid, name, notes, vm_type='qemu', status='running', node='pve1'):
+    """A config the index took, as the drift sweep or an opened config hands it one: in the
+    state and on the node the guest list shows the guest in at the read."""
+    cfg = {'name' if vm_type == 'qemu' else 'hostname': name} if name is not None else {}
     if notes is not None:
         cfg['description'] = notes
-    guest_index.ingest(cid, vm_type, vmid, cfg, 'running', 'pve1')
+    guest_index.ingest(cid, vm_type, vmid, cfg, status, node)
+
+
+def _row(vmid, name, vm_type='qemu', status='running', node='pve1', uptime=3600):
+    """A row of the guest list as /cluster/resources has it."""
+    return {'vmid': vmid, 'name': name, 'type': vm_type, 'status': status, 'node': node,
+            'uptime': uptime if status == 'running' else 0}
 
 
 @pytest.fixture
@@ -44,8 +51,8 @@ def estate(api, seed):
     # 101 web01 has notes, 102 db01 (a container) has none, 103 lab was never read, 104 was
     # read from the guest that had the id before, under another name
     _read('c1', 101, 'web01', 'Owner: team A\nMaintenance: sundays 02:00')
-    _read('c1', 102, 'db01', '', vm_type='lxc')
-    _read('c1', 104, 'someone-else', 'notes of a deleted guest')
+    _read('c1', 102, 'db01', '', vm_type='lxc', node='pve2')
+    _read('c1', 104, 'someone-else', 'notes of a deleted guest', status='paused')
     return type('Estate', (), {'api': api, 'seed': seed, 'c1': c1, 'x1': x1})
 
 
@@ -61,20 +68,45 @@ def _notes(body):
 
 def test_not_read_yet_is_told_apart_from_no_notes():
     guest_index.clear()
-    assert guest_index.notes_of(None, 'web01') == ('pending', None, False)
+    assert guest_index.notes_of(None, _row(100, 'web01')) == ('pending', None, False)
     # a read that failed leaves an entry without a read
     guest_index._mark_tried('c9', ('qemu', 100))
-    assert guest_index.notes_of(guest_index.snapshot('c9')[('qemu', 100)], 'web01') == ('pending', None, False)
+    assert guest_index.notes_of(guest_index.snapshot('c9')[('qemu', 100)], _row(100, 'web01')) == ('pending', None, False)
     _read('c9', 101, 'web01', '')
     _read('c9', 102, 'db01', 'backup at night')
     got = guest_index.snapshot('c9')
-    assert guest_index.notes_of(got[('qemu', 101)], 'web01') == ('ok', '', False)
-    assert guest_index.notes_of(got[('qemu', 102)], 'DB01 ') == ('ok', 'backup at night', False)
+    assert guest_index.notes_of(got[('qemu', 101)], _row(101, 'web01')) == ('ok', '', False)
+    assert guest_index.notes_of(got[('qemu', 102)], _row(102, 'DB01 ')) == ('ok', 'backup at night', False)
     # read from a guest of another name: the id went to a new guest, its notes are not these
-    assert guest_index.notes_of(got[('qemu', 102)], 'web02') == ('pending', None, False)
+    assert guest_index.notes_of(got[('qemu', 102)], _row(102, 'web02')) == ('pending', None, False)
     # a read that fails after a good one keeps what was read
     guest_index._mark_tried('c9', ('qemu', 102))
-    assert guest_index.notes_of(guest_index.snapshot('c9')[('qemu', 102)], 'db01') == ('ok', 'backup at night', False)
+    assert guest_index.notes_of(guest_index.snapshot('c9')[('qemu', 102)], _row(102, 'db01')) == ('ok', 'backup at night', False)
+    guest_index.clear()
+
+
+def test_the_notes_of_the_guest_that_had_the_id_before_go_to_no_new_one():
+    # MK Dec 2026 - the id of a deleted guest goes to the next new one. Its notes stay in the
+    # index until the refresher reads the id again, and are not the new guest's to show
+    guest_index.clear()
+    old = 'OLD_GUEST_NOTE: prior tenant backup location'
+    # the guest before set no name: its entry used to pass for any name on the id
+    _read('c9', 101, None, old)
+    entry = guest_index.snapshot('c9')[('qemu', 101)]
+    assert guest_index.notes_of(entry, _row(101, 'new-guest')) == ('pending', None, False)
+    # still the guest it was (the list shows a guest without a name as 'VM 101')
+    assert guest_index.notes_of(entry, _row(101, 'VM 101')) == ('ok', old, False)
+    # the same name, but started after the read: a guest made anew on the id
+    _read('c9', 102, 'web', old)
+    later = guest_index.snapshot('c9')[('qemu', 102)]['read'] + 3600
+    assert guest_index.notes_of(guest_index.snapshot('c9')[('qemu', 102)], _row(102, 'web', uptime=60),
+                                listed_at=later) == ('pending', None, False)
+    assert guest_index.notes_of(guest_index.snapshot('c9')[('qemu', 102)], _row(102, 'web', uptime=7200),
+                                listed_at=later) == ('ok', old, False)
+    # stopped since the read, or on another node now
+    entry = guest_index.snapshot('c9')[('qemu', 102)]
+    assert guest_index.notes_of(entry, _row(102, 'web', status='stopped'))[0] == 'pending'
+    assert guest_index.notes_of(entry, _row(102, 'web', node='pve7'))[0] == 'pending'
     guest_index.clear()
 
 
@@ -83,9 +115,9 @@ def test_long_notes_are_kept_to_their_start_and_say_so():
     _read('c9', 101, 'web01', 'x' * 5000)
     _read('c9', 102, 'db01', 'y' * guest_index.NOTES_MAX)
     got = guest_index.snapshot('c9')
-    state, text, cut = guest_index.notes_of(got[('qemu', 101)], 'web01')
+    state, text, cut = guest_index.notes_of(got[('qemu', 101)], _row(101, 'web01'))
     assert (state, len(text), cut) == ('ok', guest_index.NOTES_MAX, True)
-    assert guest_index.notes_of(got[('qemu', 102)], 'db01')[2] is False
+    assert guest_index.notes_of(got[('qemu', 102)], _row(102, 'db01'))[2] is False
     guest_index.clear()
 
 
@@ -139,7 +171,7 @@ def test_notes_search_still_finds_by_the_notes(estate):
 
 
 def test_a_pool_confined_user_gets_the_notes_of_their_guest_only(estate):
-    _read('c1', 103, 'lab', 'team A lab box')
+    _read('c1', 103, 'lab', 'team A lab box', status='stopped', node='pve2')
     estate.seed.tenant('t_confined', [])
     estate.seed.pool('c1', 'pool1', 'pooled', ['vm.view'])
     _seed_pool_membership('c1', {103: ('qemu', 'pool1'), 101: ('qemu', 'other')})
@@ -170,9 +202,36 @@ def test_the_notes_of_the_guests_asked_for(estate):
 def test_notes_text_finds_the_guests_and_counts_the_unread(estate):
     body = _admin(estate).get(_notes_url(q='TEAM%20a')).get_json()
     # 103, 104 and the template 900 are not read yet: they may hold it unseen
-    assert body == {'supported': True, 'matches': [101], 'pending': 3}
+    assert body == {'supported': True, 'matches': [101], 'pending': 3, 'cut': 0}
     body = _admin(estate).get(_notes_url(q='zzz', vmids='101')).get_json()
     assert body['matches'] == [] and body['notes']['101']['state'] == 'ok'
+
+
+def test_notes_searched_in_their_start_only_are_counted(estate):
+    # MK Dec 2026 - the index keeps the first 2048 characters of the notes: a text further on
+    # is not found, and the answer says how many guests that may be
+    _read('c1', 101, 'web01', 'a' * 3000 + ' customer x')
+    _read('c1', 102, 'db01', 'customer x ' + 'b' * 3000, vm_type='lxc', node='pve2')
+    body = _admin(estate).get(_notes_url(q='customer')).get_json()
+    assert body['matches'] == [102] and body['cut'] == 1, body
+    # notes cut but holding the text in their start are found, not counted
+    body = _admin(estate).get(_notes_url(q='aaaa')).get_json()
+    assert body['matches'] == [101] and body['cut'] == 1, body
+
+
+def test_a_guest_made_anew_on_an_id_gets_none_of_the_old_notes(estate):
+    # MK Dec 2026 - the guest that had 101 before set no name, so its entry would pass for any
+    # name: neither list hands its notes to whoever may see the guest on the id now
+    _read('c1', 101, None, 'OLD_GUEST_NOTE: prior tenant backup location')
+    c = _admin(estate)
+    assert c.get(_notes_url(vmids='101')).get_json()['notes']['101'] == {'state': 'pending', 'text': None, 'cut': False}
+    body = c.get(_notes_url(q='old_guest_note')).get_json()
+    assert body['matches'] == [] and body['pending'] == 4
+    assert _notes(c.get(PAGE + '?notes=1').get_json())[101] == ('pending', None, False)
+    # nor those of a guest that ran on the id and stopped since: 103 is stopped now
+    _read('c1', 103, 'lab', 'notes of the running one', node='pve2')
+    assert c.get(_notes_url(vmids='103')).get_json()['notes']['103']['state'] == 'pending'
+    assert _notes(c.get(PAGE + '?notes=1').get_json())[103] == ('pending', None, False)
 
 
 @pytest.mark.parametrize('query, why', [
@@ -186,7 +245,7 @@ def test_a_malformed_query_is_a_400(estate, query, why):
 
 def test_an_xcpng_pool_has_no_notes_here(estate):
     body = _admin(estate).get(_notes_url('x1', vmids='301', q='a')).get_json()
-    assert body == {'supported': False, 'notes': {}, 'matches': [], 'pending': 0}
+    assert body == {'supported': False, 'notes': {}, 'matches': [], 'pending': 0, 'cut': 0}
 
 
 def test_an_unreadable_guest_list_hands_out_nothing(api, seed):
@@ -209,7 +268,7 @@ def test_the_route_is_get_only_and_wants_a_session(api):
 
 
 def _pooled(estate, name='pooled'):
-    _read('c1', 103, 'lab', 'team A lab box')
+    _read('c1', 103, 'lab', 'team A lab box', status='stopped', node='pve2')
     estate.seed.tenant('t_confined', [])
     estate.seed.pool('c1', 'pool1', name, ['vm.view'])
     _seed_pool_membership('c1', {103: ('qemu', 'pool1'), 101: ('qemu', 'other')})
@@ -221,7 +280,7 @@ def test_a_pool_confined_user_gets_no_notes_outside_the_pool(estate):
     body = c.get(_notes_url(vmids='101,102,103')).get_json()
     assert body['notes'] == {'103': {'state': 'ok', 'text': 'team A lab box', 'cut': False}}
     # web01 holds "team A" too: not found, not counted
-    assert c.get(_notes_url(q='team')).get_json() == {'supported': True, 'matches': [103], 'pending': 0}
+    assert c.get(_notes_url(q='team')).get_json() == {'supported': True, 'matches': [103], 'pending': 0, 'cut': 0}
 
 
 def test_a_token_of_a_pool_confined_user_gets_no_more_than_the_user(estate):
@@ -248,7 +307,7 @@ def test_without_vm_view_no_notes_at_all(estate):
     estate.seed.tenant('acme', ['c1'])
     c = estate.api.as_user(estate.seed.user('nov', role='user', tenant_id='acme', denied=['vm.view']))
     body = c.get(_notes_url(vmids='101,102', q='team')).get_json()
-    assert body == {'supported': True, 'notes': {}, 'matches': [], 'pending': 0}
+    assert body == {'supported': True, 'notes': {}, 'matches': [], 'pending': 0, 'cut': 0}
 
 
 def test_another_tenant_gets_a_403(estate):
@@ -262,7 +321,7 @@ def test_ten_thousand_guests_are_searched_by_their_notes_without_a_read_each(api
     fleet = [_vm(1000 + i, f'g{i:05d}', f'n{i % 50:02d}') for i in range(10000)]
     api.set_manager('a', _Cluster('Alpha', fleet))
     for i in range(0, 10000, 2):
-        _read('a', 1000 + i, f'g{i:05d}', f'customer {i % 7}')
+        _read('a', 1000 + i, f'g{i:05d}', f'customer {i % 7}', node=f'n{i % 50:02d}')
     c = api.as_user(seed.user('root', role='admin'))
     t0 = time.monotonic()
     body = c.get(_notes_url('a', q='customer%203')).get_json()
@@ -322,12 +381,50 @@ def test_one_account_never_sees_or_changes_the_choice_of_another(api, seed):
     ({'list': 'all_guests', 'columns': {'agent': True}}, 'not a column of all_guests: agent'),
     ({'list': 'resources', 'columns': {'notes': 'yes'}}, 'true (shown) or false'),
     ({'list': 'resources', 'reset': True, 'columns': {'notes': True}}, 'reset takes no columns'),
+    # a list or an object where a name belongs
+    ({'list': [], 'columns': {'notes': True}}, 'list is one of'),
+    ({'list': {'all_guests': 1}, 'columns': {'notes': True}}, 'list is one of'),
+    ({'list': 'all_guests', 'view': ['all'], 'columns': {'notes': True}}, 'view is one of'),
+    ({'list': 'all_guests', 'view': {'all': 1}, 'columns': {'notes': True}}, 'view is one of'),
 ])
 def test_a_body_it_does_not_know_is_a_400_and_stores_nothing(api, seed, db, body, why):
     c = api.as_user(seed.user('alice', role='user'))
     r = c.put(COLS, data=json.dumps(body), headers={'Content-Type': 'application/json'})
     assert r.status_code == 400 and why in r.get_json()['error'], r.get_json()
     assert db.conn.execute('SELECT COUNT(*) FROM user_list_columns').fetchone()[0] == 0
+
+
+class _CommitFails:
+    """The connection of the store, with a commit the database turns down."""
+
+    def __init__(self, real):
+        self.real = real
+
+    def execute(self, *a):
+        return self.real.execute(*a)
+
+    def commit(self):
+        import sqlite3
+        raise sqlite3.OperationalError('database is locked')
+
+    def rollback(self):
+        return self.real.rollback()
+
+
+def test_a_choice_the_database_turns_down_leaves_nothing_open(api, seed, db, monkeypatch):
+    # MK Dec 2026 - the store shares the connection with everything else: a write that failed
+    # is rolled back, so the next commit of anything does not keep it after all
+    from types import SimpleNamespace
+    from pegaprox.core import list_columns
+    c = api.as_user(seed.user('alice', role='user'))
+    monkeypatch.setattr(list_columns, 'get_db', lambda: SimpleNamespace(conn=_CommitFails(db.conn)))
+    r = c.put(COLS, json={'list': 'all_guests', 'columns': {'notes': True}})
+    assert r.status_code == 500 and 'could not be saved' in r.get_json()['error']
+    assert not db.conn.in_transaction
+    db.conn.commit()
+    assert db.conn.execute('SELECT COUNT(*) FROM user_list_columns').fetchone()[0] == 0
+    monkeypatch.undo()
+    assert c.get(COLS).get_json()['lists'] == {}
 
 
 def test_the_routes_want_a_session_and_the_write_its_csrf_headers(api):

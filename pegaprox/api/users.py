@@ -297,7 +297,8 @@ def put_list_columns():
     out), "columns": {column: true or false}} with columns of that list only (GET names
     them), or {"list", "view", "reset": true} to drop the view's own choice, so it shows
     what all shows (all itself then shows the defaults). Answers the account's lists as
-    GET does; 400 for a list, view or column it does not know. Audited.
+    GET does; 400 for a list, view or column it does not know, 500 where the database does
+    not take it (nothing is kept then). Audited.
     """
     from pegaprox.core import list_columns
     username = request.session['user']
@@ -305,7 +306,11 @@ def put_list_columns():
         list_id, view, columns = list_columns.parse(request.get_json(silent=True))
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
-    list_columns.save(username, list_id, view, columns)
+    try:
+        list_columns.save(username, list_id, view, columns)
+    except Exception as e:
+        logging.error(f"[list-columns] choice of {_sl(username)} not kept: {e}")
+        return jsonify({'error': 'The column choice could not be saved'}), 500
     if columns is None:
         what = f'{list_id}/{view}: back to the default'
     else:
