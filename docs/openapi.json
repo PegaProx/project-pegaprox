@@ -52228,6 +52228,244 @@
         ]
       }
     },
+    "/api/multi-sdn/underlay-checks": {
+      "post": {
+        "operationId": "multi_sdn_checks.check_underlay_post",
+        "tags": [
+          "multi_sdn_checks"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Underlay checks of a planned cross-cluster EVPN span, node to node (#1154).",
+        "description": "Body: cluster_ids (1 to 50), peers (the EVPN peer addresses, a list or the form's\ncomma-separated string, no loopback, multicast or link-local address; empty: the\naddresses PegaProx reaches the online nodes on), vnet_mtu (1280 to 9216, default 1500).\n\nEvery online node of every cluster probes every peer except its own addresses, over one\nread-only SSH command: a ping, TCP 179 (open, refused or no answer), one UDP datagram to\n4789 (a port unreachable back, or silence) and a don't-fragment ping at the size a vNet\nframe of vnet_mtu has with VXLAN around it (50 bytes more over IPv4, 70 over IPv6). The\nhost firewall of each node is read over the API beside it: whether its rules and input\npolicy let TCP 179 and UDP 4789 in. Above 64 targets the pairs of nodes are shared: of\ntwo nodes whose addresses are targets one probes the other, each pair once.\n\nNodes of a cluster go side by side, 8 and up to 40 for a big cluster (about five rounds),\n8 clusters at once, 90 s for all; a node late in the queue gets a shorter script limit,\nand one with too little time left is not started. A node or peer that could not be\nprobed is unknown or a warning, never passed. With the peers empty, an online node\nwithout an address gets the warning item `address` and every other node a warning that\nit was not probed. The answer per node has the items reach, bgp_port, vxlan_port, mtu and\nfirewall, each with a fix hint, `planned` and `probed` counts, and in `problems` the rows\nof the peers something was wrong with; `coverage` sums up {shared, planned, probed,\nnot_probed, no_address}. The result is kept per cluster for the runbook. Needs\nsdn.manage and admin.settings, and every cluster unconfined, as the prerequisite check.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage",
+          "admin.settings"
+        ]
+      }
+    },
+    "/api/multi-sdn/vnets/{vid}/verify": {
+      "post": {
+        "operationId": "multi_sdn_checks.verify_multi_vnet_post",
+        "tags": [
+          "multi_sdn_checks"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Check after the apply of a cross-cluster EVPN vNet (#1154).",
+        "description": "Reads on every online node of every member, over one read-only SSH command (vtysh):\nthe sessions of `show bgp l2vpn evpn summary` and the VNI of the span from\n`show evpn vni <vni>` with its remote VTEPs. Per node the item bgp (every peer of the span\nestablished, the EVPN routes received) and the item vni (the VNI present, a remote VTEP\nfrom every other member, the peers not learned). A node that could not be read is\nunknown. The result is kept and the span is watched from then on: every 15 minutes the\nactive instance reads it again and raises the alert 'Cross-cluster EVPN peer down' for a\nsession that was established and is not any more. A Verify of a span that is watched\ncompares the same way and raises that alert itself, so a session that dropped since the\nlast read is never passed over by moving the baseline on. Body {\"watch\": false} checks\nwithout watching (and ends a watch). Needs sdn.manage and admin.settings and every\nmember unconfined; switching the watch is audited.",
+        "parameters": [
+          {
+            "name": "vid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage",
+          "admin.settings"
+        ]
+      },
+      "get": {
+        "operationId": "multi_sdn_checks.get_multi_vnet_verify_get",
+        "tags": [
+          "multi_sdn_checks"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The last check after the apply this instance kept for a cross-cluster EVPN vNet, with checked_at, checked_by and the watch ({by, at} or null). status 'not_checked' where none is kept. 404 for a span the caller cannot see on every member unconfined.",
+        "parameters": [
+          {
+            "name": "vid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage",
+          "admin.settings"
+        ]
+      },
+      "delete": {
+        "operationId": "multi_sdn_checks.stop_multi_vnet_watch_delete",
+        "tags": [
+          "multi_sdn_checks"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Stops watching a cross-cluster EVPN vNet for BGP peers that go down. The last check stays. Audited. Same rights as the check.",
+        "parameters": [
+          {
+            "name": "vid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage",
+          "admin.settings"
+        ]
+      }
+    },
+    "/api/multi-sdn/vnets/{vid}/runbook": {
+      "get": {
+        "operationId": "multi_sdn_checks.runbook_multi_vnet_get",
+        "tags": [
+          "multi_sdn_checks"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The runbook of a cross-cluster EVPN vNet as a Markdown download (#1154): the values chosen, the objects on each member with the pvesh lines that make them, the last prerequisite and underlay checks this instance stored for each member, the check after the apply and whether the span is watched. 404 for a span the caller cannot see on every member unconfined. Needs sdn.manage and admin.settings.",
+        "parameters": [
+          {
+            "name": "vid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage",
+          "admin.settings"
+        ]
+      }
+    },
     "/api/auto-install/profiles": {
       "get": {
         "operationId": "auto_install.list_profiles_get",
