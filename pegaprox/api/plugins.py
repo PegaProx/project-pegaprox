@@ -248,16 +248,86 @@ def load_plugin(app, plugin_id):
         with _plugin_lock:
             _plugin_routes.pop(plugin_id, None)
             _loaded_plugins.pop(plugin_id, None)
+        _drop_plugin_handlers(plugin_id)
         if f'plugins.{plugin_id}' in sys.modules:
             del sys.modules[f'plugins.{plugin_id}']
         return False, str(e)
 
 
+# MK Dec 2026 - the plugins whose start_background_tasks() ran and whose loops were not stopped
+# since. A reload or a disable dropped the module and nothing ever stopped what it started, and
+# the reload and enable routes started the loops again: after three reloads four copies ran
+# (four mails, four webhooks), and a disabled plugin's loops ran on until a restart. A plugin
+# stops its own with an optional stop_background_tasks(); one without it is not started a
+# second time while its first loops run.
+_bg_running = set()
+
+
+def start_plugin_background(plugin_id, mod):
+    """mod.start_background_tasks(), unless the loops of an earlier load of the plugin still
+    run. True when started."""
+    if not hasattr(mod, 'start_background_tasks'):
+        return False
+    with _plugin_lock:
+        if plugin_id in _bg_running:
+            logging.warning(f"[PLUGINS] {plugin_id}: background tasks of its earlier load still run "
+                            f"(it has no stop_background_tasks); a restart starts the new ones")
+            return False
+        _bg_running.add(plugin_id)
+    try:
+        mod.start_background_tasks()
+        logging.info(f"[PLUGINS] Background tasks started for {plugin_id}")
+        return True
+    except Exception as e:
+        logging.error(f"[PLUGINS] Background task failed for {plugin_id}: {e}")
+        return False
+
+
+def stop_plugin_background(plugin_id, mod):
+    """The plugin's stop_background_tasks(), when its loops run and it has one."""
+    if plugin_id not in _bg_running:
+        return
+    stop = getattr(mod, 'stop_background_tasks', None)
+    if not callable(stop):
+        logging.warning(f"[PLUGINS] {plugin_id}: its background tasks keep running until a restart "
+                        f"(it has no stop_background_tasks)")
+        return
+    try:
+        stop()
+    except Exception as e:
+        logging.error(f"[PLUGINS] stopping the background tasks of {plugin_id} failed: {e}")
+        return
+    with _plugin_lock:
+        _bg_running.discard(plugin_id)
+
+
+def _drop_plugin_handlers(plugin_id):
+    """Take the alert handlers of `plugin_id` out of the list every alert goes to.
+
+    MK Dec 2026 - a plugin hangs its handler in there itself (the notifications plugin does
+    in register()), and unloading dropped the routes and the module only: a disabled plugin
+    kept sending every alert until a restart, and the next load put its new function next to
+    the old one, so each alert went out twice. A handler is the plugin's by its module."""
+    from pegaprox.globals import _notification_handlers
+    mod_name = f'plugins.{plugin_id}'
+    for handler in list(_notification_handlers):
+        owner = str(getattr(handler, '__module__', '') or '')
+        if owner == mod_name or owner.startswith(mod_name + '.'):
+            try:
+                _notification_handlers.remove(handler)
+            except ValueError:
+                pass
+
+
 def unload_plugin(plugin_id):
     """Unload a plugin — remove routes and module"""
+    mod = _loaded_plugins.get(plugin_id)
+    if mod is not None:
+        stop_plugin_background(plugin_id, mod)
     with _plugin_lock:
         _plugin_routes.pop(plugin_id, None)
         _loaded_plugins.pop(plugin_id, None)
+    _drop_plugin_handlers(plugin_id)
     mod_name = f'plugins.{plugin_id}'
     if mod_name in sys.modules:
         del sys.modules[mod_name]
@@ -355,12 +425,7 @@ def start_plugin_backgrounds():
     with _plugin_lock:
         plugins_snapshot = list(_loaded_plugins.items())
     for pid, mod in plugins_snapshot:
-        if hasattr(mod, 'start_background_tasks'):
-            try:
-                mod.start_background_tasks()
-                logging.info(f"[PLUGINS] Background tasks started for {pid}")
-            except Exception as e:
-                logging.error(f"[PLUGINS] Background task failed for {pid}: {e}")
+        start_plugin_background(pid, mod)
 
 
 # ---- API Routes ----
@@ -464,9 +529,8 @@ def reload_plugin(plugin_id):
 
     if ok:
         mod = _loaded_plugins.get(plugin_id)
-        if mod and hasattr(mod, 'start_background_tasks'):
-            try: mod.start_background_tasks()
-            except Exception: pass
+        if mod:
+            start_plugin_background(plugin_id, mod)
         return jsonify({'success': True})
     return jsonify({'success': False, 'error': err}), 500
 
@@ -489,13 +553,10 @@ def enable_plugin(plugin_id):
     log_audit(usr, 'plugins.enabled', f"Enabled plugin: {plugin_id}")
 
     if ok:
-        # start background tasks
+        # start background tasks (not a second time for a plugin that was loaded already)
         mod = _loaded_plugins.get(plugin_id)
-        if mod and hasattr(mod, 'start_background_tasks'):
-            try:
-                mod.start_background_tasks()
-            except Exception:
-                pass
+        if mod:
+            start_plugin_background(plugin_id, mod)
         return jsonify({'success': True, 'message': f'Plugin {plugin_id} enabled and loaded.'})
     else:
         return jsonify({'success': False, 'error': err}), 500

@@ -21,13 +21,15 @@ instance ends it: the migrations it started belong to this process as any migrat
 the guests it had not started stay on ESXi.
 
 The ESXi password of a run is kept on the run object only, never in its view, a log line
-or the audit log. Each started migration takes its own copy (the task drops that at its
+or the audit log. MK Nov 2026 - so is the Windows login of the in-guest preparation, the
+run's and a guest's own: dropped with the password, never in a view or the settings. Each started migration takes its own copy (the task drops that at its
 end), and the run drops its own as soon as no guest is left to start: the last one
 started, a cancel, the run stopped or over.
 
 Cancel starts no further guest. A migration that already started runs on to its end (or
 to its switchover gate, where it can be cancelled): stopping a copy half way leaves more
-to clean up than it saves.
+to clean up than it saves. A migration that failed because ESXi refused the password of the
+run stops it the same way, as 'stopped': no other guest tries that password again.
 
 One guest is migrated by one job at a time. A guest is held from the moment a start of it
 is decided until that job is over: by its run from the submit until its turn
@@ -56,7 +58,7 @@ OVER = ('done', 'failed', 'skipped', 'cancelled', 'unknown')
 # what a view shows of the common settings
 SHOWN_SETTINGS = ('target_cluster', 'target_node', 'target_storage', 'network_bridge', 'net_vlan_tag',
                   'transfer_mode', 'verify', 'start_after', 'remove_source', 'wait_for_confirmation',
-                  'preserve_mac', 'esxi_user')
+                  'preserve_mac', 'esxi_user', 'guest_prep', 'two_stage_boot', 'install_virtio_drivers')
 
 _runs = {}
 _lock = threading.Lock()
@@ -65,7 +67,8 @@ _held = {}
 
 
 class EsxiBulkRun:
-    def __init__(self, vmware_id, vmware_name, user, session, ip, settings, width, items, password):
+    def __init__(self, vmware_id, vmware_name, user, session, ip, settings, width, items, password,
+                 guest_login=None):
         self.id = uuid.uuid4().hex[:16]
         self.vmware_id, self.vmware_name = vmware_id, vmware_name
         self.user, self.ip = user, ip
@@ -74,13 +77,18 @@ class EsxiBulkRun:
         session = session or {}
         self._session = {'api_token': bool(session.get('api_token')), 'role': session.get('role'),
                          'token_id': session.get('token_id')}
-        self.settings = {k: v for k, v in (settings or {}).items() if k != 'esxi_password'}
+        # the Windows login of the run is _guest_login, never a setting
+        self.settings = {k: v for k, v in (settings or {}).items()
+                         if k not in ('esxi_password', 'guest_password', 'guest_user')}
         self.width = width
         self.items = items
         self._password = password or None
+        self._guest_login = dict(guest_login) if guest_login else None
         self.state = 'running'          # running, done, cancelled, stopped
         self.reason = ''
         self.cancelled_by = ''
+        # set once a migration of the run failed because ESXi refused its password
+        self.refused = ''
         self.created = time.time()
         self.finished = None
 
@@ -95,6 +103,15 @@ class EsxiBulkRun:
         """The ESXi password for the start of one guest, None once the run dropped it."""
         with _lock:
             return self._password
+
+    def guest_login(self, item):
+        """{'guest_user', 'guest_password'} for the in-guest preparation of one guest: its own,
+        else the run's; None once the run dropped them"""
+        with _lock:
+            if self._password is None:
+                return None
+            own = item.get('_guest_login')
+            return dict(own) if own else (dict(self._guest_login) if self._guest_login else None)
 
     def items_copy(self):
         with _lock:
@@ -111,6 +128,7 @@ class EsxiBulkRun:
                    'settings': {k: self.settings[k] for k in SHOWN_SETTINGS if k in self.settings},
                    'width': self.width, 'state': self.state, 'reason': self.reason,
                    'cancelled_by': self.cancelled_by, 'holds_password': bool(self._password),
+                   'holds_guest_login': bool(self._guest_login) or any(it.get('_guest_login') for it in self.items),
                    'created': int(self.created), 'finished': int(self.finished) if self.finished else None,
                    'total': len(items), 'counts': counts,
                    'current': [it['vm_id'] for it in items if it['state'] in (STARTING, MIGRATING)]}
@@ -119,14 +137,15 @@ class EsxiBulkRun:
         return out
 
 
-def new_item(vm_id, name='', maps=None):
-    """A guest of a run. maps: its own nic_map / disk_map, as the submit checked them."""
-    maps = {k: v for k, v in (maps or {}).items() if k in ('nic_map', 'disk_map') and v is not None}
+def new_item(vm_id, name='', maps=None, guest_login=None):
+    """A guest of a run. maps: its own nic_map / disk_map / target_vmid, as the submit checked them;
+    guest_login: its own Windows login for the in-guest preparation (kept like the password)."""
+    maps = {k: v for k, v in (maps or {}).items() if k in ('nic_map', 'disk_map', 'target_vmid') and v is not None}
     return {'vm_id': str(vm_id), 'name': str(name or '')[:200], 'state': WAITING, 'note': '',
             'migration_id': None, 'proxmox_vmid': None, 'phase': None, 'progress': 0,
             'began': None, 'ended': None,
             'custom_network': 'nic_map' in maps, 'custom_storage': 'disk_map' in maps,
-            '_maps': maps}
+            '_maps': maps, '_guest_login': dict(guest_login) if guest_login else None}
 
 
 def _item_set(item, state, note=None, **kw):
@@ -298,12 +317,20 @@ def caller(run):
     return u
 
 
+def _drop_logins(run):
+    # under _lock: the run's Windows login and every guest's own go with the password
+    run._password = None
+    run._guest_login = None
+    for it in run.items:
+        it['_guest_login'] = None
+
+
 def _drop_password_when_done(run):
     # nothing is left to start: the password is not needed any more
     with _lock:
-        if run.cancelled_by or run.state != 'running' or \
+        if run.cancelled_by or run.refused or run.state != 'running' or \
                 not any(it['state'] in (WAITING, STARTING) for it in run.items):
-            run._password = None
+            _drop_logins(run)
 
 
 def cancel(run, by):
@@ -392,6 +419,29 @@ def _begin(run, item, starter):
     return True
 
 
+def _note_refused(run, t):
+    """True when ESXi refused the password of the run to this migration: the run starts no
+    further guest, and says why"""
+    if getattr(t, 'login_refused', False) is not True:
+        return False
+    with _lock:
+        if not run.refused:
+            run.refused = run.reason = str(getattr(t, 'error', '') or 'ESXi refused the password')[:500]
+    return True
+
+
+def _refused_in_flight(run, flying, lookup):
+    # a migration may end on it before _follow looks again: its first step is the login
+    for it in flying:
+        try:
+            t = lookup(it.get('migration_id'))
+        except Exception:
+            continue
+        if t is not None and _note_refused(run, t):
+            return True
+    return False
+
+
 def _follow(run, item, lookup):
     """Look at one migration in flight. True when it is over."""
     try:
@@ -420,6 +470,7 @@ def _follow(run, item, lookup):
         _item_set(item, 'cancelled', 'Cancelled at the switchover - the source was left running', **now)
     else:
         _item_set(item, 'failed', str(getattr(t, 'error', '') or 'The migration failed'), **now)
+        _note_refused(run, t)
     # a starter that did not hand the guest to its migration leaves it with the run till here
     let_go(run.vmware_id, item['vm_id'], run.holder)
     return True
@@ -445,11 +496,18 @@ def work(run, starter, lookup):
                 _let_go(run)
                 return
             with _lock:
-                cancelled_by = run.cancelled_by
+                cancelled_by, refused = run.cancelled_by, run.refused
             if cancelled_by:
                 _end_waiting(run, 'cancelled', f'Not started: cancelled by {cancelled_by}')
+            elif refused:
+                # MK Dec 2026 (#1414) - every guest starts with the one password of the run:
+                # after ESXi refused it, each further start was one more failed login there,
+                # and ESXi locks the account after a few
+                _end_waiting(run, 'cancelled', 'Not started: ESXi refused the password of the run')
             else:
                 while len(flying) < run.width and not _settling(flying, lookup):
+                    if _refused_in_flight(run, flying, lookup):
+                        break
                     item = _claim(run)
                     if item is None:
                         break
@@ -476,9 +534,9 @@ def _finish(run):
     from pegaprox.utils.audit import log_audit
     with _lock:
         if run.state == 'running':
-            run.state = 'cancelled' if run.cancelled_by else 'done'
+            run.state = 'cancelled' if run.cancelled_by else ('stopped' if run.refused else 'done')
         run.finished = time.time()
-        run._password = None
+        _drop_logins(run)
         items = [dict(it) for it in run.items]
     _let_go_all(run)
     by = {}

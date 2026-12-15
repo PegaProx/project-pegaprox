@@ -46,6 +46,17 @@ DEFAULT_TENANT_ID = 'default'
 # how long a clusters.fed_owner column that could not be added is not tried again
 FED_OWNER_RETRY_SECONDS = 60
 
+# MK Dec 2026 - classic Corporate is gone with 1.6. Its accounts and an interface lock on it
+# move to Corporate Redesigned, the skin it carried (retire_classic_corporate). A row or a
+# setting that still says 'corporate' (a backup restored later, a standby that has not had
+# the next sync yet) is read as the redesign, so the old value never reaches a browser
+RETIRED_UI_LAYOUTS = {'corporate': 'corporate-redesigned'}
+
+
+def current_ui_layout(value):
+    """The layout a stored or requested ui_layout means today."""
+    return RETIRED_UI_LAYOUTS.get(value, value) if isinstance(value, str) else value
+
 # Options of a run started by hand that a rolling update schedule carries too, added in
 # place; a schedule saved before them gets the safe value of the default
 UPDATE_SCHEDULE_RUN_COLUMNS = (
@@ -77,6 +88,38 @@ except ImportError:
 # which is what makes the difference a bug rather than a decision. Empty is stored as
 # '[]' by the write path and as NULL/'' by older rows.
 _NON_EMPTY_GRANT = " AND permissions IS NOT NULL AND TRIM(permissions) NOT IN ('', '[]')"
+
+# MK Dec 2026 (#1132) - the thinning of the SMART history: a sample older than a day goes when
+# the same disk has an older sample in the same hour. The range of ts is that of the statement
+# (one slice at a time, PegaProxDB._smart_delete_in_slices)
+_SMART_THINNING = '''
+    DELETE FROM smart_history
+    WHERE ts >= ? AND ts < ?
+      AND EXISTS (SELECT 1 FROM smart_history AS older
+                  WHERE older.cluster_id = smart_history.cluster_id
+                    AND older.node = smart_history.node
+                    AND older.disk = smart_history.disk
+                    AND older.ts >= (smart_history.ts / 3600) * 3600
+                    AND older.ts < (smart_history.ts / 3600) * 3600 + 3600
+                    AND older.id < smart_history.id)
+'''
+
+# MK Dec 2026 (#1132) - the history of a deleted cluster goes in batches over the index of the
+# cluster, each committed on its own and a breath between two
+_SMART_DELETE_BATCH = 2000
+
+
+def _let_the_hub_breathe():
+    """A yield between two heavy statements of one job, so the other greenlets run in between;
+    nothing without gevent. Everything PegaProx does runs on one thread, and a second of
+    SQLite in one statement is a second of the whole server standing still. A millisecond
+    through the project's yield_to_hub, not gevent's sleep(0): that comes back before the
+    hub looks at its timers and sockets."""
+    try:
+        from pegaprox.utils.concurrent import yield_to_hub
+        yield_to_hub()
+    except Exception:
+        pass
 
 
 def _group_grant_spellings(group):
@@ -189,8 +232,12 @@ def _replay_sr_failover_state(cursor):
             else:
                 where[(plan_id, int(vmid))] = (kind, done)
     for (plan_id, vmid), (kind, done) in where.items():
-        cursor.execute("UPDATE site_recovery_vms SET failed_over = ?, failed_over_at = ? "
-                       "WHERE plan_id = ? AND vmid = ?", (kind, done, plan_id, vmid))
+        # MK Dec 2026 (#806) - what is owed to the copy left at the source: an emergency mark
+        # from before the fence existed is for an admin to confirm (the source copy may be the
+        # one in use by now), a planned failover took the copy with it
+        cursor.execute("UPDATE site_recovery_vms SET failed_over = ?, failed_over_at = ?, fence_state = ? "
+                       "WHERE plan_id = ? AND vmid = ?",
+                       (kind, done, 'review' if kind == 'emergency' else 'gone', plan_id, vmid))
     return len(where)
 
 
@@ -347,6 +394,24 @@ class PegaProxDB:
             dbcrypto.wal_normal(self._local.conn)
         return self._local.conn
     
+    def release_connection(self):
+        """Close this thread's connection (a greenlet's under gevent), unless a transaction
+        is open on it; the next use opens a new one. True when one was closed.
+
+        MK Nov 2026 - for a console, whose greenlet relays for hours once it is set up and
+        reads nothing more: the connection it opened to sign in stayed open as long, two
+        descriptors (the file and its WAL) and its page cache per console.
+        """
+        conn = getattr(self._local, 'conn', None)
+        if conn is None or conn.in_transaction:
+            return False
+        self._local.conn = None
+        try:
+            conn.close()
+        except Exception as e:
+            logging.debug(f"[DB] closing a released connection: {e}")
+        return True
+
     @property
     def conn(self):
         return self._get_connection()
@@ -787,6 +852,43 @@ class PegaProxDB:
         ''')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_rolling_runs_cluster '
                        'ON rolling_update_runs(cluster_id, started_at)')
+
+        # MK Nov 2026 (#1278) - ESXi migrations and their whole log, kept past a restart
+        # (core/v2p_history.py). summary is what the task's to_dict() said at the last write;
+        # target_cluster, vmware_id and vm_id are what the routes check before they show a run.
+        # The log sits in chunks of 500 lines, so a write sends what is new. Per instance
+        # (core/ha.py LOCAL_TABLES).
+        try:
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS v2p_migration_runs (
+                    id TEXT PRIMARY KEY,
+                    vmware_id TEXT NOT NULL DEFAULT '',
+                    vm_id TEXT NOT NULL DEFAULT '',
+                    vm_name TEXT NOT NULL DEFAULT '',
+                    target_cluster TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    phase TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '{}',
+                    log_total INTEGER NOT NULL DEFAULT 0,
+                    log_dropped INTEGER NOT NULL DEFAULT 0,
+                    started_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_v2p_runs_started '
+                           'ON v2p_migration_runs(started_at)')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS v2p_migration_log (
+                    run_id TEXT NOT NULL,
+                    chunk INTEGER NOT NULL,
+                    lines TEXT NOT NULL DEFAULT '[]',
+                    PRIMARY KEY (run_id, chunk)
+                )
+            ''')
+        except Exception as e:
+            logging.error(f"ESXi migration history tables could not be created, finished "
+                          f"migrations stay in memory only: {e}")
 
         # Server settings table
         cursor.execute('''
@@ -1471,7 +1573,7 @@ class PegaProxDB:
 
         except Exception as e:
             logging.error(f"Error checking users schema: {e}")
-        
+
         # Schema migration for clusters table - add group_id
         try:
             cursor.execute("PRAGMA table_info(clusters)")
@@ -1612,6 +1714,14 @@ class PegaProxDB:
                 # MK Oct 2026 - CIDR the remote migrations into this cluster dial its nodes in.
                 # Empty = off, the management host as before (core/transfer_net.py)
                 ('transfer_network', "TEXT DEFAULT ''"),
+                # MK Dec 2026 - a paused cluster keeps its row and gets no call from PegaProx
+                # until it is resumed; who paused it, when and why go along
+                ('paused', "INTEGER DEFAULT 0"),
+                ('paused_by', "TEXT DEFAULT ''"),
+                ('paused_at', "TEXT DEFAULT ''"),
+                ('paused_note', "TEXT DEFAULT ''"),
+                # the random id PVE 9.3 gives a cluster (/cluster/status), as last read
+                ('pve_cluster_id', "TEXT DEFAULT ''"),
             ]:
                 if col_name not in cluster_columns:
                     try:
@@ -1789,6 +1899,20 @@ class PegaProxDB:
         except Exception as e:
             logging.error(f"Error adding cross-cluster LB columns: {e}")
 
+        # MK Dec 2026 - the group routes no longer give a group the default tenant. One that has
+        # it from before keeps it, so who sees what stays as it was: the default tenant's accounts
+        # without a cluster list of their own see only such a group's clusters, not all of them
+        # (rbac._role_clusters). The admin who set it may not know that, so every start says it
+        try:
+            cursor.execute('SELECT name FROM cluster_groups WHERE tenant_id = ?', (DEFAULT_TENANT_ID,))
+            _dflt_groups = [repr(r[0]) for r in cursor.fetchall()]
+            if _dflt_groups:
+                logging.warning(f"Cluster groups of the default tenant: {', '.join(_dflt_groups)}. Its accounts "
+                                f"without clusters of their own see only the clusters of these groups. Give the "
+                                f"groups no tenant or another one under Cluster Groups to change that")
+        except Exception as e:
+            logging.debug(f"default tenant group check skipped: {e}")
+
         # MK: Feb 2026 - cross-cluster replication jobs (snapshot-based DR)
         # native Proxmox replication only works within a cluster, this bridges clusters
         try:
@@ -1863,6 +1987,24 @@ class PegaProxDB:
                     cursor.executemany("UPDATE cross_cluster_replications SET last_ok_at = ? WHERE id = ?",
                                        [(found[j], j) for j in pending if j in found])
                 logging.info("Added last_ok_at column to cross_cluster_replications")
+            # MK Dec 2026 - the VM ID of the replica a local job cloned itself. Only a guest on it
+            # may be removed for the next run: a name or a tag on the guest can be written with
+            # vm.config. A pinned local job that went through before, and whose replica was not
+            # refused since, made the guest on its ID; one that never went through made nothing
+            if 'replica_vmid' not in cols:
+                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN replica_vmid INTEGER")
+                cursor.execute("UPDATE cross_cluster_replications SET replica_vmid = target_vmid "
+                               "WHERE source_cluster = target_cluster AND target_vmid > 0 "
+                               "AND last_ok_at IS NOT NULL AND COALESCE(last_error, '') NOT LIKE '%is not a replica%'")
+                logging.info("Added replica_vmid column to cross_cluster_replications")
+            # MK Dec 2026 (#806) - the source guest's onboot and PVE HA resource as the last
+            # run read them: the copy a failover makes authoritative gets the source's onboot,
+            # and a failback can give the guest its HA back when the record at home is lost.
+            # NULL / '' = not known
+            if 'source_onboot' not in cols:
+                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN source_onboot INTEGER")
+            if 'source_ha' not in cols:
+                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN source_ha TEXT DEFAULT ''")
         except Exception:
             pass
 
@@ -1971,7 +2113,16 @@ class PegaProxDB:
                     notes TEXT DEFAULT '',
                     failed_over TEXT DEFAULT '',
                     failed_over_at TEXT DEFAULT '',
-                    failed_over_vmid INTEGER
+                    failed_over_vmid INTEGER,
+                    fence_state TEXT DEFAULT '',
+                    fence_note TEXT DEFAULT '',
+                    fence_at TEXT DEFAULT '',
+                    source_diverged INTEGER DEFAULT 0,
+                    source_restore TEXT DEFAULT '',
+                    sr_phase TEXT DEFAULT '',
+                    sr_phase_task TEXT DEFAULT '',
+                    failback_base TEXT DEFAULT '',
+                    target_started INTEGER DEFAULT 0
                 )
             ''')
             cursor.execute('''
@@ -2040,6 +2191,49 @@ class PegaProxDB:
                     cursor.execute("ALTER TABLE site_recovery_vms ADD COLUMN failed_over_vmid INTEGER")
             except Exception as e:
                 logging.error(f"Failed to add failed_over columns: {e}")
+            # MK Dec 2026 (#806) - the copy an emergency failover leaves at the source must not
+            # run again by itself. fence_state is that duty per guest ('' none, owed, fenced,
+            # failed, gone, review, release), source_restore what the fence changed there
+            # (JSON, written before the first change), sr_phase/sr_phase_task the step under
+            # way and the PVE task it waits on, so a restart or a new active finishes or undoes
+            # it. The marks already set get the duty they had: an emergency one is for an
+            # admin to confirm (review), nothing is stopped on the upgrade
+            try:
+                vm_cols = [row[1] for row in cursor.execute("PRAGMA table_info(site_recovery_vms)").fetchall()]
+                if 'fence_state' not in vm_cols:
+                    for col, decl in (('fence_state', "TEXT DEFAULT ''"), ('fence_note', "TEXT DEFAULT ''"),
+                                      ('fence_at', "TEXT DEFAULT ''"), ('source_diverged', 'INTEGER DEFAULT 0'),
+                                      ('source_restore', "TEXT DEFAULT ''"), ('sr_phase', "TEXT DEFAULT ''"),
+                                      ('sr_phase_task', "TEXT DEFAULT ''"), ('failback_base', "TEXT DEFAULT ''")):
+                        if col not in vm_cols:
+                            cursor.execute(f"ALTER TABLE site_recovery_vms ADD COLUMN {col} {decl}")
+                    cursor.execute("UPDATE site_recovery_vms SET fence_state = 'review' "
+                                   "WHERE failed_over = 'emergency'")
+                    cursor.execute("UPDATE site_recovery_vms SET fence_state = 'gone' "
+                                   "WHERE failed_over = 'planned'")
+                    # a plan whose last run went through stayed without auto-failover until now;
+                    # from here such a plan is armed. Nothing automatic changes with the update
+                    # itself: those plans get the switch off, an admin turns it on again
+                    cursor.execute("UPDATE site_recovery_plans SET auto_failover = 0 "
+                                   "WHERE auto_failover = 1 AND status = 'completed'")
+                    if cursor.rowcount:
+                        logging.warning(f"Site Recovery: auto-failover switched off on {cursor.rowcount} "
+                                        f"plan(s) whose last run completed; switch it on again in the plan "
+                                        f"settings to arm them")
+                    logging.info("Added the fence columns to site_recovery_vms; emergency marks "
+                                 "from before wait for an admin's review")
+                # whether PegaProx saw the start of the copy on the target go through: such a
+                # failover is not undone (that copy took writes), whatever a node's task list
+                # and its clock say
+                if 'target_started' not in vm_cols:
+                    cursor.execute("ALTER TABLE site_recovery_vms ADD COLUMN target_started INTEGER DEFAULT 0")
+                # the fence loop's one query per tick finds nothing in normal times
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_sr_vms_fence ON site_recovery_vms(fence_state) "
+                               "WHERE failed_over > '' OR fence_state != '' OR sr_phase != ''")
+                # the reverse hold of a replication job and the gates on the target side
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_sr_vms_fovmid ON site_recovery_vms(failed_over_vmid)')
+            except Exception as e:
+                logging.error(f"Failed to add the fence columns of site_recovery_vms: {e}")
             logging.info("Ensured site_recovery tables exist")
         except Exception as e:
             logging.error(f"Error creating site_recovery tables: {e}")
@@ -2857,9 +3051,435 @@ class PegaProxDB:
         except Exception as e:
             logging.error(f"Error creating hardening_profiles table: {e}")
 
+        # MK Nov 2026 - OCFS2 shared datastores (core/ocfs2_state.py). One domain is one o2cb
+        # cluster, named pp + 10 random characters and unique in this database; its nodes
+        # carry the o2cb number PegaProx gave them, a node sits in one domain at most. The
+        # files on the nodes stay what counts, these rows are what PegaProx expects there.
+        # No credentials anywhere in here. Shared with the standbys, parents before children
+        # in core/ha.py SYNC_TABLES: a sync empties each table before it fills it, and
+        # emptying ocfs2_domains takes the LUNs, nodes and datastores with it.
+        # Never INSERT OR REPLACE a domain row: the replace is a delete, and the cascade
+        # with it drops its nodes, datastores and LUNs. Nor a row of ocfs2_luns: its
+        # region_position is the place o2cb gave the region, and a second insert would hand
+        # out another one.
+        # hb_luns is the heartbeat list from before ocfs2_luns. The move further down takes
+        # it over once and leaves '[]' behind; nothing reads it after that.
+        try:
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_domains (
+                    name TEXT PRIMARY KEY CHECK (length(name) = 12 AND name GLOB
+                        'pp[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9]'),
+                    cluster_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '' CHECK (length(display_name) <= 64),
+                    heartbeat_mode TEXT NOT NULL DEFAULT 'global' CHECK (heartbeat_mode = 'global'),
+                    threshold INTEGER NOT NULL
+                        CHECK (typeof(threshold) = 'integer' AND threshold BETWEEN 3 AND 61),
+                    hb_luns TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(hb_luns) AND json_type(hb_luns) = 'array'),
+                    generation TEXT NOT NULL DEFAULT '' CHECK (generation = '' OR
+                        (length(generation) = 64 AND generation NOT GLOB '*[^0-9a-f]*')),
+                    aio_autofix INTEGER NOT NULL DEFAULT 1 CHECK (aio_autofix IN (0, 1)),
+                    ha_maintenance INTEGER NOT NULL DEFAULT 1 CHECK (ha_maintenance IN (0, 1)),
+                    targets TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(targets) AND json_type(targets) = 'array'),
+                    held TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(held) AND json_type(held) = 'array'),
+                    region_target INTEGER NOT NULL DEFAULT 4 CHECK (region_target IN (3, 4, 5)),
+                    primary_array TEXT NOT NULL DEFAULT '' CHECK (length(primary_array) <= 64),
+                    placement_ack TEXT NOT NULL DEFAULT '' CHECK (length(placement_ack) <= 80),
+                    retired TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(retired) AND json_type(retired) = 'array'),
+                    pending TEXT NOT NULL DEFAULT ''
+                        CHECK (pending = '' OR (json_valid(pending) AND json_type(pending) = 'object')),
+                    ha_expected INTEGER NOT NULL DEFAULT 1 CHECK (ha_expected IN (0, 1)),
+                    pause_on_error INTEGER NOT NULL DEFAULT 0 CHECK (pause_on_error IN (0, 1)),
+                    dead_time TEXT NOT NULL DEFAULT 'standard' CHECK (dead_time IN ('standard', 'fast')),
+                    dead_time_basis TEXT NOT NULL DEFAULT ''
+                        CHECK (dead_time_basis IN ('', 'spread', 'measured')),
+                    plan_nodes INTEGER NOT NULL DEFAULT 0
+                        CHECK (typeof(plan_nodes) = 'integer' AND plan_nodes BETWEEN 0 AND 32),
+                    kernel_pin_guard INTEGER NOT NULL DEFAULT 0 CHECK (kernel_pin_guard IN (0, 1)),
+                    kernel_check TEXT NOT NULL DEFAULT 'later' CHECK (kernel_check IN ('after', 'later')),
+                    kernel_check_node TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_node) <= 63),
+                    kernel_check_kernel TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_kernel) <= 64),
+                    kernel_check_why TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_why) <= 300),
+                    known_regions TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(known_regions) AND json_type(known_regions) = 'array'),
+                    created_by TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (name, cluster_id)
+                )
+            ''')
+            # what domain.conf carries besides the rows above (the switch of the gate, the
+            # iSCSI targets the SAN unit logs in, the packages the apt hook guards), how many
+            # regions the domain aims for and on which arrays, the o2cb numbers that left, a
+            # node or region change not finished yet, two options, the dead time mode its
+            # threshold was worked out with and what allowed a fast one (the spread of the
+            # regions, or the measured paths the admin vouched for), and the most nodes it is
+            # planned for (0: never said, older rows), whether PegaProx pins a tested kernel on
+            # a member whose next boot is not (off for a domain made before: it changes the boot
+            # configuration, so an administrator turns it on), and the kernel check chosen at the
+            # creation, the node and kernel it named and why it did not start, and the heartbeat
+            # regions it has and had, each with its LUN and the N of its <name>-hbN label where
+            # known (the LUN of a removed one may come back with that label). Tables made before
+            # these columns get them here
+            have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_domains)').fetchall()}
+            for col, decl in (('ha_maintenance', "INTEGER NOT NULL DEFAULT 1 CHECK (ha_maintenance IN (0, 1))"),
+                              ('targets', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(targets) AND "
+                                          "json_type(targets) = 'array')"),
+                              ('held', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(held) AND "
+                                       "json_type(held) = 'array')"),
+                              ('region_target', "INTEGER NOT NULL DEFAULT 4 CHECK (region_target IN (3, 4, 5))"),
+                              ('primary_array', "TEXT NOT NULL DEFAULT '' CHECK (length(primary_array) <= 64)"),
+                              ('placement_ack', "TEXT NOT NULL DEFAULT '' CHECK (length(placement_ack) <= 80)"),
+                              ('retired', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(retired) AND "
+                                          "json_type(retired) = 'array')"),
+                              ('pending', "TEXT NOT NULL DEFAULT '' CHECK (pending = '' OR "
+                                          "(json_valid(pending) AND json_type(pending) = 'object'))"),
+                              ('ha_expected', "INTEGER NOT NULL DEFAULT 1 CHECK (ha_expected IN (0, 1))"),
+                              ('pause_on_error', "INTEGER NOT NULL DEFAULT 0 CHECK (pause_on_error IN (0, 1))"),
+                              ('dead_time', "TEXT NOT NULL DEFAULT 'standard' CHECK (dead_time IN "
+                                            "('standard', 'fast'))"),
+                              ('dead_time_basis', "TEXT NOT NULL DEFAULT '' CHECK (dead_time_basis IN "
+                                                  "('', 'spread', 'measured'))"),
+                              ('plan_nodes', "INTEGER NOT NULL DEFAULT 0 CHECK (typeof(plan_nodes) = 'integer' "
+                                             "AND plan_nodes BETWEEN 0 AND 32)"),
+                              ('kernel_pin_guard', "INTEGER NOT NULL DEFAULT 0 CHECK (kernel_pin_guard IN (0, 1))"),
+                              ('kernel_check', "TEXT NOT NULL DEFAULT 'later' CHECK (kernel_check IN "
+                                               "('after', 'later'))"),
+                              ('kernel_check_node', "TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_node) <= 63)"),
+                              ('kernel_check_kernel', "TEXT NOT NULL DEFAULT '' CHECK "
+                                                      "(length(kernel_check_kernel) <= 64)"),
+                              ('kernel_check_why', "TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_why) <= 300)"),
+                              ('known_regions', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(known_regions) AND "
+                                                "json_type(known_regions) = 'array')")):
+                if col not in have:
+                    cursor.execute(f'ALTER TABLE ocfs2_domains ADD COLUMN {col} {decl}')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_domain_nodes (
+                    domain TEXT NOT NULL,
+                    cluster_id TEXT NOT NULL,
+                    node TEXT NOT NULL CHECK (length(node) BETWEEN 1 AND 63
+                        AND node NOT GLOB '*[^A-Za-z0-9-]*' AND node NOT GLOB '-*' AND node NOT GLOB '*-'),
+                    number INTEGER NOT NULL
+                        CHECK (typeof(number) = 'integer' AND number BETWEEN 0 AND 254),
+                    ip TEXT NOT NULL CHECK (length(ip) BETWEEN 7 AND 15 AND ip NOT GLOB '*[^0-9.]*'),
+                    added_at TEXT NOT NULL,
+                    PRIMARY KEY (domain, node),
+                    UNIQUE (domain, number),
+                    UNIQUE (domain, ip),
+                    UNIQUE (cluster_id, node),
+                    FOREIGN KEY (domain, cluster_id) REFERENCES ocfs2_domains (name, cluster_id)
+                        ON DELETE CASCADE
+                )
+            ''')
+            # snapshot_mode has no default on purpose: it is what the PVE storage was created
+            # with (snapshot-as-volume-chain), and a row that guessed it would lie
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_datastores (
+                    storeid TEXT NOT NULL CHECK (length(storeid) BETWEEN 2 AND 64
+                        AND storeid GLOB '[A-Za-z]*' AND storeid GLOB '*[A-Za-z0-9]'
+                        AND storeid NOT GLOB '*[^A-Za-z0-9_.-]*'),
+                    domain TEXT NOT NULL,
+                    cluster_id TEXT NOT NULL,
+                    wwid TEXT NOT NULL UNIQUE CHECK (length(wwid) BETWEEN 2 AND 128
+                        AND wwid GLOB '[0-9A-Za-z]*' AND wwid NOT GLOB '*[^0-9A-Za-z._:-]*'),
+                    fs_uuid TEXT NOT NULL UNIQUE
+                        CHECK (length(fs_uuid) = 32 AND fs_uuid NOT GLOB '*[^0-9A-F]*'),
+                    slots INTEGER NOT NULL CHECK (typeof(slots) = 'integer' AND slots BETWEEN 1 AND 255),
+                    cluster_size INTEGER NOT NULL CHECK (cluster_size IN
+                        (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)),
+                    size_bytes INTEGER NOT NULL CHECK (typeof(size_bytes) = 'integer' AND size_bytes > 0),
+                    localalloc_mb INTEGER NOT NULL
+                        CHECK (typeof(localalloc_mb) = 'integer' AND localalloc_mb BETWEEN 0 AND 32768),
+                    fill_limit INTEGER NOT NULL DEFAULT 90
+                        CHECK (typeof(fill_limit) = 'integer' AND fill_limit BETWEEN 80 AND 95),
+                    snapshot_mode TEXT NOT NULL CHECK (snapshot_mode IN ('internal', 'volume-chain')),
+                    preallocation TEXT NOT NULL DEFAULT 'off'
+                        CHECK (preallocation IN ('off', 'metadata', 'falloc', 'full')),
+                    guest_trim INTEGER NOT NULL DEFAULT 0 CHECK (guest_trim IN (0, 1)),
+                    space_reclaim TEXT NOT NULL DEFAULT 'daily' CHECK (space_reclaim IN ('daily', 'off')),
+                    fs_features TEXT NOT NULL DEFAULT ''
+                        CHECK (length(fs_features) <= 512 AND fs_features NOT GLOB '*[^a-z0-9 -]*'),
+                    subclusters INTEGER NOT NULL DEFAULT 0 CHECK (subclusters IN (0, 1)),
+                    overcommit_warn INTEGER DEFAULT NULL CHECK (overcommit_warn IS NULL OR
+                        (typeof(overcommit_warn) = 'integer' AND overcommit_warn BETWEEN 100 AND 1000)),
+                    created_by TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (cluster_id, storeid),
+                    FOREIGN KEY (domain, cluster_id) REFERENCES ocfs2_domains (name, cluster_id)
+                        ON DELETE CASCADE
+                )
+            ''')
+            # how new disks are allocated, whether guests may discard, the daily trim, the
+            # superblock features as the last look read them ('' = not read yet), whether
+            # PegaProx makes the new qcow2 disks there itself, with subclusters, and from which
+            # share of its size the virtual disks there make the status warn (NULL: never)
+            have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_datastores)').fetchall()}
+            for col, decl in (('preallocation', "TEXT NOT NULL DEFAULT 'off' CHECK (preallocation IN "
+                                                "('off', 'metadata', 'falloc', 'full'))"),
+                              ('guest_trim', "INTEGER NOT NULL DEFAULT 0 CHECK (guest_trim IN (0, 1))"),
+                              ('space_reclaim', "TEXT NOT NULL DEFAULT 'daily' CHECK (space_reclaim IN "
+                                                "('daily', 'off'))"),
+                              ('fs_features', "TEXT NOT NULL DEFAULT '' CHECK (length(fs_features) <= 512 AND "
+                                              "fs_features NOT GLOB '*[^a-z0-9 -]*')"),
+                              ('subclusters', "INTEGER NOT NULL DEFAULT 0 CHECK (subclusters IN (0, 1))"),
+                              ('overcommit_warn', "INTEGER DEFAULT NULL CHECK (overcommit_warn IS NULL OR "
+                                                  "(typeof(overcommit_warn) = 'integer' AND overcommit_warn "
+                                                  "BETWEEN 100 AND 1000))")):
+                if col not in have:
+                    cursor.execute(f'ALTER TABLE ocfs2_datastores ADD COLUMN {col} {decl}')
+            # Every LUN a domain owns, one row each: a datastore's (role datastore, the same
+            # wwid and uuid = fs_uuid as its datastore row) or one that only heartbeats (a
+            # formatted heartbeat LUN, or a datastore LUN kept as a region after its
+            # datastore went). region_position is the order o2cb learnt the regions in, NULL
+            # for a LUN that is no region; a heartbeat LUN always is one. A removal leaves a
+            # gap, a region added again goes last, as o2cb does it.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_luns (
+                    wwid TEXT PRIMARY KEY CHECK (length(wwid) BETWEEN 2 AND 128
+                        AND wwid GLOB '[0-9A-Za-z]*' AND wwid NOT GLOB '*[^0-9A-Za-z._:-]*'),
+                    domain TEXT NOT NULL,
+                    cluster_id TEXT NOT NULL,
+                    uuid TEXT NOT NULL UNIQUE CHECK (length(uuid) = 32 AND uuid NOT GLOB '*[^0-9A-F]*'),
+                    role TEXT NOT NULL CHECK (role IN ('datastore', 'heartbeat')),
+                    origin TEXT NOT NULL CHECK (origin IN ('datastore', 'formatted', 'kept')),
+                    former_storeid TEXT NOT NULL DEFAULT '' CHECK (length(former_storeid) <= 64),
+                    array_key TEXT NOT NULL DEFAULT '' CHECK (length(array_key) <= 64),
+                    array_source TEXT NOT NULL DEFAULT 'unknown'
+                        CHECK (array_source IN ('probe', 'admin', 'unknown')),
+                    region_pref TEXT NOT NULL DEFAULT 'auto' CHECK (region_pref IN ('auto', 'prefer', 'exclude')),
+                    region_position INTEGER CHECK (region_position IS NULL OR
+                        (typeof(region_position) = 'integer' AND region_position BETWEEN 1 AND 1000000)),
+                    added_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (domain, region_position),
+                    CHECK (role = 'datastore' OR region_position IS NOT NULL),
+                    CHECK ((role = 'datastore') = (origin = 'datastore')),
+                    CHECK (origin = 'kept' OR former_storeid = ''),
+                    FOREIGN KEY (domain, cluster_id) REFERENCES ocfs2_domains (name, cluster_id)
+                        ON DELETE CASCADE
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS ocfs2_luns_domain ON ocfs2_luns (domain, region_position)')
+            # A job outlives its domain (the log of removing one is kept), so no key to it.
+            # The claim is held while the row is running: the partial index lets one running
+            # job per claim exist, and only a change of state lets go of it, a lease that ran
+            # out included (the next active marks such a job interrupted).
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_jobs (
+                    id TEXT PRIMARY KEY CHECK (length(id) = 16 AND id NOT GLOB '*[^0-9a-f]*'),
+                    cluster_id TEXT NOT NULL,
+                    domain TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL CHECK (length(kind) BETWEEN 1 AND 40 AND kind NOT GLOB '*[^a-z0-9_-]*'),
+                    claim TEXT NOT NULL CHECK (length(claim) BETWEEN 3 AND 200),
+                    state TEXT NOT NULL
+                        CHECK (state IN ('running', 'done', 'failed', 'partial', 'interrupted')),
+                    holder TEXT NOT NULL DEFAULT '',
+                    lease_until INTEGER NOT NULL DEFAULT 0,
+                    cover_until INTEGER NOT NULL DEFAULT 0,
+                    digest TEXT NOT NULL DEFAULT '' CHECK (digest = '' OR
+                        (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*')),
+                    started_by TEXT NOT NULL DEFAULT '',
+                    steps TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(steps) AND json_type(steps) = 'array'),
+                    error TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    finished_at TEXT
+                )
+            ''')
+            # the deadline of the last command a job sent to a node: after a restart a job of
+            # this host whose process is gone lets go of its claim once that is past, not only
+            # when its lease runs out. Tables made before get it here
+            have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_jobs)').fetchall()}
+            if 'cover_until' not in have:
+                cursor.execute('ALTER TABLE ocfs2_jobs ADD COLUMN cover_until INTEGER NOT NULL DEFAULT 0')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ocfs2_jobs_cluster '
+                           'ON ocfs2_jobs(cluster_id, created_at)')
+            cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ocfs2_jobs_claim "
+                           "ON ocfs2_jobs(claim) WHERE state = 'running'")
+            # the kernels an administrator marked as tested with OCFS2, on top of the list
+            # PegaProx ships (core/ocfs2_kernels.py): an exact uname -r or a series like 7.0.
+            # Server-wide, no cluster_id, so a cluster delete leaves them
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_kernels (
+                    kernel TEXT PRIMARY KEY CHECK (length(kernel) BETWEEN 1 AND 64 AND kernel GLOB '[0-9]*'
+                        AND kernel NOT GLOB '*[^A-Za-z0-9.+_~-]*'),
+                    note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 200),
+                    added_by TEXT NOT NULL DEFAULT '',
+                    added_at TEXT NOT NULL
+                )
+            ''')
+            # a kernel check that ran on a node of a cluster (core/ocfs2_kq.py): it rates that
+            # exact release for that cluster only, tested or bad. A later run of the same
+            # release replaces it; an admin deletes a bad one
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_kernel_checks (
+                    cluster_id TEXT NOT NULL,
+                    kernel TEXT NOT NULL CHECK (length(kernel) BETWEEN 1 AND 64 AND kernel GLOB '[0-9]*'
+                        AND kernel NOT GLOB '*[^A-Za-z0-9.+_~-]*'),
+                    node TEXT NOT NULL CHECK (length(node) BETWEEN 1 AND 63 AND node NOT GLOB '*[^A-Za-z0-9-]*'),
+                    result TEXT NOT NULL CHECK (result IN ('ok', 'bad')),
+                    checks TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(checks) AND json_type(checks) = 'array'),
+                    soak_minutes INTEGER NOT NULL DEFAULT 0 CHECK (soak_minutes BETWEEN 0 AND 1440),
+                    why TEXT NOT NULL DEFAULT '' CHECK (length(why) <= 300),
+                    job_id TEXT NOT NULL DEFAULT '',
+                    checked_by TEXT NOT NULL DEFAULT '',
+                    checked_at TEXT NOT NULL,
+                    PRIMARY KEY (cluster_id, kernel)
+                )
+            ''')
+            # the kernel pins PegaProx set on a node: the guard's, one a check runs with, and the
+            # one a failed check keeps. A pin that is not here is the admin's, and PegaProx never
+            # touches it
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_kernel_pins (
+                    cluster_id TEXT NOT NULL,
+                    node TEXT NOT NULL CHECK (length(node) BETWEEN 1 AND 63 AND node NOT GLOB '*[^A-Za-z0-9-]*'),
+                    kernel TEXT NOT NULL CHECK (length(kernel) BETWEEN 1 AND 64 AND kernel GLOB '[0-9]*'
+                        AND kernel NOT GLOB '*[^A-Za-z0-9.+_~-]*'),
+                    reason TEXT NOT NULL CHECK (reason IN ('guard', 'failed', 'check')),
+                    held TEXT NOT NULL DEFAULT '' CHECK (length(held) <= 64),
+                    why TEXT NOT NULL DEFAULT '' CHECK (length(why) <= 300),
+                    hold INTEGER NOT NULL DEFAULT 0 CHECK (hold IN (0, 1)),
+                    job_id TEXT NOT NULL DEFAULT '',
+                    pinned_at TEXT NOT NULL,
+                    PRIMARY KEY (cluster_id, node)
+                )
+            ''')
+            # where a kernel check stands, one row per job: what the job view and the status
+            # say of it, and the pin the node had before (put back after a run that passed)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_kernel_runs (
+                    job_id TEXT PRIMARY KEY CHECK (length(job_id) = 16 AND job_id NOT GLOB '*[^0-9a-f]*'),
+                    cluster_id TEXT NOT NULL,
+                    domain TEXT NOT NULL DEFAULT '',
+                    node TEXT NOT NULL,
+                    kernel TEXT NOT NULL,
+                    variant TEXT NOT NULL CHECK (variant IN ('candidate', 'running')),
+                    step TEXT NOT NULL DEFAULT '' CHECK (length(step) <= 40),
+                    soak_until INTEGER,
+                    checks TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(checks) AND json_type(checks) = 'array'),
+                    result TEXT NOT NULL DEFAULT '' CHECK (result IN ('', 'tested', 'bad')),
+                    pinned TEXT NOT NULL DEFAULT '' CHECK (pinned = '' OR json_valid(pinned)),
+                    before_pin TEXT NOT NULL DEFAULT '' CHECK (length(before_pin) <= 64),
+                    out TEXT NOT NULL DEFAULT '' CHECK (out IN ('', 'yes', 'no')),
+                    updated_at TEXT NOT NULL
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ocfs2_kernel_runs_node '
+                           'ON ocfs2_kernel_runs(cluster_id, node, updated_at)')
+        except Exception as e:
+            logging.error(f"Error creating the OCFS2 tables: {e}")
+        try:
+            conn.commit()
+            self._move_ocfs2_hb_luns(conn)
+        except Exception as e:
+            logging.error(f"Error moving the OCFS2 heartbeat LUNs into ocfs2_luns: {e}")
+
+        # MK Dec 2026 (#1132) - the SMART values of every physical disk, one sample per disk
+        # and pass of background/smart_history.py; ts is the epoch second of the pass. A
+        # history of this host (core/ha.py LOCAL_TABLES) like node_state_history: what this
+        # instance read itself. The index on (cluster_id, node, disk, ts) serves the read of
+        # one disk and the thinning by the hour, the one with the device path the lookup of a
+        # disk asked for by its path, the one on ts the pruning. The CHECKs hold what the
+        # collector cuts (background/smart_history.py): a name, a path and a node are short.
+        try:
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS smart_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cluster_id TEXT NOT NULL,
+                    node TEXT NOT NULL CHECK (length(node) BETWEEN 1 AND 63),
+                    disk TEXT NOT NULL CHECK (length(disk) BETWEEN 1 AND 255),
+                    devpath TEXT NOT NULL DEFAULT '' CHECK (length(devpath) <= 255),
+                    ts INTEGER NOT NULL,
+                    health TEXT NOT NULL DEFAULT '' CHECK (length(health) <= 40),
+                    wearout INTEGER, reallocated INTEGER, pending INTEGER, media_errors INTEGER,
+                    temperature INTEGER, hours INTEGER
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_smart_history_disk '
+                           'ON smart_history(cluster_id, node, disk, ts)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_smart_history_path '
+                           'ON smart_history(cluster_id, node, devpath, ts)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_smart_history_ts ON smart_history(ts)')
+        except Exception as e:
+            logging.error(f"Error creating smart_history table: {e}")
+
         conn.commit()
         logging.info("DB schema initialized")
-    
+
+    def retire_classic_corporate(self):
+        """Every account on classic Corporate and an interface lock on it go to Corporate
+        Redesigned. main() runs it on each start and it finds nothing the second time.
+
+        Only where ha.is_active(), which main() asks after the boot checks read the state file:
+        the rows a standby holds are the active's, and a change made there would be kept as one
+        not carried over at the next sync. It reads them as the redesign until the active hands
+        out its own, moved by this step (current_ui_layout). Never raises."""
+        try:
+            cursor = self.conn.cursor()
+            moved = cursor.execute("UPDATE users SET ui_layout = 'corporate-redesigned' "
+                                   "WHERE ui_layout = 'corporate'").rowcount
+            # save_server_setting stores JSON, a restored or hand-made row can be the bare word
+            pinned = cursor.execute("UPDATE server_settings SET value = ? WHERE key = 'ui_layout_lock' "
+                                    "AND value IN (?, 'corporate')",
+                                    (json.dumps('corporate-redesigned'), json.dumps('corporate'))).rowcount
+            cursor.connection.commit()
+            if moved:
+                logging.info(f"Moved {moved} account(s) from classic Corporate to Corporate Redesigned")
+            if pinned:
+                logging.info("The interface lock on classic Corporate now pins Corporate Redesigned")
+        except Exception as e:
+            logging.error(f"Could not move classic Corporate accounts to Corporate Redesigned: {e}")
+
+    # MK Dec 2026 - the heartbeat LUNs of a domain sat in ocfs2_domains.hb_luns until
+    # ocfs2_luns took over. Each domain moves once, in a transaction of its own: every entry
+    # becomes a heartbeat row at its place in the list (the order o2cb learnt the regions
+    # in), every datastore a row that is no region, then hb_luns is emptied. Plain SQL on
+    # purpose, ocfs2_state imports this module. A domain that has rows in ocfs2_luns
+    # already, or an entry without its region, stays as it was and is logged.
+    _OCFS2_REGION = re.compile(r'[0-9A-F]{32}')
+    _OCFS2_ARRAY = re.compile(r'[^\x00-\x1f\x7f,]{1,64}')
+
+    def _move_ocfs2_hb_luns(self, conn):
+        rows = conn.execute("SELECT name, cluster_id, hb_luns FROM ocfs2_domains WHERE hb_luns != '[]'").fetchall()
+        for r in rows:
+            name, cid = r['name'], r['cluster_id']
+            try:
+                if conn.execute('SELECT 1 FROM ocfs2_luns WHERE domain = ?', (name,)).fetchone():
+                    raise ValueError('it has rows in ocfs2_luns already')
+                entries = []
+                for lun in json.loads(r['hb_luns']):
+                    lun = lun if isinstance(lun, dict) else {}
+                    region = lun.get('region')
+                    region = region.replace('-', '').upper() if isinstance(region, str) else ''
+                    if not self._OCFS2_REGION.fullmatch(region) or not isinstance(lun.get('wwid'), str):
+                        raise ValueError(f"heartbeat LUN {str(lun.get('wwid'))[:40]} has no region")
+                    # a label the new column would refuse is dropped: the array counts as
+                    # unknown then, and the admin names it again
+                    array = lun.get('array') if isinstance(lun.get('array'), str) else ''
+                    named = bool(self._OCFS2_ARRAY.fullmatch(array))
+                    entries.append((lun['wwid'], region, array if named else '', 'admin' if named else 'unknown'))
+                now = datetime.now(timezone.utc).isoformat(timespec='seconds')
+                for position, (wwid, region, key, source) in enumerate(entries, 1):
+                    conn.execute("INSERT INTO ocfs2_luns (wwid, domain, cluster_id, uuid, role, origin, array_key, "
+                                 "array_source, region_position, added_at, updated_at) "
+                                 "VALUES (?, ?, ?, ?, 'heartbeat', 'formatted', ?, ?, ?, ?, ?)",
+                                 (wwid, name, cid, region, key, source, position, now, now))
+                for ds in conn.execute('SELECT wwid, fs_uuid FROM ocfs2_datastores WHERE domain = ? AND cluster_id = ?',
+                                       (name, cid)).fetchall():
+                    conn.execute("INSERT INTO ocfs2_luns (wwid, domain, cluster_id, uuid, role, origin, added_at, "
+                                 "updated_at) VALUES (?, ?, ?, ?, 'datastore', 'datastore', ?, ?)",
+                                 (ds['wwid'], name, cid, ds['fs_uuid'], now, now))
+                conn.execute("UPDATE ocfs2_domains SET hb_luns = '[]' WHERE name = ? AND cluster_id = ?", (name, cid))
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                logging.error(f"[OCFS2] the heartbeat LUNs of domain {name} stay in hb_luns: {e}")
+
     def _encrypt(self, data: str) -> str:
         """encrypt sensitive stuff"""
         if not data:
@@ -4198,9 +4818,25 @@ class PegaProxDB:
                 'location_label': row['location_label'] if 'location_label' in row.keys() and row['location_label'] else '',
                 'node_ui_suffix': row['node_ui_suffix'] if 'node_ui_suffix' in row.keys() and row['node_ui_suffix'] else '',
                 'transfer_network': row['transfer_network'] if 'transfer_network' in row.keys() and row['transfer_network'] else '',
+                **self._pause_fields_of(row),
             }
 
         return clusters
+
+    @staticmethod
+    def _pause_fields_of(row):
+        """The pause of a cluster row and the PVE cluster id last read, for both readers."""
+        keys = row.keys()
+
+        def text(col):
+            return str(row[col] or '') if col in keys else ''
+        return {
+            'paused': bool(row['paused']) if 'paused' in keys else False,
+            'paused_by': text('paused_by'),
+            'paused_at': text('paused_at'),
+            'paused_note': text('paused_note'),
+            'pve_cluster_id': text('pve_cluster_id'),
+        }
 
     def get_cluster(self, cluster_id: str) -> dict:
         """Get single cluster"""
@@ -4306,6 +4942,7 @@ class PegaProxDB:
             'longitude': float(row['longitude']) if 'longitude' in row.keys() and row['longitude'] is not None else None,
             'location_label': row['location_label'] if 'location_label' in row.keys() and row['location_label'] else '',
             'transfer_network': row['transfer_network'] if 'transfer_network' in row.keys() and row['transfer_network'] else '',
+            **self._pause_fields_of(row),
         }
 
     def save_cluster(self, cluster_id: str, data: dict):
@@ -4338,7 +4975,9 @@ class PegaProxDB:
         # MK: Mar 2026 - preserve group_id/display_name/sort_order that aren't in config data (#111)
         cursor.execute('SELECT group_id, display_name, sort_order, created_at, '
                        'proxlb_tags_enabled, proxlb_pins_auto_migrate, proxlb_pins_strict, '
-                       'migration_cooldown, transfer_network, smbios_autoconfig FROM clusters WHERE id = ?', (cluster_id,))
+                       'migration_cooldown, transfer_network, smbios_autoconfig, '
+                       'paused, paused_by, paused_at, paused_note, pve_cluster_id '
+                       'FROM clusters WHERE id = ?', (cluster_id,))
         existing = cursor.fetchone()
 
         # MK May 2026 — preserve previously-set worldmap location across save_cluster
@@ -4379,9 +5018,11 @@ class PegaProxDB:
              node_ui_suffix,
              proxlb_tags_enabled, proxlb_pins_auto_migrate, proxlb_pins_strict,
              transfer_network,
+             paused, paused_by, paused_at, paused_note, pve_cluster_id,
              created_at, updated_at, fed_owner)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
                     ?, COALESCE((SELECT fed_owner FROM clusters WHERE id = ?), ''))
         ''', (
             cluster_id,
@@ -4440,6 +5081,13 @@ class PegaProxDB:
             1 if data.get('proxlb_pins_auto_migrate', existing['proxlb_pins_auto_migrate'] if existing else False) else 0,
             1 if data.get('proxlb_pins_strict', existing['proxlb_pins_strict'] if existing else False) else 0,
             str(data.get('transfer_network', existing['transfer_network'] if existing else '') or '').strip(),
+            # MK Dec 2026 - the same for the pause and the PVE cluster id: a save without them
+            # (a restore from a backup before them) keeps what is stored
+            1 if data.get('paused', existing['paused'] if existing else False) else 0,
+            str(data.get('paused_by', existing['paused_by'] if existing else '') or ''),
+            str(data.get('paused_at', existing['paused_at'] if existing else '') or ''),
+            str(data.get('paused_note', existing['paused_note'] if existing else '') or ''),
+            str(data.get('pve_cluster_id', existing['pve_cluster_id'] if existing else '') or ''),
             existing['created_at'] if existing else now,
             now,
             cluster_id
@@ -4453,6 +5101,8 @@ class PegaProxDB:
         'ha_enabled', 'ha_check_interval', 'smbios_autoconfig', 'max_migrations_per_cycle',
         # MK May 2026 — worldmap (per-cluster location).
         'latitude', 'longitude', 'location_label',
+        # the manager notes the PVE cluster id when it connects
+        'pve_cluster_id',
     })
 
     def update_cluster(self, cluster_id: str, fields: dict):
@@ -4488,6 +5138,18 @@ class PegaProxDB:
         array (not a cluster_id column) — the caller prunes that separately.
         """
         cursor = self.conn.cursor()
+        # MK Dec 2026 (#1132) - the SMART history of a cluster can be half a million rows, a second
+        # and more of SQLite on the one thread of PegaProx: it goes first, two thousand rows per
+        # statement and each committed on its own, so the one transaction of everything else
+        # stays as it is. Over the index of the cluster: it seeks the rows of the cluster and
+        # walks none of the others, so a cluster without a history costs one lookup
+        while True:
+            cursor.execute('DELETE FROM smart_history WHERE rowid IN (SELECT rowid FROM smart_history '
+                           f'WHERE cluster_id = ? LIMIT {_SMART_DELETE_BATCH})', (cluster_id,))
+            self.conn.commit()
+            if not cursor.rowcount:
+                break
+            _let_the_hub_breathe()
         cursor.execute('DELETE FROM clusters WHERE id = ?', (cluster_id,))
         # table names come from sqlite_master (not user input) → safe to interpolate; cluster_id is bound
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
@@ -4611,6 +5273,105 @@ class PegaProxDB:
         sql += ' ORDER BY at DESC, id DESC LIMIT ?'
         params.append(int(limit))
         return [dict(r) for r in self.query(sql, tuple(params))]
+
+    # MK Dec 2026 (#1132) - the SMART samples of the disks (background/smart_history.py)
+
+    def add_smart_samples(self, cluster_id, node, rows):
+        """rows: [(disk, devpath, ts, health, wearout, reallocated, pending, media_errors,
+        temperature, hours)], one transaction. The numbers are ints or None; None health and
+        devpath are stored as ''."""
+        if not rows:
+            return
+        cursor = self.conn.cursor()
+        try:
+            cursor.executemany(
+                'INSERT INTO smart_history (cluster_id, node, disk, devpath, ts, health, wearout, '
+                'reallocated, pending, media_errors, temperature, hours) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                [(cluster_id, node, disk, devpath or '', ts, health or '', wearout, reallocated,
+                  pending, media_errors, temperature, hours)
+                 for disk, devpath, ts, health, wearout, reallocated, pending, media_errors,
+                 temperature, hours in rows])
+        except Exception:
+            # MK Dec 2026 (#1132) - a row SQLite refuses must not leave the rows before it in an
+            # open transaction, where the next commit of anyone would land them
+            self.conn.rollback()
+            raise
+        self.conn.commit()
+
+    def smart_history(self, cluster_id, node, disk, since, limit=2000, until=None):
+        """The newest `limit` samples of one disk with ts >= since, and <= until where given,
+        oldest first: asked for thirty days with a small limit, the answer is the latest days,
+        not the first ones. until keeps rows dated ahead by a clock that went back from
+        taking the newest places."""
+        upper, params = ('', ()) if until is None else (' AND ts <= ?', (int(until),))
+        return [dict(r) for r in self.query(
+            'SELECT ts, health, wearout, reallocated, pending, media_errors, temperature, hours FROM ('
+            'SELECT id, ts, health, wearout, reallocated, pending, media_errors, temperature, hours '
+            f'FROM smart_history WHERE cluster_id = ? AND node = ? AND disk = ? AND ts >= ?{upper} '
+            'ORDER BY ts DESC, id DESC LIMIT ?) ORDER BY ts, id',
+            (cluster_id, node, disk, since, *params, int(limit)))]
+
+    def smart_history_disk_of(self, cluster_id, node, devpath=None, disk=None):
+        """(disk, devpath) of the newest sample of a node stored under a device path
+        (`devpath`), or of a disk key (`disk`); (None, None) when there is none."""
+        if disk is not None:
+            where, params = 'disk = ?', (disk,)
+        elif devpath is not None:
+            where, params = 'devpath = ?', (devpath,)
+        else:
+            return None, None
+        row = self.query_one(
+            'SELECT disk, devpath FROM smart_history WHERE cluster_id = ? AND node = ? '
+            f'AND {where} ORDER BY ts DESC, id DESC LIMIT 1', (cluster_id, node, *params))
+        return (row['disk'], row['devpath']) if row else (None, None)
+
+    def _smart_delete_in_slices(self, sql, low, upper, slice_seconds):
+        """The DELETE statement `sql`, which takes the range of ts from ? to ?, over [low,
+        upper): in slices of slice_seconds that each start at a stored row, committed on their
+        own, and between two the other greenlets run (_let_the_hub_breathe). A range without
+        a row runs nothing."""
+        cursor = self.conn.cursor()
+        while True:
+            first = self.query_one('SELECT MIN(ts) AS ts FROM smart_history WHERE ts >= ? AND ts < ?',
+                                   (low, upper))
+            if first is None or first['ts'] is None:
+                return
+            start = int(first['ts'])
+            end = min(upper, start + slice_seconds)
+            cursor.execute(sql, (start, end))
+            self.conn.commit()
+            low = end
+            _let_the_hub_breathe()
+
+    def prune_smart_history(self, now):
+        """The samples older than the retention go (background/smart_history.py
+        retention_days, RETENTION_DAYS by default); of those older than RAW_HOURS a disk
+        keeps only the first of each hour.
+
+        Call it before a pass stores its rows. The thinning looks at the rows from the
+        newest stored sample, or from where the last pruning stood if that is later, minus
+        RAW_HOURS on: the ones no pass thinned yet (each pass ran this before it stored), the
+        same result as looking at every row older than a day. One statement looks at one slice
+        of rows at a time (background/smart_history.py:
+        THIN_SLICE seconds, RETENTION_SLICE for the retention), so the thread is held for
+        milliseconds also after a pause, when a day of samples waits."""
+        from pegaprox.background import smart_history as _smart
+        now, raw = int(now), _smart.RAW_HOURS * 3600
+        self._smart_delete_in_slices('DELETE FROM smart_history WHERE ts >= ? AND ts < ?', 0,
+                                     now - _smart.retention_days() * 86400, _smart.RETENTION_SLICE)
+        # a sample dated in the future, from a clock that jumped and came back, must not hold
+        # the thinning of the others up: the newest that is not ahead says where to start
+        newest = self.query_one('SELECT MAX(ts) AS ts FROM smart_history WHERE ts <= ?', (now,))
+        if newest is not None and newest['ts'] is not None:
+            # MK Dec 2026 (#1132) - what was thinned is not thinned again: a pass that stored
+            # nothing left the newest sample where it was, and the range grew by the interval
+            # each time. Where the last pruning stood says where the unthinned samples begin;
+            # after a restart the newest sample says it
+            since = max(int(newest['ts']), getattr(self, '_smart_thinned_at', 0)) - raw
+            if since < now - raw:
+                self._smart_delete_in_slices(_SMART_THINNING, since, now - raw, _smart.THIN_SLICE)
+            self._smart_thinned_at = now
 
     # XCP-ng VMID mapping helpers - MK Mar 2026
     #
@@ -4736,7 +5497,7 @@ class PegaProxDB:
                 # NS: User preferences - these were missing!
                 'theme': row_dict.get('theme', ''),
                 'language': row_dict.get('language', ''),
-                'ui_layout': row_dict.get('ui_layout', 'modern'),
+                'ui_layout': current_ui_layout(row_dict.get('ui_layout', 'modern')),
                 'taskbar_auto_expand': bool(row_dict.get('taskbar_auto_expand', 1)),
                 # LW: Feb 2026 - LDAP fields
                 'auth_source': row_dict.get('auth_source', 'local'),
@@ -4810,7 +5571,7 @@ class PegaProxDB:
             'enabled': bool(row_dict.get('enabled', 1)),
             'theme': row_dict.get('theme', ''),
             'language': row_dict.get('language', ''),
-            'ui_layout': row_dict.get('ui_layout', 'modern'),
+            'ui_layout': current_ui_layout(row_dict.get('ui_layout', 'modern')),
             'taskbar_auto_expand': bool(row_dict.get('taskbar_auto_expand', 1)),  # NS: Feb 2026
             'auth_source': row_dict.get('auth_source', 'local'),
             'display_name': row_dict.get('display_name', ''),
@@ -5181,10 +5942,30 @@ class PegaProxDB:
         self.conn.commit()
     
     def save_all_sessions(self, sessions: dict):
-        """Save all sessions"""
-        for token, data in sessions.items():
-            self.save_session(token, data)
-    
+        """The sessions table as the live sessions are: a row for each one given, none for
+        any other, in one transaction.
+
+        MK Dec 2026 - this upserted every live session with a commit each (60 commits, 26 ms
+        on the hub per login, logout or expiry at 25 users) and never removed the row of a
+        session that had ended: logout, rotation, expiry and the per-user cap left theirs, so a
+        job that logs in every minute added 1440 rows a day until the next restart."""
+        rows = [(hashlib.sha256(token.encode()).hexdigest(), data.get('user', ''),
+                 data.get('created', ''), data.get('expires', ''), data.get('ip', ''),
+                 data.get('user_agent', '')) for token, data in sessions.items()]
+        live = {r[0] for r in rows}
+        conn = self.conn
+        cursor = conn.cursor()
+        cursor.executemany('''
+            INSERT OR REPLACE INTO sessions
+            (token, username, created_at, expires_at, ip_address, user_agent)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', rows)
+        ended = [(t,) for (t,) in cursor.execute('SELECT token FROM sessions').fetchall()
+                 if t not in live]
+        if ended:
+            cursor.executemany('DELETE FROM sessions WHERE token = ?', ended)
+        conn.commit()
+
     # ========================================
     # AUDIT LOG OPERATIONS (with HMAC Integrity)
     # ========================================
@@ -5620,6 +6401,27 @@ class PegaProxDB:
             params.append(own)
         return f"({' OR '.join(parts)})" if parts else '1 = 0'
 
+    def _audit_read(self, work):
+        """work(conn) for a read of the audit log, on a connection of its own off the hub.
+
+        MK Dec 2026 - a filtered or scoped read of a large log scans much of the table (a
+        search term, a severity, an IP, the OR of a tenant scope): 1-3 s at 500k rows, and
+        on the main connection that ran on the hub and stopped every other request and
+        stream for as long. Runs on this connection, in the calling thread, only when no
+        connection of its own could be opened; work that started is never run twice."""
+        started = []
+
+        def _run(conn):
+            started.append(1)
+            return work(conn)
+        try:
+            return dbcrypto.run_off_hub(_run, self.db_path)
+        except Exception as e:
+            if started:
+                raise
+            logging.debug(f"audit read: no connection of its own ({e}), on the main one")
+            return work(self.conn)
+
     def search_audit_log(self, q='', user='', action='', cluster='', severity='',
                          ip='', date_from='', date_to='', offset=0, limit=100, scope=None):
         """Search audit log with rich filters + pagination.
@@ -5627,15 +6429,12 @@ class PegaProxDB:
 
         scope as in get_audit_log, part of the WHERE so total and the page only count
         the rows the caller may read."""
-        cursor = self.conn.cursor()
         conds = []
         params = []
         if q:
             # search across user, action, details, cluster. A details hit has to hold in
             # the text the route hands out as well (masked_details), else a masked value
             # could still be told by searching for it
-            from pegaprox.utils.audit import masked_details
-            self.conn.create_function('shown_details', 2, lambda d, c: masked_details(d, c or ''))
             conds.append('(user LIKE ? OR action LIKE ? OR (details LIKE ? AND shown_details(details, cluster) LIKE ?)'
                          ' OR cluster LIKE ?)')
             wild = f'%{q}%'
@@ -5665,34 +6464,45 @@ class PegaProxDB:
             conds.append(self._audit_scope_cond(scope, params))
         where = (' WHERE ' + ' AND '.join(conds)) if conds else ''
 
-        # total
-        cursor.execute(f'SELECT COUNT(*) AS n FROM audit_log{where}', params)
-        total = cursor.fetchone()['n']
-
-        # page
-        cursor.execute(
-            f'SELECT * FROM audit_log{where} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
-            params + [int(limit), int(offset)]
-        )
-        rows = [dict(r) for r in cursor.fetchall()]
-        return rows, total
+        def _search(conn):
+            if q:
+                from pegaprox.utils.audit import masked_details
+                conn.create_function('shown_details', 2, lambda d, c: masked_details(d, c or ''))
+            cursor = conn.cursor()
+            # total
+            cursor.execute(f'SELECT COUNT(*) AS n FROM audit_log{where}', params)
+            total = cursor.fetchone()['n']
+            # page
+            cursor.execute(
+                f'SELECT * FROM audit_log{where} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
+                params + [int(limit), int(offset)]
+            )
+            return [dict(r) for r in cursor.fetchall()], total
+        return self._audit_read(_search)
 
     def audit_facets(self, days=7, scope=None):
         """Return top users/actions for the audit search UI dropdowns.
         scope as in get_audit_log: only the rows the caller may read are counted."""
-        cursor = self.conn.cursor()
         cutoff = (datetime.now() - timedelta(days=days)).isoformat()
         out = {'users': [], 'actions': [], 'clusters': []}
         since, params = 'timestamp >= ?', [cutoff]
         if scope is not None:
             since += ' AND ' + self._audit_scope_cond(scope, params)
-        try:
-            cursor.execute(f'SELECT user, COUNT(*) AS n FROM audit_log WHERE {since} AND user != "" GROUP BY user ORDER BY n DESC LIMIT 30', params)
+        # MK Dec 2026 - the window first. Left to itself the planner walked the GROUP BY
+        # column's index over the whole table and looked up every row for its time: 9-10 s
+        # a query at 500k rows for the few days asked about
+        src = 'audit_log INDEXED BY idx_audit_timestamp'
+
+        def _facets(conn):
+            cursor = conn.cursor()
+            cursor.execute(f'SELECT user, COUNT(*) AS n FROM {src} WHERE {since} AND user != "" GROUP BY user ORDER BY n DESC LIMIT 30', params)
             out['users'] = [{'user': r['user'], 'count': r['n']} for r in cursor.fetchall()]
-            cursor.execute(f'SELECT action, COUNT(*) AS n FROM audit_log WHERE {since} GROUP BY action ORDER BY n DESC LIMIT 50', params)
+            cursor.execute(f'SELECT action, COUNT(*) AS n FROM {src} WHERE {since} GROUP BY action ORDER BY n DESC LIMIT 50', params)
             out['actions'] = [{'action': r['action'], 'count': r['n']} for r in cursor.fetchall()]
-            cursor.execute(f'SELECT cluster, COUNT(*) AS n FROM audit_log WHERE {since} AND cluster != "" GROUP BY cluster ORDER BY n DESC LIMIT 30', params)
+            cursor.execute(f'SELECT cluster, COUNT(*) AS n FROM {src} WHERE {since} AND cluster != "" GROUP BY cluster ORDER BY n DESC LIMIT 30', params)
             out['clusters'] = [{'cluster': r['cluster'], 'count': r['n']} for r in cursor.fetchall()]
+        try:
+            self._audit_read(_facets)
         except Exception as e:
             logging.warning(f"audit_facets failed: {e}")
         return out
@@ -5703,8 +6513,6 @@ class PegaProxDB:
 
         scope=(cluster_ids, username) keeps the rows of those clusters plus the user's own,
         in the query so the limit still counts what the caller gets (#1044)."""
-        cursor = self.conn.cursor()
-
         query = 'SELECT * FROM audit_log'
         params = []
         conditions = []
@@ -5723,10 +6531,12 @@ class PegaProxDB:
         
         query += ' ORDER BY timestamp DESC LIMIT ?'
         params.append(limit)
-        
-        cursor.execute(query, params)
-        
-        entries = [dict(row) for row in cursor.fetchall()]
+
+        if conditions:
+            # a filter or a scope can make it sort every matching row before the limit
+            entries = self._audit_read(lambda conn: [dict(row) for row in conn.execute(query, params)])
+        else:
+            entries = [dict(row) for row in self.conn.execute(query, params)]
         
         # Optionally verify integrity
         if verify_integrity:
@@ -5981,7 +6791,17 @@ class PegaProxDB:
         except Exception as e:
             logging.debug(f"audit checkpoint not forwarded: {e}")
 
-    def prune_audit_log(self, cutoff_iso: str) -> dict:
+    # MK Dec 2026 - a backlog is pruned in slices of chained rows, each followed by a pause.
+    # The hub's own writes (an audit row, a token's last use, a session) wait for the write
+    # lock inside SQLite's busy handler, on the hub thread, and one DELETE of a whole backlog
+    # held it 12.6 s (500k rows, retention lowered from 90 to 30 days). The busy handler
+    # looks again every 100 ms at most, so the pause lets it in. A run of up to
+    # _PRUNE_ONE_GO rows (a day's worth on a busy instance) still goes in one transaction.
+    _PRUNE_SLICE = 1000
+    _PRUNE_ONE_GO = 10000
+    _PRUNE_PAUSE_S = 0.25
+
+    def prune_audit_log(self, cutoff_iso: str, slice_rows: int = None) -> dict:
         """Delete what retention lets go of (rows older than cutoff_iso) and sign 'pruned
         up to N, whose hash was H, at this cutoff' in the same transaction, so the hole it
         leaves is not read as tampering. Off the hub on its own connection, like the prune
@@ -5996,8 +6816,17 @@ class PegaProxDB:
         before the chain are compared with the base first: a difference is carried into
         the new checkpoint (legacy_changed), never signed away. The reads come first,
         outside the write lock (in WAL a reader holds no writer up): the walk and the
-        digest can take a while on a big log, and every audit write would wait on them."""
-        def _work(conn):
+        digest can take a while on a big log, and every audit write would wait on them.
+
+        MK Dec 2026 - a backlog of more than _PRUNE_ONE_GO rows goes in slices of slice_rows
+        chained rows (_PRUNE_SLICE), each deleted and signed in a transaction of its own, the
+        next one cut from the checkpoint the one before signed: every hole is covered by its
+        checkpoint as before, a big backlog just leaves one per slice. The rows from before
+        the chain go with the first slice, the later ones take its signed legacy figures.
+        Returns the last checkpoint, with pruned_rows the rows of the whole run."""
+        slice_limit = max(1, int(slice_rows or self._PRUNE_SLICE))
+
+        def _work(conn, first):
             cur = conn.cursor()
             bases = [dict(r) for r in cur.execute(
                 "SELECT * FROM audit_checkpoints WHERE kind IN ('genesis', 'prune') ORDER BY cp_seq, id")]
@@ -6005,9 +6834,17 @@ class PegaProxDB:
             if ref is None:
                 logging.warning("Audit retention skipped: no signed base of the chain to cut from "
                                 "(see the integrity check under Settings > Compliance)")
-                return None
-            seq, h, held = int(ref['chain_seq']), ref['row_hash'], None
-            for r in cur.execute('SELECT * FROM audit_log WHERE chain_seq > ? ORDER BY chain_seq', (seq,)):
+                return None, False
+            seq, h, held, walked = int(ref['chain_seq']), ref['row_hash'], None, 0
+            limit = slice_limit
+            if first and self._PRUNE_ONE_GO > slice_limit:
+                due = cur.execute('SELECT COUNT(*) FROM (SELECT 1 FROM audit_log WHERE chain_seq > ? '
+                                  'AND timestamp < ? LIMIT ?)',
+                                  (seq, cutoff_iso, self._PRUNE_ONE_GO + 1)).fetchone()[0]
+                if due <= self._PRUNE_ONE_GO:
+                    limit = self._PRUNE_ONE_GO
+            for r in cur.execute('SELECT * FROM audit_log WHERE chain_seq > ? ORDER BY chain_seq LIMIT ?',
+                                 (seq, limit)):
                 e = dict(r)
                 if not (e.get('timestamp') or '') < cutoff_iso:
                     break
@@ -6016,37 +6853,70 @@ class PegaProxDB:
                     held = e['chain_seq']
                     break
                 seq, h = e['chain_seq'], self._audit_row_hash(e)
+                walked += 1
             if held is not None:
                 logging.warning(f"Audit retention stops before entry {held}: it is missing, "
                                 f"out of place or fails its signature, and nothing past it is deleted")
-            legacy_old = cur.execute('SELECT COUNT(*) FROM audit_log WHERE chain_seq IS NULL '
-                                     'AND timestamp < ?', (cutoff_iso,)).fetchone()[0]
+            if first:
+                legacy_old = cur.execute('SELECT COUNT(*) FROM audit_log WHERE chain_seq IS NULL '
+                                         'AND timestamp < ?', (cutoff_iso,)).fetchone()[0]
+            else:
+                legacy_old = 0
             if seq == int(ref['chain_seq']) and not legacy_old:
-                return None
-            count, digest = self._audit_legacy_digest(cur)
-            changed = (bool(ref.get('legacy_changed')) or count != int(ref.get('legacy_count') or 0)
-                       or digest != (ref.get('legacy_digest') or ''))
-            if changed and not ref.get('legacy_changed'):
-                logging.warning("AUDIT LOG CHAIN: entries from before the chain changed since its "
-                                "last base; the prune records that and does not sign it away")
-            if legacy_old:
-                count, digest = self._audit_legacy_digest(cur, since=cutoff_iso)
+                return None, False
+            if first:
+                count, digest = self._audit_legacy_digest(cur)
+                changed = (bool(ref.get('legacy_changed')) or count != int(ref.get('legacy_count') or 0)
+                           or digest != (ref.get('legacy_digest') or ''))
+                if changed and not ref.get('legacy_changed'):
+                    logging.warning("AUDIT LOG CHAIN: entries from before the chain changed since its "
+                                    "last base; the prune records that and does not sign it away")
+                if legacy_old:
+                    count, digest = self._audit_legacy_digest(cur, since=cutoff_iso)
+            else:
+                # the base is the checkpoint the slice before signed a moment ago
+                count, digest = int(ref.get('legacy_count') or 0), ref.get('legacy_digest') or ''
+                changed = bool(ref.get('legacy_changed'))
             # the write transaction starts with the first DELETE
-            cur.execute('DELETE FROM audit_log WHERE chain_seq IS NULL AND timestamp < ?', (cutoff_iso,))
-            gone = cur.rowcount or 0
+            gone = 0
+            if legacy_old:
+                cur.execute('DELETE FROM audit_log WHERE chain_seq IS NULL AND timestamp < ?', (cutoff_iso,))
+                gone = cur.rowcount or 0
             if seq > int(ref['chain_seq']):
                 cur.execute('DELETE FROM audit_log WHERE chain_seq IS NOT NULL AND chain_seq <= ?', (seq,))
                 gone += cur.rowcount or 0
-            return self._insert_checkpoint(cur, {
+            cp = self._insert_checkpoint(cur, {
                 'kind': 'prune', 'chain_seq': seq, 'row_hash': h,
                 'created_at': datetime.now().isoformat(), 'pruned_rows': gone,
                 'legacy_count': count, 'legacy_digest': digest, 'legacy_changed': changed,
                 'cutoff': cutoff_iso})
-        # durable: the anchor and the SIEM targets get the checkpoint next (_audit_chain_txn)
-        cp = dbcrypto.run_off_hub(_work, self.db_path, commit=True, durable=True)
-        if cp:
-            self._after_checkpoint(cp)
-        return cp
+            # a full slice that ended on an old row: there may be more
+            return cp, (held is None and walked == limit)
+
+        made = []
+        try:
+            while True:
+                cp, more = dbcrypto.run_off_hub(lambda conn, f=not made: _work(conn, f), self.db_path,
+                                                commit=True)
+                if not cp:
+                    break
+                made.append(cp)
+                if not more:
+                    break
+                time.sleep(self._PRUNE_PAUSE_S)
+        finally:
+            if made:
+                # durable once for every slice (they share the WAL), before the anchor and the
+                # SIEM targets hear of them (_audit_chain_txn); the anchor keeps the newest
+                # only, and writing it with its fsync for each slice would be on the hub
+                dbcrypto.run_off_hub(lambda conn: None, self.db_path, commit=True, durable=True)
+                for cp in made[:-1]:
+                    self._forward_checkpoint(cp)
+                self._after_checkpoint(made[-1])
+        if not made:
+            return None
+        total = sum(int(cp.get('pruned_rows') or 0) for cp in made)
+        return made[-1] if len(made) == 1 else dict(made[-1], pruned_rows=total)
 
     def cleanup_audit_log(self, days: int = 90):
         """Remove audit entries older than specified days (through prune_audit_log, which
@@ -6298,6 +7168,12 @@ class PegaProxDB:
                 else:
                     result[pool_id] = perms
 
+        # MK Dec 2026 - a reboot or reset asks for vm.restart, which no pool grant could carry
+        # before it was in POOL_PERMISSIONS. Who may stop and start a VM can restart it by hand
+        # anyway, so a grant with both covers it, the ones saved before included
+        for pool_id, perms in result.items():
+            if 'vm.start' in perms and 'vm.stop' in perms and 'vm.restart' not in perms:
+                result[pool_id] = list(perms) + ['vm.restart']
         return result
 
     def get_user_pool_clusters(self, username: str, groups: List[str] = None) -> List[str]:

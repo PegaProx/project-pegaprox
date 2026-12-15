@@ -15,11 +15,24 @@ import hashlib
 import shlex
 import unicodedata
 from datetime import datetime
+from functools import partial
 
 from pegaprox.globals import cluster_managers, vmware_managers, _v2p_migrations
-from pegaprox.utils.ssh import _ssh_exec, _pve_node_exec, forget_key_refusal
+from pegaprox.utils import ssh as _ssh
+from pegaprox.utils.ssh import _pve_node_exec, forget_key_refusal
 from pegaprox.utils.realtime import broadcast_sse
 from pegaprox.utils.audit import log_audit
+
+# every _ssh_exec of this module logs in to the ESXi host with the password from the
+# migration dialog, and ESXi locks the account after a few failed logins: one login per
+# call, and none after the host refused that password (utils/ssh.py)
+_ssh_exec = partial(_ssh._ssh_exec, one_login=True)
+
+
+def esxi_password_refused(user, host):
+    """What a run says when ESXi refused the password of the dialog"""
+    return (f"ESXi refused the password for {user}@{host}: authentication failed; check the password "
+            f"before starting again, the account may lock after repeated failures")
 
 
 class V2PCutoverCancelled(Exception):
@@ -476,6 +489,8 @@ def resolve_migration_plan(inv, source_disks, source_nics, opts, target_storage,
 
 
 _BASIC_AUTH_HEADER = re.compile(r'(authorization:[ \t]*basic[ \t]+)[^\s]+', re.I)
+# the query of an ESXi guest file transfer URL is a one-time ticket
+_GUEST_FILE_URL = re.compile(r'(guestFile\?)[^\s"\']+')
 
 # the cache modes of a PVE drive; native AIO opens the disk with O_DIRECT, which only these two keep
 DISK_CACHE_MODES = ('none', 'writethrough', 'writeback', 'directsync', 'unsafe')
@@ -543,6 +558,9 @@ class V2PMigrationTask:
         self.esxi_host = self.config.get('esxi_host', '')
         self.esxi_user = self.config.get('esxi_user', 'root')
         self.esxi_password = self.config.pop('esxi_password', '')
+        # the run stopped because ESXi refused that password: a bulk run starts no further
+        # guest with it
+        self.login_refused = False
         self.esxi_datastore = self.config.get('esxi_datastore', '')
         self.esxi_vm_dir = self.config.get('esxi_vm_dir', '')
         # Advanced options
@@ -615,7 +633,19 @@ class V2PMigrationTask:
         # Default off — VMware Workloads boot fine on Proxmox via vmxnet3+pvscsi
         # compatibility. Enable to pre-stage Windows for native virtio-scsi/virtio-net.
         self.install_virtio_drivers = bool(self.config.get('install_virtio_drivers', False))
+        # MK Nov 2026 - absent, a Windows guest gets it (core/v2p_winprep.plan); false keeps it off
+        self._virtio_explicit = isinstance(self.config.get('install_virtio_drivers'), bool)
         self.virtio_iso_path = self.config.get('virtio_iso_path', '') or ''
+        # MK Nov 2026 - the optional Windows preparation in the running source guest
+        # (core/v2p_guestprep.py, with a Windows login) and the two-stage boot (core/v2p_twostage.py).
+        # The guest password leaves the config like the ESXi one; go() of the preparation wipes
+        # it, the end of the run at the latest.
+        self.guest_prep = self.config.get('guest_prep') is True
+        self.guest_user = str(self.config.pop('guest_user', '') or '')[:256]
+        self._guest_password = str(self.config.pop('guest_password', '') or '')
+        self._guest_prep = {'on': self.guest_prep, 'state': 'planned' if self.guest_prep else 'off',
+                            'os': '', 'drivers': '', 'why': ''}
+        self._two_stage = {'on': False, 'state': 'off', 'boot_disk': None, 'why': ''}
         # MK Oct 2026 - per NIC / per disk choices and the verify mode. The route checked them
         # against the target node already; parsed again here so a task built any other way
         # cannot carry an unchecked name into a node command. A value that does not parse
@@ -680,7 +710,7 @@ class V2PMigrationTask:
         is the TPM state Proxmox creates with the VM, and the fixes write to what they get."""
         return (getattr(self, '_disk_vols', None) or {}).get(0) or None
 
-    def _disk_attach_opts(self):
+    def _disk_attach_opts(self, bus=None, hw=None, vol=None):
         # #598 — extra drive options appended to a FINAL target-disk attach only.
         # aio_mode, disk_cache and disk_discard are whitelisted in __init__ to literal
         # tokens and disk_iothread and disk_ssd are bools, so the returned suffix can
@@ -689,7 +719,9 @@ class V2PMigrationTask:
         opts = ''
         # JB Nov 2026 (#1270) - PVE runs a disk in its own IO thread only on VirtIO Block or on
         # SCSI behind virtio-scsi-single; elsewhere the flag is ignored or refused
-        bus, hw = getattr(self, '_attach_bus', ''), getattr(self, '_attach_scsihw', '')
+        # MK Nov 2026 - bus/hw for an attach on another bus than the copies used (two-stage boot)
+        bus = getattr(self, '_attach_bus', '') if bus is None else bus
+        hw = getattr(self, '_attach_scsihw', '') if hw is None else hw
         if getattr(self, 'disk_iothread', False) and (bus == 'virtio' or (bus == 'scsi' and hw == 'virtio-scsi-single')):
             opts += ',iothread=1'
         # none is what PVE does without the option
@@ -700,8 +732,19 @@ class V2PMigrationTask:
             opts += ',discard=on'
         if getattr(self, 'disk_ssd', False) is True and bus in ('scsi', 'sata', 'ide'):
             opts += ',ssd=1'
-        if getattr(self, 'aio_mode', ''):
-            opts += f',aio={self.aio_mode}'
+        aio = getattr(self, 'aio_mode', '')
+        if vol:
+            # MK Nov 2026 - io_uring, picked or PVE's default, fails on an OCFS2 datastore once the
+            # qcow2 grows: native there, threads next to a cache that is not a direct one. A native
+            # or threads picked stays, and the datastore's discard and error policy come along
+            # for every key opts does not name already
+            from pegaprox.background import ocfs2_aio
+            fixed = ocfs2_aio.attach_suffix(getattr(self, 'target_cluster', None), vol,
+                                            cache=getattr(self, 'disk_cache', '') or None, options=opts, aio=aio)
+            if fixed:
+                return opts + fixed
+        if aio:
+            opts += f',aio={aio}'
         return opts
 
     def _redact(self, text):
@@ -713,6 +756,16 @@ class V2PMigrationTask:
             import urllib.parse
             for form in {pw, urllib.parse.quote(pw, safe=''), shlex.quote(pw)}:
                 text = text.replace(form, '********')
+        # MK Nov 2026 - the Windows account of the preparation, and the one-time tickets of the
+        # guest file transfers
+        gpw = getattr(self, '_guest_password', '') or ''
+        if gpw:
+            import urllib.parse
+            forms = {gpw, urllib.parse.quote(gpw, safe=''), shlex.quote(gpw), json.dumps(gpw)[1:-1]}
+            for form in sorted(forms, key=len, reverse=True):
+                if form:
+                    text = text.replace(form, '********')
+        text = _GUEST_FILE_URL.sub(r'\1********', text)
         # curl -v prints the request headers it sent, the login as base64 among them
         return _BASIC_AUTH_HEADER.sub(r'\1********', text)
 
@@ -720,6 +773,9 @@ class V2PMigrationTask:
         msg = self._redact(msg)
         ts = datetime.now().strftime('%H:%M:%S')
         self.log_lines.append(f"[{ts}] {msg}")
+        # MK Nov 2026 (#1278) - the line cap, and the batched write of the run's history
+        from pegaprox.core import v2p_history
+        v2p_history.note_line(self)
         logging.info(f"[V2P:{self.id}] {msg}")
         # Stream log line via SSE (throttled -- batch every 1s)
         try:
@@ -737,9 +793,13 @@ class V2PMigrationTask:
         needed. Called from set_phase() on completed/failed."""
         try:
             self.esxi_password = ''
+            self._guest_password = ''
             # ensure no leftover copy in config either
             if isinstance(self.config, dict):
                 self.config.pop('esxi_password', None)
+                self.config.pop('guest_password', None)
+                self.config.pop('guest_user', None)
+            self.guest_user = ''
         except Exception:
             pass
         # and the secret files the run left on the node (_node_secret_file): the one the
@@ -774,6 +834,13 @@ class V2PMigrationTask:
             self.log(f"FAILED: {error}")
         if phase == 'completed':
             self.status = 'completed'; self.completed_at = datetime.now(); self.progress = 100
+            # MK Dec 2026 - on an OCFS2 datastore the VM gets the hookscript of the VM start guard
+            try:
+                from pegaprox.core import ocfs2_vmguard
+                if self.target_cluster and getattr(self, 'proxmox_vmid', None):
+                    ocfs2_vmguard.guard_soon(self.target_cluster, self.proxmox_vmid, 'import')
+            except Exception as e:
+                self.log(f"VM start guard not started: {e}")
         elif phase == 'failed':
             self.status = 'failed'; self.completed_at = datetime.now()
         # MK May 2026 (audit fix M-10) — wipe ESXi password from memory once we
@@ -891,6 +958,9 @@ class V2PMigrationTask:
         self.log("=== Operator confirmed — proceeding with the switchover now. ===")
 
     def to_dict(self):
+        # MK Nov 2026 - the preparation and the two-stage boot as the UI shows them, never the account
+        gp = getattr(self, '_guest_prep', None) or {}
+        ts = getattr(self, '_two_stage', None) or {}
         return {
             'id': self.id, 'vmware_id': self.vmware_id, 'vm_id': self.vm_id,
             'vm_name': self.vm_name, 'target_cluster': self.target_cluster,
@@ -907,6 +977,13 @@ class V2PMigrationTask:
             'total_downtime_seconds': self.total_downtime_seconds,
             'warnings': list(getattr(self, 'warnings', None) or []),
             'log': self.log_lines[-20:],  # Last 20 log lines
+            'guest_prep': {'on': bool(gp.get('on')), 'state': str(gp.get('state') or 'off'),
+                           'os': str(gp.get('os') or ''), 'drivers': str(gp.get('drivers') or ''),
+                           'why': str(gp.get('why') or ''),
+                           'source_disks_used': bool(getattr(self, '_source_disks_used', False))},
+            'two_stage': {'on': bool(ts.get('on')), 'state': str(ts.get('state') or 'off'),
+                          'boot_disk': ts.get('boot_disk'), 'why': str(ts.get('why') or '')},
+            'windows_prep': _winprep_view(self),
             'config': {
                 'network_bridge': self.network_bridge,
                 'start_after': self.start_after,
@@ -914,6 +991,9 @@ class V2PMigrationTask:
                 'esxi_host': self.esxi_host,
                 'esxi_datastore': self.esxi_datastore,
                 'verify': getattr(self, 'verify_mode', 'sample'),
+                'guest_prep': bool(getattr(self, 'guest_prep', False)),
+                'two_stage_boot': bool(ts.get('on')) or ts.get('state') in ('switched', 'kept_sata',
+                                                                            'first_boot_staged'),
             },
         }
 
@@ -965,18 +1045,35 @@ def _node_cannot_reach(pve_mgr, node, host, port, wait=5):
     return _first_lines(' '.join(lines[:-1])) or f'exit code {code}'
 
 
-def _sshfs_mount_cmd(mnt_path, opts, source):
+# ssh options for an ESXi that still needs the old algorithms, for the ssh_command of sshfs:
+# the commas escaped for FUSE's option parser, which would split them off as options of its own
+SSHFS_LEGACY_SSH = (
+    " -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256"
+    " -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256"
+    " -o PreferredAuthentications=keyboard-interactive\\,password"
+    " -o Compression=no"
+    " -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr"
+    " -o TCPKeepAlive=yes -o IPQoS=throughput"
+)
+
+
+def _sshfs_mount_cmd(mnt_path, opts, source, ssh_opts=''):
     """The node's command for one SSHFS mount attempt (#1224). Run it with the ESXi
     password as stdin_data: sshfs reads it from there, it is on no command line.
 
     sshfs 3 sends the stderr of the ssh it starts to /dev/null and says no more than
     'read: Connection reset by peer'. ssh -E puts ssh's own messages in a file, printed
     to stderr when the mount fails and removed either way. Not sshfs_debug: that hands
-    ssh the command's stderr, and an ssh that stays for the mount keeps the call open."""
+    ssh the command's stderr, and an ssh that stays for the mount keeps the call open.
+
+    ssh_opts: options for that ssh (SSHFS_LEGACY_SSH), inside the one quoted ssh_command.
+    MK Nov 2026 - they sat unquoted in opts with a second ssh_command after them: the node's
+    shell split them into options of sshfs, FUSE refused the algorithm names, and the one
+    attempt meant for an older ESXi never ran with them."""
     return (
         f"mkdir -p {mnt_path} && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && {{ "
         f"sshfs -o password_stdin,{opts} "
-        f"-o \"ssh_command=ssh -E $_log\" {source} {mnt_path}; "
+        f"-o \"ssh_command=ssh -E $_log{ssh_opts}\" {source} {mnt_path}; "
         f"_rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }}"
     )
 
@@ -1086,6 +1183,207 @@ def _write_node_script(pve_mgr, node, body, tag, timeout=15):
     return path if rc == 0 and _NODE_SCRIPT_RE.fullmatch(path) else None
 
 
+def _package_installs_allowed(task):
+    """allow_package_install of the run, true unless it was turned off (#1252)."""
+    cfg = getattr(task, 'config', None)
+    v = cfg.get('allow_package_install', True) if isinstance(cfg, dict) else True
+    if isinstance(v, str):
+        return v.strip().lower() not in ('false', '0', 'off', 'no')
+    return v is None or bool(v)
+
+
+def _ensure_node_packages(pve_mgr, task, feature, install=True, trust_apt=False, timeout=240, prefix=''):
+    """(ok, missing) for the packages of one v2p_packages feature on the target node.
+
+    MK Nov 2026 (#1252) - every apt-get of a migration goes through here: one call checks,
+    installs what is missing when the run may (and the caller wants it installed) and
+    checks again. ok is False for a package that is still missing; trust_apt counts an
+    apt-get that went through as enough, where the old caller did."""
+    from pegaprox.core import v2p_packages as pk
+    names = pk.packages_of(feature)
+    allowed = install and _package_installs_allowed(task)
+    node = task.target_node
+    rc, out, _err = _pve_node_exec(pve_mgr, node, pk.ensure_script(feature, install=allowed),
+                                   timeout=timeout if allowed else 20)
+    verdict, named, said = pk.parse_ensure(rc, out, names)
+    if verdict == 'INSTALLED':
+        task.log(f"{prefix}Installed {' '.join(named)} on {node} (one-time), for "
+                 f"{pk.NODE_PACKAGES[feature]['purpose']}")
+    elif verdict in ('FAILED', 'UNVERIFIED'):
+        task.log(f"{prefix}apt-get could not install {' '.join(named)} on {node}: {said[-600:] or 'no output'}")
+    elif verdict == 'MISSING' and install and not allowed:
+        # MK Nov 2026 - only what the node said is missing: a check that got no answer said
+        # "is not installed" here, the node had not said so
+        noted = getattr(task, '_packages_not_installed', None)
+        if not isinstance(noted, set):
+            noted = task._packages_not_installed = set()
+        if feature not in noted:
+            noted.add(feature)
+            task.log(f"{prefix}{' '.join(named)} is not installed on {node} and installing packages "
+                     f"is turned off for this migration ({pk.NODE_PACKAGES[feature]['purpose']})")
+    elif verdict == 'UNKNOWN':
+        # MK Nov 2026 - the node's own words go with it: "no output within 240s" says that
+        # apt-get may still be at work there, which "exit code 124" alone does not
+        why = ' '.join(x for x in (said, ' '.join(str(_err or '').split())[-300:]) if x)
+        task.log(f"{prefix}Could not check {' '.join(names)} on {node}: {why or f'exit code {rc}'}")
+    ok = verdict in ('PRESENT', 'INSTALLED') or (trust_apt and verdict == 'UNVERIFIED')
+    return ok, ([] if ok else named)
+
+
+def _node_packages_refusal(pve_mgr, task):
+    """Why a run that may not install packages cannot go on, None when it can. Asked once
+    in the planning step, before the first apt-get would run and before ESXi or Proxmox
+    is touched. A probe that gives no answer stops the run too: unknown is not "present"."""
+    if _package_installs_allowed(task):
+        return None
+    from pegaprox.core import v2p_packages as pk
+    node = task.target_node
+    virtio = bool(getattr(task, 'install_virtio_drivers', False))
+    boot_type = ''
+    if virtio and task.transfer_mode != 'sshfs_boot':
+        boot_type = _pve_storage_type(pve_mgr, node, task.disk_target(0))
+    plan = pk.package_plan(task.transfer_mode, virtio, boot_type,
+                           guest_prep=bool(getattr(task, 'guest_prep', False)))
+    rep = pk.package_report(_pve_node_exec, pve_mgr, node, plan, allow_install=False)
+    if not rep['checked']:
+        return (f"Cannot check the packages on target node {node} ({rep['error']}), and this migration "
+                f"may not install any. Nothing was changed on ESXi or Proxmox; start it again once "
+                f"the node answers, or allow package installs.")
+    if rep['missing_needed']:
+        return pk.missing_message(node, [(it['package'], it['feature']) for it in rep['items']
+                                         if it['needed'] and not it['installed']])
+    if rep['missing']:
+        task.log(f"Not installed on {node}, and this migration installs nothing: {' '.join(rep['missing'])}. "
+                 f"The copies take another way where they would use them.")
+    else:
+        task.log(f"Packages on {node}: everything this migration uses is installed")
+    return None
+
+
+def virtio_iso_candidates(iso_path, target_storage):
+    """Where a virtio-win.iso is looked for on the target node, the caller's path first.
+    Raises ValueError for a path that is no absolute path to an .iso file."""
+    out = []
+    if iso_path:
+        from pegaprox.utils.sanitization import validate_node_iso_path
+        if not validate_node_iso_path(iso_path):
+            raise ValueError('the virtio-win ISO path is not an absolute path to an .iso file')
+        out.append(iso_path)
+    return out + ["/var/lib/vz/template/iso/virtio-win.iso",
+                  f"/mnt/pve/{target_storage}/template/iso/virtio-win.iso",
+                  "/var/lib/pegaprox/virtio-win.iso"]
+
+
+def _find_virtio_iso(pve_mgr, task):
+    """(path, searched) of the virtio-win.iso on the target node, path None when there is
+    none. The driver injection, the Windows preparation and the two-stage boot ask here."""
+    searched = virtio_iso_candidates(getattr(task, 'virtio_iso_path', '') or '', task.target_storage)
+    for p in searched:
+        rc, _, _ = _pve_node_exec(pve_mgr, task.target_node, f"test -f {shlex.quote(p)}", timeout=5)
+        if rc == 0:
+            return p, searched
+    return None, searched
+
+
+def _winprep_view(task):
+    try:
+        from pegaprox.core import v2p_winprep
+        return v2p_winprep.view(task)
+    except Exception:
+        return {'windows': False, 'on': False, 'state': 'off', 'first_boot': None, 'why': ''}
+
+
+def _source_off_for_cutover(vmware_mgr, pve_mgr, task):
+    """MK Nov 2026 - True when the in-guest Windows preparation shut the source down: it
+    replaces the power-off of the cutover. False when it is off or fell back to the offline
+    preparation (the caller stops the VM as before). RuntimeError only when the guest is still
+    not off after its go and a hard power-off."""
+    gp = getattr(task, '_guest_prep', None)
+    if not (isinstance(gp, dict) and gp.get('on')):
+        return False
+    from pegaprox.core import v2p_guestprep
+    try:
+        got = v2p_guestprep.go(vmware_mgr, pve_mgr, task)
+    except Exception as e:
+        # the caller stops the source as before; a guest that got its go is on its way down
+        task.log(f"Windows preparation at the switchover: {type(e).__name__}: {str(e)[:200]}")
+        return False
+    if got == 'stuck':
+        raise RuntimeError("The source VM did not power off after the Windows preparation")
+    return got in ('off', 'forced')
+
+
+def _guest_prep_stage1(vmware_mgr, pve_mgr, task):
+    """Stage 1 of the in-guest Windows preparation while the source still serves (the snapshot
+    modes before their hold, the pre-sync flow before its delta sync). Never raises: a guest
+    it cannot prepare is prepared offline after the copy."""
+    gp = getattr(task, '_guest_prep', None)
+    if isinstance(gp, dict) and gp.get('on'):
+        from pegaprox.core import v2p_guestprep
+        try:
+            v2p_guestprep.prepare(vmware_mgr, pve_mgr, task)
+        except Exception as e:
+            v2p_guestprep.fallback(task, f'{type(e).__name__}: {str(e)[:200]}', 'stage 1')
+
+
+def _guest_prep_abort(task):
+    try:
+        from pegaprox.core import v2p_guestprep
+        v2p_guestprep.abort_if_pending(vmware_managers.get(task.vmware_id), task)
+    except Exception as e:
+        logging.warning(f"[V2P:{task.id}] calling the Windows preparation off failed: {e}")
+
+
+def _guest_prep_rollback(task):
+    """A run that failed after the in-guest preparation released the guest: the source comes
+    back on ESXi with the installer of its guest tools, its first boot task does the rest"""
+    try:
+        from pegaprox.core import v2p_guestprep
+        v2p_guestprep.roll_back(vmware_managers.get(task.vmware_id), cluster_managers.get(task.target_cluster), task)
+    except Exception as e:
+        task.log(f"Bringing the source back after the Windows preparation failed: {e}")
+
+
+def _two_stage_stage(pve_mgr, task):
+    """v2p_twostage.stage() for the post-copy chains: True when its boot() takes the start"""
+    from pegaprox.core import v2p_twostage
+    try:
+        return v2p_twostage.stage(pve_mgr, task)
+    except Exception as e:
+        _result_warning(task, f"Two-stage boot left out: {e}")
+        return False
+
+
+def _two_stage_boot(pve_mgr, task):
+    """(outcome, why) of v2p_twostage.boot(): 'running' / 'stopped' once the first start ran,
+    whatever came after it; the first start's own failure otherwise"""
+    from pegaprox.core import v2p_twostage
+    try:
+        return v2p_twostage.boot(pve_mgr, task)
+    except Exception as e:
+        _result_warning(task, f"Two-stage boot stopped half way ({e}); check the boot disk of the VM")
+        return ('running' if _pve_vm_status(pve_mgr, task.target_node, task.proxmox_vmid) == 'running'
+                else 'stopped'), ''
+
+
+def _after_injection(pve_mgr, task):
+    try:
+        from pegaprox.core import v2p_winprep
+        v2p_winprep.after_injection(pve_mgr, task)
+    except Exception as e:
+        task.log(f"[Windows] checking the injection failed: {e}")
+
+
+def _guest_log_after_start(pve_mgr, task):
+    """After a start without the two-stage boot: what the first boot task of the offline
+    preparation did, and the rest of the in-guest preparation's log"""
+    try:
+        from pegaprox.core import v2p_winprep
+        v2p_winprep.first_boot_report(pve_mgr, task)
+    except Exception as e:
+        task.log(f"The guest's first boot could not be read through the agent: {e}")
+
+
 def _run_v2p_migration(task):
     """Execute VMware -> Proxmox migration via SSHFS + qm importdisk.
     
@@ -1142,7 +1440,22 @@ def _run_v2p_migration(task):
         # ================================================================
         task.set_phase('planning')
         task.log(f"Planning migration of '{task.vm_name}' from {esxi_host}")
-        
+
+        # Verify SSH access to ESXi
+        # MK Dec 2026 (#1414) - first, and once: a password ESXi refuses stops the run here,
+        # before anything else is read or changed, and the run says what it was. A start tries
+        # the password again (whoever started it may have fixed what refused it), nothing
+        # after the refusal in this run does
+        _ssh.forget_login_refusal(esxi_host, esxi_user, esxi_pass)
+        task.log(f"Testing SSH to {esxi_host}...")
+        rc, out, err = _ssh_exec(esxi_host, esxi_user, esxi_pass, 'hostname', timeout=10)
+        if rc != 0 and _ssh.login_refused(esxi_host, esxi_user, esxi_pass):
+            task.login_refused = True
+            task.set_phase('failed', esxi_password_refused(task.esxi_user or 'root', esxi_addr)); return
+        if rc != 0:
+            task.set_phase('failed', f'Cannot SSH to ESXi {esxi_host}: {err}'); return
+        task.log(f"SSH OK: {out.strip()}")
+
         # Get VM disk layout from VMware REST API
         disk_info = vmware_mgr.get_vm_disks_for_export(task.vm_id)
         if 'error' in disk_info:
@@ -1162,13 +1475,6 @@ def _run_v2p_migration(task):
             task.set_phase('failed', 'No disks found on source VM'); return
         
         task.log(f"VM has {len(disks)} disk(s), {vm_data.get('total_disk_gb', 0):.1f} GB total")
-        
-        # Verify SSH access to ESXi
-        task.log(f"Testing SSH to {esxi_host}...")
-        rc, out, err = _ssh_exec(esxi_host, esxi_user, esxi_pass, 'hostname', timeout=10)
-        if rc != 0:
-            task.set_phase('failed', f'Cannot SSH to ESXi {esxi_host}: {err}'); return
-        task.log(f"SSH OK: {out.strip()}")
 
         # MK: pre-flight check — which disk transfer tools are installed on the PVE node
         import shutil
@@ -1343,6 +1649,25 @@ def _run_v2p_migration(task):
                     f"migration again. Nothing was copied, the source VM was not touched.")
                 return
 
+        # MK Nov 2026 - the Windows preset: the driver injection on, virtio-win.iso found on the
+        # node or downloaded there, the two-stage boot decided. Before the package check below,
+        # whose list it may change
+        from pegaprox.core import v2p_winprep, v2p_guestprep
+        _fv_plan = full_vm.get('data') if isinstance(full_vm, dict) and isinstance(full_vm.get('data'), dict) \
+            else vm_data
+        v2p_winprep.plan(pve_mgr, task, _fv_plan)
+
+        # MK Nov 2026 (#1252) - a run that may not install packages stops here when the node
+        # lacks one it needs: before the first apt-get below, and before ESXi or Proxmox changed
+        _pkg_refusal = _node_packages_refusal(pve_mgr, task)
+        if _pkg_refusal:
+            task.set_phase('failed', _pkg_refusal); return
+
+        # MK Nov 2026 - the optional in-guest preparation checks the guest before anything
+        # changes (no package installed, no VMID taken, no VM created yet). A guest it cannot
+        # prepare is prepared offline after the copy: never a failed run
+        v2p_guestprep.probe(vmware_mgr, pve_mgr, task)
+
         # Verify sshfs on Proxmox node (auto-install + re-verify).
         # NS Apr 2026 — old check looked for the substring "sshfs" in apt-get output,
         # which matched even when install silently failed (lock held, mirror down).
@@ -1351,53 +1676,40 @@ def _run_v2p_migration(task):
         # MK Nov 2026 - Live Clone and Snapshot-Iterative copy over HTTPS or ssh, the SSHFS mount
         # is only their last way out. A node without sshfs and without a repository to fetch it
         # from stopped them here, after minutes of apt. They look for it and go on without.
-        sshfs_optional = task.transfer_mode in ('vmkfstools_clone', 'snapshot_zero')
+        from pegaprox.core.v2p_packages import SSHFS_OPTIONAL_MODES
+        sshfs_optional = task.transfer_mode in SSHFS_OPTIONAL_MODES
         use_sshfs = True
-        if sshfs_optional:
-            rc, out, _ = _pve_node_exec(pve_mgr, task.target_node,
-                "command -v sshfs >/dev/null 2>&1 && echo PRESENT || echo MISSING", timeout=15)
-        else:
-            rc, out, _ = _pve_node_exec(pve_mgr, task.target_node,
-                "if command -v sshfs >/dev/null 2>&1; then echo PRESENT; else "
-                "  DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true; "
-                "  DEBIAN_FRONTEND=noninteractive apt-get install -y sshfs >/tmp/v2p-sshfs-install.log 2>&1; "
-                "  if command -v sshfs >/dev/null 2>&1; then echo INSTALLED; "
-                "  else echo FAILED; tail -5 /tmp/v2p-sshfs-install.log 2>/dev/null; fi; "
-                "fi",
-                timeout=180)
-        verdict = ''
-        for line in reversed(str(out or '').splitlines()):
-            line = line.strip()
-            if line in ('PRESENT', 'INSTALLED', 'FAILED', 'MISSING'):
-                verdict = line; break
-        if verdict == 'PRESENT':
-            task.log("sshfs OK (already installed)")
-        elif verdict == 'INSTALLED':
-            task.log("sshfs auto-installed on target node ✓")
+        sshfs_ok, _ = _ensure_node_packages(pve_mgr, task, 'sshfs', install=not sshfs_optional)
+        if sshfs_ok:
+            task.log("sshfs OK")
         elif sshfs_optional:
             use_sshfs = False
             task.log(f"sshfs is not installed on {task.target_node}: the copies go over HTTPS or ssh, "
                      f"without the SSHFS fallback")
-        else:
+        elif not _package_installs_allowed(task):
             task.set_phase('failed',
-                f'sshfs not available on {task.target_node} and auto-install failed. '
-                f'Run manually: apt install sshfs\nInstaller tail: {out[-300:]}')
+                f'sshfs is not installed on {task.target_node} and this migration may not install it. '
+                f'Run apt-get install sshfs on the node, or allow package installs.')
+            return
+        else:
+            # MK Nov 2026 - "the log above has the apt-get output" was wrong where apt-get gave
+            # no answer in time (a node without network): the log line above says which it was
+            task.set_phase('failed',
+                f'sshfs is not installed on {task.target_node} and could not be installed there (the line '
+                f'above says why). Run apt-get install sshfs on the node, then start the migration again; '
+                f'no VM was created on Proxmox VE.')
             return
 
         # Also ensure sshpass is available (needed for SCP fallback). Best-effort.
-        _pve_node_exec(pve_mgr, task.target_node,
-            "command -v sshpass >/dev/null 2>&1 || "
-            "DEBIAN_FRONTEND=noninteractive apt-get install -y sshpass >/dev/null 2>&1 || true",
-            timeout=120)
+        _ensure_node_packages(pve_mgr, task, 'sshpass', timeout=120)
         
-        # Get next VMID
-        try:
-            resp = pve_mgr._api_get(f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/cluster/nextid")
-            task.proxmox_vmid = int(resp.json().get('data', 100)) if resp.status_code == 200 else None
-            if not task.proxmox_vmid:
-                task.set_phase('failed', 'Cannot allocate Proxmox VMID'); return
-        except Exception as e:
-            task.set_phase('failed', f'Proxmox API error: {e}'); return
+        # MK Nov 2026 (#1339) - the VMID the caller chose, asked of Proxmox VE once more (minutes
+        # went by since the request), or the next free one inside their tenant range; a chosen
+        # id that got taken fails here, no other one is picked in its place
+        from pegaprox.core import target_vmid as _tvmid
+        task.proxmox_vmid, _vmid_err = _tvmid.allocate(pve_mgr, task)
+        if not task.proxmox_vmid:
+            task.set_phase('failed', _vmid_err or 'Cannot allocate Proxmox VMID'); return
         task.log(f"Allocated Proxmox VMID: {task.proxmox_vmid}")
         
         # Create Proxmox VM shell FIRST (qm importdisk requires existing VM)
@@ -1418,6 +1730,12 @@ def _run_v2p_migration(task):
             bios = 'ovmf'; machine = 'q35'
         else:
             bios = 'seabios'; machine = 'pc'
+        # MK Nov 2026 - the dry run warns about a firmware the source does not boot with. An API
+        # call can start without one, so the run says it as well
+        _fv = full_vm.get('data') if isinstance(full_vm, dict) else None
+        _fw_warn = firmware_mismatch(_fv if isinstance(_fv, dict) else {'hardware': hw}, bios_override)
+        if _fw_warn:
+            _result_warning(task, _fw_warn)
         # persist for later stages (offline copy path post-processing)
         task._detected_bios = bios
         task._detected_machine = machine
@@ -1444,13 +1762,24 @@ def _run_v2p_migration(task):
             scsihw = hw.get('scsi_controller_pve', 'virtio-scsi-single')
         if task.disk_bus == 'scsi' and scsihw not in ('pvscsi', 'lsi', 'lsi53c810', 'megasas', 'virtio-scsi-pci', 'virtio-scsi-single'):
             scsihw = 'virtio-scsi-single'
-        
+        # MK Nov 2026 - the Windows preset: where the VirtIO drivers will be there before the
+        # first boot (two-stage boot, in-guest preparation), a controller on auto is
+        # virtio-scsi-single. keep_source_controller() puts the source's back when they are not.
+        _ts_on = bool((getattr(task, '_two_stage', None) or {}).get('on'))
+        _virtio_hw = v2p_winprep.wants_virtio_hardware(task)
+        if _virtio_hw and task.scsihw_override in ('', 'auto', None) and scsihw != 'virtio-scsi-single':
+            scsihw = 'virtio-scsi-single'
+            task._scsihw_switched = True
+
         # Disk bus: honor the user's wizard pick, else match VMware.
         # MK #597 — 'virtio' was missing from this allowlist, so an explicit virtio
         # choice silently fell back to the detected bus (scsi). virtio0 attaches +
         # boots fine via the generic --{disk_bus} path below.
         detected_bus = hw.get('disk_bus', 'scsi')
         disk_bus = task.disk_bus if task.disk_bus in ('scsi', 'sata', 'ide', 'virtio') else detected_bus
+        if _ts_on and task.disk_bus not in ('scsi', 'sata', 'ide', 'virtio'):
+            disk_bus = task._two_stage['final_bus']
+            task._bus_switched = disk_bus != detected_bus
         # every attach of a final disk reads these for its drive options (#1270)
         task._attach_bus, task._attach_scsihw = disk_bus, scsihw
         if getattr(task, 'disk_ssd', False) is True and disk_bus == 'virtio':
@@ -1463,6 +1792,12 @@ def _run_v2p_migration(task):
         _valid_nic = ('e1000', 'e1000e', 'virtio', 'vmxnet3')
         nic_explicit = task.net_driver in _valid_nic   # user picked a specific model, not 'auto'
         net_driver = task.net_driver if nic_explicit else detected_nic
+        if _virtio_hw and not nic_explicit:
+            # NetKVM comes with the drivers, the vmxnet3 driver leaves with the ESXi guest tools;
+            # after_injection() puts the source's model back when the drivers did not come
+            net_driver, nic_explicit = 'virtio', True
+            task._nics_switched = True
+        task._net_model = net_driver
         
         # PVE requires DNS-valid names - ESXi allows spaces/special chars (#129)
         raw_name = vm_data.get('name', f'v2p-{task.proxmox_vmid}')
@@ -1522,6 +1857,8 @@ def _run_v2p_migration(task):
         # NS: create all selected NICs (not just primary), optionally preserve MACs
         selected_nics = getattr(task, 'selected_nics', None) or vm_data.get('nics', [])
         preserve_mac = getattr(task, 'preserve_mac', False)
+        # the first boot of a Windows guest carries each NIC's static IPv4 over by these MACs
+        task._source_nics = [n for n in (selected_nics if isinstance(selected_nics, list) else [selected_nics])]
         if selected_nics:
             for idx, nic in enumerate(selected_nics if isinstance(selected_nics, list) else [selected_nics]):
                 # bridge and tag per NIC from the nic_map, the job's
@@ -1625,7 +1962,11 @@ def _run_v2p_migration(task):
                     f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{task.target_node}/tasks/{pve_task_id}/status")
                 if sr.status_code == 200 and sr.json().get('data', {}).get('status') == 'stopped':
                     es = sr.json()['data'].get('exitstatus', '')
-                    if es == 'OK': task.log("VM shell created"); break
+                    if es == 'OK':
+                        task.log("VM shell created")
+                        # MK Nov 2026 - this run made it: _drop_empty_target may take it away again
+                        task._made_target = True
+                        break
                     else: task.set_phase('failed', f'VM creation failed: {es}'); return
             except: pass
         
@@ -1695,8 +2036,8 @@ def _run_v2p_migration(task):
         #   kernel_cache: use kernel page cache (huge for sequential reads)
         #   max_read=1048576: 1MB read chunks (default 64KB, was 256KB)
         #   max_write=1048576: 1MB write chunks (for cache=writeback flushes)
-        #   big_writes: required to allow writes >4KB through FUSE
-        #   large_read: enable FUSE large reads
+        #   (big_writes and large_read are gone: FUSE 3, so PVE 8 and 9, refuses them, and
+        #   has both on anyway)
         #   entry_timeout/attr_timeout=3600: cache file metadata for 1h
         #     (avoids thousands of stat() calls -- HUGE reduction in FUSE overhead)
         #   negative_timeout=3600: cache "file not found" for 1h
@@ -1709,22 +2050,13 @@ def _run_v2p_migration(task):
             f"StrictHostKeyChecking={_hk},ConnectTimeout=10,"
             "reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,"
             "cache=yes,kernel_cache,"
-            "max_read=1048576,max_write=1048576,big_writes,large_read,"
+            "max_read=1048576,max_write=1048576,"
             "entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,"
             "no_check_root"
         )
-        sshfs_algo_opts = (
-            "ssh_command=ssh -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 "
-            "-o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 "
-            "-o PreferredAuthentications=keyboard-interactive\\,password "
-            "-o Compression=no "
-            "-o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr "
-            "-o TCPKeepAlive=yes "
-            "-o IPQoS=throughput"
-        )
-        
+
         _src = f"{esxi_user}@{esxi_host}:{shlex.quote(ds_mount_path)}"
-        mount_cmd = _sshfs_mount_cmd(mnt_path, f"{sshfs_ssh_opts},{sshfs_algo_opts}", _src)
+        mount_cmd = _sshfs_mount_cmd(mnt_path, sshfs_ssh_opts, _src, ssh_opts=SSHFS_LEGACY_SSH)
         rc, out, err = (_pve_node_exec(pve_mgr, task.target_node, mount_cmd, timeout=30,
                                        stdin_data=esxi_pass)
                         if use_sshfs else (0, '', ''))
@@ -1740,7 +2072,7 @@ def _run_v2p_migration(task):
                 f"StrictHostKeyChecking={_hk},ConnectTimeout=10,"
                 f"reconnect,ServerAliveInterval=15,"
                 f"cache=yes,kernel_cache,"
-                f"max_read=1048576,big_writes,large_read,"
+                f"max_read=1048576,"
                 f"entry_timeout=3600,attr_timeout=3600", _src)
             rc, out, err = _pve_node_exec(pve_mgr, task.target_node, mount_cmd2, timeout=30,
                                           stdin_data=esxi_pass)
@@ -1781,20 +2113,20 @@ def _run_v2p_migration(task):
         if task.transfer_mode == 'sshfs_boot':
             task.log(f"=== TRANSFER MODE: QEMU SSH Boot + Live Copy ===")
             task.log("Near-zero downtime: boot from SSH, copy in background")
-            
+
             # Stop VMware VM if running
             vm_state = vmware_mgr.get_vm(task.vm_id)
             is_running = 'data' in vm_state and vm_state['data'].get('power_state') == 'POWERED_ON'
-            
-            if is_running:
+
+            # MK Nov 2026 - the downtime starts here, a prepared guest releases its address first
+            task._live_down_t0 = time.time() if is_running else None
+            if is_running and _source_off_for_cutover(vmware_mgr, pve_mgr, task):
+                # the prepared guest shut itself down
+                try: vmware_mgr.delete_migration_snapshot(task.vm_id)
+                except: pass
+            elif is_running:
                 task.log("Stopping VMware VM...")
-                vmware_mgr.vm_power_action(task.vm_id, 'stop')
-                for attempt in range(15):
-                    time.sleep(2)
-                    vm_check = vmware_mgr.get_vm(task.vm_id)
-                    if 'data' in vm_check and vm_check['data'].get('power_state') == 'POWERED_OFF':
-                        task.log(f"VM stopped after {(attempt+1)*2}s"); break
-                else:
+                if not _stop_source(vmware_mgr, task, wait=30):
                     task.log("Force stopping...")
                     vmware_mgr.vm_power_action(task.vm_id, 'reset')
                     time.sleep(2)
@@ -1836,11 +2168,26 @@ def _run_v2p_migration(task):
             # written since the last round (see _snapshot_iterative_rounds).
             _vmk_auto = (task.transfer_mode == 'auto')
             _iterative = (task.transfer_mode == 'snapshot_zero')
+            # MK Nov 2026 - Auto with the in-guest Windows preparation takes Snapshot-Iterative:
+            # what stage 1 writes after the clone (drivers, guest tools, several GB) is carried by
+            # the catch-up rounds while the source still runs. Live Clone copied it at the
+            # switchover: 34 min of downtime for a lab guest that SI moved with 9
+            _gp_on = isinstance(getattr(task, '_guest_prep', None), dict) and task._guest_prep.get('on')
+            if _vmk_auto and _gp_on:
+                _si_why = _snapshot_iterative_refusal(
+                    vmware_mgr, task.vm_id, disks,
+                    {str(d.get('key')) for _i, d in enumerate(disks) if task.disk_target(_i) is not None})
+                if _si_why:
+                    task.log(f"Auto stays on Live Clone for the in-guest preparation: {_si_why.split('. ')[0]}. "
+                             f"What the preparation writes is copied at the switchover, in the downtime")
+                else:
+                    _iterative = True
             class _VmkFallback(Exception):
                 pass
             class _VmkSwitchoverFailed(Exception):
                 pass
-            task.log(f"=== TRANSFER MODE: {'Auto -> vmkfstools_clone' if _vmk_auto else task.transfer_mode} "
+            _picked = 'Snapshot-Iterative' if _iterative else 'vmkfstools_clone'
+            task.log(f"=== TRANSFER MODE: {('Auto -> ' + _picked) if _vmk_auto else task.transfer_mode} "
                      f"({'live clone + change tracking rounds' if _iterative else 'VDDK-free live clone'}) ===")
             clone_bases = []  # (datastore, vm_dir, basename) to rm on every exit path (#561: per-disk)
             src_stopped = False        # we powered off a running source at the switchover
@@ -1929,22 +2276,32 @@ def _run_v2p_migration(task):
                     why = _snapshot_iterative_refusal(
                         vmware_mgr, task.vm_id, disks,
                         {str(d.get('key')) for _i, d in enumerate(disks) if task.disk_target(_i) is not None})
-                    if why:
+                    if why and _vmk_auto:
+                        # Auto picked it for the in-guest preparation: Live Clone still works
+                        task.log(f"Auto goes on with Live Clone: {why.split('. ')[0]}")
+                        _iterative = False
+                    elif why:
                         task.set_phase('failed', why)
                         _cleanup_sshfs(pve_mgr, task.target_node, mnt_path)
                         return
+                if _iterative:
                     if (vmware_mgr.change_tracking_state(task.vm_id).get('data') or {}).get('enabled'):
                         task.log("Change tracking is on for the source VM already")
                     else:
                         res = vmware_mgr.set_change_tracking(task.vm_id, True)
-                        if 'error' in res:
+                        if 'error' in res and _vmk_auto:
+                            task.log(f"Auto goes on with Live Clone: change tracking could not be switched on "
+                                     f"for the source VM ({res['error']})")
+                            _iterative = False
+                        elif 'error' in res:
                             task.set_phase('failed', f"Change tracking could not be switched on for the source VM: "
                                            f"{res['error']}. Nothing was copied, the source VM was not touched.")
                             _cleanup_sshfs(pve_mgr, task.target_node, mnt_path)
                             return
-                        tracking_on = True
-                        task.log("Change tracking switched on for the source VM (off again after the run), "
-                                 "it starts with the clone snapshot")
+                        else:
+                            tracking_on = True
+                            task.log("Change tracking switched on for the source VM (off again after the run), "
+                                     "it starts with the clone snapshot")
 
                 # --- freeze the base (VM keeps running) ---
                 task.log("Creating clone snapshot (freezes base VMDKs; VM stays up)...")
@@ -2127,7 +2484,7 @@ def _run_v2p_migration(task):
 
                     # --- attach (offline pattern; keep the #438 tail) ---
                     rc_a, out_a, _ = _pve_node_exec(pve_mgr, task.target_node,
-                        f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1", timeout=30)
+                        f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts(vol=vol_id)} 2>&1", timeout=30)
                     if rc_a != 0:
                         out_full = str(out_a or '').strip()
                         task.log(f"  ✗ qm set --{disk_bus}{i} failed (rc={rc_a}): {out_full}")
@@ -2172,6 +2529,10 @@ def _run_v2p_migration(task):
                     else:
                         task.log(f"  Disk {i}: checksums failed, the switchover computes them instead")
 
+                # MK Nov 2026 - stage 1 of the in-guest Windows preparation while the source still
+                # serves: the catch-up rounds (Snapshot-Iterative) or the block replay carry what it wrote
+                _guest_prep_stage1(vmware_mgr, pve_mgr, task)
+
                 # #562 - optional operator-scheduled cutover. The copy finished and the source
                 # VM is still running on ESXi, so this is the clean seam to hold. A source that
                 # is off serves nothing, holding it would only add time.
@@ -2193,11 +2554,18 @@ def _run_v2p_migration(task):
                 task.set_phase('delta_sync')
                 cut_t0 = time.time()
                 src_state = _vm_power_state(vmware_mgr, task.vm_id)
+                # MK Nov 2026 - a source that is off here serves nothing: no downtime is counted for
+                # it (a lab bulk run of a guest that was off said 31s)
+                _src_was_off = src_state == 'POWERED_OFF'
                 if src_state != 'POWERED_OFF':
                     task.log(f"=== SWITCHOVER: stopping the source VM on ESXi ({src_state or 'state unknown'}), downtime starts ===")
-                    # Snapshot-Iterative lets the guest shut down first, so what it holds in memory
-                    # reaches the disk that the switchover copies
-                    if _iterative and src_state == 'POWERED_ON' and _shut_down_guest(vmware_mgr, task):
+                    # MK Nov 2026 - a guest prepared in ESXi shuts itself down after its stage 2
+                    if src_state == 'POWERED_ON' and _source_off_for_cutover(vmware_mgr, pve_mgr, task):
+                        src_stopped = True
+                    # the guest shuts down first, so what it holds in memory reaches the disk that
+                    # the switchover copies (MK Nov 2026: Live Clone and Auto too, not only
+                    # Snapshot-Iterative)
+                    elif src_state == 'POWERED_ON' and _shut_down_guest(vmware_mgr, task):
                         src_stopped = True
                     else:
                         vmware_mgr.vm_power_action(task.vm_id, 'stop')
@@ -2280,7 +2648,7 @@ def _run_v2p_migration(task):
                         if not vol_id:
                             raise _VmkSwitchoverFailed(f'Disk {i}: the block replay and the full copy both failed')
                         rc_a, out_a, _ = _pve_node_exec(pve_mgr, task.target_node,
-                            f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1", timeout=30)
+                            f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts(vol=vol_id)} 2>&1", timeout=30)
                         if rc_a != 0:
                             raise _VmkSwitchoverFailed(
                                 f'qm set --{disk_bus}{i} {vol_id} -> {str(out_a or "").strip()[-300:]}')
@@ -2310,27 +2678,53 @@ def _run_v2p_migration(task):
                 # must run while the VM is STILL stopped (live-NTFS guard inside)
                 try: _inject_virtio_drivers(pve_mgr, task)
                 except Exception as _ve: _virtio_not_injected(task, _ve)
+                _after_injection(pve_mgr, task)
                 try: _maybe_convert_disks_to_qcow2(pve_mgr, task)
                 except Exception as _qe: task.log(f"  qcow2 convert skipped: {_qe}")
+                # MK Nov 2026 - the two-stage boot of a Windows guest, after the qcow2 move (it
+                # changes the volume ids). It runs with start_after off too and stops the VM then
+                _two_stage_on = _two_stage_stage(pve_mgr, task)
 
                 task.set_phase('cutover')
                 target_running = False
-                if task.start_after:
+                if task.start_after or _two_stage_on:
                     target_start_sent = True
                     task.log("Starting the target VM on Proxmox...")
                     # MK Oct 2026 (#1124) - _api_post hands back an error answer instead of raising,
                     # and the start task can still fail after it. Only a VM that runs counts.
-                    outcome, why = _start_target_vm(pve_mgr, task)
+                    outcome, why = _two_stage_boot(pve_mgr, task) if _two_stage_on else _start_target_vm(pve_mgr, task)
                     if outcome == 'failed':
                         target_start_sent = False  # Proxmox said no and nothing runs: the source may come back
                         raise _VmkSwitchoverFailed(f'The target VM did not start: {why}')
-                    if outcome != 'running':
+                    if outcome not in ('running', 'stopped'):
                         raise _VmkSwitchoverFailed(f'The target VM start did not settle: {why}')
-                    target_running = True
-                    task.log("  Target VM is running on Proxmox")
+                    target_running = outcome == 'running'
+                    if target_running:
+                        task.log("  Target VM is running on Proxmox")
+                        if not _two_stage_on:
+                            _guest_log_after_start(pve_mgr, task)
+                    else:
+                        task.log("  Target VM is stopped on Proxmox (start_after is off)")
+                # MK Nov 2026 - the downtime runs until the guest is up on its final controller.
+                # It used to end with the first start on SATA, but that boot has no static
+                # address for its first minutes, installs drivers and goes down again for the
+                # switch: a lab run said 162s for a Windows guest that was away for 643s.
+                _up_at = (getattr(task, '_two_stage', None) or {}).get('up_at') if _two_stage_on else None
                 actual_downtime = time.time() - cut_t0
-                task.total_downtime_seconds = actual_downtime
-                task.log(f"=== SWITCHOVER DONE (downtime {actual_downtime:.1f}s) ===")
+                if _src_was_off or not target_running:
+                    # MK Nov 2026 - and with start_after off nothing runs at the end: the downtime
+                    # lasts until somebody starts the VM, no figure of this run is it
+                    task.total_downtime_seconds = None
+                    task.downtime_start = task.downtime_end = None
+                    task.log("=== SWITCHOVER DONE (" + ("the source VM was off already" if _src_was_off else
+                                                         "the target VM is not started (start_after is off), the "
+                                                         "downtime lasts until it is") + ": no downtime counted) ===")
+                else:
+                    # the UI shows the figure as it comes
+                    task.total_downtime_seconds = round(actual_downtime, 1)
+                    task.log(f"=== SWITCHOVER DONE (downtime {actual_downtime:.1f}s"
+                             + (f": the target VM started after {_up_at - cut_t0:.0f}s, the first boot of the "
+                                f"guest and its switch to VirtIO took the rest" if _up_at else '') + ") ===")
 
                 # --- cleanup (clone artifacts + snapshot + source) ---
                 # the source is off by now: stopped above, or it was never running
@@ -2364,12 +2758,14 @@ def _run_v2p_migration(task):
                              "stays on ESXi, delete it there once the target runs")
 
                 task.set_phase('completed')
-                task.log(f"COMPLETED ({'snapshot_zero' if _iterative else 'vmkfstools_clone'}, downtime ~{actual_downtime:.1f}s): "
+                _dt = '' if (_src_was_off or not target_running) else f", downtime ~{actual_downtime:.1f}s"
+                task.log(f"COMPLETED ({'snapshot_zero' if _iterative else 'vmkfstools_clone'}{_dt}): "
                          f"{task.vm_name} -> VMID {task.proxmox_vmid}")
                 return
             except V2PCutoverCancelled:
                 # the hold comes before the source is touched. The outer handler marks the run
                 # cancelled, the clones go here
+                _guest_prep_abort(task)
                 # MK Nov 2026 - and our snapshots, before change tracking is switched back, as on
                 # the failure path: ESXi puts the reconfigure off or refuses it while one is there.
                 # They leave the outer handler's list, so nothing is removed twice
@@ -2383,6 +2779,9 @@ def _run_v2p_migration(task):
             except _VmkFallback:
                 # auto-mode: clone path bailed before any irreversible work — drop through to
                 # the legacy auto pre-sync/live-mirror flow below (do NOT return).
+                # MK Nov 2026 - Auto runs Snapshot-Iterative for the in-guest preparation: the
+                # change tracking it switched on goes back as on every other way out
+                _si_restore_tracking()
                 if folder_gap:
                     # that flow copies from the boot disk's folder listing, which does not
                     # hold every disk of the VM as it is now
@@ -2392,6 +2791,7 @@ def _run_v2p_migration(task):
                     return
             except Exception as _vce:
                 msg = str(_vce) if isinstance(_vce, _VmkSwitchoverFailed) else f'vmkfstools_clone exception: {_vce}'
+                _guest_prep_abort(task)
                 # MK Oct 2026 (#1124) - we stopped the source and the target does not run: bring
                 # the source back, the target stays off. A start that may have gone through leaves
                 # both alone, two running copies would be worse than two stopped ones.
@@ -2421,16 +2821,17 @@ def _run_v2p_migration(task):
             # Stop VMware VM if running
             vm_state = vmware_mgr.get_vm(task.vm_id)
             is_running = 'data' in vm_state and vm_state['data'].get('power_state') == 'POWERED_ON'
+            # MK Nov 2026 - the downtime of a running source starts here (a prepared guest releases
+            # its address first); the mode with the most of it kept none at all
+            _off_t0 = time.time() if is_running else None
             
-            if is_running:
+            if is_running and _source_off_for_cutover(vmware_mgr, pve_mgr, task):
+                # MK Nov 2026 - the guest prepared in ESXi shut itself down
+                try: vmware_mgr.delete_migration_snapshot(task.vm_id)
+                except: pass
+            elif is_running:
                 task.log("Stopping VMware VM...")
-                vmware_mgr.vm_power_action(task.vm_id, 'stop')
-                for attempt in range(15):
-                    time.sleep(2)
-                    vm_check = vmware_mgr.get_vm(task.vm_id)
-                    if 'data' in vm_check and vm_check['data'].get('power_state') == 'POWERED_OFF':
-                        task.log(f"VM stopped after {(attempt+1)*2}s"); break
-                else:
+                if not _stop_source(vmware_mgr, task, wait=30):
                     task.log("Force stopping...")
                     vmware_mgr.vm_power_action(task.vm_id, 'reset')
                     time.sleep(2)
@@ -2464,7 +2865,7 @@ def _run_v2p_migration(task):
                 # Attach disk — NS May 2026 (#222): rc-check; silent failure used
                 # to leave the volume orphaned on storage and force users to run
                 # `qm rescan` to discover it.
-                attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1"
+                attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts(vol=vol_id)} 2>&1"
                 rc_a, out_a, _ = _pve_node_exec(pve_mgr, task.target_node, attach_cmd, timeout=30)
                 if rc_a != 0:
                     out_full = str(out_a or '').strip()
@@ -2521,24 +2922,36 @@ def _run_v2p_migration(task):
             _register_uefi_fallback_loader(pve_mgr, task)
             try: _inject_virtio_drivers(pve_mgr, task)
             except Exception as _ve: _virtio_not_injected(task, _ve)
+            _after_injection(pve_mgr, task)
 
             _cleanup_sshfs(pve_mgr, task.target_node, mnt_path)
 
             # honour qcow2 selection while the VM is still stopped (disks at rest)
             _maybe_convert_disks_to_qcow2(pve_mgr, task)
 
-            if task.start_after:
+            # MK Nov 2026 - the two-stage boot of a Windows guest (with start_after off as well)
+            _up = False
+            if _two_stage_stage(pve_mgr, task):
+                _ts_outcome, _ts_why = _two_stage_boot(pve_mgr, task)
+                if _ts_outcome not in ('running', 'stopped'):
+                    _result_warning(task, f"The target VM {task.proxmox_vmid} did not start: {_ts_why}. Look at "
+                                          f"it on Proxmox VE and start it there.")
+                # the two-stage boot returns once the guest is up on its final controller
+                _up = _ts_outcome == 'running'
+            elif task.start_after:
                 task.log("Starting Proxmox VM...")
-                try:
-                    pve_mgr._api_post(
-                        f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{task.target_node}"
-                        f"/qemu/{task.proxmox_vmid}/status/start")
-                    task.log(f"VM {task.proxmox_vmid} started")
-                except Exception as e:
-                    task.log(f"Start failed: {e}")
+                _up = _start_or_warn(pve_mgr, task, f"VM {task.proxmox_vmid} started")
+                if _up:
+                    _guest_log_after_start(pve_mgr, task)
 
+            _dt = ''
+            if _off_t0 is not None and _up:
+                task.downtime_start = datetime.fromtimestamp(_off_t0)
+                task.downtime_end = datetime.now()
+                task.total_downtime_seconds = round(time.time() - _off_t0, 1)
+                _dt = f", downtime {task.total_downtime_seconds:.0f}s"
             task.set_phase('completed')
-            task.log(f"COMPLETED: {task.vm_name} -> VMID {task.proxmox_vmid} (offline copy)")
+            task.log(f"COMPLETED: {task.vm_name} -> VMID {task.proxmox_vmid} (offline copy{_dt})")
             return
         
         # ================================================================
@@ -2611,20 +3024,16 @@ def _run_v2p_migration(task):
             if not vol_id and not stopped_for_presync:
                 task.log("Pre-sync failed (VMDK locked) - switching to QEMU SSH boot")
                 
-                # Stop VMware VM
-                task.log("Stopping VMware VM...")
-                vmware_mgr.vm_power_action(task.vm_id, 'stop')
-                for attempt in range(15):
-                    time.sleep(2)
-                    vm_check = vmware_mgr.get_vm(task.vm_id)
-                    if 'data' in vm_check and vm_check['data'].get('power_state') == 'POWERED_OFF':
-                        task.log(f"VM stopped after {(attempt+1)*2}s"); break
-                else:
-                    task.log("Force stopping...")
-                    vmware_mgr.vm_power_action(task.vm_id, 'reset')
-                    time.sleep(2)
-                    vmware_mgr.vm_power_action(task.vm_id, 'stop')
-                    time.sleep(5)
+                # stop the source on ESXi (MK Nov 2026 - a guest prepared in ESXi shuts itself down)
+                task._live_down_t0 = time.time()
+                if not _source_off_for_cutover(vmware_mgr, pve_mgr, task):
+                    task.log("Stopping the source VM on ESXi...")
+                    if not _stop_source(vmware_mgr, task, wait=30):
+                        task.log("Force stopping...")
+                        vmware_mgr.vm_power_action(task.vm_id, 'reset')
+                        time.sleep(2)
+                        vmware_mgr.vm_power_action(task.vm_id, 'stop')
+                        time.sleep(5)
                 try: vmware_mgr.delete_migration_snapshot(task.vm_id)
                 except: pass
                 time.sleep(2)
@@ -2648,7 +3057,7 @@ def _run_v2p_migration(task):
             presync_index.append(i)
             
             # Attach the volume to the VM
-            attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1"
+            attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts(vol=vol_id)} 2>&1"
             rc_at, out_at, _ = _pve_node_exec(pve_mgr, task.target_node, attach_cmd, timeout=30)
             if rc_at == 0:
                 task.log(f"  Disk {i} attached as {disk_bus}{i} ({vol_id})")
@@ -2707,19 +3116,18 @@ def _run_v2p_migration(task):
             # PHASE: DELTA SYNC (brief downtime - block-level sync)
             # VM stopped → compare checksums → transfer only changed blocks
             # ================================================================
+            # MK Nov 2026 - stage 1 of the in-guest Windows preparation while the source still serves
+            _guest_prep_stage1(vmware_mgr, pve_mgr, task)
             task.set_phase('delta_sync')
             task.log("=== DELTA SYNC: DOWNTIME STARTS ===")
         
-            # Stop VMware VM (unlocks VMDKs for SSH dd access)
-            task.log("Stopping VMware VM...")
-            vmware_mgr.vm_power_action(task.vm_id, 'stop')
-            for attempt in range(30):
-                time.sleep(2)
-                vm_check = vmware_mgr.get_vm(task.vm_id)
-                if 'data' in vm_check and vm_check['data'].get('power_state') == 'POWERED_OFF':
-                    task.log(f"VM powered off after {(attempt+1)*2}s"); break
+            # stop the source on ESXi (unlocks VMDKs for SSH dd access); a guest prepared in ESXi shuts itself down
+            if _source_off_for_cutover(vmware_mgr, pve_mgr, task):
+                task.log("VM powered off by the Windows preparation")
             else:
-                task.log("WARNING: VM may not be fully stopped yet")
+                task.log("Stopping the source VM on ESXi...")
+                if not _stop_source(vmware_mgr, task, wait=60):
+                    task.log("WARNING: VM may not be fully stopped yet")
         
             # Delete migration snapshot (consolidates delta back into base VMDK)
             task.log("Deleting migration snapshot (consolidating delta)...")
@@ -2758,7 +3166,7 @@ def _run_v2p_migration(task):
                         _cleanup_sshfs(pve_mgr, task.target_node, mnt_path)
                         return
                 
-                    attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(new_vol_id)}{task._disk_attach_opts()} 2>&1"
+                    attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(new_vol_id)}{task._disk_attach_opts(vol=new_vol_id)} 2>&1"
                     _pve_node_exec(pve_mgr, task.target_node, attach_cmd, timeout=30)
                     task.log(f"  Full re-download complete ({new_vol_id})")
                     if task.verify_mode == 'full':
@@ -2810,16 +3218,33 @@ def _run_v2p_migration(task):
             _register_uefi_fallback_loader(pve_mgr, task)
         try: _inject_virtio_drivers(pve_mgr, task)
         except Exception as _ve: _virtio_not_injected(task, _ve)
+        _after_injection(pve_mgr, task)
 
-        if task.start_after:
+        # MK Nov 2026 - the two-stage boot of a Windows guest (with start_after off as well)
+        _two_stage_on = _two_stage_stage(pve_mgr, task)
+        if _two_stage_on:
+            _ts_outcome, _ts_why = _two_stage_boot(pve_mgr, task)
+            _started = _ts_outcome == 'running'
+            if _started:
+                task.log(f"VM {task.proxmox_vmid} running (two-stage boot {task._two_stage.get('state')}) - DOWNTIME ENDS")
+            elif _ts_outcome != 'stopped':
+                _result_warning(task, f"The target VM {task.proxmox_vmid} did not start: {_ts_why}. Look at it on "
+                                      f"Proxmox VE and start it there.")
+        elif task.start_after:
             task.log("Starting VM on Proxmox...")
-            try:
-                pve_mgr._api_post(
-                    f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{task.target_node}"
-                    f"/qemu/{task.proxmox_vmid}/status/start")
-                task.log(f"VM {task.proxmox_vmid} started - DOWNTIME ENDS")
-            except Exception as e:
-                task.log(f"WARNING: Could not start VM: {e}")
+            _started = _start_or_warn(pve_mgr, task, f"VM {task.proxmox_vmid} started - DOWNTIME ENDS")
+        else:
+            _started = False
+        # MK Nov 2026 - the downtime of this path ended when the cutover began, before the
+        # driver injection, the start and a two-stage boot: it ends with the start now, and only
+        # with one that ran
+        if task.downtime_start and _started:
+            task.downtime_end = datetime.now()
+            task.total_downtime_seconds = round((task.downtime_end - task.downtime_start).total_seconds(), 1)
+        elif task.downtime_start:
+            # nothing runs, so the downtime is not over: the figure the phase hook took when the
+            # cutover began is none, and no later phase may take one either
+            task.downtime_start = task.downtime_end = task.total_downtime_seconds = None
         
         # ================================================================
         # VERIFY + CLEANUP
@@ -2837,6 +3262,8 @@ def _run_v2p_migration(task):
         task.set_phase('cleanup')
         _cleanup_sshfs(pve_mgr, task.target_node, mnt_path)
         task.log("SSHFS unmounted")
+        if task.start_after and not _two_stage_on:
+            _guest_log_after_start(pve_mgr, task)
         if task.remove_source:
             _remove_source_once_target_runs(pve_mgr, vmware_mgr, task)
         
@@ -2845,6 +3272,7 @@ def _run_v2p_migration(task):
         task.log(f"COMPLETED{dt_msg}: {task.vm_name} -> VMID {task.proxmox_vmid}")
         
     except V2PCutoverCancelled as _cc:
+        _guest_prep_abort(task)
         # #562 — operator cancelled (or the confirmation gate timed out) BEFORE the
         # switchover. The source VM was never suspended, so it's still running and
         # serving — mark the run 'cancelled' (not the red 'failed'), tear down only the
@@ -2881,6 +3309,7 @@ def _run_v2p_migration(task):
         except Exception: pass
         return
     except Exception as e:
+        _guest_prep_abort(task)
         task.set_phase('failed', str(e))
         try: _cleanup_sshfs(pve_mgr, task.target_node, mnt_path)
         except: pass
@@ -2927,6 +3356,66 @@ def _run_v2p_migration(task):
             _drop_area_copy_key(pve_mgr, task, esxi_host, esxi_user)
         except Exception:
             pass
+        # MK Nov 2026 - a run that failed after the in-guest preparation released the guest
+        # brings the source back on ESXi, wherever it stopped
+        if task.status in ('failed', 'cancelled'):
+            _guest_prep_rollback(task)
+            try:
+                _drop_empty_target(task)
+            except Exception as _de:
+                logging.warning(f"[V2P:{task.id}] empty target check failed: {_de}")
+
+
+# the phases a run only reaches with data on the target, or with the source switched over
+_PHASES_WITH_DATA = ('delta_sync', 'awaiting_confirmation', 'cutover', 'verify', 'cleanup', 'completed')
+
+
+def _drop_empty_target(task):
+    """Delete the VM a failed run created on Proxmox VE while nothing was copied into it.
+
+    MK Nov 2026 - a run that stopped between the VM's creation and the first copy (an SSHFS
+    mount that failed, change tracking the source refused) left an empty VM behind on the
+    target node, which the next try did not reuse. Kept is every VM that holds data or may:
+    one with a copied byte, one of a run that reached the switchover or the delta sync (the
+    target starts only after those), and one that runs. Returns True when it was deleted."""
+    vmid = getattr(task, 'proxmox_vmid', None)
+    if not getattr(task, '_made_target', False) or not vmid:
+        return False
+    if any((d or {}).get('copied') for d in (task.disk_progress or {}).values()):
+        return False
+    if set(task.phase_times or {}) & set(_PHASES_WITH_DATA):
+        return False
+    pve_mgr = cluster_managers.get(task.target_cluster)
+    if not pve_mgr:
+        return False
+    base = f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{task.target_node}/qemu/{int(vmid)}"
+    st = pve_mgr._api_get(f"{base}/status/current", timeout=20)
+    if st.status_code != 200:
+        task.log(f"VM {vmid} on {task.target_node} kept: its state could not be read ({st.status_code})")
+        return False
+    if (st.json().get('data') or {}).get('status') != 'stopped':
+        return False
+    r = pve_mgr._api_delete(base, params={'purge': 1, 'destroy-unreferenced-disks': 1}, timeout=60)
+    upid = (r.json().get('data') if r.status_code == 200 else '') or ''
+    ok = r.status_code == 200
+    if ok and upid:
+        ok = False
+        for _ in range(30):
+            time.sleep(2)
+            sr = pve_mgr._api_get(f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/"
+                                  f"{task.target_node}/tasks/{upid}/status", timeout=20)
+            d = (sr.json().get('data') or {}) if sr.status_code == 200 else {}
+            if d.get('status') == 'stopped':
+                ok = d.get('exitstatus') == 'OK'
+                break
+    if ok:
+        task._made_target = False
+        task.log(f"Removed the empty VM {vmid} this run had created on {task.target_node}: "
+                 f"nothing was copied into it")
+    else:
+        task.log(f"VM {vmid} on {task.target_node} is empty but could not be removed "
+                 f"({r.status_code}): delete it on the node")
+    return ok
 
 
 # NS Apr 2026 — 4K-sector iSCSI LUN fix. Lots of SAN targets (TrueNAS LIO, some
@@ -3044,8 +3533,9 @@ def _register_uefi_fallback_loader(pve_mgr, task, guest_running=False):
 # as Proxmox LVs by this point, so we losetup+kpartx them, ntfs-3g mount the largest
 # NTFS partition, copy the right SYS/INF/CAT files out of virtio-win.iso, and merge
 # a registry stub into the SYSTEM hive that flags the storage drivers as boot-critical.
-# After this, the user can switch scsihw to virtio-scsi-pci (or net0 to virtio) without
-# Windows BSODing on next boot.
+# After this, net0 can switch to virtio. A boot disk on VirtIO SCSI is another matter on
+# Windows 11 / Server 2025: they bind vioscsi only after one boot that saw such a device
+# (#1248), the two-stage boot (core/v2p_twostage.py) gives them that boot.
 #
 # Tools needed on the Proxmox node: kpartx, ntfs-3g, libhivex-bin (hivexregedit),
 # losetup. We auto-apt-install if missing (one-time cost ~5s).
@@ -3169,59 +3659,30 @@ def _inject_virtio_drivers(pve_mgr, task):
     # hivexsh went the other way: used, never installed, and its failure swallowed by
     # 2>/dev/null — so VER_BUILD came back empty, the build table matched nothing and
     # every guest silently got the w11 driver variant with INJECTION_OK on top.
-    rc, _, _ = _pve_node_exec(pve_mgr, node,
-        "python3 -c 'import hivex' 2>/dev/null && command -v ntfs-3g >/dev/null "
-        "&& command -v ntfsfix >/dev/null",
-        timeout=10)
-    if rc != 0:
-        task.log("[VirtIO] Installing python3-hivex / ntfs-3g / libhivex-bin (one-time)...")
-        rc_apt, out_apt, _ = _pve_node_exec(pve_mgr, node,
-            "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
-            "python3-hivex ntfs-3g libhivex-bin 2>&1 | tail -25",
-            timeout=180)
-        if rc_apt != 0:
-            # tail -5 used to cut the reason off — an apt refusal on PVE is several
-            # lines of hook output and the operator got "✗ apt install failed:" with
-            # nothing after the colon.
-            task.log(f"[VirtIO] ✗ apt install failed: {str(out_apt or '').strip()[-600:]}")
-            return _virtio_not_injected(task, "python3-hivex / ntfs-3g could not be installed on the node")
+    # MK Nov 2026 (#1252) - checked and installed through _ensure_node_packages ('virtio' and
+    # 'virtio_build' in v2p_packages), which keeps the last 25 lines of a failed apt-get
+    ok_tools, missing_tools = _ensure_node_packages(pve_mgr, task, 'virtio', trust_apt=True, prefix='[VirtIO] ')
+    if not ok_tools:
+        why = ('could not be installed on the node' if _package_installs_allowed(task) else
+               'are not installed on the node, and this migration may not install packages')
+        return _virtio_not_injected(task, f"{' / '.join(missing_tools)} {why}")
 
     # hivexsh is checked separately and is NOT fatal. It only feeds the version probe,
     # and the script falls back to a driver variant without it — which for a Windows 11
     # guest is even the right one. Making it a hard requirement would abort migrations
     # on air-gapped nodes that worked before. Try to fetch it, then let the script say
     # NO_HIVEXSH and pick a fallback if it is still missing.
-    rc_hv, _, _ = _pve_node_exec(pve_mgr, node, "command -v hivexsh >/dev/null", timeout=10)
-    if rc_hv != 0:
-        task.log("[VirtIO] hivexsh missing — installing libhivex-bin for the version probe...")
-        rc_hv2, out_hv, _ = _pve_node_exec(pve_mgr, node,
-            "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
-            "libhivex-bin 2>&1 | tail -25",
-            timeout=180)
-        if rc_hv2 != 0:
-            task.log("[VirtIO] ! libhivex-bin not installed — the guest's Windows build "
-                     "can't be read, so the driver variant is a guess: "
-                     f"{str(out_hv or '').strip()[-300:]}")
+    if not _ensure_node_packages(pve_mgr, task, 'virtio_build', prefix='[VirtIO] ')[0]:
+        task.log("[VirtIO] ! libhivex-bin not installed - the guest's Windows build "
+                 "can't be read, so the driver variant is a guess")
 
-    # 2) Locate ISO. User-set path wins.
-    iso_candidates = []
-    if getattr(task, 'virtio_iso_path', ''):
-        from pegaprox.utils.sanitization import validate_node_iso_path
-        if not validate_node_iso_path(task.virtio_iso_path):
-            task.log("[VirtIO] ✗ virtio_iso_path must be an absolute path to an .iso file - skipping")
-            return _virtio_not_injected(task, "the virtio-win ISO path is not an absolute path to an .iso file")
-        iso_candidates.append(task.virtio_iso_path)
-    iso_candidates += [
-        "/var/lib/vz/template/iso/virtio-win.iso",
-        f"/mnt/pve/{task.target_storage}/template/iso/virtio-win.iso",
-        "/var/lib/pegaprox/virtio-win.iso",
-    ]
-    iso_path = None
-    for p in iso_candidates:
-        rc, _, _ = _pve_node_exec(pve_mgr, node, f"test -f {shlex.quote(p)}", timeout=5)
-        if rc == 0:
-            iso_path = p
-            break
+    # 2) Locate ISO. User-set path wins (MK Nov 2026 - the search the Windows preset and the
+    # in-guest preparation share, _find_virtio_iso)
+    try:
+        iso_path, iso_candidates = _find_virtio_iso(pve_mgr, task)
+    except ValueError:
+        task.log("[VirtIO] ✗ virtio_iso_path must be an absolute path to an .iso file - skipping")
+        return _virtio_not_injected(task, "the virtio-win ISO path is not an absolute path to an .iso file")
     if not iso_path:
         task.log("[VirtIO] ⚠ virtio-win.iso not found — skipping. Searched: " + ", ".join(iso_candidates))
         task.log("[VirtIO]   Hint: drop virtio-win.iso into /var/lib/vz/template/iso/ or set virtio_iso_path")
@@ -3250,12 +3711,30 @@ def _inject_virtio_drivers(pve_mgr, task):
         krbd_opts = {} if vol_path.startswith('rbd:') else \
             _ceph_storage_opts(pve_mgr, node, task.target_storage)
         rbd_map = ' '.join(shlex.quote(a) for a in _rbd_map_args(vol_path, krbd_opts))
+        # the rbd CLI, installed by the script itself until #1252; the script only says so now
+        _ensure_node_packages(pve_mgr, task, 'rbd', prefix='[VirtIO] ')
 
     drivers_arg = ' '.join(_VIRTIO_DRIVERS)
+    # MK Nov 2026 - the first boot on KVM (core/v2p_winprep.py): the node helper reads the saved
+    # network out of the copied registry and registers the first boot service; firstboot.cmd
+    # travels in base64 (its CRLF line ends intact). Neither holds a secret.
+    import base64
+    from pegaprox.core import v2p_twostage, v2p_winprep
+    wp_helper = _write_node_script(pve_mgr, node, v2p_winprep.helper_source(), 'winprep')
+    wp_fb64 = _write_node_script(pve_mgr, node, base64.b64encode(v2p_winprep.firstboot_bytes()).decode('ascii'),
+                                 'firstboot')
+    if not (wp_helper and wp_fb64):
+        task.log("[VirtIO] the first boot helper could not be written on the node, the network is not carried over")
+    wp_nics = v2p_winprep.nic_pairs(pve_mgr, task)
     script = (
         "#!/bin/bash\n"
         "set -u\n"
         f"VOL={shlex.quote(vol_path)}\n"
+        f"WINPREP={shlex.quote(wp_helper or '')}\n"
+        f"FB64={shlex.quote(wp_fb64 or '')}\n"
+        f"RUN={shlex.quote(str(getattr(task, 'id', '') or ''))}\n"
+        f"NICS={shlex.quote(wp_nics)}\n"
+        f"UNINSTALL_TOOLS={'1' if v2p_winprep.uninstall_tools_ok(task) else '0'}\n"
         f"VOL_ID={shlex.quote(vol_id)}\n"
         f"STYPE={shlex.quote(storage_type)}\n"
         f"RBD_MAP=({rbd_map})\n"
@@ -3295,8 +3774,7 @@ def _inject_virtio_drivers(pve_mgr, task):
         # image PVE has mapped is used as it is, and that map stays; only a map made here
         # is undone by cleanup.
         "  rbd)\n"
-        "    command -v rbd >/dev/null || { echo 'rbd cli missing — apt install ceph-common'; "
-        "      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ceph-common >/dev/null 2>&1; }\n"
+        "    command -v rbd >/dev/null || echo 'rbd cli missing - ceph-common is not installed'\n"
         "    if [ -b \"$VOL\" ]; then\n"
         "      BLK=\"$VOL\"\n"
         "    else\n"
@@ -3348,13 +3826,24 @@ def _inject_virtio_drivers(pve_mgr, task):
         "echo 'blkid output:'; for p in ${LOOP}p*; do blkid \"$p\" 2>/dev/null; done; "
         "exit 5; }\n"
         "echo \"WIN_PART=$WIN_PART\"\n"
-        # NS Apr 2026 — Windows guests almost always leave NTFS in "Fast Startup
-        # hibrid hibernated" state after a "clean" shutdown (Win10/11 default).
-        # ntfsfix clears the journal + dirty bit so ntfs-3g will RW-mount.
-        # Safe here: VM is offline, Windows recovers on next boot anyway.
-        "ntfsfix \"$WIN_PART\" >/tmp/ntfsfix.log 2>&1 || echo \"ntfsfix exit=$?\"\n"
-        "mount -t ntfs-3g -o rw,recover,remove_hiberfile \"$WIN_PART\" \"$WIN_MNT\" || "
-        "{ echo 'NTFS_MOUNT_FAILED'; cat /tmp/ntfsfix.log; exit 6; }\n"
+        # MK Nov 2026 - ntfsfix only for a volume ntfs-3g will not open for writing as it is.
+        # ntfsfix resets the journal and sets the dirty flag, so Windows checks the volume at
+        # its next boot; run on every volume, it left a C: Windows had shut down cleanly with
+        # "requires an Online Scan" after each migration. norecover: ntfs-3g would clear an
+        # unclean journal on its own and set no flag. A volume left by Fast Startup or a
+        # crash (ntfs-3g refuses it or mounts it read only) still goes through ntfsfix.
+        "NTFS_FIX=''\n"
+        "if mount -t ntfs-3g -o rw,norecover,remove_hiberfile \"$WIN_PART\" \"$WIN_MNT\" 2>\"$TMP/ntfs.err\"; then\n"
+        "  if touch \"$WIN_MNT/.pegaprox-rw-test\" 2>/dev/null; then rm -f \"$WIN_MNT/.pegaprox-rw-test\"; "
+        "else umount \"$WIN_MNT\"; NTFS_FIX=ro; fi\n"
+        "else NTFS_FIX=refused; fi\n"
+        "if [ -n \"$NTFS_FIX\" ]; then\n"
+        "  WHY=$(grep -v '^[[:space:]]*$' \"$TMP/ntfs.err\" | head -2 | tr '\\n' ' ' | cut -c1-240)\n"
+        "  ntfsfix \"$WIN_PART\" >\"$TMP/ntfsfix.log\" 2>&1 || echo \"ntfsfix exit=$?\"\n"
+        "  mount -t ntfs-3g -o rw,recover,remove_hiberfile \"$WIN_PART\" \"$WIN_MNT\" || "
+        "{ echo 'NTFS_MOUNT_FAILED'; cat \"$TMP/ntfsfix.log\"; exit 6; }\n"
+        "  echo \"NTFS_CHECK_SCHEDULED ${WHY:-ntfs-3g mounted it read only}\"\n"
+        "else echo 'NTFS_CLEAN'; fi\n"
         # Sanity check that we actually got RW
         "touch \"$WIN_MNT/.pegaprox-rw-test\" 2>/dev/null && rm -f \"$WIN_MNT/.pegaprox-rw-test\" || "
         "{ echo 'NTFS_NOT_RW'; exit 6; }\n"
@@ -3554,84 +4043,29 @@ def _inject_virtio_drivers(pve_mgr, task):
         # ran into "registry corrupt" because RunOnce executes with the
         # logged-in user's standard token (no elevation), even for admins.
         # SYSTEM service has full token, no UAC.
-        "PEGADIR=\"$WIN_MNT/$WDIR/../PegaProx\"\n"
-        "mkdir -p \"$PEGADIR\"\n"
-        "MSI_OK=0\n"
+        # MK Nov 2026 - staged in <ProgramData>\\KVMMigration with firstboot.cmd and its log
+        # (migrate.log), no longer in C:\\PegaProx. Only the node helper writes there: every
+        # user of the guest may make a folder in ProgramData (a junction to System32 included),
+        # it checks the folder first and copies the packages in itself. MSI_STAGED comes from it.
+        "MSI_SRC=''; AGENT_SRC=''\n"
         # Pick the right MSI by host arch — almost always x64 these days
         "for cand in virtio-win-gt-x64.msi virtio-win-gt-x86.msi; do "
-        "  if [ -f \"$ISO_MNT/$cand\" ]; then "
-        "    cp -f \"$ISO_MNT/$cand\" \"$PEGADIR/$cand\"; "
-        "    echo \"MSI_STAGED $cand\"; "
-        "    MSI_OK=1; "
-        "    break; "
-        "  fi; "
+        "  if [ -f \"$ISO_MNT/$cand\" ]; then MSI_SRC=\"$ISO_MNT/$cand\"; break; fi; "
         "done\n"
-        "[ \"$MSI_OK\" -eq 1 ] || echo 'MSI_MISSING (skipping bulk install)'\n"
+        "[ -n \"$MSI_SRC\" ] || echo 'MSI_MISSING (skipping bulk install)'\n"
         # JB Nov 2026 (#1247) - the driver MSI does not bring the guest agent, it is a package of its own on the ISO
         "if [ -f \"$ISO_MNT/guest-agent/qemu-ga-x86_64.msi\" ]; then "
-        "  cp -f \"$ISO_MNT/guest-agent/qemu-ga-x86_64.msi\" \"$PEGADIR/qemu-ga-x86_64.msi\"; "
-        "  echo 'MSI_STAGED qemu-ga-x86_64.msi'; "
+        "  AGENT_SRC=\"$ISO_MNT/guest-agent/qemu-ga-x86_64.msi\"; "
         "else echo 'GUEST_AGENT_MSI_MISSING (skipping the guest agent)'; fi\n"
-        # Register the one-shot service in the SYSTEM hive.
-        # ImagePath runs as LocalSystem at next boot; cmd /c chains:
-        #   msiexec /quiet → sc delete self → del MSI
-        # Service stays disabled-by-failure if msiexec doesn't exit 0,
-        # so user can investigate via msi.log. Self-deletion needs the
-        # service to have already returned, hence the trailing & chain.
+        # MK Nov 2026 - the first boot service, the saved network, firstboot.cmd and its data,
+        # all through the node helper (core/v2p_winprep_node.py). Its failure leaves the drivers
+        # in place and registers no service: the NICs and the controller stay as on the source.
         "SYSTEM_HIVE=\"$WIN_MNT/$WDIR/System32/config/SYSTEM\"\n"
-        "python3 - \"$SYSTEM_HIVE\" \"$MSI_OK\" << 'PYSV' || { echo 'SVC_FAILED (non-fatal)'; }\n"
-        "import sys, hivex\n"
-        "from hivex.hive_types import REG_DWORD, REG_SZ, REG_EXPAND_SZ\n"
-        "h = hivex.Hivex(sys.argv[1], write=True)\n"
-        "msi_ok = int(sys.argv[2])\n"
-        "if msi_ok == 0:\n"
-        "    print('skipping service — no MSI'); sys.exit(0)\n"
-        "def fc(p, n): return h.node_get_child(p, n)\n"
-        "def navigate(parent, parts):\n"
-        "    n = parent\n"
-        "    for p in parts:\n"
-        "        ch = h.node_get_child(n, p)\n"
-        "        if ch is None: ch = h.node_add_child(n, p)\n"
-        "        n = ch\n"
-        "    return n\n"
-        "def set_dword(node, k, v):\n"
-        "    h.node_set_value(node, {'key': k, 't': REG_DWORD, 'value': v.to_bytes(4, 'little')})\n"
-        "def set_sz(node, k, v):\n"
-        "    h.node_set_value(node, {'key': k, 't': REG_SZ, 'value': (v + chr(0)).encode('utf-16-le')})\n"
-        "def set_exp(node, k, v):\n"
-        "    h.node_set_value(node, {'key': k, 't': REG_EXPAND_SZ, 'value': (v + chr(0)).encode('utf-16-le')})\n"
-        # NS May 2026 — after MSI install, also flip vioscsi/viostor to Start=0
-        # (boot-critical). MSI registers them as Start=3 (manual), which means
-        # if the user later switches scsihw to virtio-scsi-*, Windows boot
-        # loader can't find a boot-time storage driver → INACCESSIBLE_BOOT_DEVICE.
-        # Pre-arming Start=0 means the controller switch "just works" without
-        # any manual `sc config` step on the customer side.
-        "cmdline = (\n"
-        "    'cmd.exe /c '\n"
-        "    '(start \"\" /wait msiexec /i \"C:\\\\PegaProx\\\\virtio-win-gt-x64.msi\" '\n"
-        "    'ADDLOCAL=ALL /quiet /norestart /l*v \"C:\\\\PegaProx\\\\msi.log\") & '\n"
-        "    '(if exist \"C:\\\\PegaProx\\\\qemu-ga-x86_64.msi\" start \"\" /wait msiexec /i \"C:\\\\PegaProx\\\\qemu-ga-x86_64.msi\" '\n"
-        "    '/quiet /norestart /l*v \"C:\\\\PegaProx\\\\qemu-ga.log\") & '\n"
-        "    '(sc config vioscsi start= boot >> \"C:\\\\PegaProx\\\\bootarm.log\" 2>&1) & '\n"
-        "    '(sc config viostor start= boot >> \"C:\\\\PegaProx\\\\bootarm.log\" 2>&1) & '\n"
-        "    '(sc delete PegaProxFirstBoot >> \"C:\\\\PegaProx\\\\service.log\" 2>&1) & '\n"
-        "    '(del \"C:\\\\PegaProx\\\\virtio-win-gt-x64.msi\" \"C:\\\\PegaProx\\\\qemu-ga-x86_64.msi\" 2>nul)'\n"
-        ")\n"
-        "for cs_name in ['ControlSet001','ControlSet002']:\n"
-        "    cs = fc(h.root(), cs_name)\n"
-        "    if cs is None: continue\n"
-        "    services = fc(cs, 'Services')\n"
-        "    if services is None: continue\n"
-        "    svc = navigate(services, ['PegaProxFirstBoot'])\n"
-        "    set_sz(svc, 'DisplayName', 'PegaProx First-Boot Driver Install')\n"
-        "    set_dword(svc, 'Type', 0x10)\n"
-        "    set_dword(svc, 'Start', 2)\n"
-        "    set_dword(svc, 'ErrorControl', 0)\n"
-        "    set_exp(svc, 'ImagePath', cmdline)\n"
-        "    set_sz(svc, 'ObjectName', 'LocalSystem')\n"
-        "h.commit(None)\n"
-        "print('SVC_REGISTERED')\n"
-        "PYSV\n"
+        "if [ -n \"$WINPREP\" ] && [ -n \"$FB64\" ]; then "
+        "  python3 \"$WINPREP\" --root \"$WIN_MNT\" --windows \"$WIN_MNT/$WDIR\" --run \"$RUN\" "
+        "--firstboot \"$FB64\" --nics \"$NICS\" --driver-msi \"$MSI_SRC\" --agent-msi \"$AGENT_SRC\" "
+        "--uninstall-tools \"$UNINSTALL_TOOLS\" || echo 'WINPREP_FAILED the node helper ended with an error'; "
+        "else echo 'WINPREP_FAILED the node helper was not written'; fi\n"
         "echo 'INJECTION_OK'\n"
     )
 
@@ -3666,22 +4100,45 @@ def _inject_virtio_drivers(pve_mgr, task):
         subdir_hint = '2k19/amd64'
 
     env_prefix = f"VIRTIO_SUBDIR={shlex.quote(subdir_hint)} " if subdir_hint else ""
+    _wp_rm = ' '.join(shlex.quote(f) for f in (wp_helper, wp_fb64) if f)
     rc, out, _ = _pve_node_exec(pve_mgr, node,
-        f"{env_prefix}bash {sf} 2>&1; rc=$?; rm -f {sf}; exit $rc",
+        f"{env_prefix}bash {sf} 2>&1; rc=$?; rm -f {sf} {_wp_rm}; exit $rc",
         timeout=300)
     out_str = str(out or '')
+    # MK Nov 2026 - what the first boot gets (v2p_twostage asks before its SATA boot)
+    task._virtio_staged = {
+        'drivers': rc == 0 and 'INJECTION_OK' in out_str,
+        'driver_msi': any(ln.strip().startswith('MSI_STAGED virtio-win-gt-') for ln in out_str.splitlines()),
+        'agent_msi': any(ln.strip() == 'MSI_STAGED qemu-ga-x86_64.msi' for ln in out_str.splitlines()),
+        'first_boot': False,
+    }
+    if task._virtio_staged['drivers']:
+        task._virtio_staged['first_boot'] = v2p_winprep.parse_result(task, out_str)
     # Surface the interesting lines — keep the log compact.
     # Most markers are once-per-run; COPIED/SKIP/COPY_FAILED are per-driver
     # so we log all of them (otherwise we'd hide which drivers actually staged).
     # JB Nov 2026 (#1247) - MSI_STAGED comes once per package, and every marker starts
     # its line: as a substring, MSI_MISSING also took the guest agent's line.
     _multi = ('COPIED ', 'SKIP ', 'COPY_FAILED ', 'MSI_STAGED ')
-    for marker in ['WIN_PART=', 'WDIR=', 'VER_NAME=', 'VER_BUILD=', 'SUBDIR_PRIMARY=', 'SUBDIR_FALLBACKS=', 'SUBDIR=', 'COPIED ', 'SKIP ', 'COPY_FAILED ', 'MSI_STAGED ', 'MSI_MISSING', 'GUEST_AGENT_MSI_MISSING', 'SVC_REGISTERED', 'SVC_FAILED', 'INJECTION_OK']:
+    for marker in ['WIN_PART=', 'WDIR=', 'VER_NAME=', 'VER_BUILD=', 'SUBDIR_PRIMARY=', 'SUBDIR_FALLBACKS=', 'SUBDIR=', 'COPIED ', 'SKIP ', 'COPY_FAILED ', 'MSI_STAGED ', 'MSI_MISSING', 'GUEST_AGENT_MSI_MISSING', 'INJECTION_OK']:
         for line in out_str.splitlines():
             if line.strip().startswith(marker):
                 task.log(f"[VirtIO] {line.strip()}")
                 if marker not in _multi:
                     break
+    for line in out_str.splitlines():
+        s = line.strip()
+        if s == 'NTFS_CLEAN':
+            task.log("[VirtIO] Windows volume closed cleanly, written as it was (no check at the next boot)")
+            break
+        if s.startswith('NTFS_CHECK_SCHEDULED'):
+            why = s[len('NTFS_CHECK_SCHEDULED'):].strip()
+            task.log(f"[VirtIO] Windows volume was not closed cleanly ({why}): ntfsfix reset its "
+                     "journal, Windows checks the volume at its next boot")
+            _result_warning(task, "Windows had not closed its volume cleanly (Fast Startup, hibernation "
+                                  "or a power off): it was repaired with ntfsfix, and Windows checks it "
+                                  "at the first boot")
+            break
 
     if rc == 0 and 'INJECTION_OK' in out_str:
         task.log("[VirtIO] ✓ Drivers staged + registry merged.")
@@ -3703,10 +4160,21 @@ def _inject_virtio_drivers(pve_mgr, task):
         # reliably during early boot when the source OS was installed under
         # VMware pvscsi. Migration now ends with the same controller the source
         # had (typically pvscsi → pvscsi). Drivers are still copied + registered
-        # so user can switch manually after a successful first boot.
+        # so the boot disk can move once a boot bound vioscsi to a device (#1248).
         # If we ever want to re-enable: gate behind explicit task.config opt-in
         # AND verify the OS isn't Win11/Server2025-class.
-        task.log("[VirtIO]   scsihw left untouched — switch manually after first boot if desired")
+        # MK Nov 2026 - what the auto switch could not do, the two-stage boot does: one boot on
+        # SATA with a VirtIO SCSI device present, then the boot disk moves (core/v2p_twostage.py)
+        _ts = getattr(task, '_two_stage', None) or {}
+        if _ts.get('on'):
+            _to = v2p_twostage.FINAL.get(_ts.get('final_bus'), v2p_twostage.FINAL['scsi'])['label']
+            task.log(f"[VirtIO]   scsihw left as it is here: the two-stage boot moves the boot disk to {_to}")
+        else:
+            # (#1248) the old line said to switch by hand after the first boot, which Windows 11
+            # and Server 2025 do not survive without that one boot
+            task.log("[VirtIO]   scsihw left as it is: Windows 11 / Server 2025 need one boot with a VirtIO SCSI "
+                     f"device before their boot disk can move there, see \"{v2p_twostage.RUNBOOK}\" in "
+                     "docs/esxi-windows-prep.md")
         return True
     task.log(f"[VirtIO] ✗ Injection failed (rc={rc}). Last 400 chars of output:")
     task.log(out_str[-400:])
@@ -3730,14 +4198,21 @@ def _ssh_esxi_exec(esxi_host, esxi_user, esxi_pass, cmd, timeout=30):
         login = ssh_login_args(esxi_user, esxi_host)
     except ValueError as e:
         return 1, '', str(e)
+    # a password ESXi refused in this run is not sent again
+    if _ssh.login_refused(esxi_host, esxi_user, esxi_pass):
+        return 255, '', f'{esxi_user}@{esxi_host} refused this password a moment ago (authentication failed)'
     _hkc, _kh = cli_hostkey_opts()
     # MK Jul 2026 — feed the ESXi password via SSHPASS env (`sshpass -e`), never
     # `-p <pw>` on argv: the argv of a running process is world-readable in
     # /proc/<pid>/cmdline, so any local user could scrape the ESXi root password
     # mid-migration. Same fix as the HA-fencing/smbios sinks.
+    # One prompt: ssh asked up to three times, and sshpass only stops at the second, after
+    # ESXi opened one more login for it. LogLevel=ERROR keeps the host's login banner off
+    # stderr: sshpass_refused takes a line there that ssh does not write for command output
     full = ['sshpass', '-e', 'ssh',
             '-o', f'StrictHostKeyChecking={_hkc}', '-o', f'UserKnownHostsFile={_kh}', '-o', 'HashKnownHosts=no',
-            '-o', 'BatchMode=no', '-o', 'ConnectTimeout=10']
+            '-o', 'BatchMode=no', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR',
+            '-o', 'PreferredAuthentications=keyboard-interactive,password', '-o', 'NumberOfPasswordPrompts=1']
     try:
         from pegaprox.utils.ssh_pool import controlmaster_args
         full.extend(controlmaster_args(esxi_host, esxi_user))
@@ -3749,9 +4224,11 @@ def _ssh_esxi_exec(esxi_host, esxi_user, esxi_pass, cmd, timeout=30):
         from pegaprox.core.ha_transport import node_cmd
         r = node_cmd(full, capture_output=True, timeout=timeout, text=True,
                      env={**os.environ, 'SSHPASS': esxi_pass or ''}, host=esxi_host)
-        return r.returncode, r.stdout, r.stderr
     except Exception as e:
         return 1, '', str(e)
+    if r.returncode and _ssh.sshpass_refused(r.returncode, r.stdout, r.stderr):
+        _ssh.note_login_refused(esxi_host, esxi_user, esxi_pass)
+    return r.returncode, r.stdout, r.stderr
 
 
 def _esxi_vmkfstools_clone(esxi_host, esxi_user, esxi_pass, datastore, vm_dir, desc_file, clone_basename, task=None, timeout=86400):
@@ -3788,6 +4265,11 @@ def _esxi_vmkfstools_clone(esxi_host, esxi_user, esxi_pass, datastore, vm_dir, d
             f"kill -0 {pid} 2>/dev/null && echo RUN || echo DONE", timeout=20)
         if 'DONE' in (out_p or ''):
             break
+        if rc_p and _ssh.login_refused(esxi_host, esxi_user, esxi_pass):
+            # polling on waits for nothing, and tries the password again each time the
+            # refusal runs out, for up to a day
+            _log(f"  vmkfstools clone: {esxi_password_refused(esxi_user, esxi_host)}")
+            return None, None
         _t.sleep(10); waited += 10
     # success = log reports 100% done, no error keyword
     rc_l, out_l, _ = _ssh_esxi_exec(esxi_host, esxi_user, esxi_pass,
@@ -4120,10 +4602,7 @@ def _area_copy_login(pve_mgr, task, esxi_host, esxi_user, esxi_pass):
     held = getattr(task, '_area_login', None)
     if held:
         return held
-    rc, _o, _e = _pve_node_exec(pve_mgr, task.target_node,
-        "command -v sshpass >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y sshpass "
-        ">/dev/null 2>&1; command -v sshpass >/dev/null 2>&1", timeout=120)
-    if rc == 0:
+    if _ensure_node_packages(pve_mgr, task, 'sshpass', timeout=120)[0]:
         held = ('password', None)
     else:
         key = _setup_temp_ssh_key(pve_mgr, task.target_node, esxi_host, esxi_user, esxi_pass)
@@ -4397,6 +4876,24 @@ def _carry_over_changes(pve_mgr, vmware_mgr, task, esxi, i, key, change_id, src_
     return False
 
 
+def _stop_source(vmware_mgr, task, wait=30):
+    """Stop the running source VM for the copy or the switchover: its guest shuts down first,
+    so what it holds in memory reaches the disk the copy reads, and the power-off comes only
+    where its guest tools cannot take that or it does not finish. True once the VM is off.
+
+    MK Nov 2026 - the offline copy, Live Clone, Auto and the Live Mirror fallback powered the
+    source off, a pulled plug: a real Windows guest went off 2 s after the request, and the
+    copy held what a crash would have left. Only Snapshot-Iterative shut its guest down."""
+    if _shut_down_guest(vmware_mgr, task):
+        task.log("  The guest shut down")
+        return True
+    vmware_mgr.vm_power_action(task.vm_id, 'stop')
+    if _wait_power_state(vmware_mgr, task.vm_id, 'POWERED_OFF', wait, poll=2):
+        task.log("  Source VM powered off")
+        return True
+    return False
+
+
 def _shut_down_guest(vmware_mgr, task, timeout=SI_GUEST_SHUTDOWN_SECONDS):
     """Ask the guest to shut down and wait for it. True once the VM is off; False when the
     guest tools could not take the request or the guest did not finish in time (the caller
@@ -4521,6 +5018,21 @@ def _start_target_vm(pve_mgr, task, task_wait=300, run_wait=30, poll=2):
     return 'unknown', why or f"status {state or 'unreadable'}"
 
 
+
+def _start_or_warn(pve_mgr, task, started_line):
+    """MK Nov 2026 - start the target VM where nothing comes back after a failed start: True
+    once it runs. A refusal was not even seen there (the API call raises only when there is no
+    answer), so the log said it started; and a failure was a log line under COMPLETED. It is a
+    warning of the result now."""
+    outcome, why = _start_target_vm(pve_mgr, task)
+    if outcome == 'running':
+        task.log(started_line)
+        return True
+    _result_warning(task, f"The target VM {task.proxmox_vmid} "
+                          + ("did not start" if outcome == 'failed' else "may not be running")
+                          + f": {why}. Look at it on Proxmox VE and start it there.")
+    return False
+
 def _descriptor_extents_are_local(pve_mgr, node, sshfs_descriptor_path):
     """True only if every extent a VMDK descriptor names is a plain file in its own directory.
 
@@ -4640,6 +5152,8 @@ def _ensure_guest_sector_size_512(pve_mgr, task, disk_bus, disk_count):
             task.log(f"⚠ 512b sector emulation could not be set, the guest may not boot from this LUN: {why[-200:]}")
             return
         task.log(f"Applied 512b sector emulation ({disk_count} disk(s)): {args_str}")
+        # the two-stage boot rebuilds these after each bus change (v2p_twostage._sector_args)
+        task._sector_args = True
         # If the customer later swaps scsi0 → sata0 via the Proxmox UI, these
         # static args break ("no device 'scsi0' defined"). They can recover via
         # the "Fix QEMU args" action in the PegaProx VM context menu — we
@@ -4658,6 +5172,14 @@ def _qemu_device_spec(drive_id, disk_index, disk_bus):
         return f"ide-hd,drive={drive_id},bus=ide.{disk_index // 2},unit={disk_index % 2},bootindex={disk_index}"
     else:  # ide or unknown
         return f"ide-hd,drive={drive_id},bus=ide.{disk_index // 2},unit={disk_index % 2},bootindex={disk_index}"
+
+
+def _live_device_spec(task, drive_id, disk_index, disk_bus):
+    """The -device of a Live Mirror disk: the boot disk of a Windows guest booted on SATA
+    first (v2p_twostage.live_first_sata) on port 0 of the q35 AHCI controller"""
+    if getattr(task, '_live_boot_di', None) == disk_index:
+        return f"ide-hd,drive={drive_id},bus=ide.0,unit=0,bootindex={disk_index}"
+    return _qemu_device_spec(drive_id, disk_index, disk_bus)
 
 
 def _qm_monitor_cmd(pve_mgr, node, vmid, command, timeout=15):
@@ -4747,12 +5269,40 @@ def _drive_mirror_to_local(pve_mgr, task, node, vmid, drive_id, target_path, dis
     ok, out = _qm_monitor_cmd(pve_mgr, node, vmid, mirror_cmd, timeout=30)
     out_str = str(out or '').strip()
 
+    # MK Nov 2026 - an answer that came too late is no refusal: a lab node under load (a Windows
+    # guest booting from SSHFS) answered after the 30s while the job ran, the retry then met the
+    # job's own filter node ("Need a root block node") and every mirror was cancelled. What runs
+    # is asked before a retry and after a failure
+    def _job_runs():
+        # True / False from a reply of QEMU only; None while it gives none (a qm timeout is no
+        # "no job"). QEMU answers in order, so the first reply after the drive_mirror says
+        # whether it made the job
+        for _try in range(12):
+            okj, jobs = _qm_monitor_cmd(pve_mgr, node, vmid, "info block-jobs")
+            jobs = str(jobs or '')
+            if okj and ('No active jobs' in jobs or 'device ' in jobs):
+                return re.search(rf'(?<![\w-]){re.escape(drive_id)}(?![\w-])', jobs) is not None
+            time.sleep(5)
+        return None
+
     if not ok:
-        # Try without -f (older QEMU)
-        mirror_cmd = f"drive_mirror -n {drive_id} {target_path} raw"
-        task.log(f"  drive-mirror retry without -f: {mirror_cmd}")
-        ok, out = _qm_monitor_cmd(pve_mgr, node, vmid, mirror_cmd, timeout=30)
-        out_str = str(out or '').strip()
+        runs = _job_runs()
+        if runs:
+            task.log(f"  drive-mirror answered late ({out_str[:120]}), the job runs: {drive_id}")
+            ok, out_str = True, ''
+        elif runs is None:
+            task.log(f"  drive-mirror: QEMU did not answer ({out_str[:200]}), {drive_id} is not mirrored")
+            return False
+        else:
+            # Try without -f (older QEMU)
+            mirror_cmd = f"drive_mirror -n {drive_id} {target_path} raw"
+            task.log(f"  drive-mirror retry without -f: {mirror_cmd}")
+            ok, out = _qm_monitor_cmd(pve_mgr, node, vmid, mirror_cmd, timeout=30)
+            out_str = str(out or '').strip()
+
+    if (not ok or 'error' in out_str.lower()) and _job_runs():
+        task.log(f"  drive-mirror said {out_str[:200]!r}, but the job of {drive_id} runs")
+        ok, out_str = True, ''
 
     if not ok:
         task.log(f"  drive-mirror command failed: {out_str[:500]}")
@@ -4772,7 +5322,6 @@ def _drive_mirror_to_local(pve_mgr, task, node, vmid, drive_id, target_path, dis
     # Verify job actually started — poll up to 10s with three checks
     # (1s, then +3s, then +6s). Larger mirrors over slow storage can take a
     # while to register in block-jobs.
-    import time
     time.sleep(1)
     ok2, jobs = _qm_monitor_cmd(pve_mgr, node, vmid, "info block-jobs")
     if ok2 and drive_id in str(jobs):
@@ -4931,20 +5480,41 @@ def _poll_drive_mirrors(pve_mgr, task, node, vmid, mirrors, timeout=7200):
                         break
                     time.sleep(0.5)
                 
-                # Step 5: Resume VM
-                _qm_monitor_cmd(pve_mgr, node, vmid, "cont", timeout=10)
-                paused_for = time.monotonic() - paused_at
+                # Step 5: Resume VM, asked until QEMU says it runs (MK Nov 2026): a cont the
+                # monitor did not take, one SSH round trip that failed, left the guest stopped
+                # while the log said it resumed
+                resumed, resumed_at = False, None
+                for _try in range(3):
+                    _qm_monitor_cmd(pve_mgr, node, vmid, "cont", timeout=10)
+                    resumed_at = time.monotonic()
+                    ok_s, st_s = _qm_monitor_cmd(pve_mgr, node, vmid, "info status", timeout=10)
+                    if ok_s and 'status: running' in str(st_s or ''):
+                        resumed = True
+                        break
+                    time.sleep(1)
+                paused_for = resumed_at - paused_at
+                if not resumed:
+                    _result_warning(task, f"Live Mirror: QEMU did not say the guest of VM {vmid} runs again after the "
+                                          f"pause for the switch to its local disks. Look at the VM on Proxmox VE and "
+                                          f"resume it there (qm resume {vmid}) if it is still paused.")
+                if getattr(task, '_down_parts', None) is not None:
+                    from pegaprox.core import v2p_twostage
+                    _resumed = time.time()
+                    v2p_twostage.live_downtime(task, 'pivot', _resumed - paused_for, _resumed)
                 
                 if not remaining and pivot_ok:
                     elapsed = time.time() - start_t
                     total_gb = sum(m[1] for m in mirrors) / (1024**3)
                     task.log(f"  Pause-pivot-resume complete! "
-                             f"({total_gb:.1f} GB in {elapsed:.0f}s, guest paused {paused_for:.1f}s) - VM resumed on local storage ✓")
+                             f"({total_gb:.1f} GB in {elapsed:.0f}s, guest paused {paused_for:.1f}s) - "
+                             + ("VM resumed on local storage ✓" if resumed else "the VM is on local storage, its resume "
+                                                                               "is not confirmed"))
                     for drive_id, disk_total, di in mirrors:
                         task.update_progress(f'disk{di}', disk_total, disk_total)
                     return True
                 else:
-                    task.log(f"  Pivot during pause failed - VM resumed, falling back")
+                    task.log(f"  Pivot during pause failed - {'VM resumed' if resumed else 'resume not confirmed'}, "
+                             f"falling back")
                     return False
         
         # Log progress periodically
@@ -6060,12 +6630,11 @@ def _qemu_img_ssh_copy(pve_mgr, task, esxi_host, esxi_user, key_path,
     
     task.log(f"ESXi tools: lz4={esxi_lz4}, gzip={esxi_gzip}, pigz={esxi_pigz}")
     
-    # Proxmox: ensure tools installed
-    _pve_node_exec(pve_mgr, task.target_node,
-        "which lz4 >/dev/null 2>&1 || apt-get install -y lz4 2>&1 | tail -1", timeout=20)
-    _pve_node_exec(pve_mgr, task.target_node,
-        "which mbuffer >/dev/null 2>&1 || apt-get install -y mbuffer 2>&1 | tail -1", timeout=20)
-    
+    # MK Nov 2026 (#1252) - the node needs lz4 only to unpack what an lz4 on ESXi packed;
+    # without it the copy takes gzip or none. mbuffer was installed here and never used.
+    if esxi_lz4 and not _ensure_node_packages(pve_mgr, task, 'lz4', timeout=120)[0]:
+        esxi_lz4 = False
+
     # Compression strategy: lz4 > pigz > gzip-1 > none
     if esxi_lz4:
         esxi_compress = "lz4 -1 -"
@@ -6304,7 +6873,7 @@ fi
         
         # Attach to VM
         _pve_node_exec(pve_mgr, task.target_node,
-            f"qm set {task.proxmox_vmid} --{disk_bus}{di} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1", timeout=15)
+            f"qm set {task.proxmox_vmid} --{disk_bus}{di} {shlex.quote(vol_id)}{task._disk_attach_opts(vol=vol_id)} 2>&1", timeout=15)
         task.log(f"  Attached {disk_bus}{di}: {vol_id}")
         task.record_disk_volume(di, vol_id)
     
@@ -6321,6 +6890,48 @@ def _resolved_bios(task):
     if override and override != 'auto':
         return override
     return getattr(task, '_detected_bios', 'seabios')
+
+
+# MK Nov 2026 (#1253) - a firmware picked by hand is applied as asked, also when the guest
+# boots with the other one on ESXi. The plan and the run say what that leads to
+_FIRMWARE_LABELS = {'seabios': 'Legacy BIOS (SeaBIOS)', 'ovmf': 'UEFI (OVMF)'}
+
+
+def source_firmware(vm_detail):
+    """'efi', 'bios' or None for the guest data get_vm answers with. A SOAP connection has it
+    in hardware.firmware, a REST one only in boot.type. None when neither says it: a guess
+    would warn about a guest that is fine."""
+    vd = vm_detail if isinstance(vm_detail, dict) else {}
+    hw = vd.get('hardware') if isinstance(vd.get('hardware'), dict) else {}
+    boot = vd.get('boot') if isinstance(vd.get('boot'), dict) else {}
+    fw = str(hw.get('firmware') or boot.get('type') or '').strip().lower()
+    return fw if fw in ('efi', 'bios') else None
+
+
+def firmware_mismatch(vm_detail, bios):
+    """The warning for a firmware the source does not boot with, or None. `bios` is the
+    request's value (auto, seabios, ovmf); Auto resolves as _run_v2p_migration resolves it,
+    from hardware.firmware alone."""
+    vd = vm_detail if isinstance(vm_detail, dict) else {}
+    src = source_firmware(vd)
+    if src is None:
+        return None
+    hw = vd.get('hardware') if isinstance(vd.get('hardware'), dict) else {}
+    auto = 'ovmf' if hw.get('firmware') == 'efi' else 'seabios'
+    asked = str(bios or 'auto')
+    picked = auto if asked == 'auto' else asked
+    want = 'ovmf' if src == 'efi' else 'seabios'
+    if picked == want or picked not in _FIRMWARE_LABELS:
+        return None
+    boots = 'UEFI' if src == 'efi' else 'legacy BIOS'
+    if asked == 'auto':
+        # only where the hardware details are missing and boot.type said it
+        return (f"Firmware: this guest boots with {boots} on ESXi, but its hardware details were not "
+                f"read, so Auto gives it {_FIRMWARE_LABELS[picked]}. It will most likely not boot on "
+                f"Proxmox: choose {_FIRMWARE_LABELS[want]}, which matches the source")
+    also = ' (what Auto picks)' if auto == want else ''
+    return (f"Firmware: this guest boots with {boots} on ESXi and {_FIRMWARE_LABELS[picked]} is chosen. "
+            f"It will most likely not boot on Proxmox; {_FIRMWARE_LABELS[want]}{also} matches the source")
 
 
 def _efidisk_pre_keys(task):
@@ -6341,6 +6952,64 @@ def _log_efidisk_result(task, rc, out, pre_keys):
         _result_warning(task, f"EFI disk could not be allocated, boot entries will not persist: {str(out or '').strip()[-200:]}")
 
 
+def _catch_up_target(pve_mgr, task, vol_id):
+    """The block device (or raw file) of an imported volume the catch-up may compare and write, ''
+    when there is none. qm importdisk leaves its volume deactivated: a krbd image unmapped, a thick
+    LV inactive, and a librbd storage has no device at all; a dd onto the stale /dev path wrote a
+    regular file in /dev and its read-back passed (#538). Resolved the way an allocation is."""
+    node = task.target_node
+    rc, out, _ = _pve_node_exec(pve_mgr, node, f"pvesm path {shlex.quote(vol_id)} 2>/dev/null", timeout=15)
+    path = str(out or '').strip().splitlines()[-1].strip() if rc == 0 and str(out or '').strip() else ''
+    if path.startswith('rbd:'):
+        mapped = _map_rbd_uri_to_device(pve_mgr, node, vol_id, path)
+        if not mapped or not _ensure_block_device(pve_mgr, node, vol_id, mapped, 'rbd'):
+            return ''
+        _rbd_map_sink(task).append(mapped)    # unmapped by the teardown
+        return mapped
+    if path.startswith('/dev/'):
+        parts = path.split('/')
+        if len(parts) == 4 and not path.startswith('/dev/rbd'):
+            # a thick LV importdisk deactivated: the LVM plugin activates it the same way
+            rc_b, out_b, _ = _pve_node_exec(pve_mgr, node, f"test -b {shlex.quote(path)} && echo BLK || echo NOBLK",
+                                            timeout=10)
+            if 'NOBLK' in str(out_b or '') or 'BLK' not in str(out_b or ''):
+                _pve_node_exec(pve_mgr, node, f"lvchange -aly {shlex.quote(parts[2] + '/' + parts[3])} 2>&1",
+                               timeout=30)
+        return path if _ensure_block_device(pve_mgr, node, vol_id, path,
+                                            'rbd' if path.startswith('/dev/rbd') else '') else ''
+    if path.startswith('/') and not path.endswith(('.qcow2', '.vmdk')):
+        # a raw image file of a directory storage; a qcow2 file holds no disk block by block
+        rc_f, out_f, _ = _pve_node_exec(pve_mgr, node, f"test -f {shlex.quote(path)} && echo FILE", timeout=10)
+        return path if 'FILE' in str(out_f or '') else ''
+    return ''
+
+
+def _catch_up_live_copies(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore, vm_dir,
+                          descriptor_files, local_volumes):
+    """MK Nov 2026 - Live Mirror without a mirror copies the source disks while the guest runs on
+    them over SSH and writes to blocks that were copied already. With the VM stopped, what differs
+    goes over from the source files on ESXi before the copies are attached: True once every copy
+    holds what the source holds. A lab copy of 28 minutes was attached without it, a torn disk."""
+    _pve_node_exec(pve_mgr, task.target_node, "sync", timeout=120)
+    for di in task.kept_disks(len(descriptor_files)):
+        vol_id, dev_path = local_volumes[di] if di < len(local_volumes) else ('', '')
+        if not vol_id:
+            continue
+        if not dev_path:
+            dev_path = _catch_up_target(pve_mgr, task, vol_id)
+            if not dev_path:
+                task.log(f"  Disk {di}: {vol_id} has no device or raw file here to compare, its copy cannot be "
+                         f"brought up to date")
+                return False
+        flat_file = descriptor_files[di].replace('.vmdk', '-flat.vmdk')
+        task.log(f"  Disk {di}: copying what the guest wrote during the copy")
+        if not _delta_sync_blocks(pve_mgr, task, esxi_host, esxi_user, esxi_pass,
+                                  f"/vmfs/volumes/{datastore}/{vm_dir}/{flat_file}", dev_path,
+                                  task.disk_progress[f'disk{di}']['total'], di):
+            return False
+    return True
+
+
 def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, esxi_pass,
                               datastore, vm_dir, descriptor_files, disk_bus, mnt_path,
                               v2p_tmpdir='/var/tmp'):
@@ -6357,7 +7026,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
     1. Deploy SSH key to ESXi
     2. Allocate empty local volumes (target)
     3. Start Proxmox VM with QEMU args pointing to SSH drive (cache=writeback)
-    4. VM boots from SSH - DOWNTIME ENDS (~15-30s total)
+    4. VM boots from SSH; the downtime runs until the guest is up (v2p_twostage.live_started)
     5. Background: drive-mirror copies SSH → local (VM keeps running)
     6. When mirror done: brief stop, reconfig to local disk, restart
     
@@ -6369,6 +7038,17 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
     # no notice about it
     if getattr(task, 'install_virtio_drivers', False):
         _virtio_not_injected(task, "the live mirror boots the VM before the drivers can be staged")
+    # MK Nov 2026 - no two-stage boot here, and without the in-guest preparation the guest
+    # keeps the controller and NICs of the source (Auto lands here with the VM made for VirtIO)
+    try:
+        from pegaprox.core import v2p_twostage
+        v2p_twostage.not_with_live_mirror(pve_mgr, task)
+    except Exception as _lme:
+        # MK Nov 2026 - a warning of the run: as a log line the run said COMPLETED while a guest
+        # without its VirtIO drivers was booting on the VirtIO devices
+        _result_warning(task, f"Live Mirror could not give VM {task.proxmox_vmid} the disk controller and NICs "
+                              f"of the source ({str(_lme)[:200]}): a guest without its VirtIO drivers may not boot "
+                              f"on the VirtIO ones. Check its SCSI controller and NIC model on Proxmox VE.")
 
     # NS Apr 2026 — resolve bios at function entry. The live-pivot post-mirror block
     # references `bios` (line ~4055) which previously was only defined later in the
@@ -6386,11 +7066,8 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
     task.log("=== NEAR-ZERO DOWNTIME: QEMU SSH boot + live mirror ===")
     
     # Ensure sshpass available
-    rc_sp, _, _ = _pve_node_exec(pve_mgr, task.target_node, "which sshpass 2>/dev/null", timeout=5)
-    if rc_sp != 0:
-        task.log("Installing sshpass...")
-        _pve_node_exec(pve_mgr, task.target_node, "apt-get install -y sshpass 2>&1 | tail -1", timeout=30)
-    
+    _ensure_node_packages(pve_mgr, task, 'sshpass', timeout=60)
+
     task.log("Deploying SSH key to ESXi...")
     key_path = _setup_temp_ssh_key(pve_mgr, task.target_node, esxi_host, esxi_user, esxi_pass)
     ssh_tunnel_port = None
@@ -6451,7 +7128,43 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
     # Build QEMU args for each disk via SSH
     # QEMU's SSH block driver: file.driver=ssh, with cache=writeback for host-side caching
     ssh_key_opt = f",file.identity-file={key_path}" if key_path else ""
-    
+
+    # When using SCSI bus with custom args, Proxmox won't auto-create the SCSI
+    # controller because we removed scsiN: lines. Add it explicitly.
+    scsi_prefix = _scsi_controller_args(pve_mgr, task.target_node, task.proxmox_vmid, disk_bus)
+    if scsi_prefix:
+        task.log(f"  SCSI controller added: {scsi_prefix.strip()}")
+    # MK Nov 2026 - a Windows guest prepared in ESXi boots with its boot disk on SATA, the
+    # other disks on VirtIO SCSI; the boot disk moves to VirtIO SCSI for the next start
+    from pegaprox.core import v2p_twostage
+    task._live_boot_di = None
+    if disk_bus == 'scsi' and v2p_twostage.live_first_sata(task, scsi_prefix):
+        task._live_boot_di = next(iter(task.kept_disks(len(descriptor_files))), None)
+        if task._live_boot_di is not None:
+            task.log(f"  Windows guest: disk {task._live_boot_di} boots on SATA, VirtIO SCSI binds next to it "
+                     f"(a boot disk on VirtIO SCSI from the start stops Windows with INACCESSIBLE_BOOT_DEVICE)")
+    task._live_boot_choice = None
+
+    def _decide_live_boot(running):
+        """'sata' or 'scsi' for the boot disk of a guest booted on SATA first, asked once: the
+        guest agent while the guest runs (live_switch), SATA when it cannot be asked"""
+        if task._live_boot_di is None or task._live_boot_choice is not None:
+            return task._live_boot_choice
+        try:
+            task._live_boot_choice = v2p_twostage.live_switch(pve_mgr, task) if running else 'sata'
+        except Exception as _lse:
+            task.log(f"  The guest could not be checked ({_lse}), the boot disk stays on SATA")
+            task._live_boot_choice = 'sata'
+        return task._live_boot_choice
+
+    def _slot(di):
+        """The config slot of disk di after the boot from the datastore: sata0 for a boot disk
+        that stays on SATA, else the bus of the run"""
+        return 'sata0' if (di == task._live_boot_di and task._live_boot_choice == 'sata') else f"{disk_bus}{di}"
+
+    def _slot_opts(di, vol=None):
+        return task._disk_attach_opts(bus='sata', vol=vol) if _slot(di) == 'sata0' else task._disk_attach_opts(vol=vol)
+
     args_parts = []
     for di, desc_file in enumerate(descriptor_files):
         if task.disk_target(di) is None:
@@ -6481,20 +7194,13 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
         )
         
         # Match the original disk controller so guest OS finds root device
-        device_spec = _qemu_device_spec(drive_id, di, disk_bus)
+        device_spec = _live_device_spec(task, drive_id, di, disk_bus)
         
         # qemu-server splits the args: line into words like a shell does: a path with a
         # space stays one word only quoted (the names hold no quote or backslash)
         args_parts.append(f"-drive {shlex.quote(drive_spec)}")
         args_parts.append(f"-device {device_spec}")
     
-    args_line = " ".join(args_parts)
-    
-    # When using SCSI bus with custom args, Proxmox won't auto-create the SCSI
-    # controller because we removed scsiN: lines. Add it explicitly.
-    scsi_prefix = _scsi_controller_args(pve_mgr, task.target_node, task.proxmox_vmid, disk_bus)
-    if scsi_prefix:
-        task.log(f"  SCSI controller added: {scsi_prefix.strip()}")
     args_line = scsi_prefix + " ".join(args_parts)
     
     # Write directly to VM config
@@ -6542,6 +7248,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
     esxi_test_path = f"/vmfs/volumes/{datastore}/{vm_dir}/{flat0}"
     
     qemu_ssh_works = False
+    no_ssh_driver = False
     qtest_spec = json.dumps({'file.driver': 'ssh', 'file.host': esxi_host, 'file.port': 22,
                              'file.path': esxi_test_path, 'file.user': esxi_user,
                              'file.host-key-check.mode': 'known_hosts',
@@ -6555,6 +7262,10 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
         task.log("QEMU SSH driver: connection OK")
     else:
         task.log(f"QEMU SSH driver test failed: {_qemu_open_reason(task._redact(qtest_out))}")
+        # JB Nov 2026 (#1269) - the QEMU of PVE 9 is built without the ssh block driver: no URL
+        # syntax can connect then, and "libssh cannot connect" below would send people looking for a network fault
+        no_ssh_driver = "Unknown driver 'ssh'" in qtest_out
+    if not qemu_ssh_works and not no_ssh_driver:
         # Try alternative: qemu-img with simpler SSH URL syntax
         import urllib.parse
         qt2_url = f"ssh://{esxi_user}@{esxi_host}{urllib.parse.quote(esxi_test_path, safe='/')}"
@@ -6573,9 +7284,10 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
     # ----------------------------------------------------------------
     https_boot = False
     https_flat_paths = []
+    ssh_why = "QEMU on this node has no ssh driver" if no_ssh_driver else "libssh cannot connect"
     
     if not qemu_ssh_works:
-        task.log("libssh cannot connect - trying HTTPS-backed boot (ESXi datastore)...")
+        task.log(f"{ssh_why} - trying HTTPS-backed boot (ESXi datastore)...")
 
         import urllib.parse
         # NS Oct 2026 (#1098) - the password sat in the URL as basic auth, so it landed in
@@ -6650,7 +7362,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                     f"aio=threads,"
                     f"detect-zeroes=on"
                 )
-                device_spec = _qemu_device_spec(drive_id, di, disk_bus)
+                device_spec = _live_device_spec(task, drive_id, di, disk_bus)
                 args_parts.append(f"-drive {drive_spec}")
                 args_parts.append(f"-device {device_spec}")
             
@@ -6671,7 +7383,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
     sshfs_flat_paths = []
     
     if not qemu_ssh_works and not https_boot:
-        task.log("libssh cannot connect - trying SSHFS-backed boot (OpenSSH)...")
+        task.log(f"{ssh_why} - trying SSHFS-backed boot (OpenSSH)...")
         
         # Verify SSHFS mount is still alive
         sshfs_ok = True
@@ -6722,7 +7434,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                     f"aio=threads,"
                     f"detect-zeroes=on"
                 )
-                device_spec = _qemu_device_spec(drive_id, di, disk_bus)
+                device_spec = _live_device_spec(task, drive_id, di, disk_bus)
                 args_parts.append(f"-drive {shlex.quote(drive_spec)}")
                 args_parts.append(f"-device {device_spec}")
             
@@ -6815,7 +7527,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                     f"cache=writeback,"
                     f"aio=threads"
                 )
-                device_spec = _qemu_device_spec(drive_id, di, disk_bus)
+                device_spec = _live_device_spec(task, drive_id, di, disk_bus)
                 nbd_args_parts.append(f"-drive {drive_spec}")
                 nbd_args_parts.append(f"-device {device_spec}")
             
@@ -6838,11 +7550,6 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
     elif not qemu_ssh_works and not sshfs_boot and not sshfs_flat_paths:
         # SSHFS mount failed entirely -- try remounting
         task.log("SSHFS not available - trying to remount...")
-        sshfs_algo = (
-            "ssh_command=ssh -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519 "
-            "-o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 "
-            "-o PreferredAuthentications=keyboard-interactive\\,password"
-        )
         # resolve symlink for SSHFS (same as main mount)
         rc_rl2, out_rl2, _ = _ssh_exec(esxi_host, esxi_user, esxi_pass,
             f"readlink /vmfs/volumes/{shlex.quote(datastore)} 2>/dev/null || "
@@ -6854,14 +7561,12 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
             resolved2 = f"/vmfs/volumes/{resolved2}"
         ds_remount = resolved2 if resolved2 and resolved2.startswith('/vmfs/') else f"/vmfs/volumes/{datastore}"
         # sshfs reads the password from stdin, which is where it goes
+        # MK Nov 2026 - the same mount command as the first mount: unquoted, the algorithm
+        # list here ended every remount with "fuse: unknown option(s)"
         rc_remount, _, _ = _pve_node_exec(pve_mgr, task.target_node,
-            f"fusermount -u {mnt_path} 2>/dev/null; "
-            f"mkdir -p {mnt_path} && "
-            f"sshfs -o password_stdin,"
-            f"StrictHostKeyChecking={_node_hkc()},"
-            f"reconnect,ServerAliveInterval=15,"
-            f"cache=yes,{sshfs_algo} "
-            f"{esxi_user}@{esxi_host}:{shlex.quote(ds_remount)} {mnt_path} 2>&1",
+            f"fusermount -u {mnt_path} 2>/dev/null; " + _sshfs_mount_cmd(
+                mnt_path, f"StrictHostKeyChecking={_node_hkc()},reconnect,ServerAliveInterval=15,cache=yes",
+                f"{esxi_user}@{esxi_host}:{shlex.quote(ds_remount)}", ssh_opts=SSHFS_LEGACY_SSH),
             timeout=20, stdin_data=esxi_pass)
         if rc_remount == 0:
             # Retry with NBD after remount
@@ -6925,7 +7630,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 
                 if vm_st == 'running':
                     vm_running_on_ssh = True
-                    task.log(f"VM {task.proxmox_vmid} STARTED via {boot_method} - DOWNTIME ENDS")
+                    task.log(f"VM {task.proxmox_vmid} STARTED via {boot_method}")
                     task.log(f"(Running on {boot_method}-backed storage with writeback cache)")
                 else:
                     task.log(f"VM failed to stay running (status: {vm_st})")
@@ -6980,7 +7685,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                                     f"format=raw,if=none,id={did},"
                                     f"cache=writeback,aio=threads")
                                 nbd_retry_parts.append(
-                                    f"-device {_qemu_device_spec(did, rdi, disk_bus)}")
+                                    f"-device {_live_device_spec(task, did, rdi, disk_bus)}")
                             
                             if nbd_retry_ok and nbd_retry_parts:
                                 _pve_node_exec(pve_mgr, task.target_node,
@@ -7000,7 +7705,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                                         f"/qemu/{task.proxmox_vmid}/status/current")
                                     if st3.json().get('data', {}).get('status') == 'running':
                                         vm_running_on_ssh = True
-                                        task.log(f"VM {task.proxmox_vmid} STARTED via NBD bridge - DOWNTIME ENDS")
+                                        task.log(f"VM {task.proxmox_vmid} STARTED via NBD bridge")
                                     else:
                                         task.log("NBD boot also failed")
                                 except Exception:
@@ -7022,7 +7727,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                                     f"/qemu/{task.proxmox_vmid}/status/current")
                                 if st2.json().get('data', {}).get('status') == 'running':
                                     vm_running_on_ssh = True
-                                    task.log(f"VM {task.proxmox_vmid} STARTED via {boot_method} (retry) - DOWNTIME ENDS")
+                                    task.log(f"VM {task.proxmox_vmid} STARTED via {boot_method} (retry)")
                                 else:
                                     task.log("VM still not running after all retries")
                             except Exception:
@@ -7034,8 +7739,25 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
             task.log(f"VM start API error: {e}")
     else:
         task.log("No remote boot method available (QEMU-SSH/SSHFS/NBD all failed)")
-        task.log("Hint: install sshfs and qemu-utils (apt install sshfs qemu-utils) for more transfer options")
+        # MK Nov 2026 - this hint used to suggest qemu-utils, which conflicts with pve-qemu-kvm (#520)
+        task.log("Hint: sshfs and sshpass on the node give more transfer options "
+                 "(apt-get install --no-install-recommends sshfs sshpass); qemu-img comes with pve-qemu-kvm")
     
+    # MK Nov 2026 - from the stop of a running source (set by the caller) until the guest is up
+    # again, each restart below included; a source that was off has no downtime to count
+    _down_t0 = getattr(task, '_live_down_t0', None)
+
+    def _down_started(key, since, what, report=True):
+        if _down_t0 is not None and since is not None:
+            from pegaprox.core import v2p_twostage
+            v2p_twostage.live_started(pve_mgr, task, key, since, what, report=report)
+
+    if vm_running_on_ssh:
+        # the guest runs from the disks of the source now: what it writes lands there, its first
+        # boot on Proxmox VE included (v2p_guestprep.roll_back keeps such a source off)
+        task._source_disks_used = True
+        _down_started('boot', _down_t0, 'the source stopped')
+
     if not vm_running_on_ssh:
         task.log("Switching to offline mode: copy first, then start VM")
         # Remove SSH/SSHFS args from config -- VM will start with local disks after copy
@@ -7180,6 +7902,9 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 mirrors.append((drive_id, disk_total, di))
             else:
                 task.log(f"  Disk {di}: drive-mirror failed to start")
+                # MK Nov 2026 - a drive_mirror QEMU answered too late may still start its job:
+                # cancelled like the started ones, or it writes next to the fallback copy
+                _qm_block_job(pve_mgr, task.target_node, task.proxmox_vmid, 'cancel', drive_id)
                 all_started = False
                 break
         
@@ -7462,7 +8187,13 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
         
         if import_ok:
             task.log("=== ALL DISKS COPIED - switching to local storage (brief restart) ===")
-            
+            # MK Nov 2026 - asked before the stop, while the guest still answers: the restart
+            # below must not boot a Windows guest from VirtIO SCSI that vioscsi did not bind
+            _decide_live_boot(vm_running_on_ssh)
+            from pegaprox.core import v2p_twostage
+            v2p_twostage.live_wait(task)
+            _restart_t0 = time.time()
+
             # Graceful shutdown: sync FS, ACPI shutdown, fallback to force stop
             # This prevents filesystem corruption (initramfs on next boot!)
             try:
@@ -7478,18 +8209,20 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 pass  # Guest agent not available -- continue anyway
             
             # Try graceful ACPI shutdown first
+            # MK Nov 2026 - up to 5 min, as the snapshot modes wait for a guest: a Windows guest
+            # running from SSHFS did not get down in the 30s and was stopped hard (lab)
             task.log("  Sending ACPI shutdown...")
             try:
                 pve_mgr._api_post(
                     f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{task.target_node}"
                     f"/qemu/{task.proxmox_vmid}/status/shutdown",
-                    data={'timeout': 30})
+                    data={'timeout': 300})
             except:
                 pass
             
-            # Wait for clean shutdown (30s)
+            # Wait for clean shutdown (up to 5 min)
             stopped = False
-            for _w in range(15):
+            for _w in range(150):
                 time.sleep(2)
                 try:
                     st = pve_mgr._api_get(
@@ -7520,42 +8253,47 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                             break
                     except: pass
             
-            # Reconfigure: remove SSH args, set local disks, set boot order
-            _pve_node_exec(pve_mgr, task.target_node, f"sed -i '/^args:/d' {conf_path}", timeout=5)
-            _pve_node_exec(pve_mgr, task.target_node, f"sed -i '/^boot:/d' {conf_path}", timeout=5)
-            _pve_node_exec(pve_mgr, task.target_node, f"sed -i '/^unused/d' {conf_path}", timeout=5)
-            for di in range(len(descriptor_files)):
+            # MK Nov 2026 - the copies are brought up to what the guest wrote during them; copies
+            # that cannot be are not attached: the importdisk fallback below reads the stopped
+            # source in full instead
+            if not _catch_up_live_copies(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore, vm_dir,
+                                         descriptor_files, local_volumes):
+                task.log("  The copies could not be brought up to what the guest wrote: importing the disks "
+                         "again from the stopped source, the VM stays off until then")
+                copy_ok = False
+            else:
+                # Reconfigure: remove SSH args, set local disks, set boot order
+                _pve_node_exec(pve_mgr, task.target_node, f"sed -i '/^args:/d' {conf_path}", timeout=5)
+                _pve_node_exec(pve_mgr, task.target_node, f"sed -i '/^boot:/d' {conf_path}", timeout=5)
+                _pve_node_exec(pve_mgr, task.target_node, f"sed -i '/^unused/d' {conf_path}", timeout=5)
+                for di in range(len(descriptor_files)):
+                    _pve_node_exec(pve_mgr, task.target_node,
+                        f"sed -i '/^{disk_bus}{di}:/d' {conf_path}", timeout=5)
+                    _pve_node_exec(pve_mgr, task.target_node,
+                        f"sed -i '/^scsi{di}:/d' {conf_path}", timeout=5)
+                    _pve_node_exec(pve_mgr, task.target_node,
+                        f"sed -i '/^virtio{di}:/d' {conf_path}", timeout=5)
+            
+                for di in task.kept_disks(len(descriptor_files)):
+                    vol_id = local_volumes[di][0] if di < len(local_volumes) else ''
+                    task.record_disk_volume(di, vol_id)
+                    if vol_id:
+                        rc_set, out_set, _ = _pve_node_exec(pve_mgr, task.target_node,
+                            f"qm set {task.proxmox_vmid} --{_slot(di)} {shlex.quote(vol_id)}{_slot_opts(di, vol_id)} 2>&1", timeout=15)
+                        task.log(f"  {_slot(di)}: {vol_id}")
+            
                 _pve_node_exec(pve_mgr, task.target_node,
-                    f"sed -i '/^{disk_bus}{di}:/d' {conf_path}", timeout=5)
-                _pve_node_exec(pve_mgr, task.target_node,
-                    f"sed -i '/^scsi{di}:/d' {conf_path}", timeout=5)
-                _pve_node_exec(pve_mgr, task.target_node,
-                    f"sed -i '/^virtio{di}:/d' {conf_path}", timeout=5)
+                    f"qm set {task.proxmox_vmid} --boot order={_slot(task._live_boot_di if task._live_boot_di is not None else 0)} 2>&1", timeout=10)
             
-            for di in task.kept_disks(len(descriptor_files)):
-                vol_id = local_volumes[di][0] if di < len(local_volumes) else ''
-                task.record_disk_volume(di, vol_id)
-                if vol_id:
-                    rc_set, out_set, _ = _pve_node_exec(pve_mgr, task.target_node,
-                        f"qm set {task.proxmox_vmid} --{disk_bus}{di} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1", timeout=15)
-                    task.log(f"  {disk_bus}{di}: {vol_id}")
+                # Start on local storage
+                if _start_or_warn(pve_mgr, task, f"VM {task.proxmox_vmid} RESTARTED on local storage (full speed)"):
+                    _down_started('restart', _restart_t0, 'the VM stopped for the switch to its local disks',
+                                  report=False)
             
-            _pve_node_exec(pve_mgr, task.target_node,
-                f"qm set {task.proxmox_vmid} --boot order={disk_bus}0 2>&1", timeout=10)
-            
-            # Start on local storage
-            try:
-                pve_mgr._api_post(
-                    f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{task.target_node}"
-                    f"/qemu/{task.proxmox_vmid}/status/start")
-                task.log(f"VM {task.proxmox_vmid} RESTARTED on local storage (full speed)")
-            except Exception as e:
-                task.log(f"VM start failed: {e}")
-            
-            # Skip all remaining copy/config steps -- VM already reconfigured and running
-            mirror_success = True
-            copy_ok = True
-            vm_running_on_ssh = False  # VM was stopped and restarted on local storage
+                # Skip all remaining copy/config steps -- VM already reconfigured and running
+                mirror_success = True
+                copy_ok = True
+                vm_running_on_ssh = False  # VM was stopped and restarted on local storage
         else:
             copy_ok = False
     
@@ -7628,13 +8366,19 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
     
     # ================================================================
     # DD-based copy fallback (offline or if both mirror + importdisk failed)
-    # Only for offline mode -- when VM is running on SSH, dd can't access ESXi directly
     # ================================================================
     if not copy_ok and not mirror_success and not vm_running_on_ssh:
         task.log("Falling back to SSH dd-based copy...")
         copy_ok = True
 
-    if not mirror_success and (not vm_running_on_ssh or not copy_ok):
+    # MK Nov 2026 - a guest running on the QEMU SSH, HTTPS or NBD backend has no SSHFS files for
+    # the two fallbacks above: with the mirror failed nothing copied its disks, "ALL DISKS COPIED"
+    # followed and the empty volumes were attached. The dd copy reads the source on ESXi while the
+    # guest runs; the switch below brings it up to date with the VM stopped
+    _nothing_copied = vm_running_on_ssh and not sshfs_boot and not sshfs_flat_paths
+    if _nothing_copied and not mirror_success:
+        task.log("drive-mirror failed - copying the disks from ESXi while the VM keeps running")
+    if not mirror_success and (not vm_running_on_ssh or not copy_ok or _nothing_copied):
       for di, desc_file in enumerate(descriptor_files):
         if task.disk_target(di) is None:
             continue
@@ -7737,7 +8481,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 _pve_node_exec(pve_mgr, task.target_node,
                     f"fuser -k {sock} 2>/dev/null; rm -f {sock}", timeout=5)
         _cleanup_temp_ssh_key(pve_mgr, task.target_node, key_path, esxi_host, esxi_user)
-        task.set_phase('failed', 'Disk copy to local storage failed. Check logs above for details. Ensure qemu-utils, sshfs and sshpass are installed on the Proxmox node.')
+        task.set_phase('failed', 'Disk copy to local storage failed. Check logs above for details. Ensure sshfs and sshpass are installed on the Proxmox node (qemu-img comes with pve-qemu-kvm).')
         return
     
     _cleanup_copy_isolation(pve_mgr, task.target_node, bg_iso)
@@ -7749,6 +8493,14 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
     # ================================================================
     # Configure local disks and (if needed) restart VM  -- NS Feb 2026
     # ================================================================
+    # MK Nov 2026 - the boot disk of a guest that booted on SATA first (live_first_sata): on
+    # VirtIO SCSI for the next start once vioscsi is bound, else it stays on SATA
+    # (the copy fallback above may have asked already, while the guest still ran)
+    _boot_di = task._live_boot_di
+    _decide_live_boot(vm_running_on_ssh)
+    _boot_sata = _slot(_boot_di) == 'sata0' if _boot_di is not None else False
+    _boot_slot = _slot(_boot_di if _boot_di is not None else 0)
+
     if mirror_success and vm_running_on_ssh:
         # drive-mirror already pivoted -- VM is live on local storage!
         # Update config FILE ONLY (no qm set -- avoid hot-plug conflicts).
@@ -7772,13 +8524,13 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 dk = f'disk{di}'
                 disk_total = task.disk_progress.get(dk, {}).get('total', 0)
                 size_gb = max(1, math.ceil(disk_total / (1024**3)))
-                disk_line = f"{disk_bus}{di}: {vol_id},size={size_gb}G{task._disk_attach_opts()}"
+                disk_line = f"{_slot(di)}: {vol_id},size={size_gb}G{_slot_opts(di, vol_id)}"
                 _pve_node_exec(pve_mgr, task.target_node,
                     f"echo '{disk_line}' >> {conf_path}", timeout=5)
                 task.log(f"  Disk {di}: {disk_line} ✓")
         
         _pve_node_exec(pve_mgr, task.target_node,
-            f"echo 'boot: order={disk_bus}0' >> {conf_path}", timeout=5)
+            f"echo 'boot: order={_boot_slot}' >> {conf_path}", timeout=5)
         # MK: ensure BIOS config is preserved after sed cleanup (#222)
         if bios == 'ovmf':
             _pve_node_exec(pve_mgr, task.target_node,
@@ -7801,6 +8553,9 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 _log_efidisk_result(task, rc_alloc, out_alloc, pre_keys)
             try:
                 _ensure_guest_sector_size_512(pve_mgr, task, disk_bus, len(descriptor_files))
+                if _boot_sata and getattr(task, '_sector_args', False):
+                    # the emulation names the devices by bus: the boot disk is sata0 here
+                    _rebuild_sector_args(pve_mgr, task.target_node, task.proxmox_vmid)
             except Exception as _se:
                 task.log(f"  sector-size emulation skipped: {_se}")
             try:
@@ -7810,11 +8565,14 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
             # VirtIO injection intentionally NOT called here — VM is live (sshfs_boot
             # live-pivot path), offline NTFS edits would corrupt the running guest.
             # Inject runs only on offline/auto/snapshot_zero paths where the VM is off.
-        task.log(f"  Boot: order={disk_bus}0")
-        task.log(f"  VM {task.proxmox_vmid} continues running - ZERO downtime ✓")
+        task.log(f"  Boot: order={_boot_slot}")
+        task.log(f"  VM {task.proxmox_vmid} continues running on its local disks, no restart for the switch")
         
     elif vm_running_on_ssh:
         task.log("Switching VM from SSH to local storage (brief restart)...")
+        from pegaprox.core import v2p_twostage
+        v2p_twostage.live_wait(task)
+        _restart_t0 = time.time()
         
         # Graceful shutdown to prevent filesystem corruption
         try:
@@ -7829,16 +8587,16 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
         except:
             pass  # Guest agent not available
         
-        # Try ACPI shutdown first
+        # Try ACPI shutdown first (MK Nov 2026: up to 5 min, as the snapshot modes wait)
         try:
             pve_mgr._api_post(
                 f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{task.target_node}"
                 f"/qemu/{task.proxmox_vmid}/status/shutdown",
-                data={'timeout': 30})
+                data={'timeout': 300})
         except: pass
         
         stopped = False
-        for attempt in range(15):
+        for attempt in range(150):
             time.sleep(2)
             try:
                 st = pve_mgr._api_get(
@@ -7869,6 +8627,19 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
         
         time.sleep(2)
         _pve_node_exec(pve_mgr, task.target_node, "sync", timeout=10)
+        # MK Nov 2026 - the background copy and the importdisk fallback read the source while the
+        # guest ran on it: brought up to date now, or nothing torn is attached
+        if not _catch_up_live_copies(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore, vm_dir,
+                                     descriptor_files, local_volumes):
+            if nbd_sockets:
+                for sock in nbd_sockets:
+                    _pve_node_exec(pve_mgr, task.target_node, f"fuser -k {sock} 2>/dev/null; rm -f {sock}", timeout=5)
+            _cleanup_temp_ssh_key(pve_mgr, task.target_node, key_path, esxi_host, esxi_user)
+            task.set_phase('failed', f"The copied disks could not be brought up to what the guest wrote while they "
+                                     f"were copied, so they were not attached. VM {task.proxmox_vmid} is stopped; the "
+                                     f"source disks on ESXi hold the guest's data. Run the migration again (Offline "
+                                     f"Copy reads the stopped source in one go).")
+            return
     else:
         task.log("Configuring VM with local disks...")
 
@@ -7897,18 +8668,18 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                     task.log(f"  WARNING: post-pivot no volume for disk {di} — skipping")
                     continue
                 rc_at, out_at, _ = _pve_node_exec(pve_mgr, task.target_node,
-                    f"qm set {task.proxmox_vmid} --{disk_bus}{di} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1", timeout=15)
+                    f"qm set {task.proxmox_vmid} --{_slot(di)} {shlex.quote(vol_id)}{_slot_opts(di, vol_id)} 2>&1", timeout=15)
                 at_out = str(out_at or '').strip()
                 if rc_at == 0 and 'error' not in at_out.lower():
-                    task.log(f"  Disk {di}: {disk_bus}{di} → {vol_id} ✓ (persisted)")
+                    task.log(f"  Disk {di}: {_slot(di)} → {vol_id} ✓ (persisted)")
                     attached_count += 1
                 else:
-                    task.log(f"  WARNING: post-pivot qm set --{disk_bus}{di} {vol_id} failed: {at_out[:150]}")
+                    task.log(f"  WARNING: post-pivot qm set --{_slot(di)} {vol_id} failed: {at_out[:150]}")
 
             # 3) boot order so the next reboot finds the disk
             _pve_node_exec(pve_mgr, task.target_node,
-                f"qm set {task.proxmox_vmid} --boot order={disk_bus}0 2>&1", timeout=10)
-            task.log(f"  Post-pivot persistent config updated: {attached_count}/{len(descriptor_files)} disk(s) wired, boot order={disk_bus}0")
+                f"qm set {task.proxmox_vmid} --boot order={_boot_slot} 2>&1", timeout=10)
+            task.log(f"  Post-pivot persistent config updated: {attached_count}/{len(descriptor_files)} disk(s) wired, boot order={_boot_slot}")
         except Exception as e:
             task.log(f"  WARNING: post-pivot config update failed: {e} — VM runs now but reboot will fail")
 
@@ -7936,13 +8707,13 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
             _pve_node_exec(pve_mgr, task.target_node,
                 f"sed -i '/^unused.*{escaped_vol}/d' {conf_path}", timeout=5)
             rc_at, out_at, _ = _pve_node_exec(pve_mgr, task.target_node,
-                f"qm set {task.proxmox_vmid} --{disk_bus}{di} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1", timeout=15)
+                f"qm set {task.proxmox_vmid} --{_slot(di)} {shlex.quote(vol_id)}{_slot_opts(di, vol_id)} 2>&1", timeout=15)
             at_out = str(out_at or '').strip()
             if rc_at == 0 and 'error' not in at_out.lower():
-                task.log(f"  Disk {di}: {disk_bus}{di} → {vol_id} ✓")
+                task.log(f"  Disk {di}: {_slot(di)} → {vol_id} ✓")
                 attached_count += 1
             else:
-                task.log(f"  WARNING: qm set --{disk_bus}{di} {vol_id} failed: {at_out[:150]}")
+                task.log(f"  WARNING: qm set --{_slot(di)} {vol_id} failed: {at_out[:150]}")
 
         # fallback: scan for any remaining unused disks and try to attach them
         if attached_count == 0:
@@ -7956,7 +8727,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 unused_vol = um.group(2)
                 di = unused_idx  # map unused0 → disk0, etc.
                 rc_rescue, out_rescue, _ = _pve_node_exec(pve_mgr, task.target_node,
-                    f"qm set {task.proxmox_vmid} --{disk_bus}{di} {unused_vol}{task._disk_attach_opts()} 2>&1", timeout=15)
+                    f"qm set {task.proxmox_vmid} --{disk_bus}{di} {unused_vol}{task._disk_attach_opts(vol=unused_vol)} 2>&1", timeout=15)
                 if rc_rescue == 0:
                     task.log(f"  Rescued unused{unused_idx} → {disk_bus}{di}: {unused_vol} ✓")
                     attached_count += 1
@@ -7965,10 +8736,10 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
 
         # set boot order
         rc_boot, out_boot, _ = _pve_node_exec(pve_mgr, task.target_node,
-            f"qm set {task.proxmox_vmid} --boot order={disk_bus}0 2>&1", timeout=10)
+            f"qm set {task.proxmox_vmid} --boot order={_boot_slot} 2>&1", timeout=10)
         boot_out = str(out_boot or '').strip()
         if rc_boot == 0 and 'error' not in boot_out.lower():
-            task.log(f"  Boot: order={disk_bus}0")
+            task.log(f"  Boot: order={_boot_slot}")
         else:
             task.log(f"  WARNING: boot order failed: {boot_out[:150]}")
 
@@ -8016,6 +8787,9 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
         # when the target LUN is 4Kn (very common with TrueNAS / enterprise SAN iSCSI).
         try:
             _ensure_guest_sector_size_512(pve_mgr, task, disk_bus, len(descriptor_files))
+            if _boot_sata and getattr(task, '_sector_args', False):
+                # the emulation names the devices by bus: the boot disk is sata0 here
+                _rebuild_sector_args(pve_mgr, task.target_node, task.proxmox_vmid)
         except Exception as _e:
             task.log(f"sector-size emulation skipped: {_e}")
         try:
@@ -8027,17 +8801,12 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
 
         # Start VM on local storage
         if task.start_after or vm_running_on_ssh:
-            try:
-                pve_mgr._api_post(
-                    f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{task.target_node}"
-                    f"/qemu/{task.proxmox_vmid}/status/start")
-                if vm_running_on_ssh:
-                    task.log(f"VM {task.proxmox_vmid} RESTARTED on local storage (full speed)")
-                else:
-                    task.log(f"VM {task.proxmox_vmid} STARTED on local storage")
-                    task.log("DOWNTIME ENDS")
-            except Exception as e:
-                task.log(f"VM start failed: {e}")
+            if vm_running_on_ssh:
+                if _start_or_warn(pve_mgr, task, f"VM {task.proxmox_vmid} RESTARTED on local storage (full speed)"):
+                    _down_started('restart', _restart_t0, 'the VM stopped for the switch to its local disks',
+                                  report=False)
+            elif _start_or_warn(pve_mgr, task, f"VM {task.proxmox_vmid} STARTED on local storage"):
+                _down_started('boot', _down_t0, 'the source stopped')
         else:
             task.log(f"VM {task.proxmox_vmid} configured - not starting (start_after=false)")
     
@@ -8070,12 +8839,16 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
     else:
         _cleanup_sshfs(pve_mgr, task.target_node, mnt_path)
     
+    # the guest is up before the run ends (each wait is bounded), so its downtime is in the result
+    from pegaprox.core import v2p_twostage
+    v2p_twostage.live_wait(task)
+    _dt = f" (downtime {task.total_downtime_seconds:.0f}s)" if getattr(task, '_down_parts', None) else ''
     task.set_phase('completed')
     task.log(f"COMPLETED: {task.vm_name} -> VMID {task.proxmox_vmid}")
     if mirror_success:
-        task.log(f"Migration used live storage migration (near-zero downtime)")
+        task.log(f"Migration used live storage migration{_dt}")
     elif vm_running_on_ssh:
-        task.log(f"Migration used {boot_method} boot + importdisk (near-zero downtime)")
+        task.log(f"Migration used {boot_method} boot + importdisk{_dt}")
     else:
         task.log("Migration used offline copy (QEMU SSH not available for this ESXi version)")
 
@@ -8219,13 +8992,7 @@ def _do_offline_qemuimg_copy(pve_mgr, task, esxi_host, esxi_user, esxi_pass,
 
     if task.start_after:
         task.log("Starting VM on local storage...")
-        try:
-            pve_mgr._api_post(
-                f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{task.target_node}"
-                f"/qemu/{task.proxmox_vmid}/status/start")
-            task.log(f"VM {task.proxmox_vmid} STARTED")
-        except Exception as e:
-            task.log(f"Start failed: {e}")
+        _start_or_warn(pve_mgr, task, f"VM {task.proxmox_vmid} STARTED")
 
     task.set_phase('completed')
     task.log(f"COMPLETED: {task.vm_name} -> VMID {task.proxmox_vmid} (offline copy)")
@@ -8346,6 +9113,14 @@ def _monitor_disk_write(pve_mgr, node, vol_path, disk_size, task, disk_key, stop
         stop_evt.wait(5)
 
 
+def _dd_tail(output, lines=4):
+    """The last lines of a copy's output for the log, each as it ended: dd's status=progress
+    rewrites one line with carriage returns, and the raw tail put a run of those lines,
+    cut mid-number, in front of the summary"""
+    out = [ln.rsplit('\r', 1)[-1].strip() for ln in str(output or '').splitlines()]
+    return ' | '.join([ln for ln in out if ln][-lines:])[-400:]
+
+
 def _copy_complete(task, how, output, copied, size):
     # JB Nov 2026 - 90% used to count as done, and a disk with its last tenth missing went on to completed
     status = re.search(r'(?:PIPE|RC)=(\d+)/(\d+)', output)
@@ -8368,8 +9143,9 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
     """Transfer a flat VMDK from ESXi to Proxmox storage.
 
     Strategy (in order):
-    1. HTTPS /folder endpoint with cookie-session auth (works for running VMs)
-    2. SSH dd pipe (works for stopped VMs or after snapshot)
+    1. SSH dd pipe when the 1 MB HTTPS test read the file (stopped VM, snapshot base, clone)
+    2. HTTPS /folder endpoint with cookie-session auth: without SSH, or when the pipe could
+       not read the file (a running VM without a snapshot holds it locked)
     3. SSHFS dd (FUSE, last resort)
 
     Returns (vol_id, vol_path) on success or (None, None) on failure.
@@ -8531,75 +9307,79 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
     # NS May 2026 (#222): HTTPS /folder endpoint on ESXi 7/8 with iSCSI VMFS
     # consistently throttles bulk downloads to ~3 MB/s in our lab — at that
     # rate a 150 GB disk would take 14h. SSH dd pipe is 30x faster on the same
-    # link. So unless the VM is RUNNING (HTTPS is the only safe path while
-    # VMDK is locked) we skip HTTPS entirely. `prefer_ssh_pipe` config flag
-    # can also force-skip when the operator already knows their environment.
-    src_running = False
-    try:
-        vstate = task._vmware_mgr_ref.get_vm(task.vm_id) if hasattr(task, '_vmware_mgr_ref') else {}
-        src_running = (vstate.get('data', {}).get('power_state') == 'POWERED_ON')
-    except Exception:
-        pass
-    prefer_ssh = bool(task.config.get('prefer_ssh_pipe', False)) if hasattr(task, 'config') else False
+    # link, so it goes first whenever the HTTPS test read the file.
+    # MK Nov 2026 - that choice was meant to hang on the source running, read through a
+    # manager reference no caller ever set: the source always counted as off. What the pipe
+    # reads is a frozen base under a snapshot, a clone or a stopped VM's disk, readable over
+    # SSH; a running VM without a snapshot holds its disk locked. When the pipe cannot read
+    # the file, the HTTPS download that just read it comes next; it used to be skipped and
+    # the copy ended in "ALL methods failed".
     # MK Nov 2026 - the SSH pipe logged in through sshpass only. On a node without it (and
     # without a repository to fetch it from) the pipe failed and the copy never came back to
     # the HTTPS download that had just worked. Such a node gets a key on ESXi for the copy, as
     # the Live Mirror does; without that too, the copy stays on HTTPS.
     ssh_key = None
-    if ((not src_running) or prefer_ssh) and test_bytes > 0:
+    over_ssh = False
+    if test_bytes > 0:
         rc_sp, _o, _e = _pve_node_exec(pve_mgr, task.target_node,
             "command -v sshpass >/dev/null 2>&1", timeout=15)
         if rc_sp != 0:
             ssh_key = _setup_temp_ssh_key(pve_mgr, task.target_node, esxi_host, esxi_user, esxi_pass)
         if rc_sp == 0 or ssh_key:
-            task.log(f"  HTTPS test OK but VM is offline - using direct SSH dd pipe (faster)"
+            task.log(f"  HTTPS test OK - copying over the SSH dd pipe (faster)"
                      f"{', logged in with a temporary key (no sshpass on the node)' if ssh_key else ''}.")
-            test_bytes = 0  # force METHOD 2
+            over_ssh = True  # METHOD 2
         else:
             task.log("  HTTPS test OK; the node has no sshpass and no key could be put on ESXi, "
                      "so the copy stays on HTTPS")
+
+    def _https_full():
+        nonlocal downloaded
+        task.log(f"  HTTPS test OK ({test_bytes}B) - full download {flat_size_gb:.1f} GB...")
+        dd_log = f"/tmp/v2p-{task.id}-dl-{disk_index}.log"
+
+        dl_cmd = (
+            f"curl -sk -b {cookie_jar} {curl_login} "
+            f"--connect-timeout 30 --max-time 86400 "
+            f"'{url}' 2>/dev/null "
+            f"| dd of='{vol_path}' bs=4M status=progress 2>{dd_log}; "
+            f"echo RC=${{PIPESTATUS[0]}}/${{PIPESTATUS[1]}}; "
+            f"cat {dd_log}; rm -f {dd_log}"
+        )
+        # MK May 2026 (#438 follow-up): capture stderr too - when this
+        # path fails silently (HTTPS auth, network drop, curl killed),
+        # the previous `_` discard left the operator with no diagnostic.
+        rc_dl, out_dl, err_dl = _pve_node_exec(pve_mgr, task.target_node, dl_cmd, timeout=86400)
+        dl_out = str(out_dl or '').strip()
+        task.log(f"  HTTPS: {_dd_tail(dl_out)}")
+
+        # MK 2026-06-11 (#538 oetti77): dd can print several "N bytes copied"
+        # lines (SIGUSR1 progress / final summary), so take the LAST match -
+        # re.search() grabbed the FIRST progress block and undercounted a
+        # finished transfer, which tripped a false "incomplete" and made the
+        # cleanup delete a fully-written volume.
+        _bytes_all = re.findall(r'(\d+) bytes', dl_out)
+        if _bytes_all:
+            downloaded = int(_bytes_all[-1])
+        if _copy_complete(task, 'HTTPS', dl_out, downloaded, flat_size):
+            task.log(f"  HTTPS OK: {downloaded/(1024**3):.2f} GB")
+            return True
+        # Surface stderr tail when the dl is short - saves a re-bundle round
+        err_tail = (err_dl or '').strip()
+        if err_tail:
+            for line in err_tail.splitlines()[-6:]:
+                task.log(f"    HTTPS stderr: {line[:200]}")
+        return False
 
     try:
         # ================================================================
         # METHOD 1: HTTPS full download (if test download got data)
         # ================================================================
-        if test_bytes > 0:
-            task.log(f"  HTTPS test OK ({test_bytes}B) - full download {flat_size_gb:.1f} GB...")
-            dd_log = f"/tmp/v2p-{task.id}-dl-{disk_index}.log"
-
-            dl_cmd = (
-                f"curl -sk -b {cookie_jar} {curl_login} "
-                f"--connect-timeout 30 --max-time 86400 "
-                f"'{url}' 2>/dev/null "
-                f"| dd of='{vol_path}' bs=4M status=progress 2>{dd_log}; "
-                f"echo RC=${{PIPESTATUS[0]}}/${{PIPESTATUS[1]}}; "
-                f"cat {dd_log}; rm -f {dd_log}"
-            )
-            # MK May 2026 (#438 follow-up): capture stderr too — when this
-            # path fails silently (HTTPS auth, network drop, curl killed),
-            # the previous `_` discard left the operator with no diagnostic.
-            rc_dl, out_dl, err_dl = _pve_node_exec(pve_mgr, task.target_node, dl_cmd, timeout=86400)
-            dl_out = str(out_dl or '').strip()
-            task.log(f"  HTTPS: {dl_out[-250:]}")
-
-            # MK 2026-06-11 (#538 oetti77): dd can print several "N bytes copied"
-            # lines (SIGUSR1 progress / final summary), so take the LAST match —
-            # re.search() grabbed the FIRST progress block and undercounted a
-            # finished transfer, which tripped a false "incomplete" and made the
-            # cleanup delete a fully-written volume.
-            _bytes_all = re.findall(r'(\d+) bytes', dl_out)
-            if _bytes_all:
-                downloaded = int(_bytes_all[-1])
-            if _copy_complete(task, 'HTTPS', dl_out, downloaded, flat_size):
-                dl_success = True
-                task.log(f"  HTTPS OK: {downloaded/(1024**3):.2f} GB")
-            else:
-                # Surface stderr tail when the dl is short — saves a re-bundle round
-                err_tail = (err_dl or '').strip()
-                if err_tail:
-                    for line in err_tail.splitlines()[-6:]:
-                        task.log(f"    HTTPS stderr: {line[:200]}")
-        else:
+        if test_bytes > 0 and not over_ssh:
+            dl_success = _https_full()
+        elif not over_ssh:
+            # MK Nov 2026 - only when the test really got nothing: the switch to the dd pipe
+            # above said "HTTPS test OK", and this line after it read as its contradiction
             task.log(f"  HTTPS test 0 bytes - skipping HTTPS full download")
 
         # ================================================================
@@ -8608,10 +9388,7 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
         if not dl_success:
             task.log(f"  SSH dd pipe ({flat_size_gb:.1f} GB)...")
             if not ssh_key:
-                rc_sp2, _o, _e = _pve_node_exec(pve_mgr, task.target_node,
-                    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; "
-                    "which sshpass >/dev/null 2>&1", timeout=30)
-                if rc_sp2 != 0:
+                if not _ensure_node_packages(pve_mgr, task, 'sshpass', timeout=60)[0]:
                     ssh_key = _setup_temp_ssh_key(pve_mgr, task.target_node, esxi_host, esxi_user, esxi_pass)
 
             dd_log2 = f"/tmp/v2p-{task.id}-sshdd-{disk_index}.log"
@@ -8646,7 +9423,7 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
                                   else (1, '', 'the password file could not be written on the node'))
             _drop_node_secret(pve_mgr, task, pass_file)
             ssh_out = str(out_s or '').strip()
-            task.log(f"  SSH: {ssh_out[-250:]}")
+            task.log(f"  SSH: {_dd_tail(ssh_out)}")
 
             _bytes_all2 = re.findall(r'(\d+) bytes', ssh_out)  # #538: last line, not first
             # this attempt's own count, never what an earlier method got
@@ -8660,6 +9437,10 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
                 if err_tail:
                     for line in err_tail.splitlines()[-6:]:
                         task.log(f"    SSH stderr: {line[:200]}")
+                if over_ssh:  # HTTPS was skipped for the pipe, it has not been tried yet
+                    task.log("  The SSH pipe could not read the whole file (a running VM without a "
+                             "snapshot holds it locked); trying the HTTPS download that read it")
+                    dl_success = _https_full()
 
         # ================================================================
         # METHOD 3: SSHFS dd (FUSE mount)
@@ -8677,7 +9458,7 @@ def _ssh_pipe_transfer(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore
                     f"dd if={shlex.quote(sshfs_src)} of='{vol_path}' bs=4M status=progress 2>{dd_log3}; echo RC=$?/0; "
                     f"cat {dd_log3}; rm -f {dd_log3}", timeout=86400)
                 dd_out = str(out_dd or '').strip()
-                task.log(f"  SSHFS: {dd_out[-200:]}")
+                task.log(f"  SSHFS: {_dd_tail(dd_out)}")
                 _bytes_all3 = re.findall(r'(\d+) bytes', dd_out)  # #538: last, not first
                 downloaded = int(_bytes_all3[-1]) if _bytes_all3 else 0
                 if _copy_complete(task, 'SSHFS', dd_out, downloaded, flat_size):

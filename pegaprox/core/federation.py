@@ -1,4 +1,4 @@
-"""The federation of PegaProx instances: up to eight sites, each leading its own clusters.
+"""The federation of PegaProx instances: up to four sites, each leading its own clusters.
 
 Instances pair by a one-time code. From then on they form a federation:
 
@@ -110,6 +110,9 @@ LEASE_RENEW_AFTER = 10
 SYNC_INTERVAL = 60
 CONNECT_TIMEOUT = 3
 VOTE_TIMEOUT = 5
+# a join waits for the issuer's lock round, its commit and the release of the lock, each
+# up to VOTE_TIMEOUT when a member hangs: an answer cut off before that is lost to the joiner
+JOIN_TIMEOUT = 3 * VOTE_TIMEOUT + 15
 # removed members whose late calls still hear 410, oldest out first
 MAX_TOMBSTONES = 64
 # the last view changes kept with their signed lock grants, for a member that catches up
@@ -130,7 +133,7 @@ OWNERSHIP_KEY = 'federation_ownership'
 OWNER_FIELDS = ('cluster_id', 'gen', 'kind', 'owner', 'from', 'at', 'by')
 # on an equal generation a takeover goes before an adoption, an adoption before an enroll
 KIND_RANK = {'enroll': 0, 'adopt': 1, 'takeover': 2}
-# ownership records kept: every cluster eight sites can lead, and history
+# ownership records kept: every cluster the sites can lead, and history
 MAX_OWNER_RECORDS = 4096
 # cluster ids an end record names; its 410 answer must stay under MAX_ANSWER
 MAX_END_CLUSTERS = 2048
@@ -201,7 +204,8 @@ def _fresh_runtime(lease_file):
         'identity': None, 'signer': None, 'fkeys': {},
         'owners': None, 'leases': None, 'boot_id': None,
         'seen': {}, 'clusters_body': None, 'sessions': {}, 'url_ok': {},
-        'removed_by': {}, 'view_conflict': False, 'statuses': {}, 'self_pushed': {},
+        'removed_by': {}, 'removed_epoch': {}, 'view_conflict': False, 'statuses': {},
+        'self_pushed': {},
         'pairing_busy': None, 'workers': None, 'dead_views': [], 'peer_views': {},
         # the ownership records, cached like the identity; when each member last gave a
         # signed sign of life (on the lease clock) and last answered (wall clock, shown);
@@ -496,8 +500,16 @@ def set_enabled(value, untold_ok=False):
 DR_ENV_SWITCH = 'PEGAPROX_FEDERATION_DR'
 DR_SETTING_KEY = 'federation_dr_enabled'
 
-DR_OFF_ERROR = ('Disaster recovery is switched off on this instance - an admin switches it '
-                'on in the settings, under Federation')
+DR_OFF_ERROR = ('Disaster recovery is switched off on this instance: it is no part of the '
+                'federation any more, only an instance that has it on from an earlier release '
+                'keeps it')
+# MK Dec 2026 - the federation is a linked mode: each site leads its own clusters, and a
+# site that is down makes its clusters unreachable, nothing more. The disaster recovery
+# cannot be switched on any more; an instance that has it on from an earlier release
+# (the setting, or PEGAPROX_FEDERATION_DR=1) keeps it until its clusters are unenrolled
+DR_RETIRED_ERROR = ('Disaster recovery between sites is not part of the federation: each '
+                    'site leads its own clusters, and a site that is down makes its clusters '
+                    'unreachable, nothing more')
 DR_IN_USE_ERROR = ('Unenroll every cluster first: disaster recovery still holds clusters here '
                    '({reasons})')
 
@@ -1563,14 +1575,20 @@ def set_fingerprint_provider(fn):
 
 
 def own_fingerprints():
+    return _own_fingerprints_known() or []
+
+
+def _own_fingerprints_known():
+    """This instance's fingerprints, [] when nobody has to pin it (a CA certificate), None
+    when they cannot be told right now."""
     fn = _fp_provider['fn']
     if fn is None:
-        return []
+        return None
     try:
         return _clean_fps(fn())
     except Exception as e:
         _say_once('own-fps', f'[FED] could not read this instance\'s fingerprints: {e}')
-        return []
+        return None
 
 
 def _url_ok(url):
@@ -1594,18 +1612,21 @@ def _url_ok(url):
 
 
 def _session_for(url, fingerprint):
-    """One kept session per member address and pin; a new pin or address replaces the
-    old one, and the table holds two per site at most."""
+    """One kept session per member address and pin. The pins the address is reached under
+    now (the hosts of an HA group behind one address, _pin_order) keep theirs: a session
+    closed for the other pin at every call reused no connection. A pin no longer held goes,
+    and the table holds MAX_FINGERPRINTS per site at most."""
     import requests
     key = (url, fingerprint)
+    keep = set((_runtime.get('pins_of') or {}).get(url) or ()) | {fingerprint}
     with _sessions_lock:
         sessions = _runtime['sessions']
+        for old in [k for k in sessions if k[0] == url and k[1] not in keep]:
+            _close_quietly(sessions.pop(old))
         sess = sessions.get(key)
         if sess is not None:
             return sess
-        for old in [k for k in sessions if k[0] == url]:
-            _close_quietly(sessions.pop(old))
-        while len(sessions) >= 2 * MAX_SITES:
+        while len(sessions) >= MAX_FINGERPRINTS * MAX_SITES:
             _close_quietly(sessions.pop(next(iter(sessions))))
         sess = requests.Session()
         sess.headers['User-Agent'] = 'PegaProx-Federation/2'
@@ -1614,6 +1635,30 @@ def _session_for(url, fingerprint):
             sess.mount('https://', _PinnedFingerprintAdapter(fingerprint))
         sessions[key] = sess
         return sess
+
+
+def _pin_order(url, fingerprints):
+    """The pins of `url` to try, the one that worked last first: after a failover of an HA
+    group the active host answers under its second pin, and starting with the first cost a
+    failed handshake at every call."""
+    pins = list(fingerprints or []) or ['']
+    good = _runtime.setdefault('good_pin', {}).get(url)
+    if good in pins and pins[0] != good:
+        pins.remove(good)
+        pins.insert(0, good)
+    held = _runtime.setdefault('pins_of', {})
+    if len(held) > 4 * MAX_SITES and url not in held:
+        held.clear()
+    held[url] = list(pins)
+    return pins
+
+
+def _note_good_pin(url, fp, pins):
+    if len(pins) > 1:
+        held = _runtime.setdefault('good_pin', {})
+        if len(held) > 4 * MAX_SITES and url not in held:
+            held.clear()
+        held[url] = fp
 
 
 def _close_quietly(sess):
@@ -1689,7 +1734,7 @@ def _wire_call(url, fingerprints, method, path, data, headers, read_timeout, cap
         if sent is not None:
             sent['never'] = True
         return 0, None, {}
-    pins = list(fingerprints or []) or ['']
+    pins = _pin_order(url, fingerprints)
     for i, fp in enumerate(pins):
         sess = _session_for(url, fp)
         if hasattr(data, 'seek'):
@@ -1712,6 +1757,7 @@ def _wire_call(url, fingerprints, method, path, data, headers, read_timeout, cap
             if sent is not None and _never_connected(e):
                 sent['never'] = True
             return 0, None, {}
+        _note_good_pin(url, fp, pins)
         try:
             # 304 is the conditional identity pull's "nothing changed", no redirect
             if 300 <= resp.status_code < 400 and resp.status_code != 304:
@@ -1737,7 +1783,7 @@ def _wire_stream(url, fingerprints, path, headers, read_timeout):
     import requests
     if not url or not _url_ok(url + path):
         return 0, None
-    pins = list(fingerprints or []) or ['']
+    pins = _pin_order(url, fingerprints)
     for i, fp in enumerate(pins):
         sess = _session_for(url, fp)
         try:
@@ -1751,6 +1797,7 @@ def _wire_stream(url, fingerprints, path, headers, read_timeout):
         except Exception as e:
             logging.warning(f'[FED] stream from {url}{path} failed: {type(e).__name__}')
             return 0, None
+        _note_good_pin(url, fp, pins)
         if resp.status_code != 200:
             resp.close()
             return resp.status_code, None
@@ -1808,6 +1855,11 @@ def _call(iid, rec, method, path, body=None, read_timeout=10, extra_headers=None
         _runtime.setdefault('answered', {})[iid] = int(time.time())
     if status == 410 and isinstance(data, dict) and data.get('code') == 'FED_REMOVED':
         _runtime['removed_by'][iid] = int(time.time())
+        epoch = data.get('epoch')
+        if isinstance(epoch, int) and not isinstance(epoch, bool) and epoch >= 0:
+            _runtime['removed_epoch'][iid] = epoch
+        else:
+            _runtime['removed_epoch'].pop(iid, None)
         if isinstance(data.get('end'), dict):
             _runtime.setdefault('ended_by', {})[iid] = data['end']
     return status, data, rh
@@ -1976,7 +2028,14 @@ def accept_join(code, url, joiner_id, joiner_key, site, fingerprints=None, joine
     if not fresh:
         return _join_answer(secret, parts, joiner_id, identity() or {}, [])
     try:
-        if joiner_id in members():
+        held_rec = members().get(joiner_id)
+        if held_rec is not None and held_rec.get('public_key') == joiner_key:
+            # the same instance, the same key: a join whose answer got lost, asked again
+            # with a new code once the first one was replaced or ran out. It is in the view
+            # already; the new code is spent on it and it gets the view as it stands
+            _mutate_leases(_spend_on(held, joiner_id, joiner_key, pairing))
+            return _join_answer(secret, parts, joiner_id, identity() or {}, [])
+        if held_rec is not None:
             raise FederationError('That instance is a member already - remove it first, '
                                   'then pair again', code='FED_CODE')
         if len(members()) + 1 >= MAX_SITES:
@@ -1995,20 +2054,24 @@ def accept_join(code, url, joiner_id, joiner_key, site, fingerprints=None, joine
         with _one_change():
             out = _view_change({'op': 'add', 'instance_id': joiner_id, 'member': rec},
                                by=f'pairing:{joiner_id}')
-
-        def spend(st):
-            if (st.get('pairing') or {}).get('secret_hash') != held:
-                return False
-            st['pairing'] = None
-            # kept until the code would have run out, for this joiner alone
-            st['pairing_spent'] = {'secret_hash': held, 'joiner': joiner_id,
-                                   'key': joiner_key,
-                                   'expires': int(pairing.get('expires') or 0)}
-            return True
-        _mutate_leases(spend)
+        _mutate_leases(_spend_on(held, joiner_id, joiner_key, pairing))
     finally:
         _runtime['pairing_busy'] = None
     return _join_answer(secret, parts, joiner_id, out['ident'], out['not_told'])
+
+
+def _spend_on(held, joiner_id, joiner_key, pairing):
+    """The lease-file change that spends the open code `held` on the joiner."""
+    def spend(st):
+        if (st.get('pairing') or {}).get('secret_hash') != held:
+            return False
+        st['pairing'] = None
+        # kept until the code would have run out, for this joiner alone
+        st['pairing_spent'] = {'secret_hash': held, 'joiner': joiner_id,
+                               'key': joiner_key,
+                               'expires': int(pairing.get('expires') or 0)}
+        return True
+    return spend
 
 
 def _spent_on(st, secret, joiner_id, joiner_key):
@@ -2079,7 +2142,8 @@ def join(code, own_url_, site='', fingerprints=None):
     body = {'code': code, 'url': own_url_, 'instance_id': me, 'public_key': public_key(),
             'site': site or own_site(), 'fingerprints': fps, 'dr': dr_enabled()}
     pins = [parts['fingerprint']] if parts['fingerprint'] else []
-    status, answer, _h = _send(parts['url'], pins, 'POST', JOIN_PATH, body)
+    status, answer, _h = _send(parts['url'], pins, 'POST', JOIN_PATH, body,
+                               read_timeout=JOIN_TIMEOUT)
     if status in (403, 409):
         raise FederationError((answer or {}).get('error')
                               or 'The other instance refused the pairing code',
@@ -2515,6 +2579,7 @@ def catch_up():
         if status != 200 or not isinstance(body, dict) or body.get('instance_id') != iid:
             continue
         _runtime['removed_by'].pop(iid, None)
+        _runtime['removed_epoch'].pop(iid, None)
         if isinstance(body.get('field_key_id'), str):
             statuses[iid] = body['field_key_id']
         got = _reported_view(body)
@@ -2902,6 +2967,8 @@ def _remove_gone(iid, by, drop_clusters):
                               'without "gone for good"', code='FED_NOT_TWO_SITES')
     rec = member_record(iid)
     site = rec.get('site') or iid[:8]
+    if iid in removed_at_later_view() and _check_removed_by():
+        raise _removed_there(site)
     hold, settle = fl.hold_left(), fl.settle_left()
     if hold > 0:
         raise FederationError(f'This host restarted or took over in its HA group and votes '
@@ -2916,7 +2983,10 @@ def _remove_gone(iid, by, drop_clusters):
         raise FederationError(f'{site} was in contact a moment ago; try again in {wait} s',
                               code='FED_PEER_RECENT',
                               retry_after=wait, member=iid)
-    if call_peer(iid, 'GET', STATUS_PATH, read_timeout=5)[0]:
+    status = call_peer(iid, 'GET', STATUS_PATH, read_timeout=5)[0]
+    if status == 410 and iid in removed_at_later_view() and _check_removed_by():
+        raise _removed_there(site)
+    if status:
         raise FederationError(f'{site} answers right now: remove it with its agreement, '
                               'without "gone for good"', code='FED_PEER_ANSWERS', member=iid)
     me = instance_id()
@@ -2983,6 +3053,12 @@ def _remove_gone(iid, by, drop_clusters):
     logging.warning(f'[FED] {iid} removed as gone for good by {by}: this instance carries on '
                     f'alone and keeps {len(led)} cluster(s)')
     return {'removed': iid, 'gone': True, 'kept': led, 'dropped': theirs, 'site': site}
+
+
+def _removed_there(site):
+    return FederationError(f'{site} took this instance out of the federation already, in a '
+                           'change whose answer got lost here. This instance has left the '
+                           'federation now; pair it again to rejoin', code='FED_REMOVED_THERE')
 
 
 # the sync tick and the lease round both take it, and its call to the other site lets the
@@ -3158,6 +3234,7 @@ def _drop_member_data(iid):
     _runtime['fkeys'].pop(iid, None)
     _runtime['seen'].pop(iid, None)
     _runtime['removed_by'].pop(iid, None)
+    _runtime['removed_epoch'].pop(iid, None)
     _runtime.setdefault('ended_by', {}).pop(iid, None)
     _runtime['self_pushed'].pop(iid, None)
     _runtime.setdefault('peer_views', {}).pop(iid, None)
@@ -3233,11 +3310,34 @@ def removed_by_some():
     return sorted(iid for iid in _runtime['removed_by'] if iid in view)
 
 
+def removed_at_later_view():
+    """Members that answered 410 from a view later than the one held here. A removal needs
+    the majority of the view it is made in, so a view after ours that no longer holds us is
+    proof enough: we were taken out in a change we missed (our own leave whose answer got
+    lost, or a removal while this instance was down). A member that is behind instead (it
+    missed the change that took us in again) holds an older view and does not count."""
+    # MK Dec 2026 - the epoch is a bare number in the answer, no commit comes with it. With
+    # two sites the other one can carry on alone anyway (valid_end); with three or more one
+    # member's word would remove us without a majority, so the majority of 410s decides there
+    if len(view_ids()) != 2:
+        return []
+    mine = view_epoch()
+    held = _runtime['removed_epoch']
+    return [iid for iid in removed_by_some() if held.get(iid, -1) > mine]
+
+
 def _check_removed_by():
-    """A majority of the view says this instance was removed: it lets go."""
+    """A majority of the view says this instance was removed, or with two sites the other
+    one says so from a later view than ours: it lets go. With two sites the majority alone
+    could never be reached, as this instance cannot vote on its own removal. An end record
+    a member answered with goes first: it also names the clusters this instance has to
+    stop."""
+    if (_runtime.get('ended_by') or {}) and take_end():
+        return True
     said = removed_by_some()
-    if said and len(said) >= needed(len(view_ids())):
-        _become_removed(by=said[0])
+    later = removed_at_later_view()
+    if later or (said and len(said) >= needed(len(view_ids()))):
+        _become_removed(by=(later or said)[0])
         return True
     return False
 
@@ -3279,9 +3379,18 @@ def _leave(force):
         try:
             not_told = _view_change({'op': 'remove', 'instance_id': me}, by='left')['not_told']
         except FederationError as e:
-            if e.code != 'FED_NO_QUORUM' or not force:
+            if e.code == 'FED_NO_QUORUM' and (_runtime.get('ended_by') or {}) and take_end():
+                # the other site carried on alone without this instance: its end record
+                # took this instance out, and stopped what it names
+                return {'left': True, 'not_told': []}
+            if e.code == 'FED_NO_QUORUM' and removed_at_later_view():
+                # an earlier try went through there and its answer got lost: the members
+                # hold a view without this instance already
+                not_told = []
+            elif e.code != 'FED_NO_QUORUM' or not force:
                 raise
-            not_told = sorted(members())
+            else:
+                not_told = sorted(members())
     _wipe_membership('left')
 
     def go(ident):
@@ -3323,10 +3432,13 @@ def apply_member_update(sender, body):
 
 def _push_self_update():
     """Tell the members when this instance's address, site or certificate changed (a
-    renewed self-signed certificate keeps the federation reachable)."""
-    fps = own_fingerprints()
+    renewed self-signed certificate keeps the federation reachable). A switch to a CA
+    certificate goes out as an empty list: the members check this instance against a CA
+    from then on, where the old pin would refuse every call. One that cannot be read
+    changes nothing."""
+    fps = _own_fingerprints_known()
     ident = identity() or {}
-    if fps and fps != (ident.get('self') or {}).get('fingerprints'):
+    if fps is not None and fps != (ident.get('self') or {}).get('fingerprints'):
         _set_self(fingerprints=fps)
         ident = identity() or {}
     me_rec = {'url': own_url(), 'site': own_site(),
@@ -3777,11 +3889,6 @@ def _map_rows(conn, home):
         raise FederationError(f'The identity mapping cannot be read: {e}')
     return {(r['kind'], r['home_value']): (r['local_value'] or '', int(r['users'] or 0))
             for r in rows}
-
-
-def identity_map(home):
-    """{(kind, home_value): local_value} of `home`; '' is a value nobody mapped yet."""
-    return {k: v[0] for k, v in _map_rows(_identities_conn(), home).items()}
 
 
 def _local_scope(conn):
@@ -4365,6 +4472,8 @@ def _apply_credentials(conn, home, table, incoming, maps, scope, seen, report, c
 
 # the end of a pull's etag when the snapshot was taken with the disaster recovery off
 NODR_MARK = '~nodr'
+# the etag of a snapshot that left rows out for a conflict here: no shortcut for the next pull
+AGAIN_MARK = '~again'
 
 
 def apply_identity_snapshot(body, sender, dr=None):
@@ -4416,7 +4525,14 @@ def apply_identity_snapshot(body, sender, dr=None):
         _end_sessions_of(name)
     _audit_applied(home, changes, raised)
     etag = body.get('etag') or ''
-    _note_pull(home, etag + NODR_MARK if etag and not dr else etag, report)
+    if etag and not dr:
+        etag += NODR_MARK
+    if etag and (report['conflicts'] or report.get('conflicts_more')):
+        # a row left out for what this instance holds (a local account of the same name, a
+        # role not mapped here) comes in once that is resolved here, while the home's
+        # snapshot stays the same: the next pull fetches it whole
+        etag += AGAIN_MARK
+    _note_pull(home, etag, report)
     return report
 
 
@@ -4556,6 +4672,8 @@ def _pull_identities(sender, extra_headers=None):
     # records out, and its etag says so (NODR_MARK): with it on, that etag is no shortcut
     dr = dr_enabled()
     etag = state.get('etag') or ''
+    if etag.endswith(AGAIN_MARK):
+        etag = ''
     if etag.endswith(NODR_MARK):
         etag = '' if dr else etag[:-len(NODR_MARK)]
     if etag:
@@ -4686,7 +4804,9 @@ CLUSTER_SYNC_COLUMNS = ('id', 'name', 'host', 'user', 'pass_encrypted',
                         'proxlb_pins_strict', 'predictive_balancing',
                         'predictive_threshold', 'balance_cpu_weight',
                         'balance_mem_weight', 'balance_io_weight', 'cpu_baseline',
-                        'vnc_tunnel', 'ssh_disabled', 'backup_sla_max_age_hours')
+                        'vnc_tunnel', 'ssh_disabled', 'backup_sla_max_age_hours',
+                        # a cluster paused for maintenance stays paused where it is adopted
+                        'paused', 'paused_by', 'paused_at', 'paused_note', 'pve_cluster_id')
 CLUSTER_ENCRYPTED_COLUMNS = ('pass_encrypted', 'ssh_key_encrypted', 'ha_settings',
                              'api_token_secret_encrypted')
 
@@ -4976,8 +5096,9 @@ def start_workers():
                              daemon=True, name='federation-lease')
     sync.start()
     lease.start()
+    # the lease loop idles while the disaster recovery is off, which is the rule
     logging.info(f'[FED] workers started: sync ({SYNC_INTERVAL}s), leases '
-                 f'({LEASE_RENEW_AFTER}s)')
+                 f'({LEASE_RENEW_AFTER}s, {"on" if dr_enabled() else "idle"})')
     return True
 
 
@@ -5017,6 +5138,9 @@ def _loop(stop, every, tick):
 
 def _sync_tick():
     from pegaprox.core import federation_lease as fl
+    from pegaprox.core import federation_relay as relay
+    # what a killed process left of the relayed uploads, once an hour
+    relay.sweep_spooled_now_and_then()
     if take_end():
         return
     if _check_removed_by():

@@ -220,8 +220,10 @@ def _fetch_state(mgr, cluster_id):
                     out.unread_scopes.add(('firewall', f"guest/{t}/{vmid}"))
                     continue
                 cfg = resp.json().get('data') or {}
-                # the search index takes the same read (MAC, notes, configured IPs)
-                guest_index.ingest(cluster_id, t, vmid, cfg)
+                # the search index takes the same read (MAC, notes, configured IPs); the
+                # state the list shows is kept with it (a guest in another state now is
+                # read again before its disks are handed out)
+                guest_index.ingest(cluster_id, t, vmid, cfg, r.get('status'))
                 clean = _strip_volatile(cfg, _VM_VOLATILE_KEYS)
                 out.append(('vm_config', f"{t}/{vmid}", clean))
                 if _guest_firewall_on(cfg):

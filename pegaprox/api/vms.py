@@ -2,7 +2,6 @@
 """VM operations, snapshots, backups, replication & console routes - split from monolith dec 2025, NS/MK"""
 
 import os
-import sys
 import json
 import time
 import logging
@@ -10,6 +9,7 @@ from pegaprox.utils.sanitization import sanitize_log_message as _sl  # CWE-117 t
 from pegaprox.utils.ssh_security import apply_host_key_policy, persist_host_keys, secure_ssh_client  # TOFU SSH host-key verification
 import threading
 import uuid
+import types
 import hashlib
 import re
 import shlex
@@ -26,7 +26,7 @@ from pegaprox.core.db import get_db
 from pegaprox.utils.auth import (require_auth, load_users, validate_session, build_authz_user,
                                  resolve_authz_user)
 from pegaprox.utils.audit import log_audit
-from pegaprox.utils.rbac import user_can_access_vm, get_user_permissions, get_user_clusters
+from pegaprox.utils.rbac import user_can_access_vm, get_user_permissions, get_user_clusters, has_permission
 
 
 def _require_vm_access(cluster_id, vmid, perm, vm_type=None):
@@ -42,12 +42,61 @@ def _require_vm_access(cluster_id, vmid, perm, vm_type=None):
     return _xapi_refusal(cluster_id, user, perm)
 
 
+def _held_copy_refusal(cluster_id, vmid, what):
+    """409 when guest vmid of cluster_id is the copy a Site Recovery failover left at the
+    source (or the plans cannot be read to tell), else None. MK Dec 2026 (#806) - a start is
+    not the only way it comes back: a rollback restores the snapshot's config (onboot, the
+    NICs without link_down) and resumes a snapshot with RAM, a config edit or a link toggle
+    takes the fence off its NICs, and the next node boot or the loop's next look is late."""
+    from pegaprox.background.sr_fence import start_refusals
+    refused = start_refusals(cluster_id, [vmid], confirmed=True).get(int(vmid))
+    if not refused:
+        return None
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    mgr = cluster_managers.get(cluster_id)
+    log_audit(usr, 'site_recovery.held_copy_refused', f"{what} of {vmid}: {refused[1]}",
+              cluster=getattr(getattr(mgr, 'config', None), 'name', cluster_id))
+    return jsonify({'error': f"{what} refused. {refused[1]}", 'code': refused[0]}), 409
+
+
+def _undoes_the_fence(cfg):
+    """The keys of a config change that take the fence off a held copy: onboot on, a NIC
+    line without link_down, or a revert of either."""
+    bad = []
+    for k, v in (cfg or {}).items():
+        k = str(k)
+        if k == 'onboot' and str(v).strip() not in ('0', '', 'False', 'false'):
+            bad.append(k)
+        elif re.fullmatch(r'net[0-9]+', k) and 'link_down=1' not in str(v).replace(' ', ''):
+            bad.append(k)
+        elif k == 'revert' and any(p.strip() == 'onboot' or re.fullmatch(r'net[0-9]+', p.strip())
+                                   for p in str(v).split(',')):
+            bad.append(k)
+    return bad
+
+
 def _xapi_refusal(cluster_id, user, perm):
     """403 when an XCP-ng pool also wants an xapi.vm.* permission the caller lacks (#1110)"""
     missing = xapi_permission_missing(cluster_id, user, perm)
     if missing:
         return jsonify({'error': f'Permission denied: {missing}'}), 403
     return None
+
+
+def _role_or_grant(user, cluster_id, vmid, role_perm, vm_perm, vm_type=None):
+    """The 403 of a route whose role permission is another name than the one a grant on the
+    guest carries (backup now, restore, backup delete: backup.* of the role, vm.backup of the
+    guest), else None. MK Dec 2026 - the role keeps what it was asked before; an ACL row or a
+    pool grant carrying vm_perm on this guest is enough without it, as on the routes whose
+    two names are one. The per-VM check after it still decides the guest."""
+    from pegaprox.utils.rbac import vm_grant_carries, denied_outright
+    if has_permission(user, role_perm):
+        return None
+    # an account denied the role permission stays denied, whatever grant names the guest
+    if not denied_outright(user, role_perm) and vm_grant_carries(user, cluster_id, vmid, vm_perm, vm_type):
+        return None
+    return jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION',
+                    'required': role_perm}), 403
 from pegaprox.utils.realtime import broadcast_sse, broadcast_action, push_immediate_update, hold_websocket
 from pegaprox.core.config import save_config
 from pegaprox.api.helpers import get_connected_manager, check_cluster_access, register_task_user, safe_error, parse_pve_error, scope_vm_rows, require_unconfined, caller_is_scoped
@@ -64,10 +113,9 @@ from pegaprox.core import ha, ha_transport
 from pegaprox.core import transfer_net, preflight, migration_tunnel
 from pegaprox.core.transfer_net import transfer_ssh_address
 from pegaprox.background import guest_index
-from pegaprox.utils.ssh import get_paramiko, ssh_password_for, ssh_password_to, ssh_blocked_for, bare_host, node_login
+from pegaprox.utils.ssh import get_paramiko, ssh_password_for, ssh_password_to, ssh_blocked_for, bare_host, node_login, node_ssh_port
 from pegaprox.utils.sanitization import sanitize_int, validate_snapshot_name, redact_url, url_without_login
 from urllib.parse import urlencode, quote as url_quote
-import signal
 import requests.exceptions
 from pegaprox.api.realtime import sock
 
@@ -81,13 +129,8 @@ bp = Blueprint('vms', __name__)
 # inspection middleboxes (TLS DPI, Falcon-style EDR scoring) to finish their work.
 VNC_PVE_CONNECT_TIMEOUT = int(os.environ.get('PEGAPROX_VNC_CONNECT_TIMEOUT', '15'))
 
-# #740 (Frisch12) — under gevent's monkey-patch, asyncio.to_thread never delivers, so the console's
-# offloaded PVE socket calls burn VNC_PVE_CONNECT_TIMEOUT instead of connecting. Route to_thread
-# through gevent once, process-wide; no-op when gevent isn't patched in (e.g. under pytest).
-from pegaprox.utils.concurrent import install_gevent_to_thread, gevent_listen_socket
-from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.utils.ssh import read_capped as _read_capped, login_uid
 from pegaprox.utils.vnc_polling import clear_tls_errors_before_io, write_with_deadline
-install_gevent_to_thread()
 
 
 # NS 2026-05-06: cluster-add / -join nehmen frei eingegebene node-targets
@@ -367,12 +410,15 @@ def get_cluster_vms_list(cluster_id):
     # which for a pool-/ACL-scoped user passes on the #555/#248 fallback. It must then still filter
     # per-VM like the sibling /resources (clusters.py) does, or a pool-scoped user gets the WHOLE
     # cluster inventory (incl. unpooled + ACL-restricted VMs). Admins short-circuit True.
-    from pegaprox.utils.rbac import user_can_access_vm as _ucav
+    # MK Dec 2026 - the answer for every guest built once (user_vm_access): asked guest by guest
+    # it was four or five SQL statements each, 2-11 s of blocked hub per call at 10k guests
+    from pegaprox.utils.rbac import user_vm_access as _uva
     from pegaprox.utils.auth import build_authz_user as _bau
     _authz_u = _bau(request.session.get('user', ''), request.session)
+    _may_view = _uva(_authz_u, cluster_id, 'vm.view')
     def _visible(_vmid, _vtype):
         try:
-            return bool(_vmid) and _ucav(_authz_u, cluster_id, int(_vmid), 'vm.view', _vtype)
+            return bool(_vmid) and _may_view(int(_vmid), _vtype)
         except Exception:
             return False
 
@@ -1784,10 +1830,10 @@ def get_vm_backups(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/backups/create', methods=['POST'])
-@require_auth(perms=['backup.create'])
+@require_auth()
 def create_vm_backup(cluster_id, node, vm_type, vmid):
     """Create a backup of a VM
-    
+
     NS: Uses vzdump to create a backup
     """
     ok, err = check_cluster_access(cluster_id)
@@ -1796,9 +1842,15 @@ def create_vm_backup(cluster_id, node, vm_type, vmid):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
-    
+
     # MK: Check pool permission for vm.backup
     user = build_authz_user(request.session.get('user', ''), request.session)
+    # MK Dec 2026 - the role needs backup.create on top, as before. An ACL row or a pool grant
+    # carrying vm.backup on this guest is enough without it: it was asked after the role
+    # permission only, and never for an account whose role has none
+    denied = _role_or_grant(user, cluster_id, vmid, 'backup.create', 'vm.backup', vm_type)
+    if denied:
+        return denied
     if not user_can_access_vm(user, cluster_id, vmid, 'vm.backup', vm_type):
         return jsonify({'error': 'Permission denied: vm.backup'}), 403
     
@@ -1841,7 +1893,7 @@ def create_vm_backup(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/backups/restore', methods=['POST'])
-@require_auth(perms=['backup.restore'])
+@require_auth()
 def restore_vm_backup(cluster_id, node, vm_type, vmid):
     """Restore a VM from backup
     
@@ -1865,17 +1917,41 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
     
     # MK: Check pool permission for vm.backup
     user = build_authz_user(request.session.get('user', ''), request.session)
+    data = request.json or {}
+    target_vmid = data.get('target_vmid', vmid)  # default: restore to same vmid
+    # MK Dec 2026 - backup.restore of the role as before, or a grant carrying vm.backup on this
+    # guest for a restore over the guest itself. Into another VMID it is a new guest, which no
+    # grant on this one reaches: that keeps asking the role
+    if str(target_vmid) == str(vmid):
+        denied = _role_or_grant(user, cluster_id, vmid, 'backup.restore', 'vm.backup', vm_type)
+    elif not has_permission(user, 'backup.restore'):
+        denied = jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION',
+                          'required': 'backup.restore'}), 403
+    else:
+        denied = None
+    if denied:
+        return denied
     if not user_can_access_vm(user, cluster_id, vmid, 'vm.backup', vm_type):
         return jsonify({'error': 'Permission denied: vm.backup'}), 403
-    
-    data = request.json or {}
+
     volid = data.get('volid')
-    target_vmid = data.get('target_vmid', vmid)  # default: restore to same vmid
     target_storage = data.get('storage', '')
     start_after = data.get('start', False)
     
     if not volid:
         return jsonify({'error': 'Backup volume ID required'}), 400
+
+    # MK Dec 2026 (#806) - a restore over the copy a failover left at the source brings back
+    # a guest that runs elsewhere now, and with start it is a start of it
+    try:
+        _restore_vmid = int(target_vmid)
+    except (TypeError, ValueError):
+        _restore_vmid = None
+    if _restore_vmid is not None:
+        from pegaprox.background.sr_fence import start_refusals
+        _held = start_refusals(cluster_id, [_restore_vmid], confirmed=True).get(_restore_vmid)
+        if _held:
+            return jsonify({'error': _held[1], 'code': _held[0]}), 409
 
     # NS Aug 2026 (audit re-verify) — authorize the SOURCE backup, not only the URL vmid; else a user
     # scoped to their own VM could restore ANOTHER VM's backup image into it (force=1 when
@@ -1883,12 +1959,9 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
     _authz_user = build_authz_user(request.session.get('user', ''), request.session)
     from pegaprox.utils.rbac import acts_as_admin
     if not acts_as_admin(_authz_user):
-        import re as _re
-        _sm = _re.search(r'/(?:vm|ct)/(\d+)/', volid) or _re.search(r'vzdump-(?:qemu|lxc|openvz)-(\d+)-', volid)
-        _src_vmid = int(_sm.group(1)) if _sm else None
-        _src_is_lxc = '/ct/' in volid or 'vzdump-lxc' in volid or 'vzdump-openvz' in volid or volid.endswith('.lxc.tar')
-        if _src_vmid is None or not user_can_access_vm(_authz_user, cluster_id, _src_vmid,
-                                                       'vm.backup', 'lxc' if _src_is_lxc else 'qemu'):
+        from pegaprox.api.helpers import backup_volid_guest
+        _src = backup_volid_guest(volid)
+        if _src is None or not user_can_access_vm(_authz_user, cluster_id, _src[0], 'vm.backup', _src[1]):
             return jsonify({'error': 'Permission denied for source backup'}), 403
         # another VMID makes this a new guest, which keeps to what the PBS twin asks of one
         # (restore_backup, mode 'new'): the tenant's VMID range, and for a confined caller a
@@ -1914,6 +1987,13 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
         hold={'cluster_id': cluster_id, 'vmid': target_vmid, 'grow': str(target_vmid) == str(vmid)})
     if _qerr:
         return _qerr
+
+    # MK Dec 2026 - no restore onto an OCFS2 datastore at its fill limit; without a storage
+    # Proxmox VE picks one, which may be such a datastore
+    from pegaprox.core import ocfs2_fill
+    _fill = ocfs2_fill.restore_refusal(manager, cluster_id, target_storage)
+    if _fill:
+        return jsonify({'error': _fill, 'code': ocfs2_fill.LOCK_CODE}), 409
 
     try:
         host, port = manager.host, manager.api_port
@@ -2312,7 +2392,7 @@ def restore_backup_file(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/backups/<path:volid>', methods=['DELETE'])
-@require_auth(perms=['backup.delete'])
+@require_auth()
 def delete_vm_backup(cluster_id, node, vm_type, vmid, volid):
     """Delete a specific backup
 
@@ -2323,6 +2403,10 @@ def delete_vm_backup(cluster_id, node, vm_type, vmid, volid):
         return err
     # LW Feb 2026 - check VM-level backup permission
     user = build_authz_user(request.session.get('user', ''), request.session)
+    # backup.delete of the role, or a grant carrying vm.backup on the guest (_role_or_grant)
+    denied = _role_or_grant(user, cluster_id, vmid, 'backup.delete', 'vm.backup', vm_type)
+    if denied:
+        return denied
     if not user_can_access_vm(user, cluster_id, vmid, 'vm.backup', vm_type):
         return jsonify({'error': 'Permission denied: vm.backup'}), 403
     # sec (private disclosure Sep 2026 — audit): authorize the SOURCE backup, not only the URL vmid —
@@ -2331,12 +2415,9 @@ def delete_vm_backup(cluster_id, node, vm_type, vmid, volid):
     _authz_user = build_authz_user(request.session.get('user', ''), request.session)
     from pegaprox.utils.rbac import acts_as_admin
     if not acts_as_admin(_authz_user):
-        import re as _re
-        _sm = _re.search(r'/(?:vm|ct)/(\d+)/', volid) or _re.search(r'vzdump-(?:qemu|lxc|openvz)-(\d+)-', volid)
-        _src_vmid = int(_sm.group(1)) if _sm else None
-        _src_is_lxc = '/ct/' in volid or 'vzdump-lxc' in volid or 'vzdump-openvz' in volid or volid.endswith('.lxc.tar')
-        if _src_vmid is None or not user_can_access_vm(_authz_user, cluster_id, _src_vmid,
-                                                       'vm.backup', 'lxc' if _src_is_lxc else 'qemu'):
+        from pegaprox.api.helpers import backup_volid_guest
+        _src = backup_volid_guest(volid)
+        if _src is None or not user_can_access_vm(_authz_user, cluster_id, _src[0], 'vm.backup', _src[1]):
             return jsonify({'error': 'Permission denied for source backup'}), 403
     manager, error = get_connected_manager(cluster_id)
     if error:
@@ -2527,9 +2608,24 @@ def set_firewall_options(cluster_id):
         host, port = manager.host, manager.api_port
         url = f"https://{host}:{port}/api2/json/cluster/firewall/options"
         data = request.json or {}
-        
+        # MK Nov 2026 - switched on without the o2net rule of an OCFS2 domain, the firewall
+        # cuts TCP 7777 and every node of the domain fences itself a few minutes later.
+        # The body goes out form-encoded: a list (or a list of pairs as the whole body)
+        # becomes one field per entry, so only a plain value can be checked here
+        if not isinstance(data, dict):
+            return jsonify({'error': 'The request body must be a JSON object'}), 400
+        enable = data.get('enable')
+        if isinstance(enable, (list, tuple, dict)):
+            return jsonify({'error': 'enable: 0 or 1'}), 400
+        # PVE reads any whole number above 0 as on; only a value that is plainly off skips the check
+        if enable is not None and str(enable).strip().lower() not in ('', '0', 'false', 'no', 'off'):
+            from pegaprox.core import ocfs2_flows
+            why = ocfs2_flows.firewall_refusal(cluster_id)
+            if why:
+                return jsonify({'error': why, 'code': 'OCFS2_FIREWALL_RULE_MISSING'}), 409
+
         r = manager._create_session().put(url, data=data, timeout=10)
-        
+
         if r.status_code == 200:
             usr = getattr(request, 'session', {}).get('user', 'system')
             log_audit(usr, 'firewall.options_changed', f"Firewall options updated", cluster=manager.config.name)
@@ -3521,14 +3617,28 @@ def set_maintenance_mode(cluster_id, node_name):
         migrate_templates, relax_anti_affinity = evacuation_options(mgr, data)
         if skip_evacuation:
             migrate_templates = relax_anti_affinity = False
-        # MK Aug 2026 (#629): thread the cluster's local-disk-balance flag through so a
-        # maintenance evacuation migrates local-disk VMs with --with-local-disks too,
-        # like the balancer/anti-affinity path does (same config flag). Off by default,
-        # so behaviour is unchanged unless "Balance VMs with Local Disks" is enabled.
-        task = mgr.enter_maintenance_mode(node_name, skip_evacuation=skip_evacuation,
-                                          allow_local_disks=getattr(mgr.config, 'balance_local_disks', False),
-                                          **_maintenance_extras(mgr, migrate_templates=migrate_templates,
-                                                                relax_anti_affinity=relax_anti_affinity, who=usr))
+        # MK Dec 2026 - a node of an OCFS2 domain goes only while the domain can spare it; a
+        # domain below three nodes takes the node name typed as the admin's word. The domain
+        # stays held for the node from the gate until the manager has it in maintenance, so a
+        # request for another node of it meanwhile is refused as a second one
+        from pegaprox.core import ocfs2_maint
+        with ocfs2_maint.entering(mgr, node_name) as refused:
+            if not refused and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
+                small = ocfs2_maint.typed_text(data.get('accept_small_domain'))
+                refused = ocfs2_maint.maintenance_refusal(
+                    mgr, node_name, accepted=('ocfs2_domain_small',) if small == node_name else ())
+            if refused:
+                return jsonify({'error': refused['message'], 'code': 'OCFS2_MAINTENANCE_REFUSED',
+                                'reason': refused['code'], 'typed': refused.get('typed')}), 409
+            # MK Aug 2026 (#629): thread the cluster's local-disk-balance flag through so a
+            # maintenance evacuation migrates local-disk VMs with --with-local-disks too,
+            # like the balancer/anti-affinity path does (same config flag). Off by default,
+            # so behaviour is unchanged unless "Balance VMs with Local Disks" is enabled.
+            task = mgr.enter_maintenance_mode(node_name, skip_evacuation=skip_evacuation,
+                                              allow_local_disks=getattr(mgr.config, 'balance_local_disks', False),
+                                              **_maintenance_extras(mgr, migrate_templates=migrate_templates,
+                                                                    relax_anti_affinity=relax_anti_affinity,
+                                                                    who=usr))
 
         if skip_evacuation:
             log_audit(usr, 'node.maintenance_entered', f"Node {node_name} entered maintenance mode (skip_evacuation=True)", cluster=mgr.config.name)
@@ -3545,13 +3655,7 @@ def set_maintenance_mode(cluster_id, node_name):
             'task': task.to_dict()
         })
     else:
-        success = mgr.exit_maintenance_mode(node_name, **_maintenance_extras(mgr, who=usr))
-        if success:
-            log_audit(usr, 'node.maintenance_exited', f"Node {node_name} exited maintenance mode", cluster=mgr.config.name)
-            broadcast_action('maintenance_exit', 'node', node_name, {}, cluster_id, usr)
-            return jsonify({'message': f'Exited maintenance mode for {node_name}'})
-        else:
-            return jsonify({'error': f'Node {node_name} is not in maintenance mode'}), 400
+        return _maintenance_exit(mgr, cluster_id, node_name, usr)
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node_name>/maintenance', methods=['GET'])
 @require_auth(perms=['node.view'])
@@ -3593,14 +3697,31 @@ def exit_maintenance_mode_api(cluster_id, node_name):
     
     mgr = cluster_managers[cluster_id]
     usr = getattr(request, 'session', {}).get('user', 'system')
-    success = mgr.exit_maintenance_mode(node_name, **_maintenance_extras(mgr, who=usr))
+    return _maintenance_exit(mgr, cluster_id, node_name, usr)
 
+
+def _maintenance_exit(mgr, cluster_id, node_name, usr):
+    """The answer of a maintenance exit. MK Dec 2026 - a node of an OCFS2 domain mounts its
+    datastores again first: the exit starts that job and answers 202, the job takes the node out
+    once it is through; 409 when it could not start or OCFS2 changes are off and a datastore is
+    not mounted."""
+    in_maint = node_name in (getattr(mgr, 'nodes_in_maintenance', None) or {})
+    success = mgr.exit_maintenance_mode(node_name, **_maintenance_extras(mgr, who=usr))
     if success:
         log_audit(usr, 'node.maintenance_exited', f"Node {node_name} exited maintenance mode", cluster=mgr.config.name)
         broadcast_action('maintenance_exit', 'node', node_name, {}, cluster_id, usr)
         return jsonify({'message': f'Exited maintenance mode for {node_name}'})
-    else:
-        return jsonify({'error': f'Node {node_name} is not in maintenance mode'}), 400
+    held = (getattr(mgr, '_maint_exit_held', None) or {}).get(node_name) if in_maint else None
+    if held:
+        from pegaprox.core import ocfs2_maint
+        job = ocfs2_maint.rejoin_job_of(mgr, node_name)
+        if job:
+            log_audit(usr, 'node.maintenance_exit_started', f"Node {node_name} leaves maintenance through the OCFS2 "
+                      f"rejoin job {job}", cluster=mgr.config.name)
+            return jsonify({'message': f'{node_name} mounts its OCFS2 datastores again first and then leaves '
+                                       f'maintenance', 'job_id': job, 'code': 'OCFS2_REJOIN_STARTED'}), 202
+        return jsonify({'error': held, 'code': 'OCFS2_REJOIN_FAILED'}), 409
+    return jsonify({'error': f'Node {node_name} is not in maintenance mode'}), 400
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node_name>/maintenance/acknowledge', methods=['POST'])
@@ -4115,6 +4236,13 @@ def remove_node_from_cluster(cluster_id, node_name):
     if not data.get('confirm'):
         return jsonify({'success': False, 'error': 'Confirmation required'}), 400
 
+    # MK Dec 2026 - a node of an OCFS2 domain leaves the domain first: taken out of the
+    # Proxmox VE cluster alone, every member's o2cb still counts it and its slot stays taken
+    from pegaprox.core import ocfs2_members
+    _member = ocfs2_members.membership_refusal(cluster_id, node_name)
+    if _member:
+        return jsonify({'success': False, 'error': _member[1], 'code': 'OCFS2_DOMAIN_MEMBER'}), _member[0]
+
     # #941 - pvecm delnode goes over SSH, and with SSH switched off the stored key used
     # to log in here all the same
     _blocked = ssh_blocked_for(mgr)
@@ -4447,6 +4575,13 @@ def node_action_api(cluster_id, node_name, action):
     maintenance_task = mgr.nodes_in_maintenance[node_name]
     if maintenance_task.status not in ['completed', 'completed_with_errors']:
         return jsonify({'error': 'Evacuation still in progress'}), 400
+
+    # MK Dec 2026 - the same gate as before a rolling update's reboot: the OCFS2 domain can spare
+    # the node, its next kernel runs OCFS2, a mount still there is left on the way
+    from pegaprox.core import ocfs2_maint
+    held = ocfs2_maint.reboot_refusal(mgr, node_name)
+    if held:
+        return jsonify({'error': held['message'], 'code': 'OCFS2_REBOOT_HELD', 'reason': held['code']}), 409
     
     user = getattr(request, 'session', {}).get('user', 'system')
     
@@ -4462,9 +4597,9 @@ def node_action_api(cluster_id, node_name, action):
             return jsonify({'error': 'SSH connection failed.'}), 500
         
         try:
-            # Check if we're already root (common on Proxmox)
-            stdin, stdout, stderr = ssh.exec_command('id -u')
-            uid = _read_capped(stdout).strip()
+            # Check if we're already root (common on Proxmox), past a banner of ~/.bashrc
+            stdin, stdout, stderr = ssh.exec_command('id -u', timeout=15)
+            uid = login_uid(_read_capped(stdout))
             is_root = (uid == '0')
             
             # Always use PTY for reliable execution. The channel of a transport is no
@@ -4666,6 +4801,8 @@ def vm_action_api(cluster_id, node, vm_type, vmid, action):
     """Perform action on VM (start, stop, shutdown, reboot, reset, suspend, resume)
     
     NS: Updated Dec 2025 - Now checks VM-specific ACLs
+    A stop aborts a shutdown of the guest that still runs first (Proxmox VE 8.2 and newer;
+    not for an HA resource, whose stop goes through PVE's HA stack).
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -4711,13 +4848,31 @@ def vm_action_api(cluster_id, node, vm_type, vmid, action):
     
     # Check for force parameter (for force stop) - handle empty body gracefully
     force = False
+    sr_confirm = False
     try:
         if request.is_json and request.data:
             data = request.get_json(silent=True) or {}
             force = data.get('force', False)
+            sr_confirm = data.get('sr_confirm') is True
             logging.info(f"[VM-ACTION] Force parameter: {_sl(force)}, raw data: {request.data}")
     except Exception as e:
         logging.warning(f"[VM-ACTION] Error parsing body: {e}")
+
+    # MK Dec 2026 (#806) - the copy a failover left at the source is not started from here
+    # while the guest runs on the target; a detached copy or a replica only when confirmed
+    if action in ('start', 'resume'):
+        from pegaprox.background.sr_fence import start_refusals
+        refused = start_refusals(cluster_id, [vmid], confirmed=sr_confirm).get(int(vmid))
+        if refused:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'vm.start_refused', f"{vm_type.upper()} {vmid} on {node}: {refused[1]}",
+                      cluster=getattr(getattr(manager, 'config', None), 'name', cluster_id))
+            return jsonify({'error': refused[1], 'code': refused[0]}), 409
+        if sr_confirm:
+            usr = getattr(request, 'session', {}).get('user', 'system')
+            log_audit(usr, 'vm.start_confirmed', f"{vm_type.upper()} {vmid} on {node}: started though site "
+                      f"recovery marks it as a replica or a detached copy",
+                      cluster=getattr(getattr(manager, 'config', None), 'name', cluster_id))
     
     logging.info(f"[VM-ACTION] Executing {action} with force={force}")
     manager = cluster_managers[cluster_id]
@@ -4730,9 +4885,19 @@ def vm_action_api(cluster_id, node, vm_type, vmid, action):
     if result['success']:
         # Audit log
         usr = getattr(request, 'session', {}).get('user', 'system')
-        action_map = {'start': 'vm.started', 'stop': 'vm.stopped', 'shutdown': 'vm.stopped',
-                      'reboot': 'vm.restarted', 'reset': 'vm.restarted', 'suspend': 'vm.suspended', 'resume': 'vm.resumed'}
-        log_audit(usr, action_map.get(action, f'vm.{action}'), f"{vm_type.upper()} {vmid} on {node} - {action}" + (" (force)" if force else ""), cluster=manager.config.name)
+        upid = result.get('data')
+        if action == 'start':
+            # MK Dec 2026 - Proxmox VE answers with the task, whether the guest comes up stands in
+            # it (the VM start guard of the OCFS2 datastores refuses there, after its wait). Said
+            # as asked for here; a start that fails is audited once its task ended (start_tasks)
+            log_audit(usr, 'vm.start_requested', f"{vm_type.upper()} {vmid} on {node} - start requested",
+                      cluster=manager.config.name)
+            from pegaprox.core import start_tasks
+            start_tasks.follow(manager, cluster_id, node, vmid, vm_type, upid, usr)
+        else:
+            action_map = {'stop': 'vm.stopped', 'shutdown': 'vm.stopped', 'reboot': 'vm.restarted',
+                          'reset': 'vm.restarted', 'suspend': 'vm.suspended', 'resume': 'vm.resumed'}
+            log_audit(usr, action_map.get(action, f'vm.{action}'), f"{vm_type.upper()} {vmid} on {node} - {action}" + (" (force)" if force else ""), cluster=manager.config.name)
 
         # Broadcast action to all clients for real-time updates
         broadcast_action(action, vm_type, str(vmid), {'node': node, 'force': force}, cluster_id, usr)
@@ -4741,7 +4906,6 @@ def vm_action_api(cluster_id, node, vm_type, vmid, action):
         push_immediate_update(cluster_id, delay=0.5)
 
         # NS: Register which PegaProx user initiated this task
-        upid = result.get('data')
         if upid:
             register_task_user(upid, usr, cluster_id)
 
@@ -4913,6 +5077,14 @@ def node_guests_action_api(cluster_id, node_name, action):
         elif wanted is not None:
             skipped.append({'vmid': vmid, 'reason': why})
 
+    if action == 'startall' and act:
+        # MK Dec 2026 (#806) - never the copies a failover left at the source, nor a detached
+        # copy or a replica: those are started one by one, confirmed
+        from pegaprox.background.sr_fence import start_refusals
+        for vmid, (code, why) in start_refusals(cluster_id, act).items():
+            act.remove(vmid)
+            skipped.append({'vmid': vmid, 'reason': why, 'code': code})
+
     if action == 'migrateall' and act:
         # an enforced affinity rule holds a guest back, as in bulk_migrate_api
         for vmid, rule in _affinity_held(cluster_id, act, target).items():
@@ -4933,11 +5105,18 @@ def node_guests_action_api(cluster_id, node_name, action):
 
     usr = request.session.get('user', 'system')
     ids = ', '.join(str(v) for v in act[:50]) + (' ...' if len(act) > 50 else '')
-    log_audit(usr, audit_action, f"Node {node_name}: {verb} {len(act)} guest(s)"
-              + (f" to {target}" if target else '') + f" ({ids})", cluster=mgr.config.name)
+    # a start is asked for here: Proxmox VE starts each guest in a task of its own, and a guest
+    # that does not come up is said once the node's task ended (start_tasks)
+    said = f"Node {node_name}: start requested for {len(act)} guest(s)" if action == 'startall' else \
+        f"Node {node_name}: {verb} {len(act)} guest(s)" + (f" to {target}" if target else '')
+    log_audit(usr, audit_action, f"{said} ({ids})", cluster=mgr.config.name)
     task = result.get('task')
     if task:
         register_task_user(task, usr, cluster_id)
+    if action == 'startall':
+        from pegaprox.core import start_tasks
+        start_tasks.follow_node(mgr, cluster_id, node_name, task, usr,
+                                {v: allowed[v].get('type') for v in act})
     broadcast_action(action, 'node', node_name, {'vms': act, 'target': target}, cluster_id, usr)
     push_immediate_update(cluster_id, delay=1.0)
     return jsonify({'success': True, 'task': task, 'vms': act, 'skipped': skipped})
@@ -4969,13 +5148,9 @@ def get_next_vmid_api(cluster_id):
         _u = load_users().get(request.session.get('user', ''), {})
         _start, _end = tenant_vmid_range(_u.get('tenant_id') or DEFAULT_TENANT_ID)
         if _start:
-            _taken = set()
-            for _vm in (mgr.get_vm_resources() or []):
-                try:
-                    _taken.add(int(_vm.get('vmid')))
-                except (TypeError, ValueError):
-                    continue
-            _free = next((v for v in range(_start, _end + 1) if v not in _taken), None)
+            # the ESXi migration picks its automatic VMID with the same helper (#1339)
+            from pegaprox.core.target_vmid import free_ids
+            _free = next(free_ids(mgr.get_vm_resources() or [], _start, _end), None)
             if _free is not None:
                 return jsonify({'vmid': _free, 'range': [_start, _end]})
             return jsonify({'vmid': result['vmid'], 'range': [_start, _end],
@@ -5010,21 +5185,28 @@ def _node_cores(manager, node):
 
 def _imported_size_gb(manager, node, value):
     """GB of the image a new disk is filled from (import-from=STORAGE:VOLUME), as its
-    storage lists it; None when it cannot be told (a path, no answer)"""
-    from urllib.parse import quote
+    storage lists it; None when it cannot be told (a path, no answer). The OCFS2 fill check
+    reads it the same way"""
+    from pegaprox.core.manager import import_image_bytes
     from pegaprox.utils.rbac import property_string, GIB
     _, opts = property_string(value, 'file')
-    src = opts.get('import-from') or ''
-    if ':' not in src or src.startswith('/'):
-        return None
-    try:
-        r = manager._api_get(f"https://{manager.host}:{manager.api_port}/api2/json/nodes/{node}/storage/"
-                             f"{quote(src.split(':', 1)[0], safe='')}/content/{quote(src, safe='')}", timeout=15)
-        data = r.json().get('data') if r.status_code == 200 else None
-        size = float(data.get('size') or 0) if isinstance(data, dict) else 0.0
-    except Exception:
-        return None
-    return size / GIB if size > 0 else None
+    size = import_image_bytes(manager, node, opts.get('import-from') or '')
+    return size / GIB if size else None
+
+
+def _new_volumes_gb(manager, node, values):
+    """GB the new volumes of these config or create values allocate, as the tenant quota
+    counts them: a disk filled from an image at the size its storage lists for the image,
+    more than any quota (QUOTA_UNKNOWN) when that cannot be read. The config change and the
+    create count with this one. MK Dec 2026"""
+    from pegaprox.utils.rbac import drive_new_gb, QUOTA_UNKNOWN
+    total = 0.0
+    for k, v in values.items():
+        gb = drive_new_gb(k, v)
+        if gb >= QUOTA_UNKNOWN:
+            gb = _imported_size_gb(manager, node, v) or QUOTA_UNKNOWN
+        total += gb
+    return total
 
 
 def _config_growth(manager, node, vm_type, vmid, updates):
@@ -5037,13 +5219,8 @@ def _config_growth(manager, node, vm_type, vmid, updates):
     (import-from: the image's size, more than any quota when that is unknown), and a
     container whose core limit is deleted, which then runs on every core of its node. The
     current values are the guest's own config (its raw keys), not the defaults."""
-    from pegaprox.utils.rbac import drive_new_gb, memory_mb, raw_guest_config, QUOTA_UNKNOWN
-    new_gb = 0.0
-    for k, v in updates.items():
-        gb = drive_new_gb(k, v)
-        if gb >= QUOTA_UNKNOWN:
-            gb = _imported_size_gb(manager, node, v) or QUOTA_UNKNOWN
-        new_gb += gb
+    from pegaprox.utils.rbac import memory_mb, raw_guest_config, QUOTA_UNKNOWN
+    new_gb = _new_volumes_gb(manager, node, updates)
     deleted = {p.strip() for p in str(updates.get('delete') or '').split(',') if p.strip()}
     cpu = {'cores', 'sockets'} & (set(updates) | deleted)
     mem = 'memory' in updates or 'memory' in deleted
@@ -5145,7 +5322,7 @@ def _resize_growth(manager, node, vm_type, vmid, disk, size):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/clone', methods=['POST'])
-@require_auth(perms=['vm.clone'])
+@require_auth()   # vm.clone is the per-VM check's, see create_snapshot_api
 def clone_vm_api(cluster_id, node, vm_type, vmid):
     """Clone a VM or container"""
     # tenant check
@@ -5164,6 +5341,18 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
 
     manager = cluster_managers[cluster_id]
     data = request.json or {}
+    method = data.get('method', 'copy')
+    if method not in ('copy', 'reflink'):
+        return jsonify({'error': "method: 'copy' or 'reflink'"}), 400
+    if method == 'reflink':
+        # MK Dec 2026 - a fast clone runs a step as root on a node of the OCFS2 domain: never for
+        # a caller confined to part of the cluster, never through another site
+        if request.session.get('fed_relay'):
+            return jsonify({'error': 'A fast clone is started at the site that leads the cluster',
+                            'code': 'relayed'}), 403
+        _cerr = require_unconfined(cluster_id, user=user)
+        if _cerr:
+            return _cerr
     # MK Nov 2026 - on Proxmox VE the target node goes into the Cloud-Init config path below:
     # a node name only (XCP-ng takes no target and its host names may hold spaces)
     from pegaprox.utils.sanitization import validate_hostname
@@ -5184,6 +5373,14 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
             _rok, _rmsg = check_tenant_vmid(user.get('tenant_id') or DEFAULT_TENANT_ID, newid)
             if not _rok:
                 return jsonify({'error': _rmsg}), 403
+        elif getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
+            # MK Dec 2026 - without newid the clone took Proxmox VE's next ID below, wherever the
+            # tenant's range was: one with a range gets the lowest free ID of it, as a create does.
+            # XCP-ng picks its own ID whatever we pass, so the quota hold keeps its next ID there
+            newid, _nopick = _range_vmid_for(manager, cluster_id, user.get('tenant_id') or DEFAULT_TENANT_ID,
+                                             'newid', hold=True)
+            if _nopick:
+                return _nopick
         _nerr = _authz_restore_node(cluster_id, data.get('target_node') or node, user)
         if _nerr:
             return _nerr
@@ -5205,6 +5402,25 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
             quota_hold_alive(vmids=[newid])
         else:
             return jsonify({'error': 'Could not get next VMID'}), 500
+
+    if method == 'reflink':
+        from pegaprox.core import ocfs2_clone
+        from pegaprox.utils.audit import get_client_ip
+        if not str(newid).isdigit() or not 1 <= int(newid) <= 999999999:
+            return jsonify({'error': 'newid: a VM id'}), 400
+        # the Cloud-Init keys go into the create of the new VM, not onto it afterwards
+        try:
+            job = ocfs2_clone.start(cluster_id, manager, node, vmid, int(newid), name=data.get('name'),
+                                    description=data.get('description'), target_node=data.get('target_node'),
+                                    target_storage=data.get('target_storage'),
+                                    ci={k: data[k] for k in ocfs2_clone.CI_KEYS if data.get(k)},
+                                    user=request.session.get('user', ''), ip=get_client_ip())
+        except ocfs2_clone.CloneRefused as e:
+            return jsonify({'error': e.message, 'code': e.code}), e.status
+        # vm.cloned is written by the job once the clone exists: a job that fails made none
+        push_immediate_update(cluster_id, delay=0.5)
+        return jsonify({'success': True, 'method': 'reflink', 'newid': int(newid), 'job_id': job['id'],
+                        **({'quota_warning': _qwarn} if _qwarn else {})}), 202
 
     result = manager.clone_vm(
         node=node,
@@ -5265,14 +5481,14 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
         push_immediate_update(cluster_id, delay=0.5)
 
         return jsonify({
-            'message': f'Clone gestartet: {vmid} -> {newid}',
+            'message': f'Clone started: {vmid} -> {newid}',
             'newid': newid,
             'data': result.get('data'),
             **({'quota_warning': _qwarn} if _qwarn else {}),
             **({'cloudinit_warning': _ci_warn} if _ci_warn else {}),
         })
     else:
-        return jsonify({'error': result['error']}), 500
+        return _manager_failed(result)
 
 
 # MK Sep 2026 (#959) - the console answer carries the datacenter keymap so the
@@ -5547,7 +5763,7 @@ def _screenshot_via_rfb(mgr, node, vm_type, vmid, max_width=480, timeout=10):
     try:
         pve_ws = ws_client.create_connection(
             pve_ws_url,
-            sslopt=({} if _verify_tls else {"cert_reqs": _ssl.CERT_NONE}),
+            sslopt=_pve_ws_sslopt(_verify_tls, host, target_host),
             header={"Cookie": f"PVEAuthCookie={pve_ticket}"},
             host=f"{host}:{port}",
             redirect_limit=0,
@@ -5790,7 +6006,7 @@ def vnc_poll(cluster_id, node, vm_type, vmid):
         try:
             pve_ws = ws_client.create_connection(
                 pve_ws_url,
-                sslopt=({} if _verify_tls else {"cert_reqs": _ssl.CERT_NONE}),
+                sslopt=_pve_ws_sslopt(_verify_tls, host, target_host),
                 header=_pve_console_ws_auth(mgr, pve_ticket,
                                             reuse_manager_auth=_reuse_manager_auth),
                 host=f"{host}:{port}",          # the node, also through the tunnel
@@ -5877,7 +6093,7 @@ def get_node_shell_ticket(cluster_id, node):
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     # a root shell on a node: not for a caller who reaches this cluster only through a VM
-    # ACL or a pool grant, the same rule as /api/internal/cluster-creds
+    # ACL or a pool grant, the same rule as the node shell socket
     from pegaprox.api.helpers import require_unconfined
     denied = require_unconfined(cluster_id)
     if denied:
@@ -5920,7 +6136,12 @@ def _get_vm_config_response(cluster_id, node, vm_type, vmid):
         config = result['config']
         if isinstance(config, dict) and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
             # MK Oct 2026 - a config opened here is a fresh entry for the search index
-            guest_index.ingest(cluster_id, vm_type, vmid, config.get('raw'))
+            # MK Dec 2026 (#1404) - with the state status/current gave right after it: an
+            # entry without one is no stopped guest's list for the disks export
+            current = config.get('status')
+            state = current.get('status') if isinstance(current, dict) else None
+            guest_index.ingest(cluster_id, vm_type, vmid, config.get('raw'),
+                               state if isinstance(state, str) and state else None)
         if isinstance(config, dict) and not config.get('tags') and not config.get('tag'):
             raw = config.get('raw') if isinstance(config.get('raw'), dict) else {}
             general = config.get('general') if isinstance(config.get('general'), dict) else {}
@@ -6015,6 +6236,21 @@ _PENDING_MASKED = ('cipassword',)
 # the config keys of the qemu-server and pve-container schemas whose value is a secret:
 # the cloud-init password, and the root password a container is created with
 _SECRET_CONFIG_KEYS = frozenset({'cipassword', 'password'})
+
+
+def _subclusters_said(result):
+    # which new disks the node made on an OCFS2 datastore, and which PVE allocated instead
+    got = (result or {}).get('ocfs2_subclusters')
+    return {'ocfs2_subclusters': got} if got else {}
+
+
+def _manager_failed(result, **more):
+    """The answer to a manager call that did not go through: a full OCFS2 datastore is a 409
+    with its code, as on every other route the fill lock refuses; anything else stays a 500."""
+    from pegaprox.core import ocfs2_fill
+    if result.get('code') == ocfs2_fill.LOCK_CODE:
+        return jsonify({'error': result['error'], 'code': ocfs2_fill.LOCK_CODE, **more}), 409
+    return jsonify({'error': result['error'], **more}), 500
 
 
 def _config_changes_text(updates, shown=5):
@@ -6433,7 +6669,9 @@ def get_vm_guest_file_read_api(cluster_id, node, vm_type, vmid):
 
     try:
         url = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/qemu/{vmid}/agent/file-read"
-        resp = mgr._api_post(url, data=params)
+        # MK Nov 2026 - file-read is a GET on PVE; the POST this sent was answered with
+        # "Method 'POST .../agent/file-read' not implemented" on every call (seen on 9.2)
+        resp = mgr._api_get(url, params=params)
         if resp.status_code == 200:
             data = (resp.json().get('data') or {})
             return jsonify({
@@ -6484,6 +6722,9 @@ def get_vm_metrics_history_api(cluster_id, vmid):
 
     Query params:
     - from, to: unix seconds, a year apart at most; cut to what is stored
+
+    filled lists the timestamps of the points PegaProx filled from the RRD of Proxmox VE
+    after it could not poll the cluster (5-minute averages); absent when there are none.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -6497,9 +6738,13 @@ def get_vm_metrics_history_api(cluster_id, vmid):
         return jsonify({'error': why}), 400
     key = str(vmid)
 
+    # MK Dec 2026 - a guest filled from the RRD carries no mark of its own (the guest columns
+    # have no room for one), the cluster it was filled with does
     def _guest(clusters):
-        return ((clusters.get(cluster_id) or {}).get('vms') or {}).get(key)
-    out = history_series(load_metrics_range(start, end, _guest, cluster_id=cluster_id, parts=('vms',)),
+        cd = clusters.get(cluster_id) or {}
+        g = (cd.get('vms') or {}).get(key)
+        return dict(g, filled=cd['filled']) if isinstance(g, dict) and cd.get('filled') else g
+    out = history_series(load_metrics_range(start, end, _guest, cluster_id=cluster_id, parts=('vms', 'head')),
                          {'cpu': 'cpu', 'memory': 'mem'})
     out.update({'vmid': vmid, 'from': int(start), 'to': int(end)})
     return jsonify(out)
@@ -6544,7 +6789,8 @@ def _rng_value(value):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/config', methods=['PUT'])
-@require_auth(perms=['vm.config'])
+# the per-VM check below asks the role and the guest's grants alike (see create_snapshot_api)
+@require_auth()
 def update_vm_config_api(cluster_id, node, vm_type, vmid):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -6568,6 +6814,14 @@ def update_vm_config_api(cluster_id, node, vm_type, vmid):
     config_updates = request.json or {}
     if not isinstance(config_updates, dict):
         return jsonify({'error': 'Expected an object of config keys'}), 400
+
+    # MK Dec 2026 (#806) - the copy a failover left at the source keeps onboot off and its NICs
+    # down; anything else about it may be edited
+    _unfence = _undoes_the_fence(config_updates)
+    if _unfence:
+        refused = _held_copy_refusal(cluster_id, vmid, f"Changing {', '.join(_unfence)}")
+        if refused:
+            return refused
 
     if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng':
         for key in [k for k in config_updates if re.fullmatch(r'rng[0-9]+', str(k))]:
@@ -6598,6 +6852,9 @@ def update_vm_config_api(cluster_id, node, vm_type, vmid):
             pinned = _pin_out_of_reach(manager, cluster_id, node, vmid, vm_type, user, config_updates)
             if pinned:
                 return pinned
+            foreign = _foreign_volume(manager, cluster_id, node, vmid, vm_type, user, config_updates)
+            if foreign:
+                return foreign
 
     # MK Oct 2026 - more cores, memory or a new volume grow the tenant like a create does
     _grow = (_xcp_config_growth if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng'
@@ -6629,9 +6886,10 @@ def update_vm_config_api(cluster_id, node, vm_type, vmid):
         user = getattr(request, 'session', {}).get('user', 'system')
         changes = _config_changes_text(config_updates)
         log_audit(user, 'vm.config_changed', f"{vm_type.upper()} {vmid} config updated: {changes}", cluster=manager.config.name)
-        return jsonify({'message': result['message'], **({'quota_warning': _qwarn} if _qwarn else {})})
+        return jsonify({'message': result['message'], **({'quota_warning': _qwarn} if _qwarn else {}),
+                        **_subclusters_said(result)})
     else:
-        return jsonify({'error': result['error']}), 500
+        return _manager_failed(result, **_subclusters_said(result))
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/sanitize-boot-order', methods=['POST'])
@@ -7286,15 +7544,123 @@ _QEMU_DRIVE_KEY_RE = re.compile(r'(?:ide|sata|scsi|virtio|unused)[0-9]+|efidisk0
 _LXC_VOLUME_KEY_RE = re.compile(r'rootfs|mp[0-9]+|unused[0-9]+')
 
 
-def _on_host_path(value, volume_key):
-    """Whether a drive or mount point names a path of the host rather than a volume"""
-    for i, part in enumerate(str(value or '').split(',')):
+def _drive_volumes(value):
+    """(key, volume) for every volume a drive or mount point string names. PVE takes a part
+    without '=' as the volume wherever it stands, not only first, file= and volume= are the
+    same key to it, and import-from= is what a new disk gets copied from. MK Nov 2026"""
+    out = []
+    for part in str(value if value is not None else '').split(','):
         key, sep, val = part.partition('=')
         if not sep:
-            key, val = (volume_key if i == 0 else ''), part
-        if key in (volume_key, 'import-from') and val.strip().startswith('/'):
-            return True
-    return False
+            if part.strip():
+                out.append(('volume', part.strip()))
+        elif key.strip().lower() in ('file', 'volume', 'import-from'):
+            out.append((key.strip().lower(), val.strip()))
+    return out
+
+
+def _on_host_path(value):
+    """Whether a drive or mount point names a path of the host rather than a volume"""
+    return any(vol.startswith('/') for _key, vol in _drive_volumes(value))
+
+
+# a new volume (store:size, a bare size for the default storage, store:cloudinit), and the
+# shared content a drive may name: an ISO, or an import image as the source of a new disk
+_NEW_VOLUME_RE = re.compile(r'(?:[^:\s,/]+:)?(?:[0-9]+(?:\.[0-9]+)?|cloudinit)')
+_ISO_VOLUME_RE = re.compile(r'[^:\s,/]+:iso/[^/\s]+')
+_IMPORT_VOLUME_RE = re.compile(r'[^:\s,/]+:import/[^/\s]+')
+_VMID_SEG = r'[1-9][0-9]*'
+
+
+def _volume_owner(volid):
+    """The guest a volume id belongs to, read the way PVE reads it, else None.
+
+    vm-/base-/subvol-<id>-... at the root of a block storage, a linked clone
+    base-99-disk-0/vm-100-disk-1 by the name it ends in, <id>/<file> on a directory storage
+    and its linked clone 99/base-99-disk-0.qcow2/100/<file> by the second number. Anything
+    else (a raw LUN, a name of the admin's choosing, a path with dots) has no owner here.
+    Stricter than the attribution of delete_datastore_content on purpose: that one lets an
+    unattributed volume through, this one refuses it."""
+    m = re.fullmatch(r'[^:\s,/]+:(\S+)', str(volid or ''))
+    if not m:
+        return None
+    parts = m.group(1).split('/')
+    if any(p in ('', '.', '..') for p in parts):
+        return None
+    name = re.compile(r'(?:vm|base|subvol|basevol)-(' + _VMID_SEG + r')-[^/\s]+')
+    if len(parts) == 1:
+        hit = name.fullmatch(parts[0])
+        return int(hit.group(1)) if hit else None
+    if len(parts) == 2:
+        if re.fullmatch(_VMID_SEG, parts[0]):
+            return int(parts[0])
+        if re.fullmatch(r'(?:base|basevol)-[0-9]+-[^/\s]+', parts[0]):
+            hit = name.fullmatch(parts[1])
+            return int(hit.group(1)) if hit else None
+        return None
+    if (len(parts) == 4 and re.fullmatch(_VMID_SEG, parts[0]) and re.fullmatch(_VMID_SEG, parts[2])
+            and parts[1].startswith('base-')):
+        return int(parts[2])
+    return None
+
+
+def _as_cd(key, value):
+    """Whether a QEMU drive is a CD-ROM: the cdrom key, or media=cdrom in its options"""
+    if key == 'cdrom':
+        return True
+    return any(k.strip().lower() == 'media' and v.strip().lower() == 'cdrom'
+               for k, sep, v in (p.partition('=') for p in str(value or '').split(',')) if sep)
+
+
+def _foreign_volume(manager, cluster_id, node, vmid, vm_type, user, updates):
+    """The refusal for a drive or mount point that names a volume of a guest this confined
+    caller cannot configure, else None.
+
+    PegaProx talks to PVE on its own account, which may use every volume of every guest, so
+    PVE's own check (Datastore.Allocate on the storage) never stops a tenant from attaching
+    another tenant's disk to their own guest, or copying it with import-from, and reading or
+    overwriting it from there. Allowed: a new volume, an empty or host CD drive, an ISO, an
+    import image as a copy source, a volume of this guest or of another guest the caller may
+    configure, and a volume the guest has in its config already (a disk an admin shared with
+    it, a raw LUN). Anything else is refused, an owner we cannot read included. MK Nov 2026"""
+    key_re = _QEMU_DRIVE_KEY_RE if vm_type == 'qemu' else _LXC_VOLUME_KEY_RE
+    current = None
+    for key, value in updates.items():
+        key = str(key)
+        if not (key_re.fullmatch(key) or (vm_type == 'qemu' and key == 'vmstate')):
+            continue
+        for how, vol in _drive_volumes(value):
+            if not vol or vol.startswith('/') or vol == 'none' or _NEW_VOLUME_RE.fullmatch(vol):
+                continue        # a host path is the root-only check's
+            # an ISO only as a CD, read-only: as a disk the guest writes into what everyone installs from
+            if vm_type == 'qemu' and (vol == 'cdrom' or (_ISO_VOLUME_RE.fullmatch(vol) and _as_cd(key, value))):
+                continue
+            if how == 'import-from' and _IMPORT_VOLUME_RE.fullmatch(vol):
+                continue
+            owner = _volume_owner(vol)
+            if owner is not None and (owner == int(vmid)
+                                      or user_can_access_vm(user, cluster_id, owner, 'vm.config')):
+                continue
+            if current is None:
+                try:
+                    res = manager.get_vm_config(node, vmid, vm_type) or {}
+                except Exception as e:
+                    res = {'success': False, 'error': str(e)}
+                if not res.get('success'):
+                    logging.error(f"[CONFIG] cannot read {vm_type}/{vmid} to check {key}: {res.get('error')}")
+                    return jsonify({'error': f'Cannot read the config of {vmid} to check {key} - '
+                                             'check the server logs'}), 503
+                cfg = res.get('config') or {}
+                raw = cfg.get('raw') if isinstance(cfg.get('raw'), dict) else cfg
+                current = {v for k, val in raw.items()
+                           if key_re.fullmatch(str(k)) or (vm_type == 'qemu' and k == 'vmstate')
+                           for _h, v in _drive_volumes(val)}
+            if vol in current:
+                continue
+            whose = f'belongs to guest {owner}' if owner is not None else 'is no volume of a guest of yours'
+            return jsonify({'error': f'Access denied: {vol} in {key} {whose}',
+                            'code': 'FOREIGN_VOLUME'}), 403
+    return None
 
 
 def _tag_pins(tags):
@@ -7358,14 +7724,14 @@ def _root_only_config_key(manager, node, vmid, vm_type, updates):
             elif re.fullmatch(r'serial[0-9]+', key):
                 if value != 'socket':
                     return key
-            elif _QEMU_DRIVE_KEY_RE.fullmatch(key) and _on_host_path(value, 'file'):
+            elif _QEMU_DRIVE_KEY_RE.fullmatch(key) and _on_host_path(value):
                 return key
         return None
     for key in list(updates) + deleted:
         if key == 'hookscript' or re.fullmatch(r'dev[0-9]+', str(key)):
             return key
     for key, value in updates.items():
-        if _LXC_VOLUME_KEY_RE.fullmatch(str(key)) and _on_host_path(value, 'volume'):
+        if _LXC_VOLUME_KEY_RE.fullmatch(str(key)) and _on_host_path(value):
             return key
     if 'features' in updates or 'features' in deleted:
         rows, _resp = _lxc_pending(manager, node, vmid)
@@ -7914,7 +8280,9 @@ def set_lxc_features(cluster_id, node, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/resize', methods=['PUT'])
-@require_auth(perms=['vm.config'])
+# the per-VM check of the disk, CD-ROM and NIC routes below asks the role and the guest's
+# grants alike (see create_snapshot_api)
+@require_auth()
 def resize_vm_disk_api(cluster_id, node, vm_type, vmid):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -7957,7 +8325,12 @@ def resize_vm_disk_api(cluster_id, node, vm_type, vmid):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/storage', methods=['GET'])
 @require_auth(perms=['storage.view'])
 def get_storage_list_api(cluster_id, node):
-    """Get available storage on a node"""
+    """Get available storage on a node
+
+    Each Proxmox VE storage carries 'formats' ({supported, default}). With ?content=images,
+    rootdir, iso, vztmpl, backup, snippets or import only the storages a new volume of that
+    content can go to are listed: enabled, active and holding it. Another content is a 400.
+    """
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -7970,7 +8343,17 @@ def get_storage_list_api(cluster_id, node):
         return _nerr
     
     manager = cluster_managers[cluster_id]
-    storage = manager.get_storage_list(node)
+    # MK Dec 2026 - ?content=images|rootdir|...: only the storages a new volume of that content
+    # can go to (enabled, active, holding it), each with the formats it takes, as PVE's create
+    # dialogs pick them
+    content = request.args.get('content') or None
+    from pegaprox.core.manager import STORAGE_CONTENT_TYPES
+    if content and content not in STORAGE_CONTENT_TYPES:
+        return jsonify({'error': f"content must be one of: {', '.join(STORAGE_CONTENT_TYPES)}"}), 400
+    if getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
+        storage = manager.get_storage_list(node, content=content, formats=True)
+    else:
+        storage = manager.get_storage_list(node)
     return jsonify(storage)
 
 
@@ -8043,7 +8426,7 @@ def _add_disk_problem(vm_type, cfg):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/disks', methods=['POST'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def add_disk_api(cluster_id, node, vm_type, vmid):
     """Add a disk to VM or container"""
     ok, err = check_cluster_access(cluster_id)
@@ -8099,13 +8482,14 @@ def add_disk_api(cluster_id, node, vm_type, vmid):
         # Audit log
         user = getattr(request, 'session', {}).get('user', 'system')
         log_audit(user, 'vm.disk_added', f"{vm_type.upper()} {vmid} - disk added: {disk_config.get('size', 'unknown')}GB on {disk_config.get('storage', 'default')}", cluster=manager.config.name)
-        return jsonify({'message': result['message'], **({'quota_warning': _qwarn} if _qwarn else {})})
+        return jsonify({'message': result['message'], **({'quota_warning': _qwarn} if _qwarn else {}),
+                        **_subclusters_said(result)})
     else:
-        return jsonify({'error': result['error']}), 500
+        return _manager_failed(result, **_subclusters_said(result))
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/disks/<disk_id>', methods=['DELETE'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def remove_disk_api(cluster_id, node, vm_type, vmid, disk_id):
     """Remove disk from VM - boot order cleanup is now handled in remove_disk method"""
     ok, err = check_cluster_access(cluster_id)
@@ -8145,7 +8529,7 @@ def remove_disk_api(cluster_id, node, vm_type, vmid, disk_id):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/disks/<disk_id>/move', methods=['POST'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def move_disk_api(cluster_id, node, vm_type, vmid, disk_id):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -8164,7 +8548,25 @@ def move_disk_api(cluster_id, node, vm_type, vmid, disk_id):
     
     if not target_storage:
         return jsonify({'error': 'Target storage required'}), 400
-    
+
+    # MK Nov 2026 - PVE frees the source after the copy whoever owns it, so a disk an admin
+    # shared into a confined caller's guest would be gone from the guest it belongs to
+    if (delete_original and getattr(manager, 'cluster_type', 'proxmox') != 'xcpng'
+            and caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session), cluster_id)):
+        try:
+            res = manager.get_vm_config(node, vmid, vm_type) or {}
+        except Exception as e:
+            res = {'success': False, 'error': str(e)}
+        if not res.get('success'):
+            logging.error(f"[DISK] cannot read {vm_type}/{vmid} before moving {disk_id}: {res.get('error')}")
+            return jsonify({'error': f'Cannot read the config of {vmid} - check the server logs'}), 503
+        cfg = res.get('config') or {}
+        raw = cfg.get('raw') if isinstance(cfg.get('raw'), dict) else cfg
+        vols = [v for how, v in _drive_volumes(raw.get(disk_id)) if how != 'import-from']
+        if vols and _volume_owner(vols[0]) != int(vmid):
+            return jsonify({'error': f'{vols[0]} is no volume of {vmid}: move it with delete off, '
+                                     'the original stays where it is', 'code': 'FOREIGN_VOLUME'}), 403
+
     result = manager.move_disk(node, vmid, vm_type, disk_id, target_storage, delete_original)
     
     if result['success']:
@@ -8179,11 +8581,11 @@ def move_disk_api(cluster_id, node, vm_type, vmid, disk_id):
         
         return jsonify({'message': result['message'], 'task': result.get('task')})
     else:
-        return jsonify({'error': result['error']}), 500
+        return _manager_failed(result)
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/qemu/<int:vmid>/cdrom', methods=['PUT'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def set_cdrom_api(cluster_id, node, vmid):
     """Set or eject CD-ROM"""
     ok, err = check_cluster_access(cluster_id)
@@ -8205,12 +8607,23 @@ def set_cdrom_api(cluster_id, node, vmid):
             return jsonify({'error': 'drive names a CD-ROM drive: ide, sata or scsi and its number'}), 400
         if iso_path and not (isinstance(iso_path, str) and ',' not in iso_path):
             return jsonify({'error': 'iso is one volume id'}), 400
-        if iso_path and caller_is_scoped(build_authz_user(request.session.get('user', ''),
-                                                          request.session), cluster_id):
+        _cd_user = build_authz_user(request.session.get('user', ''), request.session)
+        if iso_path and caller_is_scoped(_cd_user, cluster_id):
             root_key = _root_only_config_key(manager, node, vmid, 'qemu',
                                              {drive: f'{iso_path},media=cdrom'})
             if root_key:
                 return _confined_root_refusal('mounting a file of the host')
+            # the ISO field takes any volume id, another tenant's disk as well
+            foreign = _foreign_volume(manager, cluster_id, node, vmid, 'qemu', _cd_user,
+                                      {drive: f'{iso_path},media=cdrom'})
+            if foreign:
+                return foreign
+    elif iso_path and caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session),
+                                       cluster_id):
+        # MK Nov 2026 - XAPI puts any VDI into a CD drive, another tenant's disk as well
+        if manager.vdi_on_iso_sr(str(iso_path)) is not True:
+            return jsonify({'error': 'Access denied: that is no ISO of an ISO storage',
+                            'code': 'FOREIGN_VOLUME'}), 403
 
     result = manager.set_cdrom(node, vmid, iso_path, drive)
     
@@ -8234,7 +8647,7 @@ def set_cdrom_api(cluster_id, node, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/networks', methods=['POST'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def add_network_api(cluster_id, node, vm_type, vmid):
     """Add a network interface"""
     ok, err = check_cluster_access(cluster_id)
@@ -8247,6 +8660,11 @@ def add_network_api(cluster_id, node, vm_type, vmid):
 
     manager = cluster_managers[cluster_id]
     net_config = request.json or {}
+    # MK Dec 2026 (#806) - a NIC of the copy a failover left at the source is added down
+    if vm_type == 'qemu' and not (isinstance(net_config, dict) and net_config.get('link_down')):
+        refused = _held_copy_refusal(cluster_id, vmid, 'Adding a NIC that is not down')
+        if refused:
+            return refused
 
     result = manager.add_network(node, vmid, vm_type, net_config)
     
@@ -8260,7 +8678,7 @@ def add_network_api(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/networks/<net_id>', methods=['PUT'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def update_network_api(cluster_id, node, vm_type, vmid, net_id):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -8273,6 +8691,11 @@ def update_network_api(cluster_id, node, vm_type, vmid, net_id):
 
     manager = cluster_managers[cluster_id]
     net_config = request.json or {}
+    # MK Dec 2026 (#806) - and stays down on an edit
+    if vm_type == 'qemu' and not (isinstance(net_config, dict) and net_config.get('link_down')):
+        refused = _held_copy_refusal(cluster_id, vmid, f'Changing {net_id} without link_down')
+        if refused:
+            return refused
 
     result = manager.update_network(node, vmid, vm_type, net_id, net_config)
     
@@ -8286,7 +8709,7 @@ def update_network_api(cluster_id, node, vm_type, vmid, net_id):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/networks/<net_id>', methods=['DELETE'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def remove_network_api(cluster_id, node, vm_type, vmid, net_id):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -8311,7 +8734,7 @@ def remove_network_api(cluster_id, node, vm_type, vmid, net_id):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/networks/<net_id>/link', methods=['PUT'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def toggle_network_link_api(cluster_id, node, vm_type, vmid, net_id):
     """Toggle network link_down state - simulates cable unplug
     
@@ -8333,7 +8756,13 @@ def toggle_network_link_api(cluster_id, node, vm_type, vmid, net_id):
     manager = cluster_managers[cluster_id]
     data = request.json or {}
     link_down = data.get('link_down', False)
-    
+
+    # MK Dec 2026 (#806) - the NICs of the copy a failover left at the source stay down
+    if not link_down:
+        refused = _held_copy_refusal(cluster_id, vmid, f'Connecting {net_id}')
+        if refused:
+            return refused
+
     result = manager.toggle_network_link(node, vmid, net_id, link_down)
     
     if result['success']:
@@ -8382,7 +8811,10 @@ def get_snapshots_api(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/snapshots', methods=['POST'])
-@require_auth(perms=['vm.snapshot'])
+# MK Dec 2026 - no role permission in front of the per-VM check of the snapshot, config, clone
+# and delete routes: it asks the role and the guest's ACL row and pool grant alike, as on the
+# power routes. A role permission in front kept a grant carrying it from ever being asked.
+@require_auth()
 def create_snapshot_api(cluster_id, node, vm_type, vmid):
     # tenant check
     ok, err = check_cluster_access(cluster_id)
@@ -8410,13 +8842,23 @@ def create_snapshot_api(cluster_id, node, vm_type, vmid):
     if result['success']:
         usr = getattr(request, 'session', {}).get('user', 'system')
         log_audit(usr, 'snapshot.created', f"{vm_type.upper()} {vmid} - snapshot '{snapname}' created" + (" (with RAM)" if vmstate else ""), cluster=mgr.config.name)
-        return jsonify({'message': f'Snapshot {snapname} erstellt', 'task': result.get('task')})
+        body = {'message': f'Snapshot {snapname} created', 'task': result.get('task')}
+        # MK Dec 2026 - a snapshot inside a qcow2 on OCFS2 makes its image grow at the end again
+        try:
+            from pegaprox.core import ocfs2_datapath
+            warn = ocfs2_datapath.snapshot_warning(mgr, cluster_id, node, vmid, vm_type)
+        except Exception as e:
+            logging.debug(f"snapshot warning of {vmid} skipped: {type(e).__name__}")
+            warn = None
+        if warn:
+            body['warning'] = warn
+        return jsonify(body)
     else:
-        return jsonify({'error': result['error']}), 500
+        return _manager_failed(result)
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/snapshots/<snapname>', methods=['DELETE'])
-@require_auth(perms=['vm.snapshot'])
+@require_auth()
 def delete_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -8443,7 +8885,7 @@ def delete_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/snapshots/<snapname>/rollback', methods=['POST'])
-@require_auth(perms=['vm.snapshot'])
+@require_auth()
 def rollback_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -8457,6 +8899,12 @@ def rollback_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
         return jsonify({'error': 'Permission denied: vm.snapshot'}), 403
     denied = _xapi_refusal(cluster_id, user, 'vm.snapshot')
     if denied: return denied
+    # MK Dec 2026 (#806) - a rollback of the copy a failover left at the source brings back the
+    # snapshot's onboot and NICs, resumes a snapshot with RAM, and loses what the copy holds
+    # of the time before the failover
+    refused = _held_copy_refusal(cluster_id, vmid, f"Rollback to '{snapname}'")
+    if refused:
+        return refused
 
     mgr = cluster_managers[cluster_id]
 
@@ -8477,7 +8925,7 @@ def rollback_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
         # Audit log
         user = getattr(request, 'session', {}).get('user', 'system')
         log_audit(user, 'snapshot.restored', f"{vm_type.upper()} {vmid} - rolled back to snapshot '{snapname}'", cluster=mgr.config.name)
-        return jsonify({'message': f'Rollback zu {snapname} gestartet', 'task': result.get('task'),
+        return jsonify({'message': f'Rollback to {snapname} started', 'task': result.get('task'),
                         **({'quota_warning': _qwarn} if _qwarn else {})})
     else:
         return jsonify({'error': result['error']}), 500
@@ -8646,7 +9094,7 @@ def create_efficient_snapshot_api(cluster_id, node, vm_type, vmid):
                   f"{savings.get('savings_percent', 0)}% savings)",
                   cluster=mgr.config.name)
         return jsonify({
-            'message': f'Platzsparender Snapshot {snapname} erstellt',
+            'message': f'Space-efficient snapshot {snapname} created',
             'snap_id': result['snap_id'],
             'space_savings': result['space_savings']
         })
@@ -8669,15 +9117,18 @@ def delete_efficient_snapshot_api(cluster_id, node, vm_type, vmid, snap_id):
     denied = _xapi_refusal(cluster_id, user, 'vm.snapshot')
     if denied: return denied
 
+    snap = _own_efficient_snapshot(cluster_id, vmid, snap_id)
+    if not snap:
+        return jsonify({'error': 'Snapshot not found'}), 404
     mgr = cluster_managers[cluster_id]
-    result = mgr.delete_efficient_snapshot(node, vmid, snap_id)
+    result = mgr.delete_efficient_snapshot(snap.get('node') or node, vmid, snap_id)
 
     if result['success']:
         usr = getattr(request, 'session', {}).get('user', 'system')
         log_audit(usr, 'snapshot.efficient_deleted',
                   f"{vm_type.upper()} {vmid} - efficient snapshot deleted",
                   cluster=mgr.config.name)
-        return jsonify({'message': 'Platzsparender Snapshot gelöscht'})
+        return jsonify({'message': 'Space-efficient snapshot deleted'})
     else:
         return jsonify({'error': result['error']}), 500
 
@@ -8697,17 +9148,37 @@ def rollback_efficient_snapshot_api(cluster_id, node, vm_type, vmid, snap_id):
     denied = _xapi_refusal(cluster_id, user, 'vm.snapshot')
     if denied: return denied
 
+    snap = _own_efficient_snapshot(cluster_id, vmid, snap_id)
+    if not snap:
+        return jsonify({'error': 'Snapshot not found'}), 404
+    # MK Dec 2026 (#806) - as the plain rollback above
+    refused = _held_copy_refusal(cluster_id, vmid, 'Rollback')
+    if refused:
+        return refused
     mgr = cluster_managers[cluster_id]
-    result = mgr.rollback_efficient_snapshot(node, vmid, vm_type, snap_id)
+    result = mgr.rollback_efficient_snapshot(snap.get('node') or node, vmid, vm_type, snap_id)
 
     if result['success']:
         usr = getattr(request, 'session', {}).get('user', 'system')
         log_audit(usr, 'snapshot.efficient_rollback',
                   f"{vm_type.upper()} {vmid} - efficient snapshot rollback started",
                   cluster=mgr.config.name)
-        return jsonify({'message': result.get('message', 'Rollback gestartet')})
+        return jsonify({'message': result.get('message', 'Rollback started')})
     else:
         return jsonify({'error': result['error']}), 500
+
+
+def _own_efficient_snapshot(cluster_id, vmid, snap_id):
+    """The record of an efficient snapshot of this guest, else None. MK Nov 2026 - the id
+    alone named a snapshot of any guest, merged or removed on the node in the URL"""
+    try:
+        snap = get_db().get_efficient_snapshot(snap_id)
+    except Exception as e:
+        logging.error(f"[SNAP] cannot read efficient snapshot {snap_id}: {e}")
+        return None
+    if not snap or snap.get('cluster_id') != cluster_id or str(snap.get('vmid')) != str(vmid):
+        return None
+    return snap
 
 
 # ==================== SNAPSHOT OVERVIEW API @gyptazy ====================
@@ -9008,7 +9479,7 @@ def create_replication_job_api(cluster_id):
         # Audit log
         user = getattr(request, 'session', {}).get('user', 'system')
         log_audit(user, 'replication.created', f"VM {vmid} replication to {target_node} (schedule: {schedule})", cluster=manager.config.name)
-        return jsonify({'message': 'Replication Job erstellt', 'job_id': result.get('job_id')})
+        return jsonify({'message': 'Replication job created', 'job_id': result.get('job_id')})
     else:
         return jsonify({'error': result['error']}), 500
 
@@ -9073,7 +9544,7 @@ def run_replication_now_api(cluster_id, job_id):
         # Audit log
         user = getattr(request, 'session', {}).get('user', 'system')
         log_audit(user, 'replication.triggered', f"Replication job {job_id} manually triggered", cluster=manager.config.name)
-        return jsonify({'message': 'Replication gestartet'})
+        return jsonify({'message': 'Replication started'})
     else:
         return jsonify({'error': result['error']}), 500
 
@@ -9097,27 +9568,6 @@ def _safe_vnc_passthrough(port_raw, ticket_raw):
     if not t or len(t) > 4096 or any(c in t for c in '\r\n\x00'):
         return (False, None)
     return (True, p)
-
-
-def _ws_subprocess_base_url(main_port, ssl_cert=None):
-    """Base URL the SSH-websocket subprocess should use to reach PegaProx.
-
-    It validates every session against this address, and it used to be pinned to
-    127.0.0.1. That only holds while we bind a wildcard: with "Proxy Bind Address"
-    set to one LAN IP the app listens there and nowhere else, loopback refuses the
-    connection, and every terminal ends with "Auth server unreachable" (#957).
-
-    A wildcard bind keeps loopback, which is the shortest path and does not depend
-    on an interface staying up. Read through the globals MODULE, never the
-    star-import: main() fills the value in long after this module is imported.
-    MK Sep 2026
-    """
-    from pegaprox import globals as _ppg
-    bind = (getattr(_ppg, 'SERVER_BIND_HOST', '') or '').strip()
-    target = '127.0.0.1' if bind in ('', '0.0.0.0', '::', '*') else bind
-    if ':' in target and not target.startswith('['):
-        target = f"[{target}]"          # IPv6 literal needs brackets in a URL
-    return f"https://{target}:{main_port}" if ssl_cert else f"http://{target}:{main_port}"
 
 
 def _pve_console_ws_path(node, vm_type, vmid, vnc_port, vnc_ticket):
@@ -9238,12 +9688,21 @@ def _resolve_vm_node(mgr, vmid, vm_type='qemu'):
     return (None, None)
 
 
-def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node):
+def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node, job_id=None, made=None):
     """For a pinned local-replication target VMID: if a VM already sits on it,
     remove it ONLY when it is EXACTLY this job's prior replica — the name PegaProx
     writes is `repl-<src>-<target_node>` (clone_label), so match that exactly rather
     than a loose prefix. Refuse to touch anything else so we never clobber an
     unrelated VM. Returns (ok, error_message). #552 (exact-match hardening sec-review)
+
+    MK Dec 2026 - a replica carries the source's name since its identity is restored
+    (#646), and the job's tag: one with this job's tag (job_id) is the job's too, else
+    every second run of a pinned job refused its own replica.
+
+    Name and tag are written with vm.config, so neither proves the job made the guest:
+    one who may only configure the guest on the ID could tag it and have the run delete
+    it. made is the VM ID the job cloned its replica to (replica_vmid); a guest on any
+    other ID than that is left alone, whatever it is called or tagged.
     """
     try:
         node, existing = _resolve_vm_node(mgr, tgt_vmid, vm_type)
@@ -9251,7 +9710,15 @@ def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node):
             return (True, '')  # free, go ahead
 
         vname = existing.get('name', '') or ''
-        if vname != f'repl-{src_vmid}-{target_node}':
+        try:
+            made = int(made) if made not in (None, '') else None
+        except (TypeError, ValueError):
+            made = None
+        if made != tgt_vmid:
+            return (False, (f'Target VMID {tgt_vmid} is in use by "{vname or "unknown"}", which this job did not '
+                            f'create. Pick a free VMID or remove that VM first.'))
+        if vname != f'repl-{src_vmid}-{target_node}' and not (
+                job_id and _is_replica_of_job(mgr, node, tgt_vmid, vm_type, job_id)):
             return (False, (f'Target VMID {tgt_vmid} is in use by "{vname or "unknown"}" which is not a '
                             f'replica of VM {src_vmid}. Pick a free VMID or remove that VM first.'))
         # the clone that follows takes the VMID anew (PVE 9.3 next-id)
@@ -9259,13 +9726,11 @@ def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node):
         if refused:
             return (False, refused)
 
-        # it's our old replica — stop (if running) and delete
+        # MK Dec 2026 - a replica that runs is in use: brought up after its source failed, it is
+        # the guest now. The run leaves it, as the cross-cluster runs do, and says how to go on
         if existing.get('status') == 'running':
-            try:
-                mgr._api_post(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{tgt_vmid}/status/stop", data={})
-                time.sleep(5)
-            except Exception:
-                pass
+            return (False, (f'The replica on target VMID {tgt_vmid} is running, so it may be in use. Stop it '
+                            f'to have the next run replace it, or give the job another target VMID.'))
         del_resp = mgr._api_delete(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{tgt_vmid}",
                                    params={'purge': 1, 'destroy-unreferenced-disks': 1})
         if del_resp.status_code != 200:
@@ -9355,19 +9820,19 @@ def _execute_local_replication(job):
         # but only if it's actually one of ours (name-matched, never a foreign VM).
         tgt_vmid = int(job.get('target_vmid') or 0)
         if tgt_vmid:
-            freed, free_err = _free_local_target_vmid(mgr, tgt_vmid, vmid, vm_type, target_node)
+            freed, free_err = _free_local_target_vmid(mgr, tgt_vmid, vmid, vm_type, target_node, job_id,
+                                                      job.get('replica_vmid'))
             if not freed:
                 _cleanup_snapshot(mgr, source_node, vmid, vm_type, snap_name)
                 _update_repl_status(db, job_id, 'error', free_err)
                 return
             clone_vmid = tgt_vmid
         else:
-            nextid_resp = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/nextid")
-            if nextid_resp.status_code != 200:
+            clone_vmid = _next_clone_vmid(mgr, cluster_id)
+            if clone_vmid is None:
                 _cleanup_snapshot(mgr, source_node, vmid, vm_type, snap_name)
                 _update_repl_status(db, job_id, 'error', 'Could not get next VMID')
                 return
-            clone_vmid = int(nextid_resp.json().get('data'))
 
         # 4. clone — check storage type for snapshot compatibility (#192)
         clone_url = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{source_node}/{vm_type}/{vmid}/clone"
@@ -9422,6 +9887,12 @@ def _execute_local_replication(job):
             return
 
         logging.info(f"[REPL] Job {job_id}: clone {clone_vmid} created")
+        # the guest on the pinned ID is the job's own now, and the next run may replace it
+        if tgt_vmid:
+            try:
+                db.execute('UPDATE cross_cluster_replications SET replica_vmid = ? WHERE id = ?', (clone_vmid, job_id))
+            except Exception as _re:
+                logging.error(f"[REPL] Job {job_id}: could not note replica {clone_vmid}, the next run will refuse it: {_re}")
 
         # 5. migrate clone to target node (if on different node)
         if source_node != target_node:
@@ -9560,7 +10031,7 @@ def _swap_nic_mac(nic_value, new_mac):
 def _capture_vm_identity(mgr, node, vmid, vm_type):
     """Pull hostname/name + per-NIC MAC from a VM's config so the xcrepl flow can
     restore them on the target replica after clone+migrate destroyed both."""
-    out = {'hostname': None, 'name': None, 'nets': {}}
+    out = {'hostname': None, 'name': None, 'nets': {}, 'onboot': None}
     try:
         cfg_url = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{vmid}/config"
         resp = mgr._api_get(cfg_url)
@@ -9568,6 +10039,9 @@ def _capture_vm_identity(mgr, node, vmid, vm_type):
             logging.debug(f"[XCREPL] _capture_vm_identity: GET {cfg_url} -> {resp.status_code}")
             return out
         cfg = resp.json().get('data', {})
+        # MK Dec 2026 (#806) - kept on the job (source_onboot): the replica itself is made
+        # with onboot 0, the copy a failover makes authoritative gets this back
+        out['onboot'] = _onboot_of(cfg)
         if vm_type == 'lxc':
             out['hostname'] = cfg.get('hostname')
         else:
@@ -9580,6 +10054,45 @@ def _capture_vm_identity(mgr, node, vmid, vm_type):
     except Exception as e:
         logging.debug(f"[XCREPL] _capture_vm_identity error: {e}")
     return out
+
+
+def _onboot_of(cfg):
+    """onboot of a guest config as 0/1; PVE leaves it out when it is off."""
+    try:
+        return 1 if int(str((cfg or {}).get('onboot', 0) or 0).strip() or 0) else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _record_source_boot(db, job, source_mgr, vmid, vm_type, onboot):
+    """MK Dec 2026 (#806) - what the source guest's onboot and PVE HA resource were at this
+    run, on the job row: a failover gives the authoritative copy the source's onboot (the
+    replica is kept at 0), and a failback can restore HA at home from it when the guest's own
+    record is gone. One read of the HA resources; a read that fails leaves what is known."""
+    ha_rec = None
+    try:
+        sid = f"{'ct' if vm_type == 'lxc' else 'vm'}:{int(vmid)}"
+        r = source_mgr._api_get(f"https://{source_mgr.host}:{source_mgr.api_port}/api2/json/cluster/ha/resources")
+        if getattr(r, 'status_code', 0) == 200:
+            data = r.json().get('data')
+            if isinstance(data, list):
+                entry = next((x for x in data if isinstance(x, dict) and x.get('sid') == sid), None)
+                ha_rec = '' if entry is None else json.dumps(
+                    {k: entry.get(k) for k in ('sid', 'state', 'group', 'max_restart', 'max_relocate', 'comment')
+                     if entry.get(k) not in (None, '')})
+    except Exception as e:
+        logging.debug(f"[XCREPL] Job {job.get('id')}: HA resources of the source not read: {e}")
+    if onboot not in (0, 1):
+        onboot = None
+    try:
+        if ha_rec is None:
+            db.execute('UPDATE cross_cluster_replications SET source_onboot = COALESCE(?, source_onboot) '
+                       'WHERE id = ?', (onboot, job['id']))
+        else:
+            db.execute('UPDATE cross_cluster_replications SET source_onboot = COALESCE(?, source_onboot), '
+                       'source_ha = ? WHERE id = ?', (onboot, ha_rec, job['id']))
+    except Exception as e:
+        logging.debug(f"[XCREPL] Job {job.get('id')}: source boot settings not recorded: {e}")
 
 
 def _restore_vm_identity(mgr, node, vmid, vm_type, identity, force_onboot_off=False):
@@ -9990,11 +10503,15 @@ def _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, src_cfg, re
                                 f"carried to replica {tgt_vmid}")
                 continue
             # NS Oct 2026 - root-only as well: TPM state on a device of the target host
-            if k == 'tpmstate0' and _on_host_path(src_cfg[k], 'file'):
+            if k == 'tpmstate0' and _on_host_path(src_cfg[k]):
                 logging.warning(f"[XCINCR] job {job.get('id')}: the source's TPM state is on a host "
                                 f"path, not carried to replica {tgt_vmid}")
                 continue
             payload[k] = src_cfg[k]
+    # MK Dec 2026 (#806) - a replica that boots with its node comes up beside the source it
+    # copies, so it is made with onboot 0 like the local and the full path make theirs; the
+    # source's value is kept on the job for the failover
+    payload['onboot'] = 0
     # net: keep the source model + MAC, remap the bridge to the job's target bridge
     tgt_bridge = (job.get('target_bridge') or 'vmbr0').split(',')[0].split(':')[-1] or 'vmbr0'
     for k, v in src_cfg.items():
@@ -10020,6 +10537,68 @@ def _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, src_cfg, re
         ok, det = _wait_for_task(target_mgr, task, timeout=300)
         if not ok:
             raise RuntimeError(f"replica VM create task failed: {det}")
+
+
+def _replica_step(job):
+    """MK Dec 2026 (#806) - a step of a replication run that writes to the job's replica
+    (the old one stopped and purged, the delta streamed into its disks, the new one's
+    identity and tags) goes only while no recovery plan has the guest failed over, asked
+    again right before the step. The check at the run's start is minutes or hours old by
+    then: a failover in between starts that replica, and the step stopped and purged the
+    guest that counts, or tagged it a replica again. The guest's plan rows are claimed for
+    the step, so a failover waits for it and one after it sees its mark.
+    Use: with _replica_step(job) as why: ... ; why is None when the step may go."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def step():
+        from pegaprox.background import sr_fence
+        from pegaprox.background.site_recovery import replication_held_by
+        from pegaprox.background.cross_cluster_replication import abort_asked
+        got, why = [], None
+        try:
+            ids = sr_fence.job_rows(job)
+        except Exception as e:
+            ids, why = [], f'the recovery plans could not be read: {e}'
+        for rid in ids:
+            if why:
+                break
+            if sr_fence.claim(rid):
+                got.append(rid)
+            else:
+                why = 'a Site Recovery run is acting on the guest; the replica is left alone this run'
+        if why is None:
+            try:
+                held = replication_held_by(job, get_db())
+            except Exception as e:
+                held, why = None, f'the recovery plans could not be read: {e}'
+            if held:
+                why = (f"recovery plan '{_sl(held)}' failed the guest over while this run copied: its "
+                       f"replica is the guest that counts now and is left alone")
+            elif why is None and abort_asked(job.get('id')):
+                why = 'a Site Recovery failover of the guest stopped this run'
+        try:
+            yield why
+        finally:
+            for rid in got:
+                sr_fence.let_go(rid)
+    return step()
+
+
+def _replica_still_stopped(target_mgr, tgt_vmid):
+    """Why the replica under tgt_vmid may not be replaced now, None when it is stopped or
+    gone: read again inside the step, a start since the first look included."""
+    try:
+        res = target_mgr._api_get(f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/cluster/resources",
+                                  params={'type': 'vm'})
+        if res.status_code != 200:
+            return f'the guests of the target cluster could not be read again (HTTP {res.status_code})'
+        for r in res.json().get('data', []):
+            if int(r.get('vmid', 0)) == int(tgt_vmid):
+                return _running_replica_error(tgt_vmid, r.get('node')) if r.get('status') == 'running' else None
+        return None
+    except Exception as e:
+        return f'the guests of the target cluster could not be read again: {e}'
 
 
 def _execute_replication_incremental(job):
@@ -10144,32 +10723,44 @@ def _execute_replication_incremental(job):
         if not ok:
             _update_repl_status(db, job_id, 'error', f'snapshot failed: {det}'); return True
 
-        # 2. decide (re)build + remove a stale replica FIRST so its RBD images
-        #    are freed and a seed can recreate them (a seed can't `rbd rm` an
-        #    image that an existing replica VM still has open).
-        exists = _xcincr_vm_exists(target_mgr, tgt_vmid)
-        if exists is None:
-            _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
-            _update_repl_status(db, job_id, 'error', f'Cannot read the guests of the target '
-                                f'cluster to check VMID {tgt_vmid} - nothing was written')
-            return True
-        rebuild = (not last_snap) or (not exists)
-        if rebuild and exists:
-            ok_rm, rm_err = _xcincr_remove_existing_replica(target_mgr, tgt_vmid, vm_type, job_id)
-            if not ok_rm:
+        # MK Dec 2026 (#806) - a failover since the run began starts this replica: nothing
+        # below writes to it then, asked again right here and before the tail. The transfer
+        # itself is cut off by such a failover (abort_run): its SSH sessions are handed over
+        # for that inside the check, so a failover either finds them or the run finds its mark
+        with _replica_step(job) as _step_why:
+            if _step_why:
                 _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
-                _update_repl_status(db, job_id, 'error', rm_err); return True
-        elif not rebuild:
-            # NS Oct 2026 - a delta goes onto the disks of whatever guest holds the VMID now,
-            # and a target image without the base falls back to a seed, which removes it
-            # first. Once the replica is gone and the id taken again that is somebody
-            # else's guest, so it needs the same proof as the reseed above (#1051)
-            tgt_node, foreign = _xcincr_replica_node(target_mgr, tgt_vmid, vm_type, job_id)
-            if foreign or not tgt_node:
-                _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
-                _update_repl_status(db, job_id, 'error',
-                                    foreign or f'Target VM {tgt_vmid} is gone - the next run seeds it again')
+                _update_repl_status(db, job_id, 'error', _step_why)
                 return True
+            from pegaprox.background.cross_cluster_replication import on_abort
+            on_abort(job_id, lambda: [s_.close() for s_ in (src_ssh, tgt_ssh) if s_])
+
+            # 2. decide (re)build + remove a stale replica FIRST so its RBD images
+            #    are freed and a seed can recreate them (a seed can't `rbd rm` an
+            #    image that an existing replica VM still has open).
+            exists = _xcincr_vm_exists(target_mgr, tgt_vmid)
+            if exists is None:
+                _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
+                _update_repl_status(db, job_id, 'error', f'Cannot read the guests of the target '
+                                    f'cluster to check VMID {tgt_vmid} - nothing was written')
+                return True
+            rebuild = (not last_snap) or (not exists)
+            if rebuild and exists:
+                ok_rm, rm_err = _xcincr_remove_existing_replica(target_mgr, tgt_vmid, vm_type, job_id)
+                if not ok_rm:
+                    _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
+                    _update_repl_status(db, job_id, 'error', rm_err); return True
+            elif not rebuild:
+                # NS Oct 2026 - a delta goes onto the disks of whatever guest holds the VMID now,
+                # and a target image without the base falls back to a seed, which removes it
+                # first. Once the replica is gone and the id taken again that is somebody
+                # else's guest, so it needs the same proof as the reseed above (#1051)
+                tgt_node, foreign = _xcincr_replica_node(target_mgr, tgt_vmid, vm_type, job_id)
+                if foreign or not tgt_node:
+                    _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
+                    _update_repl_status(db, job_id, 'error',
+                                        foreign or f'Target VM {tgt_vmid} is gone - the next run seeds it again')
+                    return True
 
         # 3. replicate each disk (seed when rebuilding, else the base..new delta)
         base_for_disk = None if rebuild else (last_snap or None)
@@ -10194,40 +10785,47 @@ def _execute_replication_incremental(job):
             total += res['bytes']; replicated.append((key, tgt_vol, res['mode']))
         logging.info(f"[XCINCR] Job {job_id}: shipped {total/1e6:.1f} MB ({', '.join(m for _,_,m in replicated)})")
 
-        # 4. build the replica VM shell on a (re)build (disks already seeded)
-        tag_ok, tag_detail = True, ''
-        if rebuild:
-            _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, cfg, replicated, target_storage, job)
-            try: _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, identity)
-            except Exception as e: logging.warning(f"[XCINCR] {job_id}: identity: {e}")
-            try: tag_ok, tag_detail = _tag_as_replica(target_mgr, target_node, tgt_vmid, vm_type, job_id)
-            except Exception as e:
-                tag_ok, tag_detail = False, f'{type(e).__name__}: {e}'
-                logging.warning(f"[XCINCR] {job_id}: tag: {e}")
+        with _replica_step(job) as _step_why:
+            if _step_why:
+                # the replica is the guest that counts now: no shell, tag or base from here
+                _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, new_snap)
+                _update_repl_status(db, job_id, 'error', _step_why)
+                return True
+            # 4. build the replica VM shell on a (re)build (disks already seeded)
+            tag_ok, tag_detail = True, ''
+            if rebuild:
+                _build_incremental_replica_vm(target_mgr, target_node, tgt_vmid, cfg, replicated, target_storage, job)
+                try: _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, identity, force_onboot_off=True)
+                except Exception as e: logging.warning(f"[XCINCR] {job_id}: identity: {e}")
+                try: tag_ok, tag_detail = _tag_as_replica(target_mgr, target_node, tgt_vmid, vm_type, job_id)
+                except Exception as e:
+                    tag_ok, tag_detail = False, f'{type(e).__name__}: {e}'
+                    logging.warning(f"[XCINCR] {job_id}: tag: {e}")
 
-        # 4. advance the base: keep @new_snap (next diff base), drop the old one, prune strays
-        db.execute("UPDATE cross_cluster_replications SET last_snapshot=? WHERE id=?", (new_snap, job_id))
-        if last_snap:
-            _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, last_snap)
-        for (key, storage, volume) in disks:
-            tgt_vol = volume.replace(f"vm-{vmid}-", f"vm-{tgt_vmid}-", 1)
-            try:
-                if incr_type == 'rbd':
-                    rbd_prune_snapshots(src_ssh, _xcincr_rbd_pool(src_ssh, storage), volume, {new_snap}, 'xcincr-')
-                    rbd_prune_snapshots(tgt_ssh, _xcincr_rbd_pool(tgt_ssh, target_storage), tgt_vol, {new_snap}, 'xcincr-')
-                else:
-                    zfs_prune_snapshots(src_ssh, f"{_xcincr_zfs_pool(src_ssh, storage)}/{volume}", {new_snap}, 'xcincr-')
-                    zfs_prune_snapshots(tgt_ssh, f"{_xcincr_zfs_pool(tgt_ssh, target_storage)}/{tgt_vol}", {new_snap}, 'xcincr-')
-            except Exception:
-                pass
-        # MK Sep 2026 (#799) — the base advance above is what makes the next run an
-        # incremental one, and that run's first move is the tag check. Reporting ok here
-        # while the tag is missing means the job is already broken and says otherwise.
-        if tag_ok:
-            _update_repl_status(db, job_id, 'ok', '')
-        else:
-            _update_repl_status(db, job_id, 'error',
-                                _untagged_replica_error(job_id, tgt_vmid, target_node, tag_detail))
+            # 4. advance the base: keep @new_snap (next diff base), drop the old one, prune strays
+            db.execute("UPDATE cross_cluster_replications SET last_snapshot=? WHERE id=?", (new_snap, job_id))
+            if last_snap:
+                _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, last_snap)
+            for (key, storage, volume) in disks:
+                tgt_vol = volume.replace(f"vm-{vmid}-", f"vm-{tgt_vmid}-", 1)
+                try:
+                    if incr_type == 'rbd':
+                        rbd_prune_snapshots(src_ssh, _xcincr_rbd_pool(src_ssh, storage), volume, {new_snap}, 'xcincr-')
+                        rbd_prune_snapshots(tgt_ssh, _xcincr_rbd_pool(tgt_ssh, target_storage), tgt_vol, {new_snap}, 'xcincr-')
+                    else:
+                        zfs_prune_snapshots(src_ssh, f"{_xcincr_zfs_pool(src_ssh, storage)}/{volume}", {new_snap}, 'xcincr-')
+                        zfs_prune_snapshots(tgt_ssh, f"{_xcincr_zfs_pool(tgt_ssh, target_storage)}/{tgt_vol}", {new_snap}, 'xcincr-')
+                except Exception:
+                    pass
+            # MK Sep 2026 (#799) - the base advance above is what makes the next run an
+            # incremental one, and that run's first move is the tag check. Reporting ok here
+            # while the tag is missing means the job is already broken and says otherwise.
+            if tag_ok:
+                _update_repl_status(db, job_id, 'ok', '')
+                _record_source_boot(db, job, source_mgr, vmid, vm_type, _onboot_of(cfg))
+            else:
+                _update_repl_status(db, job_id, 'error',
+                                    _untagged_replica_error(job_id, tgt_vmid, target_node, tag_detail))
         logging.info(f"[XCINCR] Job {job_id}: done, base advanced to {new_snap}")
         return True
     except Exception as e:
@@ -10235,11 +10833,42 @@ def _execute_replication_incremental(job):
         _update_repl_status(db, job_id, 'error', str(e))
         return True
     finally:
+        from pegaprox.background.cross_cluster_replication import drop_on_abort
+        drop_on_abort(job_id)
         for s in (src_ssh, tgt_ssh):
             try:
                 if s: s.close()
             except Exception:
                 pass
+
+
+def _next_clone_vmid(mgr, cluster_id):
+    """The next free VMID of the cluster for a replication run's clone, None when PVE does
+    not say. MK Dec 2026 (#806) - never one a Site Recovery failback under way frees there:
+    it deletes the stale copy of a guest and its move home takes the VMID a moment later,
+    and PVE's next free id is exactly that one in between. The clone took it and the guest
+    could not come home."""
+    url = f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/nextid"
+    resp = mgr._api_get(url)
+    if resp.status_code != 200:
+        return None
+    first = int(resp.json().get('data'))
+    try:
+        from pegaprox.background.sr_fence import being_freed
+        freed = being_freed(cluster_id)
+    except Exception as e:
+        logging.warning(f"[XCREPL] failbacks under way not read, taking PVE's next id: {e}")
+        freed = set()
+    cand = first
+    for _ in range(64):
+        if cand not in freed:
+            if cand == first:
+                return cand
+            r = mgr._api_get(url, params={'vmid': cand})
+            if r.status_code == 200:
+                return cand
+        cand += 1
+    return None
 
 
 def _execute_replication(job, paced=False):
@@ -10348,6 +10977,13 @@ def _execute_replication(job, paced=False):
             _update_repl_status(db, job_id, 'error', why)
             logging.error(f"[XCREPL] Job {job_id}: ABORT - {why}")
             return
+        # MK Dec 2026 - the replica lands whole on target_storage: not on an OCFS2 datastore at its fill limit
+        from pegaprox.core import ocfs2_fill
+        why = ocfs2_fill.remote_refusal(source_mgr, source_node, vmid, vm_type, target_cid, target_storage)
+        if why:
+            _update_repl_status(db, job_id, 'error', why)
+            logging.error(f"[XCREPL] Job {job_id}: ABORT - {why}")
+            return
 
         logging.info(f"[XCREPL] Job {job_id}: replicating {vm_type}/{vmid} from {source_node} -> {target_node} ({target_cid})")
 
@@ -10381,15 +11017,12 @@ def _execute_replication(job, paced=False):
         logging.info(f"[XCREPL] Job {job_id}: snapshot '{snap_name}' created")
 
         # 3. get next free VMID for clone
-        nextid_resp = source_mgr._api_get(
-            f"https://{source_mgr.host}:{source_mgr.api_port}/api2/json/cluster/nextid"
-        )
-        if nextid_resp.status_code != 200:
+        clone_vmid = _next_clone_vmid(source_mgr, source_cid)
+        if clone_vmid is None:
             _cleanup_snapshot(source_mgr, source_node, vmid, vm_type, snap_name)
             _update_repl_status(db, job_id, 'error', 'Could not get next VMID')
             return
 
-        clone_vmid = int(nextid_resp.json().get('data'))
         logging.debug(f"[XCREPL] Using clone VMID {clone_vmid}")
 
         # 4. clone — detect storage type first to choose correct strategy (#192)
@@ -10569,42 +11202,53 @@ def _execute_replication(job, paced=False):
                     return
 
                 logging.info(f"[XCREPL] Job {job_id}: VM {tgt_vmid} already on target node {existing_target_node}, removing old replica (tag verified)")
-                try:
-                    # stop first so PVE lets us delete it (ignore errors if already stopped)
-                    stop_url = (
-                        f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/nodes/{existing_target_node}"
-                        f"/{vm_type}/{tgt_vmid}/status/stop"
-                    )
+                # MK Dec 2026 (#806) - asked again inside the step: a failover since the run
+                # began starts this replica, and it is no old copy to purge then
+                with _replica_step(job) as _step_why:
+                    if _step_why is None:
+                        _step_why = _replica_still_stopped(target_mgr, tgt_vmid)
+                    if _step_why:
+                        target_mgr.delete_api_token(token_name)
+                        _cleanup_clone_and_snap(source_mgr, source_node, clone_vmid, vmid, vm_type, snap_name)
+                        _update_repl_status(db, job_id, 'error', _step_why)
+                        logging.error(f"[XCREPL] Job {job_id}: ABORT - {_step_why}")
+                        return
                     try:
-                        stop_resp = target_mgr._api_post(stop_url, data={})
-                        if stop_resp.status_code == 200:
-                            stop_task = stop_resp.json().get('data')
-                            if stop_task:
-                                _wait_for_task(target_mgr, stop_task, timeout=60)
-                    except Exception:
-                        pass
+                        # stop first so PVE lets us delete it (ignore errors if already stopped)
+                        stop_url = (
+                            f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/nodes/{existing_target_node}"
+                            f"/{vm_type}/{tgt_vmid}/status/stop"
+                        )
+                        try:
+                            stop_resp = target_mgr._api_post(stop_url, data={})
+                            if stop_resp.status_code == 200:
+                                stop_task = stop_resp.json().get('data')
+                                if stop_task:
+                                    _wait_for_task(target_mgr, stop_task, timeout=60)
+                        except Exception:
+                            pass
 
-                    # delete the VM and its disks (purge removes replication jobs, destroy removes unreferenced disks)
-                    del_url = (
-                        f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/nodes/{existing_target_node}"
-                        f"/{vm_type}/{tgt_vmid}"
-                    )
-                    del_resp = target_mgr._api_delete(del_url, params={'purge': 1, 'destroy-unreferenced-disks': 1})
-                    if del_resp.status_code == 200:
-                        del_task = del_resp.json().get('data')
-                        if del_task:
-                            del_ok, del_detail = _wait_for_task(target_mgr, del_task, timeout=600)
-                            if not del_ok:
-                                raise RuntimeError(f"delete task failed: {del_detail}")
-                        logging.info(f"[XCREPL] Job {job_id}: old replica {tgt_vmid} removed from target")
-                    else:
-                        raise RuntimeError(f"delete request failed: {del_resp.status_code} {del_resp.text[:200]}")
-                except Exception as e:
-                    logging.error(f"[XCREPL] Job {job_id}: could not remove old replica: {e}")
-                    target_mgr.delete_api_token(token_name)
-                    _cleanup_clone_and_snap(source_mgr, source_node, clone_vmid, vmid, vm_type, snap_name)
-                    _update_repl_status(db, job_id, 'error', f'Could not remove old replica on target: {e}')
-                    return
+                        # delete the VM and its disks (purge removes replication jobs, destroy removes unreferenced disks)
+                        del_url = (
+                            f"https://{target_mgr.host}:{target_mgr.api_port}/api2/json/nodes/{existing_target_node}"
+                            f"/{vm_type}/{tgt_vmid}"
+                        )
+                        del_resp = target_mgr._api_delete(del_url, params={'purge': 1, 'destroy-unreferenced-disks': 1})
+                        if del_resp.status_code == 200:
+                            del_task = del_resp.json().get('data')
+                            if del_task:
+                                del_ok, del_detail = _wait_for_task(target_mgr, del_task, timeout=600)
+                                if not del_ok:
+                                    raise RuntimeError(f"delete task failed: {del_detail}")
+                            logging.info(f"[XCREPL] Job {job_id}: old replica {tgt_vmid} removed from target")
+                        else:
+                            raise RuntimeError(f"delete request failed: {del_resp.status_code} {del_resp.text[:200]}")
+                    except Exception as e:
+                        logging.error(f"[XCREPL] Job {job_id}: could not remove old replica: {e}")
+                        target_mgr.delete_api_token(token_name)
+                        _cleanup_clone_and_snap(source_mgr, source_node, clone_vmid, vmid, vm_type, snap_name)
+                        _update_repl_status(db, job_id, 'error', f'Could not remove old replica on target: {e}')
+                        return
 
             # migrate the clone (offline, delete source clone after)
             result = source_mgr.remote_migrate_vm(
@@ -10633,25 +11277,36 @@ def _execute_replication(job, paced=False):
                     # PVE removed the clone with the migration (delete=1)
                     clone_gone = True
                     logging.info(f"[XCREPL] Job {job_id}: migration complete")
-                    # MK May 2026 (#456) — restore source identity on the replica so
-                    # DR failover lands on the right hostname + DHCP-MAC. Best-effort —
-                    # don't fail the whole replication if this trips.
-                    try:
-                        _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, source_identity)
-                    except Exception as e:
-                        logging.warning(f"[XCREPL] Job {job_id}: identity restoration failed: {e}")
-                    # MK May 2026 (#413) — tag the replica so the safety gate on the next
-                    # run recognises it as ours and can cycle it without operator action.
-                    try:
-                        tag_ok, tag_detail = _tag_as_replica(target_mgr, target_node, tgt_vmid, vm_type, job_id)
-                    except Exception as e:
-                        tag_ok, tag_detail = False, f'{type(e).__name__}: {e}'
-                        logging.warning(f"[XCREPL] Job {job_id}: replica-tag write failed: {e}")
-                    if tag_ok:
-                        _update_repl_status(db, job_id, 'ok', '')
-                    else:
-                        _update_repl_status(db, job_id, 'error',
-                                            _untagged_replica_error(job_id, tgt_vmid, target_node, tag_detail))
+                    # MK Dec 2026 (#806) - the new copy is what a failover during the copy may
+                    # have started already: its identity, onboot and tags only while the guest
+                    # is not failed over, asked again here
+                    with _replica_step(job) as _step_why:
+                        if _step_why:
+                            logging.error(f"[XCREPL] Job {job_id}: {_step_why}")
+                            _update_repl_status(db, job_id, 'error', _step_why)
+                        else:
+                            # MK May 2026 (#456) - restore source identity on the replica so
+                            # DR failover lands on the right hostname + DHCP-MAC. Best-effort -
+                            # don't fail the whole replication if this trips.
+                            # MK Dec 2026 (#806) - and onboot 0: the clone came with the source's
+                            try:
+                                _restore_vm_identity(target_mgr, target_node, tgt_vmid, vm_type, source_identity,
+                                                     force_onboot_off=True)
+                            except Exception as e:
+                                logging.warning(f"[XCREPL] Job {job_id}: identity restoration failed: {e}")
+                            # MK May 2026 (#413) - tag the replica so the safety gate on the next
+                            # run recognises it as ours and can cycle it without operator action.
+                            try:
+                                tag_ok, tag_detail = _tag_as_replica(target_mgr, target_node, tgt_vmid, vm_type, job_id)
+                            except Exception as e:
+                                tag_ok, tag_detail = False, f'{type(e).__name__}: {e}'
+                                logging.warning(f"[XCREPL] Job {job_id}: replica-tag write failed: {e}")
+                            if tag_ok:
+                                _update_repl_status(db, job_id, 'ok', '')
+                                _record_source_boot(db, job, source_mgr, vmid, vm_type, (source_identity or {}).get('onboot'))
+                            else:
+                                _update_repl_status(db, job_id, 'error',
+                                                    _untagged_replica_error(job_id, tgt_vmid, target_node, tag_detail))
                 else:
                     logging.error(f"[XCREPL] Job {job_id}: migration task failed: {mig_detail}")
                     # MK Oct 2026 - a container's feature flags show up in the log only (#457)
@@ -11216,9 +11871,32 @@ def create_cross_cluster_replication():
     if not acts_as_admin(_xu):
         from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
         _land = target_vmid or (None if source_cluster == target_cluster else vmid)
+        if _land is None:
+            # MK Dec 2026 - a job inside one cluster takes Proxmox VE's next ID at each run,
+            # wherever the tenant's range is. An ID picked for the job now would hold nothing
+            # (a second job or a create takes it too, and the job then fails at every run), so
+            # a tenant with a range names the target ID itself
+            from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown
+            try:
+                _start, _end = tenant_vmid_range(_xu.get('tenant_id') or DEFAULT_TENANT_ID)
+            except TenantRangeUnknown:
+                return jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
+                                'code': 'TENANT_VMID_RANGE', 'field': 'target_vmid'}), 403
+            if _start:
+                return jsonify({'error': f'Give the job a target VM ID in your range {_start}-{_end}',
+                                'code': 'TENANT_VMID_RANGE', 'field': 'target_vmid',
+                                'range': [_start, _end]}), 400
         _rok, _rmsg = check_tenant_vmid(_xu.get('tenant_id') or DEFAULT_TENANT_ID, _land)
         if not _rok:
             return jsonify({'error': _rmsg}), 403
+        # MK Dec 2026 - a local job with a target ID deletes the guest it finds there at each
+        # run once the name or the job's tag says it is the replica, and a tag is something
+        # vm.config may write. So the one who pins the ID may delete a guest on it
+        if source_cluster == target_cluster and target_vmid and not user_can_access_vm(
+                _xu, target_cluster, target_vmid, 'vm.delete', data.get('vm_type', 'qemu')):
+            return jsonify({'error': f'The job replaces the guest on VM ID {target_vmid} at each run, '
+                                     f'and you may not delete a guest there',
+                            'code': 'REPLICA_TARGET_DELETE', 'field': 'target_vmid'}), 403
     # the replica is a guest of its own on the target, for the tenant quota as well (MK Oct 2026).
     # The job makes it at its first run, maybe days from now: the hold stays until that run
     # went through or the job is deleted (_update_repl_status, delete_cross_cluster_replication)
@@ -11303,7 +11981,16 @@ def _delete_replica_target(job):
         # ownership check — never delete a VM that isn't provably ours.
         # local: EXACT replica name repl-<src>-<target_node> (not a loose prefix);
         # xcrepl: the job-specific replica tag.
-        if is_local:
+        if is_local and job.get('target_vmid'):
+            # a pinned job's own replica: the guest on the ID it cloned to, named or tagged so
+            try:
+                made = int(job.get('replica_vmid') or 0)
+            except (TypeError, ValueError):
+                made = 0
+            vname = found.get('name', '') or ''
+            owned = made == tgt_vmid and (vname == f"repl-{src_vmid}-{job.get('target_node', '')}"
+                                          or _is_replica_of_job(mgr, node, tgt_vmid, vm_type, job_id))
+        elif is_local:
             vname = found.get('name', '') or ''
             owned = (vname == f"repl-{src_vmid}-{job.get('target_node', '')}")
         else:
@@ -11312,13 +11999,10 @@ def _delete_replica_target(job):
             return (False, f'VMID {tgt_vmid} is not tagged/named as this job\'s replica — left untouched')
 
         if found.get('status') == 'running':
-            try:
-                stop = mgr._api_post(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{tgt_vmid}/status/stop", data={})
-                st = stop.json().get('data') if stop.status_code == 200 else None
-                if st:
-                    _wait_for_task(mgr, st, timeout=60)
-            except Exception:
-                pass
+            # MK Dec 2026 (#806) - a replica is kept stopped. One that runs is a guest in use
+            # (the authoritative copy of a failed-over guest whose mark is lost, or a replica
+            # somebody started): it is neither stopped nor removed with the job
+            return (False, _running_replica_error(tgt_vmid, node))
         dr = mgr._api_delete(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{tgt_vmid}",
                              params={'purge': 1, 'destroy-unreferenced-disks': 1})
         if dr.status_code != 200:
@@ -11407,6 +12091,17 @@ def delete_cross_cluster_replication(job_id):
         if is_job_inflight(job_id):
             return jsonify({'error': 'Replication job is running',
                             'detail': 'Wait for the current run to finish before deleting with target teardown.'}), 409
+
+    # MK Dec 2026 (#806) - the replica of a job a recovery plan holds is the guest running on
+    # the target now: removing it with the job would destroy the authoritative copy
+    if want_teardown:
+        from pegaprox.background.site_recovery import replication_held_by
+        _held = replication_held_by(job, db)
+        if _held:
+            return jsonify({'error': f"This guest is failed over by recovery plan '{_held}': its replica on "
+                                     f"the target is the running guest. Delete the job without removing "
+                                     f"the target, or fail the guest back first.",
+                            'code': 'SR_FAILED_OVER'}), 409
 
     target_detail = ''
     target_deleted = False
@@ -11644,224 +12339,9 @@ def _console_authz(user, cluster_id, vmid, vm_type=None, by_session=False):
     return True, None
 
 
-# WebSocket proxy for VNC - using geventwebsocket
-def handle_vnc_websocket(ws, cluster_id, node, vm_type, vmid):
-    """Handle VNC WebSocket connection"""
-    print(f"\n{'='*60}")
-    print(f"VNC WEBSOCKET: {vm_type}/{vmid} on {node}")
-    print(f"{'='*60}")
-    
-    # #625 - keyboard and mouse on a guest: the active's to hand out, or a standby's
-    # that serves users
-    if not ha.consoles_here():
-        try:
-            ws.close(1008, STANDBY_CONSOLE_ERROR)
-        except Exception:
-            pass
-        return
-
-    if cluster_id not in cluster_managers:
-        print(f"ERROR: Cluster {cluster_id} not found")
-        return
-    
-    manager = cluster_managers[cluster_id]
-    host, port = manager.host, manager.api_port
-    
-    print(f"Target host: {host}")
-    
-    pve_ws = None
-    running = True
-    
-    try:
-        import gevent
-        from gevent import spawn, sleep as gsleep
-        import urllib.parse
-        import urllib.request
-        import json
-        import websocket
-        
-        # Create SSL context
-        ssl_context = ssl.create_default_context()
-        # NS Jul 2026 (CodeAnt) — gate TLS verify on the per-cluster ssl_verify flag
-        # (default off: PVE ships self-signed; honoured when the admin enables it).
-        _verify_tls = bool(getattr(manager, '_ssl_verify', False))
-        if not _verify_tls:
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = ssl.CERT_NONE
-        from pegaprox.core.manager import pve_opener
-        opener = pve_opener(ssl_context)
-        
-        # Step 1: Login - not on a token cluster, there is no password (#955)
-        _token_auth = _console_uses_token(manager)
-        pve_ticket = csrf_token = None
-        if not _token_auth:
-            print(f"Step 1: Login...")
-            login_data = urlencode({
-                'username': manager.config.user,
-                'password': manager.config.pass_
-            }).encode('utf-8')
-        
-            login_req = urllib.request.Request(
-                f"https://{manager.auth_host}:{port}/api2/json/access/ticket",
-                data=login_data, method='POST'
-            )
-        
-            with opener.open(login_req, timeout=10) as response:
-                login_result = json.loads(response.read().decode('utf-8'))
-
-            pve_ticket = login_result['data']['ticket']
-            csrf_token = login_result['data']['CSRFPreventionToken']
-            print(f"Got PVE ticket")
-
-        # MK Apr 2026 (#352 follow-up) — single-vncproxy mode. If the JS
-        # already got a vncproxy ticket+port via /console, reuse it so the VNC
-        # password noVNC uses matches the password PVE's vncterm expects. PVE
-        # 9.1.x generates fresh random VNC password per vncproxy call.
-        pve_port_q = request.args.get('pve_port')
-        pve_ticket_q = request.args.get('pve_ticket')
-        _ppt_ok, _ppt_port = _safe_vnc_passthrough(pve_port_q, pve_ticket_q)
-        # MK Sep 2026 (#945, #956) - the vncproxy port goes in its OWN variable. It
-        # used to overwrite `port`, which still had to be the API port for the URL
-        # authority two steps down, so the upgrade was dialled against :5900 and got
-        # ECONNREFUSED. Reusing the browser's ticket also means the upgrade has to
-        # present the manager's auth, not a fresh login cookie (#945.2 / #955).
-        _reuse_manager_auth = False
-        if pve_port_q and pve_ticket_q and _ppt_ok:
-            vnc_ticket = pve_ticket_q
-            vnc_port = _ppt_port
-            _reuse_manager_auth = True
-            print(f"Reusing JS-issued vncproxy ticket port={vnc_port}")
-        elif _token_auth:
-            vnc_ticket, vnc_port = _vncproxy_via_manager(manager, node, vm_type, vmid)
-            _reuse_manager_auth = True
-        else:
-            print(f"Step 2: Get VNC ticket...")
-            if vm_type == 'qemu':
-                vnc_url = f"https://{host}:{port}/api2/json/nodes/{node}/qemu/{vmid}/vncproxy"
-            else:
-                vnc_url = f"https://{host}:{port}/api2/json/nodes/{node}/lxc/{vmid}/vncproxy"
-            vnc_data = urlencode({'websocket': '1'}).encode('utf-8')
-            vnc_req = urllib.request.Request(vnc_url, data=vnc_data, method='POST')
-            vnc_req.add_header('Cookie', f'PVEAuthCookie={pve_ticket}')
-            vnc_req.add_header('CSRFPreventionToken', csrf_token)
-            with opener.open(vnc_req, timeout=10) as response:
-                vnc_result = json.loads(response.read().decode('utf-8'))
-            vnc_ticket = vnc_result['data']['ticket']
-            vnc_port = vnc_result['data']['port']
-            print(f"Got VNC ticket, port={vnc_port} (no JS pass-through - PVE 9.1.x users may hit issue #352)")
-        
-        # Step 3: Connect to Proxmox WebSocket
-        print(f"Step 3: Connect to Proxmox...")
-        pve_ws_path = _pve_console_ws_path(node, vm_type, vmid, vnc_port, vnc_ticket)
-        pve_ws_url = f"wss://{host}:{port}{pve_ws_path}"
-
-        pve_ws = websocket.create_connection(
-            pve_ws_url,
-            sslopt=({} if _verify_tls else {"cert_reqs": ssl.CERT_NONE}),
-            header=_pve_console_ws_auth(manager, pve_ticket,
-                                        reuse_manager_auth=_reuse_manager_auth),
-            redirect_limit=0,
-            timeout=VNC_PVE_CONNECT_TIMEOUT
-        )
-        _refuse_ws_redirect(pve_ws)
-        # MK Apr 2026 — TCP_NODELAY + keepalive: survives idle conntrack drops
-        _apply_vnc_socket_options(pve_ws.sock)
-
-        print(f"✓ Connected to Proxmox!")
-        # #713 — pve_ws is a single SSL object; a concurrent SSL_read (the reader
-        # greenlet below) and SSL_write (this main loop / a keepalive) splice a TLS
-        # record and pveproxy tears the session with a tlsv1 decode-error. The
-        # standalone vnc_handler leg already funnels its pve_ws ops through one lock;
-        # the reverse-proxy / geventwebsocket console lands HERE on the main port and
-        # needed the same. Bounded read slice so the writer isn't starved on an empty recv —
-        # and short enough that an outbound pointer event doesn't inherit it (the 1.1.0 jitter).
-        pve_ws.settimeout(VNC_PVE_RECV_SLICE)
-        _pve_io_lock = threading.Lock()
-
-        bytes_sent = 0
-        bytes_received = 0
-        # #713 - why it ended, first one wins; printed at WARNING when it was an error
-        ended = []
-
-        # Greenlet to read from Proxmox and send to client
-        def proxmox_to_client():
-            nonlocal bytes_received, running
-            try:
-                while running:
-                    try:
-                        with _pve_io_lock:
-                            data = pve_ws.recv()
-                        if data:
-                            bytes_received += len(data)
-                            ws.send(data)
-                    except websocket.WebSocketTimeoutException:
-                        gsleep(0.01)
-                    except websocket.WebSocketConnectionClosedException:
-                        ended.append(('PVE closed', False))
-                        running = False
-                        break
-                    except Exception as e:
-                        if running:
-                            ended.append((f'PVE->Client: {e}', True))
-                        running = False
-                        break
-            except Exception as e:
-                ended.append((f'PVE->Client crashed: {e}', True))
-                running = False
-        
-        # Start the proxmox reader greenlet
-        pve_reader = spawn(proxmox_to_client)
-        
-        print(f"Step 4: Proxy running...")
-        
-        # Main loop: read from client, send to Proxmox
-        while running:
-            try:
-                data = ws.receive()
-                if data is None:
-                    ended.append(('browser closed', False))
-                    running = False
-                    break
-                if data:
-                    bytes_sent += len(data)
-                    try:
-                        with _pve_io_lock:
-                            write_with_deadline(pve_ws, pve_ws.send, data)
-                    except Exception as e:
-                        ended.append((f'Client->PVE: {e}', True))
-                        running = False
-                        break
-            except Exception as e:
-                if running:
-                    err_str = str(e)
-                    ended.append(('browser closed', False) if 'closed' in err_str.lower()
-                                 else (f'browser: {e}', True))
-                running = False
-                break
-        
-        running = False
-        pve_reader.kill()
-        
-        _reason, _failed = ended[0] if ended else ('browser closed', False)
-        logging.log(logging.WARNING if _failed else logging.INFO,
-                    f"[VNC] session ended host={host} vm={vm_type}/{vmid} reason={_reason} "
-                    f"sent={bytes_sent}B recv={bytes_received}B")
-        
-    except Exception as e:
-        logging.exception(f"VNC proxy error: {type(e).__name__}: {e}")
-    finally:
-        running = False
-        if pve_ws:
-            try:
-                pve_ws.close()
-            except:
-                pass
-        print(f"{'='*60}\n")
-
-
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/vncwebsocket')
 def vnc_websocket_route(cluster_id, node, vm_type, vmid):
-    """WebSocket endpoint for VNC - redirect to dedicated WS port
+    """The VNC path asked without an upgrade: 426 for a signed-in caller
     
     NS: Auth via query param since WebSocket can't send custom headers
     """
@@ -11870,7 +12350,7 @@ def vnc_websocket_route(cluster_id, node, vm_type, vmid):
     # because a WebSocket can't send custom headers), so request.session isn't
     # populated yet and check_cluster_access() would blow up with
     # AttributeError: 'Request' object has no attribute 'session' on every GET.
-    # The cluster gate is enforced by _console_authz() below — it does the same
+    # The cluster gate is enforced by _console_authz() below - it does the same
     # get_user_clusters() + VM-ACL fallback against the resolved query-param user.
     # NS: Mar 2026 - prefer WS token, session as fallback
     from pegaprox.utils.realtime import validate_ws_token
@@ -11888,7 +12368,7 @@ def vnc_websocket_route(cluster_id, node, vm_type, vmid):
     else:
         return jsonify({'error': 'Auth required', 'code': 'AUTH_REQUIRED'}), 401
 
-    # MK 2026-06-10 (#537/RBAC): coarse "global vm.console perm OR admin" pre-check dropped —
+    # MK 2026-06-10 (#537/RBAC): coarse "global vm.console perm OR admin" pre-check dropped -
     # the per-VM _console_authz gate below is authoritative and portal/custom-role aware.
     # NS Oct 2026 (#1101, #1116) - the account by its own row, refused when unreadable,
     # and held to the role of the API token that minted the ws token
@@ -11900,805 +12380,128 @@ def vnc_websocket_route(cluster_id, node, vm_type, vmid):
     if not _ok:
         return jsonify({'error': 'Permission denied', 'code': 'INSUFFICIENT_PERMISSIONS'}), 403
 
-    # This route is just a fallback - actual WebSocket handling is done by the
-    # dedicated WebSocket server started in start_vnc_websocket_server()
-    # MK 2026-06-10: removed a redundant local `from flask import request` here —
-    # request is already module-level, and the local re-import made `request` a
-    # function-local, so the request.args.get(...) auth lookup above raised
-    # UnboundLocalError once check_cluster_access (which used to crash first) was gone.
-    print(f"\n*** VNC ROUTE HIT (HTTP): {vm_type}/{vmid} on {node} ***")
-    print(f"HTTP_UPGRADE: {request.environ.get('HTTP_UPGRADE', 'NONE')}")
-    print(f"wsgi.websocket: {request.environ.get('wsgi.websocket', 'NONE')}")
-    
-    # Try geventwebsocket first
-    ws = request.environ.get('wsgi.websocket')
-    if ws is not None:
-        print("Using geventwebsocket handler...")
-        # #988 - counted against the account until the request ends, and hung up with
-        # the session it was opened under (#1038)
-        hold_websocket(user['username'], ws, sid=auth.get('sid') if ws_token else session_id)
-        handle_vnc_websocket(ws, cluster_id, node, vm_type, vmid)
-        return ''
-    
-    # If not a websocket, return error
+    # A request that reaches this rule is no WebSocket upgrade: a real one goes to the
+    # flask-sock route below (vnc_websocket_proxy), the upgrade with a stripped Connection
+    # header included (utils/ws_lenient.py). The token above is spent, a retry needs a new
+    # one, as before.
     return jsonify({'error': 'WebSocket connection required'}), 426
 
 
-# Standalone VNC WebSocket Server using websockets library
-def start_vnc_websocket_server(port=5001, ssl_cert=None, ssl_key=None, host='0.0.0.0'):
-    """Start a dedicated WebSocket server for VNC proxying"""
-    import asyncio
-    import re
-    import threading
-    import subprocess
+# answer of a console the instance has no room for (utils/realtime.py MAX_CONSOLES)
+CONSOLES_FULL_ERROR = 'Too many consoles are open on this instance - try again in a moment'
+# MK Nov 2026 - and of one its account has no room for (MAX_CONSOLES_PER_USER). A close code
+# of its own: the console page opens a dropped console again by itself, and here that opens
+# nothing until one of the account's consoles is closed
+ACCOUNT_CONSOLES_ERROR = 'This account has too many consoles open - close one of them first'
+ACCOUNT_CONSOLES_CLOSE = 4429
 
-    try:
-        import websockets
-    except ImportError:
-        print("WARNING: 'websockets' library not installed. VNC console will not work.")
-        print("Install with: pip install websockets")
-        return
 
-    # MK Feb 2026 - kill stale processes on port before binding (same as SSH server)
+def _console_full(held):
+    """(reason, close code) of a console hold_websocket did not take."""
+    if held is None:
+        return ACCOUNT_CONSOLES_ERROR, ACCOUNT_CONSOLES_CLOSE
+    return CONSOLES_FULL_ERROR, 1013
+
+
+def _vnc_refusal(ws, message, code=1008):
+    """End a VNC socket with a reason. RFB runs on it, so a text frame would be garbage to
+    noVNC: the reason rides on the close."""
     try:
-        result = subprocess.run(['fuser', '-k', f'{port}/tcp'], capture_output=True, timeout=5)
-        if result.returncode == 0:
-            print(f"Killed existing process on VNC port {port}")
-            time.sleep(0.5)
+        ws.close(reason=code, message=str(message)[:120])
     except Exception:
+        pass
+
+
+# MK Dec 2026 - a console asked about its account once, when it opened. A demotion, or a
+# permission, ACL or tenant taken away, left an open shell, terminal or VNC console as it
+# was, while the live streams ask again every 30 s (api/realtime.py). The consoles ask on
+# the same clock now. In the relay and not where rights change: they change in many
+# places, and a federation mirror's arrive from another site.
+CONSOLE_REAUTHZ_INTERVAL = 30
+
+
+class _RecheckedConsole:
+    """The browser's socket of a console, which asks `decide(user) -> (ok, why)` again for
+    the account behind `auth`, read from its own row, at most every
+    CONSOLE_REAUTHZ_INTERVAL seconds. On a no, refuse(ws) tells the page and receive()
+    raises: the relay ends as for a browser that went away, and what came with that read
+    never reaches the node or guest. An account that cannot be read is a no the second
+    time in a row, as for the streams."""
+
+    def __init__(self, ws, auth, decide, refuse):
+        self._ws, self._auth, self._decide, self._refuse = ws, auth, decide, refuse
+        self._due = time.monotonic() + CONSOLE_REAUTHZ_INTERVAL
+        self._misses = 0
+
+    def __getattr__(self, name):
+        return getattr(self._ws, name)
+
+    def receive(self, timeout=None):
+        data = self._ws.receive(timeout=timeout)
+        if time.monotonic() >= self._due and not self._still_allowed():
+            self._refuse(self._ws)
+            raise ConnectionAbortedError('the account may no longer use this console')
+        return data
+
+    def _still_allowed(self):
+        self._due = time.monotonic() + CONSOLE_REAUTHZ_INTERVAL
+        username = (self._auth or {}).get('user')
         try:
-            result = subprocess.run(['lsof', '-t', f'-i:{port}'], capture_output=True, text=True, timeout=5)
-            if result.stdout.strip():
-                for pid in result.stdout.strip().split('\n'):
-                    try:
-                        os.kill(int(pid), signal.SIGTERM)
-                        print(f"Killed existing VNC process {pid} on port {port}")
-                    except (ProcessLookupError, ValueError):
-                        pass
-                time.sleep(0.5)
-        except Exception:
-            pass
-
-    # Event to signal server is ready
-    server_ready = threading.Event()
-    
-    async def vnc_handler(websocket):
-        """Handle VNC WebSocket connections
-        
-        NS: Auth via query param since WebSocket can't send custom headers
-        """
-        # Get path from websocket
-        path = websocket.request.path if hasattr(websocket, 'request') else websocket.path
-        
-        print(f"\n{'='*60}")
-        print(f"VNC WebSocket connected: {path}")
-        print(f"{'='*60}")
-
-        # #625 - the console port runs on a standby too; unless it serves users the
-        # answer there is no, before a token is spent or a stable-mode key is claimed
-        if not ha.consoles_here():
-            await websocket.close(1008, STANDBY_CONSOLE_ERROR)
-            return
-        
-        # NS: Mar 2026 - authenticate via single-use WS token (not session in URL)
-        from urllib.parse import urlparse, parse_qs
-        parsed = urlparse(path)
-        query_params = parse_qs(parsed.query)
-        ws_token = query_params.get('token', [None])[0]
-        # LW: backwards compat, accept session= too for now
-        session_id = query_params.get('session', [None])[0]
-
-        # MK Apr 2026 — Stable VNC Mode (D): if frontend asked for an encrypted
-        # tunnel via /console?stable=1, it gets back an enc_session id which it
-        # then passes here. We claim the matching AES-256-GCM key (one-shot,
-        # auto-expires after 60s if never claimed) and use it to wrap forwarded
-        # frames in both directions. None → plain mode (default, backwards-compat).
-        crypto_session = None
-        enc_sid = query_params.get('enc_session', [None])[0]
-        if enc_sid:
-            try:
-                from pegaprox.utils import vnc_crypto as _vc
-                _key = _vc.claim_session_key(enc_sid)
-                if _key:
-                    crypto_session = _vc.VncCryptoSession(_key)
-                    print(f"[VNC] stable mode active for sid={enc_sid[:8]}...")
-                else:
-                    print(f"[VNC] enc_session={enc_sid[:8]}... not found / expired — falling back to plain mode")
-            except Exception as _e:
-                print(f"[VNC] crypto setup failed ({_e}) — falling back to plain mode")
-
-        if ws_token:
-            from pegaprox.utils.realtime import validate_ws_token
-            token_data = validate_ws_token(ws_token)
-            if not token_data:
-                print("ERROR: Invalid or expired WS token")
-                await websocket.close(1002, "Invalid token")
-                return
-            # check perms from token - as the token's role, from the account's own row (#1116, #1101)
-            user = resolve_authz_user(token_data)
-            # MK 2026-06-10 (#537 abyss1): the per-VM _console_authz gate below (H-1/H-2) is the
-            # authoritative check (cluster + per-VM vm.console via user_can_access_vm). The old
-            # coarse "global vm.console perm OR admin" pre-check here rejected Client-Portal users
-            # — they hold per-VM console access through the portal model, not a global RBAC perm —
-            # so the portal console hung at "Connecting…". Dropped; _console_authz still enforces it.
-            print(f"User {token_data['user']} authenticated for VNC (ws_token)")
-        elif session_id:
-            session = validate_session(session_id)
-            if not session:
-                print("ERROR: Invalid session")
-                await websocket.close(1002, "Invalid session")
-                return
-            user = resolve_authz_user(session)
-            # #537: per-VM _console_authz below is the authoritative gate (see ws_token note).
-            print(f"User {session['user']} authenticated for VNC (session)")
-        else:
-            print("ERROR: No token or session provided")
-            await websocket.close(1002, "Authentication required")
-            return
-        if not user:
-            print("ERROR: account could not be read, no console")
-            await websocket.close(1002, "Authentication required")
-            return
-
-        # Parse path: /api/clusters/{cluster_id}/vms/{node}/{vm_type}/{vmid}/vncwebsocket
-        import re
-        match = re.match(r'/api/clusters/([^/]+)/vms/([^/]+)/(qemu|lxc)/(\d+)/vncwebsocket', parsed.path)
-        if not match:
-            print(f"ERROR: Invalid path: {parsed.path}")
-            await websocket.close(1002, "Invalid path")
-            return
-        
-        cluster_id, node, vm_type, vmid = match.groups()
-        vmid = int(vmid)
-
-        print(f"Cluster: {cluster_id}, Node: {node}, Type: {vm_type}, VMID: {vmid}")
-
-        # H-1/H-2: cluster + per-VM gate before we self-mint a PVE ticket for this vmid
-        _ok, _why = _console_authz(user, cluster_id, vmid, vm_type, by_session=not ws_token)
-        if not _ok:
-            print(f"ERROR: console authz denied ({_why}) for {cluster_id}/{vmid}")
-            await websocket.close(1002, "Permission denied")
-            return
-
-        if cluster_id not in cluster_managers:
-            print(f"ERROR: Cluster {cluster_id} not found")
-            await websocket.close(1002, "Cluster not found")
-            return
-        
-        manager = cluster_managers[cluster_id]
-        host, port = manager.host, manager.api_port
-        
-        pve_ws = None
-
-        try:
-            import urllib.parse
-            import urllib.request
-            import json
-            import websocket as ws_client
-
-            ssl_ctx = ssl.create_default_context()
-            # NS Jul 2026 (CodeAnt) — gate TLS verify on the per-cluster ssl_verify flag
-            # (default off: PVE ships self-signed; honoured when the admin enables it).
-            _verify_tls = bool(getattr(manager, '_ssl_verify', False))
-            if not _verify_tls:
-                ssl_ctx.check_hostname = False
-                ssl_ctx.verify_mode = ssl.CERT_NONE
-
-            # MK Apr 2026 — wrap synchronous urllib.urlopen in asyncio.to_thread
-            # so concurrent VNC handlers don't serialize on the TLS handshake.
-            import asyncio as _aiowrap
-            from pegaprox.core.manager import pve_opener
-            opener = pve_opener(ssl_ctx)
-
-            def _do_urlopen(req):
-                with opener.open(req, timeout=10) as r:
-                    return r.read()
-
-            # Login to Proxmox to get auth ticket. Not on a token cluster: config.user
-            # and pass_ are the token id and secret there, PVE answers 401 (#955).
-            _token_auth = _console_uses_token(manager)
-            pve_ticket = csrf_token = None
-            if not _token_auth:
-                login_data = urlencode({
-                    'username': manager.config.user,
-                    'password': manager.config.pass_
-                }).encode('utf-8')
-
-                login_req = urllib.request.Request(
-                    f"https://{manager.auth_host}:{port}/api2/json/access/ticket",
-                    data=login_data, method='POST'
-                )
-                login_body = await _aiowrap.to_thread(_do_urlopen, login_req)
-                login_result = json.loads(login_body.decode('utf-8'))
-
-                pve_ticket = login_result['data']['ticket']
-                csrf_token = login_result['data']['CSRFPreventionToken']
-
-            # MK Apr 2026 — issue #352 follow-up. Single-vncproxy fast path.
-            # If the JS already obtained a vncproxy ticket+port via /console
-            # (which it always does — that's where it gets the VNC RFB password
-            # for noVNC), reuse THAT ticket here instead of issuing a fresh
-            # vncproxy call. PVE 9.1.x generates a random VNC password per
-            # vncproxy call. Two calls = two different passwords; noVNC sends
-            # DES(password_A) but PVE's vncterm is initialised with password_B,
-            # so RFB auth fails (the customer-visible recv=60B + ttfb≈1s pattern).
-            # Older PVE was tolerant because passwords were derived from the
-            # ticket prefix. Newer PVE is strict.
-            pve_port_q = query_params.get('pve_port', [None])[0]
-            pve_ticket_q = query_params.get('pve_ticket', [None])[0]
-            # sec-review: validate the passthrough; null it on garbage so both this
-            # block AND the auth-header reuse below fall back cleanly to a fresh vncproxy.
-            _ppt_ok, _ppt_port = _safe_vnc_passthrough(pve_port_q, pve_ticket_q)
-            if not _ppt_ok:
-                pve_port_q = pve_ticket_q = None
-            if pve_port_q and pve_ticket_q:
-                # Single-vncproxy mode: trust the caller-supplied port+ticket.
-                vnc_ticket = pve_ticket_q
-                vnc_port = _ppt_port
-                logging.info(f"[VNC] reusing JS-issued vncproxy ticket port={vnc_port} (single-call mode)")
-            elif _token_auth:
-                vnc_ticket, vnc_port = await _aiowrap.to_thread(
-                    _vncproxy_via_manager, manager, node, vm_type, vmid)
-            else:
-                # Backwards-compat fallback: issue our own vncproxy. This still
-                # works on older PVE where two vncproxy calls produce matching
-                # passwords (or where noVNC isn't used in the browser).
-                if vm_type == 'qemu':
-                    vnc_url = f"https://{host}:{port}/api2/json/nodes/{node}/qemu/{vmid}/vncproxy"
-                else:
-                    vnc_url = f"https://{host}:{port}/api2/json/nodes/{node}/lxc/{vmid}/vncproxy"
-                vnc_data = urlencode({'websocket': '1'}).encode('utf-8')
-                vnc_req = urllib.request.Request(vnc_url, data=vnc_data, method='POST')
-                vnc_req.add_header('Cookie', f'PVEAuthCookie={pve_ticket}')
-                vnc_req.add_header('CSRFPreventionToken', csrf_token)
-                vnc_body = await _aiowrap.to_thread(_do_urlopen, vnc_req)
-                vnc_result = json.loads(vnc_body.decode('utf-8'))
-                vnc_ticket = vnc_result['data']['ticket']
-                vnc_port = vnc_result['data']['port']
-                logging.warning(f"[VNC] no pve_port/pve_ticket in URL - issued fresh vncproxy (port={vnc_port}). Update the frontend to pass JS-issued ticket through to avoid PVE 9.1.x password-mismatch (issue #352).")
-
-            pve_ws_path = _pve_console_ws_path(node, vm_type, vmid, vnc_port, vnc_ticket)
-
-            # MK Apr 2026 — VNC SSH-Tunnel-Mode (D2 / second leg).
-            # If the cluster is flagged with vnc_tunnel=True, we open a persistent
-            # SSH connection to the PVE node and forward localhost:RAND→pve:8006
-            # through it. The WSS connection then goes to localhost:RAND instead
-            # of pve:8006, so the WSS bytes ride inside SSH which TLS-inspection
-            # engines can't decrypt (no trust-anchor for the SSH host key).
-            # Multi-user: each session gets its own ephemeral local port.
-            tunnel_endpoint = None
-            tunnel_target_host = host
-            # MK Sep 2026 (#956) - the cluster's API port, not a literal 8006. A
-            # cluster reachable on a forwarded port worked everywhere except here.
-            tunnel_target_port = port
-            try:
-                _use_tunnel = _vnc_tunnel_wanted(manager)
-            except Exception:
-                _use_tunnel = False
-
-            if _use_tunnel:
-                try:
-                    from pegaprox.utils import vnc_tunnel as _vt
-                    _ssh_user = node_login(manager.config)
-                    _ssh_port = getattr(manager.config, 'ssh_port', 22) or 22
-                    _ssh_key = getattr(manager.config, 'ssh_key', '') or ''
-                    _ssh_pass = ssh_password_to(manager, host)
-                    # MK Apr 2026 — _vt.acquire() is sync. On the *first* call for a
-                    # cluster it builds the SSH transport (~1-2s on a fast LAN, more
-                    # over WAN). If we ran it directly on the event loop, that 1-2s
-                    # blocks websockets.serve from completing opening handshakes for
-                    # other concurrent connections — which is exactly the "5/5 timed
-                    # out during opening handshake" we saw in the multi-user test.
-                    # Offload to a worker so the event loop stays free.
-                    import asyncio as _aio_acq
-                    tunnel_endpoint = await _aio_acq.to_thread(
-                        _vt.acquire,
-                        cluster_id=cluster_id,
-                        pve_host=host,
-                        ssh_user=_ssh_user,
-                        ssh_port=_ssh_port,
-                        ssh_key_content=_ssh_key,
-                        ssh_password=_ssh_pass,
-                        target_host='127.0.0.1',
-                        target_port=port,
-                    )
-                    # Reroute the WSS through the local listener
-                    tunnel_target_host = '127.0.0.1'
-                    tunnel_target_port = tunnel_endpoint.local_port
-                    logging.info(
-                        f"[VNC] SSH tunnel mode active for cluster={cluster_id}: "
-                        f"WSS routed via 127.0.0.1:{tunnel_target_port} → SSH → {host}:{port}"
-                    )
-                except Exception as _tun_err:
-                    logging.warning(
-                        f"[VNC] SSH tunnel setup failed ({_tun_err}) — falling back "
-                        f"to direct WSS to {host}:{port}. Customer may still see "
-                        "TLS-inspection issues until SSH is fixed."
-                    )
-                    tunnel_endpoint = None
-                    tunnel_target_host = host
-                    tunnel_target_port = port
-
-            pve_ws_url = f"wss://{tunnel_target_host}:{tunnel_target_port}{pve_ws_path}"
-
-            # MK Apr 2026 (#352 follow-up) — auth-context for the PVE WS upgrade.
-            # When we're REUSING the JS-issued vncproxy ticket, the ticket was
-            # bound to the manager's existing auth context (API token or stored
-            # access cookie). Using a fresh login's cookie produces "permission
-            # denied - invalid PVEVNC ticket" on PVE 9.1.x. Reuse the manager's
-            # stored auth instead. Backwards-compat path keeps the fresh login.
-            ws_auth_header = _pve_console_ws_auth(
-                manager, pve_ticket,
-                reuse_manager_auth=bool(pve_port_q and pve_ticket_q) or _token_auth)
-
-            # MK Apr 2026 — ws_client.create_connection is synchronous; offload to
-            # a worker thread so concurrent VNC handlers don't serialize on the
-            # TLS+WS-Upgrade handshake (~1-2s each) on the event loop.
-            import asyncio as _asyncio_for_connect
-            import time as _t_connect
-            _connect_started = _t_connect.monotonic()
-            pve_ws = await _asyncio_for_connect.to_thread(
-                ws_client.create_connection,
-                pve_ws_url,
-                sslopt=({} if _verify_tls else {"cert_reqs": ssl.CERT_NONE}),
-                header=ws_auth_header,
-                redirect_limit=0,
-                timeout=VNC_PVE_CONNECT_TIMEOUT,
-            )
-            _refuse_ws_redirect(pve_ws)
-            _connect_ms = int((_t_connect.monotonic() - _connect_started) * 1000)
-
-            # MK Apr 2026: TCP_NODELAY + aggressive keepalive (replaces older NS comment).
-            # Nagle off = no 40ms input lag for keystrokes/mouse; keepalive on = stateful
-            # firewalls don't drop the session during natural idle periods.
-            _apply_vnc_socket_options(pve_ws.sock)
-
-            logging.info(f"[VNC] connected to {host} for {vm_type}/{vmid} in {_connect_ms}ms")
-            if _connect_ms > 3000:
-                logging.warning(f"[VNC] slow PVE connect: {_connect_ms}ms — possible TLS-inspection / EDR latency on the path to {host}")
-
-            import asyncio
-
-            bytes_sent = 0
-            bytes_received = 0
-            running = True
-            stop_evt = asyncio.Event()
-            # MK Apr 2026 — time-to-first-byte from PVE side; helps distinguish
-            # "couldn't connect" from "connected but stuck mid-handshake" in support
-            _ttfb_ms = None
-            _session_started = _t_connect.monotonic()
-
-            # NS Aug 2026 (#713) — the ONE pve_ws SSL object is read by proxmox_to_client and
-            # written by client_to_proxmox + pve_keepalive. websocket-client serialises
-            # writer-vs-writer (self.lock) but read-vs-write share no common lock (recv uses a
-            # separate self.readlock), so a concurrent SSL_read + SSL_write hit the same OpenSSL
-            # object at once and can splice an outbound TLS record — pveproxy then answers
-            # "tlsv1 alert decode error" and tears the console (intermittent, native noVNC fine,
-            # reconnect works). Serialise EVERY SSL op on pve_ws through one lock so the read and
-            # the writes never touch the object at the same time (correct for any TLS version;
-            # no transport/handshake change).
-            import threading as _threading
-            _pve_io_lock = _threading.Lock()
-
-            # NS Apr 2026 (#312/#92): recv must NOT busy-wait on the event loop (the old
-            # settimeout(0.001)+asyncio.sleep starved the loop, dropped pongs → disconnect). We
-            # keep recv in a worker thread (asyncio.to_thread), but with a bounded SLICE instead of
-            # blocking forever so it releases _pve_io_lock for the writers between reads.
-            # websocket-client's frame_buffer is resumable across a timed-out recv (partial
-            # header/length/payload persist in recv_buffer), so a slice expiring mid-frame loses NO
-            # bytes; the worker thread keeps the event loop free. 50ms slice = ≤50ms worst-case
-            # keystroke latency on a fully idle screen, negligible while the framebuffer streams.
-            # MK Sep 2026 — that idle-screen worst case IS the reported mouse jitter; the slice
-            # now comes from one constant (VNC_PVE_RECV_SLICE, 10ms) shared by all four legs.
-            _PVE_RECV_SLICE = VNC_PVE_RECV_SLICE
-            pve_ws.settimeout(_PVE_RECV_SLICE)
-
-            # The only three call sites that touch the pve_ws SSL object — all funnelled through
-            # the one lock. Blocking calls run in a worker thread via asyncio.to_thread.
-            # MK Oct 2026 (#713) - the writes with a deadline of their own, not the read slice
-            def _pve_recv():
-                with _pve_io_lock:
-                    return pve_ws.recv()
-
-            def _pve_send(msg):
-                with _pve_io_lock:
-                    write_with_deadline(pve_ws, pve_ws.send, msg)
-
-            def _pve_send_binary(msg):
-                with _pve_io_lock:
-                    write_with_deadline(pve_ws, pve_ws.send_binary, msg)
-
-            def _pve_ping():
-                with _pve_io_lock:
-                    write_with_deadline(pve_ws, pve_ws.ping)
-
-            # why the session ended, first one wins - an error goes out at WARNING below
-            ended = []
-
-            async def proxmox_to_client():
-                """Forward data from Proxmox to browser (blocking recv handled in thread).
-
-                In Stable VNC Mode (crypto_session is not None): plain RFB bytes
-                from PVE are wrapped in an AES-256-GCM frame before they hit the
-                browser-side WebSocket. The middlebox can re-encrypt our outer
-                TLS but sees opaque ciphertext inside, so it can't pattern-match
-                or modify the binary RFB.
-                """
-                nonlocal bytes_received, running, _ttfb_ms
-                while running:
-                    try:
-                        data = await asyncio.to_thread(_pve_recv)
-                        if not data:
-                            ended.append(('PVE closed', False))
-                            running = False
-                            break
-                        if _ttfb_ms is None:
-                            _ttfb_ms = int((_t_connect.monotonic() - _session_started) * 1000)
-                        bytes_received += len(data)
-                        if isinstance(data, str):
-                            data = data.encode('latin-1')
-                        if crypto_session is not None:
-                            data = crypto_session.encrypt(data)
-                        await websocket.send(data)
-                    except ws_client.WebSocketTimeoutException:
-                        # idle slice — no frame this tick; loop so the writers get the lock (#713)
-                        continue
-                    except ws_client.WebSocketConnectionClosedException:
-                        ended.append(('PVE closed', False))
-                        running = False
-                        break
-                    except Exception as e:
-                        if running:
-                            ended.append((f'PVE->Client: {e}', True))
-                        running = False
-                        break
-                stop_evt.set()
-
-            async def client_to_proxmox():
-                """Forward data from browser to Proxmox (blocking send handled in thread).
-
-                In Stable VNC Mode: each browser-side WebSocket frame is an
-                AES-256-GCM ciphertext blob. We unwrap it (which also verifies
-                the auth tag — if a middlebox modified bytes mid-flight, decrypt
-                raises and we close the session with code 4099 and a clear
-                'integrity check failed' reason instead of letting RFB later
-                fail with a confusing 'Authentication failed').
-                """
-                nonlocal bytes_sent, running
-                try:
-                    async for message in websocket:
-                        if not running:
-                            break
-                        bytes_sent += len(message)
-                        if isinstance(message, str):
-                            message = message.encode('latin-1')
-                        if crypto_session is not None:
-                            try:
-                                message = crypto_session.decrypt(message)
-                            except Exception as _crypto_err:
-                                logging.warning(
-                                    f"[VNC] integrity check FAILED on browser→PVE frame "
-                                    f"(host={host} vm={vm_type}/{vmid}): {_crypto_err}. "
-                                    "TLS-inspection / EDR is modifying packets mid-flight."
-                                )
-                                ended.append(('integrity check failed', True))
-                                running = False
-                                try:
-                                    await websocket.close(4099, f"integrity_check_failed: {_crypto_err}")
-                                except Exception:
-                                    pass
-                                break
-                        try:
-                            await asyncio.to_thread(_pve_send, message)
-                        except Exception as e:
-                            ended.append((f'Client->PVE: {e}', True))
-                            break
-                    else:
-                        ended.append(('browser closed', False))
-                except Exception as e:
-                    if running:
-                        ended.append(('browser closed', False) if 'close' in str(e).lower()
-                                     else (f'browser: {e}', True))
-                finally:
-                    running = False
-                    stop_evt.set()
-
-            async def pve_keepalive():
-                """Keepalive for pvedaemon idle timeout (#312).
-
-                Two-layer: WS ping every 15s AND an RFB-level FramebufferUpdateRequest
-                every 20s. pveproxy sits between us and qemu and can timeout based on
-                RFB traffic, not WS frames — the browser's WS ping alone doesn't always
-                count as activity on the qemu side. By injecting an RFB incremental
-                update request we produce real RFB traffic that flows end-to-end.
-
-                RFB FramebufferUpdateRequest wire format (8 bytes, Big-Endian):
-                  U8  message-type = 3
-                  U8  incremental  = 1   (only changed regions -> cheap)
-                  U16 x            = 0
-                  U16 y            = 0
-                  U16 width        = 0xFFFF  (server clamps to FB size)
-                  U16 height       = 0xFFFF
-
-                15s grace before first RFB frame so the RFB handshake completes first —
-                injecting our bytes into the handshake would confuse qemu.
-                """
-                import time as _time
-                RFB_FB_UPDATE_REQUEST = b'\x03\x01\x00\x00\x00\x00\xff\xff\xff\xff'
-                session_start = _time.monotonic()
-                ws_ping_interval = 15
-                rfb_interval = 20
-                next_rfb_at = session_start + 15 + rfb_interval  # 15s grace + 20s first interval
-                while running:
-                    try:
-                        await asyncio.wait_for(stop_evt.wait(), timeout=ws_ping_interval)
-                        break  # stop_evt was set — session ending
-                    except asyncio.TimeoutError:
-                        pass
-                    if not running:
-                        break
-                    # WS-layer ping (cheap, keeps any websocket-aware intermediary happy)
-                    try:
-                        await asyncio.to_thread(_pve_ping)
-                    except Exception as e:
-                        # this task ending ends the session too - it used to say nothing
-                        ended.append((f'keepalive ping to PVE: {e}', True))
-                        break
-                    # RFB-layer keepalive (keeps pveproxy/qemu from declaring the session idle)
-                    now = _time.monotonic()
-                    if now >= next_rfb_at:
-                        try:
-                            await asyncio.to_thread(_pve_send_binary, RFB_FB_UPDATE_REQUEST)
-                            next_rfb_at = now + rfb_interval
-                        except Exception as e:
-                            ended.append((f'RFB keepalive to PVE: {e}', True))
-                            break
-
-            task1 = asyncio.create_task(proxmox_to_client())
-            task2 = asyncio.create_task(client_to_proxmox())
-            task3 = asyncio.create_task(pve_keepalive())
-
-            done, pending = await asyncio.wait(
-                [task1, task2, task3],
-                return_when=asyncio.FIRST_COMPLETED
-            )
-            
-            running = False
-            
-            for task in pending:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-            
-            # MK Apr 2026 — richer session-end diagnostic. Helps support correlate
-            # short / weird sessions with network / inspection issues. Format is
-            # easy to grep + machine-parseable.
-            _duration_ms = int((_t_connect.monotonic() - _session_started) * 1000)
-            _ttfb_str = f"{_ttfb_ms}ms" if _ttfb_ms is not None else "never"
-            _short_session = _duration_ms < 5000 and bytes_received < 4096
-            # #713 - the reason was a DEBUG line of its own, so a drop in the field said nothing
-            _reason, _failed = ended[0] if ended else ('unknown', False)
-            _level = logging.WARNING if (_short_session or _failed) else logging.INFO
-            logging.log(
-                _level,
-                f"[VNC] session ended host={host} vm={vm_type}/{vmid} reason={_reason} "
-                f"connect={_connect_ms}ms ttfb={_ttfb_str} duration={_duration_ms}ms "
-                f"sent={bytes_sent}B recv={bytes_received}B "
-                f"{'SHORT_OR_EMPTY — middlebox/EDR may be interfering' if _short_session else ''}"
-            )
-            
+            user = resolve_authz_user(self._auth)
+            ok, why = self._decide(user) if user else (None, 'account not readable')
         except Exception as e:
-            logging.exception(f"VNC WS handler error: {type(e).__name__}: {e}")
-        finally:
-            # MK Apr 2026 — pve_ws.close() is a SYNC call from the websocket-client
-            # library. It runs the TLS close handshake which on a tunneled SSH leg
-            # can block when the far end is gone. If we run it on the event loop,
-            # ALL subsequent VNC handshakes on this server queue behind it (we hit
-            # this in the multi-user concurrency test: 1st session OK, then 5 in
-            # parallel all timeout). Offload to a worker with a short upper bound.
-            if pve_ws:
-                try:
-                    import asyncio as _aio_close
-                    await _aio_close.wait_for(
-                        _aio_close.to_thread(pve_ws.close), timeout=2.0
-                    )
-                except Exception:
-                    pass
-            try:
-                if 'tunnel_endpoint' in locals() and tunnel_endpoint is not None:
-                    tunnel_endpoint.stop()
-            except Exception as _tend:
-                logging.debug(f"[VNC] tunnel cleanup error: {_tend}")
-            print(f"{'='*60}\n")
-
-    async def main():
-        nonlocal server_ready
-        ssl_context = None
-        if ssl_cert and ssl_key:
-            # follows the pair on disk like the HTTPS port, a renewal needs no restart
-            from pegaprox.utils.served_pair import ServedPair
-            ssl_context = ServedPair(ssl_cert, ssl_key).context
-            proto = "wss"
-        else:
-            proto = "ws"
-        
-        # LW: suppress websocket error logs from bots/scanners
-        import logging as ws_logging
-        ws_logging.getLogger('websockets').setLevel(ws_logging.CRITICAL)
-        
-        # NS: added ping keepalive like ssh server has, was causing random disconnects (#92)
-        # MK Aug 2026: loosened 20/10 -> 30/60. This ws server runs as a monkey-patched
-        # greenlet on the shared gevent hub, so during a brief hub stall its asyncio loop
-        # can't answer a pong in time — and that same stall is what makes the client's SSE
-        # watchdog reconnect. A 10s ping_timeout was killing healthy consoles exactly when
-        # SSE renewed ("VNC drops on SSE refresh"). 60s rides out the jitter; TCP + the
-        # client's own reconnect still catch a genuinely dead peer.
-        # LW Feb 2026: host='' means all interfaces (asyncio creates IPv4+IPv6 listeners)
-        # MK Apr 2026 (#352): lenient Connection-header recovery for PVE 9.1.8-9 hosts
-        # and middlebox-stripped Upgrade tokens. See pegaprox/utils/ws_lenient.py.
-        from pegaprox.utils.ws_lenient import lenient_process_request as _lpr_vnc
-        ws_host = host if host else None
-        display_host = host or '0.0.0.0'
-        # #740 (Frisch12) — from Python 3.13 on, websockets.serve() never binds under gevent's
-        # monkey-patch (the greenlet parks in the selector, no listener appears). Hand it a socket
-        # we bind ourselves from the un-patched socket. py<=3.12 binds natively, so leave it be.
-        def _vnc_serve(bind_host):
-            if sys.version_info >= (3, 13):
-                return websockets.serve(vnc_handler, sock=gevent_listen_socket(bind_host, port), ssl=ssl_context, ping_interval=30, ping_timeout=60, process_request=_lpr_vnc)
-            return websockets.serve(vnc_handler, bind_host, port, ssl=ssl_context, ping_interval=30, ping_timeout=60, process_request=_lpr_vnc)
-        try:
-            async with _vnc_serve(ws_host):
-                print(f"VNC WebSocket Server ready on {proto}://{display_host}:{port}", flush=True)
-                server_ready.set()
-                await asyncio.Future()  # Run forever
-        except OSError as bind_err:
-            # Issue #71: IPv6 bind failed, fall back to 0.0.0.0
-            if ':' in str(host):
-                print(f"VNC WebSocket: IPv6 bind failed ({bind_err}), falling back to 0.0.0.0", flush=True)
-                async with _vnc_serve('0.0.0.0'):
-                    print(f"VNC WebSocket Server ready on {proto}://0.0.0.0:{port}", flush=True)
-                    server_ready.set()
-                    await asyncio.Future()
-            else:
-                raise
-    
-    # LW Feb 2026 - run in thread, with proper fallback for gevent environments
-    # NS May 2026 (#388 follow-up) — capture exception into a shared box so the
-    # caller waiting on server_ready can surface it loudly in the journal
-    # instead of just "may not be ready yet". Silent thread death is the
-    # hardest pattern to debug at the customer.
-    thread_err = {}  # exception sink — populated if the thread crashes pre-bind
-
-    def run_server():
-        try:
-            # Try asyncio.run() first (clean Python, no gevent)
-            asyncio.run(main())
-        except RuntimeError as e:
-            if "cannot be called from a running event loop" in str(e):
-                # NS: gevent monkey-patches asyncio, need explicit event loop
-                print("VNC WebSocket: gevent detected, using new event loop", flush=True)
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                try:
-                    loop.run_until_complete(main())
-                finally:
-                    loop.close()
-            else:
-                logging.exception(f"VNC WebSocket Server RuntimeError: {e}")
-                thread_err['err'] = ('RuntimeError', str(e))
-        except (KeyboardInterrupt, SystemExit):
-            pass
-        except OSError as e:
-            # bind failures land here — port in use, permission denied, AppArmor block, etc.
-            logging.exception(f"VNC WebSocket Server bind failed (port {port}): {e}")
-            thread_err['err'] = ('OSError', f"bind error: {e}")
-        except TypeError as e:
-            # signature mismatches with websockets library (e.g. older websockets)
-            logging.exception(f"VNC WebSocket Server TypeError (likely websockets lib version mismatch): {e}")
-            thread_err['err'] = ('TypeError', str(e))
-        except Exception as e:
-            logging.exception(f"VNC WebSocket Server crashed: {type(e).__name__}: {e}")
-            thread_err['err'] = (type(e).__name__, str(e))
-
-    print(f"VNC WebSocket: starting thread, target port {port}", flush=True)
-    ws_thread = threading.Thread(target=run_server, daemon=True, name=f'vnc-ws:{port}')
-    ws_thread.start()
-
-    # NS May 2026 (#388): if the thread is dead at this point and never set
-    # server_ready, surface WHY in the log so support can act. Silent failure
-    # was the customer-visible symptom that hid the underlying cause.
-    if server_ready.wait(timeout=5):
-        print(f"VNC WebSocket Server started successfully on port {port}", flush=True)
-    else:
-        # Wait briefly for the thread to fully die so thread_err has a chance to populate
-        ws_thread.join(timeout=1)
-        if thread_err.get('err'):
-            etype, emsg = thread_err['err']
-            logging.error(
-                f"[VNC] startup failed — thread died with {etype}: {emsg}. "
-                f"Port {port} will NOT be bound. Console connections to this server will fail. "
-                f"Most common causes: (a) port already in use by another process, "
-                f"(b) websockets library version mismatch (need ≥11.0; we expect "
-                f"the post-13.x process_request signature), "
-                f"(c) AppArmor/SELinux blocking the bind, "
-                f"(d) SSL cert path missing or unreadable. "
-                f"Run: ss -tlnp | grep ':{port}'  +  pip show websockets  +  journalctl -u pegaprox -p err"
-            )
-        elif not ws_thread.is_alive():
-            logging.error(
-                f"[VNC] startup timed out — thread died silently within 5s without setting "
-                f"server_ready and without raising an exception we could capture. "
-                f"Port {port} will NOT be bound. Probable causes: SystemExit / os._exit "
-                f"in a downstream import or a fatal C-level signal. "
-                f"Run: journalctl -u pegaprox --since '1 minute ago'"
-            )
-        else:
-            logging.warning(
-                f"[VNC] startup slow — server_ready not set after 5s but thread is still alive. "
-                f"Port {port} may bind shortly. If it never does, the asyncio event loop "
-                f"is likely blocked at startup."
-            )
+            ok, why = None, type(e).__name__
+        # the relays hold no database connection while they run, see _vnc_relay
+        get_db().release_connection()
+        if ok is None:
+            self._misses += 1
+            return self._misses < 2
+        self._misses = 0
+        if not ok:
+            logging.info(f"[CONSOLE] hung up a console of '{_sl(username)}': {why}")
+        return bool(ok)
 
 
-# Keep flask-sock version as backup (renamed)
+# MK Nov 2026 - the one VNC console. It existed twice: here for reverse proxies, and as an
+# asyncio server on port+1 that every direct install used, with Stable Mode, the SSH tunnel
+# and the #312 keepalive only over there. The browser always comes here now, on the main
+# port or on a legacy console port that serves this same app (app.py).
 @sock.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/vncwebsocket')
 def vnc_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
-    """WebSocket proxy for VNC connection via Flask-Sock (same port as main app)"""
-    import gevent
-    from gevent import spawn, sleep as gsleep
-    
-    print(f"\n{'='*60}")
-    print(f"VNC WEBSOCKET: {vm_type}/{vmid} on {node}")
-    print(f"{'='*60}")
-    
-    # #625 - see handle_vnc_websocket
+    """WebSocket proxy for the VNC console of a guest"""
+    # #625 - keyboard and mouse on a guest: the active's to hand out, or a standby's that
+    # serves users. Before a token is spent or a stable-mode key is claimed
     if not ha.consoles_here():
-        try:
-            ws.send(STANDBY_CONSOLE_ERROR)
-            ws.close(reason=1008, message=STANDBY_CONSOLE_ERROR)
-        except Exception:
-            pass
-        return
+        return _vnc_refusal(ws, STANDBY_CONSOLE_ERROR)
 
     # NS: Mar 2026 - prefer WS token, session as legacy fallback
     from pegaprox.utils.realtime import validate_ws_token
     ws_token = request.args.get('token')
     session_id = request.args.get('session')
-
     if ws_token:
         auth = validate_ws_token(ws_token)
         if not auth:
-            try: ws.send('Invalid or expired token')
-            except: pass
-            return
-        # #537/RBAC: coarse "global vm.console OR admin" pre-check dropped — _console_authz below is authoritative.
+            return _vnc_refusal(ws, 'Invalid or expired token')
     elif session_id:
         auth = validate_session(session_id)
         if not auth:
-            try: ws.send('Invalid session')
-            except: pass
-            return
+            return _vnc_refusal(ws, 'Invalid session')
     else:
-        try: ws.send('Authentication required')
-        except: pass
-        return
+        return _vnc_refusal(ws, 'Authentication required')
 
     # #1101, #1116 - see vnc_websocket_route
     user = resolve_authz_user(auth)
     if not user:
-        try: ws.send('Authentication required')
-        except: pass
-        return
-    print(f"User {user['username']} authenticated for VNC")
+        return _vnc_refusal(ws, 'Authentication required')
 
-    # H-1/H-2: cluster + per-VM gate before this proxy self-mints a PVE ticket
+    # H-1/H-2: cluster + per-VM gate before this proxy self-mints a PVE ticket.
+    # #537: the coarse "global vm.console OR admin" pre-check is gone, this is the gate,
+    # and it knows portal users and custom roles
     _ok, _why = _console_authz(user, cluster_id, vmid, vm_type, by_session=not ws_token)
     if not _ok:
-        try: ws.send('Permission denied')
-        except: pass
-        return
+        logging.info(f"[VNC] console of {_sl(cluster_id)}/{vmid} refused for "
+                     f"'{_sl(user.get('username'))}': {_why}")
+        return _vnc_refusal(ws, 'Permission denied')
 
     # MK 2026-06-04 (PR #523 / Aikido SSRF triage): `node` flows raw into the
     # PVE vncproxy URL path below. The route's string converter blocks '/'
@@ -12706,230 +12509,408 @@ def vnc_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
     # (trusted) PVE host. Validate against the same node-name shape api/nodes.py
     # uses (_NODE_NAME_RE). vmid is already int-safe via the <int:vmid> route
     # converter, and vm_type only ever reaches the URL through the qemu/lxc
-    # if/else — node is the only raw segment. (Closed the Aikido PR in favour
+    # if/else - node is the only raw segment. (Closed the Aikido PR in favour
     # of this: its vm_type regex would have regressed the qemu/lxc normalisation.)
     if not re.match(r'^[a-zA-Z][a-zA-Z0-9.\-]{0,62}$', node or '') or vm_type not in ('qemu', 'lxc'):
-        try: ws.send('Invalid node or vm_type')
-        except: pass
-        return
+        return _vnc_refusal(ws, 'Invalid node or vm_type')
 
-    # NS Oct 2026 (#988) - this socket holds a request slot for as long as the console is
-    # open: counted against the account until the request ends, and hung up with the
-    # session it was opened under (#1038)
-    hold_websocket(user['username'], ws, sid=auth.get('sid') if ws_token else session_id)
+    manager = cluster_managers.get(cluster_id)
+    if manager is None:
+        return _vnc_refusal(ws, 'Cluster not found')
 
-    if cluster_id not in cluster_managers:
-        print(f"ERROR: Cluster {cluster_id} not found")
-        return
-    
-    manager = cluster_managers[cluster_id]
-    host, port = manager.host, manager.api_port
-    
-    print(f"Target host: {host}")
-    
-    pve_ws = None
-    running = True
-    
+    # NS Oct 2026 (#988) - counted against the account until the request ends, and hung up
+    # with the session it was opened under (#1038). As a console it leaves the request
+    # pool, on budgets of its own
+    held = hold_websocket(user['username'], ws, sid=auth.get('sid') if ws_token else session_id,
+                          console=True)
+    if not held:
+        return _vnc_refusal(ws, *_console_full(held))
+
+    # MK Apr 2026 - Stable VNC Mode (D): if frontend asked for an encrypted
+    # tunnel via /console?stable=1, it gets back an enc_session id which it
+    # then passes here. We claim the matching AES-256-GCM key (one-shot,
+    # auto-expires after 60s if never claimed) and use it to wrap forwarded
+    # frames in both directions. None → plain mode (default, backwards-compat).
+    crypto_session = None
+    enc_sid = request.args.get('enc_session')
+    if enc_sid:
+        try:
+            from pegaprox.utils import vnc_crypto as _vc
+            _key = _vc.claim_session_key(enc_sid)
+            if _key:
+                crypto_session = _vc.VncCryptoSession(_key)
+                logging.info(f"[VNC] stable mode active for sid={enc_sid[:8]}...")
+            else:
+                logging.info(f"[VNC] enc_session={enc_sid[:8]}... not found / expired - plain mode")
+        except Exception as _e:
+            logging.warning(f"[VNC] crypto setup failed ({_e}) - plain mode")
+
+    ws = _RecheckedConsole(
+        ws, auth, lambda u: _console_authz(u, cluster_id, vmid, vm_type, by_session=not ws_token),
+        lambda w: _vnc_refusal(w, 'Permission denied'))
+    _vnc_relay(ws, manager, cluster_id, node, vm_type, vmid, crypto_session)
+
+
+# MK Nov 2026 - the TLS context of the console logins and tickets towards PVE, per cluster
+# and verify flag. create_default_context() reads the whole CA store, about 25 ms of the
+# hub, and every VNC open and terminal ticket made one, with verification off as well. A
+# verifying one is made again once the system's CA bundle changed.
+_console_ssl = {}
+
+
+def _ca_store_stamp():
+    paths = ssl.get_default_verify_paths()
+    stamp = []
+    for path in (paths.cafile, paths.capath):
+        try:
+            stamp.append(os.stat(path).st_mtime_ns if path else None)
+        except OSError:
+            stamp.append(None)
+    return tuple(stamp)
+
+
+def _console_ssl_context(cluster_id, verify):
+    stamp = _ca_store_stamp() if verify else None
+    known = _console_ssl.get((cluster_id, verify))
+    if known is not None and known[0] == stamp:
+        return known[1]
+    ctx = ssl.create_default_context()
+    if not verify:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    _console_ssl[(cluster_id, verify)] = (stamp, ctx)
+    return ctx
+
+
+def _pve_ws_sslopt(verify, host, target_host):
+    """sslopt of a console websocket to PVE. Through the cluster's SSH tunnel it dials
+    127.0.0.1: a verifying connection still checks the certificate against the node's own
+    name, or every console of a cluster with ssl_verify on and the tunnel failed on a name
+    the certificate never holds."""
+    if not verify:
+        return {"cert_reqs": ssl.CERT_NONE}
+    return {"server_hostname": host} if target_host != host else {}
+
+
+def _pve_socket_readable(s, timeout):
+    """True once the socket under a PVE websocket has something to read, False after
+    timeout. OpenSSL may already hold a decrypted record the socket no longer shows.
+    Not select(): it refuses a descriptor above 1023, a busy instance holds more than
+    that, and every console opened past it ended in its first second. gevent's watcher
+    has no such ceiling."""
+    from gevent.socket import wait_read
     try:
-        import urllib.parse
-        import urllib.request
-        import json
-        import websocket
-        
-        # Create SSL context
-        ssl_context = ssl.create_default_context()
-        # NS Jul 2026 (CodeAnt) — gate TLS verify on the per-cluster ssl_verify flag
+        if s.pending():
+            return True
+    except AttributeError:
+        pass
+    try:
+        wait_read(s.fileno(), timeout=timeout)
+    except socket.timeout:
+        return False
+    return True
+
+
+def _vnc_relay(ws, manager, cluster_id, node, vm_type, vmid, crypto_session=None):
+    """Get the vncproxy, dial PVE (through the cluster's SSH tunnel when it has one) and
+    move RFB both ways until either side ends. crypto_session: Stable Mode, or None."""
+    import gevent
+    import urllib.request
+    import websocket
+
+    host, port = manager.host, manager.api_port
+    pve_ws = None
+    tunnel_endpoint = None
+    try:
+        # NS Jul 2026 (CodeAnt) - gate TLS verify on the per-cluster ssl_verify flag
         # (default off: PVE ships self-signed; honoured when the admin enables it).
         _verify_tls = bool(getattr(manager, '_ssl_verify', False))
-        if not _verify_tls:
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = ssl.CERT_NONE
+        ssl_context = _console_ssl_context(cluster_id, _verify_tls)
         from pegaprox.core.manager import pve_opener
         opener = pve_opener(ssl_context)
-        
-        # Step 1: Login - not on a token cluster, there is no password (#955)
+
+        # Login to Proxmox for an auth ticket. Not on a token cluster: config.user and
+        # pass_ are the token id and secret there, PVE answers 401 (#955).
         _token_auth = _console_uses_token(manager)
         pve_ticket = csrf_token = None
         if not _token_auth:
-            print(f"Step 1: Login...")
-            login_data = urlencode({
-                'username': manager.config.user,
-                'password': manager.config.pass_
-            }).encode('utf-8')
-        
             login_req = urllib.request.Request(
                 f"https://{manager.auth_host}:{port}/api2/json/access/ticket",
-                data=login_data, method='POST'
-            )
-        
+                data=urlencode({'username': manager.config.user,
+                                'password': manager.config.pass_}).encode('utf-8'),
+                method='POST')
             with opener.open(login_req, timeout=10) as response:
                 login_result = json.loads(response.read().decode('utf-8'))
-
             pve_ticket = login_result['data']['ticket']
             csrf_token = login_result['data']['CSRFPreventionToken']
-            print(f"Got PVE ticket")
 
-        # MK Apr 2026 (#352 follow-up) — single-vncproxy mode. If the JS
-        # already got a vncproxy ticket+port via /console, reuse it so the VNC
-        # password noVNC uses matches the password PVE's vncterm expects. PVE
-        # 9.1.x generates fresh random VNC password per vncproxy call.
+        # MK Apr 2026 (#352 follow-up) - single-vncproxy mode. If the JS already got a
+        # vncproxy ticket+port via /console, reuse it so the VNC password noVNC uses matches
+        # the one PVE's vncterm expects: PVE 9.1.x makes a fresh random password per
+        # vncproxy call, two calls = two passwords and RFB auth fails (the recv=60B +
+        # ttfb≈1s pattern). Validated first, garbage falls back to a fresh vncproxy.
+        # MK Sep 2026 (#945, #956) - the vncproxy port goes in its OWN variable, `port`
+        # stays the API port of the URL authority. Reusing the browser's ticket also means
+        # the upgrade presents the manager's auth, not a fresh login cookie (#945.2 / #955).
         pve_port_q = request.args.get('pve_port')
         pve_ticket_q = request.args.get('pve_ticket')
         _ppt_ok, _ppt_port = _safe_vnc_passthrough(pve_port_q, pve_ticket_q)
-        # MK Sep 2026 (#945, #956) - the vncproxy port goes in its OWN variable. It
-        # used to overwrite `port`, which still had to be the API port for the URL
-        # authority two steps down, so the upgrade was dialled against :5900 and got
-        # ECONNREFUSED. Reusing the browser's ticket also means the upgrade has to
-        # present the manager's auth, not a fresh login cookie (#945.2 / #955).
         _reuse_manager_auth = False
         if pve_port_q and pve_ticket_q and _ppt_ok:
-            vnc_ticket = pve_ticket_q
-            vnc_port = _ppt_port
+            vnc_ticket, vnc_port = pve_ticket_q, _ppt_port
             _reuse_manager_auth = True
-            print(f"Reusing JS-issued vncproxy ticket port={vnc_port}")
         elif _token_auth:
             vnc_ticket, vnc_port = _vncproxy_via_manager(manager, node, vm_type, vmid)
             _reuse_manager_auth = True
         else:
-            print(f"Step 2: Get VNC ticket...")
-            if vm_type == 'qemu':
-                vnc_url = f"https://{host}:{port}/api2/json/nodes/{node}/qemu/{vmid}/vncproxy"
-            else:
-                vnc_url = f"https://{host}:{port}/api2/json/nodes/{node}/lxc/{vmid}/vncproxy"
-            vnc_data = urlencode({'websocket': '1'}).encode('utf-8')
-            vnc_req = urllib.request.Request(vnc_url, data=vnc_data, method='POST')
+            kind = 'qemu' if vm_type == 'qemu' else 'lxc'
+            vnc_req = urllib.request.Request(
+                f"https://{host}:{port}/api2/json/nodes/{node}/{kind}/{vmid}/vncproxy",
+                data=urlencode({'websocket': '1'}).encode('utf-8'), method='POST')
             vnc_req.add_header('Cookie', f'PVEAuthCookie={pve_ticket}')
             vnc_req.add_header('CSRFPreventionToken', csrf_token)
             with opener.open(vnc_req, timeout=10) as response:
                 vnc_result = json.loads(response.read().decode('utf-8'))
             vnc_ticket = vnc_result['data']['ticket']
             vnc_port = vnc_result['data']['port']
-            print(f"Got VNC ticket, port={vnc_port} (no JS pass-through - PVE 9.1.x users may hit issue #352)")
-        
-        # Step 3: Connect to Proxmox WebSocket
-        print(f"Step 3: Connect to Proxmox...")
-        pve_ws_path = _pve_console_ws_path(node, vm_type, vmid, vnc_port, vnc_ticket)
-        pve_ws_url = f"wss://{host}:{port}{pve_ws_path}"
+            logging.warning(f"[VNC] no pve_port/pve_ticket in URL - issued fresh vncproxy "
+                            f"(port={vnc_port}); PVE 9.1.x may refuse the RFB password (#352)")
 
+        pve_ws_path = _pve_console_ws_path(node, vm_type, vmid, vnc_port, vnc_ticket)
+
+        # MK Apr 2026 - VNC SSH-Tunnel-Mode (D2 / second leg). A cluster with vnc_tunnel
+        # gets a persistent SSH connection to the PVE node that forwards
+        # localhost:RAND → pve:<api port>, so the WSS bytes ride inside SSH, which a
+        # TLS-inspection engine cannot open. One pooled transport, a local port per session.
+        # MK Sep 2026 (#956) - the cluster's API port, not a literal 8006.
+        target_host, target_port = host, port
+        try:
+            _use_tunnel = _vnc_tunnel_wanted(manager)
+        except Exception:
+            _use_tunnel = False
+        if _use_tunnel:
+            try:
+                from pegaprox.utils import vnc_tunnel as _vt
+                tunnel_endpoint = _vt.acquire(
+                    cluster_id=cluster_id,
+                    pve_host=host,
+                    ssh_user=node_login(manager.config),
+                    ssh_port=node_ssh_port(manager.config),
+                    ssh_key_content=getattr(manager.config, 'ssh_key', '') or '',
+                    ssh_password=ssh_password_to(manager, host),
+                    target_host='127.0.0.1',
+                    target_port=port,
+                )
+                target_host, target_port = '127.0.0.1', tunnel_endpoint.local_port
+                logging.info(f"[VNC] SSH tunnel mode active for cluster={cluster_id}: WSS routed "
+                             f"via 127.0.0.1:{target_port} → SSH → {host}:{port}")
+            except Exception as _tun_err:
+                logging.warning(f"[VNC] SSH tunnel setup failed ({_tun_err}) - direct WSS to "
+                                f"{host}:{port}; TLS inspection may still interfere")
+                tunnel_endpoint = None
+                target_host, target_port = host, port
+
+        _connect_started = time.monotonic()
         pve_ws = websocket.create_connection(
-            pve_ws_url,
-            sslopt=({} if _verify_tls else {"cert_reqs": ssl.CERT_NONE}),
-            header=_pve_console_ws_auth(manager, pve_ticket,
-                                        reuse_manager_auth=_reuse_manager_auth),
+            f"wss://{target_host}:{target_port}{pve_ws_path}",
+            sslopt=_pve_ws_sslopt(_verify_tls, host, target_host),
+            header=_pve_console_ws_auth(manager, pve_ticket, reuse_manager_auth=_reuse_manager_auth),
             redirect_limit=0,
-            timeout=VNC_PVE_CONNECT_TIMEOUT
+            timeout=VNC_PVE_CONNECT_TIMEOUT,
         )
         _refuse_ws_redirect(pve_ws)
-        # MK Apr 2026 — TCP_NODELAY + keepalive (consolidated helper)
+        _connect_ms = int((time.monotonic() - _connect_started) * 1000)
+        # MK Apr 2026 - TCP_NODELAY + keepalive: no 40 ms input lag, and stateful
+        # firewalls keep the session through natural idle periods
         _apply_vnc_socket_options(pve_ws.sock)
-
-        print(f"✓ Connected!")
-        # #713 — pve_ws is a single SSL object; a concurrent SSL_read (the reader
-        # greenlet below) and SSL_write (this main loop / a keepalive) splice a TLS
-        # record and pveproxy tears the session with a tlsv1 decode-error. The
-        # standalone vnc_handler leg already funnels its pve_ws ops through one lock;
-        # the reverse-proxy / geventwebsocket console lands HERE on the main port and
-        # needed the same. Bounded read slice so the writer isn't starved on an empty recv —
-        # and short enough that an outbound pointer event doesn't inherit it (the 1.1.0 jitter).
-        pve_ws.settimeout(VNC_PVE_RECV_SLICE)
-        _pve_io_lock = threading.Lock()
-
-        bytes_sent = 0
-        bytes_received = 0
-        # #713 - why it ended, first one wins; printed at WARNING when it was an error
-        ended = []
-
-        # Greenlet to read from Proxmox and send to client
-        def proxmox_to_client():
-            nonlocal bytes_received, running
-            try:
-                while running:
-                    try:
-                        with _pve_io_lock:
-                            data = pve_ws.recv()
-                        if data:
-                            bytes_received += len(data)
-                            ws.send(data)
-                    except websocket.WebSocketTimeoutException:
-                        gsleep(0.01)
-                    except websocket.WebSocketConnectionClosedException:
-                        ended.append(('PVE closed', False))
-                        running = False
-                        break
-                    except Exception as e:
-                        if running:
-                            ended.append((f'PVE->Client: {e}', True))
-                        running = False
-                        break
-            except Exception as e:
-                ended.append((f'PVE->Client crashed: {e}', True))
-                running = False
-        
-        # Start the proxmox reader greenlet
-        pve_reader = spawn(proxmox_to_client)
-        
-        print(f"Step 4: Proxy running...")
-        
-        # Main loop: read from client, send to Proxmox
-        while running:
-            try:
-                data = ws.receive(timeout=0.1)
-                if data is None:
-                    # MK Sep 2026 (#945.4) - simple-websocket returns None for BOTH
-                    # "timed out with nothing to read" and "the peer is gone", and
-                    # this read times out ten times a second by design. Treating it
-                    # as a disconnect ended the session ~0.1s after it opened unless
-                    # the browser happened to send something first. Ask the socket
-                    # whether it is actually still connected.
-                    if getattr(ws, 'connected', False):
-                        gsleep(0.01)
-                        continue
-                    ended.append(('browser closed', False))
-                    running = False
-                    break
-                if data:
-                    bytes_sent += len(data)
-                    # #713 - outside the timeout handling below: that one is for the
-                    # browser's read. A write to PVE that times out was swallowed by it,
-                    # and the next frame went out behind a partial one.
-                    try:
-                        with _pve_io_lock:
-                            write_with_deadline(pve_ws, pve_ws.send, data)
-                    except Exception as e:
-                        ended.append((f'Client->PVE: {e}', True))
-                        running = False
-                        break
-            except TimeoutError:
-                gsleep(0.01)
-            except Exception as e:
-                if "timed out" not in str(e).lower() and "timeout" not in str(e).lower():
-                    ended.append(('browser closed', False) if 'closed' in str(e).lower()
-                                 else (f'browser: {e}', True))
-                    running = False
-                    break
-                gsleep(0.01)
-        
-        running = False
-        pve_reader.kill()
-        
-        _reason, _failed = ended[0] if ended else ('browser closed', False)
-        logging.log(logging.WARNING if _failed else logging.INFO,
-                    f"[VNC] session ended host={host} vm={vm_type}/{vmid} reason={_reason} "
-                    f"sent={bytes_sent}B recv={bytes_received}B")
-        
+        logging.info(f"[VNC] connected to {host} for {vm_type}/{vmid} in {_connect_ms}ms")
+        if _connect_ms > 3000:
+            logging.warning(f"[VNC] slow PVE connect: {_connect_ms}ms - possible TLS-inspection "
+                            f"/ EDR latency on the path to {host}")
     except Exception as e:
-        logging.exception(f"SSH proxy error: {type(e).__name__}: {e}")
-    finally:
-        running = False
-        if pve_ws:
+        logging.warning(f"[VNC] console of {vm_type}/{vmid} on {host} did not open: "
+                        f"{type(e).__name__}: {e}")
+        if pve_ws is not None:
             try:
                 pve_ws.close()
-            except:
+            except Exception:
                 pass
-        print(f"{'='*60}\n")
+        if tunnel_endpoint is not None:
+            try:
+                tunnel_endpoint.stop()
+            except Exception:
+                pass
+        return _vnc_refusal(ws, f'Could not open the console on Proxmox VE: {type(e).__name__}', 1011)
+
+    # #713 - pve_ws is one SSL object. A read and a write on it at the same time can splice
+    # a TLS record and pveproxy tears the session with a tlsv1 decode-error, so every
+    # operation on it goes through this lock, and a read waits at most the slice for a
+    # frame that is still arriving (websocket-client keeps the partial frame for the next
+    # read, nothing is lost) before it hands the lock to a writer.
+    pve_ws.settimeout(VNC_PVE_RECV_SLICE)
+    _pve_io_lock = threading.Lock()
+    state = {'on': True, 'sent': 0, 'recv': 0, 'ttfb': None}
+    # why the session ended, first one wins - an error goes out at WARNING below
+    ended = []
+    _session_started = time.monotonic()
+
+    def _stop(reason, failed):
+        ended.append((reason, failed))
+        state['on'] = False
+
+    def _pve_readable():
+        # waits for PVE outside the lock: a still screen costs a wakeup a second instead
+        # of a hundred, and the browser's input never queues behind an empty read.
+        s = pve_ws.sock
+        if s is None:
+            raise websocket.WebSocketConnectionClosedException('socket is already closed')
+        return _pve_socket_readable(s, 1.0)
+
+    def proxmox_to_client():
+        """PVE → browser. In Stable Mode the plain RFB from PVE goes out wrapped in
+        AES-256-GCM, so a middlebox re-encrypting our TLS sees ciphertext it cannot
+        pattern-match or change. However it ends, the session ends with it."""
+        try:
+            _pump_from_pve()
+        except Exception as e:
+            _stop(f'PVE->Client crashed: {type(e).__name__}: {e}', True)
+        finally:
+            state['on'] = False
+
+    def _pump_from_pve():
+        while state['on']:
+            try:
+                if not _pve_readable():
+                    continue
+                with _pve_io_lock:
+                    data = pve_ws.recv()
+            except websocket.WebSocketTimeoutException:
+                continue
+            except websocket.WebSocketConnectionClosedException:
+                return _stop('PVE closed', False)
+            except Exception as e:
+                if state['on']:
+                    _stop(f'PVE->Client: {e}', True)
+                return
+            if isinstance(data, str):
+                if not data:
+                    # websocket-client answers a close frame with ''
+                    return _stop('PVE closed', False)
+                data = data.encode('latin-1', errors='replace')
+            if not data:
+                continue
+            if state['ttfb'] is None:
+                state['ttfb'] = int((time.monotonic() - _session_started) * 1000)
+            state['recv'] += len(data)
+            if crypto_session is not None:
+                data = crypto_session.encrypt(data)
+            try:
+                ws.send(data)
+            except Exception as e:
+                if state['on']:
+                    _stop('browser closed' if 'close' in str(e).lower() else f'browser: {e}',
+                          'close' not in str(e).lower())
+                return
+
+    def pve_keepalive():
+        """Keepalive for pvedaemon's idle timeout (#312). A WS ping every 15 s and an RFB
+        FramebufferUpdateRequest every 20 s: pveproxy sits between us and qemu and can time
+        out on RFB traffic, not WS frames. The request (8 bytes, big-endian: type 3,
+        incremental 1, x 0, y 0, w 0xFFFF, h 0xFFFF; the server clamps) produces real RFB
+        traffic end to end. 15 s grace first so the RFB handshake is done before any byte
+        of ours goes in."""
+        rfb_fb_update_request = b'\x03\x01\x00\x00\x00\x00\xff\xff\xff\xff'
+        next_rfb_at = time.monotonic() + 15 + 20
+        while state['on']:
+            gevent.sleep(15)
+            if not state['on']:
+                return
+            try:
+                with _pve_io_lock:
+                    write_with_deadline(pve_ws, pve_ws.ping)
+            except Exception as e:
+                return _stop(f'keepalive ping to PVE: {e}', True)
+            now = time.monotonic()
+            if now >= next_rfb_at:
+                try:
+                    with _pve_io_lock:
+                        write_with_deadline(pve_ws, pve_ws.send_binary, rfb_fb_update_request)
+                    next_rfb_at = now + 20
+                except Exception as e:
+                    return _stop(f'RFB keepalive to PVE: {e}', True)
+
+    # MK Nov 2026 - the relay reads nothing from the database, and the connection this
+    # greenlet opened while the console signed in stayed open for as long as it relays
+    get_db().release_connection()
+    helpers = [gevent.spawn(proxmox_to_client), gevent.spawn(pve_keepalive)]
+    try:
+        # browser → PVE. In Stable Mode each frame is an AES-256-GCM blob; unwrapping it
+        # checks the tag, so bytes a middlebox changed end the session with 4099 and a
+        # clear reason instead of a confusing RFB 'Authentication failed' later.
+        while state['on']:
+            try:
+                data = ws.receive(timeout=1)
+            except Exception:
+                if state['on']:
+                    _stop('browser closed', False)
+                break
+            if data is None:
+                # MK Sep 2026 (#945.4) - simple-websocket returns None for a read that timed
+                # out and for a peer that is gone alike
+                if getattr(ws, 'connected', False):
+                    continue
+                _stop('browser closed', False)
+                break
+            state['sent'] += len(data)
+            if isinstance(data, str):
+                data = data.encode('latin-1', errors='replace')
+            if crypto_session is not None:
+                try:
+                    data = crypto_session.decrypt(data)
+                except Exception as _crypto_err:
+                    logging.warning(f"[VNC] integrity check FAILED on browser→PVE frame "
+                                    f"(host={host} vm={vm_type}/{vmid}): {_crypto_err}. "
+                                    "TLS-inspection / EDR is modifying packets mid-flight.")
+                    _stop('integrity check failed', True)
+                    _vnc_refusal(ws, f'integrity_check_failed: {_crypto_err}', 4099)
+                    break
+            # #713 - a write to PVE that times out halfway ends the session, nothing may
+            # follow a partial record
+            try:
+                with _pve_io_lock:
+                    write_with_deadline(pve_ws, pve_ws.send, data)
+            except Exception as e:
+                _stop(f'Client->PVE: {e}', True)
+                break
+    finally:
+        state['on'] = False
+        gevent.killall(helpers, block=False)
+        # MK Apr 2026 - richer session-end diagnostic. Helps support correlate short / weird
+        # sessions with network / inspection issues. Easy to grep, machine-parseable.
+        _duration_ms = int((time.monotonic() - _session_started) * 1000)
+        _ttfb = state['ttfb']
+        _short_session = _duration_ms < 5000 and state['recv'] < 4096
+        _reason, _failed = ended[0] if ended else ('unknown', False)
+        logging.log(
+            logging.WARNING if (_short_session or _failed) else logging.INFO,
+            f"[VNC] session ended host={host} vm={vm_type}/{vmid} reason={_reason} "
+            f"connect={_connect_ms}ms ttfb={f'{_ttfb}ms' if _ttfb is not None else 'never'} "
+            f"duration={_duration_ms}ms sent={state['sent']}B recv={state['recv']}B"
+            f"{' SHORT_OR_EMPTY - middlebox/EDR may be interfering' if _short_session else ''}")
+        # the TLS close of a tunnelled leg whose far end is gone can hang
+        try:
+            with gevent.Timeout(2):
+                pve_ws.close()
+        except (Exception, gevent.Timeout):
+            pass
+        if tunnel_endpoint is not None:
+            try:
+                tunnel_endpoint.stop()
+            except Exception as _tend:
+                logging.debug(f"[VNC] tunnel cleanup error: {_tend}")
 
 
-# NS May 2026 — Proxmox built-in termproxy (xterm.js) for LXC + QEMU.
+# NS May 2026 - Proxmox built-in termproxy (xterm.js) for LXC + QEMU.
 # Same idea as the VNC proxy above but talks PVE's text-frame termproxy
 # protocol instead of RFB. No second login: the PegaProx session is
 # already trusted to act as the cluster admin user, so we log into PVE
@@ -12949,12 +12930,12 @@ def vnc_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/termproxy', methods=['POST'])
 @require_auth(perms=['vm.console'])
 def get_termproxy_ticket_api(cluster_id, node, vm_type, vmid):
-    """NS May 2026 — issues a PVE termproxy ticket for a VM/CT.
+    """NS May 2026 - issues a PVE termproxy ticket for a VM/CT.
 
     Server-side: log into PVE with cluster credentials (NOT API token, since
-    termproxy needs a real session cookie), POST /termproxy, return both the
-    auth_ticket (used as PVEAuthCookie) and the termproxy_ticket (used as
-    ?vncticket=) so the standalone WS server can complete the handshake.
+    termproxy needs a real session cookie), POST /termproxy, return the
+    termproxy_ticket (used as ?vncticket=) for the terminal socket, which mints
+    its own PVEAuthCookie (vm_terminal_websocket_proxy).
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -12982,18 +12963,13 @@ def get_termproxy_ticket_api(cluster_id, node, vm_type, vmid):
     if password_login(mgr.config):
         return jsonify({'error': 'Cluster has no stored password — termproxy needs user/pass auth (API tokens cannot mint termproxy tickets).'}), 400
 
-    import ssl as _ssl
     import urllib.request as _urlreq
     from urllib.parse import urlencode as _urlencode
-    ssl_ctx = _ssl.create_default_context()
     # NS Jul 2026 (CodeAnt) — gate TLS verify on the per-cluster ssl_verify flag
     # (default off: PVE ships self-signed; honoured when the admin enables it).
     _verify_tls = bool(getattr(mgr, '_ssl_verify', False))
-    if not _verify_tls:
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = _ssl.CERT_NONE
     from pegaprox.core.manager import pve_opener
-    opener = pve_opener(ssl_ctx)
+    opener = pve_opener(_console_ssl_context(cluster_id, _verify_tls))
     host, port = mgr.host, mgr.api_port
 
     # Step 1: real PVE session login
@@ -13036,10 +13012,9 @@ def get_termproxy_ticket_api(cluster_id, node, vm_type, vmid):
 
     # NS 2026-06-05 (security audit C-1): the PVE session ticket (auth_ticket =
     # PVEAuthCookie = effectively root on pve:8006) is NO LONGER returned to the
-    # browser. The standalone WS subprocess fetches it server-side via the
-    # cluster-creds / ws-token-validate internal path right before the PVE WS
-    # connect. Only the per-console termproxy ticket (scoped to this vmid:port)
-    # leaves to the client.
+    # browser. The terminal socket mints it server-side right before the PVE WS
+    # connect (vm_terminal_websocket_proxy). Only the per-console termproxy ticket
+    # (scoped to this vmid:port) leaves to the client.
     return jsonify({
         'success': True,
         'host': host,
@@ -13052,950 +13027,386 @@ def get_termproxy_ticket_api(cluster_id, node, vm_type, vmid):
     })
 
 
-def start_ssh_websocket_server(port=5002, ssl_cert=None, ssl_key=None, host='0.0.0.0'):
-    """Start a dedicated WebSocket server for SSH terminal proxying
-    
-    runs as separate process to avoid gevent/asyncio conflicts.
-    Gevent monkey-patches asyncio which breaks the websockets library.
-    By using a subprocess, we get a clean Python interpreter.
-    """
-    import subprocess
-    import sys
-    import os
-    
-    # Create a standalone script that runs the SSH WebSocket server
-    server_script = '''#!/usr/bin/env python3
-"""Standalone SSH WebSocket Server - runs without gevent"""
-import asyncio
-import ssl
-import json
-import re
-import sys
-import os
-import errno
-import stat
-import tempfile
-import warnings
-warnings.filterwarnings('ignore')
-
-PORT = int(os.environ.get('SSH_WS_PORT', 5002))
-BIND_HOST = os.environ.get('SSH_WS_HOST', '0.0.0.0')
-SSL_CERT = os.environ.get('SSH_WS_SSL_CERT', '')
-SSL_KEY = os.environ.get('SSH_WS_SSL_KEY', '')
-PEGAPROX_URL = os.environ.get('PEGAPROX_URL', 'http://127.0.0.1:5000')
-# shows the main app it is talking to the console server it started (api/realtime.py
-# CONSOLE_SERVER_HEADER); only then do /validate and cluster-creds hand back the cluster
-# context
-CONSOLE_HEADERS = {'X-PegaProx-Console-Server': os.environ.get('PEGAPROX_CONSOLE_SECRET', '')}
-
-try:
-    import websockets
-    import paramiko
-    import requests
-    import urllib3
-    urllib3.disable_warnings()
-except ImportError as e:
-    print(f"Missing library: {e}")
-    sys.exit(1)
-
-import threading
-# Serialize known_hosts writes across concurrent WS connections in this
-# subprocess: a TOFU host-key save must not race another and corrupt the file
-# (mirrors the main app's _persist_lock, which this standalone can't import).
-_KH_WRITE_LOCK = threading.Lock()
-
-
-# MK Nov 2026 - the two below are inlined from utils/ssh_security.py, which this script
-# cannot import. A key that never reaches the disk is trusted again on the next connect,
-# with whatever key that one shows, so no first use without a known_hosts we can write.
-def _kh_writable(path):
-    # the save puts a temp file next to known_hosts and renames it over, so the folder
-    # has to take new files and an existing file must not be read-only
-    target = os.path.realpath(path)
-    if os.path.exists(target) and not os.access(target, os.W_OK):
-        return False
-    return os.access(os.path.dirname(target) or '.', os.W_OK | os.X_OK)
-
-
-def _write_kh(path, write):
-    """Replace known_hosts with what write(tmp) puts into a temp file next to it.
-    paramiko's save() truncates first, so a write that failed half way left a shorter
-    file and every pin after the cut read as unknown. The rename leaves either file."""
-    target = os.path.realpath(path)
-    st = None
-    if os.path.exists(target):
-        if not os.access(target, os.W_OK):
-            raise PermissionError(errno.EACCES, 'known_hosts is read-only', target)
-        st = os.stat(target)
-    fd, tmp = tempfile.mkstemp(prefix='.ssh_known_hosts.', dir=os.path.dirname(target) or '.')
-    os.close(fd)
+def _text_console_refusal(ws, message, code=1008):
+    """End a shell or terminal socket: the page shows {'status': 'error'} in the terminal,
+    the close carries the same reason."""
     try:
-        write(tmp)
-        fd = os.open(tmp, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        if st is not None:
-            os.chmod(tmp, stat.S_IMODE(st.st_mode))
-            try:
-                os.chown(tmp, st.st_uid, st.st_gid)
-            except OSError:
-                pass
-        os.replace(tmp, target)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-async def _refused_as_standby(ws, resp):
-    """#625 - on a standby the main app answers 409 HA_STANDBY to the validate and
-    cluster-creds calls. Hand its sentence to the browser instead of calling it a bad
-    session. True when it did and the socket is closed."""
-    if resp is None or resp.status_code != 409:
-        return False
-    try:
-        body = resp.json() or {}
+        ws.send(json.dumps({'status': 'error', 'message': message}))
+        ws.close(reason=code, message=str(message)[:120])
     except Exception:
-        return False
-    if body.get('code') != 'HA_STANDBY':
-        return False
-    await ws.send(json.dumps({'status': 'error', 'message': body.get('error') or 'Consoles are only available on the active instance.'}))
-    await ws.close(1008, "standby")
-    return True
+        pass
 
 
-async def _refused_ssh_off(ws, resp):
-    """The main app answers 409 SSH_DISABLED for the node shell of a cluster with SSH
-    switched off. Its sentence goes to the browser; True when the socket is closed."""
-    if resp is None or resp.status_code != 409:
-        return False
-    try:
-        body = resp.json() or {}
-    except Exception:
-        return False
-    if body.get('code') != 'SSH_DISABLED':
-        return False
-    await ws.send(json.dumps({'status': 'error', 'message': body.get('error') or 'SSH is switched off for this cluster'}))
-    await ws.close(1008, "ssh disabled")
-    return True
+def _console_ws_auth(ws, refuse):
+    """The ws token, or the legacy ?session=, of a console socket, and the account behind
+    it: (auth, user, by_session), or None after refuse() told the page why."""
+    from pegaprox.utils.realtime import validate_ws_token
+    ws_token = request.args.get('token')
+    session_id = request.args.get('session')
+    if ws_token:
+        auth = validate_ws_token(ws_token)
+        if not auth:
+            refuse(ws, 'Invalid or expired token')
+            return None
+    elif session_id:
+        auth = validate_session(session_id)
+        if not auth:
+            refuse(ws, 'Invalid session')
+            return None
+    else:
+        refuse(ws, 'Authentication required')
+        return None
+    user = resolve_authz_user(auth)
+    if not user:
+        refuse(ws, 'Authentication required')
+        return None
+    return auth, user, not ws_token
 
 
-async def ssh_handler(websocket):
-    """SSH WebSocket handler with user credential prompt and SSH key support
-    
-    MK: Supports both password and SSH key authentication
-    The node's address comes from the main app, the page's ?ip= is not read (#1143)
-    """
-    path = websocket.request.path if hasattr(websocket, 'request') else websocket.path
-    print(f"SSH WebSocket connection: {path}")
-    
-    from urllib.parse import urlparse, parse_qs, unquote, quote_plus
-    parsed = urlparse(path)
-    query = parse_qs(parsed.query)
-    ws_token = query.get('token', [None])[0]
-    session_id = query.get('session', [None])[0]  # LW: backwards compat
-
-    # NS May 2026 — accept both shell and termproxy paths.
-    # termproxy: /api/clusters/<cid>/vms/<node>/<vm_type>/<vmid>/termwebsocket
-    #            with ?ticket=, ?port=, ?user=, ?host= from the frontend.
-    m_term = re.match(r'/api/clusters/([^/]+)/vms/([^/]+)/(qemu|lxc)/([0-9]+)/termwebsocket', parsed.path)
-    if m_term:
-        await termproxy_handler(websocket, query, m_term, ws_token, session_id)
+# NS May 2026 - Proxmox termproxy proxy.
+# The page has already POSTed /termproxy and got a ticket for this guest; it sends
+# ticket+port+host+user as query params on the WS open. We connect to PVE's vncwebsocket
+# with that ticket, send the `user:ticket\n` handshake, wait for "OK", then move bytes
+# both ways. No SSH, no second login - the cluster auth happens server-side.
+# MK Nov 2026 - on the main port now. It only existed inside the SSH console server on
+# port+2, so behind a proxy that sends everything to the main port there was no terminal.
+# In this process the socket checks the guest itself (_console_authz); port+2 could only
+# ask for the cluster and left the guest to the ticket call.
+@sock.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/termwebsocket')
+def vm_terminal_websocket_proxy(ws, cluster_id, node, vm_type, vmid):
+    """WebSocket proxy for the xterm.js terminal of a guest"""
+    # #625 - see vnc_websocket_proxy
+    if not ha.consoles_here():
+        return _text_console_refusal(ws, STANDBY_CONSOLE_ERROR)
+    signed_in = _console_ws_auth(ws, _text_console_refusal)
+    if signed_in is None:
         return
+    auth, user, by_session = signed_in
+    _ok, _why = _console_authz(user, cluster_id, vmid, vm_type, by_session=by_session)
+    if not _ok:
+        logging.info(f"[TERMPROXY] terminal of {_sl(cluster_id)}/{vmid} refused for "
+                     f"'{_sl(user.get('username'))}': {_why}")
+        return _text_console_refusal(ws, 'Permission denied')
+    # the node name goes into the PVE path, see vnc_websocket_proxy
+    if not re.match(r'^[a-zA-Z][a-zA-Z0-9.\-]{0,62}$', node or '') or vm_type not in ('qemu', 'lxc'):
+        return _text_console_refusal(ws, 'Invalid node or vm_type')
+    mgr = cluster_managers.get(cluster_id)
+    if mgr is None:
+        return _text_console_refusal(ws, 'Cluster not found')
 
-    # Match both /shell and /shellws
-    match = re.match(r'/api/clusters/([^/]+)/nodes/([^/]+)/shell(?:ws)?', parsed.path)
-    if not match:
-        print(f"Invalid path: {parsed.path}")
-        await websocket.send('{"status":"error","message":"Invalid path"}')
-        await websocket.close(1008, "Invalid path")
-        return
+    pve_ticket = request.args.get('ticket') or ''
+    pve_host = request.args.get('host') or ''
+    pve_user = request.args.get('user') or ''
+    _port_ok, pve_port = _safe_vnc_passthrough(request.args.get('port'), pve_ticket)
+    if not (_port_ok and pve_host and pve_user) or any(c in pve_user for c in '\r\n\x00:'):
+        return _text_console_refusal(ws, 'Missing termproxy params')
 
-    cluster_id, node = match.groups()
-    print(f"Cluster: {cluster_id}, Node: {node}")
-
-    # NS: Mar 2026 - prefer WS token auth (single-use, doesn't leak session)
-    auth_token = ws_token or session_id
-    if not auth_token:
-        print("No token or session provided")
-        await websocket.send('{"status":"error","message":"No auth token provided"}')
-        await websocket.close(1008, "No auth")
-        return
-
-    # Validate via main server. MK May 2026 - when called with ws_token + cluster_id,
-    # the response now also carries `cluster_context` (host/node_ips/ssh_port) so we
-    # don't need a second authenticated round-trip. The WS subprocess holds only the
-    # consumed ws-token, no session cookie, so cluster-creds was previously
-    # unreachable from here.
-    node_ip = None
-    cluster_host = None
-    node_ips = {}
-    ssh_port = 22
-    known_only = False
-
-    def _ssh_port_of(v):
-        # JB Nov 2026 - both answers carry the cluster's ssh_port for this login; a number
-        # in range or 22, the way the app reads it
-        try:
-            p = int(v)
-        except (TypeError, ValueError):
-            return 22
-        return p if 0 < p < 65536 else 22
-    try:
-        if ws_token:
-            # NS Aug 2026 (Aikido pentest) — shell=node makes /validate enforce the node.shell
-            # permission for this node SSH shell (the VM termproxy path deliberately omits it).
-            # MK Oct 2026 (#1143) - the token quoted too: ?token=x%26shell%3D1 came out as a
-            # shell=1 ahead of ours, and /validate reads the first one, node.shell skipped.
-            validate_url = (
-                f"{PEGAPROX_URL}/api/ws/token/validate"
-                f"?token={quote_plus(ws_token)}&cluster_id={quote_plus(cluster_id)}&node={quote_plus(node)}&shell=node"
-            )
-            print(f"Validating WS token (cluster={cluster_id}, node={node})...")
-        else:
-            validate_url = f"{PEGAPROX_URL}/api/auth/validate"
-            print("Validating session (legacy)...")
-
-        headers = dict(CONSOLE_HEADERS, **({'X-Session-ID': session_id} if session_id else {}))
-        cookies = {'session': session_id} if session_id else {}
-        # nosec B501 — localhost-to-PegaProx (PEGAPROX_URL = 127.0.0.1:port) with our
-        # own self-signed cert. Same-host trust boundary; attacker with local
-        # cert-read access already has more direct attack paths. MK 2026-06-04.
-        # MK Oct 2026 (#1143) - the token check also looks up the node's address now, which
-        # can probe the node: more time than a bare check needs.
-        r = requests.get(validate_url, cookies=cookies, headers=headers, timeout=30, verify=False)
-
-        if await _refused_as_standby(websocket, r) or await _refused_ssh_off(websocket, r):
-            return
-        if r.status_code == 403:
-            print(f"Auth failed: 403 (no access to cluster {cluster_id})")
-            await websocket.send(json.dumps({'status': 'error', 'message': f'No access to cluster {cluster_id}'}))
-            await websocket.close(1008, "Forbidden")
-            return
-        if r.status_code != 200:
-            print(f"Auth failed: {r.status_code}")
-            await websocket.send('{"status":"error","message":"Session ungültig - bitte neu einloggen"}')
-            await websocket.close(1008, "Invalid auth")
-            return
-
-        # #625 - a standby holds the leader's known_hosts and the next sync replaces it:
-        # the main app says so, and a host key it does not know yet is refused below
-        try:
-            known_only = bool((r.json() or {}).get('known_hosts_only'))
-        except Exception:
-            known_only = False
-
-        # Pull the cluster context out of the validate response (ws-token path only)
-        if ws_token:
-            try:
-                payload = r.json() or {}
-                ctx = payload.get('cluster_context') or {}
-                cluster_host = ctx.get('host')
-                node_ips = ctx.get('node_ips') or {}
-                ssh_port = _ssh_port_of(ctx.get('ssh_port'))
-                print(f"validate→ host={cluster_host} node_ips={node_ips}")
-            except Exception as e:
-                print(f"Could not parse validate payload: {e}")
-
-        # Legacy session path: fall back to cluster-creds with the session cookie.
-        if not ws_token and session_id:
-            try:
-                print(f"Fetching cluster creds from: {PEGAPROX_URL}/api/internal/cluster-creds/{cluster_id}")
-                # nosec B501 — same-host PegaProx self-signed cert, see MK 2026-06-04 audit
-                rc = requests.get(f"{PEGAPROX_URL}/api/internal/cluster-creds/{cluster_id}",
-                                  cookies={'session': session_id}, headers=CONSOLE_HEADERS,
-                                  timeout=10, verify=False)
-                if await _refused_as_standby(websocket, rc) or await _refused_ssh_off(websocket, rc):
-                    return
-                if rc.status_code == 200:
-                    creds = rc.json()
-                    cluster_host = creds.get('host')
-                    node_ips = creds.get('node_ips', {})
-                    ssh_port = _ssh_port_of(creds.get('ssh_port'))
-            except Exception as e:
-                print(f"Could not get node IP from API: {e}")
-
-        print("Auth successful")
-    except requests.exceptions.ConnectionError as e:
-        print(f"Connection error to main server: {e}")
-        # NS Feb 2026 - never skip auth, even if main server is unreachable
-        await websocket.send('{"status":"error","message":"Authentifizierung fehlgeschlagen - Server nicht erreichbar"}')
-        await websocket.close(1011, "Auth server unreachable")
-        return
-    except Exception as e:
-        print(f"Auth error: {e}")
-        await websocket.send('{"status":"error","message":"Authentifizierungsfehler"}')
-        await websocket.close(1011, "Auth error")
-        return
-
-    # MK Oct 2026 (#1143) - the shell logs in on the node it was opened for, at the address
-    # the main app resolved under that node's name. The connection host used to stand in
-    # when there was none, and the validate answer never named the node, so every shell on
-    # this port that the page's ?ip= did not move landed on that host under this node's
-    # name. No stand-in now, and neither ?ip= nor the dialog's host field moves the shell:
-    # the target is only ever an address the server resolved, which the CWE-918 allow-list
-    # they were checked against stood for. _fallback_0 and _default are keys of the
-    # context, no node names.
-    node_ip = None if node.startswith('_') else (node_ips.get(node) or node_ips.get(node.lower()))
-    if not node_ip:
-        print(f"No address for node {node} (connection host {cluster_host}) - no shell")
-        await websocket.send(json.dumps({'status': 'error', 'message': f'Could not find the address of node {node}'}))
-        await websocket.close(1008, "node address unknown")
-        return
-    print(f"Final node IP for {node}: {node_ip}")
-
-    # Send need_credentials status - frontend will show login dialog
-    await websocket.send(json.dumps({
-        'status': 'need_credentials',
-        'node': node,
-        'ip': node_ip,
-    }))
-
-    # Wait for credentials from user
-    try:
-        creds_msg = await asyncio.wait_for(websocket.recv(), timeout=300)
-        creds = json.loads(creds_msg)
-        ssh_user = creds.get('username', 'root')
-        ssh_pass = creds.get('password', '')
-        ssh_key = creds.get('privateKey', '')
-
-        # #1143 - the dialog's host is shown to the user, the target stays the node's own
-        user_ip = str(creds.get('host') or '').strip()
-        if user_ip and user_ip != node_ip:
-            print(f"Ignoring host {user_ip!r} from the page, the shell of {node} opens on {node_ip}")
-
-        if not ssh_pass and not ssh_key:
-            await websocket.send('{"status":"error","message":"Password or SSH key required"}')
-            return
-            
-    except asyncio.TimeoutError:
-        await websocket.send('{"status":"error","message":"Login timeout"}')
-        await websocket.close(1008, "Timeout")
-        return
-    except Exception as e:
-        print(f"Credentials receive error: {e}")
-        await websocket.send('{"status":"error","message":"Failed to receive credentials"}')
-        return
-    
-    # Send connecting status
-    await websocket.send('{"status":"connecting"}')
-    
-    # Connect SSH — TOFU host-key verification (standalone WS subprocess, policy
-    # inlined; known_hosts path handed in via env, shared with the main app).
-    ssh = paramiko.SSHClient()
-    _ssh_kh = os.environ.get('PEGAPROX_SSH_KNOWN_HOSTS')
-    if not _ssh_kh:
-        # The launcher normally hands us the main app's absolute known_hosts path.
-        # If it is missing we fall back to a cwd-relative path — announce it loudly
-        # so a silent trust-store mismatch (pinning that never matches the app) is
-        # visible in the [SSH-WS] log rather than bypassing verification quietly.
-        _ssh_kh = os.path.abspath(os.path.join('config', '.ssh_known_hosts'))
-        print("[SSH-WS] WARNING: PEGAPROX_SSH_KNOWN_HOSTS not set; falling back to "
-              + _ssh_kh + " — host-key pinning may not match the main app")
-    kh_unreadable = False
-    try:
-        if os.path.exists(_ssh_kh):
-            ssh.load_host_keys(_ssh_kh)
-    except Exception as _kh_err:
-        # NS Oct 2026 - as in utils/ssh_security.py: the pins behind a damaged line read as
-        # unknown hosts, so no first use while the file cannot be read, and no save over it
-        print("[SSH-WS] known_hosts unreadable (" + str(_kh_err) + ") - refusing new host keys")
-        kh_unreadable = True
-    class _TofuPolicy(paramiko.MissingHostKeyPolicy):
-        def missing_host_key(self, _c, _h, _k):
-            if known_only:
-                # the address tried, not the node name: the leader pins a key under the
-                # address it reaches the node at (as utils/ssh_security.py says it)
-                raise paramiko.SSHException(
-                    f"host key of {_h} is not known here yet - open a shell to it on the "
-                    "leader once. This standby only has the keys the leader pinned; if the "
-                    f"leader reaches this node at another address than {_h}, its key is "
-                    "pinned under that one")
-            if kh_unreadable:
-                raise paramiko.SSHException(
-                    f"config/.ssh_known_hosts could not be read, so the host key of {_h} "
-                    "cannot be checked against its pin - refusing to trust it on first use. "
-                    "Repair or remove the damaged line (see the log) and connect again")
-            if os.environ.get('PEGAPROX_SSH_STRICT_HOST_KEYS', '').strip().lower() in ('1', 'true', 'yes', 'on'):
-                raise paramiko.SSHException("strict host-key checking: unknown SSH host key for " + str(_h))
-            # the key is saved after the login, so check before it that it can be
-            if not _kh_writable(_ssh_kh):
-                print("[SSH-WS] known_hosts " + _ssh_kh + " is not writable - not trusting "
-                      + str(_h) + " on first use")
-                raise paramiko.SSHException(
-                    f"config/.ssh_known_hosts could not be written, so the host key of {_h} "
-                    "cannot be pinned - refusing to trust it on first use. Check the permissions "
-                    "and free space of the config folder (see the log) and connect again")
-            try:
-                _c._host_keys.add(_h, _k.get_name(), _k)
-            except Exception:
-                pass
-    ssh.set_missing_host_key_policy(_TofuPolicy())
-    def _persist_ssh_hostkeys():
-        if known_only or kh_unreadable:
-            return
-        # NS Oct 2026 - save_host_keys() wrote the set loaded before connect over the file,
-        # erasing any pin the main app or another shell recorded meanwhile (#1025). Merge
-        # into what is on disk now and let the disk win, as persist_host_keys() does.
-        try:
-            with _KH_WRITE_LOCK:
-                merged = paramiko.hostkeys.HostKeys()
-                if os.path.exists(_ssh_kh):
-                    merged.load(_ssh_kh)
-                added = 0
-                for _hn, _keys in ssh.get_host_keys().items():
-                    _on_disk = merged.lookup(_hn)
-                    for _kt, _key in _keys.items():
-                        if _on_disk is None or _kt not in _on_disk:
-                            merged.add(_hn, _kt, _key)
-                            added += 1
-                if added:
-                    _write_kh(_ssh_kh, merged.save)
-        except Exception as e:
-            # the shell stays open, but these hosts are not pinned
-            print("[SSH-WS] could not write known_hosts (" + str(e) + ") - new host keys were not pinned")
-
-    try:
-        print(f"Connecting SSH to {ssh_user}@{node_ip}...")
-        
-        # Try SSH key authentication first if provided
-        # #778 (zobsg) — paramiko needs a bare host; strip IPv6 brackets before connecting. The
-        # allow-list check above already matched node_ip in its bracketed form, so this affects only
-        # the outbound SSH connection, not the authorization. (The manager-internal SSH helpers all
-        # debracket the same way; these two console handlers were the only SSH paths that didn't.)
-        _ssh_host = node_ip[1:-1] if node_ip and node_ip.startswith('[') and node_ip.endswith(']') else node_ip
-        if ssh_key:
-            try:
-                import io
-                # Parse the private key
-                key_file = io.StringIO(ssh_key)
-                
-                # Try different key types
-                pkey = None
-                for key_class in [paramiko.RSAKey, paramiko.Ed25519Key, paramiko.ECDSAKey, getattr(paramiko, 'DSSKey', None)]:
-                    if key_class is None:
-                        continue
-                    try:
-                        key_file.seek(0)
-                        pkey = key_class.from_private_key(key_file, password=ssh_pass if ssh_pass else None)
-                        break
-                    except:
-                        continue
-                
-                if pkey:
-                    print(f"Using SSH key authentication")
-                    ssh.connect(_ssh_host, port=ssh_port, username=ssh_user, pkey=pkey, timeout=10, look_for_keys=False, allow_agent=False)
-                    _persist_ssh_hostkeys()
-                else:
-                    raise Exception("Could not parse SSH key - unsupported format")
-                    
-            except Exception as key_error:
-                print(f"SSH key auth failed: {key_error}")
-                await websocket.send(f'{{"status":"error","message":"SSH key error: {str(key_error)}"}}')
-                return
-        else:
-            # Password authentication
-            ssh.connect(_ssh_host, port=ssh_port, username=ssh_user, password=ssh_pass, timeout=10, look_for_keys=False, allow_agent=False)
-            _persist_ssh_hostkeys()
-
-        channel = ssh.invoke_shell(term='xterm-256color', width=120, height=40)
-        channel.settimeout(0.1)
-
-        print(f"SSH connected: {cluster_id}/{node}")
-
-        # Send connected status - frontend will clear terminal
-        await websocket.send('{"status":"connected"}')
-        
-        async def ssh_to_ws():
-            while True:
-                try:
-                    if channel.recv_ready():
-                        data = channel.recv(4096)
-                        if data:
-                            await websocket.send(data.decode('utf-8', errors='replace'))
-                    await asyncio.sleep(0.01)
-                except:
-                    break
-        
-        async def ws_to_ssh():
-            try:
-                async for message in websocket:
-                    if isinstance(message, str):
-                        if message.startswith('{"type":"resize"'):
-                            try:
-                                data = json.loads(message)
-                                if data.get('type') == 'resize':
-                                    channel.resize_pty(width=data.get('cols', 120), height=data.get('rows', 40))
-                            except:
-                                pass
-                        elif message.startswith('{'):
-                            # Ignore other JSON messages (like old credential format)
-                            pass
-                        else:
-                            channel.send(message)
-                    else:
-                        channel.send(message)
-            except:
-                pass
-        
-        await asyncio.gather(ssh_to_ws(), ws_to_ssh(), return_exceptions=True)
-    except paramiko.AuthenticationException as e:
-        print(f"SSH auth failed: {e}")
-        await websocket.send(f'\\r\\n\\x1b[31mSSH Authentication Failed\\x1b[0m\\r\\nCheck cluster credentials.\\r\\n')
-    except Exception as e:
-        print(f"SSH error: {e}")
-        try:
-            await websocket.send(f"\\r\\n\\x1b[31mSSH Error: {e}\\x1b[0m\\r\\n")
-        except:
-            pass
-    finally:
-        try:
-            ssh.close()
-        except:
-            pass
-        print(f"SSH disconnected: {cluster_id}/{node}")
-
-
-# NS May 2026 — Proxmox termproxy proxy.
-# Frontend has already POSTed /termproxy on the main app and got a ticket.
-# It sends the ticket+port+host+user as query params on the WS open.
-# We connect to PVE's vncwebsocket with that ticket, send the
-# `user:ticket\\n` handshake, wait for "OK", then proxy bytes both ways.
-# No SSH, no second login — the cluster auth happens server-side at the
-# /termproxy POST step.
-async def termproxy_handler(client_ws, query, m_term, ws_token, session_id):
-    from urllib.parse import unquote, quote_plus
-    cluster_id, node, vm_type, vmid_str = m_term.groups()
-    print(f"[TERMPROXY] {vm_type}/{vmid_str} on {node} cluster={cluster_id}")
-
-    auth_token = ws_token or session_id
-    if not auth_token:
-        await client_ws.send('{"status":"error","message":"No auth token"}')
-        await client_ws.close(1008, "No auth")
-        return
-
-    # Validate via main server (cluster-scope check + inline cluster context)
-    # MK May 2026 - response carries cluster_context so we don't need a second
-    # authenticated round-trip from the WS subprocess.
-    validate_payload = {}
-    try:
-        if ws_token:
-            validate_url = (
-                f"{PEGAPROX_URL}/api/ws/token/validate"
-                f"?token={quote_plus(ws_token)}&cluster_id={quote_plus(cluster_id)}&node={quote_plus(node)}"
-            )
-        else:
-            validate_url = f"{PEGAPROX_URL}/api/auth/validate"
-        headers = dict(CONSOLE_HEADERS, **({'X-Session-ID': session_id} if session_id else {}))
-        cookies = {'session': session_id} if session_id else {}
-        # nosec B501 — localhost-to-PegaProx (PEGAPROX_URL = 127.0.0.1:port) with our
-        # own self-signed cert. Same-host trust boundary; attacker with local
-        # cert-read access already has more direct attack paths. MK 2026-06-04.
-        r = requests.get(validate_url, cookies=cookies, headers=headers, timeout=8, verify=False)
-        if await _refused_as_standby(client_ws, r):
-            return
-        if r.status_code == 403:
-            await client_ws.send(json.dumps({'status': 'error', 'message': f'No access to cluster {cluster_id}'}))
-            await client_ws.close(1008, "Forbidden")
-            return
-        if r.status_code != 200:
-            await client_ws.send('{"status":"error","message":"Invalid session"}')
-            await client_ws.close(1008, "auth")
-            return
-        try:
-            validate_payload = r.json() or {}
-        except Exception:
-            validate_payload = {}
-    except Exception as e:
-        print(f"[TERMPROXY] auth validate failed: {e}")
-        await client_ws.send('{"status":"error","message":"Auth server unreachable"}')
-        await client_ws.close(1011, "auth")
-        return
-
-    # Frontend gave us the termproxy ticket+port already (via POST /termproxy).
-    # NS 2026-06-05 (security audit C-1): the PVE session cookie (auth_ticket =
-    # PVEAuthCookie, effectively root on pve:8006) is NO LONGER taken from the
-    # browser query — we resolve it server-side below from the validate /
-    # cluster-creds cluster_context.
-    pve_ticket = query.get('ticket', [None])[0]
-    pve_port = query.get('port', [None])[0]
-    pve_host = query.get('host', [None])[0]
-    pve_user = query.get('user', [None])[0]
-    pve_auth = None  # resolved server-side from cluster_context, see below
-    if not (pve_ticket and pve_port and pve_host and pve_user):
-        print(f"[TERMPROXY] missing query params; got: ticket={bool(pve_ticket)} port={pve_port} host={pve_host} user={pve_user}")
-        await client_ws.send('{"status":"error","message":"Missing termproxy params"}')
-        await client_ws.close(1008, "params")
-        return
-
-    pve_ticket = unquote(pve_ticket)
-    pve_user = unquote(pve_user)
-    pve_host = unquote(pve_host)
-
-    # MK May 2026 (CodeAnt CWE-918) - SSRF gate. Use the cluster_context already
-    # returned by the validate call; fall back to cluster-creds only on the legacy
-    # session-cookie path (ws-token flow has no session cookie to authenticate it).
-    allowed_hosts = set()
-    ctx = (validate_payload or {}).get('cluster_context') or {}
-    if ctx.get('host'):
-        allowed_hosts.add(ctx['host'])
-    allowed_hosts.update(v for v in (ctx.get('node_ips') or {}).values() if v)
-    # C-1: server-side PVE session cookie (ws-token flow)
-    if ctx.get('pve_auth_ticket'):
-        pve_auth = ctx['pve_auth_ticket']
-    # MK 2026-06-04: pull per-cluster ssl_verify out of the same context for
-    # the PVE wss-proxy below. Defaults to False because PVE ships self-signed
-    # certs and most labs run them. Admins toggle on once they've installed
-    # a real cert + the cluster's `ssl_verify` config field is true.
-    verify_pve_tls = bool(ctx.get('verify_pve_tls', False))
-    # MK Sep 2026 (#956) - the API port of this cluster. 8006 stays the default for a
-    # context built before this field existed.
-    try:
-        pve_api_port = int(ctx.get('api_port') or 8006)
-    except (TypeError, ValueError):
-        pve_api_port = 8006
-    if not allowed_hosts and session_id:
-        try:
-            # console=term: a PVE API console, which a cluster with SSH switched off keeps
-            cr = requests.get(f"{PEGAPROX_URL}/api/internal/cluster-creds/{cluster_id}?console=term",
-                              headers=CONSOLE_HEADERS,
-                              cookies={'session': session_id}, timeout=10, verify=False)  # nosec B501 — localhost-to-PegaProx self-signed cert; same-host trust boundary, see MK 2026-06-04 audit
-            if await _refused_as_standby(client_ws, cr):
-                return
-            if cr.status_code == 200:
-                cr_data = cr.json() or {}
-                if cr_data.get('host'):
-                    allowed_hosts.add(cr_data['host'])
-                allowed_hosts.update(v for v in (cr_data.get('node_ips') or {}).values() if v)
-                # Honour the cluster-side ssl_verify flag from the creds payload.
-                if 'verify_pve_tls' in cr_data:
-                    verify_pve_tls = bool(cr_data['verify_pve_tls'])
-                if cr_data.get('api_port'):
-                    try:
-                        pve_api_port = int(cr_data['api_port'])
-                    except (TypeError, ValueError):
-                        pass
-                # C-1: server-side PVE session cookie (session-cookie flow)
-                if cr_data.get('pve_auth_ticket'):
-                    pve_auth = cr_data['pve_auth_ticket']
-            else:
-                print(f"[TERMPROXY] cluster-creds non-200 ({cr.status_code}); allow-list empty")
-        except Exception as e:
-            print(f"[TERMPROXY] cluster-creds legacy fetch failed: {e}")
-
+    # MK May 2026 (CodeAnt CWE-918) - SSRF gate: the page names the host, and only the
+    # cluster's own addresses are dialled
+    allowed_hosts = {getattr(mgr, 'host', None)}
+    allowed_hosts.update(getattr(mgr.config, 'fallback_hosts', None) or [])
+    allowed_hosts.discard(None)
+    allowed_hosts.discard('')
     if pve_host not in allowed_hosts:
-        print(f"[TERMPROXY] REJECT host {pve_host!r} (not in {sorted(allowed_hosts)})")
-        await client_ws.send(json.dumps({
-            'status': 'error',
-            'message': f"Host {pve_host!r} is not a known node of cluster {cluster_id}."
-        }))
-        await client_ws.close(1008, "host not allowed")
-        return
+        logging.warning(f"[TERMPROXY] REJECT host {_sl(pve_host)!r} for cluster {_sl(cluster_id)}")
+        return _text_console_refusal(ws, f"Host {pve_host!r} is not a known node of cluster {cluster_id}.")
 
-    # C-1: the PVE session cookie must have come from the server-side
-    # cluster_context (not the browser). If it's missing the cluster has no
-    # password auth (termproxy can't work) or the mint failed — fail closed.
-    if not pve_auth:
-        print(f"[TERMPROXY] no server-side PVE auth ticket for cluster {cluster_id}")
-        await client_ws.send('{"status":"error","message":"Console auth unavailable for this cluster (needs user/password auth)"}')
-        await client_ws.close(1011, "no-pve-auth")
-        return
+    # on the console budgets before anything logs in to PVE
+    held = hold_websocket(user['username'], ws, sid=auth.get('sid') if not by_session
+                          else request.args.get('session'), console=True)
+    if not held:
+        return _text_console_refusal(ws, *_console_full(held))
 
-    # Connect to PVE WS — Cookie uses session auth ticket; URL uses termproxy ticket.
-    pve_path = f"/api2/json/nodes/{node}/{vm_type}/{vmid_str}/vncwebsocket?port={pve_port}&vncticket={quote_plus(pve_ticket)}"
-    pve_url = f"wss://{pve_host}:{pve_api_port}{pve_path}"
-    # NS Jul 2026 (CodeAnt sensitive-data-in-url) — never log the vncticket (a live PVE console
-    # credential in the query string); redact it (self-contained: runs in the WS subprocess).
-    print("[TERMPROXY] connecting to PVE: " + pve_url.split('vncticket=')[0] + "vncticket=[REDACTED]")
-    # MK 2026-06-04: TLS verify is gated by the per-cluster ssl_verify flag
-    # (exposed via /api/internal/cluster-creds as `verify_pve_tls`). Default
-    # is False because PVE ships self-signed certs by default; admins flip
-    # it on once they have a real cert + uploaded the CA. Hard-disabling
-    # check_hostname + verify_mode used to be unconditional — now it's the
-    # opt-out path with a logged warning so cert posture is observable.
-    pve_ssl = ssl.create_default_context()
-    if not verify_pve_tls:
-        pve_ssl.check_hostname = False
-        pve_ssl.verify_mode = ssl.CERT_NONE
-        print(f"[TERMPROXY] TLS verify DISABLED for PVE host {pve_host!r} (cluster ssl_verify=false)")
+    # NS 2026-06-05 (C-1): the PVE session cookie (root on pve:8006) never transits the
+    # browser; it is minted here. None without a stored password: termproxy needs one.
     try:
-        pve_ws = await websockets.connect(
-            pve_url,
-            additional_headers={'Cookie': f'PVEAuthCookie={pve_auth}'},
-            ssl=pve_ssl,
-            open_timeout=10,
-        )
+        pve_auth = mgr.mint_console_auth_ticket()
     except Exception as e:
-        print(f"[TERMPROXY] PVE WS connect failed: {type(e).__name__}: {e}")
-        await client_ws.send(f'{{"status":"error","message":"PVE WS connect failed: {type(e).__name__}"}}')
-        await client_ws.close(1011, "pve")
-        return
+        logging.warning(f"[TERMPROXY] could not mint the PVE ticket for {_sl(cluster_id)}: {e}")
+        pve_auth = None
+    if not pve_auth:
+        return _text_console_refusal(ws, 'Console auth unavailable for this cluster (needs user/password auth)', 1011)
+    ws = _RecheckedConsole(
+        ws, auth, lambda u: _console_authz(u, cluster_id, vmid, vm_type, by_session=by_session),
+        lambda w: _text_console_refusal(w, 'Permission denied'))
+    _terminal_relay(ws, mgr, node, vm_type, vmid, pve_host, pve_port, pve_ticket, pve_user, pve_auth)
 
-    # Send PVE auth handshake: user:ticket\\n
+
+def _terminal_relay(ws, mgr, node, vm_type, vmid, pve_host, pve_port, pve_ticket, pve_user, pve_auth):
+    """Wire protocol (verbatim from pve-xtermjs/src/www/main.js):
+      client → PVE (after auth): "0:<len>:<data>" (xterm input, len in UTF-8 bytes)
+                                 "1:<cols>:<rows>:" (resize, no body)
+      PVE → client (after auth): raw TTY bytes, the first message after the handshake "OK"
+    The page speaks plain xterm.js, the framing is ours on both sides."""
+    import codecs
+    import gevent
+    import websocket
+
+    verify = bool(getattr(mgr, '_ssl_verify', False))
+    netloc = f'[{pve_host}]' if ':' in pve_host and not pve_host.startswith('[') else pve_host
+    api_port = int(getattr(mgr, 'api_port', 8006) or 8006)
+    path = (f"/api2/json/nodes/{node}/{vm_type}/{vmid}/vncwebsocket"
+            f"?port={pve_port}&vncticket={url_quote(pve_ticket, safe='')}")
+    pve_ws = None
     try:
-        await pve_ws.send(f"{pve_user}:{pve_ticket}\\n")
-        first = await asyncio.wait_for(pve_ws.recv(), timeout=5.0)
+        pve_ws = websocket.create_connection(
+            f"wss://{netloc}:{api_port}{path}",
+            sslopt=_pve_ws_sslopt(verify, pve_host, pve_host),
+            header={'Cookie': f'PVEAuthCookie={pve_auth}'},
+            redirect_limit=0,
+            timeout=10,
+        )
+        _refuse_ws_redirect(pve_ws)
+        _apply_vnc_socket_options(pve_ws.sock)
+        pve_ws.send(f"{pve_user}:{pve_ticket}\n")
+        pve_ws.settimeout(5)
+        first = pve_ws.recv()
         first_str = first.decode('utf-8', errors='replace') if isinstance(first, (bytes, bytearray)) else (first or '')
         if not first_str.startswith('OK'):
-            print(f"[TERMPROXY] PVE rejected handshake: {first_str!r}")
-            await client_ws.send(f'{{"status":"error","message":"PVE rejected: {first_str[:80]!r}"}}')
-            await pve_ws.close()
-            await client_ws.close(1011, "pve-auth")
-            return
-        print(f"[TERMPROXY] PVE handshake OK")
+            logging.warning(f"[TERMPROXY] PVE refused the handshake of {vm_type}/{vmid}: {first_str[:80]!r}")
+            pve_ws.close()
+            return _text_console_refusal(ws, f'PVE rejected: {first_str[:80]!r}', 1011)
     except Exception as e:
-        print(f"[TERMPROXY] handshake error: {type(e).__name__}: {e}")
-        await client_ws.send(f'{{"status":"error","message":"handshake error: {type(e).__name__}"}}')
-        try: await pve_ws.close()
-        except: pass
-        await client_ws.close(1011, "handshake")
+        # never the URL: it carries the vncticket, a live console credential
+        logging.warning(f"[TERMPROXY] PVE terminal of {vm_type}/{vmid} on {pve_host} did not open: "
+                        f"{type(e).__name__}: {e}")
+        if pve_ws is not None:
+            try:
+                pve_ws.close()
+            except Exception:
+                pass
+        return _text_console_refusal(ws, f'PVE WS connect failed: {type(e).__name__}', 1011)
+
+    try:
+        ws.send('{"status":"connected"}')
+    except Exception:
+        pve_ws.close()
         return
 
-    await client_ws.send('{"status":"connected"}')
+    # #713 - one SSL object, one lock around every operation on it, see _vnc_relay
+    pve_ws.settimeout(VNC_PVE_RECV_SLICE)
+    io_lock = threading.Lock()
+    state = {'on': True}
+    # a UTF-8 character split over two PVE frames is decoded whole
+    decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
 
-    # Bidirectional proxy
-    async def pve_to_client():
-        try:
-            async for msg in pve_ws:
-                # PVE termproxy sends raw bytes (TTY output)
-                if isinstance(msg, (bytes, bytearray)):
-                    await client_ws.send(msg.decode('utf-8', errors='replace'))
-                else:
-                    await client_ws.send(msg)
-        except Exception as e:
-            print(f"[TERMPROXY] PVE→client: {type(e).__name__}: {e}")
-
-    async def client_to_pve():
-        try:
-            async for msg in client_ws:
-                if isinstance(msg, str):
-                    # Resize protocol: JSON {type:'resize', cols, rows}
-                    if msg.startswith('{'):
-                        try:
-                            j = json.loads(msg)
-                            if j.get('type') == 'resize':
-                                cols = int(j.get('cols', 80))
-                                rows = int(j.get('rows', 24))
-                                await pve_ws.send(f"1:{cols}:{rows}:")
-                                continue
-                        except Exception:
-                            pass
-                    payload_len = len(msg.encode('utf-8'))
-                    await pve_ws.send(f"0:{payload_len}:{msg}")
-                else:
-                    try: text = msg.decode('utf-8')
-                    except Exception: text = msg.decode('latin-1', errors='replace')
-                    await pve_ws.send(f"0:{len(msg)}:{text}")
-        except Exception as e:
-            print(f"[TERMPROXY] client→PVE: {type(e).__name__}: {e}")
-
-    try:
-        await asyncio.gather(pve_to_client(), client_to_pve(), return_exceptions=True)
-    finally:
-        try: await pve_ws.close()
-        except: pass
-        print(f"[TERMPROXY] session ended {vm_type}/{vmid_str}")
-
-
-async def main():
-    sys.path.insert(0, os.environ.get('PEGAPROX_PKG_BASE') or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    ssl_context = None
-    if SSL_CERT and SSL_KEY and os.path.exists(SSL_CERT) and os.path.exists(SSL_KEY):
-        # a renewed pair reaches this process only through the files, so the context
-        # follows them (pegaprox/utils/served_pair.py)
-        try:
-            from pegaprox.utils.served_pair import ServedPair
-        except ImportError as _e:
-            print(f"[SSH-WS] WARNING: served_pair not importable ({_e}), a new certificate needs a restart")
-            ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ssl_context.load_cert_chain(SSL_CERT, SSL_KEY)
-        else:
-            ssl_context = ServedPair(SSL_CERT, SSL_KEY).context
-    
-    # Issue #71/#95: empty host = all interfaces (dual-stack IPv4+IPv6)
-    ws_host = None if not BIND_HOST else BIND_HOST
-    display_host = BIND_HOST or '0.0.0.0'
-    # NS May 2026 (#388): wire the lenient_process_request hook so PVE 9.1.x
-    # hosts (and any middlebox that strips the Upgrade token from Connection)
-    # don't trigger InvalidUpgrade at SSH WS handshake. Was only on VNC before.
-    # crcro on issue #388 reported the exact SSH-WS InvalidUpgrade trace this fixes.
-    _lpr_ssh = None
-    try:
-        from pegaprox.utils.ws_lenient import lenient_process_request as _lpr_ssh
-    except Exception as _e:
-        print(f"[SSH-WS] WARNING: lenient_process_request not importable ({_e}) — strict handshake only")
-    serve_kwargs = {'ssl': ssl_context, 'ping_interval': 30, 'ping_timeout': 10}
-    if _lpr_ssh is not None:
-        serve_kwargs['process_request'] = _lpr_ssh
-    try:
-        async with websockets.serve(ssh_handler, ws_host, PORT, **serve_kwargs):
-            print(f"SSH WebSocket server ready on {display_host}:{PORT} (lenient-hook={_lpr_ssh is not None})")
-            await asyncio.Future()
-    except OSError as e:
-        if ':' in str(display_host):
-            print(f"SSH WebSocket: IPv6 bind failed ({e}), falling back to 0.0.0.0")
-            async with websockets.serve(ssh_handler, '0.0.0.0', PORT, **serve_kwargs):
-                print(f"SSH WebSocket server ready on 0.0.0.0:{PORT}")
-                await asyncio.Future()
-        else:
-            raise
-
-def _watch_parent():
-    # the server goes with the PegaProx that started it, also after a kill -9 of that one,
-    # which left it holding its port for the next start (start_new_session: no signal
-    # reaches it from the parent's group)
-    import time as _time
-    parent = os.getppid()
-
-    def watch():
-        while True:
-            _time.sleep(5)
-            if os.getppid() != parent:
-                os._exit(0)
-    threading.Thread(target=watch, daemon=True).start()
-
-
-if __name__ == '__main__':
-    _watch_parent()
-    asyncio.run(main())
-'''
-    
-    # Write the helper script where the service user can actually write.
-    # MK 2026-06-09 (#528 akagoldsmith): the Debian package lives under
-    # /usr/lib/pegaprox (root-owned, read-only for the pegaprox service user), so
-    # writing into the package's api/ dir failed with EACCES and the SSH-WS
-    # subprocess never started — port 5002 stayed dead. Fall back to a writable dir;
-    # the subprocess gets the package base via PEGAPROX_PKG_BASE below so its
-    # `import pegaprox.*` still resolves from wherever the script ends up.
-    import tempfile
-    pkg_base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    if not os.access(script_dir, os.W_OK):
-        # MK Sep 2026 (#958) - CONFIG_DIR before the shared temp dir. On a package
-        # install the fallback above put an executable under a predictable name in
-        # a world-writable directory; CONFIG_DIR is the service's own (created 0700
-        # next to the database), so nobody else can pre-create or swap the file.
-        # gettempdir() stays as the last resort for installs where even that fails.
-        for _cand in (CONFIG_DIR, tempfile.gettempdir()):
-            if _cand and os.path.isdir(_cand) and os.access(_cand, os.W_OK):
-                script_dir = _cand
-                break
-    script_path = os.path.join(script_dir, '.ssh_ws_server.py')
-    
-    try:
-        # kill existing process on port if any on this port first
-        try:
-            result = subprocess.run(
-                ['fuser', '-k', f'{port}/tcp'],
-                capture_output=True,
-                timeout=5
-            )
-            if result.returncode == 0:
-                print(f"Killed existing process on port {port}")
-                time.sleep(0.5)  # Give it time to release the port
-        except Exception as e:
-            # fuser might not be available, try lsof
+    def pve_to_client():
+        while state['on']:
             try:
-                result = subprocess.run(
-                    ['lsof', '-t', f'-i:{port}'],
-                    capture_output=True,
-                    text=True,
-                    timeout=5
-                )
-                if result.stdout.strip():
-                    pids = result.stdout.strip().split('\n')
-                    for pid in pids:
-                        try:
-                            os.kill(int(pid), signal.SIGTERM)
-                            print(f"Killed existing process {pid} on port {port}")
-                        except:
-                            pass
-                    time.sleep(0.5)
-            except:
-                pass  # Neither fuser nor lsof available, hope for the best
-        
-        # MK Sep 2026 (#958) - O_NOFOLLOW so a symlink planted at script_path is an
-        # error rather than a write through it, O_EXCL so a plain file somebody else
-        # got there first is refused instead of written into (O_NOFOLLOW alone only
-        # covers the symlink half, and O_TRUNC would have handed us their inode to
-        # rewrite between our write and the exec), and 0600 so the file we are about
-        # to execute is not readable or writable by anyone else. Our own leftover from
-        # the last start has to go first or O_EXCL would refuse every restart; if the
-        # unlink fails because the file is not ours, the open fails too, and the
-        # terminal not starting is the right outcome there.
-        try:
-            os.unlink(script_path)
-        except OSError:
-            pass
-        _fd = os.open(script_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            with os.fdopen(_fd, 'w') as f:
-                _fd = None
-                f.write(server_script)
-        finally:
-            if _fd is not None:
-                os.close(_fd)
-        try:
-            os.chmod(script_path, 0o600)   # pre-existing file keeps its old mode otherwise
-        except OSError:
-            pass
-        
-        # Set environment variables for the subprocess
-        env = os.environ.copy()
-        env['PEGAPROX_PKG_BASE'] = pkg_base  # #528: subprocess may live outside the pkg dir now
-        # hand the shared known_hosts path to the WS subprocess so its TOFU host-key
-        # verification uses the SAME file as the main app (reject-on-change works).
-        try:
-            from pegaprox.utils.ssh_security import _KNOWN_HOSTS as _shared_kh
-            env['PEGAPROX_SSH_KNOWN_HOSTS'] = _shared_kh
-        except Exception:
-            pass
-        env['SSH_WS_PORT'] = str(port)
-        env['SSH_WS_HOST'] = host  # Issue #71: IPv6 support
-        main_port = port - 2
-        env['PEGAPROX_URL'] = _ws_subprocess_base_url(main_port, ssl_cert)   # #957
-        from pegaprox.api.realtime import console_server_secret
-        env['PEGAPROX_CONSOLE_SECRET'] = console_server_secret()
-        if ssl_cert:
-            env['SSH_WS_SSL_CERT'] = ssl_cert
-        if ssl_key:
-            env['SSH_WS_SSL_KEY'] = ssl_key
-        
-        # Start as subprocess (completely separate process, no gevent)
-        # Use same working directory as main server
-        proc = subprocess.Popen(
-            [sys.executable, script_path],
-            env=env,
-            cwd=os.getcwd(),  # MK: Ensure same working dir for config file access
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True
-        )
-        
-        # Read output in background
-        def read_output():
-            for line in proc.stdout:
-                line = line.decode('utf-8', errors='replace').strip()
-                if line:
-                    print(f"[SSH-WS] {line}")
-        
-        import threading
-        output_thread = threading.Thread(target=read_output, daemon=True)
-        output_thread.start()
-        
-        print(f"SSH WebSocket server subprocess started (PID: {proc.pid})", flush=True)
-        return proc
+                s = pve_ws.sock
+                if s is None:
+                    break
+                if not _pve_socket_readable(s, 1.0):
+                    continue
+                with io_lock:
+                    opcode, data = pve_ws.recv_data()
+            except websocket.WebSocketTimeoutException:
+                continue
+            except Exception:
+                break
+            if opcode == websocket.ABNF.OPCODE_CLOSE:
+                break
+            text = decoder.decode(data) if isinstance(data, (bytes, bytearray)) else data
+            if not text:
+                continue
+            try:
+                ws.send(text)
+            except Exception:
+                break
+        state['on'] = False
 
-    except Exception as e:
-        print(f"Failed to start SSH WebSocket server: {e}", flush=True)
+    def to_pve(msg):
+        with io_lock:
+            write_with_deadline(pve_ws, pve_ws.send, msg)
+
+    def keepalive():
+        # a quiet terminal stays open: a WS ping every 20 s, as the websockets client of
+        # the port+2 server sent it, and termproxy's own "2", which pve-xtermjs sends
+        while state['on']:
+            gevent.sleep(20)
+            if not state['on']:
+                return
+            try:
+                with io_lock:
+                    write_with_deadline(pve_ws, pve_ws.ping)
+                to_pve('2')
+            except Exception:
+                state['on'] = False
+                return
+
+    # no database from here on either, see _vnc_relay
+    get_db().release_connection()
+    reader = gevent.spawn(pve_to_client)
+    pinger = gevent.spawn(keepalive)
+    try:
+        while state['on']:
+            try:
+                msg = ws.receive(timeout=1)
+            except Exception:
+                break
+            if msg is None:
+                if getattr(ws, 'connected', False):
+                    continue
+                break
+            if isinstance(msg, str):
+                # resize: {type:'resize', cols, rows}
+                if msg.startswith('{'):
+                    try:
+                        j = json.loads(msg)
+                        if j.get('type') == 'resize':
+                            to_pve(f"1:{int(j.get('cols', 80))}:{int(j.get('rows', 24))}:")
+                            continue
+                    except (ValueError, TypeError, AttributeError):
+                        pass
+                    except Exception:
+                        break
+                payload = msg
+            else:
+                try:
+                    payload = msg.decode('utf-8')
+                except UnicodeDecodeError:
+                    payload = msg.decode('latin-1')
+            try:
+                to_pve(f"0:{len(payload.encode('utf-8'))}:{payload}")
+            except Exception:
+                break
+    finally:
+        state['on'] = False
+        gevent.killall([reader, pinger], block=False)
+        try:
+            with gevent.Timeout(2):
+                pve_ws.close()
+        except (Exception, gevent.Timeout):
+            pass
+        logging.info(f"[TERMPROXY] session ended {vm_type}/{vmid}")
+
+
+# an encrypted OpenSSH key names its own bcrypt rounds, ~12 ms each; ssh-keygen takes 16,
+# hardening guides say 100
+_SHELL_KEY_MAX_ROUNDS = 128
+
+
+def _openssh_key_header(text):
+    """(key type, bcrypt rounds, key text) of an OpenSSH private key, (None, 0, text) for
+    another kind of key, None for an OpenSSH one that cannot be read. Read before paramiko
+    sees the key: it would run the key's own rounds once for every class it tries.
+
+    MK Dec 2026 - paramiko finds the block its own way (the first line that starts with
+    the marker, Ed25519 from the second line on and past header lines, no END needed),
+    so the rounds read here were not always the rounds it ran. The key text handed back
+    is the block read here, written out again, and the only one paramiko gets."""
+    import base64
+    import struct
+    begin, end = '-----BEGIN OPENSSH PRIVATE KEY-----', '-----END OPENSSH PRIVATE KEY-----'
+    if begin not in text:
+        return None, 0, text
+    if end not in text:
         return None
+    try:
+        blob = base64.b64decode(''.join(text.split(begin, 1)[1].split(end, 1)[0].split()))
+        magic = b'openssh-key-v1\x00'
+        if not blob.startswith(magic):
+            return None
+        pos = len(magic)
+
+        def string():
+            nonlocal pos
+            n = struct.unpack('>I', blob[pos:pos + 4])[0]
+            out = blob[pos + 4:pos + 4 + n]
+            if len(out) != n:
+                raise ValueError('cut')
+            pos += 4 + n
+            return out
+        string()                            # cipher
+        kdf, kdf_opts = string(), string()
+        pos += 4                            # number of keys
+        public = string()
+        key_type = public[4:4 + struct.unpack('>I', public[:4])[0]].decode('ascii', 'replace')
+        rounds = 0
+        if kdf == b'bcrypt':
+            salt_len = struct.unpack('>I', kdf_opts[:4])[0]
+            rounds = struct.unpack('>I', kdf_opts[4 + salt_len:8 + salt_len])[0]
+    except Exception:
+        return None
+    b64 = base64.b64encode(blob).decode('ascii')
+    body = '\n'.join(b64[i:i + 70] for i in range(0, len(b64), 70))
+    return key_type, rounds, f'{begin}\n{body}\n{end}\n'
 
 
-# Terminal/Shell WebSocket proxy (legacy - flask-sock version, kept for non-gevent setups)
+def _shell_private_key(paramiko, text, passphrase=''):
+    """The private key the shell dialog sent, as a paramiko key, or None. RSA, Ed25519,
+    ECDSA and, where paramiko still has it, DSA.
+
+    MK Nov 2026 - parsed in gevent's threadpool: bcrypt lets go of the GIL, and on the hub
+    an encrypted key held every request and console of the instance for as long as its
+    rounds took (the console server on port+2 only held itself). One class per key, the
+    one its type names, and no more rounds than _SHELL_KEY_MAX_ROUNDS."""
+    import io
+    header = _openssh_key_header(text)
+    if header is None:
+        logging.warning("[SHELL] refused an OpenSSH key that could not be read")
+        return None
+    key_type, rounds, text = header
+    if rounds > _SHELL_KEY_MAX_ROUNDS:
+        logging.warning(f"[SHELL] refused an SSH key with {rounds} bcrypt rounds "
+                        f"(at most {_SHELL_KEY_MAX_ROUNDS})")
+        return None
+    by_type = {'ssh-rsa': paramiko.RSAKey, 'ssh-ed25519': paramiko.Ed25519Key,
+               'ssh-dss': getattr(paramiko, 'DSSKey', None)}
+    if key_type and key_type.startswith('ecdsa-sha2-'):
+        classes = (paramiko.ECDSAKey,)
+    elif key_type:
+        classes = (by_type.get(key_type),)
+    else:
+        classes = (paramiko.RSAKey, paramiko.Ed25519Key, paramiko.ECDSAKey,
+                   getattr(paramiko, 'DSSKey', None))
+
+    def parse():
+        for key_class in classes:
+            if key_class is None:
+                continue
+            try:
+                return key_class.from_private_key(io.StringIO(text), password=passphrase or None)
+            except Exception:
+                continue
+        return None
+    try:
+        import gevent
+        from gevent import monkey
+        if monkey.is_module_patched('socket'):
+            return gevent.get_hub().threadpool.apply(parse)
+    except ImportError:
+        pass
+    return parse()
+
+
+def _node_shell_authz(user, cluster_id):
+    """(ok, what the page is told) of a node shell for `user` on `cluster_id`: node.shell,
+    the cluster, and not confined there. Asked when the shell opens and while it runs."""
+    from pegaprox.utils.rbac import get_user_clusters
+    from pegaprox.api.helpers import caller_is_scoped
+    # MK 2026-06-10 (RBAC): gate on the node.shell perm only - admin holds it via
+    # all-perms so the explicit admin bypass was redundant; a custom role with node.shell now works.
+    if 'node.shell' not in get_user_permissions(user):
+        return False, 'Permission denied'
+    allowed_clusters = get_user_clusters(user)
+    if allowed_clusters is not None and cluster_id not in allowed_clusters:
+        return False, 'Access denied to this cluster'
+    # confined to single VMs or a pool here (a portal user, say): no node shell, the same
+    # rule as the shell ticket route (require_unconfined)
+    if caller_is_scoped(user, cluster_id):
+        return False, 'Access denied: this action affects the whole cluster'
+    return True, None
+
+
+def _shell_say(ws, message):
+    try:
+        ws.send(json.dumps({'status': 'error', 'message': message}))
+    except Exception:
+        pass
+
+
+# The node shell (SSH) - MK Nov 2026: the only one, the SSH console server on port+2 is gone
 @sock.route('/api/clusters/<cluster_id>/nodes/<node>/shellws')
 def node_shell_websocket_proxy(ws, cluster_id, node):
     """WebSocket proxy for node shell via SSH"""
@@ -14051,42 +13462,27 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
         except:
             pass
         return
-    user_perms = get_user_permissions(user)
-    # MK 2026-06-10 (RBAC): gate on the node.shell perm only — admin holds it via
-    # all-perms so the explicit admin bypass was redundant; a custom role with node.shell now works.
-    if 'node.shell' not in user_perms:
-        logging.error(f"SHELL WS: User {session['user']} lacks node.shell permission")
-        try:
-            ws.send('{"status":"error","message":"Permission denied"}')
-        except:
-            pass
-        return
-
-    # Check cluster access based on user's allowed clusters
-    from pegaprox.utils.rbac import get_user_clusters
-    allowed_clusters = get_user_clusters(user)
-    if allowed_clusters is not None and cluster_id not in allowed_clusters:
-        logging.error(f"SHELL WS: User {session['user']} denied access to cluster {cluster_id}")
-        try:
-            ws.send('{"status":"error","message":"Access denied to this cluster"}')
-        except:
-            pass
-        return
-    # confined to single VMs or a pool here (a portal user, say): no node shell, the same
-    # rule as /api/internal/cluster-creds
-    from pegaprox.api.helpers import caller_is_scoped
-    if caller_is_scoped(user, cluster_id):
-        logging.error(f"SHELL WS: User {session['user']} is confined on cluster {cluster_id}")
-        try:
-            ws.send('{"status":"error","message":"Access denied: this action affects the whole cluster"}')
-        except:
-            pass
+    _ok, _why = _node_shell_authz(user, cluster_id)
+    if not _ok:
+        logging.error(f"SHELL WS: User {session['user']} refused a shell on cluster {cluster_id}: {_why}")
+        _shell_say(ws, _why)
         return
 
     logging.info(f"SHELL WS: User {session['user']} authenticated for shell on {cluster_id}/{node}")
     # #988 - counted against the account until the request ends, the credential wait included,
-    # and hung up with its session (#1038), the one the token was minted under
-    hold_websocket(session['user'], ws, sid=session.get('sid') if ws_token else session_id)
+    # and hung up with its session (#1038), the one the token was minted under. As a console
+    # it leaves the request pool, so the five minutes the login dialog may take hold no slot
+    held = hold_websocket(session['user'], ws, sid=session.get('sid') if ws_token else session_id,
+                          console=True)
+    if not held:
+        try:
+            ws.send(json.dumps({'status': 'error', 'message': _console_full(held)[0]}))
+        except Exception:
+            pass
+        return
+    # asked again while the login dialog waits and while the shell runs
+    ws = _RecheckedConsole(ws, session, lambda u: _node_shell_authz(u, cluster_id),
+                           lambda w: _shell_say(w, 'Permission denied'))
 
     logging.info(f"")
     logging.info(f"========================================")
@@ -14126,8 +13522,10 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
     # Get node IP address from cluster status
     logging.info(f"Step 1: Getting IP for node {node}...")
     
-    # First authenticate with cluster
-    if not manager.connect_to_proxmox():
+    # First authenticate with cluster. MK Nov 2026 - only when the manager is not connected:
+    # a login of its own drops the cluster's caches, and with every shell going through
+    # here that was a flush per shell (the console server on port+2 never logged in)
+    if not manager.is_connected and not manager.connect_to_proxmox():
         logging.error("Failed to authenticate with cluster!")
         try:
             ws.send('{"status":"error","message":"Cluster auth failed"}')
@@ -14158,24 +13556,32 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
     
     logging.info(f"Step 2: Waiting for SSH credentials...")
     
-    # Wait for credentials from client
+    # Wait for credentials from client. MK Nov 2026 - five minutes and a key login, as the
+    # SSH console server on port+2 had them: the page offers both
     try:
-        cred_msg = ws.receive(timeout=60)
+        cred_msg = ws.receive(timeout=300)
         if not cred_msg:
-            logging.error("No credentials received")
+            logging.info("SHELL WS: no credentials within five minutes")
+            ws.send('{"status":"error","message":"Login timeout"}')
             return
-        
+
         creds = json.loads(cred_msg)
-        ssh_user = creds.get('username', 'root')
-        ssh_pass = creds.get('password', '')
-        
-        logging.info(f"  Got credentials for user: {ssh_user}")
-        
+        if not isinstance(creds, dict):
+            raise ValueError('credentials are no object')
+        ssh_user = str(creds.get('username') or 'root')
+        ssh_pass = str(creds.get('password') or '')
+        ssh_key = str(creds.get('privateKey') or '')
+        if not ssh_pass and not ssh_key:
+            ws.send('{"status":"error","message":"Password or SSH key required"}')
+            return
+
+        logging.info(f"  Got credentials for user: {_sl(ssh_user)}")
+
     except Exception as e:
         logging.error(f"Error receiving credentials: {e}")
         try:
-            ws.send('{"status":"error","message":"Credentials timeout"}')
-        except:
+            ws.send('{"status":"error","message":"Failed to receive credentials"}')
+        except Exception:
             pass
         return
     
@@ -14195,15 +13601,24 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
         # #778 (zobsg) — strip IPv6 brackets before handing the host to paramiko (node_ip can fall
         # back to the bracketed config host); a bracketed literal fails to resolve in ssh.connect.
         _ssh_host = node_ip[1:-1] if node_ip and node_ip.startswith('[') and node_ip.endswith(']') else node_ip
+        login = {'password': ssh_pass}
+        if ssh_key:
+            pkey = _shell_private_key(paramiko, ssh_key, ssh_pass)
+            if pkey is None:
+                ws.send('{"status":"error","message":"SSH key error: Could not parse SSH key - unsupported format"}')
+                return
+            login = {'pkey': pkey}
         # Connect
         ssh.connect(
             hostname=_ssh_host,
-            port=getattr(manager.config, 'ssh_port', 22) or 22,
+            # the cluster's ssh_port as every SSH path reads it, 22 for a stored value that
+            # is no port (the console server on port+2 did the same)
+            port=node_ssh_port(manager.config),
             username=ssh_user,
-            password=ssh_pass,
             timeout=30,
             allow_agent=False,
-            look_for_keys=False
+            look_for_keys=False,
+            **login
         )
         persist_host_keys(ssh)
 
@@ -14211,82 +13626,84 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
         
         # Get interactive shell
         channel = ssh.invoke_shell(term='xterm-256color', width=120, height=40)
-        channel.settimeout(0.1)
+        # MK Nov 2026 - a read that waits for the node instead of asking it a hundred times
+        # a second; the second is only how soon the reader sees the session end
+        channel.settimeout(1.0)
 
         ws.send('{"status":"connected"}')
         logging.info(f"Step 5: Shell ready!")
-        
-        stop_event = threading.Event()
-        
-        # Thread: SSH -> WebSocket
+
+        import codecs
+        import gevent
+        state = {'on': True}
+        # text frames, as the port+2 server sent them; a UTF-8 character split over two
+        # reads is decoded whole
+        decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+
+        # SSH -> WebSocket
         def ssh_to_ws():
             try:
-                while not stop_event.is_set():
+                while state['on']:
                     try:
-                        if channel.recv_ready():
-                            data = channel.recv(4096)
-                            if data:
-                                ws.send(data)
-                        else:
-                            import time
-                            time.sleep(0.01)
+                        data = channel.recv(32768)
                     except socket.timeout:
                         continue
-                    except Exception as e:
-                        logging.error(f"SSH recv error: {e}")
+                    if not data:
                         break
-            except:
-                pass
-            finally:
-                stop_event.set()
-        
-        ssh_thread = threading.Thread(target=ssh_to_ws)
-        ssh_thread.daemon = True
-        ssh_thread.start()
-        
-        # Main loop: WebSocket -> SSH
-        while not stop_event.is_set():
-            try:
-                data = ws.receive()
-                if data is None:
-                    logging.info("Client disconnected")
-                    break
-                
-                # Handle JSON messages
-                if isinstance(data, str) and data.startswith('{'):
-                    try:
-                        msg = json.loads(data)
-                        # Handle resize
-                        if msg.get('type') == 'resize':
-                            channel.resize_pty(
-                                width=msg.get('cols', 120),
-                                height=msg.get('rows', 40)
-                            )
-                        continue
-                    except:
-                        pass
-                
-                # Send to SSH
-                if isinstance(data, str):
-                    channel.send(data)
-                else:
-                    channel.send(data)
-                    
+                    text = decoder.decode(data)
+                    if text:
+                        ws.send(text)
             except Exception as e:
-                logging.error(f"WS recv error: {e}")
+                if state['on']:
+                    logging.info(f"SSH recv ended: {e}")
+            finally:
+                state['on'] = False
+
+        # no database from here on either, see _vnc_relay
+        get_db().release_connection()
+        reader = gevent.spawn(ssh_to_ws)
+
+        # Main loop: WebSocket -> SSH
+        while state['on']:
+            try:
+                data = ws.receive(timeout=1)
+            except Exception:
                 break
-        
-        stop_event.set()
-        
+            if data is None:
+                if getattr(ws, 'connected', False):
+                    continue
+                logging.info("Client disconnected")
+                break
+            # Handle JSON messages
+            # MK Nov 2026 - a resize is the one message the page sends; any other JSON is typed,
+            # as the guest terminal (_terminal_relay) does it: a pasted {"a": 1} never arrived
+            if isinstance(data, str) and data.startswith('{'):
+                try:
+                    msg = json.loads(data)
+                    if isinstance(msg, dict) and msg.get('type') == 'resize':
+                        channel.resize_pty(width=int(msg.get('cols', 120)), height=int(msg.get('rows', 40)))
+                        continue
+                except (ValueError, TypeError):
+                    pass
+            # Send to SSH - all of it, a paste can be bigger than one window
+            try:
+                channel.sendall(data.encode('utf-8') if isinstance(data, str) else data)
+            except Exception as e:
+                logging.info(f"SSH send ended: {e}")
+                break
+
+        state['on'] = False
+        reader.kill(block=False)
+
     except paramiko.AuthenticationException:
-        logging.error("SSH authentication failed!")
-        ws.send('{"status":"error","message":"SSH Login fehlgeschlagen - falscher Username oder Passwort"}')
+        logging.info("SSH authentication failed")
+        _shell_say(ws, 'SSH login failed - wrong user name, password or key')
     except paramiko.SSHException as e:
-        logging.error(f"SSH error: {e}")
-        ws.send(f'{{"status":"error","message":"SSH Fehler: {str(e)}"}}')
+        logging.warning(f"SSH error: {e}")
+        _shell_say(ws, f'SSH error: {e}')
     except Exception as e:
-        logging.exception(f"Shell error: {e}")
-        ws.send(f'{{"status":"error","message":"{str(e)}"}}')
+        logging.warning(f"Shell error: {type(e).__name__}: {e}")
+        _shell_say(ws, f'{type(e).__name__}: {e}')
     finally:
         try:
             channel.close()
@@ -14303,7 +13720,8 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
 
 # Migration API Routes
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/migrate', methods=['POST'])
-@require_auth(perms=['vm.migrate'])
+# vm.migrate is the per-VM check's; where the guest may go is helpers.require_guest_node's
+@require_auth()
 def migrate_vm_api(cluster_id, node, vm_type, vmid):
     """Migrate a VM or container to another node"""
     ok, err = check_cluster_access(cluster_id)
@@ -14400,9 +13818,14 @@ _MIG_SNAPSHOTS_LISTED = 50
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/migrate-check', methods=['GET'])
-@require_auth(perms=['vm.migrate'])
+@require_auth()
 def migrate_check_api(cluster_id, node, vm_type, vmid):
-    """The snapshots of a guest and its local volumes, for the warnings of the migrate dialog"""
+    """The snapshots of a guest and its local volumes, for the warnings of the migrate dialog
+
+    refused_targets {node: {version, reason}}: the nodes Proxmox VE moves the guest to neither
+    live nor offline, as it carries the guest identity of pve-manager 9.2.33 and newer and they
+    run an older one (only nodes the caller sees). With ?target=<node>, refused is the reason
+    for that node, None where it is not refused."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -14413,12 +13836,18 @@ def migrate_check_api(cluster_id, node, vm_type, vmid):
     from pegaprox.utils.sanitization import validate_hostname
     if not validate_hostname(node):
         return jsonify({'error': 'Invalid node name'}), 400
+    target = request.args.get('target')
+    if target is not None and not validate_hostname(target):
+        return jsonify({'error': 'Invalid target node name'}), 400
     denied = _require_vm_access(cluster_id, vmid, 'vm.migrate', vm_type)
     if denied:
         return denied
 
     mgr = cluster_managers[cluster_id]
-    out = {'supported': True, 'snapshot_count': 0, 'snapshots': [], 'volumes': [], 'replicated_to': []}
+    out = {'supported': True, 'snapshot_count': 0, 'snapshots': [], 'volumes': [], 'replicated_to': [],
+           'refused_targets': {}}
+    if target is not None:
+        out['refused'] = None
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
         return jsonify(dict(out, supported=False))
     if not mgr.is_connected:
@@ -14442,6 +13871,25 @@ def migrate_check_api(cluster_id, node, vm_type, vmid):
     if not isinstance(snaps, list):
         return jsonify({'error': 'Could not read the snapshots of the guest'}), 502
     snaps = [s for s in snaps if isinstance(s, dict) and s.get('name') and s.get('name') != 'current']
+
+    # MK Dec 2026 - Proxmox VE refuses a guest with an identity to an older node in the call, an
+    # offline move as much as a live one. The config is read for it only where the node status
+    # (the live view's) has such nodes next to this one
+    cfg = None
+    try:
+        rows = node_map_for_caller(cluster_id, mgr.get_node_status())
+    except Exception:
+        rows = None
+    older = preflight.identity_targets(node, rows)
+    if older:
+        cfg = _read(f'/nodes/{node}/{vm_type}/{vmid}/config')
+        if preflight.has_guest_identity(cfg):
+            out['refused_targets'] = {t: {'version': '.'.join(map(str, v)),
+                                          'reason': preflight.identity_refusal(cfg, node, t, rows)}
+                                      for t, v in sorted(older.items())}
+        if target is not None:
+            out['refused'] = (out['refused_targets'].get(target) or {}).get('reason')
+
     if not snaps:
         return jsonify(out)
     snaps.sort(key=lambda s: s.get('snaptime') or 0)
@@ -14449,7 +13897,8 @@ def migrate_check_api(cluster_id, node, vm_type, vmid):
     out['snapshots'] = [{'name': str(s['name']), 'vmstate': bool(s.get('vmstate'))}
                         for s in snaps[-_MIG_SNAPSHOTS_LISTED:]]
 
-    cfg = _read(f'/nodes/{node}/{vm_type}/{vmid}/config')
+    if cfg is None:
+        cfg = _read(f'/nodes/{node}/{vm_type}/{vmid}/config')
     if not isinstance(cfg, dict):
         return jsonify({'error': 'Could not read the configuration of the guest'}), 502
     from pegaprox.api.clusters import cluster_storage_resources
@@ -14473,7 +13922,7 @@ def migrate_check_api(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>', methods=['DELETE'])
-@require_auth(perms=['vm.delete'])
+@require_auth()   # vm.delete is the per-VM check's: a pool.admin grant deletes in its pool
 def delete_vm_api(cluster_id, node, vm_type, vmid):
     # tenant check
     ok, err = check_cluster_access(cluster_id)
@@ -14557,7 +14006,7 @@ def _scoped_guests(cluster_id, mgr, wanted, user):
 
 
 @bp.route('/api/clusters/<cluster_id>/migration-preflight', methods=['POST'])
-@require_auth(perms=['vm.migrate'])
+@require_auth()   # vm.migrate is asked of every guest named (_scoped_guests), a grant on it counts
 def migration_preflight_api(cluster_id):
     """What a migration of these guests inside the cluster would run into
 
@@ -14603,8 +14052,13 @@ def migration_preflight_api(cluster_id):
                                or not 2 <= parallel <= bulk.PARALLEL_MAX):
         return jsonify({'error': f'parallel is a number from 2 to {bulk.PARALLEL_MAX}'}), 400
     user = build_authz_user(request.session.get('user', ''), request.session)
+    # MK Dec 2026 - vm.migrate of the role as before, or a grant carrying it on every guest named
+    # (rbac.vm_grant_carries); which of them the caller reaches is _scoped_guests' question
+    from pegaprox.utils.rbac import vm_grant_carries
+    if not (has_permission(user, 'vm.migrate')
+            or all(vm_grant_carries(user, cluster_id, v, 'vm.migrate') for v in wanted)):
+        return jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION', 'required': 'vm.migrate'}), 403
     if getattr(mgr, 'cluster_type', 'proxmox') == 'xcpng':
-        from pegaprox.utils.rbac import has_permission
         if not has_permission(user, 'xapi.vm.migrate'):
             return jsonify({'error': 'Permission denied: xapi.vm.migrate'}), 403
     _guests, refused = _scoped_guests(cluster_id, mgr, wanted, user)
@@ -15040,9 +14494,18 @@ def remote_migrate_vm_api(cluster_id, node, vm_type, vmid):
     denied = _require_vm_access(cluster_id, vmid, 'vm.migrate', vm_type)
     if denied: return denied
 
+    # MK Dec 2026 (#806) - as in its cluster-level twin: the copy a failed-over guest runs as
+    # leaves its cluster only by its failback, the one left at the source not at all, and a
+    # copy kept (delete_source off) is a third one on a cluster PegaProx does not hold. This
+    # is also the route a migration from another site lands on
+    from pegaprox.background.sr_fence import move_refusal
+    _moved = move_refusal(cluster_id, vmid)
+    if _moved:
+        return jsonify({'error': _moved, 'code': 'SR_FAILED_OVER'}), 409
+
     manager = cluster_managers[cluster_id]
     data = request.json or {}
-    
+
     target_endpoint = data.get('target_endpoint')
     target_storage = data.get('target_storage')
     target_bridge = data.get('target_bridge')
@@ -15349,6 +14812,13 @@ def cross_cluster_migrate_api():
     if not ok:
         return err
 
+    # MK Dec 2026 (#806) - the copy a failed-over guest runs as moves only by its failback, and
+    # the one left at the source not at all
+    from pegaprox.background.sr_fence import move_refusal
+    _moved = move_refusal(source_cluster_id, vmid)
+    if _moved:
+        return jsonify({'error': _moved, 'code': 'SR_FAILED_OVER'}), 409
+
     # NS Aug 2026 (audit re-verify) — object-level authz on the SOURCE VM. Cross-cluster migrate
     # relocates and (delete_source defaults True) DELETES the source guest, yet only had the two
     # cluster gates. The per-node twin remote_migrate_vm_api gates via _require_vm_access; this
@@ -15396,6 +14866,15 @@ def cross_cluster_migrate_api():
 
     source_manager = cluster_managers[source_cluster_id]
     target_manager = cluster_managers[target_cluster_id]
+
+    # MK Dec 2026 - the disks are copied onto the target's storages: none onto an OCFS2
+    # datastore there at its fill limit
+    if not _dry:
+        from pegaprox.core import ocfs2_fill
+        _fill = ocfs2_fill.remote_refusal(source_manager, source_node, vmid, vm_type, target_cluster_id,
+                                          target_storage)
+        if _fill:
+            return jsonify({'error': _fill, 'code': ocfs2_fill.LOCK_CODE}), 409
 
     # MK Oct 2026 - the quota before the preflight (a refused preflight answers 409 and lets the
     # hold go again); a dry run takes no hold, its preflight weighs the quota itself.
@@ -15569,7 +15048,10 @@ def cross_cluster_migrate_api():
 @bp.route('/api/clusters/<cluster_id>/nodes-status', methods=['GET'])
 @require_auth(perms=["node.view"])
 def get_cluster_nodes_status_api(cluster_id):
-    """Get list of nodes with status info - LW: alternative endpoint with more details"""
+    """Get list of nodes with status info - LW: alternative endpoint with more details
+
+    Each row: node, status, cpu_percent, mem_percent, mem_total (bytes), cpus (threads, null
+    unknown) and arch (amd64, arm64, ... of the running kernel, null where PVE names none)."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -15594,7 +15076,12 @@ def get_cluster_nodes_status_api(cluster_id):
             'node': node_name,
             'status': status.get('status', 'unknown'),
             'cpu_percent': status.get('cpu_percent', 0),
-            'mem_percent': status.get('mem_percent', 0)
+            'mem_percent': status.get('mem_percent', 0),
+            # MK Dec 2026 - what the create dialog fits a guest to: the templates of the node's
+            # architecture, a memory hint
+            'mem_total': status.get('mem_total', 0),
+            'cpus': (status.get('cpuinfo') or {}).get('cpus'),
+            'arch': status.get('arch'),
         })
     
     return jsonify(nodes)
@@ -15604,20 +15091,160 @@ def get_cluster_nodes_status_api(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/nextid', methods=['GET'])
 @require_auth(perms=['vm.view'])
 def get_next_vmid_for_node_api(cluster_id, node):
+    """The VM ID a new guest of the create dialog gets: {vmid, range}
+
+    range is [start, end] of the caller's tenant VMID range, null without one. With a range
+    the answer is the lowest ID in it no guest of the cluster has, none an ESXi migration or
+    portal create here holds, and Proxmox VE takes (/cluster/nextid?vmid=N); a full range is
+    a 409 {error, range}. Without one it is Proxmox VE's next ID.
+
+    ?vmid=N checks a typed ID: {vmid, free, in_range, range, reason}; free is null when
+    Proxmox VE gave no answer, reason says why one is not free. N that is no whole number from
+    100 to 999999999 is a 400. Only for callers who may create (the whole cluster): a confined
+    caller gets 403. MK Dec 2026
+    """
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
-    
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
-    
     manager = cluster_managers[cluster_id]
+    from pegaprox.core import target_vmid
+    from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown, DEFAULT_TENANT_ID
+    try:
+        tid = load_users().get(request.session.get('user', ''), {}).get('tenant_id') or DEFAULT_TENANT_ID
+        start, end = tenant_vmid_range(tid)
+    except TenantRangeUnknown:
+        return jsonify({'error': 'Cannot read the tenant VMID range right now - check the server logs'}), 503
+    rng = [start, end] if start else None
+
+    raw = request.args.get('vmid')
+    if raw is not None:
+        # whether an ID is taken is a question about the whole cluster's guests
+        _cerr = require_unconfined(cluster_id)
+        if _cerr:
+            return _cerr
+        try:
+            vmid = target_vmid.parse(raw, 'vmid')
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
+        if vmid is None:
+            return jsonify({'error': 'vmid is a whole number from 100 to 999999999'}), 400
+        state, why = 'taken', f'VM ID {vmid} is in use on this cluster'
+        if not _vmid_in_use(manager, vmid) and vmid not in target_vmid.claimed(cluster_id):
+            state, why = target_vmid.ask(manager, vmid)
+        return jsonify({'vmid': vmid, 'free': None if state == 'unknown' else state == 'free',
+                        'in_range': not rng or start <= vmid <= end, 'range': rng,
+                        'reason': '' if state == 'free' else why})
+
+    if rng:
+        vmid, refused = _free_vmid_in_range(manager, cluster_id, start, end)
+        if refused:
+            return jsonify(refused[0]), refused[1]
+        return jsonify({'vmid': vmid, 'range': rng})
+
     result = manager.get_next_vmid()
-    
     if result.get('success'):
-        return jsonify({'vmid': result['vmid']})
-    else:
-        return jsonify(result), 400
+        return jsonify({'vmid': result['vmid'], 'range': None})
+    return jsonify(result), 400
+
+
+def _next_id_bounds(mgr):
+    """(lower, upper) of the IDs Proxmox VE gives a new guest where its datacenter option next-id
+    enforces a range (upper exclusive), else None; None as well where the options cannot be
+    read, and each candidate is asked as before"""
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/options")
+        opts = (r.json().get('data') or {}) if r.status_code == 200 else None
+    except Exception:
+        return None
+    nid = opts.get('next-id') if isinstance(opts, dict) else None
+    if isinstance(nid, str):
+        nid = dict(p.strip().split('=', 1) for p in nid.split(',') if '=' in p)
+    if not isinstance(nid, dict) or str(nid.get('enforce', '')).strip().lower() not in ('1', 'true', 'yes', 'on'):
+        return None
+    try:
+        return int(nid.get('lower') or 100), int(nid.get('upper') or 1000000)
+    except (TypeError, ValueError):
+        return 100, 1000000
+
+
+# a create or clone without a VM ID holds the one it picked this long: Proxmox VE writes the
+# guest's config at the start of the task, after that the guest list has it
+CREATE_HOLD_S = 120
+
+
+def _free_vmid_in_range(manager, cluster_id, start, end, hold=False):
+    """(vmid, None): the lowest ID from start to end that no guest of the cluster has, none an
+    ESXi migration or portal create here holds, and Proxmox VE takes. (None, (body, status))
+    when there is none (409) or the guests cannot be read (503). The create dialog's nextid
+    offers it, and a create without a VM ID takes it. MK Dec 2026
+
+    The part of the range that the cluster's next-id range leaves is searched, and an ID
+    Proxmox VE refuses for that range is passed over rather than taken as an answer for the
+    whole range. hold: the ID is held for CREATE_HOLD_S seconds, so a second create or clone
+    without an ID that picks at the same moment takes the next one."""
+    from pegaprox.core import target_vmid
+    rng = [start, end]
+    lo, hi = start, end
+    bounds = _next_id_bounds(manager)
+    if bounds:
+        lo, hi = max(start, bounds[0]), min(end, bounds[1] - 1)
+        if lo > hi:
+            return None, ({'error': f'Proxmox VE takes no VM ID of your range {start}-{end}: its next-id '
+                                    f'range is {bounds[0]}-{bounds[1] - 1}', 'range': rng}, 409)
+    try:
+        rows = manager.get_vm_resources(max_age=target_vmid.RESOURCES_MAX_AGE)
+    except Exception:
+        rows = None
+    if not isinstance(rows, list) or getattr(rows, 'unavailable', False) is True:
+        return None, ({'error': 'The guests of the cluster could not be read, so no free VM ID in '
+                                f'your range {start}-{end} could be picked', 'range': rng}, 503)
+    owner = f'{target_vmid.CREATE_OWNER}{uuid.uuid4().hex[:12]}'
+    until = time.monotonic() + CREATE_HOLD_S
+    refused = ''
+    tries = 0
+    for vmid in target_vmid.free_ids(rows, lo, hi, skip=target_vmid.claimed(cluster_id)):
+        if tries >= target_vmid.PICK_TRIES:
+            return None, ({'error': f'No free VM ID found in your range {start}-{end}: the first '
+                                    f'{target_vmid.PICK_TRIES} the guest list shows as free are taken'
+                                    + (f' or refused ({refused})' if refused else ''), 'range': rng}, 409)
+        if hold and target_vmid.claim(cluster_id, vmid, owner, lambda: time.monotonic() < until) is not None:
+            continue
+        state, why = target_vmid.ask(manager, vmid)
+        # the guest list names candidates, Proxmox VE confirms them; without its answer the
+        # candidate stands, the create asks again
+        if state in ('free', 'unknown'):
+            return vmid, None
+        if hold:
+            target_vmid.let_go(cluster_id, vmid, owner)
+        if state == 'range':
+            refused = why
+        tries += 1
+    if refused:
+        return None, ({'error': f'Proxmox VE takes no VM ID of your range {start}-{end}: {refused}',
+                       'range': rng}, 409)
+    return None, ({'error': f'No free VM ID in your range {start}-{end}', 'range': rng}, 409)
+
+
+def _range_vmid_for(manager, cluster_id, tenant, field, hold=False):
+    """The VM ID of a new guest that names none, for a tenant: (vmid, None) with the lowest free
+    ID of its range, (None, None) without a range (Proxmox VE's next ID stands), (None, refusal)
+    when no pick is possible: 403 for a tenant table that cannot be read, as a given ID gets,
+    else nextid's 409 or 503. `field` is the body field the refusal names. A create and a clone
+    take it. MK Dec 2026"""
+    from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown
+    try:
+        start, end = tenant_vmid_range(tenant)
+    except TenantRangeUnknown:
+        return None, (jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
+                               'code': 'TENANT_VMID_RANGE', 'field': field}), 403)
+    if not start:
+        return None, None
+    vmid, refused = _free_vmid_in_range(manager, cluster_id, start, end, hold=hold)
+    if refused:
+        return None, (jsonify({**refused[0], 'code': 'TENANT_VMID_RANGE', 'field': field}), refused[1])
+    return vmid, None
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/templates', methods=['GET'])
@@ -15667,8 +15294,10 @@ def get_xcp_os_types(cluster_id):
 def _start_after_create_refused(config, manager):
     """403 when the new guest is to be started by someone who may create but not start.
     The permission is the one the power route asks for: xapi.vm.power on XCP-ng, vm.start
-    elsewhere. NS Nov 2026"""
-    if not isinstance(config, dict) or not config.get('start'):
+    elsewhere. NS Nov 2026. MK Dec 2026 - read as the create reads it: 'false' as text starts
+    nothing and needs no permission"""
+    from pegaprox.core.manager import _switched_on
+    if not isinstance(config, dict) or not _switched_on(config.get('start')):
         return None
     needed = 'xapi.vm.power' if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng' else 'vm.start'
     from pegaprox.utils.rbac import has_permission
@@ -15678,101 +15307,427 @@ def _start_after_create_refused(config, manager):
                     'code': 'MISSING_PERMISSION', 'required': needed}), 403
 
 
-@bp.route('/api/clusters/<cluster_id>/nodes/<node>/qemu', methods=['POST'])
-@require_auth(perms=["vm.create"])
-def create_vm_api(cluster_id, node):
-    """Create a new VM on a node"""
+def _ha_after_create_refused(config):
+    """403 when the new guest is to go into HA for someone who may not configure HA: the HA
+    route asks for ha.config, a create was a way around it. MK Dec 2026"""
+    from pegaprox.core.manager import _switched_on
+    if not isinstance(config, dict) or not _switched_on(config.get('ha_enabled')):
+        return None
+    from pegaprox.utils.rbac import has_permission
+    if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'ha.config'):
+        return None
+    return jsonify({'error': 'Adding the new guest to HA needs the ha.config permission',
+                    'code': 'MISSING_PERMISSION', 'required': 'ha.config'}), 403
+
+
+# MK Dec 2026 - what the create and its preview check, in one place so the two cannot drift.
+# The flight carries what the checks found out on to the quota and the create.
+_ROOT_WHAT = {'qemu': 'the CPU affinity', 'lxc': 'LXC feature flags'}
+_QEMU_CREATE_DRIVE = re.compile(r'(?:ide|sata|scsi|virtio)[0-9]+')
+
+
+def _host_cd_refused(params):
+    """Raises CreateRefused when the new VM gets the node's own CD/DVD drive ('cdrom' as the
+    volume of a drive) and the caller does not act as admin. PVE asks Sys.Console on / for
+    that drive, but of PegaProx's connection, never of the caller: vm.create alone reached a
+    device of the host. MK Dec 2026"""
+    if not any(_QEMU_CREATE_DRIVE.fullmatch(str(key)) and str(value).split(',', 1)[0].strip() == 'cdrom'
+               for key, value in params.items()):
+        return
+    from pegaprox.api.helpers import caller_acts_as_admin
+    from pegaprox.core.manager import CreateRefused
+    if not caller_acts_as_admin():
+        raise CreateRefused("The node's physical CD/DVD drive is for administrators only: "
+                            "pick an ISO image or no media", 'cd_mode')
+
+
+def _root_create_refused(kind, what):
+    """403 when a create asks for what only root@pam may set (`what`, the words of
+    ct_features_need_root or vm_create_need_root) and the caller may not configure guests.
+    Such a create goes out on a root@pam session, where PVE checks nothing more: keyctl, fuse,
+    mknod and mount reach from a container to its node. The features route asks vm.config for
+    the same flags, so does this. MK Dec 2026"""
+    from pegaprox.utils.rbac import has_permission
+    if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'vm.config'):
+        return None
+    return jsonify({'error': f'Proxmox lets only root@pam {what}. PegaProx does it through a root@pam '
+                             'login, and only for a caller with the vm.config permission besides vm.create',
+                    'code': 'MISSING_PERMISSION', 'required': 'vm.config',
+                    'field': 'cpu_affinity' if kind == 'qemu' else 'features'}), 403
+
+
+def _create_preflight(cluster_id, node, kind, preview=False):
+    """(refusal, None) or (None, flight) for a create request of `kind` (qemu, lxc).
+
+    flight: manager, config (the body), params (what goes to PVE, None off Proxmox), size
+    ((cores, memory GB, disk GB) for the quota), tenant, root (words of what needs root@pam,
+    or None) and access (pve_root_access() where root is needed)."""
     ok, err = check_cluster_access(cluster_id)
-    if not ok: return err
+    if not ok:
+        return err, None
     # NS Oct 2026 - a new guest has no grant to ask about yet: which node, storage and bridge
     # it takes is a call for the whole cluster, as on template and OCI deploy (#1081, #1086)
     _cerr = require_unconfined(cluster_id)
     if _cerr:
-        return _cerr
-
+        return _cerr, None
     if cluster_id not in cluster_managers:
-        return jsonify({'error': 'Cluster not found'}), 404
-
+        return (jsonify({'error': 'Cluster not found'}), 404), None
     manager = cluster_managers[cluster_id]
-
+    ctype = getattr(manager, 'cluster_type', 'proxmox')
+    # XCP-ng and ESXi have no containers, say that rather than ask for a root password
+    if kind == 'lxc' and ctype in ('xcpng', 'esxi'):
+        return (jsonify({'error': 'Containers can only be created on a Proxmox cluster',
+                         'code': 'UNSUPPORTED'}), 400), None
+    if preview and ctype != 'proxmox':
+        return (jsonify({'error': 'A create preview is there for Proxmox VE clusters only',
+                         'code': 'UNSUPPORTED'}), 400), None
     # NS Mar 2026: XCP-ng clusters need xapi.vm.create permission
-    if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng':
-        u = build_authz_user(request.session.get('user', ''), request.session)
+    if ctype == 'xcpng':
         from pegaprox.utils.rbac import has_permission
-        if not has_permission(u, 'xapi.vm.create'):
-            return jsonify({'error': 'Permission denied: xapi.vm.create'}), 403
+        if not has_permission(build_authz_user(request.session.get('user', ''), request.session),
+                              'xapi.vm.create'):
+            return (jsonify({'error': 'Permission denied: xapi.vm.create'}), 403), None
 
-    vm_config = request.json or {}
-    if not isinstance(vm_config, dict):
-        return jsonify({'error': 'Expected a JSON object'}), 400
-    _serr = _start_after_create_refused(vm_config, manager)
-    if _serr:
-        return _serr
+    config = request.json or {}
+    if not isinstance(config, dict):
+        return (jsonify({'error': 'Expected a JSON object'}), 400), None
+    refused = (_start_after_create_refused(config, manager) or _ha_after_create_refused(config)
+               or _pool_on_create_refused(config) or _import_on_create_refused(config))
+    if refused:
+        return refused, None
 
-    # NS #502 — tenant quota pre-flight (fail-open: a quota bug must never block a create)
-    # MK Oct 2026 - under the tenant's lock, with a hold on the new guest until it shows, so
-    # two creates at the same moment do not both fit into one slot
-    _held = None
+    from pegaprox.core.manager import CreateRefused
+    if kind == 'lxc':
+        # like the PVE wizard: a root password or an SSH key, else nobody gets in as root.
+        # An empty password counts as none. Neither, or one PVE would not set as given, is refused
+        # with the code of the other create refusals (ct_create_params raises the same one)
+        from pegaprox.core.manager import ct_root_credentials
+        _pw, _keys, _err = ct_root_credentials(config)
+        if _err:
+            return (jsonify(CreateRefused(_err, 'password' if _err.startswith('Password')
+                                          else 'ssh_public_keys').body()), 400), None
+        if not _pw and not _keys:
+            return (jsonify(CreateRefused('Set a root password or an SSH public key for the container',
+                                          'password').body()), 400), None
+
+    flight = types.SimpleNamespace(manager=manager, config=config, params=None, size=None,
+                                   tenant=None, root=None, access=None)
+    # NS Sep 2026 - VMID range. Not fail-open like the quota: the quota is a ceiling and erring
+    # open there is right, but a range exists to stop two tenants landing on the same id, and
+    # silently allowing that produces a collision nobody notices until restore time. A tenant
+    # with no range configured is unaffected. Before the values: a VMID the range cannot read
+    # (a list) is the range's refusal, not a format error
+    from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
+    from pegaprox.api.helpers import acting_user
+    # MK Dec 2026 - the tenant came from a second read of the whole users table, and a read that
+    # failed made the caller a default-tenant user with no range. It is the record require_auth
+    # signed the request in with now, and a caller whose record cannot be read creates nothing
+    _unread = (jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
+                        'code': 'TENANT_VMID_RANGE', 'field': 'vmid'}), 503)
     try:
-        from pegaprox.utils.rbac import check_tenant_quota, DEFAULT_TENANT_ID
-        from pegaprox.utils import rbac as _rbac
-        _qu = load_users().get(request.session.get('user', ''), {})
-        _tid = _qu.get('tenant_id') or DEFAULT_TENANT_ID
-        _qcores = int(vm_config.get('cores') or 1) * int(vm_config.get('sockets') or 1)
-        _qmem = float(vm_config.get('memory') or 0) / 1024.0  # MB → GB
-        _qdisk = float(vm_config.get('disk_size') or 0)       # already GB
-        with _rbac.quota_tenant_lock(_tid):
-            _qchk = check_tenant_quota(_tid, add_cores=_qcores, add_mem_gb=_qmem, add_vms=1,
-                                       add_disk_gb=_qdisk)
-            if not _qchk['ok'] and _qchk.get('enforce') == 'block':
-                return jsonify({'error': f"Tenant quota exceeded ({', '.join(_qchk['violations'])}) - "
-                                f"usage {_qchk['usage']} vs quota {_qchk['quota']}", 'quota': _qchk}), 403
-            if _qchk.get('quota'):
-                _held = _rbac.quota_hold(_tid, cluster_id, {'vms': 1, 'cores': _qcores, 'memory_gb': _qmem,
-                                                            'disk_gb': _qdisk},
-                                         vmids=[vm_config['vmid']] if vm_config.get('vmid') else ())
-    except Exception as _qe:
-        logging.debug(f"[quota] qemu pre-flight skipped: {_qe}")
-
-    # NS Sep 2026 — VMID range. Deliberately NOT inside the fail-open block above: the quota is a
-    # ceiling and erring open there is right, but a range exists to stop two tenants landing on
-    # the same id, and silently allowing that produces a collision nobody notices until restore
-    # time. A tenant with no range configured is unaffected.
+        _me = acting_user()
+    except Exception as _ue:
+        logging.error(f"[vmid-range] {kind} create: the caller's record could not be read: {_ue}")
+        _me = None
+    if not _me:
+        return _unread, None
+    flight.tenant = _me.get('tenant_id') or DEFAULT_TENANT_ID
+    # MK Dec 2026 - a body without a VM ID had nothing to judge, and the manager took Proxmox VE's
+    # next ID wherever the range was. A tenant with a range gets the ID nextid offers the dialogs
+    if ctype == 'proxmox' and config.get('vmid') in (None, ''):
+        _picked, _nopick = _range_vmid_for(manager, cluster_id, flight.tenant, 'vmid', hold=not preview)
+        if _nopick:
+            return _nopick, None
+        if _picked:
+            config['vmid'] = _picked
     try:
-        from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID as _DT
-        _ru = load_users().get(request.session.get('user', ''), {})
-        _rok, _rmsg = check_tenant_vmid(_ru.get('tenant_id') or _DT, vm_config.get('vmid'))
+        _rok, _rmsg = check_tenant_vmid(flight.tenant, config.get('vmid'))
     except Exception as _re:
-        logging.debug(f"[vmid-range] qemu pre-flight skipped: {_re}")
-        _rok, _rmsg = True, ''
-    from pegaprox.utils.rbac import quota_release, quota_hold_update
+        logging.error(f"[vmid-range] {kind} create refused, the range check failed: {_re}")
+        return _unread, None
     if not _rok:
-        quota_release(_held)
-        return jsonify({'error': _rmsg}), 403
+        return (jsonify({'error': _rmsg, 'code': 'TENANT_VMID_RANGE', 'field': 'vmid'}), 403), None
 
-    result = manager.create_vm(node, vm_config)
+    # MK Dec 2026 - the request checked as Proxmox VE will get it, before the quota counts it:
+    # every disk of it, the EFI and TPM volumes too. A size that is no number is a 400 here; the
+    # quota below used to skip itself on it while the create went on
+    if ctype == 'proxmox':
+        from pegaprox.core.manager import (vm_create_params, ct_create_params, ct_features_need_root,
+                                           vm_create_need_root)
+        build = vm_create_params if kind == 'qemu' else ct_create_params
+        try:
+            params = build(config, config.get('vmid') or 100)
+            if kind == 'qemu':
+                _host_cd_refused(params)
+        except CreateRefused as e:
+            return (jsonify(e.body()), 400), None
+        except (ValueError, OverflowError) as e:
+            # a value the builder could not read at all is the caller's, not a server error
+            logging.info(f"[CREATE] {kind} body not readable: {type(e).__name__}: {str(e)[:120]}")
+            return (jsonify({'error': 'A value of the create could not be read as Proxmox VE takes it',
+                             'code': CreateRefused.code}), 400), None
+        flight.params = params
+        # a whole number of some hundred digits passes the builder and is no float: a 400, not
+        # the OverflowError of the division
+        try:
+            mem_gb = params['memory'] / 1024.0
+        except OverflowError:
+            return (jsonify(CreateRefused('Memory (MiB) is larger than any node has', 'memory').body()), 400), None
+        # an imported disk counts at the size of its image, QUOTA_UNKNOWN where that is unknown
+        flight.size = (params['cores'] * params.get('sockets', 1), mem_gb, _new_volumes_gb(manager, node, params))
+        # feature flags other than nesting, and any on a privileged container, are root@pam's on
+        # PVE (check_ct_modify_config_perm), and so is a VM's CPU affinity. On a token or another
+        # user the create failed with PVE's raw permission error: it goes through a root@pam
+        # login where the cluster has one, as the features route does, and is refused with the
+        # reason where it has none
+        flight.root = ct_features_need_root(params) if kind == 'lxc' else vm_create_need_root(params)
+        if flight.root:
+            refused = _root_create_refused(kind, flight.root)
+            if refused:
+                return refused, None
+            flight.access = manager.pve_root_access()
+            if not flight.access.get('root'):
+                return _root_refusal(flight.access, flight.root), None
 
-    if result.get('success'):
-        # Audit log
-        user = getattr(request, 'session', {}).get('user', 'unknown')
-        vmid = vm_config.get('vmid') or result.get('vmid') or result.get('data', {}).get('vmid', 'unknown')
-        if str(vmid).isdigit():
-            quota_hold_update(_held, vmids=[vmid])
+    return None, flight
+
+
+def _create_quota(flight, cluster_id, hold):
+    """(refusal, held, check) of the tenant quota for the new guest. The create holds what it
+    counted until the guest shows (hold), so two creates at the same moment do not both fit
+    into one slot; the preview only asks. Fail-open: a quota bug must never block a create."""
+    import contextlib
+    held, chk = None, None
+    try:
+        from pegaprox.utils.rbac import check_tenant_quota
+        from pegaprox.utils import rbac as _rbac
+        cfg = flight.config
+        if flight.size:
+            cores, mem, disk = flight.size
         else:
-            quota_release(_held)        # one it cannot tell apart would count twice for hours
-        vm_name = vm_config.get('name', f'vm-{vmid}')
-        log_audit(user, 'vm.create', f"Created VM {vmid} ({vm_name}) on {node}", cluster=manager.config.name)
+            cores = int(cfg.get('cores') or 1) * int(cfg.get('sockets') or 1)
+            mem = float(cfg.get('memory') or 0) / 1024.0  # MB -> GB
+            disk = float(cfg.get('disk_size') or 0)       # already GB
+        with (_rbac.quota_tenant_lock(flight.tenant) if hold else contextlib.nullcontext()):
+            chk = check_tenant_quota(flight.tenant, add_cores=cores, add_mem_gb=mem, add_vms=1,
+                                     add_disk_gb=disk)
+            if not chk['ok'] and chk.get('enforce') == 'block':
+                return (jsonify({'error': f"Tenant quota exceeded ({', '.join(chk['violations'])}) - "
+                                          f"usage {chk['usage']} vs quota {chk['quota']}", 'quota': chk}), 403), None, chk
+            if hold and chk.get('quota'):
+                held = _rbac.quota_hold(flight.tenant, cluster_id, {'vms': 1, 'cores': cores, 'memory_gb': mem,
+                                                                    'disk_gb': disk},
+                                        vmids=[cfg['vmid']] if cfg.get('vmid') else ())
+    except Exception as _qe:
+        logging.debug(f"[quota] create pre-flight skipped: {_qe}")
+    return None, held, chk
 
-        # Broadcast to all clients
-        broadcast_action('create', 'qemu', str(vmid), {'node': node, 'name': vm_name}, cluster_id, user)
 
-        # NS: Push immediate update for live UI
-        push_immediate_update(cluster_id, delay=0.5)
+def _create_call(flight, cluster_id, node, kind, dry_run=False):
+    """(refusal, result, through_root): the manager's create, through a root@pam session where
+    the request asks for something only root@pam may set. A dry run opens no session."""
+    create = flight.manager.create_vm if kind == 'qemu' else flight.manager.create_container
+    if dry_run:
+        return None, create(node, flight.config, dry_run=True), False
+    if not flight.root:
+        return None, create(node, flight.config), False
+    try:
+        session, owned, refused = _session_as_root(flight.manager, cluster_id, flight.access, _ROOT_WHAT[kind])
+    except requests.exceptions.RequestException as e:
+        # a paused or unreachable cluster: no create went out, so the caller gives the hold back
+        logging.warning(f"[CREATE] no root@pam session on {cluster_id}: {e}")
+        return (jsonify({'error': 'Could not open a root@pam session on the cluster, nothing was created',
+                         'code': 'PVE_ROOT_LOGIN_FAILED'}), 503), None, False
+    if refused:
+        return refused, None, False
+    try:
+        return None, create(node, flight.config, session=session), True
+    finally:
+        if owned is not None:
+            try:
+                owned.close()
+            except Exception:
+                pass
 
-        return jsonify(result)
+
+def _create_guest(cluster_id, node, kind):
+    refused, flight = _create_preflight(cluster_id, node, kind)
+    if refused:
+        return refused
+    refused, held, _chk = _create_quota(flight, cluster_id, hold=True)
+    if refused:
+        return refused
+    from pegaprox.utils.rbac import quota_release, quota_hold_update
+    refused, result, via_root = _create_call(flight, cluster_id, node, kind)
+    if refused:
+        quota_release(held)
+        return refused
+    if not result.get('success'):
+        quota_release(held)
+        return jsonify(result), _create_failed_status(result)
+
+    config, manager = flight.config, flight.manager
+    user = getattr(request, 'session', {}).get('user', 'unknown')
+    # without an ID in the request the manager took the next free one
+    vmid = config.get('vmid') or result.get('vmid') or result.get('data', {}).get('vmid', 'unknown')
+    if str(vmid).isdigit():
+        quota_hold_update(held, vmids=[vmid])
     else:
-        quota_release(_held)
-        return jsonify(result), 400
+        quota_release(held)        # one it cannot tell apart would count twice for hours
+    _via = ' (through a root@pam login)' if via_root else ''
+    if kind == 'qemu':
+        name = config.get('name') or f'vm-{vmid}'
+        log_audit(user, 'vm.create', f"Created VM {vmid} ({name}) on {node}{_via}", cluster=manager.config.name)
+    else:
+        # the name the container got: the create form sends it as `name` (manager.create_container)
+        name = config.get('hostname', config.get('name', f'ct-{vmid}'))
+        log_audit(user, 'container.create', f"Created CT {vmid} ({name}) on {node}{_via}",
+                  cluster=manager.config.name)
+    broadcast_action('create', kind, str(vmid), {'node': node, 'name': name}, cluster_id, user)
+    if (flight.params or {}).get('pool'):
+        # pool membership drives who reaches the guest
+        from pegaprox.utils.rbac import invalidate_pool_cache
+        invalidate_pool_cache(cluster_id)
+    # NS: Push immediate update for live UI
+    push_immediate_update(cluster_id, delay=0.5)
+    return jsonify(result)
+
+
+def _create_failed_status(result):
+    """400 for a create the manager or PVE refused; a full OCFS2 datastore is a 409 with its
+    code, as on the other routes its fill lock refuses"""
+    from pegaprox.core import ocfs2_fill
+    return 409 if result.get('code') == ocfs2_fill.LOCK_CODE else 400
+
+
+def _vmid_in_use(manager, vmid):
+    try:
+        return any(str(r.get('vmid')) == str(vmid) for r in (manager.get_vm_resources() or [])
+                   if isinstance(r, dict))
+    except Exception:
+        return False
+
+
+def _create_preview(cluster_id, node, kind):
+    refused, flight = _create_preflight(cluster_id, node, kind, preview=True)
+    if refused:
+        return refused
+    refused, _held, chk = _create_quota(flight, cluster_id, hold=False)
+    if refused:
+        return refused
+    _r, result, _v = _create_call(flight, cluster_id, node, kind, dry_run=True)
+    if not result.get('success'):
+        return jsonify(result), _create_failed_status(result)
+    params = dict(result.get('params') or {})
+    from pegaprox.core.manager import CreateRefused
+    # the create leaves a taken ID to PVE; the preview says it before the user presses Create
+    if _vmid_in_use(flight.manager, params.get('vmid')):
+        return jsonify(CreateRefused(f"VM ID {params.get('vmid')} is in use on this cluster", 'vmid').body()), 400
+    # one the guest list does not have may still be one Proxmox VE refuses: outside its next-id
+    # range, or used before where it keeps IDs unique. Without its answer the create asks again
+    from pegaprox.core import target_vmid
+    try:
+        _state, _why = target_vmid.ask(flight.manager, int(params.get('vmid')))
+    except (TypeError, ValueError):
+        _state, _why = 'unknown', ''
+    if _state in ('taken', 'range'):
+        return jsonify(CreateRefused(f"Proxmox VE takes no new guest with VM ID {params.get('vmid')}: {_why}",
+                                     'vmid').body()), 400
+    hidden = []
+    if 'password' in params:
+        params['password'] = '***'
+        hidden.append('password')
+    return jsonify({
+        'params': params, 'hidden': hidden, 'ha': result.get('ha'),
+        'root': {'needed': flight.root, 'via': (flight.access or {}).get('via') if flight.root else None},
+        'quota': {k: chk.get(k) for k in ('ok', 'enforce', 'violations')} if chk and chk.get('quota') else None,
+        'warnings': result.get('warnings') or [],
+    })
+
+
+def _pool_on_create_refused(config):
+    """403 when the new guest is to go into a resource pool for someone who may not put guests
+    into pools: the pool member route asks for pool.assign, a create was a way around it.
+    PVE itself checks that the pool exists and VM.Allocate on /vms/{vmid} or /pool/{pool}
+    for the cluster's connection. MK Dec 2026"""
+    if not isinstance(config, dict) or config.get('pool') in (None, ''):
+        return None
+    from pegaprox.utils.rbac import has_permission
+    if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'pool.assign'):
+        return None
+    return jsonify({'error': 'Putting the new guest into a resource pool needs the pool.assign permission',
+                    'code': 'MISSING_PERMISSION', 'required': 'pool.assign'}), 403
+
+
+def _import_on_create_refused(config):
+    """403 when a disk of the new VM is to be filled from an image of an import storage for
+    someone who may not read storages: the content route that lists the images asks for
+    storage.view. PVE checks Datastore.Audit or AllocateSpace on that storage for the
+    cluster's connection. MK Dec 2026"""
+    if not isinstance(config, dict):
+        return None
+    extra = config.get('additional_disks')
+    extra = extra if isinstance(extra, list) else []
+    if config.get('disk_import_from') in (None, '') and not any(
+            isinstance(d, dict) and d.get('import_from') not in (None, '') for d in extra):
+        return None
+    from pegaprox.utils.rbac import has_permission
+    if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'storage.view'):
+        return None
+    return jsonify({'error': 'Importing a disk from an image needs the storage.view permission',
+                    'code': 'MISSING_PERMISSION', 'required': 'storage.view'}), 403
+
+
+@bp.route('/api/clusters/<cluster_id>/nodes/<node>/qemu', methods=['POST'])
+@require_auth(perms=["vm.create"])
+def create_vm_api(cluster_id, node):
+    """Create a new VM on a node
+
+    A value that Proxmox VE would not read as that value (a size that is no number of GiB, a
+    storage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)
+    is a 400 with code INVALID_CREATE and, where it is about one, the body field in 'field'
+    ('disk_size', 'additional_disks[1].size'). The tenant quota counts every new volume: each
+    disk, the EFI and TPM volumes. A VM ID outside the caller's tenant range is a 403
+    TENANT_VMID_RANGE (field vmid); without a VM ID a caller with a range gets the lowest free
+    one of it (409 TENANT_VMID_RANGE when there is none). ha_enabled needs ha.config; an HA add
+    that failed after the create comes back in 'warnings'. Without an HA group, a node whose
+    create takes ha-managed gets ha-managed=1, and for that PVE checks Sys.Console on / for the
+    cluster's connection (its user or API token), as on its HA routes. POST .../qemu/preview
+    runs the same checks.
+
+    General options of both create routes: 'pool' (a pool the cluster lists; needs pool.assign,
+    else 403 MISSING_PERMISSION; PVE checks VM.Allocate on the pool for its connection),
+    'tags' (a list, or a string split on ';', ',' and blanks; pve-tag each, 64 at most),
+    'description' (8192 characters at most), 'startup_order', 'startup_up', 'startup_down'
+    (whole seconds, only the parts given), 'protection'. 'name' is a DNS name, empty: vm-<id>.
+
+    CD and system: 'cd_mode' iso (needs 'iso'), cdrom (the node's drive, for administrators
+    only, else 400 INVALID_CREATE with field cd_mode; PVE checks Sys.Console on / for its
+    connection, not for the caller) or none; without it an 'iso' given is used. 'efi_disk' false
+    leaves an OVMF VM without efidisk0. 'bios', 'ostype' are PVE's enums, 'machine' its type
+    pattern, 'vga' a bare display type, 'cpu' a CPU model name; 'cpu_flags' maps the
+    VM-specific flags of qemu-server (aes, nested-virt, pcid, ...) to '+' or '-' and goes out
+    as cpu=<type>,flags=+a;-b (nested-virt needs qemu-server 9.0.27 on the node).
+
+    Disk options, on the first disk as disk_<name> and on each of 'additional_disks' as
+    <name>: 'ro' (SCSI and VirtIO Block), 'backup' and 'replicate' (false: =0), 'aio'
+    (io_uring, native, threads), 'mbps_rd', 'mbps_wr' (MB/s from 1, three decimals),
+    'iops_rd', 'iops_wr' (from 10) and their '<limit>_max' bursts (need the limit, at least it).
+    'disk_import_from' / 'import_from' fills the disk from an image of an import storage of the
+    node (storage:import/name.qcow2, .raw or .vmdk, never a path or a guest's volume) and
+    takes no size: it goes out as <storage>:0,import-from=<image>. It needs storage.view (403
+    MISSING_PERMISSION) and counts in the tenant quota at the image's size, as more than any
+    quota where that size cannot be read.
+
+    CPU, memory and NIC: 'vcpus' (1 to sockets x cores, the total sends nothing), 'cpulimit'
+    (0 to 128, two decimals, 0 sends nothing), 'cpuunits' (1 to 10000, 100 sends nothing),
+    'cpu_affinity' (host CPUs like 0,5,8-11; root@pam only on PVE: it needs vm.config besides
+    vm.create, else 403 MISSING_PERMISSION, and goes through a root@pam login of the cluster
+    or is a 403 PVE_ROOT_REQUIRED with 'reason'), 'allow_ksm' false (allow-ksm=0, qemu-server
+    9.0.30 on the node), 'net_none' (no net0, none in the boot order), 'net_queues' (1 to 64,
+    VirtIO NIC only), 'net_mtu' 1 or 576 to 65520.
+    """
+    return _create_guest(cluster_id, node, 'qemu')
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/lxc', methods=['POST'])
@@ -15780,100 +15735,54 @@ def create_vm_api(cluster_id, node):
 def create_container_api(cluster_id, node):
     """Create a new container on a node
 
-    The body needs a root password ('password', a non-empty string) or an SSH public key
-    ('ssh_public_keys', or 'ssh_key'), else 400. With only a key no root password is set.
+    The body needs a root password ('password', 5 characters or more) or an SSH public key
+    ('ssh_public_keys', or 'ssh_key'), else 400 INVALID_CREATE. With only a key no root
+    password is set.
+    Values are checked as on the VM create (400, INVALID_CREATE, with 'field') and the tenant
+    quota counts the rootfs and every mount point. Feature flags other than nesting, and any
+    flag of a privileged container, need vm.config besides vm.create (else 403
+    MISSING_PERMISSION, as on PUT .../lxc/<vmid>/features) and go through a root@pam login of
+    the cluster or are a 403 PVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add
+    comes back in 'warnings'.
+    Without an HA group, a node whose create takes ha-managed gets ha-managed=1, and for that
+    PVE checks Sys.Console on / for the cluster's connection, as on the VM create.
+    POST .../lxc/preview runs the same checks. 'pool', 'tags', 'description', 'startup_*' and
+    'protection' as on the VM create; 'hostname' (or 'name') is a DNS name, empty: ct-<id>.
+
+    Container options: 'cpulimit' (0 to 8192, two decimals), 'cpuunits' (1 to 10000);
+    'rootfs_quota', 'rootfs_acl' ('', 1, 0), 'rootfs_mountoptions' (discard, lazytime,
+    noatime, nosuid), 'rootfs_replicate'; per mount point 'ro', 'quota', 'acl',
+    'mountoptions' (also nodev, noexec), 'replicate' beside 'path' (unique), 'backup',
+    'idmap', 'keepattrs'. A quota needs a privileged container on a storage other than ZFS.
+    'net_name' (eth0), 'net_host_managed' (pve-container 6.0.15 on the node, no SLAAC),
+    'mknod' (root@pam, as keyctl and fuse), 'dns_domain' (DNS names), 'dns_servers'
+    (addresses, joined with spaces), 'ssh_public_keys' (one OpenSSH key a line, 64 KiB).
     """
-    ok, err = check_cluster_access(cluster_id)
-    if not ok: return err
-    _cerr = require_unconfined(cluster_id)   # same as the VM twin above (#1081)
-    if _cerr:
-        return _cerr
-    
-    if cluster_id not in cluster_managers:
-        return jsonify({'error': 'Cluster not found'}), 404
-    
-    manager = cluster_managers[cluster_id]
-    # XCP-ng and ESXi have no containers, say that rather than ask for a root password
-    if getattr(manager, 'cluster_type', 'proxmox') in ('xcpng', 'esxi'):
-        return jsonify({'error': 'Containers can only be created on a Proxmox cluster',
-                        'code': 'UNSUPPORTED'}), 400
-    ct_config = request.json or {}
-    if not isinstance(ct_config, dict):
-        return jsonify({'error': 'Expected a JSON object'}), 400
-    _serr = _start_after_create_refused(ct_config, manager)
-    if _serr:
-        return _serr
+    return _create_guest(cluster_id, node, 'lxc')
 
-    # like the PVE wizard: a root password or an SSH key, else nobody gets in as root.
-    # An empty password counts as none, one PVE would not set as given is refused.
-    from pegaprox.core.manager import ct_root_credentials
-    _ct_pw, _ct_keys, _ct_err = ct_root_credentials(ct_config)
-    if _ct_err:
-        return jsonify({'error': _ct_err}), 400
-    if not _ct_pw and not _ct_keys:
-        return jsonify({'error': 'Set a root password or an SSH public key for the container'}), 400
 
-    # NS #502 — tenant quota pre-flight (fail-open)
-    # MK Oct 2026 - under the tenant's lock with a hold, as the VM twin above
-    _held = None
-    try:
-        from pegaprox.utils.rbac import check_tenant_quota, DEFAULT_TENANT_ID
-        from pegaprox.utils import rbac as _rbac
-        _qu = load_users().get(request.session.get('user', ''), {})
-        _tid = _qu.get('tenant_id') or DEFAULT_TENANT_ID
-        _qcores = int(ct_config.get('cores') or 1)
-        _qmem = float(ct_config.get('memory') or 0) / 1024.0  # MB → GB
-        # CT root disk is 'disk_size' like the VM path; 'rootfs'/'disk' are the PVE-side spellings
-        _qdisk = float(ct_config.get('disk_size') or ct_config.get('disk') or 0)
-        with _rbac.quota_tenant_lock(_tid):
-            _qchk = check_tenant_quota(_tid, add_cores=_qcores, add_mem_gb=_qmem, add_vms=1,
-                                       add_disk_gb=_qdisk)
-            if not _qchk['ok'] and _qchk.get('enforce') == 'block':
-                return jsonify({'error': f"Tenant quota exceeded ({', '.join(_qchk['violations'])}) - "
-                                f"usage {_qchk['usage']} vs quota {_qchk['quota']}", 'quota': _qchk}), 403
-            if _qchk.get('quota'):
-                _held = _rbac.quota_hold(_tid, cluster_id, {'vms': 1, 'cores': _qcores, 'memory_gb': _qmem,
-                                                            'disk_gb': _qdisk},
-                                         vmids=[ct_config['vmid']] if ct_config.get('vmid') else ())
-    except Exception as _qe:
-        logging.debug(f"[quota] lxc pre-flight skipped: {_qe}")
+@bp.route('/api/clusters/<cluster_id>/nodes/<node>/qemu/preview', methods=['POST'])
+@require_auth(perms=["vm.create"])
+def preview_vm_create_api(cluster_id, node):
+    """What a VM create with this body would send to Proxmox VE, without creating it
 
-    # NS Sep 2026 — VMID range, same reasoning as the qemu twin above.
-    try:
-        from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID as _DT
-        _ru = load_users().get(request.session.get('user', ''), {})
-        _rok, _rmsg = check_tenant_vmid(_ru.get('tenant_id') or _DT, ct_config.get('vmid'))
-    except Exception as _re:
-        logging.debug(f"[vmid-range] lxc pre-flight skipped: {_re}")
-        _rok, _rmsg = True, ''
-    from pegaprox.utils.rbac import quota_release, quota_hold_update
-    if not _rok:
-        quota_release(_held)
-        return jsonify({'error': _rmsg}), 403
+    The same body, checks and refusals as POST .../qemu (400 with 'field', 403 for a missing
+    permission, the tenant VMID range or a quota that blocks, PVE_ROOT_REQUIRED), and a VM ID
+    the cluster already has is a 400 with field vmid. Nothing is written, no quota is held,
+    nothing is audited. Answer: {params: the parameters of POST /nodes/{node}/qemu, hidden: [],
+    ha: {how: 'param'|'post'|null, group}, root: {needed: words|null, via}, quota:
+    {ok, enforce, violations}|null, warnings: []}. Proxmox VE clusters only.
+    """
+    return _create_preview(cluster_id, node, 'qemu')
 
-    result = manager.create_container(node, ct_config)
 
-    if result.get('success'):
-        # Audit log
-        user = getattr(request, 'session', {}).get('user', 'unknown')
-        # without a CT ID in the request the manager took the next free one, as the VM twin reads it
-        vmid = ct_config.get('vmid') or result.get('vmid') or result.get('data', {}).get('vmid', 'unknown')
-        if str(vmid).isdigit():
-            quota_hold_update(_held, vmids=[vmid])
-        else:
-            quota_release(_held)        # one it cannot tell apart would count twice for hours
-        # the name the container got: the create form sends it as `name` (manager.create_container)
-        ct_name = ct_config.get('hostname', ct_config.get('name', f'ct-{vmid}'))
-        log_audit(user, 'container.create', f"Created CT {vmid} ({ct_name}) on {node}", cluster=manager.config.name)
-        
-        # Broadcast to all clients
-        broadcast_action('create', 'lxc', str(vmid), {'node': node, 'name': ct_name}, cluster_id, user)
-        
-        # NS: Push immediate update for live UI
-        push_immediate_update(cluster_id, delay=0.5)
+@bp.route('/api/clusters/<cluster_id>/nodes/<node>/lxc/preview', methods=['POST'])
+@require_auth(perms=["vm.create"])
+def preview_container_create_api(cluster_id, node):
+    """What a container create with this body would send to Proxmox VE, without creating it
 
-        return jsonify(result)
-    else:
-        quota_release(_held)
-        return jsonify(result), 400
+    As the VM preview, for POST .../lxc. The root password is never answered: its value in
+    'params' is '***' and 'hidden' lists 'password'.
+    """
+    return _create_preview(cluster_id, node, 'lxc')
 

@@ -1,6 +1,6 @@
 {
     "portal_title": "Client Portal",
-    "allowed_actions": ["vm.view", "vm.start", "vm.stop", "vm.console"],
+    "allowed_actions": ["vm.view", "vm.start", "vm.stop", "vm.restart", "vm.console"],
     "show_resource_usage": true,
     "show_ip_addresses": true,
     "allow_password_change": true,
@@ -8,6 +8,8 @@
     "max_snapshots_per_vm": 5,
     "custom_logo_url": "",
     "theme_color": "#e57000",
+    "support_url": "",
+    "terms_url": "",
     "allow_iso_mount": false,
     "iso_storage": "",
     "allowed_isos": [],
@@ -22,5 +24,16 @@
         "max_cores": 2,
         "max_memory_mb": 2048,
         "max_disk_gb": 16
+    },
+    "allow_vm_create": false,
+    "vm_create": {
+        "cluster_id": "",
+        "node": "",
+        "storage": "local-lvm",
+        "templates": [],
+        "full_clone": true,
+        "max_cores": 2,
+        "max_memory_mb": 2048,
+        "max_disk_gb": 32
     }
 }

@@ -699,7 +699,7 @@ def filter_clusters_for_user(clusters: dict, user: dict) -> dict:
 
 
 def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk_gb=0, force=False,
-                       counted=None):
+                       counted=None, observe=False):
     """#502 — sum a tenant's current resource usage across its clusters and decide
     whether adding (add_cores, add_mem_gb, add_vms, add_disk_gb) would exceed its quota.
     Returns {'ok', 'enforce', 'violations', 'usage', 'quota'}. FAIL-OPEN: any error
@@ -714,7 +714,11 @@ def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk
     (the boot disk of a VM, the rootfs of a container), and what an earlier check let
     through that the cluster does not show yet is counted on top (the holds below, under
     'pending' in the answer). counted: a dict to fill with {cluster: {vmid: footprint}} of
-    the clusters that were read."""
+    the clusters that were read.
+
+    MK Dec 2026 - observe=True for a display: the holds are counted as they stand and none
+    is retired. Only a check that places holds under quota_tenant_lock may retire them,
+    else a display that sampled the cluster before a hold was placed could end it early."""
     try:
         global tenants_db
         # NS #502 — always refresh: the cached global goes stale after a quota edit,
@@ -749,6 +753,8 @@ def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk
             # a cluster that did not answer cannot show that a held guest arrived
             rows = None if getattr(vms, 'unavailable', False) is True else {}
             for vm in (vms or []):
+                if not counts_as_guest(vm):
+                    continue
                 fp = guest_footprint(vm, alloc)
                 used_vms += 1
                 used_cores += fp['cores']
@@ -761,7 +767,7 @@ def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk
                         pass
             if rows is not None:
                 seen[cid] = rows
-        pending = _pending_usage(tenant_id, seen)
+        pending = _pending_usage(tenant_id, seen, retire=not observe)
         used_vms += pending['vms']
         used_cores += pending['cores']
         used_mem += pending['memory_gb']
@@ -826,6 +832,17 @@ def _num(v):
         return float(v or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def counts_as_guest(row):
+    """True for a row of the guest list that is a tenant's VM or container. Templates the
+    hoster keeps for deploys are nobody's guests, and the XCP-ng and ESXi managers put their
+    hosts into the same list, which counted each host as a VM with all its cores and memory.
+    A row without a type still counts, as before: undercounting is the side a quota must
+    not err on. MK Dec 2026"""
+    if not isinstance(row, dict):
+        return False
+    return row.get('type') in (None, 'qemu', 'lxc') and row.get('template') not in (1, '1', True)
 
 
 def guest_footprint(row, alloc=None):
@@ -912,6 +929,11 @@ def _read_disk_allocations(mgr):
     from pegaprox.utils.concurrent import run_per_node
     got = run_per_node({f'{n}/{s}': (lambda _k, n=n, s=s: _content(n, s)) for n, s in lists},
                        max_concurrent=8, timeout=60)
+    # MK Dec 2026 - a storage whose list did not answer counted as empty, and the smaller sum
+    # was kept for the whole TTL: without every list the read did not answer, and the last
+    # whole one stands (guest_disk_allocations)
+    if len(got) < len(lists) or any(got.get(f'{n}/{s}') is None for n, s in lists):
+        return None
     vols = {}
     for where, items in got.items():
         for v in (items or []):
@@ -955,19 +977,32 @@ def raw_guest_config(got):
     return raw if isinstance(raw, dict) else cfg
 
 
-def property_string(value, default_key):
-    """(value of the default key, {other key: value}) of a property string: 'x,ssd=1' and
-    'file=x,ssd=1' are the same drive"""
+def property_string(value, default_key, aliases=()):
+    """(value of the default key, {other key: value}) of a property string: 'x,ssd=1',
+    'ssd=1,x' and 'file=x,ssd=1' are the same drive. MK Dec 2026 - as parse_property_string
+    reads it: a part without '=' is the default key's wherever it stands, not only first, and
+    an alias (a drive's volume= for file=) is that key too. Where PVE refuses a string for
+    two of them, the first one counts here."""
     main, opts = None, {}
-    for i, part in enumerate(str(value if value is not None else '').split(',')):
+    for part in str(value if value is not None else '').split(','):
         if '=' in part:
             k, v = part.split('=', 1)
             opts[k.strip()] = v.strip()
-        elif i == 0 and part.strip():
+        elif part.strip() and main is None:
             main = part.strip()
-    if main is None:
-        main = opts.pop(default_key, None)
+    for key in (default_key, *aliases):
+        if main is None:
+            main = opts.pop(key, None)
     return main, opts
+
+
+def drive_property(key, value):
+    """(volume, {option: value}) of a drive or mount point value: the volume bare or as file=
+    (volume=) in any part on a VM, as volume= on a container (rootfs, mpN). The quota, the
+    create's storage check and the OCFS2 fill check read a drive with this one"""
+    if str(key).startswith(('mp', 'rootfs')):
+        return property_string(value, 'volume')
+    return property_string(value, 'file', aliases=('volume',))
 
 
 def memory_mb(value, default=512):
@@ -987,7 +1022,7 @@ def drive_new_gb(key, value):
     key = str(key)
     if not QUOTA_DISK_KEY_RE.fullmatch(key):
         return 0.0
-    vol, opts = property_string(value, 'volume' if key.startswith(('mp', 'rootfs')) else 'file')
+    vol, opts = drive_property(key, value)
     if not vol or opts.get('media') == 'cdrom':
         return 0.0
     m = _NEW_VOLUME_RE.fullmatch(vol)
@@ -1142,20 +1177,22 @@ def quota_release_key(key):
             _quota_holds.pop(tok, None)
 
 
-def _pending_usage(tenant_id, seen):
+def _pending_usage(tenant_id, seen, retire=True):
     """What the tenant's holds add to what check_tenant_quota read. seen: {cluster: {vmid:
-    footprint}} of the clusters it read; a cluster it could not read keeps its holds."""
+    footprint}} of the clusters it read; a cluster it could not read keeps its holds.
+    retire=False: a hold that is done is left out of the sum but stays."""
     tot = {d: 0.0 for d in _HOLD_DIMS}
     now = time.time()
+    drop = _quota_holds.pop if retire else (lambda *a: None)
     for tok, h in list(_quota_holds.items()):
         if h['tenant'] != tenant_id:
             continue
         if h['until'] < now:
-            _quota_holds.pop(tok, None)
+            drop(tok, None)
             continue
         try:
             if h['alive'] is not None and not h['alive']():
-                _quota_holds.pop(tok, None)
+                drop(tok, None)
                 continue
         except Exception:
             pass
@@ -1165,7 +1202,7 @@ def _pending_usage(tenant_id, seen):
             if h['grow']:
                 fp = rows.get(next(iter(h['vmids'])))
                 if fp is None:
-                    _quota_holds.pop(tok, None)          # the guest went
+                    drop(tok, None)          # the guest went
                     continue
                 # what of the growth the guest does not show yet
                 add = {d: max(0.0, h['base'][d] + h['adds'][d] - _num(fp.get(d)))
@@ -1176,7 +1213,7 @@ def _pending_usage(tenant_id, seen):
                 share = len(left) / float(h['total'] or 1)
                 add = {d: h['adds'][d] * share for d in _HOLD_DIMS}
             if not any(add.values()):
-                _quota_holds.pop(tok, None)
+                drop(tok, None)
                 continue
         for d in _HOLD_DIMS:
             tot[d] += add[d]
@@ -1681,6 +1718,22 @@ def invalidate_vm_acls_cache():
     _vm_acls_cache = None
     _vm_acls_cache_time = 0
 
+def denied_outright(user: dict, permission: str) -> bool:
+    """Whether the account's own denials take `permission` away, whatever grants it.
+
+    MK Dec 2026 - get_user_permissions subtracts the denials from the role, and an ACL row or a
+    pool grant never asked: an account with vm.stop denied stopped every guest a row or a pool
+    named it on, through the routes that ask the per-VM gate alone (power, console), while the
+    snapshot routes kept the denial at their role gate. An addition never un-forbids. The
+    denials are the ones get_user_permissions reads for the account's own tenant: its global
+    ones, and those of an override for that tenant."""
+    denied = set(user.get('denied_permissions') or ())
+    tp = (user.get('tenant_permissions') or {}).get(user.get('tenant_id', DEFAULT_TENANT_ID))
+    if isinstance(tp, dict):
+        denied.update(tp.get('denied') or ())
+    return permission in denied
+
+
 def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permission: str = 'vm.view', vm_type: str = None) -> bool:
     """Check if user can access a specific VM
     
@@ -1702,6 +1755,9 @@ def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permiss
     # restricted token doesn't get the admin VM bypass below
     if acts_as_admin(user):
         return True
+    # a denial wins over the ACL row and the pool grant below as it does over the role
+    if denied_outright(user, permission):
+        return False
 
     username = user.get('username', '')
     acls = get_vm_acls()
@@ -1919,6 +1975,9 @@ def user_can_access_vm(user: dict, cluster_id: str, vmid: int, permission: str =
     once, rather than at each of its five grant points — the #941 follow-up was a lesson
     in what happens when a guard is added to the path you happened to read instead of to
     the place every path passes through.
+
+    user_vm_access gives the same answer for many guests at once: a branch added to either
+    goes into the other.
     """
     if not _user_can_access_vm_uncapped(user, cluster_id, vmid, permission, vm_type):
         return False
@@ -1928,6 +1987,137 @@ def user_can_access_vm(user: dict, cluster_id: str, vmid: int, permission: str =
                       f"does not carry it")
         return False
     return True
+
+
+def vm_grant_carries(user: dict, cluster_id: str, vmid: int, permission: str, vm_type: str = None) -> bool:
+    """Whether an ACL row or a pool grant of the account carries `permission` on this guest,
+    leaving its role aside. For a route whose role permission is another name than the one a
+    grant carries (backup now asks backup.create of the role, a grant carries vm.backup):
+    the grant alone is enough there, as user_can_access_vm lets it be on the guest. The row
+    naming the account decides before the pool, a denial and the token ceiling hold. MK Dec 2026"""
+    if not user or acts_as_admin(user):
+        return False
+    if denied_outright(user, permission) or not _within_token_role(user, permission):
+        return False
+    username = user.get('username', '')
+    acls = get_vm_acls()
+    if acls_unavailable(acls):
+        return False
+    row = (acls.get(cluster_id) or {}).get(str(vmid))
+    if row and acl_grants_user(row, username):
+        if row.get('inherit_role', True):
+            return permission in ACL_INHERITED_VM_PERMISSIONS
+        return permission in (row.get('permissions') or [])
+    try:
+        pool_id = get_vm_pool_cached(cluster_id, vmid, vm_type)
+        if not pool_id:
+            return False
+        perms = _pool_perms_for(cluster_id, username, user.get('groups', [])).get(pool_id) or []
+    except Exception as e:
+        logging.error(f"[POOL-PERM] grant of {username} on {cluster_id}/{vmid} unread: {e}")
+        return False
+    return 'pool.admin' in perms or permission in perms
+
+
+def user_vm_access(user: dict, cluster_id: str, permission: str = 'vm.view'):
+    """user_can_access_vm for many guests of one cluster. Returns allowed(vmid, vm_type=None),
+    which gives that function's answer for each guest (allowed.everything, where it is set:
+    the answer is yes for every one of them); what does not depend on the guest
+    (the ACL rows naming the account, its pool grants, tenant clusters, role and token
+    ceiling) is read once here, so a guest costs a few dict lookups.
+
+    MK Nov 2026 - the stream's 'resources' filter asked user_can_access_vm guest by guest, four
+    or five SQL statements each, and one non-admin stream on a 10k-guest cluster held the hub
+    2.5 to 5 s per frame. Build it once per frame and account; never keep it longer, a revoked
+    grant has to take effect on the next frame. The two have to stay alike branch for branch
+    (tests/test_user_vm_access.py holds one against the other): a change there goes here."""
+    if not user:
+        return lambda vmid, vm_type=None: False
+    # the ceiling depends on the token's role alone, so it decides for every guest at once
+    if not _within_token_role(user, permission):
+        return lambda vmid, vm_type=None: False
+    if acts_as_admin(user):
+        return lambda vmid, vm_type=None: True
+    if denied_outright(user, permission):
+        return lambda vmid, vm_type=None: False
+
+    username = user.get('username', '')
+    acls = get_vm_acls()
+    if acls_unavailable(acls):
+        logging.error(f"[VM-ACL] ACL store unavailable - denying {permission} for "
+                      f"'{username}' on every guest of {cluster_id}")
+        return lambda vmid, vm_type=None: False
+    cluster_acls = acls.get(cluster_id, {})
+    # a row that is no mapping (only the legacy JSON fallback hands one over) made
+    # user_can_access_vm raise on its guest for anyone: a store that did not load, not no row
+    if any(not isinstance(a, dict) for a in cluster_acls.values()):
+        logging.error(f"[VM-ACL] an ACL row of {cluster_id} is unreadable - denying {permission} "
+                      f"for '{username}' on every guest of {cluster_id}")
+        return lambda vmid, vm_type=None: False
+    # a guest whose own row names the account (or '*') is decided by that row and nothing else
+    by_row = {}
+    for key, vm_acl in cluster_acls.items():
+        if vm_acl and acl_grants_user(vm_acl, username):
+            if vm_acl.get('inherit_role', True):
+                by_row[key] = permission in ACL_INHERITED_VM_PERMISSIONS
+            else:
+                by_row[key] = permission in vm_acl.get('permissions', [])
+
+    # a grant table that could not be read skips the pool step and confines below
+    pool_unread = False
+    try:
+        pool_perms = _pool_perms_for(cluster_id, username, user.get('groups', [])) or {}
+    except Exception as e:
+        logging.error(f"[POOL-PERM] Error checking pool permission: {e}")
+        pool_perms, pool_unread = {}, True
+    granting_pools = {pid for pid, perms in pool_perms.items()
+                      if perms and ('pool.admin' in perms or permission in perms
+                                    or permission in ('vm.view', 'pool.view'))}
+    membership = {}
+    if granting_pools:
+        try:
+            membership = get_pool_membership_cache(cluster_id)
+        except Exception as e:
+            logging.error(f"[POOL-PERM] Error checking pool permission: {e}")
+
+    # the role-wide fall-through: False for no guest, True for all, or the vmids it covers
+    tenant_clusters = get_user_clusters(user, include_pools=False)
+    if portal_only_holds(user) or (tenant_clusters is not None and cluster_id not in tenant_clusters):
+        rest = False
+    elif not has_permission(user, permission):
+        rest = False
+    else:
+        acl_scoped = set(int(v) for v, a in cluster_acls.items()
+                         if username in (a.get('users') or []) and str(v).lstrip('-').isdigit())
+        has_pool_grant = pool_unread or any(p for p in pool_perms.values())
+        rest = acl_scoped if (acl_scoped or has_pool_grant) else True
+        if has_pool_grant and not pool_unread:
+            try:
+                rest = acl_scoped | get_user_pool_vmids(user, cluster_id, _perms=pool_perms)
+            except Exception as e:
+                logging.error(f"[VM-ACL] pool-scope lookup failed for {username}@{cluster_id}: {e} → fail closed")
+
+    def allowed(vmid, vm_type=None):
+        decided = by_row.get(str(vmid))
+        if decided is not None:
+            return decided
+        if granting_pools:
+            if vm_type:
+                pool_id = membership.get(f"{vmid}:{vm_type}")
+            else:
+                pool_id = membership.get(f"{vmid}:qemu") or membership.get(f"{vmid}:lxc")
+            if pool_id and pool_id in granting_pools:
+                return True
+        if isinstance(rest, bool):
+            return rest
+        try:
+            return int(vmid) in rest
+        except (ValueError, TypeError):
+            return False
+    # True for any vmid at all (no row of the account takes one away and the role covers the
+    # rest): a caller with many guests can keep them all without asking guest by guest
+    allowed.everything = rest is True and all(by_row.values())
+    return allowed
 
 
 def get_user_vms(user: dict, cluster_id: str) -> list:
@@ -2067,6 +2257,9 @@ def user_can_access_vmware_vm(user: dict, vmware_id: str, vm_id: str, permission
 # ROLE TEMPLATES - MK jan 2026
 # MK: preset roles for common use cases
 # LW: updated jan 2026 - tenant_admin was missing some perms
+# MK Dec 2026 - every per-VM backup route asks vm.backup on top of its backup.* permission
+# (backup now, restore, delete, the PBS restores). The templates that are there to back up
+# carried backup.create without it, and a role made from them backed up nothing.
 # =============================================================================
 
 ROLE_TEMPLATES = {
@@ -2118,7 +2311,7 @@ ROLE_TEMPLATES = {
         'name': 'Tenant User',
         'description': 'Basic VM stuff - start/stop/console',
         'permissions': [
-            'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.snapshot',
+            'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.snapshot', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view',
@@ -2158,7 +2351,7 @@ ROLE_TEMPLATES = {
         'name': 'Backup Operator', 
         'description': 'Backups only - for backup admins',
         'permissions': [
-            'vm.view',
+            'vm.view', 'vm.backup',
             'storage.view', 'storage.upload',
             'backup.view', 'backup.create', 'backup.restore', 'backup.delete', 'backup.schedule', 'backup.config',
         ]
@@ -2167,7 +2360,7 @@ ROLE_TEMPLATES = {
         'name': 'Storage Administrator',
         'description': 'Storage + backup management',
         'permissions': [
-            'vm.view',
+            'vm.view', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view', 'storage.upload', 'storage.delete', 'storage.config', 'storage.create', 'storage.download',
@@ -2231,7 +2424,7 @@ ROLE_TEMPLATES = {
         'description': 'Dev access - own VMs + snapshots',
         'permissions': [
             'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console',
-            'vm.snapshot', 'vm.clone', 'vm.config',
+            'vm.snapshot', 'vm.clone', 'vm.config', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view', 'storage.upload',

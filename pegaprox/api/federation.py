@@ -222,7 +222,9 @@ def _peer_or_refuse(acting=False):
     if kind == 'member':
         return who, None
     if kind in ('removed', 'ended'):
-        body = {'code': 'FED_REMOVED',
+        # the epoch of the view held here: one later than the caller's own is a removal it
+        # missed, and with two sites it lets go on that alone (federation._check_removed_by)
+        body = {'code': 'FED_REMOVED', 'epoch': federation.view_epoch(),
                 'error': 'This instance was removed from the federation - leave it and pair '
                          'again'}
         end = federation.end_for(who.get('instance_id') or '')
@@ -981,10 +983,15 @@ def federation_map_identity():
 @bp.route('/api/federation/dr', methods=['POST'])
 @require_auth(roles=[ROLE_ADMIN])
 def federation_dr_switch():
-    """Switch the disaster recovery on or off: enrolled clusters, leases, adoption and
-    takeover. Body {"enabled": bool}. Switching off is refused with 409 FED_DR_IN_USE
-    while a cluster is enrolled here (or a copy of another site's is held) or a lease or
-    promise is held, and with 409 FED_FORCED while PEGAPROX_FEDERATION_DR decides."""
+    """Switch the disaster recovery off: enrolled clusters, leases, adoption and takeover.
+    Body {"enabled": bool}. Switching off is refused with 409 FED_DR_IN_USE while a cluster
+    is enrolled here (or a copy of another site's is held) or a lease or promise is held,
+    and with 409 FED_FORCED while PEGAPROX_FEDERATION_DR decides.
+
+    Switching it on is refused with 409 FED_DR_RETIRED: the federation is a linked mode, in
+    which each site leads its own clusters and a site that is down makes its clusters
+    unreachable, nothing more. An instance that has it on from an earlier release keeps it
+    until its clusters are unenrolled and it is switched off."""
     denied = _guards()
     if denied:
         return denied
@@ -992,6 +999,8 @@ def federation_dr_switch():
     if not isinstance(value, bool):
         return jsonify({'error': 'Send {"enabled": true} or {"enabled": false}',
                         'code': 'FED_BAD_VALUE'}), 400
+    if value and not federation.dr_enabled():
+        return jsonify({'error': federation.DR_RETIRED_ERROR, 'code': 'FED_DR_RETIRED'}), 409
     try:
         out = federation.set_dr_enabled(value)
     except federation.FederationError as e:
@@ -1257,15 +1266,18 @@ def renew_cluster_lease(cluster_id):
 def own_fingerprints():
     """What the others pin to reach this instance: our self-signed certificate (nothing
     behind a reverse proxy or with a CA certificate) and the certificates of the other
-    hosts of our HA group, so the federation keeps reaching the group after a failover."""
+    hosts of our HA group, so the federation keeps reaching the group after a failover.
+
+    Raises when our own certificate cannot be read: an answer without it tells the members
+    to check this instance against a CA from now on (federation._push_self_update), so a
+    read error must not look like a switch to a CA certificate."""
     out = []
-    try:
-        from pegaprox.api.ha import _own_fingerprint
-        mine = _own_fingerprint()
-        if mine:
-            out.append(mine)
-    except Exception as e:
-        logging.debug(f"[FED] no own fingerprint: {e}")
+    from pegaprox.api.ha import _own_fingerprint
+    mine = _own_fingerprint()
+    if mine:
+        out.append(mine)
+    elif not _nothing_to_pin():
+        raise RuntimeError('the certificate of this instance cannot be read')
     try:
         from pegaprox.core import ha
         for rec in ha.members():
@@ -1275,6 +1287,18 @@ def own_fingerprints():
     except Exception as e:
         logging.debug(f"[FED] no fingerprints of the HA group: {e}")
     return out
+
+
+def _nothing_to_pin():
+    """True when the others check this instance against a CA: a reverse proxy in front, or a
+    certificate that reads and is not self-signed."""
+    from pegaprox.api.helpers import effective_reverse_proxy
+    if effective_reverse_proxy():
+        return True
+    from pegaprox.constants import SSL_DIR
+    from pegaprox.core.acme import get_cert_info
+    info = get_cert_info(SSL_DIR)
+    return bool(info) and not info.get('is_self_signed')
 
 
 federation.set_fingerprint_provider(own_fingerprints)

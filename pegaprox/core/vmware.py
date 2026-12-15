@@ -23,6 +23,16 @@ from pegaprox.core.db import get_db
 from pegaprox.globals import vmware_managers
 
 
+def _soap_call_timeout() -> float:
+    """Seconds a SOAP call may go without a byte from the host (PEGAPROX_VMWARE_SOAP_TIMEOUT,
+    default 300). A value that is no positive number keeps the default."""
+    try:
+        value = float(os.environ.get('PEGAPROX_VMWARE_SOAP_TIMEOUT', '').strip() or 300)
+    except ValueError:
+        return 300.0
+    return value if 0 < value < float('inf') else 300.0
+
+
 def esxi_target_refusal(host, allow_loopback: bool = True) -> str:
     """Why PegaProx will not dial an ESXi host somebody typed in, or '' when it may.
 
@@ -47,6 +57,11 @@ def esxi_target_refusal(host, allow_loopback: bool = True) -> str:
         except ValueError:
             return 'Invalid ESXi host'
     return infra_target_refusal(bare, allow_loopback=allow_loopback, label='ESXi host')
+
+
+# the guest families of the REST guest identity, as the SOAP API names them
+_REST_GUEST_FAMILY = {'WINDOWS': 'windowsGuest', 'LINUX': 'linuxGuest', 'NETWARE': 'netwareGuest',
+                      'SOLARIS': 'solarisGuest', 'DARWIN': 'darwinGuestFamily', 'OTHER': 'otherGuestFamily'}
 
 
 class VMwareManager:
@@ -293,13 +308,18 @@ class VMwareManager:
             
             logging.debug(f"[VMware:{self.id}] SOAP connecting to {self.host}:{self.port}")
             
+            # MK Dec 2026 - and pyVmomi sets no socket timeout of its own without
+            # httpConnectionTimeout: a host that keeps TCP up but lets its API hang held every
+            # SOAP call for good, and every push and keepalive after it opened another one.
+            # Generous, a large inventory takes its time to answer; it only has to end.
             self._si = SmartConnect(
                 host=self.host,
                 user=self.username,
                 pwd=self.password,
                 port=self.port,
                 sslContext=ssl_context,
-                disableSslCertValidation=(not self.ssl_verify)
+                disableSslCertValidation=(not self.ssl_verify),
+                httpConnectionTimeout=_soap_call_timeout(),
             )
             # every *_Task and guest operation asks the guard of an automatic group (#625)
             from pegaprox.core import ha_transport
@@ -1118,6 +1138,68 @@ class VMwareManager:
             if str(getattr(vm.guest, 'toolsRunningStatus', '')) != 'guestToolsRunning':
                 return {'error': 'the guest tools are not running'}
             vm.ShutdownGuest()
+            return {'data': 'ok'}
+        except Exception as e:
+            return {'error': getattr(e, 'msg', None) or str(e)}
+
+    # -- Guest operations (MK Nov 2026, the Windows preparation of an ESXi migration) --
+
+    def guest_state(self, vm_id: str) -> dict:
+        """{'data': {power_state, tools_running, ops_ready, family, full_name, soap}} of a guest.
+        SOAP only knows whether the guest operations are ready; over REST ops_ready is None."""
+        if self._connection_type != 'soap':
+            got = self.get_vm(vm_id)
+            if 'error' in got:
+                return got
+            d = got.get('data') or {}
+            info = self.get_vm_guest_info(vm_id).get('data') or {}
+            # MK Nov 2026 - REST names the family WINDOWS and gives the full name as a message
+            # object: the review called a Windows guest no Windows and showed the object as its
+            # OS. Both as SOAP gives them
+            fam = info.get('family') if isinstance(info, dict) else None
+            fam = _REST_GUEST_FAMILY.get(str(fam).upper(), str(fam)) if fam else None
+            full = info.get('full_name') if isinstance(info, dict) else None
+            if isinstance(full, dict):
+                full = full.get('default_message')
+            return {'data': {'power_state': d.get('power_state'), 'tools_running': None, 'ops_ready': None,
+                             'family': fam, 'full_name': full or d.get('guest_OS'), 'soap': False}}
+        try:
+            vm, err = self._soap_vm(vm_id)
+            if err:
+                return {'error': err}
+            g = vm.guest
+            power = str(getattr(vm.runtime, 'powerState', '') or '')
+            return {'data': {
+                'power_state': {'poweredOn': 'POWERED_ON', 'poweredOff': 'POWERED_OFF',
+                                'suspended': 'SUSPENDED'}.get(power, power.upper() or None),
+                'tools_running': str(getattr(g, 'toolsRunningStatus', '')) == 'guestToolsRunning',
+                'ops_ready': bool(getattr(g, 'guestOperationsReady', False)),
+                'family': str(g.guestFamily) if getattr(g, 'guestFamily', None) else None,
+                'full_name': getattr(g, 'guestFullName', None),
+                'installer_mounted': bool(getattr(vm.runtime, 'toolsInstallerMounted', False)),
+                'soap': True,
+            }}
+        except Exception as e:
+            return {'error': getattr(e, 'msg', None) or str(e)}
+
+    def mount_tools_installer(self, vm_id: str) -> dict:
+        """The installer CD of the ESXi guest tools into the guest (the way back of a migration
+        given up after the Windows preparation uninstalled them)"""
+        try:
+            vm, err = self._soap_vm(vm_id)
+            if err:
+                return {'error': err}
+            vm.MountToolsInstaller()
+            return {'data': 'ok'}
+        except Exception as e:
+            return {'error': getattr(e, 'msg', None) or str(e)}
+
+    def unmount_tools_installer(self, vm_id: str) -> dict:
+        try:
+            vm, err = self._soap_vm(vm_id)
+            if err:
+                return {'error': err}
+            vm.UnmountToolsInstaller()
             return {'data': 'ok'}
         except Exception as e:
             return {'error': getattr(e, 'msg', None) or str(e)}

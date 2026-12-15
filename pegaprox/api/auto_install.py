@@ -20,6 +20,10 @@ handed.
 Every served file gets its own [post-installation-webhook], pointing back here with
 a callback token that belongs to that one run. A finished machine can close its own
 run and nothing else, and the fetch token never ends up on the installed host.
+
+A management bond or VLAN tag ([network.bond], [network.vlan]) needs a Proxmox VE
+9.3-1 or newer ISO. The installer reports in its POST which options it takes, and one
+too old for the file gets a 422 saying so instead of the file; its run shows as failed.
 """
 import re
 import json
@@ -167,6 +171,23 @@ _COUNTRY_RE = re.compile(r'[a-z]{2}')
 _TZ_RE = re.compile(r'[A-Za-z][A-Za-z0-9_+\-]*(?:/[A-Za-z0-9_+\-]+){0,2}')
 _LABEL_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
 
+# MK Dec 2026 - a bond and a VLAN tag for the management network, [network.bond] and
+# [network.vlan]. Both came with the 9.3-1 ISO. Its fetch POST reports $schema.version
+# 1.1, older installers send less and refuse a file that has either table.
+_BOND_KEYS = ('members', 'filter', 'filter-match', 'mode', 'hash-policy', 'primary-interface')
+_BOND_MODES = ('balance-rr', 'active-backup', 'balance-xor', 'broadcast', '802.3ad', 'balance-tlb', 'balance-alb')
+_BOND_HASH_POLICIES = ('layer2', 'layer2+3', 'layer3+4')
+# the modes that read hash-policy; the installer ignores it with the others
+_BOND_HASHED_MODES = ('802.3ad', 'balance-xor')
+# they rewrite the source MAC on the backup ports, which guests on vmbr0 do not survive
+_BOND_GUEST_UNSAFE = ('balance-tlb', 'balance-alb')
+# 0 and 4095 are reserved, and 1 is what the VLAN-aware vmbr0 sends untagged
+_VLAN_MIN, _VLAN_MAX = 2, 4094
+_BOND_VLAN_SCHEMA = (1, 1)
+_BOND_VLAN_ISO = 'Proxmox VE 9.3-1'
+_BOND_VLAN_NOTE = (f'[network.bond] and [network.vlan] need a {_BOND_VLAN_ISO} or newer ISO - '
+                   'an older installer refuses the file')
+
 
 def _unprintable(value):
     return any(ch < ' ' or ch == '\x7f' or '\ud800' <= ch <= '\udfff' for ch in value)
@@ -243,6 +264,93 @@ def _disk_list_problem(fs, level, disks):
     return None
 
 
+def _mac_bytes(value):
+    """The six bytes of a MAC address as the installer parses one (hex, colon
+    separated, either case), or None. aa:BB:.. and AA:bb:.. are the same port."""
+    parts = value.split(':') if isinstance(value, str) else []
+    if len(parts) != 6 or not all(re.fullmatch(r'[0-9A-Fa-f]{1,2}', p) for p in parts):
+        return None
+    return tuple(int(p, 16) for p in parts)
+
+
+def _bond_problems(bond):
+    """(errors, warnings) for [network.bond], the checks of NetworkBondOptions.verify
+    in the installer. With a filter the members are only known on the machine, so
+    then only the mode of a primary interface can be checked here."""
+    if not isinstance(bond, dict):
+        return ['[network.bond] must be a table'], []
+    errors, warnings = [], []
+    unknown = sorted(k for k in bond if k not in _BOND_KEYS)
+    if unknown:
+        warnings.append('[network.bond] has keys the installer may not know: ' + ', '.join(unknown))
+
+    mode = bond.get('mode')
+    if mode is None:
+        errors.append('[network.bond] is missing "mode" (' + ', '.join(_BOND_MODES) + ')')
+    elif mode not in _BOND_MODES:
+        errors.append('[network.bond] "mode" must be one of ' + ', '.join(_BOND_MODES))
+        mode = None
+    elif mode in _BOND_GUEST_UNSAFE:
+        warnings.append(f'[network.bond] mode {mode} rewrites the source MAC of frames sent over a '
+                        'backup port, so guests on the bridge above it lose traffic')
+
+    members, flt = bond.get('members'), bond.get('filter')
+    macs = None
+    if members and flt:
+        errors.append('[network.bond] has both "members" and "filter" - the installer takes one')
+    elif flt:
+        if not (isinstance(flt, dict) and all(isinstance(v, str) for v in flt.values())):
+            errors.append('[network.bond] "filter" must map udev properties to patterns, '
+                          'e.g. filter.ID_NET_NAME = "enp65s0f*"')
+    elif not isinstance(members, list) or len(members) < 2:
+        errors.append('[network.bond] needs "members" (at least two MAC addresses) or a "filter"')
+    else:
+        macs = [_mac_bytes(m) for m in members]
+        if None in macs:
+            errors.append('[network.bond] "members" must be MAC addresses such as 3c:ec:ef:12:34:56')
+            macs = None
+        elif len(set(macs)) != len(macs):
+            errors.append('[network.bond] "members" names the same port twice')
+    if 'filter-match' in bond and bond['filter-match'] not in ('any', 'all'):
+        errors.append('[network.bond] "filter-match" must be "any" or "all"')
+
+    if 'hash-policy' in bond:
+        policy = bond['hash-policy']
+        if policy not in _BOND_HASH_POLICIES:
+            errors.append('[network.bond] "hash-policy" must be one of ' + ', '.join(_BOND_HASH_POLICIES))
+        elif mode and mode not in _BOND_HASHED_MODES:
+            warnings.append(f'[network.bond] "hash-policy" is only read in {" and ".join(_BOND_HASHED_MODES)} '
+                            f'mode, not in {mode}')
+
+    if 'primary-interface' in bond:
+        primary = _mac_bytes(bond['primary-interface'])
+        if primary is None:
+            errors.append('[network.bond] "primary-interface" must be the MAC address of a member')
+        elif mode and mode != 'active-backup':
+            errors.append('[network.bond] "primary-interface" is only allowed in active-backup mode')
+        elif macs and primary not in macs:
+            errors.append('[network.bond] "primary-interface" must be one of the members')
+    return errors, warnings
+
+
+def _vlan_problems(vlan):
+    """(errors, warnings) for [network.vlan]."""
+    if not isinstance(vlan, dict):
+        return ['[network.vlan] must be a table'], []
+    warnings = []
+    unknown = sorted(k for k in vlan if k != 'vid')
+    if unknown:
+        warnings.append('[network.vlan] has keys the installer may not know: ' + ', '.join(unknown))
+    vid = vlan.get('vid')
+    if vid is None:
+        return [f'[network.vlan] is missing "vid" ({_VLAN_MIN}-{_VLAN_MAX})'], warnings
+    # "10" in quotes is a string, and the installer refuses that too
+    if not isinstance(vid, int) or not _VLAN_MIN <= vid <= _VLAN_MAX:
+        return [f'[network.vlan] "vid" must be a number from {_VLAN_MIN} to {_VLAN_MAX} - '
+                '1 is what the VLAN-aware bridge sends untagged'], warnings
+    return [], warnings
+
+
 def validate_answer(text):
     """(errors, warnings) for an answer file, checked the way the installer checks it.
 
@@ -316,17 +424,34 @@ def validate_answer(text):
         errors.append('Missing [network] section')
     else:
         source = net.get('source')
+        bond = net.get('bond')
         if source not in ('from-dhcp', 'from-answer'):
             errors.append('[network] "source" must be "from-dhcp" or "from-answer"')
         elif source == 'from-answer':
-            for key in ('cidr', 'dns', 'gateway', 'filter'):
+            # with a bond, bond0 is the management port and the NIC filter is not read
+            for key in ('cidr', 'dns', 'gateway') + (('filter',) if bond is None else ()):
                 if not net.get(key):
                     errors.append(f'[network] source=from-answer also needs "{key}"')
+            if bond is not None and 'filter' in net:
+                warnings.append('[network] "filter" is ignored next to [network.bond] - the bond is the management port')
         else:
             static = [k for k in ('cidr', 'dns', 'gateway', 'filter') if k in net]
             if static:
                 errors.append('[network] source=from-dhcp takes no ' + ', '.join(static)
                               + ' - the installer refuses the file')
+            if 'vlan' in net:
+                errors.append('[network.vlan] needs source = "from-answer". With from-dhcp the host keeps '
+                              'the VLAN tag the installer booted with (prepare-iso --vlan-id)')
+        if bond is not None:
+            problems, notes = _bond_problems(bond)
+            errors.extend(problems)
+            warnings.extend(notes)
+        if 'vlan' in net:
+            problems, notes = _vlan_problems(net['vlan'])
+            errors.extend(problems)
+            warnings.extend(notes)
+        if bond is not None or 'vlan' in net:
+            warnings.append(_BOND_VLAN_NOTE)
 
     disk = data.get('disk-setup')
     if not isinstance(disk, dict):
@@ -398,9 +523,11 @@ class ComposeRefused(Exception):
 # exactly what the wizard sends; everything else is refused
 _COMPOSE_SHAPE = {
     'global': ('keyboard', 'country', 'timezone', 'mailto', 'fqdn', 'root_password_hashed', 'root_ssh_keys'),
-    'network': ('source', 'cidr', 'gateway', 'dns', 'filter'),
+    'network': ('source', 'cidr', 'gateway', 'dns', 'filter', 'bond', 'vlan'),
     'disk': ('filesystem', 'raid', 'disk_list', 'filter'),
 }
+_BOND_SHAPE = ('mode', 'members', 'filter', 'hash_policy', 'primary_interface')
+_VLAN_SHAPE = ('vid',)
 _FQDN_TABLE_KEYS = ('source', 'domain')
 _NIC_FILTER_KEYS = ('ID_NET_NAME_MAC', 'ID_NET_NAME')
 _DISK_FILTER_KEYS = ('ID_SERIAL', 'ID_SERIAL_SHORT', 'ID_WWN', 'ID_MODEL', 'DEVNAME')
@@ -412,6 +539,9 @@ _MAX_SSH_KEYS = 50
 _SSH_KEY_RE = re.compile(r'(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com'
                          r'|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,3}(?: [^\x00-\x1f\x7f]*)?')
 _MAC_GLOB_RE = re.compile(r'\*[0-9a-f]{12}')
+# bond members as the wizard writes them; validate_answer reads them like the installer
+_MAC_RE = re.compile(r'[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}')
+_MAX_BOND_MEMBERS = 32
 _GLOB_RE = re.compile(r'[A-Za-z0-9_.:+\-/*?\[\]!]{1,128}')
 _DISK_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:\-/]{0,63}')
 
@@ -443,21 +573,38 @@ def _toml_str(value):
     return '"' + ''.join(out) + '"'
 
 
+# sub-tables that get a [section.key] header of their own after their section, as the
+# wiki writes [network.bond]; every other one stays a dotted key (zfs.raid = ...)
+_OWN_TABLES = ('network.bond', 'network.vlan')
+
+
 def _emit_toml(model):
-    """Sections holding strings, lists of strings and one level of sub-tables, the
-    latter as dotted keys the way the Proxmox wiki writes them."""
+    """Sections holding strings, integers, lists of strings and one level of
+    sub-tables, the latter as dotted keys the way the Proxmox wiki writes them. The
+    ones in _OWN_TABLES follow their section as tables, with dotted keys of their own."""
     def val(v):
+        if isinstance(v, int):
+            return str(v)
         return _toml_str(v) if isinstance(v, str) else '[' + ', '.join(_toml_str(x) for x in v) + ']'
 
     lines = []
-    for section, table in model.items():
-        lines.append(f'[{section}]')
+
+    def emit(name, table):
+        lines.append(f'[{name}]')
+        later = []
         for key, value in table.items():
-            if isinstance(value, dict):
+            if isinstance(value, dict) and f'{name}.{key}' in _OWN_TABLES:
+                later.append((f'{name}.{key}', value))
+            elif isinstance(value, dict):
                 lines.extend(f'{key}.{sub} = {val(v)}' for sub, v in value.items())
             else:
                 lines.append(f'{key} = {val(value)}')
         lines.append('')
+        for sub in later:
+            emit(*sub)
+
+    for section, table in model.items():
+        emit(section, table)
     return '\n'.join(lines)
 
 
@@ -527,6 +674,12 @@ def build_answer(fields):
     # filter keys are checked even where the value ends up unused
     nic_filter = _table('network.filter', net.get('filter'), _NIC_FILTER_KEYS)
     disk_filter = _table('disk.filter', disk.get('filter'), _DISK_FILTER_KEYS)
+    # None is no bond and no tag; {} is one asked for, with its fields missing
+    bond = _table('network.bond', net.get('bond'), _BOND_SHAPE) if net.get('bond') is not None else None
+    bond_filter = _table('network.bond.filter', (bond or {}).get('filter'), _NIC_FILTER_KEYS)
+    vlan = _table('network.vlan', net.get('vlan'), _VLAN_SHAPE) if net.get('vlan') is not None else None
+    if bond and bond.get('members') is not None and not isinstance(bond['members'], list):
+        raise ComposeRefused('network.bond.members must be a list')
     fqdn = g.get('fqdn')
     if isinstance(fqdn, dict):
         _table('global.fqdn', fqdn, _FQDN_TABLE_KEYS)
@@ -615,7 +768,8 @@ def build_answer(fields):
     out_net = {}
     source = net.get('source')
     if source == 'from-dhcp':
-        # leftovers from the static form are dropped: the installer refuses them here
+        # leftovers from the static form are dropped: the installer refuses them here.
+        # A VLAN tag too - the host keeps the one the installer booted with
         out_net['source'] = 'from-dhcp'
     elif source == 'from-answer':
         out_net['source'] = 'from-answer'
@@ -623,7 +777,9 @@ def build_answer(fields):
             value = need(f'network.{key}', net.get(key), check)
             if value:
                 out_net[key] = value
-        if not nic_filter:
+        if bond is not None:
+            pass        # bond0 is the management port; the installer ignores a NIC filter then
+        elif not nic_filter:
             errs['network.filter'] = 'Pick the network port, by its MAC address or its interface name'
         else:
             by_mac = lambda prop, v: bool((_MAC_GLOB_RE if prop == 'ID_NET_NAME_MAC' else _GLOB_RE).fullmatch(v))
@@ -636,6 +792,61 @@ def build_answer(fields):
         errs['network.source'] = '"source" is required'
     else:
         errs['network.source'] = '"source" must be "from-dhcp" or "from-answer"'
+
+    # [network.bond], for either source
+    if bond is not None:
+        out_bond = {}
+        members, mode = bond.get('members') or [], bond.get('mode')
+        if members and bond_filter:
+            errs['network.bond.members'] = 'Pick the bond ports by MAC address or by a name pattern, not both'
+        elif members:
+            if len(members) > _MAX_BOND_MEMBERS or not all(isinstance(m, str) and _MAC_RE.fullmatch(m)
+                                                           for m in members):
+                errs['network.bond.members'] = 'Each bond port is a MAC address such as 3c:ec:ef:12:34:56'
+            elif len(members) < 2:
+                errs['network.bond.members'] = 'A bond needs at least two ports'
+            elif len({m.lower() for m in members}) != len(members):
+                errs['network.bond.members'] = 'A bond port is listed twice'
+            else:
+                out_bond['members'] = members
+        elif bond_filter:
+            picked = one_filter('network.bond.filter', bond_filter, lambda prop, v: bool(_GLOB_RE.fullmatch(v)),
+                                'Match the bond ports by a pattern of letters, digits and * ? [ ]')
+            if picked:
+                out_bond['filter'] = picked
+        else:
+            errs['network.bond.members'] = 'Pick the bond ports, by MAC address or by a name pattern'
+        if mode in (None, ''):
+            errs['network.bond.mode'] = '"mode" is required'
+        elif not (isinstance(mode, str) and mode in _BOND_MODES):
+            errs['network.bond.mode'] = 'The bond mode is one of ' + ', '.join(_BOND_MODES)
+        else:
+            out_bond['mode'] = mode
+            # a hash policy or a preferred port left over from another mode is dropped,
+            # like the raid level of an earlier zfs pick
+            policy, primary = bond.get('hash_policy'), bond.get('primary_interface')
+            if mode in _BOND_HASHED_MODES and policy not in (None, ''):
+                if isinstance(policy, str) and policy in _BOND_HASH_POLICIES:
+                    out_bond['hash-policy'] = policy
+                else:
+                    errs['network.bond.hash_policy'] = 'The hash policy is one of ' + ', '.join(_BOND_HASH_POLICIES)
+            if mode == 'active-backup' and primary not in (None, ''):
+                if not (isinstance(primary, str) and _MAC_RE.fullmatch(primary)):
+                    errs['network.bond.primary_interface'] = 'The preferred port is a MAC address such as 3c:ec:ef:12:34:56'
+                elif 'members' in out_bond and primary.lower() not in {m.lower() for m in members}:
+                    errs['network.bond.primary_interface'] = 'The preferred port must be one of the bond ports'
+                else:
+                    out_bond['primary-interface'] = primary
+        out_net['bond'] = out_bond
+
+    # [network.vlan], static only
+    if vlan is not None and out_net.get('source') == 'from-answer':
+        vid = vlan.get('vid')
+        if not isinstance(vid, int) or not _VLAN_MIN <= vid <= _VLAN_MAX:
+            errs['network.vlan'] = (f'The VLAN tag is a number from {_VLAN_MIN} to {_VLAN_MAX}, '
+                                    '1 is the untagged default of the bridge')
+        else:
+            out_net['vlan'] = {'vid': vid}
 
     # [disk-setup]
     out_disk = {}
@@ -1496,6 +1707,26 @@ def _summarise_system(info):
     return hostname, hardware[:120], version
 
 
+def _required_fetch_schema(text):
+    """The $schema.version, as (major, minor), an installer has to report in its fetch
+    to take this file. Same rule as required_fetch_schema_version() of the installer:
+    only a bond or a VLAN tag raise it so far."""
+    data, err = _parse_toml(text)
+    net = data.get('network') if not err else None
+    if isinstance(net, dict) and ('bond' in net or 'vlan' in net):
+        return _BOND_VLAN_SCHEMA
+    return (1, 0)
+
+
+def _reported_fetch_schema(info):
+    """(major, minor) from the $schema.version of the fetch POST, or None when there is
+    none that reads as major.minor. Nothing is concluded from a missing one."""
+    schema = info.get('$schema') if isinstance(info, dict) else None
+    version = schema.get('version') if isinstance(schema, dict) else None
+    m = re.fullmatch(r'([0-9]{1,9})\.([0-9]{1,9})', version) if isinstance(version, str) else None
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
 def _bounded_json(info):
     """The inventory, small enough to keep. Cutting the dumped string would store
     something that no longer parses, and the run list would silently show {}."""
@@ -1564,16 +1795,27 @@ def serve_answer():
             logging.error(f"[autoinstall] profile {profile['id']} rendered an invalid answer file: {err}")
             return jsonify({'error': 'The stored answer file could not be rendered'}), 500
 
+        # The installer says in $schema which answer options it takes and refuses a file
+        # with any other. One too old for this file gets told why instead, and the run
+        # shows up as failed rather than as a machine stuck at the installer prompt.
+        reported = _reported_fetch_schema(info)
+        too_old = ''
+        if reported is not None and reported < _required_fetch_schema(body):
+            too_old = (f'This installer is too old for the answer file: its [network.bond] or '
+                       f'[network.vlan] needs a {_BOND_VLAN_ISO} or newer ISO')
+
         db = get_db()
         c = db.conn.cursor()
         now = _stamp()
         # the use is claimed here, in one statement, so two fetches racing for the
-        # last use - or a fetch racing a revoke or a rotate - cannot both win
-        c.execute('''UPDATE auto_install_profiles SET uses = uses + 1
+        # last use - or a fetch racing a revoke or a rotate - cannot both win. Nothing
+        # is handed to a too old installer, so it spends no use, but the profile still
+        # has to take fetches at this moment
+        c.execute('''UPDATE auto_install_profiles SET uses = uses + ?
                       WHERE id = ? AND token_hash = ? AND enabled = 1
                         AND (max_uses = 0 OR uses < max_uses)
                         AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)''',
-                  (profile['id'], _hash_token(token), now))
+                  (0 if too_old else 1, profile['id'], _hash_token(token), now))
         if c.rowcount != 1:
             return _reject('revoked, expired or used up while the request was in flight', token)
 
@@ -1582,20 +1824,23 @@ def serve_answer():
             c.execute('''SELECT id FROM auto_install_runs WHERE profile_id = ? AND fingerprint = ?
                           ORDER BY started_at DESC LIMIT 1''', (profile['id'], fingerprint))
             existing = c.fetchone()
+        # a too old installer never sees the callback token, so its run stays failed
         run_values = (hostname, hardware, version, _bounded_json(info), get_client_ip(),
-                      _hash_token(callback_token), now, now)
+                      _hash_token(callback_token), now, now,
+                      'failed' if too_old else 'installing', too_old)
         if existing:
             c.execute('''UPDATE auto_install_runs
-                            SET status = 'installing', hostname = ?, product = ?, version = ?,
-                                system_info = ?, message = '', client_ip = ?,
-                                callback_token_hash = ?, started_at = ?, updated_at = ?
+                            SET hostname = ?, product = ?, version = ?,
+                                system_info = ?, client_ip = ?,
+                                callback_token_hash = ?, started_at = ?, updated_at = ?,
+                                status = ?, message = ?
                           WHERE id = ?''', run_values + (existing['id'],))
         else:
             c.execute('''INSERT INTO auto_install_runs
                            (hostname, product, version, system_info, client_ip,
-                            callback_token_hash, started_at, updated_at,
-                            id, profile_id, status, fingerprint, message)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,'installing',?,'')''',
+                            callback_token_hash, started_at, updated_at, status, message,
+                            id, profile_id, fingerprint)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                       run_values + (str(uuid.uuid4()), profile['id'], fingerprint))
             c.execute('''DELETE FROM auto_install_runs WHERE profile_id = ? AND id NOT IN
                            (SELECT id FROM auto_install_runs WHERE profile_id = ?
@@ -1603,6 +1848,11 @@ def serve_answer():
                       (profile['id'], profile['id'], _RUNS_KEPT_PER_PROFILE))
         db.conn.commit()
 
+        if too_old:
+            log_audit('installer', 'autoinstall.installer_too_old',
+                      f"profile '{profile.get('name')}' -> {hardware or 'unknown hardware'}: "
+                      f"installer schema {reported[0]}.{reported[1]}", ip_address=get_client_ip())
+            return jsonify({'error': too_old}), 422
         log_audit('installer', 'autoinstall.answer_served',
                   f"profile '{profile.get('name')}' -> {hardware or 'unknown hardware'}",
                   ip_address=get_client_ip())

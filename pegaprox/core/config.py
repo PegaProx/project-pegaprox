@@ -184,6 +184,12 @@ def save_config():
                     'backup_sla_max_age_hours': int(getattr(manager.config, 'backup_sla_max_age_hours', 0) or 0),
                     # MK May 2026 — Proxmox API port override (default 8006). Direct-TLS only.
                     'api_port': int(getattr(manager.config, 'api_port', 8006) or 8006),
+                    # MK Dec 2026 - a pause has to survive the next save and a restart
+                    'paused': getattr(manager.config, 'paused', False) is True,
+                    'paused_by': getattr(manager.config, 'paused_by', '') or '',
+                    'paused_at': getattr(manager.config, 'paused_at', '') or '',
+                    'paused_note': getattr(manager.config, 'paused_note', '') or '',
+                    'pve_cluster_id': getattr(manager.config, 'pve_cluster_id', '') or '',
                 }
 
                 db.save_cluster(cluster_id, cluster_data)

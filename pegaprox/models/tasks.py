@@ -75,6 +75,11 @@ class MaintenanceTask:
         # no pinned node could take them. Reported, not an error: the drain is what
         # the operator asked for, and pin reconciliation returns them afterwards.
         self.off_pin_vms = []
+        # MK Nov 2026 (#1395) - guests Proxmox HA refused the move we asked for and moves off
+        # the node itself: pending until the wait, not failed
+        self.left_to_ha = []
+        # MK Dec 2026 - how a node of an OCFS2 domain left it for this maintenance (core/ocfs2_maint.py)
+        self.ocfs2 = None
 
     def to_dict(self):
         return {
@@ -97,6 +102,7 @@ class MaintenanceTask:
             'ha_rules_off': self.ha_rules_off,
             'ha_rules_kept_on': self.ha_rules_kept_on,
             'off_pin_vms': self.off_pin_vms,
+            'ocfs2': self.ocfs2,
         }
 
 
@@ -116,6 +122,8 @@ class UpdateTask:
         self.reboot_issued = False
         self.back_online = False
         self.reboot_waited = 0
+        # why an OCFS2 domain held the reboot back (core/ocfs2_maint.py), None when it did not
+        self.reboot_held = None
 
     def add_output(self, line: str):
         self.output_lines.append({
@@ -137,6 +145,7 @@ class UpdateTask:
             'output_lines': self.output_lines[-20:],  # Last 20 lines for UI
             'error': self.error,
             'packages_upgraded': self.packages_upgraded,
+            'reboot_held': self.reboot_held,
             'duration_seconds': (datetime.now() - self.started_at).total_seconds()
         }
 
@@ -230,3 +239,11 @@ class PegaProxConfig:
         # a VM is flagged as breached. 0 = SLA tracking disabled. Warning band is
         # 80% of the limit (hardcoded for now, could be its own setting later).
         self.backup_sla_max_age_hours = int(cluster_data.get('backup_sla_max_age_hours', 0) or 0)
+        # MK Dec 2026 - paused by an admin (POST .../pause): the manager is built and never
+        # started, nothing goes out to the cluster until it is resumed
+        self.paused = cluster_data.get('paused', False) is True
+        self.paused_by = str(cluster_data.get('paused_by', '') or '')
+        self.paused_at = str(cluster_data.get('paused_at', '') or '')
+        self.paused_note = str(cluster_data.get('paused_note', '') or '')
+        # the random id of the PVE cluster (9.3+), as last read on a connect
+        self.pve_cluster_id = str(cluster_data.get('pve_cluster_id', '') or '')

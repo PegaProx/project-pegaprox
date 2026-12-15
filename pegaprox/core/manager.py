@@ -19,6 +19,7 @@ import re
 import html
 import shlex
 from pegaprox.utils.ssh_security import cli_hostkey_opts  # secure host-key opts for subprocess ssh/scp
+from pegaprox.utils.pq_kex import SSHD_CRYPTO_CHECK
 from pegaprox.utils.sanitization import validate_snapshot_name, validate_hostname, validate_ssh_user, redact_secrets
 from pegaprox.utils.sanitization import validate_storage_name
 import requests
@@ -47,6 +48,27 @@ class _NoHostnameCheckAdapter(HTTPAdapter):
         return super().init_poolmanager(*args, **kwargs)
 
 
+class _StaleKeepAliveRetry(urllib3.util.Retry):
+    """MK Dec 2026 - pveproxy closes a kept-alive connection after its idle time; the next
+    request on it got RemoteDisconnected, as the pool had max_retries=0, and a route answered
+    500 for it ("Could not get cluster nodes: RemoteDisconnected"). A GET or HEAD whose
+    connection broke before an answer goes once more, on a new one. A read that timed out
+    is no broken connection and is not tried again (a hung node would hold the caller twice
+    as long), nor is a connect that failed or anything that changes state. Every error the
+    callers knew keeps its type: a read timeout still comes back as ReadTimeout."""
+
+    def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+        if isinstance(error, urllib3.exceptions.ReadTimeoutError):
+            raise error
+        return super().increment(method=method, url=url, response=response, error=error, _pool=_pool,
+                                 _stacktrace=_stacktrace)
+
+
+def _api_retries():
+    return _StaleKeepAliveRetry(total=1, connect=0, read=1, status=0, other=0, redirect=0,
+                                allowed_methods=frozenset({'GET', 'HEAD'}), raise_on_status=False)
+
+
 class LoginNotTaken(Exception):
     """A password login PVE answered with neither a ticket nor a no (a 5xx while pveproxy
     restarts): nothing to remember as refused."""
@@ -54,6 +76,44 @@ class LoginNotTaken(Exception):
 
 class RedirectRefused(requests.exceptions.RequestException):
     """A Proxmox VE API answered with a redirect, which PegaProx does not follow."""
+
+
+class ClusterPaused(requests.exceptions.ConnectionError):
+    """An API call for a cluster an admin paused: it does not go out. A ConnectionError, so
+    every caller takes it the way it takes a cluster that does not answer."""
+
+
+# what /cluster/status may carry as the cluster id; anything else is not kept
+_PVE_CLUSTER_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
+
+
+def pve_cluster_id_of(entries):
+    """The random cluster id of PVE 9.3+ in a /cluster/status answer: on the entry of type
+    cluster, or for a node on its own on its node entry. None when the node that answered
+    does not report one (9.2 and older)."""
+    if not isinstance(entries, list):
+        return None
+    rows = [e for e in entries if isinstance(e, dict)]
+    cluster = [e for e in rows if e.get('type') == 'cluster']
+    if cluster:
+        found = cluster[0].get('cluster-id')
+    else:
+        nodes = [e for e in rows if e.get('type') == 'node']
+        found = nodes[0].get('cluster-id') if len(nodes) == 1 else None
+    if isinstance(found, str) and _PVE_CLUSTER_ID_RE.fullmatch(found):
+        return found
+    return None
+
+
+def hold_paused(mgr):
+    """A manager of a paused cluster: built, kept in cluster_managers, and nothing of it
+    runs. A Proxmox VE manager holds (PegaProxManager.hold), an XCP-ng one is stopped,
+    which keeps it from logging in again."""
+    hold = getattr(mgr, 'hold', None)
+    if callable(hold):
+        hold()
+    else:
+        mgr.stop()
 
 
 def _refuse_redirects(session):
@@ -332,7 +392,7 @@ from pegaprox.core import node_creds
 from pegaprox.core import node_history
 from pegaprox.core.ha_transport import node_cmd
 from pegaprox.core.preflight import cdrom_images
-from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.utils.ssh import read_capped as _read_capped, login_uid
 
 # Lazy paramiko import
 def get_paramiko():
@@ -479,6 +539,8 @@ class UpdateTask:
         # out, and the task already saw the node come back from it
         self.reboot_issued = False
         self.back_online = False
+        # MK Dec 2026 - why an OCFS2 domain held the reboot back (core/ocfs2_maint.py), None when it did not
+        self.reboot_held = None
 
     def add_output(self, line: str):
         self.output_lines.append({
@@ -500,6 +562,7 @@ class UpdateTask:
             'output_lines': self.output_lines[-20:],  # Last 20 lines for UI
             'error': self.error,
             'packages_upgraded': self.packages_upgraded,
+            'reboot_held': self.reboot_held,
             'duration_seconds': (datetime.now() - self.started_at).total_seconds()
         }
 
@@ -515,6 +578,23 @@ def _wrap_with_sudo(cmd):
     enc = _b64.b64encode(cmd.encode('utf-8')).decode('ascii')
     # The -n flag makes sudo fail fast if NOPASSWD isn't configured (no prompt hang).
     return f"echo {enc} | base64 -d | sudo -n bash"
+
+
+# MK Dec 2026 (#1222) - what get_node_netstats reads on a node, in one login: /proc/net/dev (the
+# counters), a marker line, then "<interface> <speed>" for every interface the kernel lists. The
+# speed is what /sys/class/net/<interface>/speed gives (world-readable, in Mbit/s): a number, -1
+# for an interface without a speed of its own (a virtual one), nothing where the file cannot be
+# read (lo, a bridge). POSIX sh, and nothing in it reads stdin: the sudo wrapper hands a command
+# over as a pipe. A read of the counters that fails ends the command where it is, with the exit
+# code of the cat, as when the command was the cat alone; the speeds are read with the builtin
+# read, which starts no process: a node has thousands of guest interfaces, and a process for
+# each of them costs the ten seconds the read has.
+LINK_MARKER = '__pegaprox_link__'
+NETSTATS_COMMAND = (
+    "cat /proc/net/dev || exit 1; printf '\\n" + LINK_MARKER + "\\n'; "
+    'for d in /sys/class/net/*; do i=${d##*/}; s=; read -r s 2>/dev/null < "$d/speed"; '
+    "printf '%s %s\\n' \"$i\" \"${s:--}\"; done"
+)
 
 
 def _normalise_private_key(key):
@@ -1103,6 +1183,9 @@ def ct_root_credentials(ct_config):
         return None, None, 'Password must be a string'
     if password and '\x00' in password:
         return None, None, 'Password must not contain a NUL character'
+    # MK Dec 2026 - PVE's create takes no shorter one (minLength 5) and said so only as a raw 400
+    if password and len(password) < 5:
+        return None, None, 'Password must be at least 5 characters'
     keys = None
     for field in ('ssh_public_keys', 'ssh_key'):
         val = ct_config.get(field)
@@ -1111,6 +1194,1174 @@ def ct_root_credentials(ct_config):
         if keys is None and val and val.strip():
             keys = val
     return password or None, keys, None
+
+
+# MK Dec 2026 - what the create dialogs send ends up in Proxmox VE property strings
+# ('local-lvm:32,discard=on', 'virtio,bridge=vmbr0,tag=5', 'local:8,mp=/srv'). A comma in one of
+# those values added options of its own (import-from= a file of the host, on a root@pam
+# connection), a path where an ISO belongs gave the guest a device of the host, and a size that
+# was no number made the tenant quota skip its check while the string still went out. Each value
+# is checked against the format Proxmox VE has for it, before any string is built.
+
+class CreateRefused(ValueError):
+    """A create request refused before Proxmox VE sees it, with the reason for the caller.
+    field: the body field it is about ('disk_size', 'additional_disks[1].size'), where known"""
+    code = 'INVALID_CREATE'
+
+    def __init__(self, msg, field=None):
+        super().__init__(msg)
+        self.field = field
+
+    def body(self):
+        """The JSON of the 400 the routes answer with"""
+        return {'error': str(self), 'code': self.code, **({'field': self.field} if self.field else {})}
+
+
+# the letters spelt out: IGNORECASE folds Unicode, and [a-z] took the long s and the Kelvin sign
+_PVE_STORAGE_ID = re.compile(r'[A-Za-z][A-Za-z0-9\-_.]*[A-Za-z0-9]')                 # pve-storage-id
+_PVE_BRIDGE_ID = re.compile(r'[-_.A-Za-z0-9]+')                                     # pve-bridge-id
+_PVE_UNICAST_MAC = re.compile(r'[a-f0-9][02468ace](?::[a-f0-9]{2}){5}', re.I)       # mac-addr
+_PVE_ISO_VOLUME = re.compile(r'[A-Za-z][A-Za-z0-9\-_.]*[A-Za-z0-9]:iso/[^/,=\s][^/,=\x00-\x1f]*')
+# an image of an 'import' storage as pve-storage lists it: no directory, the safe characters of
+# its listing, a disk format (an OVA and what is inside one need an extraction storage)
+_PVE_IMPORT_VOLUME = re.compile(r'([A-Za-z][A-Za-z0-9\-_.]*[A-Za-z0-9]):import/[A-Za-z0-9\-.+=_]+\.(?:qcow2|raw|vmdk)')
+_PVE_CT_TEMPLATE = re.compile(r'[A-Za-z][A-Za-z0-9\-_.]*[A-Za-z0-9]:[^/\s][^\x00]{0,250}')
+# the pattern pve-container has for a mount point's idmap
+_PVE_MP_IDMAP = re.compile(r'passthrough|[ug]:[0-9]+:[0-9]+:[1-9][0-9]*(?:;[ug]:[0-9]+:[0-9]+:[1-9][0-9]*)*')
+_NEW_VOLUME_SIZE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*[gG]?')
+_PLAIN_NUMBER = re.compile(r'[0-9]+(?:\.[0-9]+)?')
+
+# pve-access-control's verify_poolname (nested pools: three levels), pve-common's tag and
+# dns-name, the latter with the 63 characters a DNS label has
+_PVE_POOL_ID = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,2}')
+_PVE_TAG = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_\-+.]*')
+_DNS_LABEL = r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+_DNS_NAME = re.compile(rf'{_DNS_LABEL}(?:\.{_DNS_LABEL})*')
+GUEST_TAGS_MAX = 64
+GUEST_NOTES_MAX = 8192      # the maxLength of description in qemu-server and pve-container
+
+# qemu-server's Drive.pm and Network.pm
+QEMU_BUS_SLOTS = {'scsi': 31, 'virtio': 16, 'sata': 6, 'ide': 4}
+QEMU_SCSI_HW = ('lsi', 'lsi53c810', 'virtio-scsi-pci', 'virtio-scsi-single', 'megasas', 'pvscsi')
+QEMU_DISK_FORMATS = ('raw', 'qcow2', 'vmdk')
+QEMU_DISK_CACHE = ('none', 'writethrough', 'writeback', 'unsafe', 'directsync')
+QEMU_NIC_MODELS = ('e1000', 'e1000-82540em', 'e1000-82544gc', 'e1000-82545em', 'e1000e', 'i82551', 'i82557b',
+                   'i82559er', 'ne2k_isa', 'ne2k_pci', 'pcnet', 'rtl8139', 'virtio', 'vmxnet3')
+# qemu-server's ostype and bios enums, the 'type' pattern of its machine option (40 characters
+# at most; 'i440fx' is PegaProx's word for pc), the VM-specific CPU flags of CPUFlags.pm and
+# the cputype a CPU config starts with. A display goes out as its bare type, its options
+# (memory, clipboard) are the config dialog's
+QEMU_OSTYPES = ('l26', 'l24', 'win11', 'win10', 'win8', 'win7', 'wvista', 'w2k8', 'w2k3', 'w2k', 'wxp',
+                'solaris', 'other')
+QEMU_BIOS = ('seabios', 'ovmf')
+_QEMU_MACHINE = re.compile(r'i440fx|pc|pc(?:-i440fx)?-[0-9]+(?:\.[0-9]+)+(?:\+pve[0-9]+)?(?:\.pxe)?|q35'
+                           r'|pc-q35-[0-9]+(?:\.[0-9]+)+(?:\+pve[0-9]+)?(?:\.pxe)?'
+                           r'|virt(?:-[0-9]+(?:\.[0-9]+)+)?(?:\+pve[0-9]+)?')
+_QEMU_CPU_TYPE = re.compile(r'(?:custom-)?[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}')
+QEMU_VM_CPU_FLAGS = ('aes', 'amd-no-ssb', 'amd-ssbd', 'hv-evmcs', 'hv-tlbflush', 'ibpb', 'md-clear', 'nested-virt',
+                     'pcid', 'pdpe1gb', 'spec-ctrl', 'ssbd', 'virt-ssbd')
+_QEMU_VGA_TYPE = re.compile(r'[a-z][a-z0-9-]{0,15}')
+
+
+class CreateParams(dict):
+    """The parameters a create POSTs, with the prefix of the body fields each volume key came
+    from ({'scsi0': 'disk_', 'scsi1': 'additional_disks[0].'}), so a check that reads them
+    later can name the field (_param_field)"""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.fields = {}
+
+
+def _given(cfg, key, default):
+    """cfg[key], or default where it is missing or null"""
+    value = cfg.get(key)
+    return default if value is None else value
+
+
+def _unset(value):
+    """A tag, MTU or rate left empty: the form sends '' or 0 for 'none'"""
+    if isinstance(value, str):
+        return value.strip() in ('', '0')
+    return value is None or (value == 0 and not isinstance(value, bool))
+
+
+# a switch of the body set off: false or 0, or as text the ways an API client writes it. The
+# dialogs send JSON's true and false
+_OFF_WORDS = ('0', 'false', 'off', 'no')
+
+
+def _switched_off(value):
+    if isinstance(value, str):
+        return value.strip().lower() in _OFF_WORDS
+    return value is False or (isinstance(value, (int, float)) and value == 0)
+
+
+def _switched_on(value):
+    """A switch that is off unless set: on for anything set that is not _switched_off"""
+    return bool(value) and not _switched_off(value)
+
+
+def _float(value):
+    """value as a float, None for a whole number too large for one (OverflowError in float())"""
+    try:
+        return float(value)
+    except OverflowError:
+        return None
+
+
+def new_volume_size(value, what, field=None):
+    """The size of a new volume as STORAGE:SIZE takes it: GiB as a plain decimal, from a number
+    or from '32', '32G' or '0.5'. The text goes into the drive string as it is and is what the
+    tenant quota counts, so anything else is refused; the smallest size is the 0.001 GiB the
+    Proxmox VE dialogs allow."""
+    num = None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        num = _float(value)
+    elif isinstance(value, str):
+        m = _NEW_VOLUME_SIZE.fullmatch(value.strip())
+        num = float(m.group(1)) if m else None
+    if num is None or num != num or num in (float('inf'), float('-inf')) or num < 0.001:
+        raise CreateRefused(f'{what} must be a size in GiB, at least 0.001', field)
+    return f'{num:.3f}'.rstrip('0').rstrip('.')
+
+
+def _whole(value, what, low=0, high=None, field=None):
+    if isinstance(value, bool):
+        n = None
+    elif isinstance(value, int):
+        n = value
+    elif isinstance(value, float) and value.is_integer():
+        n = int(value)
+    elif isinstance(value, str) and value.strip().isdigit() and value.strip().isascii() and len(value.strip()) <= 18:
+        # more digits than any bound here has: refused below, before int() would refuse a few
+        # thousand of them with a ValueError of its own
+        n = int(value.strip())
+    else:
+        n = None
+    if n is None or n < low or (high is not None and n > high):
+        span = f'from {low} to {high}' if high is not None else f'of at least {low}'
+        raise CreateRefused(f'{what} must be a whole number {span}', field)
+    return n
+
+
+def _rate(value, what, field=None):
+    """A rate limit in MB/s, a number >= 0 as PVE's 'rate' takes it"""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return str(value)
+    if isinstance(value, float) and 0 <= value < 10 ** 9:
+        return f'{value:f}'.rstrip('0').rstrip('.')
+    if isinstance(value, str) and _PLAIN_NUMBER.fullmatch(value.strip()):
+        return value.strip()
+    raise CreateRefused(f'{what} must be a number of MB/s', field)
+
+
+def _one_of(value, choices, what, field=None):
+    if value not in choices:
+        raise CreateRefused(f"{what} must be one of: {', '.join(choices)}", field)
+    return value
+
+
+def _storage_id(value, what, field=None):
+    if not isinstance(value, str) or not _PVE_STORAGE_ID.fullmatch(value):
+        raise CreateRefused(f'{what} must be the name of a storage', field)
+    return value
+
+
+def _bridge_id(value, what='Bridge', field='net_bridge'):
+    if not isinstance(value, str) or not _PVE_BRIDGE_ID.fullmatch(value):
+        raise CreateRefused(f'{what} must be the name of a bridge or VNet', field)
+    return value
+
+
+def _mac(value, what='MAC address', field='net_macaddr'):
+    # the all-zero one passes the pattern and PVE takes it, but QEMU reads it as unset and gives
+    # the NIC a default of its own (52:54:00:12:34:56 on the first), not the address asked for
+    if not isinstance(value, str) or not _PVE_UNICAST_MAC.fullmatch(value.strip()) \
+            or value.strip() == '00:00:00:00:00:00':
+        raise CreateRefused(f'{what} must be a unicast MAC address like BC:24:11:00:00:01', field)
+    return value.strip()
+
+
+def _iso_volume(value, what, field=None):
+    if not isinstance(value, str) or not _PVE_ISO_VOLUME.fullmatch(value):
+        raise CreateRefused(f'{what} must be an ISO image of a storage (storage:iso/name.iso)', field)
+    return value
+
+
+def _cidr(value, version, what, field=None):
+    """An address with prefix length, as PVE's ip=/ip6= take it"""
+    cls = ipaddress.IPv4Interface if version == 4 else ipaddress.IPv6Interface
+    try:
+        if not isinstance(value, str) or '/' not in value:
+            raise ValueError(value)
+        return str(cls(value.strip()))
+    except ValueError:
+        raise CreateRefused(f'{what} must be an IPv{version} address with prefix length, like '
+                            + ('192.0.2.10/24' if version == 4 else '2001:db8::10/64'), field)
+
+
+def _ip(value, version, what, field=None):
+    cls = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
+    try:
+        return str(cls(str(value).strip()))
+    except ValueError:
+        raise CreateRefused(f'{what} must be an IPv{version} address', field)
+
+
+def _dns_name(value, what, field):
+    if not isinstance(value, str) or len(value) > 255 or not _DNS_NAME.fullmatch(value):
+        raise CreateRefused(f'{what} must be a DNS name: labels of letters, digits and hyphens, '
+                            'at most 63 characters each, joined by dots', field)
+    return value
+
+
+def guest_tags(value):
+    """The tags of a new guest from a list, or a string split where PVE splits a tag list
+    (';', ',' or blanks). Each is a pve-tag; a repeated one counts once."""
+    if value in (None, '', []):
+        return []
+    if isinstance(value, str):
+        items = [t for t in re.split(r'[;,\s]+', value) if t]
+    elif isinstance(value, list) and all(isinstance(t, str) for t in value):
+        items = value
+    else:
+        raise CreateRefused('Tags must be a list of tags', 'tags')
+    tags, seen = [], set()
+    for tag in items:
+        if not _PVE_TAG.fullmatch(tag):
+            raise CreateRefused(f"Tag '{tag[:40]}' may hold letters, digits and _ + - . only, "
+                                "and starts with a letter, digit or _", 'tags')
+        if tag in seen:
+            continue
+        seen.add(tag)
+        tags.append(tag)
+        # refused at the first one too many, not after reading thousands of them
+        if len(tags) > GUEST_TAGS_MAX:
+            raise CreateRefused(f'A guest takes at most {GUEST_TAGS_MAX} tags', 'tags')
+    return tags
+
+
+def _guest_placement(cfg, data):
+    """What a VM and a container share of PVE's General step: resource pool, tags, notes,
+    start/shutdown order and protection. Whether the pool exists is create_pool_refused's."""
+    pool = cfg.get('pool')
+    if pool not in (None, ''):
+        if not isinstance(pool, str) or not _PVE_POOL_ID.fullmatch(pool):
+            raise CreateRefused('Resource pool must be the name of a pool, like prod or team/web', 'pool')
+        data['pool'] = pool
+    tags = guest_tags(cfg.get('tags'))
+    if tags:
+        data['tags'] = ';'.join(tags)
+    notes = cfg.get('description')
+    if notes not in (None, ''):
+        if not isinstance(notes, str) or '\x00' in notes or len(notes) > GUEST_NOTES_MAX:
+            raise CreateRefused(f'Notes are text of at most {GUEST_NOTES_MAX} characters', 'description')
+        data['description'] = notes
+    # pve-startup-order: only the parts given, PVE's defaults for the rest
+    startup = [f"{part}={_whole(cfg[f'startup_{part}'], what, 0, 10 ** 9, f'startup_{part}')}"
+               for part, what in (('order', 'Start order'), ('up', 'Startup delay'), ('down', 'Shutdown timeout'))
+               if cfg.get(f'startup_{part}') not in (None, '')]
+    if startup:
+        data['startup'] = ','.join(startup)
+    if _switched_on(cfg.get('protection')):
+        data['protection'] = '1'
+
+
+def _guest_disks_list(cfg):
+    extra = cfg.get('additional_disks')
+    if extra is None:
+        return []
+    if not isinstance(extra, list) or not all(isinstance(d, dict) for d in extra):
+        raise CreateRefused('additional_disks must be a list of disks', 'additional_disks')
+    return extra
+
+
+def vm_create_params(vm_config, vmid):
+    """The parameters of POST /nodes/{node}/qemu for a request of the VM create dialog, every
+    value checked. Raises CreateRefused. No request: what the node and cluster add (the HA
+    resource, aio on OCFS2) is up to create_vm."""
+    cfg = vm_config if isinstance(vm_config, dict) else {}
+    vmid = _whole(vmid, 'VM ID', 100, 999999999, 'vmid')
+    name = cfg.get('name')
+    data = CreateParams({
+        'vmid': vmid,
+        'name': f'vm-{vmid}' if name in (None, '') else _dns_name(name, 'Name', 'name'),
+        'memory': _whole(_given(cfg, 'memory', 2048), 'Memory (MiB)', 16, field='memory'),
+        'cores': _whole(_given(cfg, 'cores', 2), 'Cores', 1, field='cores'),
+        'sockets': _whole(_given(cfg, 'sockets', 1), 'Sockets', 1, field='sockets'),
+    })
+    _guest_placement(cfg, data)
+    if cfg.get('cpu'):
+        # a property string of its own: a comma in the type added options (reported-model,
+        # flags outside the VM-specific set)
+        if not isinstance(cfg['cpu'], str) or not _QEMU_CPU_TYPE.fullmatch(cfg['cpu']):
+            raise CreateRefused('CPU type must be the name of a CPU model, like x86-64-v2-AES or host', 'cpu')
+        data['cpu'] = cfg['cpu']
+    flags = _cpu_flags(cfg.get('cpu_flags'))
+    if flags:
+        if not data.get('cpu'):
+            raise CreateRefused('CPU flags need a CPU type', 'cpu')
+        data['cpu'] += f',flags={flags}'
+    # MK Dec 2026 - the Advanced CPU options of PVE's wizard; a value equal to PVE's default
+    # (all vCPUs active, no limit, weight 100) is not written into the config
+    total = data['cores'] * data['sockets']
+    if cfg.get('vcpus') not in (None, ''):
+        vcpus = _whole(cfg['vcpus'], 'Active vCPUs', 1, total, 'vcpus')
+        if vcpus != total:
+            data['vcpus'] = vcpus
+    if cfg.get('cpulimit') not in (None, ''):
+        limit = _cpu_limit(cfg['cpulimit'], 128)
+        if limit != '0':
+            data['cpulimit'] = limit
+    if cfg.get('cpuunits') not in (None, ''):
+        units = _whole(cfg['cpuunits'], 'CPU weight', 1, 10000, 'cpuunits')
+        if units != 100:
+            data['cpuunits'] = units
+    if cfg.get('cpu_affinity'):
+        data['affinity'] = _cpuset(cfg['cpu_affinity'])
+    if _switched_on(cfg.get('numa')):
+        data['numa'] = '1'
+
+    # MK Dec 2026 - ballooning as the PVE dialog sends it: off is balloon=0 whatever minimum was
+    # typed (that one came first and kept ballooning on), a minimum equal to the memory is none,
+    # and the shares only count below the memory. 1000 is PVE's default, no line for it.
+    if _switched_off(cfg.get('ballooning', True)):
+        data['balloon'] = 0
+    elif cfg.get('min_memory') not in (None, ''):
+        balloon = _whole(cfg['min_memory'], 'Minimum memory (MiB)', 0, field='min_memory')
+        if balloon > data['memory']:
+            raise CreateRefused('Minimum memory cannot be more than the memory', 'min_memory')
+        if balloon < data['memory']:
+            data['balloon'] = balloon
+            if balloon and cfg.get('shares') not in (None, ''):
+                shares = _whole(cfg['shares'], 'Memory shares', 0, 50000, 'shares')
+                if shares != 1000:
+                    data['shares'] = shares
+    # KSM is on unless the VM opts out; PVE's default needs no line
+    if _switched_off(cfg.get('allow_ksm', True)):
+        data['allow-ksm'] = 0
+
+    if cfg.get('bios'):
+        data['bios'] = _one_of(cfg['bios'], QEMU_BIOS, 'Firmware', 'bios')
+    if cfg.get('ostype'):
+        data['ostype'] = _one_of(cfg['ostype'], QEMU_OSTYPES, 'Guest OS type', 'ostype')
+    machine = cfg.get('machine')
+    if machine and (not isinstance(machine, str) or len(machine) > 40 or not _QEMU_MACHINE.fullmatch(machine)):
+        raise CreateRefused('Machine must be a machine type like q35, pc or pc-q35-10.1+pve1', 'machine')
+    if machine:
+        # PVE takes pc, q35 or a pinned pc-i440fx-*/pc-q35-* version
+        data['machine'] = 'pc' if machine in ('i440fx', 'pc') else machine
+
+    # the first disk, then the others; STORAGE:SIZE with the options of each
+    storage = _storage_id(_given(cfg, 'storage', 'local-lvm'), 'Storage', 'storage')
+    bus = _one_of(cfg.get('disk_type') or 'scsi', tuple(QEMU_BUS_SLOTS), 'Disk bus', 'disk_type')
+    scsi_hw = _one_of(cfg.get('scsihw') or 'virtio-scsi-pci', QEMU_SCSI_HW, 'SCSI controller', 'scsihw')
+    # MK Dec 2026 - an IO thread as PVE's dialog offers it: on VirtIO Block, and on SCSI behind
+    # VirtIO SCSI single. qemu-server ignores it on any other controller and says so at each start
+    threads = ('virtio', 'scsi') if scsi_hw == 'virtio-scsi-single' else ('virtio',)
+
+    def drive(store, size, fmt, cache, discard, iothread, ssd, on_bus, what, fld, get):
+        # fld('size') is the body field of this disk: disk_size, additional_disks[0].size;
+        # get('ro') the value of one of its advanced options
+        opts = []
+        if fmt:
+            opts.append(f"format={_one_of(fmt, QEMU_DISK_FORMATS, f'{what} format', fld('format'))}")
+        if cache:
+            opts.append(f"cache={_one_of(cache, QEMU_DISK_CACHE, f'{what} cache', fld('cache'))}")
+        if _switched_on(discard):
+            opts.append('discard=on')
+        if _switched_on(iothread) and on_bus in threads:
+            opts.append('iothread=1')
+        # JB Nov 2026 - VirtIO Block has no ssd option, PVE refuses the whole create with it
+        if _switched_on(ssd) and on_bus in ('scsi', 'sata', 'ide'):
+            opts.append('ssd=1')
+        opts += _drive_advanced(get, on_bus, what, fld)
+        # QEMU opens a disk with native async IO only with O_DIRECT, which the caching modes
+        # writeback, writethrough and unsafe leave out: the guest would not start
+        if 'aio=native' in opts and cache not in (None, '', 'none', 'directsync'):
+            raise CreateRefused(f'{what}: native async IO needs the cache mode none or directsync, '
+                                f'not {cache}', fld('aio'))
+        target = _storage_id(store, f'{what} storage', fld('storage'))
+        # MK Dec 2026 - a disk filled from an image of an import storage: STORAGE:0 and the
+        # image, which brings its own size
+        source = get('import_from')
+        if source not in (None, ''):
+            if size not in (None, ''):
+                raise CreateRefused(f'{what} is imported and takes the size of its image, no size of its own',
+                                    fld('size'))
+            if not isinstance(source, str) or not _PVE_IMPORT_VOLUME.fullmatch(source):
+                raise CreateRefused(f'{what}: import an image of an import storage (storage:import/name.qcow2, '
+                                    '.raw or .vmdk)', fld('import_from'))
+            return ','.join([f'{target}:0', f'import-from={source}'] + opts)
+        size = '32' if size is None else size
+        head = f"{target}:{new_volume_size(size, f'{what} size', fld('size'))}"
+        return ','.join([head] + opts)
+
+    first = lambda name: 'storage' if name == 'storage' else f'disk_{name}'
+    data[f'{bus}0'] = drive(storage, cfg.get('disk_size'), cfg.get('disk_format'),
+                            cfg.get('disk_cache'), cfg.get('disk_discard'), cfg.get('disk_iothread'),
+                            cfg.get('disk_ssd'), bus, 'Disk', first, lambda name: cfg.get(f'disk_{name}'))
+    data.fields[f'{bus}0'] = 'disk_'
+
+    # MK: Additional Disks, numbered per bus from 1 (0 is the first disk's). ide2 is the CD drive
+    # and ide3 the VirtIO driver CD, an IDE disk takes the next slot after them
+    cds = {'ide2'} | ({'ide3'} if cfg.get('virtio_iso') else set())
+    counters = {}
+    for n, add in enumerate(_guest_disks_list(cfg), start=2):
+        fld = lambda name, i=n - 2: f'additional_disks[{i}].{name}'
+        add_type = _one_of(add.get('type') or 'scsi', tuple(QEMU_BUS_SLOTS), f'Disk {n} bus', fld('type'))
+        idx = counters.get(add_type, 1)
+        while f'{add_type}{idx}' in cds:
+            idx += 1
+        if idx >= QEMU_BUS_SLOTS[add_type]:
+            raise CreateRefused(f'Disk {n}: no {add_type.upper()} slot is left, a VM has '
+                                f'{QEMU_BUS_SLOTS[add_type]}' + (' with the CD drives' if add_type == 'ide' else ''),
+                                fld('type'))
+        data[f'{add_type}{idx}'] = drive(add.get('storage') or storage, add.get('size'),
+                                         add.get('format'), add.get('cache'), add.get('discard', True),
+                                         add.get('iothread', True), add.get('ssd', False), add_type, f'Disk {n}', fld,
+                                         add.get)
+        data.fields[f'{add_type}{idx}'] = f'additional_disks[{n - 2}].'
+        counters[add_type] = idx + 1
+    # one controller for every SCSI disk of the VM: sent whenever one is there, not only when it is
+    # the first disk (PVE took its default LSI for a SCSI disk next to a VirtIO first disk)
+    if any(re.fullmatch(r'scsi[0-9]+', k) for k in data):
+        data['scsihw'] = scsi_hw
+
+    # MK Dec 2026 - OVMF without an EFI disk is what PVE's wizard gives with "Add EFI Disk"
+    # unticked: the UEFI settings then last until the VM stops
+    if cfg.get('bios') == 'ovmf' and not _switched_off(cfg.get('efi_disk', True)):
+        # MK Jul 2026 (#607) - an empty efi_storage (a quick template that sets bios=ovmf) falls
+        # back to the VM's main storage, as `efidisk0=:1` gets "unable to parse volume ID ':1'"
+        efi = f"{_storage_id(cfg.get('efi_storage') or storage, 'EFI disk storage', 'efi_storage')}:1,efitype=4m"
+        if _switched_on(cfg.get('efi_pre_enroll')):
+            efi += ',pre-enrolled-keys=1'
+        # #678 - the disk format (raw/qcow2) like Proxmox does; omitted, the storage's default
+        if cfg.get('efi_format'):
+            efi += f",format={_one_of(cfg['efi_format'], QEMU_DISK_FORMATS, 'EFI disk format', 'efi_format')}"
+        data['efidisk0'] = efi
+        data.fields['efidisk0'] = 'efi_'
+    if cfg.get('bios') == 'ovmf':
+        # q35 where no machine was chosen; OVMF runs on i440fx too, a choice of it stays
+        if not machine:
+            data['machine'] = 'q35'
+
+    if cfg.get('tpm_storage'):
+        version = _one_of(cfg.get('tpm_version') or 'v2.0', ('v1.2', 'v2.0'), 'TPM version', 'tpm_version')
+        tpm = f"{_storage_id(cfg['tpm_storage'], 'TPM storage', 'tpm_storage')}:1,version={version}"
+        if cfg.get('tpm_format'):   # #678 - same optional format= as efidisk0
+            tpm += f",format={_one_of(cfg['tpm_format'], QEMU_DISK_FORMATS, 'TPM format', 'tpm_format')}"
+        data['tpmstate0'] = tpm
+        data.fields['tpmstate0'] = 'tpm_'
+
+    # "No network device" in PVE's wizard: no net0, and none in the boot order
+    if not _switched_on(cfg.get('net_none')):
+        data['net0'] = _vm_nic(cfg)
+
+    # MK Dec 2026 - without an ISO the VM still gets its CD drive, empty, as PVE's "Do not use
+    # any media" gives it: an ISO can go in later without a new drive. cd_mode picks one of
+    # PVE's three (ISO, the node's physical drive, no media); without it an ISO given is used
+    boot_order = [f'{bus}0', 'ide2']
+    iso = cfg.get('iso')
+    cd_mode = cfg.get('cd_mode') or ('iso' if iso and iso != 'none' else 'none')
+    _one_of(cd_mode, ('iso', 'cdrom', 'none'), 'CD/DVD drive', 'cd_mode')
+    if cd_mode == 'iso':
+        if not iso or iso == 'none':
+            raise CreateRefused('Pick an ISO image for the CD/DVD drive, or no media', 'iso')
+        data['ide2'] = f"{_iso_volume(iso, 'ISO image', 'iso')},media=cdrom"
+    else:
+        data['ide2'] = f'{cd_mode},media=cdrom'
+    # VirtIO drivers ISO for Windows (secondary CD-ROM)
+    if cfg.get('virtio_iso'):
+        data['ide3'] = f"{_iso_volume(cfg['virtio_iso'], 'VirtIO driver ISO', 'virtio_iso')},media=cdrom"
+    if 'net0' in data:
+        boot_order.append('net0')
+    data['boot'] = 'order=' + ';'.join(boot_order)
+
+    if cfg.get('vga'):
+        if not isinstance(cfg['vga'], str) or not _QEMU_VGA_TYPE.fullmatch(cfg['vga']):
+            raise CreateRefused('Display must be a display type like std, qxl or serial0', 'vga')
+        data['vga'] = cfg['vga']
+        # a serial terminal as display needs the port behind it, PVE's dialog adds it the same way
+        serial = re.fullmatch(r'serial([0-3])', cfg['vga'])
+        if serial:
+            data[f'serial{serial.group(1)}'] = 'socket'
+    # MK Dec 2026 - 'false', 'off', 'no' or '0' as text is off here too: these took it for on
+    if _switched_on(cfg.get('agent')):
+        data['agent'] = '1'
+    if _switched_on(cfg.get('onboot')):
+        data['onboot'] = '1'
+    # JB Nov 2026 - the checkbox was read and then dropped; PVE starts it at the end of the create task
+    if _switched_on(cfg.get('start')):
+        data['start'] = '1'
+    return data
+
+
+QEMU_AIO = ('io_uring', 'native', 'threads')
+# a limit as PVE's disk dialog takes it: MB/s from 1 with up to three decimals, operations
+# per second from 10. QEMU refuses a burst without its limit or below it
+_DISK_LIMITS = (('mbps_rd', 'Read limit'), ('mbps_wr', 'Write limit'),
+                ('iops_rd', 'Read operations limit'), ('iops_wr', 'Write operations limit'))
+_MBPS = re.compile(r'[0-9]+(?:\.[0-9]{1,3})?')
+
+
+def _disk_limit(value, key, what, field):
+    """(number, text) of a bandwidth or IOPS limit"""
+    if key.startswith('iops'):
+        n = _whole(value, f'{what} (operations/s)', 10, 10 ** 9 - 1, field)
+        return n, str(n)
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        num = None
+    elif isinstance(value, str):
+        num = float(value.strip()) if _MBPS.fullmatch(value.strip()) else None
+    else:
+        num = _float(value) if round(value, 3) == value else None
+    if num is None or not 1 <= num < 10 ** 7:
+        raise CreateRefused(f'{what} (MB/s) must be a number from 1, with up to three decimals', field)
+    return num, f'{num:.3f}'.rstrip('0').rstrip('.')
+
+
+def _drive_advanced(get, on_bus, what, fld):
+    """The options of a new disk from the Advanced part of PVE's disk dialog: read-only (SCSI and
+    VirtIO Block only), out of backups or replication, async IO, bandwidth and IOPS limits with
+    their bursts"""
+    opts = []
+    if _switched_on(get('ro')):
+        if on_bus not in ('scsi', 'virtio'):
+            raise CreateRefused(f'{what}: read-only takes a SCSI or VirtIO Block disk', fld('ro'))
+        opts.append('ro=1')
+    for key in ('backup', 'replicate'):
+        if _switched_off(get(key)):
+            opts.append(f'{key}=0')
+    if get('aio'):
+        opts.append(f"aio={_one_of(get('aio'), QEMU_AIO, f'{what} async IO', fld('aio'))}")
+    for key, label in _DISK_LIMITS:
+        limit, burst = get(key), get(f'{key}_max')
+        if limit not in (None, ''):
+            num, text = _disk_limit(limit, key, f'{what} {label.lower()}', fld(key))
+            opts.append(f'{key}={text}')
+        if burst in (None, ''):
+            continue
+        if limit in (None, ''):
+            raise CreateRefused(f'{what}: a burst needs its limit ({key})', fld(f'{key}_max'))
+        top, text = _disk_limit(burst, key, f'{what} {label.lower()} burst', fld(f'{key}_max'))
+        if top < num:
+            raise CreateRefused(f'{what}: a burst is at least its limit ({key})', fld(f'{key}_max'))
+        opts.append(f'{key}_max={text}')
+    return opts
+
+
+_CPU_LIMIT = re.compile(r'[0-9]+(?:\.[0-9]{1,2})?')
+# pve-cpuset; a set that reaches past 8192 CPUs has PVE count up to it, no host has them
+_CPUSET = re.compile(r'[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*')
+
+
+def _cpu_limit(value, high, field='cpulimit'):
+    """A CPU limit as text, from 0 (none) to `high` with up to two decimals"""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        num = None
+    elif isinstance(value, str):
+        num = float(value.strip()) if _CPU_LIMIT.fullmatch(value.strip()) else None
+    else:
+        num = _float(value) if round(value, 2) == value else None
+    if num is None or not 0 <= num <= high:
+        raise CreateRefused(f'CPU limit must be a number from 0 to {high}, with up to two decimals', field)
+    return f'{num:.2f}'.rstrip('0').rstrip('.')
+
+
+def _cpuset(value, field='cpu_affinity'):
+    text = value.strip() if isinstance(value, str) else ''
+    ok = bool(_CPUSET.fullmatch(text))
+    for part in text.split(',') if ok else ():
+        low, _, high = part.partition('-')
+        ok = ok and int(low) <= int(high or low) < 8192
+    if not ok:
+        raise CreateRefused('CPU affinity must name host CPUs like 0,5,8-11: ranges from low to high, '
+                            'CPUs below 8192', field)
+    return text
+
+
+def _vm_nic(cfg):
+    """net0 of a new VM from the net_* fields"""
+    model = _one_of(cfg.get('net_model') or 'virtio', QEMU_NIC_MODELS, 'Network model', 'net_model')
+    net = [model, f"bridge={_bridge_id(_given(cfg, 'net_bridge', 'vmbr0'))}"]
+    if _switched_on(cfg.get('net_firewall')):
+        net.append('firewall=1')
+    if not _unset(cfg.get('net_tag')):
+        net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094, 'net_tag')}")
+    if cfg.get('net_macaddr'):
+        net.append(f"macaddr={_mac(cfg['net_macaddr'])}")
+    if not _unset(cfg.get('net_mtu')):
+        mtu = _whole(cfg['net_mtu'], 'MTU', 1, 65520, 'net_mtu')
+        # qemu-server refuses to start a VirtIO NIC below the IP minimum; 1 is the bridge's
+        if 1 < mtu < 576:
+            raise CreateRefused("MTU is 1 (the bridge's) or from 576 to 65520", 'net_mtu')
+        net.append(f'mtu={mtu}')
+    if not _unset(cfg.get('net_rate')):
+        net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit', 'net_rate')}")
+    if not _unset(cfg.get('net_queues')):
+        queues = _whole(cfg['net_queues'], 'Multiqueue', 1, 64, 'net_queues')
+        # qemu-server gives packet queues to a VirtIO NIC only
+        if model != 'virtio':
+            raise CreateRefused('Multiqueue needs a VirtIO NIC', 'net_queues')
+        net.append(f'queues={queues}')
+    if _switched_on(cfg.get('net_disconnect')):
+        net.append('link_down=1')
+    return ','.join(net)
+
+
+def _cpu_flags(value):
+    """'+a;-b' of {flag: '+' or '-'}, for the flags qemu-server lets a VM's own CPU config
+    set; a flag left at its default ('' or None) is no part of it"""
+    if value in (None, '', {}):
+        return ''
+    if not isinstance(value, dict):
+        raise CreateRefused('CPU flags must map a flag to + or -', 'cpu_flags')
+    out = []
+    for flag, sign in sorted(value.items()):
+        if sign in (None, ''):
+            continue
+        if flag not in QEMU_VM_CPU_FLAGS or sign not in ('+', '-'):
+            raise CreateRefused(f"CPU flags are {', '.join(QEMU_VM_CPU_FLAGS)}, each + or -", 'cpu_flags')
+        out.append(f'{sign}{flag}')
+    return ';'.join(out)
+
+
+# the qemu-server releases that took these create parameters (debian/changelog); an older
+# node refuses the whole create. allow-ksm came with 9.0.27 for root@pam only, 9.0.30 let
+# every user with VM.Config.Memory set it
+QEMU_OPTIONS_SINCE = {'nested-virt': (9, 0, 27), 'allow-ksm': (9, 0, 30)}
+
+
+def qemu_options_refused(mgr, node, params):
+    """Raises CreateRefused when the create parameters ask for something the node's
+    qemu-server does not know yet. A version that cannot be read refuses nothing."""
+    wanted = []
+    if re.search(r'[,;=][+-]nested-virt(?:;|$)', str(params.get('cpu') or '')):
+        wanted.append(('nested-virt', 'The CPU flag nested-virt', 'cpu_flags'))
+    if 'allow-ksm' in params:
+        wanted.append(('allow-ksm', 'Turning KSM off for a VM', 'allow_ksm'))
+    if not wanted:
+        return
+    from pegaprox.core import migration_tunnel
+    have = (migration_tunnel.packages(mgr, node) or {}).get('qemu-server')
+    if have is None:
+        return
+    for key, what, field in wanted:
+        since = QEMU_OPTIONS_SINCE[key]
+        if tuple(have) < since:
+            raise CreateRefused(f"{what} needs qemu-server {'.'.join(map(str, since))} or newer on {node}, "
+                                f"which has {'.'.join(map(str, have))}", field)
+
+
+def _ct_mount_path(value, what, field=None):
+    """A path inside the container, as pve-lxc-mp-string takes it (no /./ or /../ in it)"""
+    if (not isinstance(value, str) or not value.startswith('/') or ',' in value or '\x00' in value
+            or re.search(r'/\.\.?(?:/|$)', value)):
+        raise CreateRefused(f'{what} must be an absolute path inside the container', field)
+    return value
+
+
+# pve-container's mount options (LXC/Config.pm); its dialog offers no nodev or noexec for the
+# rootfs. A NIC name as lxc.network.name takes it within the 15 characters of a Linux
+# interface name. An OpenSSH public key line as PVE's ssh-keygen check reads one.
+CT_MOUNT_OPTIONS = ('discard', 'lazytime', 'noatime', 'nodev', 'noexec', 'nosuid')
+CT_ROOTFS_MOUNT_OPTIONS = ('discard', 'lazytime', 'noatime', 'nosuid')
+_CT_NIC_NAME = re.compile(r'[A-Za-z0-9_.-]{1,15}')
+_SSH_KEY_LINE = re.compile(r'(?:ssh-[a-z0-9-]+|ecdsa-sha2-[a-z0-9-]+|sk-[a-z0-9@.-]+)\s+[A-Za-z0-9+/=]+(?:\s.*)?')
+CT_SSH_KEYS_MAX = 64 * 1024
+
+
+def _ct_volume_options(get, rootfs, unprivileged, what, fld):
+    """The options of PVE's mount point dialog for the rootfs or a mount point: read-only (mount
+    points), quota, ACLs, mount options and replication"""
+    opts = []
+    if not rootfs and _switched_on(get('ro')):
+        opts.append('ro=1')
+    if _switched_on(get('quota')):
+        # the storage's own refusal (ZFS) is create_storage_refused's
+        if unprivileged:
+            raise CreateRefused(f'{what}: quotas need a privileged container on a storage other than ZFS',
+                                fld('quota'))
+        opts.append('quota=1')
+    acl = get('acl')
+    if acl not in (None, ''):
+        if acl not in (True, False, 1, 0, '1', '0'):
+            raise CreateRefused(f'{what}: ACLs are on (1), off (0) or the default', fld('acl'))
+        opts.append(f"acl={'1' if acl in (True, 1, '1') else '0'}")
+    wanted = get('mountoptions')
+    if wanted not in (None, '', []):
+        if isinstance(wanted, str):
+            wanted = [o for o in re.split(r'[;,\s]+', wanted) if o]
+        allowed = CT_ROOTFS_MOUNT_OPTIONS if rootfs else CT_MOUNT_OPTIONS
+        if not isinstance(wanted, list) or any(o not in allowed for o in wanted):
+            raise CreateRefused(f"{what}: mount options are {', '.join(allowed)}", fld('mountoptions'))
+        opts.append('mountoptions=' + ';'.join(o for o in allowed if o in wanted))
+    if _switched_off(get('replicate')):
+        opts.append('replicate=0')
+    return opts
+
+
+def _ssh_key_lines(keys):
+    if len(keys.encode()) > CT_SSH_KEYS_MAX:
+        raise CreateRefused('SSH public keys take at most 64 KiB', 'ssh_public_keys')
+    for n, line in enumerate(keys.splitlines(), start=1):
+        if line.strip() and not _SSH_KEY_LINE.fullmatch(line.strip()):
+            raise CreateRefused(f'SSH public keys: line {n} is no OpenSSH public key (ssh-ed25519 AAAA... comment)',
+                                'ssh_public_keys')
+    return keys
+
+
+def _ip_list(value, what, field):
+    """DNS servers: IPv4 or IPv6 addresses (a link-local one with its interface), as PVE splits a list"""
+    items = [v for v in re.split(r'[;,\s]+', value) if v] if isinstance(value, str) else None
+    for item in items or [None]:
+        try:
+            ip = ipaddress.ip_address(item)
+            ok = not getattr(ip, 'scope_id', None) or ip.is_link_local
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            raise CreateRefused(f'{what} must be IPv4 or IPv6 addresses, separated by spaces', field)
+    return ' '.join(items)
+
+
+def ct_create_params(ct_config, vmid):
+    """The parameters of POST /nodes/{node}/lxc for a request of the container create dialog
+    or the portal, every value checked. Raises CreateRefused. Whether the node takes the
+    mount point options is ct_mount_options_refused's question."""
+    cfg = ct_config if isinstance(ct_config, dict) else {}
+    vmid = _whole(vmid, 'CT ID', 100, 999999999, 'vmid')
+    template = cfg.get('template')
+    if not template:
+        raise CreateRefused('Template is required for container creation', 'template')
+    if not isinstance(template, str) or not _PVE_CT_TEMPLATE.fullmatch(template):
+        raise CreateRefused('Template must be a template of a storage (storage:vztmpl/name)', 'template')
+    # sent as given or not at all, see ct_root_credentials
+    password, ssh_keys, cred_err = ct_root_credentials(cfg)
+    if cred_err:
+        raise CreateRefused(cred_err, 'password' if cred_err.startswith('Password') else 'ssh_public_keys')
+    if ssh_keys:
+        _ssh_key_lines(ssh_keys)
+    # only an explicit false or 0 makes a privileged container; 'false' as text stays unprivileged
+    unprivileged = cfg.get('unprivileged', True) not in (False, 0, '0')
+
+    # MK: defaults are conservative, users can change later. The portal sends the hostname as name
+    hostname = cfg.get('hostname')
+    if hostname in (None, ''):
+        hostname = cfg.get('name')
+    data = CreateParams({
+        'vmid': vmid,
+        'hostname': f'ct-{vmid}' if hostname in (None, '') else _dns_name(hostname, 'Hostname', 'hostname'),
+        'ostemplate': template,
+        'memory': _whole(_given(cfg, 'memory', 512), 'Memory (MiB)', 16, field='memory'),
+        'swap': _whole(_given(cfg, 'swap', 512), 'Swap (MiB)', 0, field='swap'),
+        'cores': _whole(_given(cfg, 'cores', 1), 'Cores', 1, field='cores'),
+    })
+    _guest_placement(cfg, data)
+    # only a password the caller chose, a key-only container gets none from us
+    if password:
+        data['password'] = password
+    # MK Dec 2026 - CPU limit and weight as on the VM, in pve-container's ranges
+    if cfg.get('cpulimit') not in (None, ''):
+        limit = _cpu_limit(cfg['cpulimit'], 8192)
+        if limit != '0':
+            data['cpulimit'] = limit
+    if cfg.get('cpuunits') not in (None, ''):
+        units = _whole(cfg['cpuunits'], 'CPU weight', 1, 10000, 'cpuunits')
+        if units != 100:
+            data['cpuunits'] = units
+
+    storage = _storage_id(_given(cfg, 'storage', 'local-lvm'), 'Storage', 'storage')
+    rootfs = [f"{storage}:{new_volume_size(_given(cfg, 'disk_size', '8'), 'Root disk size', 'disk_size')}"]
+    rootfs += _ct_volume_options(lambda name: cfg.get(f'rootfs_{name}'), True, unprivileged, 'Root disk',
+                                 lambda name: f'rootfs_{name}')
+    data['rootfs'] = ','.join(rootfs)
+    data.fields['rootfs'] = 'rootfs_'
+
+    # MK: Additional Mount Points. NS May 2026 - idmap=<map> and keepattrs=1 only when the
+    # caller set them, so older clusters that don't know the keys aren't surprised.
+    # MK Dec 2026 - in backups unless unticked: PVE leaves a volume mount point out of every
+    # vzdump without backup=1, and its own dialog ticks the box for a new one
+    paths = set()
+    for idx, mp in enumerate(_guest_disks_list(cfg)):
+        what = f'Mount point {idx}'
+        fld = lambda name, i=idx: f'additional_disks[{i}].{name}'
+        path = _ct_mount_path(mp.get('path') or f'/mnt/data{idx}', f'{what} path', fld('path'))
+        if path.rstrip('/') in paths:
+            raise CreateRefused(f'{what}: another mount point has the path {path}', fld('path'))
+        paths.add(path.rstrip('/'))
+        parts = [f"{_storage_id(mp.get('storage') or storage, f'{what} storage', fld('storage'))}:"
+                 f"{new_volume_size(_given(mp, 'size', '8'), f'{what} size', fld('size'))}",
+                 f'mp={path}']
+        if not _switched_off(mp.get('backup', True)):
+            parts.append('backup=1')
+        if mp.get('idmap'):
+            if not isinstance(mp['idmap'], str) or not _PVE_MP_IDMAP.fullmatch(mp['idmap']):
+                raise CreateRefused(f"{what} idmap must be 'passthrough' or entries like "
+                                    "u:1000:1000:1;g:1000:1000:1 (type:container:disk:count)", fld('idmap'))
+            parts.append(f"idmap={mp['idmap']}")
+        if _switched_on(mp.get('keepattrs')):
+            parts.append('keepattrs=1')
+        parts += _ct_volume_options(mp.get, False, unprivileged, what, fld)
+        data[f'mp{idx}'] = ','.join(parts)
+        data.fields[f'mp{idx}'] = f'additional_disks[{idx}].'
+
+    # NS: this networking stuff is confusing, proxmox docs are not great
+    nic = _given(cfg, 'net_name', 'eth0')
+    if not isinstance(nic, str) or not _CT_NIC_NAME.fullmatch(nic):
+        raise CreateRefused('Network device name must be up to 15 letters, digits and _ . -, like eth0',
+                            'net_name')
+    net = [f'name={nic}', f"bridge={_bridge_id(_given(cfg, 'net_bridge', 'vmbr0'))}"]
+    ip_type = cfg.get('net_ip_type', 'dhcp')
+    if ip_type == 'dhcp':
+        net.append('ip=dhcp')
+    elif ip_type == 'static' and cfg.get('net_ip'):
+        net.append(f"ip={_cidr(cfg['net_ip'], 4, 'IPv4 address', 'net_ip')}")
+        if cfg.get('net_gw'):
+            net.append(f"gw={_ip(cfg['net_gw'], 4, 'IPv4 gateway', 'net_gw')}")
+    # 'manual' and a static one left empty: no ip config
+    ip6_type = cfg.get('net_ip6_type', 'dhcp')
+    if ip6_type == 'dhcp':
+        net.append('ip6=dhcp')
+    elif ip6_type == 'slaac':
+        net.append('ip6=auto')
+    elif ip6_type == 'static' and cfg.get('net_ip6'):
+        net.append(f"ip6={_cidr(cfg['net_ip6'], 6, 'IPv6 address', 'net_ip6')}")
+        if cfg.get('net_gw6'):
+            net.append(f"gw6={_ip(cfg['net_gw6'], 6, 'IPv6 gateway', 'net_gw6')}")
+    if not _unset(cfg.get('net_tag')):
+        net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094, 'net_tag')}")
+    if _switched_on(cfg.get('net_firewall')):
+        net.append('firewall=1')
+    if _switched_on(cfg.get('net_disconnected')):
+        net.append('link_down=1')
+    if cfg.get('net_macaddr'):
+        net.append(f"hwaddr={_mac(cfg['net_macaddr'])}")
+    if not _unset(cfg.get('net_mtu')):
+        net.append(f"mtu={_whole(cfg['net_mtu'], 'MTU', 64, 65535, 'net_mtu')}")
+    if not _unset(cfg.get('net_rate')):
+        net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit', 'net_rate')}")
+    # MK Dec 2026 - a DHCP client of the host in the container's network namespace
+    # (pve-container 6.0.15, see ct_mount_options_refused); PVE has no SLAAC for it
+    if _switched_on(cfg.get('net_host_managed')):
+        if ip6_type == 'slaac' and not _switched_on(cfg.get('net_disconnected')):
+            raise CreateRefused('A host-managed network device takes DHCP or a static IPv6 address, not SLAAC',
+                                'net_host_managed')
+        net.append('host-managed=1')
+    data['net0'] = ','.join(net)
+
+    if cfg.get('dns_domain'):
+        domains = cfg['dns_domain'].split() if isinstance(cfg['dns_domain'], str) else [None]
+        data['searchdomain'] = ' '.join(_dns_name(d, 'DNS domain', 'dns_domain') for d in domains)
+    if cfg.get('dns_servers'):
+        data['nameserver'] = _ip_list(cfg['dns_servers'], 'DNS servers', 'dns_servers')
+    # MK Dec 2026 - always said: pve-container 6.0.6 and newer take a missing one for 1, so an
+    # unticked box made a privileged container on PVE 8 and an unprivileged one on PVE 9
+    data['unprivileged'] = '1' if unprivileged else '0'
+    if _switched_on(cfg.get('onboot')):
+        data['onboot'] = '1'
+    if ssh_keys:
+        data['ssh-public-keys'] = ssh_keys
+
+    # Features (nesting, keyctl, fuse, mknod, mount) - #278
+    features = [f for f in ('nesting', 'keyctl', 'fuse', 'mknod') if _switched_on(cfg.get(f))]
+    features = [f'{f}=1' for f in features]
+    mount = cfg.get('mount', '')
+    if mount:
+        if not isinstance(mount, str) or not re.fullmatch(r'[a-zA-Z0-9_]+(?:;[a-zA-Z0-9_]+)*', mount):
+            raise CreateRefused('mount must name file systems like nfs;cifs', 'mount')
+        features.append(f'mount={mount}')
+    if features:
+        data['features'] = ','.join(features)
+    if _switched_on(cfg.get('start')):
+        data['start'] = '1'
+    return data
+
+
+def vm_create_need_root(params):
+    """What of the VM create parameters PVE lets only root@pam set, as the words of a refusal,
+    None when anyone may: the CPU affinity (no privilege of its own in qemu-server's
+    check_vm_modify_config_perm, so root@pam only)"""
+    return 'set the CPU affinity' if params.get('affinity') not in (None, '') else None
+
+
+def ct_features_need_root(params):
+    """What of the create parameters PVE lets only root@pam set, as the words of a refusal
+    ('Proxmox lets only root@pam ...'), None when anyone may: nesting alone on an unprivileged
+    container (VM.Allocate), every other flag and any flag on a privileged one root@pam only
+    (check_ct_modify_config_perm)."""
+    flags = [part.split('=', 1)[0] for part in str(params.get('features') or '').split(',') if part]
+    if not flags:
+        return None
+    if params.get('unprivileged') == '0':
+        return 'set feature flags on a privileged container'
+    others = [f for f in flags if f != 'nesting']
+    return f"set the container feature flags {', '.join(others)}" if others else None
+
+
+# the pve-container releases that took these mount point options (pve-manager 9.1.6 and 9.1.12
+# show them in the dialog), and host-managed of a network device (6.0.15)
+CT_MOUNT_OPTIONS_SINCE = {'keepattrs': (6, 1, 2), 'idmap': (6, 1, 6)}
+CT_NET_OPTIONS_SINCE = {'host-managed': (6, 0, 15)}
+
+
+def ct_mount_options_refused(mgr, node, params):
+    """Raises CreateRefused when a mount point of the create parameters has an option the
+    node's pve-container does not know, or its network device host-managed. A version that
+    cannot be read refuses nothing, PVE answers for itself then. MK Dec 2026 - they were
+    dropped without a word below PVE 9.2, which also dropped them on the 9.1 releases that
+    have them."""
+    wanted = sorted({(opt, key) for key, value in params.items() if re.fullmatch(r'mp[0-9]+', key)
+                     for opt in CT_MOUNT_OPTIONS_SINCE if f',{opt}=' in f',{value}'})
+    wanted += [(opt, 'net0') for opt in CT_NET_OPTIONS_SINCE if f',{opt}=1' in f",{params.get('net0', '')}"]
+    if not wanted:
+        return
+    from pegaprox.core import migration_tunnel
+    have = (migration_tunnel.packages(mgr, node) or {}).get('pve-container')
+    if have is None:
+        return
+    for opt, key in wanted:
+        since = CT_MOUNT_OPTIONS_SINCE.get(opt) or CT_NET_OPTIONS_SINCE[opt]
+        if tuple(have) < since:
+            what, field = ((f'Mount point option {opt}', _param_field(params, key, opt)) if key != 'net0'
+                           else ('Host-managed networking', 'net_host_managed'))
+            raise CreateRefused(f"{what} needs pve-container {'.'.join(map(str, since))} "
+                                f"or newer on {node}, which has {'.'.join(map(str, have))}", field)
+
+
+# MK Dec 2026 - a guest the create puts into HA. The HA resource went in right after the create
+# answered, with no state, so PVE's default 'started' had the HA stack start a guest whose
+# "start after creation" was off, and while the create task still held its lock. A group the
+# cluster did not have, or any group once PVE moved them to rules, failed only in the log: the
+# create said success and the guest was not in HA.
+# The releases whose create takes 'ha-managed' and adds the guest once it is made, as stopped
+# or started as 'start' says:
+HA_MANAGED_SINCE = {'qemu': ('qemu-server', (9, 0, 24)), 'lxc': ('pve-container', (6, 0, 14))}
+_PVE_CONFIG_ID = re.compile(r'[A-Za-z][A-Za-z0-9_\-]+')     # pve-configid, what a HA group is named
+
+
+def _ha_group_check(mgr, group):
+    if not _PVE_CONFIG_ID.fullmatch(group):
+        raise CreateRefused('HA group must be the name of an HA group', 'ha_group')
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/ha/groups")
+    except Exception:
+        return
+    if getattr(r, 'status_code', None) == 200:
+        try:
+            rows = r.json().get('data')
+        except Exception:
+            return
+        if isinstance(rows, list) and group not in {g.get('group') for g in rows if isinstance(g, dict)}:
+            raise CreateRefused(f"HA group '{group}' does not exist on this cluster", 'ha_group')
+    elif 'migrated to rules' in str(getattr(r, 'text', '') or ''):
+        raise CreateRefused('This cluster keeps HA placement in rules, not groups: create the guest without '
+                            'an HA group and add it to a node-affinity rule', 'ha_group')
+
+
+def ha_create_plan(mgr, node, kind, cfg, params):
+    """How a guest the create request puts into HA gets there. 'param': the node's create takes
+    ha-managed (set into params here). 'post': POSTed to /cluster/ha/resources after the create
+    (ha_add_new_guest), with the group, where one is asked for: ha-managed takes none. None
+    without HA. Raises CreateRefused for a group the cluster does not have."""
+    if not _switched_on(cfg.get('ha_enabled')):
+        return None
+    group = cfg.get('ha_group') or ''
+    if not isinstance(group, str):
+        raise CreateRefused('HA group must be the name of an HA group', 'ha_group')
+    group = group.strip()
+    if group:
+        _ha_group_check(mgr, group)
+        return ('post', group)
+    pkg, since = HA_MANAGED_SINCE[kind]
+    from pegaprox.core import migration_tunnel
+    have = (migration_tunnel.packages(mgr, node) or {}).get(pkg)
+    if have is not None and tuple(have) >= since:
+        params['ha-managed'] = 1
+        return ('param', None)
+    return ('post', None)
+
+
+def create_ha_answer(plan):
+    """What a create preview says of the HA plan: {'how': 'param'|'post'|None, 'group': ''}"""
+    how, group = plan if plan else (None, None)
+    return {'how': how, 'group': group or ''}
+
+
+def ha_add_new_guest(mgr, sid, group, start):
+    """Adds a guest the create just made to HA, in the state PVE's own create gives it: started
+    only when the create starts it. Returns the warning for the caller, None when it went in."""
+    from pegaprox.api.helpers import parse_pve_error
+    body = {'sid': sid, 'state': 'started' if start else 'stopped'}
+    if group:
+        body['group'] = group
+    try:
+        r = mgr._api_post(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/ha/resources", data=body)
+        if r.status_code == 200:
+            mgr.logger.info(f"[OK] {sid} added to HA ({body['state']})")
+            return None
+        why = parse_pve_error(r.text, f'HTTP {r.status_code}')
+    except Exception as e:
+        why = str(e)
+    mgr.logger.warning(f"[WARN] {sid} created but not added to HA: {why}")
+    return f'Created, but not added to HA: {why}'
+
+
+# pve-storage's content_allows: a guest volume type is allowed by itself and by its generic type
+_CONTENT_OF = {'images': ('images', 'vm-vol'), 'rootdir': ('rootdir', 'ct-vol')}
+STORAGE_CONTENT_TYPES = ('images', 'rootdir', 'iso', 'vztmpl', 'backup', 'snippets', 'import')
+
+
+def storage_takes(row, content):
+    """Whether a storage of PVE's storage list holds this content"""
+    have = {c.strip() for c in str(row.get('content') or '').split(',')}
+    return bool(have & set(_CONTENT_OF.get(content, (content,))))
+
+
+def storage_usable(row):
+    """Not disabled and not inactive on the node, as far as the row says"""
+    return row.get('enabled') not in (0, False, '0') and row.get('active') not in (0, False, '0')
+
+
+def storage_formats(row):
+    """Puts {'supported': [...], 'default': ...} into a storage row as 'formats', from an older
+    PVE's 'format' pair ([{fmt: 1}, default]) where it has no 'formats'. Returns it, or None."""
+    got = row.get('formats')
+    if isinstance(got, dict):
+        return got
+    legacy = row.get('format')
+    if isinstance(legacy, list) and len(legacy) == 2 and isinstance(legacy[0], dict):
+        row['formats'] = {'supported': sorted(k for k, v in legacy[0].items() if v), 'default': legacy[1]}
+        return row['formats']
+    return None
+
+
+_NEW_VOLUME_HEAD = re.compile(r'([^:\s,]+):[0-9]+(?:\.[0-9]+)?')
+
+
+def _param_field(params, key, name):
+    """The body field of option `name` of volume `key`, where the params know it. The first
+    disk and the rootfs keep their storage and size in 'storage' and 'disk_size'"""
+    prefix = (getattr(params, 'fields', None) or {}).get(key)
+    if prefix is None:
+        return None
+    if prefix in ('disk_', 'rootfs_') and name in ('storage', 'size'):
+        return 'storage' if name == 'storage' else 'disk_size'
+    return prefix + name
+
+
+def create_storage_refused(mgr, node, params, kind):
+    """Raises CreateRefused for a new volume of the create parameters that the node's storage
+    list says cannot go where it is asked for: a disabled or inactive storage, one without VM
+    disk ('images') or container ('rootdir') content, a format the storage does not take
+    (qcow2 on LVM-thin, ZFS or RBD), and an import from a storage of the node that is not an
+    enabled and active one with 'import' content. A storage the list does not show (an import
+    source excepted), or a list that cannot be read, is left to PVE. MK Dec 2026 - PVE refused
+    all of these, at the very end"""
+    from pegaprox.utils.rbac import QUOTA_DISK_KEY_RE, drive_property
+    asked, imports = [], []
+    for key, value in params.items():
+        if not QUOTA_DISK_KEY_RE.fullmatch(str(key)):
+            continue
+        vol, opts = drive_property(key, value)
+        m = _NEW_VOLUME_HEAD.fullmatch(vol or '')
+        if m and opts.get('media') != 'cdrom':
+            asked.append((key, m.group(1), opts.get('format'), opts))
+            if _PVE_IMPORT_VOLUME.fullmatch(opts.get('import-from') or ''):
+                imports.append((key, opts['import-from']))
+    if not asked:
+        return
+    rows = mgr.get_storage_list(node, formats=True, strict=True)
+    if not isinstance(rows, list):
+        return
+    by_name = {r.get('storage'): r for r in rows if isinstance(r, dict)}
+    content = 'images' if kind == 'qemu' else 'rootdir'
+    # MK Dec 2026 - an imported disk comes from an image of an import storage of this node
+    listed = {}
+    for key, src in imports:
+        sid = _PVE_IMPORT_VOLUME.fullmatch(src).group(1)
+        row = by_name.get(sid)
+        if row is None or not storage_takes(row, 'import') or not storage_usable(row):
+            raise CreateRefused(f"Storage '{sid}' ({key}) is no usable import storage of {node}",
+                                _param_field(params, key, 'import_from'))
+        # the image itself: a listing that answers without it is a refusal, one that does not
+        # answer leaves it to PVE
+        if sid not in listed:
+            listed[sid] = _import_images(mgr, node, sid)
+        if listed[sid] is not None and src not in listed[sid]:
+            raise CreateRefused(f"Storage '{sid}' ({key}) has no image {src.split(':', 1)[1]} on {node}",
+                                _param_field(params, key, 'import_from'))
+    for key, sid, fmt, opts in asked:
+        row = by_name.get(sid)
+        if row is None:
+            continue
+        if not storage_usable(row):
+            raise CreateRefused(f"Storage '{sid}' ({key}) is disabled or not active on {node}",
+                                _param_field(params, key, 'storage'))
+        if not storage_takes(row, content):
+            what = 'VM disks' if kind == 'qemu' else 'container volumes'
+            raise CreateRefused(f"Storage '{sid}' ({key}) holds no {what}: its content has no '{content}'",
+                                _param_field(params, key, 'storage'))
+        supported = (storage_formats(row) or {}).get('supported')
+        if fmt and isinstance(supported, list) and supported and fmt not in supported:
+            takes = ', '.join(f for f in supported if f != 'subvol')
+            raise CreateRefused(f"Storage '{sid}' ({key}) takes {takes} and no {fmt}",
+                                _param_field(params, key, 'format'))
+        # pve-container mounts a ZFS subvolume without user quotas
+        if opts.get('quota') == '1' and row.get('type') in ('zfs', 'zfspool'):
+            raise CreateRefused(f"Storage '{sid}' ({key}) is ZFS: quotas need a privileged container on a "
+                                'storage other than ZFS', _param_field(params, key, 'quota'))
+
+
+def _import_images(mgr, node, sid):
+    """The volids of the images an import storage of the node lists, None where it gives no list"""
+    from urllib.parse import quote
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{quote(str(node), safe='')}/storage/"
+                         f"{quote(sid, safe='')}/content", params={'content': 'import'}, timeout=15)
+        data = r.json().get('data') if r.status_code == 200 else None
+    except Exception:
+        return None
+    if not isinstance(data, list):
+        return None
+    return {e.get('volid') for e in data if isinstance(e, dict) and isinstance(e.get('volid'), str)}
+
+
+def import_image_bytes(mgr, node, image):
+    """Bytes of an image a new disk is filled from (import-from=STORAGE:VOLUME), the size its
+    storage on the node gives for the volume; None when that cannot be told (a path, no answer,
+    no size). The tenant quota and the OCFS2 fill check count an imported disk with it."""
+    from urllib.parse import quote
+    if not isinstance(image, str) or ':' not in image or image.startswith('/'):
+        return None
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{quote(str(node), safe='')}/storage/"
+                         f"{quote(image.split(':', 1)[0], safe='')}/content/{quote(image, safe='')}", timeout=15)
+        data = r.json().get('data') if r.status_code == 200 else None
+        size = int(float(data.get('size') or 0)) if isinstance(data, dict) else 0
+    except Exception:
+        return None
+    return size if size > 0 else None
+
+
+def create_pool_refused(mgr, params):
+    """Raises CreateRefused when the create puts the guest into a resource pool the cluster's
+    pool list does not have. A list that cannot be read leaves it to PVE (check_pool_exist)."""
+    pool = params.get('pool')
+    if not pool:
+        return
+    pools = mgr.get_pools_strict()
+    if isinstance(pools, list) and pool not in {p.get('poolid') for p in pools if isinstance(p, dict)}:
+        raise CreateRefused(f"Resource pool '{pool}' is not a pool of this cluster", 'pool')
+
+
+def create_disk_gb(params):
+    """GiB of new volumes the create parameters ask for, as the tenant quota counts them: every
+    disk and mount point, an EFI vars disk and a TPM state a few MiB each"""
+    from pegaprox.utils.rbac import drive_new_gb
+    return sum(drive_new_gb(key, value) for key, value in params.items())
 
 
 # MK Nov 2026 - what a refused pool delete names stays short: the toast showing it has no width
@@ -1144,6 +2395,20 @@ def pools_below(poolid, pools):
         if pid.startswith(prefix) and len(pid) > len(prefix):
             below.add(prefix + pid[len(prefix):].split('/', 1)[0])
     return sorted(below)
+
+
+# the machine of a node's running kernel as Debian and the container templates name it
+_KERNEL_ARCH = {'x86_64': 'amd64', 'aarch64': 'arm64', 'i686': 'i386', 'armv7l': 'armhf'}
+
+
+def node_arch(status_data):
+    """amd64, arm64, ... of a node from current-kernel.machine of its status (PVE 8.1 on), None
+    where the status names none"""
+    kernel = status_data.get('current-kernel') if isinstance(status_data, dict) else None
+    machine = kernel.get('machine') if isinstance(kernel, dict) else None
+    if not isinstance(machine, str) or not machine:
+        return None
+    return _KERNEL_ARCH.get(machine, machine)
 
 
 class PegaProxManager:
@@ -1197,6 +2462,8 @@ class PegaProxManager:
 
         # maintenance mode
         self.nodes_in_maintenance = {}
+        # node -> why its exit waits on the OCFS2 side ('rejoin job <id>' while that runs)
+        self._maint_exit_held = {}
         self._cached_node_dict = {}
         self._nodes_cache_time = 0
         # cache ttl is 8 seconds, not 10 - api returns stale data for up to 6s after a migration
@@ -1380,6 +2647,10 @@ class PegaProxManager:
         the 15s default timeout below, so a hung node holds only its own
         connection. Rebuilt only when auth material changes (ticket rotation).
         """
+        # MK Dec 2026 - the API calls of every route and loop come through here; while the
+        # cluster is paused none of them goes out, whoever forgot to ask first
+        if getattr(getattr(self, 'config', None), 'paused', False) is True:
+            raise ClusterPaused(f"cluster {self.config.name} is paused in PegaProx")
         auth_key = (
             getattr(self, '_api_token', None),
             getattr(self, '_ticket', None),
@@ -1421,7 +2692,7 @@ class PegaProxManager:
         # cannot drift again — that drift is what produced the "Connection pool is full,
         # discarding connection … pool size: 64" storm at 100-way fan-out.
         _pool_kw = dict(pool_connections=8, pool_maxsize=NODE_FANOUT_CONCURRENCY,
-                        pool_block=False, max_retries=0)
+                        pool_block=False, max_retries=_api_retries())
         # NS: use system CA store when verifying - certifi bundle doesn't include custom CAs (#246)
         if self._ssl_verify:
             _ca = ssl.get_default_verify_paths()
@@ -1696,7 +2967,8 @@ class PegaProxManager:
         with self._auth_failure_lock:
             now = time.time()
             if now < self._auth_blocked_until:
-                return True, int(self._auth_blocked_until - now)
+                # stop() blocks for good (inf), which int() cannot take
+                return True, int(min(self._auth_blocked_until - now, 10 ** 9))
         return False, 0
 
     # LW: All API methods go through these wrappers for consistent error handling
@@ -1733,6 +3005,14 @@ class PegaProxManager:
         except Exception:
             pass  # never let metrics break the request
 
+    def _connection_failed(self, e):
+        """A call that reached no connection: counted, and after three in a row the cluster
+        reads as disconnected, which the broadcast loop and the next call reconnect from."""
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= 3:
+            self.is_connected = False
+            self.connection_error = str(e)
+
     def _api_get(self, url, **kwargs):
         kwargs.setdefault('timeout', self.api_timeout)
         t0 = time.monotonic()
@@ -1750,6 +3030,15 @@ class PegaProxManager:
             if response.status_code == 401:
                 self._auth_refused(session)
             return response
+        except requests.exceptions.ConnectTimeout as e:
+            # MK Dec 2026 - no TCP connection within the timeout: the host drops the
+            # packets or is gone, it is not slow. requests' ConnectTimeout is a Timeout and a
+            # ConnectionError at once, and the Timeout branch below took it, so a silent
+            # host was never counted and the cluster stayed "connected" on it until the
+            # daemon's connection check, up to check_interval (300 s) later.
+            self._connection_failed(e)
+            self._record_api_sample('GET', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout != offline. Proxmox might just be slow (happens a lot with ZFS)
             self.connection_error = f"Request timed out: {e}"
@@ -1779,6 +3068,11 @@ class PegaProxManager:
             if resp.status_code == 401:
                 self._auth_refused(sess)
             return resp
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('POST', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline
             self.connection_error = f"Request timed out: {e}"
@@ -1807,6 +3101,11 @@ class PegaProxManager:
             if response.status_code == 401:
                 self._auth_refused(session)
             return response
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('PUT', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline - operation might have succeeded
             self.connection_error = f"Request timed out: {e}"
@@ -1836,6 +3135,11 @@ class PegaProxManager:
             self._auto_capture_upid(r)
             self._record_api_sample('DELETE', url, (time.monotonic() - t0) * 1000.0, r.status_code)
             return r
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('DELETE', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline
             self.connection_error = f"Request timed out: {e}"
@@ -1915,6 +3219,11 @@ class PegaProxManager:
     def connect_to_proxmox(self) -> bool:
         # connect with fallback
         with self._connect_lock:
+            # MK Dec 2026 - a paused cluster is not logged in to: the daemon loop does not
+            # run, and the reconnects of the broadcast loop and the routes end here
+            if getattr(getattr(self, 'config', None), 'paused', False) is True:
+                self.is_connected = False
+                return False
             # MK May 2026 (#444) — bail BEFORE we hit the network if the
             # circuit breaker has us in a backoff window. Avoids the
             # stale-cred login storm against pveproxy.
@@ -2043,6 +3352,7 @@ class PegaProxManager:
 
                             if not self.config.fallback_hosts:
                                 self._auto_discover_fallback_hosts()
+                            self._note_pve_cluster_id()
 
                             return True
                         else:
@@ -2140,6 +3450,7 @@ class PegaProxManager:
                             # Auto-discover fallback hosts if not already set
                             if not self.config.fallback_hosts:
                                 self._auto_discover_fallback_hosts()
+                            self._note_pve_cluster_id()
 
                             # MK: auto-create API token so 2FA won't lock us out later (#110)
                             # Never from a standby: that would mint a token on the cluster and
@@ -2232,6 +3543,32 @@ class PegaProxManager:
                 
         except Exception as e:
             self.logger.debug(f"Could not auto-discover fallback hosts: {e}")
+
+    def _note_pve_cluster_id(self):
+        """MK Dec 2026 - the random id PVE 9.3 gives a cluster (/etc/pve/cluster-id), read on
+        every connect: it tells a cluster that is added twice. Kept on the config and, where
+        this instance acts, in the clusters row, so it is known while the cluster is paused
+        or down. A node of an older release answers without it, and the id kept stays."""
+        try:
+            r = self._api_get(f"https://{self.host}:{self.api_port}/api2/json/cluster/status",
+                              timeout=10)
+            if r.status_code != 200:
+                return
+            found = pve_cluster_id_of(r.json().get('data'))
+        except Exception as e:
+            self.logger.debug(f"Could not read the cluster id ({type(e).__name__})")
+            return
+        if not found or found == getattr(self.config, 'pve_cluster_id', ''):
+            return
+        self.config.pve_cluster_id = found
+        self.logger.info(f"PVE cluster id: {found}")
+        if not ha.is_active():
+            # the row is the active instance's, the sync brings its copy
+            return
+        try:
+            get_db().update_cluster(self.id, {'pve_cluster_id': found})
+        except Exception as e:
+            self.logger.warning(f"Could not store the PVE cluster id: {e}")
 
     def _try_create_api_token(self, session, host, replaces=None, login=None):
         """Auto-create a PVE API token so REST auth survives 2FA being enabled later.
@@ -2731,6 +4068,7 @@ class PegaProxManager:
                             'pveversion': status_data.get('pveversion', ''),
                             'ksm': status_data.get('ksm', {}),
                             'kversion': status_data.get('kversion', ''),
+                            'arch': node_arch(status_data),
                             'maintenance_mode': in_maintenance,
                             'maintenance_task': maintenance_task,
                             'maintenance_acknowledged': maintenance_acknowledged,
@@ -3360,7 +4698,7 @@ class PegaProxManager:
             # target refuses would otherwise hold the balance cycle for hours
             # instead of stopping at max_moves.
             # an automatic leader that lost its lease starts no migration (#625)
-            if not ha.confirm_step(f"returning {v['vmid']} to its pinned node"):
+            if self._stopping() or not ha.confirm_step(f"returning {v['vmid']} to its pinned node"):
                 break
             migrated_now += 1
             vm[BALANCE_WHY] = balance_reason('pin', v['node'], target, pinned=v['pinned_nodes'],
@@ -3764,7 +5102,7 @@ class PegaProxManager:
                         except Exception:
                             pass
 
-                    if not ha.confirm_step(f'the anti-affinity move of {vid}'):
+                    if self._stopping() or not ha.confirm_step(f'the anti-affinity move of {vid}'):
                         return migrations
                     vm_res[BALANCE_WHY] = balance_reason('affinity', nd, target, node_status,
                                                          rule=rule.get('name'))
@@ -5373,6 +6711,13 @@ class PegaProxManager:
             task.status = 'completed'
             task.total_vms = 0
             task.migrated_vms = 0
+            try:
+                from pegaprox.core import ocfs2_maint
+                if ocfs2_maint.domain_of(self.id, node_name) is not None:
+                    task.ocfs2 = {'state': 'skipped', 'users': [], 'job_id': None,
+                                  'message': 'guests were not moved off; the OCFS2 datastores stay mounted'}
+            except Exception as e:
+                self.logger.debug(f"[MAINT] OCFS2 domains unreadable for {node_name}: {e}")
         else:
             # NS Mar 2026 - set HA maintenance flag first if available, then always evacuate ourselves.
             # Before we just did "return True" after ha-manager succeeded and assumed PVE handles it,
@@ -5925,8 +7270,7 @@ class PegaProxManager:
             if task.total_vms == 0:
                 self.logger.info(f"[OK] No running VMs on {node_name}, maintenance mode ready")
                 self._evacuate_templates(node_name, task, templates)
-                if not self._evacuation_called_off(node_name, task):
-                    task.status = 'completed'
+                self._maintenance_ready(node_name, task, 'completed')
                 return
 
             self.logger.info(f"[PKG] Found {task.total_vms} VMs to evacuate from {node_name}")
@@ -5967,8 +7311,7 @@ class PegaProxManager:
                                  f"They stay running (a reboot will take them down).")
                     self.logger.warning(f"[MAINT] {task.note}")
                     self._evacuate_templates(node_name, task, templates)
-                    if not self._evacuation_called_off(node_name, task):
-                        task.status = 'completed_with_errors'
+                    self._maintenance_ready(node_name, task, 'completed_with_errors')
                     return
             if self.get_best_target_node(exclude_nodes=[node_name], node_status=nodes) is None:
                 self.logger.warning(
@@ -5980,8 +7323,7 @@ class PegaProxManager:
                 task.note = (f"Single node: {task.total_vms} guest(s) not evacuated — no other "
                              f"node to migrate to. They stay running (a reboot will take them down).")
                 self._evacuate_templates(node_name, task, templates)
-                if not self._evacuation_called_off(node_name, task):
-                    task.status = 'completed'
+                self._maintenance_ready(node_name, task, 'completed')
                 return
 
             # Sort VMs by memory (smallest first for faster evacuation)
@@ -6088,6 +7430,15 @@ class PegaProxManager:
                     if off_pin:
                         task.off_pin_vms.append(off_pin)
                     self.logger.info(f"[OK] Evacuated {vm_name} to {target_node} ({task.migrated_vms}/{task.total_vms})")
+                elif vm.get('hastate') and getattr(task, 'native_ha', False):
+                    # #1395 - Proxmox HA refused the node we asked for (a node affinity rule, say),
+                    # and with the node in HA maintenance its CRM moves the guest off by itself a
+                    # little later. It stays pending through the wait below and fails only if it
+                    # is still here after it
+                    task.left_to_ha.append({'vmid': vmid, 'name': vm_name})
+                    self.logger.info(f"[MAINT] {vm_name} ({vmid}) was not taken to {target_node}, "
+                                     f"Proxmox HA moves it off {node_name} itself")
+                    continue
                 else:
                     task.failed_vms.append({'vmid': vmid, 'name': vm_name, 'error': 'Migration failed'})
                     self.logger.error(f"[ERROR] Failed to evacuate {vm_name}")
@@ -6099,6 +7450,13 @@ class PegaProxManager:
             # #78: verify node is actually empty — PVE HA or parallel migrations
             # might still be running. Give them up to 5 min to finish.
             remaining = self._count_vms_on_node(node_name)
+            # #1394 - the guests still here are the ones whose move just failed (a container
+            # with a bind mount, say) and no HA manager is moving them: the wait below could
+            # only keep the node in 'evacuating' for five minutes on their account
+            if remaining > 0 and self._only_failed_guests_left(node_name, task, remaining):
+                self.logger.info(f"[MAINT] {remaining} guest(s) left on {node_name} failed to move, "
+                                 f"not waiting for them")
+                remaining = 0
             if remaining != 0:  # -1 = API error, also warrants a recheck
                 if remaining > 0:
                     self.logger.info(f"[MAINT] {remaining} VMs still on {node_name} after evacuation loop, waiting...")
@@ -6122,8 +7480,10 @@ class PegaProxManager:
                     self.logger.warning(f"[WARN] {remaining} VMs still on {node_name} after post-evacuation wait")
                 elif remaining < 0:
                     self.logger.warning(f"[WARN] could not verify VM count on {node_name} - API unreachable")
+                self._settle_left_to_ha(node_name, task)
                 # a guest still here is why the rolling update has its pause, and what it would otherwise reboot
                 self._note_guests_left(node_name, task, remaining)
+            self._settle_left_to_ha(node_name, task)
 
             # #647 - the CRM can still finish a move we counted as failed; a guest that
             # has left the node by now is no reason to pause the rolling update
@@ -6161,10 +7521,10 @@ class PegaProxManager:
                 self.logger.warning(f"[PROXLB] evacuated off-pin from {node_name}: {_names}")
 
             if len(task.failed_vms) == 0:
-                task.status = 'completed'
+                self._maintenance_ready(node_name, task, 'completed')
                 self.logger.info(f"[OK] Maintenance mode ready for {node_name} - all VMs evacuated")
             else:
-                task.status = 'completed_with_errors'
+                self._maintenance_ready(node_name, task, 'completed_with_errors')
                 self.logger.warning(f"[WARN] Maintenance mode for {node_name} completed with {len(task.failed_vms)} failed migrations")
 
         except Exception as e:
@@ -6172,6 +7532,74 @@ class PegaProxManager:
             task.status = 'failed'
             task.error = str(e)
     
+    def _maintenance_ready(self, node_name, task, status):
+        """MK Dec 2026 - the end of an evacuation: a node of an OCFS2 domain leaves the domain
+        first (core/ocfs2_maint.py), then the task takes the status a rolling update waits for.
+        Never raises; a leave that did not happen is on task.ocfs2, and one that was refused,
+        failed or found a busy mount on task.error as well; the units unmount at shutdown."""
+        if self._evacuation_called_off(node_name, task):
+            return
+        try:
+            from pegaprox.core import ocfs2_maint
+            got = ocfs2_maint.leave(self, node_name, who='system', ha_asked=bool(getattr(task, 'native_ha', False)),
+                                    wanted=lambda: not self._evacuation_called_off(node_name, task))
+            if got is not None:
+                task.ocfs2 = got
+                if got.get('state') != 'left':
+                    self.logger.warning(f"[MAINT] {node_name} did not leave its OCFS2 domain ({got.get('state')}): "
+                                        f"{got.get('message')}")
+                if got.get('state') not in ('left', 'skipped'):
+                    # the guests moved all the same: the status stays theirs. The message stays on
+                    # task.ocfs2, which a confined caller does not get (it names what held a mount)
+                    task.error = (f"{node_name} is in maintenance but did not leave its OCFS2 domain "
+                                  f"({got.get('state')}): its datastores stay mounted there")
+        except Exception as e:
+            self.logger.error(f"[MAINT] OCFS2 leave of {node_name} broke off: {e}")
+        if not self._evacuation_called_off(node_name, task):
+            task.status = status
+
+    def _only_failed_guests_left(self, node_name, task, remaining):
+        """Whether the `remaining` running guests still on the node are all ones whose move
+        already failed and that are not on their way elsewhere (no HA state, no migrate lock).
+        A list that names fewer or more guests than were counted proves nothing."""
+        known = {f.get('vmid') for f in task.failed_vms}
+        try:
+            vms = self.get_vm_resources()
+        except Exception:
+            return False
+        if getattr(vms, 'unavailable', False):
+            return False
+        left = [v for v in vms if v.get('node') == node_name and v.get('status') == 'running'
+                and v.get('type') in ('qemu', 'lxc')]
+        return len(left) == remaining and all(v.get('vmid') in known and not v.get('hastate')
+                                  and 'migrate' not in str(v.get('lock') or '') for v in left)
+
+    def _settle_left_to_ha(self, node_name, task):
+        """#1395 - after the wait: a guest left to Proxmox HA that is off the node counts as
+        moved, one still here (or one the list does not show where) as failed."""
+        left = getattr(task, 'left_to_ha', None)
+        if not left:
+            return
+        task.left_to_ha = []
+        try:
+            vms = self.get_vm_resources()
+            where = None if getattr(vms, 'unavailable', False) else {v.get('vmid'): v.get('node') for v in vms}
+        except Exception:
+            where = None
+        ids = {g['vmid'] for g in left}
+        task.pending_vms = [v for v in task.pending_vms if v.get('vmid') not in ids]
+        for g in left:
+            now = where.get(g['vmid']) if where is not None else None
+            if now not in (None, node_name):
+                task.migrated_vms += 1
+                self.logger.info(f"[OK] Proxmox HA moved {g['name']} ({g['vmid']}) to {now}")
+                continue
+            why = ('Proxmox HA refused the move and had not moved it off the node after the wait'
+                   if where is not None else
+                   'Proxmox HA refused the move, and the guest list could not be read to see where it is')
+            task.failed_vms.append({'vmid': g['vmid'], 'name': g['name'], 'error': why})
+            self.logger.warning(f"[WARN] {g['name']} ({g['vmid']}): {why}")
+
     def _note_guests_left(self, node_name, task, remaining):
         known = {f.get('vmid') for f in task.failed_vms}
         if remaining == 0:
@@ -6205,14 +7633,34 @@ class PegaProxManager:
         except:
             return -1
 
-    def exit_maintenance_mode(self, node_name, who='system'):
+    def exit_maintenance_mode(self, node_name, who='system', ocfs2='async'):
         # NS May 2026 — clear native HA flag *before* clearing the internal state.
         # Old order: del state -> ssh call. If ssh failed (e.g. node still booting
         # ha-services), PVE stayed in maintenance with no PegaProx-side trace.
         with self.maintenance_lock:
             if node_name not in self.nodes_in_maintenance:
+                # MK Dec 2026 - it left some other way (PVE's own HA maintenance ended): an exit
+                # the OCFS2 side held for it holds nothing any more
+                if isinstance(getattr(self, '_maint_exit_held', None), dict):
+                    self._maint_exit_held.pop(node_name, None)
                 return False
             native = self.nodes_in_maintenance[node_name].native_ha
+
+        # MK Dec 2026 - a node of an OCFS2 domain mounts its datastores again before HA may send
+        # guests back. 'sync' waits for that, 'async' starts the rejoin job that comes back here
+        # with 'checked' once it is through, and returns False meanwhile
+        from pegaprox.core import ocfs2_maint
+        if not isinstance(getattr(self, '_maint_exit_held', None), dict):
+            self._maint_exit_held = {}
+        held = ocfs2_maint.exit_gate(self, node_name, who, ocfs2 if ocfs2 in ocfs2_maint.MODES else 'async')
+        if held:
+            self._maint_exit_held[node_name] = held
+            self.logger.warning(f"[MAINT] {node_name} stays in maintenance for now: {held}")
+            return False
+        with self.maintenance_lock:
+            if node_name not in self.nodes_in_maintenance:
+                # the rejoin job an earlier exit started took the node out while this one waited
+                return True
 
         if native:
             ok = False
@@ -6257,6 +7705,7 @@ class PegaProxManager:
                 self._maint_left_at = {}
             self._maint_left_at[node_name] = time.monotonic()
             self._node_status_cache = None
+            self._maint_exit_held.pop(node_name, None)
         self.logger.info(f"[OK] Exited maintenance mode for {node_name}")
 
         # #954 - the negative affinity rules this maintenance switched off go
@@ -6745,7 +8194,24 @@ class PegaProxManager:
             # Use current connected host
             host = self.host
             url = f"https://{host}:{self.api_port}/api2/json/nodes"
-            resp = self._create_session().get(url, timeout=10)
+            try:
+                resp = self._create_session().get(url, timeout=10)
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                # MK Dec 2026 - the API host itself did not answer: the node HA is about to
+                # watch may be the very one. Logged and asked again every pass, the dead host
+                # stayed current_host and no node was judged until the daemon's connection
+                # check (up to 300 s). Mark it cold and take another host, as the datacenter
+                # status read does; a slow but live host only costs a switch.
+                self.logger.warning(f"[HA] {host} did not answer the node list "
+                                    f"({type(e).__name__}), switching to another host")
+                self._mark_host_failure(host)
+                self.session = None
+                self.is_connected = False
+                try:
+                    self.connect_to_proxmox()
+                except Exception as ce:
+                    self.logger.error(f"[HA] Reconnect after {host} failed: {ce}")
+                return
             
             if resp.status_code != 200:
                 self.logger.error(f"[HA] Failed to get nodes: {resp.status_code}")
@@ -7961,6 +9427,18 @@ class PegaProxManager:
         the start. looked is the recovery worker's, for _ha_node_back.
         """
         host = self.host
+        # MK Dec 2026 (#806) - the copy a site recovery failover left on this cluster is kept
+        # from running while the guest runs on the other one: no recovery of it from here
+        try:
+            from pegaprox.background.sr_fence import start_refusals
+            _sr = start_refusals(self.id, [vmid], confirmed=True).get(int(vmid))
+        except Exception as e:
+            _sr = None
+            self.logger.error(f"[HA] site recovery state of {vmid} not read: {e}")
+        if _sr:
+            self._ha_refuse('ha.sr_not_authoritative', f"{vm_type}/{vmid} is not recovered: {_sr[1]}",
+                            node=f'{original_node}/{vmid}')
+            return False
         # automatic failover: the journal run of this recovery, None anywhere else (5.6)
         run = self.__dict__.get('_ha_recovery_runs', {}).get(original_node)
 
@@ -8099,7 +9577,8 @@ class PegaProxManager:
 
             if start_response.status_code == 200:
                 step('start', done=True)
-                self.logger.info(f"[HA] ✓ VM {vmid} started successfully on {target_node}")
+                self.logger.info(f"[HA] ✓ VM {vmid} start sent to {target_node}")
+                self._ha_follow_start(start_response, target_node, vmid, vm_type, 'HA recovery')
                 return True
             
             error_text = start_response.text.lower()
@@ -8129,7 +9608,8 @@ class PegaProxManager:
                 start_response = self._create_session().post(start_url, data={'skiplock': 1}, timeout=15)
                 if start_response.status_code == 200:
                     step('start', done=True)
-                    self.logger.info(f"[HA] ✓ VM {vmid} started with skiplock")
+                    self.logger.info(f"[HA] ✓ VM {vmid} start sent with skiplock")
+                    self._ha_follow_start(start_response, target_node, vmid, vm_type, 'HA recovery')
                     return True
 
             return False
@@ -8148,6 +9628,16 @@ class PegaProxManager:
             self.logger.error(f"[HA] Error starting VM {vmid} on {target_node}: {e}")
             return False
     
+    def _ha_follow_start(self, resp, node, vmid, vm_type, via, user='system'):
+        """The start task Proxmox VE answered `resp` with, followed to its end: a start that
+        does not come up (the VM start guard of the OCFS2 datastores refuses one while the
+        failed node still holds its disks) is audited then (core/start_tasks.py). Never raises."""
+        try:
+            from pegaprox.core import start_tasks
+            start_tasks.follow(self, self.id, node, vmid, vm_type, (resp.json() or {}).get('data'), user, via)
+        except Exception as e:
+            self.logger.debug(f"[HA] start of {vmid} on {node} not followed: {e}")
+
     def _ha_vm_is_on(self, vmid, vm_type, node, tries=1) -> bool:
         """Whether the config of the guest sits in `node`'s directory: its status there
         answers. One read per try, 2 s apart (pmxcfs may take a moment after a move); not
@@ -8247,7 +9737,7 @@ class PegaProxManager:
         except Exception as e:
             self.logger.warning(f"[HA] Could not read the recovery journal: {e}")
 
-    def ha_start_moved_vms(self, runs=None, listed=None):
+    def ha_start_moved_vms(self, runs=None, listed=None, user='system'):
         """Start the guests interrupted recoveries moved and did not start, from an admin:
         the one way on from there, nothing resumes on its own. Starting is safe to
         repeat: PVE refuses a guest that runs, and one whose config is elsewhere is not
@@ -8256,7 +9746,8 @@ class PegaProxManager:
         online by now: it goes under held in `listed`. A run is forgotten once each of its
         moved guests started and nothing else is left in it; else the rows of the guests
         that started go. `listed` is what ha_interrupted_recoveries returned, read here
-        when not given. Returns {vmid: True/False}."""
+        when not given. `user` is named for a start that does not come up, once its task
+        ended. Returns {vmid: True/False}: True for a start Proxmox VE took."""
         started = {}
         done = []
         try:
@@ -8268,18 +9759,33 @@ class PegaProxManager:
                 continue
             # looked at again right before the starts: the listing may be a while old
             self._ha_hold_if_back(rec)
+            try:
+                from pegaprox.background.sr_fence import start_refusals
+                _sr = start_refusals(self.id, rec['moved'], confirmed=True)
+            except Exception as e:
+                self.logger.error(f"[HA] site recovery state of the moved guests not read: {e}")
+                _sr = {v: ('', 'unread') for v in rec['moved']}
             for vmid in rec['moved']:
                 vm = where.get(vmid)
+                if vmid in _sr:
+                    # MK Dec 2026 (#806) - a copy a site recovery failover left here
+                    self._ha_refuse('ha.sr_not_authoritative', f"moved guest {vmid} is not started: {_sr[vmid][1]}")
+                    started[vmid] = False
+                    continue
                 if not vm or not ha.confirm_step(f'starting the moved guest {vmid}'):
                     started[vmid] = False
                     continue
                 kind = 'lxc' if vm.get('type') == 'lxc' else 'qemu'
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{vm.get('node')}/{kind}/{vmid}/status/start"
                 try:
-                    started[vmid] = self._create_session().post(url, timeout=15).status_code == 200
+                    resp = self._create_session().post(url, timeout=15)
+                    started[vmid] = resp.status_code == 200
                 except Exception as e:
                     self.logger.error(f"[HA] Could not start {vmid}: {e}")
                     started[vmid] = False
+                if started[vmid]:
+                    self._ha_follow_start(resp, vm.get('node'), vmid, kind, 'start of a guest a recovery moved',
+                                          user)
             # never on a guest list that came back empty: nothing could be told then
             if where and not rec['guests_open'] and not rec['held'] and all(started.get(v) for v in rec['moved']):
                 done.append(rec['run'])
@@ -13929,8 +15435,8 @@ echo "AGENT_INSTALLED_OK"
             
             # ================================================================
             # STEP 3: Try candidates with connectivity probe (SSH port).
-            # Cap at 3 attempts so a cluster-creds call stays under the WS
-            # server's 10s timeout even on bad networks (PR #324).
+            # Cap at 3 attempts so a node shell lookup stays near 10s even on bad
+            # networks (PR #324).
             # ================================================================
             probed = 0
             for score, ip, iface, reason in candidates:
@@ -14060,6 +15566,9 @@ echo "AGENT_INSTALLED_OK"
         password of its own still has a credential. Without either, any node password
         on the cluster is enough to go on, and each step asks again for its address.
         """
+        # MK Dec 2026 - a paused cluster gets no SSH either, whatever is stored for it
+        if getattr(getattr(self, 'config', None), 'paused', False) is True:
+            return 'CLUSTER_PAUSED'
         if bool(getattr(self.config, 'ssh_disabled', False)):
             return 'SSH_DISABLED'
         if getattr(self.config, 'ssh_key', ''):
@@ -14200,6 +15709,8 @@ echo "AGENT_INSTALLED_OK"
                 if _blocked == 'SSH_DISABLED':
                     self.logger.info("SSH is switched off for this cluster - not connecting "
                                      "to its nodes")
+                elif _blocked == 'CLUSTER_PAUSED':
+                    self.logger.info("The cluster is paused - not connecting to its nodes")
                 else:
                     self.logger.info("No SSH credentials for this cluster (an API token is "
                                      "not one) - not connecting to its nodes")
@@ -14232,7 +15743,8 @@ echo "AGENT_INSTALLED_OK"
                 return None
             
             _ssh_track_connection('normal', +1)
-            
+            ssh = None
+
             try:
                 if attempt > 1:
                     self.logger.info(f"SSH retry {attempt}/{retries} to {host}...")
@@ -14332,7 +15844,18 @@ echo "AGENT_INSTALLED_OK"
                     _hk = isinstance(e, paramiko.ssh_exception.BadHostKeyException) or 'host key' in str(e).lower()
                     failure.update(kind='host_key' if _hk else 'error', detail=str(e)[:300] or type(e).__name__)
                 return None
-                
+
+            except BaseException:
+                # MK Nov 2026 - a gevent Timeout of the caller is no Exception and can end this
+                # in the middle of the login or right after it: nobody else holds the client,
+                # so it would stay logged in on the node behind the caller's back
+                if ssh is not None:
+                    try:
+                        ssh.close()
+                    except Exception:
+                        pass
+                raise
+
             finally:
                 # Always release semaphore after attempt (success or failure)
                 _ssh_track_connection('normal', -1)
@@ -14495,15 +16018,17 @@ echo "AGENT_INSTALLED_OK"
             
             task.add_output("SSH connection established / SSH Verbindung hergestellt")
             
-            # Check if we're root (common on Proxmox) - if so, no sudo needed
-            stdin, stdout, stderr = ssh.exec_command('id -u')
-            uid = _read_capped(stdout).strip()
+            # Check if we're root (common on Proxmox) - if so, no sudo needed. A banner of
+            # ~/.bashrc may come before the uid, and a stock node has no sudo to fall back on
+            # a ~/.bashrc that waits for input would hold the task forever
+            stdin, stdout, stderr = ssh.exec_command('id -u', timeout=15)
+            uid = login_uid(_read_capped(stdout))
             sudo_prefix = '' if uid == '0' else 'sudo '
             
             if uid == '0':
                 task.add_output("Running as root - no sudo needed")
             else:
-                task.add_output(f"Running as uid {uid} - using sudo")
+                task.add_output(f"Running as uid {uid or 'unknown'} - using sudo")
             
             # Phase 1: apt update
             task.phase = 'apt_update'
@@ -14577,8 +16102,8 @@ echo "AGENT_INSTALLED_OK"
                 if ssh:
                     try:
                         # Check if root
-                        stdin, stdout, stderr = ssh.exec_command('id -u')
-                        uid = _read_capped(stdout).strip()
+                        stdin, stdout, stderr = ssh.exec_command('id -u', timeout=15)
+                        uid = login_uid(_read_capped(stdout))
                         is_root = (uid == '0')
 
                         # Check if related node requires a reboot
@@ -14604,37 +16129,22 @@ echo "AGENT_INSTALLED_OK"
                             else:
                                 self.logger.info(f"Node {node_name} does NOT require a restart (needrestart utility mode)")
 
-                        # Run reboot only if this got validated for the related node
+                        # MK Dec 2026 - a node of an OCFS2 domain reboots only when the domain can spare it
+                        # and it can come back (core/ocfs2_maint.py); a held reboot ends the task without one
                         if needrestart_validated:
+                            task.reboot_held = self._ocfs2_reboot_gate(node_name)
+                            if task.reboot_held:
+                                task.add_output(f"[HOLD] OCFS2: {task.reboot_held.get('message')}")
+                                task.phase = 'reboot_held'
+
+                        # Run reboot only if this got validated for the related node
+                        if needrestart_validated and not task.reboot_held:
                             self.logger.info(f"Sending reboot command to {node_name} (root={is_root})")
                             task.add_output(f"Running as {'root' if is_root else 'non-root user'}")
                             
-                            # Get transport and open channel with PTY for sudo support
-                            transport = ssh.get_transport()
-                            # past exec_command, so asked here (#625)
-                            ha_transport.guard_ssh(node_ip, 'shutdown', cluster_id=getattr(self, 'id', None))
-                            channel = transport.open_session()
-                            channel.get_pty()
-                            channel.settimeout(10)
-                            
-                            # Execute reboot command
-                            if is_root:
-                                channel.exec_command('shutdown -r now')
-                            else:
-                                channel.exec_command('sudo shutdown -r now')
-                            
-                            # Wait briefly for command to be sent
-                            time.sleep(3)
-                            
-                            # Try to read any output (will fail when connection drops, that's ok)
-                            try:
-                                output = channel.recv(1024).decode()
-                                if output:
-                                    task.add_output(f"Reboot output: {output.strip()}")
-                            except:
-                                pass
-                            
-                            channel.close()
+                            output = self._send_reboot(ssh, node_ip, is_root)
+                            if output:
+                                task.add_output(f"Reboot output: {output}")
                             task.add_output("Reboot command sent / Reboot-Befehl gesendet")
                             task.reboot_issued = True   # #715 — let the RU loop skip the offline-wait
                             # A rolling update may elect not to reboot a fully patched node.
@@ -14709,15 +16219,17 @@ echo "AGENT_INSTALLED_OK"
 
             # Done!
             task.status = 'completed'
-            task.phase = 'done'
+            task.phase = 'reboot_held' if getattr(task, 'reboot_held', None) else 'done'
             task.completed_at = datetime.now()
             task.add_output(f"[OK] Update completed / abgeschlossen!")
             
-            # Auto-exit maintenance mode after successful update
-            if node_name in self.nodes_in_maintenance and (task.back_online or not task.reboot_issued):
+            # Auto-exit maintenance mode after successful update; a reboot an OCFS2 domain held keeps it
+            if node_name in self.nodes_in_maintenance and (task.back_online or not task.reboot_issued) \
+                    and not getattr(task, 'reboot_held', None):
                 task.add_output(f"Exiting maintenance mode / Beende Wartungsmodus...")
                 try:
-                    self.exit_maintenance_mode(node_name)
+                    if not self.exit_maintenance_mode(node_name, ocfs2='sync'):
+                        raise RuntimeError(self._maint_exit_held.get(node_name) or 'the exit did not go through')
                     task.add_output(f"[OK] Maintenance mode exited / Wartungsmodus beendet")
                 except Exception as e:
                     task.add_output(f"[WARN] Could not exit maintenance mode / Konnte Wartungsmodus nicht beenden: {e}")
@@ -14741,6 +16253,80 @@ echo "AGENT_INSTALLED_OK"
             # badge stuck until a service restart. Clear it server-side after a grace period.
             if task.status in ('completed', 'failed'):
                 self._schedule_update_clear(node_name, task)
+
+    def _send_reboot(self, ssh, node_ip, is_root, went=None):
+        """MK Dec 2026 - the reboot command of a node update, on a login that is open already.
+        What the node printed, '' for nothing; a connection that drops on the way raises, as a
+        reboot does. went: a list that gets an entry right before the command goes out, so a
+        caller can tell an error that sent nothing from one the reboot itself caused."""
+        # Get transport and open channel with PTY for sudo support
+        transport = ssh.get_transport()
+        # past exec_command, so asked here (#625)
+        ha_transport.guard_ssh(node_ip, 'shutdown', cluster_id=getattr(self, 'id', None))
+        channel = transport.open_session()
+        channel.get_pty()
+        channel.settimeout(10)
+        if went is not None:
+            went.append('exec')
+        channel.exec_command('shutdown -r now' if is_root else 'sudo shutdown -r now')
+        # Wait briefly for command to be sent
+        time.sleep(3)
+        output = ''
+        # Try to read any output (will fail when connection drops, that's ok)
+        try:
+            output = channel.recv(1024).decode()
+        except Exception:
+            pass
+        channel.close()
+        return output.strip()
+
+    def reboot_node_now(self, node_name):
+        """MK Dec 2026 - one node rebooted the way a node update reboots it, for a caller that
+        did its own checks first (core/ocfs2_kq.py). (sent, why): sent once the command went
+        out, also when the login dropped on the way; why says what kept it from going out. An
+        error before the command (no channel, no transport) sent nothing."""
+        node_ip = self._get_node_ip(node_name)
+        if not node_ip:
+            return False, f'the address of {node_name} is not known'
+        failure = {}
+        ssh = self._ssh_connect(node_ip, failure=failure)
+        if not ssh:
+            why = failure.get('detail') or failure.get('kind')
+            return False, 'no SSH connection to the node' + (f' ({why})' if why else '')
+        try:
+            stdin, stdout, stderr = ssh.exec_command('id -u', timeout=15)
+            is_root = login_uid(_read_capped(stdout)) == '0'
+            went = []
+            try:
+                self._send_reboot(ssh, node_ip, is_root, went=went)
+            except (ha.GuardRefused, LeaseRefused) as e:
+                return False, f'the reboot was not sent: {e}'
+            except Exception as e:
+                if not went:
+                    return False, f'the reboot was not sent ({type(e).__name__})'
+                self.logger.info(f"Reboot command sent to {node_name} (connection closed as expected): {e}")
+            return True, ''
+        except Exception as e:
+            return False, f'the reboot could not be sent ({type(e).__name__})'
+        finally:
+            try:
+                ssh.close()
+            except Exception:
+                pass
+
+    def _ocfs2_reboot_gate(self, node_name):
+        """MK Dec 2026 - why the OCFS2 domain of node_name holds its reboot, None when it does not.
+        A rolling update passes what its admin accepted for this node."""
+        rolling = getattr(self, '_rolling_update', None) or {}
+        accepted = [a.split(':', 1)[1] for a in rolling.get('ocfs2_risk_accepted') or ()
+                    if isinstance(a, str) and a.startswith(f'{node_name}:')] if rolling.get('status') == 'running' else []
+        try:
+            from pegaprox.core import ocfs2_maint
+            return ocfs2_maint.reboot_refusal(self, node_name, accepted)
+        except Exception as e:
+            self.logger.error(f"[OCFS2] reboot check of {node_name} broke off: {e}")
+            return {'ok': False, 'code': 'ocfs2_unreadable', 'node': node_name,
+                    'message': f'The OCFS2 reboot check of {node_name} broke off ({type(e).__name__})'}
 
     def _schedule_update_clear(self, node_name: str, task) -> None:
         # mirror the UI banner timing (#183): 30s after success, 2min after a failure so the
@@ -14815,6 +16401,12 @@ echo "AGENT_INSTALLED_OK"
                 if self.config.user.lower().startswith('root@'):
                     data['skiplock'] = 1
 
+            # MK Dec 2026 - a shutdown of the guest that still runs holds its lock, so the stop
+            # waited for it and failed. overrule-shutdown aborts that shutdown first and does
+            # nothing when none runs: a stop stays a stop (where it is sent, see below)
+            if action == 'stop' and self._stop_overrules_shutdown(node, vmid):
+                data['overrule-shutdown'] = 1
+
             self.logger.info(f"VM Action: {action} on {vm_type}/{vmid}@{node}" + (" FORCE" if force else ""))
             resp = self._api_post(url, data=data if data else None)
 
@@ -14836,6 +16428,16 @@ echo "AGENT_INSTALLED_OK"
                 data.pop('skiplock', None)
                 resp = self._api_post(url, data=data if data else None)
 
+            # the guest list or the version read was older than the guest: PVE refuses the
+            # parameter for an HA resource and a node before 8.2 knows none, both with a 400
+            # that names it. The stop goes again as it went before
+            if (resp.status_code == 400 and 'overrule-shutdown' in data
+                    and 'overrule-shutdown' in (resp.text or '')):
+                self.logger.warning(f"[VM] PVE refused overrule-shutdown for {vm_type}/{vmid}@{node}, "
+                                    f"stopping without it")
+                data.pop('overrule-shutdown', None)
+                resp = self._api_post(url, data=data if data else None)
+
             if resp.status_code == 200:
                 # #237: clear no-agent cache on start/reboot so agent gets re-checked
                 if action in ('start', 'reboot', 'reset'):
@@ -14850,6 +16452,38 @@ echo "AGENT_INSTALLED_OK"
             self.logger.error(f"[ERROR] vm_action: {e}")
             return {'success': False, 'error': str(e)}
     
+    # Proxmox VE 8.2 (qemu-server 8.1.2, pve-container 5.0.10) brought overrule-shutdown to the
+    # stop of a VM and of a container. A node is asked for its version once in a while, not
+    # per guest: a bulk stop of 300 guests reads each node once
+    OVERRULE_SHUTDOWN_PVE = (8, 2)
+    _STOP_VERSION_TTL = 300
+
+    def _stop_overrules_shutdown(self, node, vmid) -> bool:
+        """Whether a stop of `vmid` on `node` goes with overrule-shutdown=1: the guest list
+        shows it without an HA state and pve-manager on `node` is 8.2 or newer. PVE refuses
+        the parameter for an HA resource, whose stop goes through ha-manager, and a node
+        before 8.2 has none. What cannot be read counts as neither: the stop goes as before."""
+        try:
+            rows = self.get_vm_resources(max_age=30)
+        except Exception:
+            return False
+        # a list that was not read is empty, and has no such guest
+        row = next((r for r in rows or () if isinstance(r, dict) and str(r.get('vmid')) == str(vmid)), None)
+        if row is None or row.get('hastate'):
+            return False
+        seen = getattr(self, '_stop_versions', None)
+        if not isinstance(seen, dict):
+            seen = self._stop_versions = {}
+        now = time.monotonic()
+        held = seen.get(node)
+        if held and now - held[0] < self._STOP_VERSION_TTL:
+            ver = held[1]
+        else:
+            ver = self.get_node_pve_version(node)
+            if isinstance(ver, tuple):
+                seen[node] = (now, ver)
+        return isinstance(ver, tuple) and ver[:2] >= self.OVERRULE_SHUTDOWN_PVE
+
     def node_guests_action(self, node: str, action: str, vmids: List[int], target: str = None,
                            maxworkers: int = 1, with_local_disks: bool = False) -> Dict[str, Any]:
         """startall / stopall / migrateall of one node, for the guests listed only.
@@ -14901,6 +16535,13 @@ echo "AGENT_INSTALLED_OK"
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/qemu/{vmid}/clone"
             else:
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/lxc/{vmid}/clone"
+
+            # MK Dec 2026 - a copy onto an OCFS2 datastore at its fill limit, or one it would take past it
+            from pegaprox.core import ocfs2_fill
+            full_copy = full or vm_type != 'qemu'
+            fill = ocfs2_fill.clone_refusal(self, self.id, node, vmid, vm_type, full_copy, target_storage, snapname)
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             
             data = {'newid': newid}
 
@@ -14927,6 +16568,26 @@ echo "AGENT_INSTALLED_OK"
                 data['target'] = target_node
             if target_storage:
                 data['storage'] = target_storage
+                # PVE keeps the source's format where the target takes it, raw from LVM or ZFS;
+                # on OCFS2 that would be a disk without snapshots
+                if full and vm_type == 'qemu':
+                    from pegaprox.background import ocfs2_aio
+                    if ocfs2_aio.on_ocfs2(self.id, target_storage):
+                        # a running VM's disks, shared ones too, are copied by a mirror that keeps
+                        # each drive's aio; a clone from a snapshot goes through qemu-img instead
+                        if not snapname:
+                            refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, target_storage,
+                                                                  every=True)
+                            if refusal:
+                                return {'success': False, 'error': refusal}
+                        data['format'] = 'qcow2'
+            elif full and vm_type == 'qemu' and not snapname:
+                # with no target each disk is copied onto its own storage, one already on OCFS2
+                # by the same mirror
+                from pegaprox.background import ocfs2_aio
+                refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, None, every=True)
+                if refusal:
+                    return {'success': False, 'error': refusal}
             if description:
                 data['description'] = description
             # #709 — PVE only allows a FULL clone of a running container from a snapshot; the caller
@@ -14944,6 +16605,11 @@ echo "AGENT_INSTALLED_OK"
                 # MK Oct 2026 - newid is a new guest, the search index forgets an older one there
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, vm_type, newid)
+                # PVE copies the drive options, no aio among them: set once the clone is there.
+                # Also followed while the datastores cannot be read, the follow-up asks again
+                from pegaprox.background import ocfs2_aio
+                if vm_type == 'qemu' and ocfs2_aio.may_have_ocfs2(self.id):
+                    ocfs2_aio.follow(self.id, result.get('data'), newid, None, 'clone')
                 return {'success': True, 'data': result.get('data')}
             else:
                 error_msg = response.text
@@ -15009,6 +16675,30 @@ echo "AGENT_INSTALLED_OK"
                 if options.get('force'):
                     data['force'] = 1
             
+            # local disks go onto targetstorage with their drive options; on OCFS2 io_uring fails.
+            # targetstorage is one storage or src:dst pairs, each target counts
+            from pegaprox.background import ocfs2_aio
+            onto = [s for s in ocfs2_aio.storage_targets(options.get('targetstorage'))
+                    if ocfs2_aio.on_ocfs2(self.id, s)] if vm_type == 'qemu' else []
+            copied = None
+            if onto:
+                if online:
+                    for target in onto:
+                        # only the disks the map sends onto this target
+                        refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, target,
+                                                              targetstorage=options.get('targetstorage'))
+                        if refusal:
+                            return {'success': False, 'error': refusal}
+                copied = ocfs2_aio.drives_copied(self, node, vmid, options.get('targetstorage'), onto)
+                if copied is None:
+                    return {'success': False, 'error': f'The config of VM {vmid} could not be read; PegaProx '
+                                                       f'migrates no disk of it onto OCFS2 blind'}
+                from pegaprox.core import ocfs2_fill
+                fill = ocfs2_fill.migrate_refusal(self, self.id, node, vmid, vm_type, options.get('targetstorage'),
+                                                  copied)
+                if fill:
+                    return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
+
             self.logger.info(f"Migrating {vm_type}/{vmid} from {node} to {target_node}" + 
                            (f" (storage: {options.get('targetstorage')})" if options.get('targetstorage') else ""))
             response = self._api_post(url, data=data)
@@ -15016,6 +16706,8 @@ echo "AGENT_INSTALLED_OK"
             if response.status_code == 200:
                 task_data = response.json()
                 self.logger.info(f"[OK] Migration started for {vmid}, task: {task_data.get('data')}")
+                if copied:
+                    ocfs2_aio.follow(self.id, task_data.get('data'), vmid, copied, 'migration')
                 # MK May 2026 (#375) — drop the no-agent skip-flag on migration so
                 # the IP/disk refresh re-probes once the VM lands on the new node.
                 # Without this the agent shows up on the target but we keep
@@ -15607,10 +17299,17 @@ echo "AGENT_INSTALLED_OK"
                 self.logger.info(f"[TOKEN] cluster '{self.config.name}': deleted the API token "
                                  f"{name}, whose making got no answer")
             elif r is None or 'no such token' not in _pve_message(r.text).lower():
-                self.logger.warning(f"[TOKEN] Could not delete the API token {name} of "
-                                    f"{self._token_owner()}, whose making got no answer: "
-                                    f"{why or _pve_message(r.text)} - delete it on the cluster "
-                                    f"if it is there")
+                # MK Nov 2026 - kept for the next look: a login refused or held back, or no
+                # password to log in with, settled the name here and the token PVE may have
+                # made stayed with every right of the account. Said once per name
+                said = self.__dict__.setdefault('_token_drop_said', set())
+                if name not in said:
+                    said.add(name)
+                    self.logger.warning(f"[TOKEN] Could not delete the API token {name} of "
+                                        f"{self._token_owner()}, whose making got no answer: "
+                                        f"{why or _pve_message(r.text)} - PegaProx tries again at "
+                                        f"each look, or delete it on the cluster")
+                continue
             self._token_posted(name, True)
 
     def _renew_over_login(self, tid, policy, ahead):
@@ -16316,8 +18015,18 @@ echo "AGENT_INSTALLED_OK"
         
         return templates
     
-    def create_vm(self, node: str, vm_config: Dict) -> Dict[str, Any]:
-        
+    def _session_post(self, session):
+        """A POST through `session` that reads like _api_post, for a create on a root@pam login"""
+        def post(url, data=None):
+            response = session.post(url, data=data, timeout=self.api_timeout)
+            self._auto_capture_upid(response)
+            return response
+        return post
+
+    def create_vm(self, node: str, vm_config: Dict, session=None, dry_run=False) -> Dict[str, Any]:
+        """session: posts the create through it, a root@pam one for what only root@pam may set.
+        dry_run: every check, and the parameters that would go to PVE ('params') with the HA
+        plan ('ha'), without anything written on the node or in PVE"""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {'success': False, 'error': 'Could not connect to Proxmox'}
@@ -16332,282 +18041,81 @@ echo "AGENT_INSTALLED_OK"
                 if not next_id['success']:
                     return next_id
                 vmid = next_id['vmid']
+
+            try:
+                data = vm_create_params(vm_config, vmid)
+                create_storage_refused(self, node, data, 'qemu')
+                create_pool_refused(self, data)
+                qemu_options_refused(self, node, data)
+                ha_plan = ha_create_plan(self, node, 'qemu', vm_config, data)
+            except CreateRefused as e:
+                return {'success': False, **e.body()}
             
-            data = {
-                'vmid': vmid,
-                'name': vm_config.get('name', f'vm-{vmid}'),
-                'memory': vm_config.get('memory', 2048),
-                'cores': vm_config.get('cores', 2),
-                'sockets': vm_config.get('sockets', 1),
-            }
-            
-            # CPU
-            if vm_config.get('cpu'):
-                data['cpu'] = vm_config['cpu']
-            
-            # MK: CPU Affinity
-            if vm_config.get('cpu_affinity'):
-                data['affinity'] = vm_config['cpu_affinity']
-            
-            # MK: NUMA
-            if vm_config.get('numa'):
-                data['numa'] = '1'
-            
-            # MK: Advanced Memory - Ballooning
-            if vm_config.get('min_memory'):
-                data['balloon'] = vm_config['min_memory']
-            elif vm_config.get('ballooning') is False:
-                data['balloon'] = '0'  # Disable ballooning
-            
-            # MK: Memory Shares
-            if vm_config.get('shares'):
-                data['shares'] = vm_config['shares']
-            
-            # BIOS
-            if vm_config.get('bios'):
-                data['bios'] = vm_config['bios']
-            
-            # OS Type
-            if vm_config.get('ostype'):
-                data['ostype'] = vm_config['ostype']
-            
-            # Machine type - Proxmox expects format: type=<machine> or just pc/q35
-            if vm_config.get('machine'):
-                machine = vm_config['machine']
-                # Proxmox 8+ expects the machine type directly without 'type=' prefix
-                # Valid values: pc, q35, pc-i440fx-*, pc-q35-*, etc.
-                if machine in ['i440fx', 'pc']:
-                    data['machine'] = 'pc'
-                elif machine == 'q35':
-                    data['machine'] = 'q35'
-                else:
-                    data['machine'] = machine
-            
-            # Storage/Disk with enhanced options
-            storage = vm_config.get('storage', 'local-lvm')
-            disk_size = vm_config.get('disk_size', '32')
-            # Remove G suffix if present - Proxmox API expects just the number
-            disk_size = str(disk_size).replace('G', '').replace('g', '')
-            
-            disk_type = vm_config.get('disk_type', 'scsi')
-            disk_format = vm_config.get('disk_format', '')  # raw, qcow2, vmdk
-            scsi_hw = vm_config.get('scsihw', 'virtio-scsi-pci')
-            
-            # Build disk string - format depends on storage type
-            # For LVM/ZFS: storage:size (e.g., local-lvm:32)
-            # For directory: storage:size,format=X (e.g., local:32,format=qcow2)
-            disk_str = f"{storage}:{disk_size}"
-            
-            # Add disk options
-            disk_options = []
-            
-            # Add format if specified (needed for directory-based storage)
-            if disk_format:
-                disk_options.append(f"format={disk_format}")
-            
-            if vm_config.get('disk_cache'):
-                disk_options.append(f"cache={vm_config['disk_cache']}")
-            if vm_config.get('disk_discard'):
-                disk_options.append("discard=on")
-            if vm_config.get('disk_iothread') and disk_type == 'scsi':
-                disk_options.append("iothread=1")
-            # JB Nov 2026 - VirtIO Block has no ssd option, PVE refuses the whole create with it
-            if vm_config.get('disk_ssd') and disk_type in ('scsi', 'sata', 'ide'):
-                disk_options.append("ssd=1")
-            
-            if disk_options:
-                disk_str += "," + ",".join(disk_options)
-            
-            # Set disk based on type
-            if disk_type == 'scsi':
-                data['scsihw'] = scsi_hw
-                data['scsi0'] = disk_str
-            elif disk_type == 'virtio':
-                data['virtio0'] = disk_str
-            elif disk_type == 'ide':
-                data['ide0'] = disk_str
-            elif disk_type == 'sata':
-                data['sata0'] = disk_str
-            
-            # MK: Additional Disks
-            additional_disks = vm_config.get('additional_disks', [])
-            disk_counters = {'scsi': 1, 'virtio': 1, 'sata': 1}  # Start at 1, 0 is primary
-            for add_disk in additional_disks:
-                add_type = add_disk.get('type', 'scsi')
-                add_storage = add_disk.get('storage', storage)
-                add_size = str(add_disk.get('size', '32')).replace('G', '').replace('g', '')
-                add_disk_str = f"{add_storage}:{add_size}"
-                
-                # MK: Use per-disk options - each disk has its own format, cache, discard, iothread, ssd
-                add_opts = []
-                
-                # Format: per-disk only (no fallback to global)
-                add_format = add_disk.get('format', '')
-                if add_format:
-                    add_opts.append(f"format={add_format}")
-                
-                # Cache: per-disk only
-                add_cache = add_disk.get('cache', '')
-                if add_cache:
-                    add_opts.append(f"cache={add_cache}")
-                
-                # Discard: per-disk (defaults to true in UI)
-                if add_disk.get('discard', True):
-                    add_opts.append("discard=on")
-                
-                # IO Thread for SCSI: per-disk (defaults to true in UI)
-                if add_disk.get('iothread', True) and add_type == 'scsi':
-                    add_opts.append("iothread=1")
-                
-                # SSD emulation: per-disk, on the buses that have it
-                if add_disk.get('ssd', False) and add_type in ('scsi', 'sata', 'ide'):
-                    add_opts.append("ssd=1")
-                
-                if add_opts:
-                    add_disk_str += "," + ",".join(add_opts)
-                
-                disk_idx = disk_counters.get(add_type, 1)
-                data[f"{add_type}{disk_idx}"] = add_disk_str
-                disk_counters[add_type] = disk_idx + 1
-                
-                # MK: If this disk uses a different SCSI controller, note it (Proxmox only allows one scsihw though)
-                # The per-disk scsihw is mostly for UI consistency; Proxmox uses one controller for all SCSI disks
-            
-            # EFI disk for UEFI
-            if vm_config.get('bios') == 'ovmf':
-                # MK Jul 2026 (#607) — an empty efi_storage (e.g. a quick template
-                # that sets bios=ovmf but leaves the EFI-storage field untouched)
-                # must fall back to the VM's main storage. `.get(k, default)` keeps
-                # an empty string, which produced `efidisk0=:1` → PVE "unable to
-                # parse volume ID ':1'". `or storage` handles both missing + empty.
-                efi_storage = vm_config.get('efi_storage') or storage
-                efi_type = "4m"
-                _efi = f"{efi_storage}:1,efitype={efi_type}"
-                if vm_config.get('efi_pre_enroll'):
-                    _efi += ",pre-enrolled-keys=1"
-                # #678 — expose the disk format (raw/qcow2) like Proxmox does; omitting it keeps the
-                # storage's implicit default (previous behaviour). The UI only offers formats the
-                # target storage actually supports.
-                efi_fmt = vm_config.get('efi_format')
-                if efi_fmt:
-                    _efi += f",format={efi_fmt}"
-                data['efidisk0'] = _efi
-                # UEFI requires q35 machine type
-                if not vm_config.get('machine') or vm_config.get('machine') in ['i440fx', 'pc']:
-                    data['machine'] = 'q35'
-            
-            # TPM
-            if vm_config.get('tpm_storage'):
-                tpm_version = vm_config.get('tpm_version', 'v2.0')
-                _tpm = f"{vm_config['tpm_storage']}:1,version={tpm_version}"
-                tpm_fmt = vm_config.get('tpm_format')   # #678 — same optional format= as efidisk0
-                if tpm_fmt:
-                    _tpm += f",format={tpm_fmt}"
-                data['tpmstate0'] = _tpm
-            
-            # Network
-            net_model = vm_config.get('net_model', 'virtio')
-            net_bridge = vm_config.get('net_bridge', 'vmbr0')
-            net_str = f"{net_model},bridge={net_bridge}"
-            if vm_config.get('net_firewall'):
-                net_str += ",firewall=1"
-            if vm_config.get('net_tag'):
-                net_str += f",tag={vm_config['net_tag']}"
-            # MK: MAC Address
-            if vm_config.get('net_macaddr'):
-                net_str += f",macaddr={vm_config['net_macaddr']}"
-            # MK: MTU
-            if vm_config.get('net_mtu'):
-                net_str += f",mtu={vm_config['net_mtu']}"
-            # MK: Rate Limit (MB/s -> Proxmox uses MB/s directly)
-            if vm_config.get('net_rate'):
-                net_str += f",rate={vm_config['net_rate']}"
-            # MK: Disconnect (link_down)
-            if vm_config.get('net_disconnect'):
-                net_str += ",link_down=1"
-            data['net0'] = net_str
-            
-            # CD-ROM / ISO
-            boot_order = []
-            
-            # MK: Only add disk to boot order if it was actually created
-            if disk_type == 'scsi' and 'scsi0' in data:
-                boot_order.append('scsi0')
-            elif disk_type == 'virtio' and 'virtio0' in data:
-                boot_order.append('virtio0')
-            elif disk_type == 'ide' and 'ide0' in data:
-                boot_order.append('ide0')
-            elif disk_type == 'sata' and 'sata0' in data:
-                boot_order.append('sata0')
-            
-            if vm_config.get('iso'):
-                data['ide2'] = f"{vm_config['iso']},media=cdrom"
-                boot_order.append('ide2')
-            
-            # VirtIO drivers ISO for Windows (secondary CD-ROM)
-            if vm_config.get('virtio_iso'):
-                data['ide3'] = f"{vm_config['virtio_iso']},media=cdrom"
-            
-            boot_order.append('net0')
-            data['boot'] = 'order=' + ';'.join(boot_order)
-            
-            # VGA
-            if vm_config.get('vga'):
-                data['vga'] = vm_config['vga']
-            
-            # QEMU Agent
-            if vm_config.get('agent'):
-                data['agent'] = '1'
-            
-            # Start on boot
-            if vm_config.get('onboot'):
-                data['onboot'] = '1'
-            
-            # JB Nov 2026 - the checkbox was read and then dropped; PVE starts it at the end of the create task
-            if vm_config.get('start'):
-                data['start'] = '1'
-            
-            # MK: HA config (will be applied after VM creation)
-            ha_enabled = vm_config.get('ha_enabled', False)
-            ha_group = vm_config.get('ha_group', '')
-            
+            # MK Nov 2026 - on a dir storage on OCFS2 PVE would pick io_uring, which fails there
+            # with EIO once the qcow2 grows
+            from pegaprox.background import ocfs2_aio
+            # a VM whose SCSI disks land on an OCFS2 datastore gets VirtIO SCSI single with iothreads
+            # where the caller chose no controller
+            ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self, controller=not vm_config.get('scsihw'))
+            # MK Dec 2026 - no new disk on an OCFS2 datastore at its fill limit, an imported one at
+            # the size of its image
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.config_refusal(self, self.id, data, node)
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
+            if dry_run:
+                # MK Dec 2026 - a new qcow2 disk on an OCFS2 datastore with subclusters is made on
+                # the node at the create, and PVE gets that volume instead of the size shown here
+                from pegaprox.core import ocfs2_subclusters
+                try:
+                    subs = ocfs2_subclusters.candidates(self.id, data)
+                except Exception:
+                    subs = []
+                said = [f"{key} on {sid}: made on the node first with subclusters, Proxmox VE gets the volume "
+                        f"in place of the size and format shown" for key, sid, *_rest in subs]
+                return {'success': True, 'vmid': vmid, 'params': dict(data), 'ha': create_ha_answer(ha_plan),
+                        **({'warnings': said} if said else {})}
+
             self.logger.info(f"Creating VM {vmid} on {node} with config: {data}")
-            response = self._api_post(url, data=data)
+            # MK Dec 2026 - a new qcow2 disk on an OCFS2 datastore that asks for subclusters is made
+            # on the node first; anything that does not work out goes to PVE's own allocation
+            from pegaprox.core import ocfs2_subclusters
+            response, subdisks = ocfs2_subclusters.create(
+                self, self.id, node, vmid, url, data,
+                post=self._session_post(session) if session is not None else None)
+            sub = {'ocfs2_subclusters': subdisks} if subdisks else {}
             
             if response.status_code == 200:
                 task_data = response.json()
                 self.logger.info(f"[OK] VM {vmid} created, task: {task_data.get('data')}")
                 
-                # MK: Add to HA if enabled
-                if ha_enabled:
-                    try:
-                        ha_url = f"https://{self.host}:{self.api_port}/api2/json/cluster/ha/resources"
-                        ha_data = {'sid': f"vm:{vmid}"}
-                        if ha_group:
-                            ha_data['group'] = ha_group
-                        ha_response = self._api_post(ha_url, data=ha_data)
-                        if ha_response.status_code == 200:
-                            self.logger.info(f"[OK] VM {vmid} added to HA")
-                        else:
-                            self.logger.warning(f"[WARN] Failed to add VM {vmid} to HA: {ha_response.text}")
-                    except Exception as ha_err:
-                        self.logger.warning(f"[WARN] HA config failed: {ha_err}")
+                # MK: Add to HA if enabled, where the create itself did not take it
+                warn = (ha_add_new_guest(self, f'vm:{vmid}', ha_plan[1], data.get('start'))
+                        if ha_plan and ha_plan[0] == 'post' else None)
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'qemu', vmid)    # a guest that had the id before
-                return {'success': True, 'vmid': vmid, 'task': task_data.get('data')}
+                # MK Dec 2026 - with its disks on an OCFS2 datastore, the hookscript of the VM start
+                # guard once the create ended; only root sets one, the token cannot ask for it here
+                from pegaprox.background import ocfs2_aio
+                if ocfs2_aio.may_have_ocfs2(self.id):
+                    from pegaprox.core import ocfs2_vmguard
+                    ocfs2_vmguard.guard_after(self.id, task_data.get('data'), vmid, 'create', mgr=self)
+                return {'success': True, 'vmid': vmid, 'task': task_data.get('data'), **sub,
+                        **({'warnings': [warn]} if warn else {})}
             else:
                 error_msg = response.text
                 self.logger.error(f"[ERROR] VM creation failed: {error_msg}")
-                return {'success': False, 'error': error_msg}
+                return {'success': False, 'error': error_msg, **sub}
                 
         except Exception as e:
             self.logger.error(f"[ERROR] VM creation error: {e}")
             return {'success': False, 'error': str(e)}
     
     
-    def create_container(self, node: str, ct_config: Dict) -> Dict[str, Any]:
-        
+    def create_container(self, node: str, ct_config: Dict, session=None, dry_run=False) -> Dict[str, Any]:
+        """session: posts the create through it, a root@pam one for flags only root@pam may set.
+        dry_run: as create_vm's, the root password stays in 'params' for the caller to hide"""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {'success': False, 'error': 'Could not connect to Proxmox'}
@@ -16622,178 +18130,40 @@ echo "AGENT_INSTALLED_OK"
                 if not next_id['success']:
                     return next_id
                 vmid = next_id['vmid']
-            
-            # Template is required for CT creation
-            template = ct_config.get('template')
-            if not template:
-                return {'success': False, 'error': 'Template is required for container creation'}
 
-            # sent as given or not at all, see ct_root_credentials
-            password, ssh_keys, cred_err = ct_root_credentials(ct_config)
-            if cred_err:
-                return {'success': False, 'error': cred_err}
+            try:
+                data = ct_create_params(ct_config, vmid)
+                create_storage_refused(self, node, data, 'lxc')
+                create_pool_refused(self, data)
+                ct_mount_options_refused(self, node, data)
+                ha_plan = ha_create_plan(self, node, 'lxc', ct_config, data)
+            except CreateRefused as e:
+                return {'success': False, **e.body()}
+            
+            # MK Dec 2026 - rootfs and mount points are new disks: none on an OCFS2 datastore at its fill limit
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.config_refusal(self, self.id, data, node)
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
+            if dry_run:
+                return {'success': True, 'vmid': vmid, 'params': dict(data), 'ha': create_ha_answer(ha_plan)}
 
-            # Build data payload
-            # MK: defaults are conservative, users can change later
-            data = {
-                'vmid': vmid,
-                'hostname': ct_config.get('hostname', ct_config.get('name', f'ct-{vmid}')),
-                'ostemplate': template,
-                'memory': ct_config.get('memory', 512),  # MB
-                'swap': ct_config.get('swap', 512),
-                'cores': ct_config.get('cores', 1),
-            }
-            # only a password the caller chose, a key-only container gets none from us
-            if password:
-                data['password'] = password
-
-            # Root disk
-            storage = ct_config.get('storage', 'local-lvm')
-            disk_size = ct_config.get('disk_size', '8')  # GB
-            data['rootfs'] = f"{storage}:{disk_size}"
-            
-            # MK: Additional Mount Points
-            # NS May 2026 (PVE 9.2) — mountpoints gained idmap=<map> and
-            # keepattrs=1 sub-options. Both are optional in our request
-            # dict; we only emit them when the caller set them, so older
-            # clusters that don't know the keys aren't surprised.
-            pve_ver = self.get_pve_version_tuple()
-            mp_supports_92 = (pve_ver is None or pve_ver >= (9, 2))
-            additional_disks = ct_config.get('additional_disks', [])
-            for idx, mp in enumerate(additional_disks):
-                mp_storage = mp.get('storage', storage)
-                mp_size = str(mp.get('size', '8')).replace('G', '').replace('g', '')
-                mp_path = mp.get('path', f'/mnt/data{idx}')
-                # Format: storage:size,mp=/path[,idmap=...][,keepattrs=1]
-                parts = [f"{mp_storage}:{mp_size}", f"mp={mp_path}"]
-                if mp_supports_92:
-                    if mp.get('idmap'):
-                        parts.append(f"idmap={mp['idmap']}")
-                    if mp.get('keepattrs'):
-                        parts.append('keepattrs=1')
-                data[f'mp{idx}'] = ','.join(parts)
-            
-            # Network configuration
-            # NS: this networking stuff is confusing, proxmox docs are not great
-            net_bridge = ct_config.get('net_bridge', 'vmbr0')
-            net_str = f"name=eth0,bridge={net_bridge}"
-            
-            # IPv4 configuration
-            net_ip_type = ct_config.get('net_ip_type', 'dhcp')
-            if net_ip_type == 'dhcp':
-                net_str += ",ip=dhcp"
-            elif net_ip_type == 'static':
-                net_ip = ct_config.get('net_ip', '')
-                if net_ip:
-                    net_str += f",ip={net_ip}"
-                    if ct_config.get('net_gw'):
-                        net_str += f",gw={ct_config['net_gw']}"
-            # 'manual' = no ip config
-            
-            # IPv6 configuration
-            net_ip6_type = ct_config.get('net_ip6_type', 'dhcp')
-            if net_ip6_type == 'dhcp':
-                net_str += ",ip6=dhcp"
-            elif net_ip6_type == 'slaac':
-                net_str += ",ip6=auto"
-            elif net_ip6_type == 'static':
-                net_ip6 = ct_config.get('net_ip6', '')
-                if net_ip6:
-                    net_str += f",ip6={net_ip6}"
-                    if ct_config.get('net_gw6'):
-                        net_str += f",gw6={ct_config['net_gw6']}"
-            # 'manual' = no ip6 config
-            
-            # VLAN tag
-            if ct_config.get('net_tag'):
-                net_str += f",tag={ct_config['net_tag']}"
-            
-            # Firewall
-            if ct_config.get('net_firewall'):
-                net_str += ",firewall=1"
-            
-            # Disconnected
-            if ct_config.get('net_disconnected'):
-                net_str += ",link_down=1"
-            
-            # MK: MAC Address
-            if ct_config.get('net_macaddr'):
-                net_str += f",hwaddr={ct_config['net_macaddr']}"
-            
-            # MK: MTU
-            if ct_config.get('net_mtu'):
-                net_str += f",mtu={ct_config['net_mtu']}"
-            
-            # MK: Rate Limit (MB/s)
-            if ct_config.get('net_rate'):
-                net_str += f",rate={ct_config['net_rate']}"
-            
-            data['net0'] = net_str
-            
-            # DNS settings
-            if ct_config.get('dns_domain'):
-                data['searchdomain'] = ct_config['dns_domain']
-            if ct_config.get('dns_servers'):
-                data['nameserver'] = ct_config['dns_servers']
-            
-            # Unprivileged
-            if ct_config.get('unprivileged', True):
-                data['unprivileged'] = '1'
-            
-            # Start on boot
-            if ct_config.get('onboot'):
-                data['onboot'] = '1'
-            
-            # SSH public keys
-            if ssh_keys:
-                data['ssh-public-keys'] = ssh_keys
-            
-            # Features (nesting, keyctl, fuse, mount) — #278
-            features = []
-            if ct_config.get('nesting'):
-                features.append('nesting=1')
-            if ct_config.get('keyctl'):
-                features.append('keyctl=1')
-            if ct_config.get('fuse'):
-                features.append('fuse=1')
-            mount = ct_config.get('mount', '')
-            if mount:
-                features.append(f"mount={mount}")
-            if features:
-                data['features'] = ','.join(features)
-            
-            if ct_config.get('start'):
-                data['start'] = '1'
-            
-            # MK: HA config (will be applied after CT creation)
-            ha_enabled = ct_config.get('ha_enabled', False)
-            ha_group = ct_config.get('ha_group', '')
-            
             self.logger.info(f"Creating container {vmid} on {node}")
-            response = self._api_post(url, data=data)
+            post = self._session_post(session) if session is not None else self._api_post
+            response = post(url, data=data)
             
             if response.status_code == 200:
                 task_data = response.json()
                 self.logger.info(f"[OK] Container {vmid} created, task: {task_data.get('data')}")
                 
-                # MK: Add to HA if enabled
-                if ha_enabled:
-                    try:
-                        ha_url = f"https://{self.host}:{self.api_port}/api2/json/cluster/ha/resources"
-                        ha_data = {'sid': f"ct:{vmid}"}
-                        if ha_group:
-                            ha_data['group'] = ha_group
-                        ha_response = self._api_post(ha_url, data=ha_data)
-                        if ha_response.status_code == 200:
-                            self.logger.info(f"[OK] Container {vmid} added to HA")
-                        else:
-                            self.logger.warning(f"[WARN] Failed to add CT {vmid} to HA: {ha_response.text}")
-                    except Exception as ha_err:
-                        self.logger.warning(f"[WARN] HA config failed: {ha_err}")
+                # MK: Add to HA if enabled, where the create itself did not take it
+                warn = (ha_add_new_guest(self, f'ct:{vmid}', ha_plan[1], data.get('start'))
+                        if ha_plan and ha_plan[0] == 'post' else None)
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'lxc', vmid)    # a guest that had the id before
-                return {'success': True, 'vmid': vmid, 'task': task_data.get('data')}
+                return {'success': True, 'vmid': vmid, 'task': task_data.get('data'),
+                        **({'warnings': [warn]} if warn else {})}
             else:
                 error_msg = response.text
                 self.logger.error(f"[ERROR] Container creation failed: {error_msg}")
@@ -16977,6 +18347,13 @@ echo "AGENT_INSTALLED_OK"
                 data['description'] = description
             if vmstate and vm_type == 'qemu':
                 data['vmstate'] = 1  # include RAM
+
+            # MK Dec 2026 - a snapshot grows the files of every disk; none on an OCFS2 datastore
+            # at its fill limit. The config is read only while some datastore is at it
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.snapshot_refusal(self, self.id, node, vmid, vm_type, bool(vmstate))
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             
             # self.logger.info(f"creating snapshot {snapname}")  # DEBUG
             response = self._api_post(url, data=data)
@@ -17847,9 +19224,9 @@ echo "AGENT_INSTALLED_OK"
         """Mint a FRESH PVE session ticket (PVEAuthCookie) for the console WS proxy.
 
         NS 2026-06-05 (security audit C-1): the cluster-wide PVE ticket must NOT
-        transit the browser — it's effectively root on pve:8006. The standalone
-        WS subprocess fetches it server-side (via the internal cluster-creds /
-        ws-token-validate path) right before connecting to PVE's vncwebsocket.
+        transit the browser - it's effectively root on pve:8006. The terminal socket
+        (api/vms.py vm_terminal_websocket_proxy) mints it in this process right before
+        connecting to PVE's vncwebsocket.
         Returns the ticket string, or None when the cluster has no stored
         password (API-token clusters can't mint session tickets anyway, and
         termproxy needs a real session cookie). Kept off self._ticket on purpose
@@ -18768,18 +20145,36 @@ echo "AGENT_INSTALLED_OK"
                                 del config_updates['boot']
                                 self.logger.warning(f"No valid boot devices found, skipping boot order update")
             
+            from pegaprox.background import ocfs2_aio
+            if vm_type == 'qemu':
+                # a disk this adds (store:<GiB>, import-from); the drives it rewrites keep what the
+                # user sent, the aio fix looks at them once the change is in
+                ocfs2_aio.native_on_ocfs2(self.id, config_updates, mgr=self)
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.config_refusal(self, self.id, config_updates, node)
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
+
             # PVE gets a cloud-init or root password as sent, the log line its key only
             self.logger.info(f"Updating {vm_type}/{vmid} config: {redact_secrets(config_updates)}")
             
-            response = self._api_put(url, data=config_updates)
+            sub = {}
+            if vm_type == 'qemu':
+                from pegaprox.core import ocfs2_subclusters
+                response, subdisks = ocfs2_subclusters.put(self, self.id, node, vmid, url, config_updates)
+                sub = {'ocfs2_subclusters': subdisks} if subdisks else {}
+            else:
+                response = self._api_put(url, data=config_updates)
             
             if response.status_code == 200:
                 self.logger.info(f"[OK] Config updated for {vm_type}/{vmid}")
-                return {'success': True, 'message': 'Configuration updated'}
+                if vm_type == 'qemu':
+                    ocfs2_aio.touch(self.id, vmid)
+                return {'success': True, 'message': 'Configuration updated', **sub}
             else:
                 error_msg = response.text
                 self.logger.error(f"[ERROR] Config update failed: {error_msg}")
-                return {'success': False, 'error': error_msg}
+                return {'success': False, 'error': error_msg, **sub}
                 
         except Exception as e:
             self.logger.error(f"[ERROR] Update config error: {e}")
@@ -18888,22 +20283,38 @@ echo "AGENT_INSTALLED_OK"
         except Exception as e:
             return {'success': False, 'error': str(e)}
     
-    def get_storage_list(self, node: str) -> List[Dict]:
-        
+    def get_storage_list(self, node: str, content=None, formats=False, strict=False) -> List[Dict]:
+        """The storages of a node as PVE lists them for the connection.
+
+        MK Dec 2026 - formats: each with 'formats' ({supported, default}), what PVE's disk
+        dialogs offer per storage (format=1; an older PVE's 'format' pair is read into it).
+        content: only those a new volume of that content can go to: enabled, active, holding
+        it ('images' and 'rootdir' read as pve-storage's content_allows reads them).
+        strict: None rather than [] when the list cannot be read."""
+        unread = None if strict else []
         if not self.is_connected:
             if not self.connect_to_proxmox():
-                return []
+                return unread
         
         try:
             host = self.host
             url = f"https://{host}:{self.api_port}/api2/json/nodes/{node}/storage"
-            response = self._api_get(url)
+            response = self._api_get(url, params={'format': 1}) if formats else self._api_get(url)
             
-            if response.status_code == 200:
-                return response.json()['data']
-            return []
-        except:
-            return []
+            if response.status_code != 200:
+                return unread
+            rows = response.json()['data']
+        except Exception:
+            return unread
+        if not isinstance(rows, list):
+            return unread
+        rows = [r for r in rows if isinstance(r, dict)]
+        if formats:
+            for row in rows:
+                storage_formats(row)
+        if content:
+            rows = [r for r in rows if storage_usable(r) and storage_takes(r, content)]
+        return rows
     
     def get_network_list(self, node: str) -> List[Dict]:
         """Get available networks/bridges for a node, including SDN VNets
@@ -19597,6 +21008,19 @@ echo "AGENT_INSTALLED_OK"
             self.logger.error(f"Error getting pools: {e}")
             return []
     
+    def get_pools_strict(self):
+        """GET /pools as a list, None when it could not be read: a create must tell a cluster
+        without that pool from a list that did not come"""
+        try:
+            r = self._api_get(f"https://{self.host}:{self.api_port}/api2/json/pools")
+            if r.status_code != 200:
+                return None
+            data = r.json().get('data')
+            return data if isinstance(data, list) else None
+        except Exception as e:
+            self.logger.debug(f"Error reading pools: {e}")
+            return None
+
     def get_pool_members(self, pool_id: str) -> Dict:
         """Get pool details including members.
 
@@ -19856,6 +21280,10 @@ echo "AGENT_INSTALLED_OK"
                     disk_str += ",backup=0"
 
                 data = {disk_id: disk_str}
+                from pegaprox.background import ocfs2_aio
+                # on VirtIO SCSI single a SCSI disk on OCFS2 gets its iothread as a create gives it
+                ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self,
+                                          scsihw=(current.json().get('data') or {}).get('scsihw'))
                 
             else:  # LXC
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/lxc/{vmid}/config"
@@ -19883,15 +21311,28 @@ echo "AGENT_INSTALLED_OK"
                     mp_str += ",backup=0"
                 
                 data = {disk_id: mp_str}
+
+            # MK Dec 2026 - no new volume on an OCFS2 datastore at its fill limit
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.config_refusal(self, self.id, data, node)
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             
             # MK: Use PUT for config updates (not POST)
-            response = self._api_put(url, data=data)
+            sub = {}
+            if vm_type == 'qemu':
+                # MK Dec 2026 - on an OCFS2 datastore with subclusters the node makes the qcow2 first
+                from pegaprox.core import ocfs2_subclusters
+                response, subdisks = ocfs2_subclusters.put(self, self.id, node, vmid, url, data)
+                sub = {'ocfs2_subclusters': subdisks} if subdisks else {}
+            else:
+                response = self._api_put(url, data=data)
             
             if response.status_code == 200:
                 self.logger.info(f"[OK] Added disk {disk_id} to {vm_type}/{vmid}")
-                return {'success': True, 'message': f'Disk {disk_id} added'}
+                return {'success': True, 'message': f'Disk {disk_id} added', **sub}
             else:
-                return {'success': False, 'error': response.text}
+                return {'success': False, 'error': response.text, **sub}
                 
         except Exception as e:
             return {'success': False, 'error': str(e)}
@@ -20087,11 +21528,26 @@ echo "AGENT_INSTALLED_OK"
                 'delete': 1 if delete_original else 0
             }
 
+            from pegaprox.background import ocfs2_aio
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.drives_refusal(self, self.id, node, vmid, vm_type, {disk_id: target_storage})
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
+            onto_ocfs2 = vm_type == 'qemu' and ocfs2_aio.on_ocfs2(self.id, target_storage)
+            if onto_ocfs2:
+                refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, target_storage, [disk_id])
+                if refusal:
+                    return {'success': False, 'error': refusal}
+                # a raw disk from LVM or ZFS would stay raw there, and take no snapshot
+                data['format'] = 'qcow2'
+
             response = self._api_post(url, data=data)
 
             if response.status_code == 200:
                 task_id = response.json().get('data')
                 self.logger.info(f"[OK] Moving disk {disk_id} to {target_storage} (Task: {task_id})")
+                if onto_ocfs2:
+                    ocfs2_aio.follow(self.id, task_id, vmid, [disk_id], 'disk move')
                 return {'success': True, 'message': f'Disk move started', 'task': task_id}
             else:
                 return {'success': False, 'error': response.text}
@@ -20158,6 +21614,10 @@ echo "AGENT_INSTALLED_OK"
                     parts.append(f"queues={net_config['queues']}")
                 if net_config.get('mtu'):
                     parts.append(f"mtu={net_config['mtu']}")
+                # MK Dec 2026 - asked for down, it is added down: the route lets a NIC of the copy a
+                # site recovery failover left at the source through on this alone
+                if net_config.get('link_down'):
+                    parts.append("link_down=1")
                 
                 net_str = ','.join(parts)
                 
@@ -20461,8 +21921,9 @@ echo "AGENT_INSTALLED_OK"
         MK 2026-05-30 — output is sorted now: `host` first, then `max`, then
         alphabetical (case-insensitive). PVE returns the raw enum order which
         starts host/kvm64/kvm32/qemu64/… and feels arbitrary once vendor models
-        get mixed in. Keeping host pinned at the top because that's the default
-        we set on every new VM and operators expect to find it first.
+        get mixed in. Keeping host pinned at the top because operators expect to
+        find it first. It is no longer what a new VM gets: the create wizard starts
+        on x86-64-v2-AES since Dec 2026, as PVE's own wizard does.
         """
         live = self._fetch_pve_cpu_types()
         return self._sort_cpu_types(live if live else list(self._STATIC_CPU_TYPES))
@@ -21200,38 +22661,78 @@ echo "AGENT_INSTALLED_OK"
         except Exception as e:
             return {'success': False, 'error': str(e)}
     
-    def get_node_disks(self, node: str) -> List[Dict]:
-        """Get physical disks on node"""
+    # MK Dec 2026 (#1132) - an answer read in full, at most max_bytes; None past the cap or
+    # when it breaks off. For a caller that asks on its own, without a user waiting for it
+    def _json_within(self, response, max_bytes):
+        try:
+            chunks, size = [], 0
+            try:
+                for chunk in response.iter_content(65536):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        return None
+                    chunks.append(chunk)
+                return json.loads(b''.join(chunks).decode('utf-8'))
+            finally:
+                response.close()
+        except Exception as e:
+            self.logger.debug(f"Answer not read within {max_bytes} bytes: {e}")
+            return None
+
+    def get_node_disks(self, node: str, max_bytes: int = 0, quiet: bool = False,
+                       skipsmart: bool = False) -> List[Dict]:
+        """Get physical disks on node. With max_bytes (a read of the SMART history collector)
+        the answer is read streamed up to that many bytes and past the cap it is none; the
+        request goes out directly, so it is no sample of the cluster's API latency and says
+        nothing about the cluster being connected. A failed call is logged at debug level
+        when quiet is set. skipsmart asks Proxmox VE for the list without running smartctl on
+        every disk: health is UNKNOWN and wearout N/A then."""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return []
         
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/disks/list"
-            response = self._api_get(url)
+            asked = {'params': {'skipsmart': 1}} if skipsmart else {}
+            response = (self._create_session().get(url, timeout=self.api_timeout, stream=True, **asked)
+                        if max_bytes else self._api_get(url, **asked))
             
-            if response.status_code == 200:
+            if response.status_code != 200:
+                # MK Dec 2026 (#1132) - a streamed answer nobody reads holds its connection
+                if max_bytes:
+                    response.close()
+                return []
+            if not max_bytes:
                 return response.json().get('data', [])
-            return []
+            body = self._json_within(response, max_bytes)
+            data = body.get('data') if isinstance(body, dict) else None
+            return [disk for disk in data if isinstance(disk, dict)] if isinstance(data, list) else []
         except Exception as e:
-            self.logger.error(f"Error getting disks: {e}")
+            self.logger.log(logging.DEBUG if quiet else logging.ERROR, f"Error getting disks: {e}")
             return []
     
-    def get_node_disk_smart(self, node: str, disk: str) -> Dict[str, Any]:
-        """Get SMART data for a disk"""
+    def get_node_disk_smart(self, node: str, disk: str, max_bytes: int = 0, quiet: bool = False) -> Dict[str, Any]:
+        """Get SMART data for a disk. max_bytes and quiet as in get_node_disks."""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {}
         
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/disks/smart"
-            response = self._create_session().get(url, params={'disk': disk})
+            response = self._create_session().get(
+                url, params={'disk': disk}, **({'stream': True, 'timeout': self.api_timeout} if max_bytes else {}))
             
-            if response.status_code == 200:
+            if response.status_code != 200:
+                if max_bytes:
+                    response.close()
+                return {}
+            if not max_bytes:
                 return response.json().get('data', {})
-            return {}
+            body = self._json_within(response, max_bytes)
+            data = body.get('data') if isinstance(body, dict) else None
+            return data if isinstance(data, dict) else {}
         except Exception as e:
-            self.logger.error(f"Error getting SMART data: {e}")
+            self.logger.log(logging.DEBUG if quiet else logging.ERROR, f"Error getting SMART data: {e}")
             return {}
     
     def get_node_lvm(self, node: str) -> List[Dict]:
@@ -21703,7 +23204,7 @@ echo "AGENT_INSTALLED_OK"
             return {'error': f'no SSH-reachable IP for node {node}'}
 
         user = node_login(self.config)
-        output = self._ssh_read_output(ip, user, 'cat /proc/net/dev', timeout=10)
+        output = self._ssh_read_output(ip, user, NETSTATS_COMMAND, timeout=10)
         if not output:
             return {'error': 'SSH read failed (auth, timeout, or empty)'}
 
@@ -21711,13 +23212,32 @@ echo "AGENT_INSTALLED_OK"
         #   Inter-|   Receive                                                |  Transmit
         #    face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
         #     eth0:  1234  5  0  0  ...
+        # MK Dec 2026 (#1222) - after the counters the marker line, then one
+        # "<interface> <speed>" line per interface (NETSTATS_COMMAND). An answer
+        # without the marker is the counters alone: its rows have no speed.
         ifaces = []
+        speeds = {}
+        after_marker = False
         cols = ['rx_bytes', 'rx_packets', 'rx_errs', 'rx_drop', 'rx_fifo',
                 'rx_frame', 'rx_compressed', 'rx_multicast',
                 'tx_bytes', 'tx_packets', 'tx_errs', 'tx_drop', 'tx_fifo',
                 'tx_colls', 'tx_carrier', 'tx_compressed']
         for line in output.splitlines():
-            if ':' not in line or 'Inter-' in line or 'face' in line[:6]:
+            if line.strip() == LINK_MARKER:
+                after_marker = True
+                continue
+            if after_marker:
+                name, _, speed = line.strip().rpartition(' ')
+                try:
+                    value = int(speed)
+                except ValueError:
+                    continue
+                if value > 0:
+                    speeds[name] = value
+                continue
+            # MK Dec 2026 (#1222) - a row is a line with a colon, the name before it: the two lines
+            # of the head have none, whatever an interface is called
+            if ':' not in line:
                 continue
             name, _, rest = line.partition(':')
             parts = rest.split()
@@ -21730,6 +23250,8 @@ echo "AGENT_INSTALLED_OK"
                 except (TypeError, ValueError):
                     row[k] = 0
             ifaces.append(row)
+        for row in ifaces:
+            row['speed_mbps'] = speeds.get(row['iface'])
         return {'interfaces': ifaces, 'count': len(ifaces)}
 
     def get_node_lvmthin(self, node: str) -> List[Dict]:
@@ -22206,6 +23728,9 @@ echo "AGENT_INSTALLED_OK"
             already_migrated_vmids = []  # LW: Track migrated VMs to avoid picking same one
             
             for migration_round in range(max_migrations):
+                if self._stopping():
+                    self.logger.info("[BALANCE] Manager stopped, no further moves this cycle")
+                    break
                 # Re-fetch node status after each migration (scores changed!)
                 if migration_round > 0:
                     self.logger.info(f"--- Re-evaluating balance (round {migration_round + 1}/{max_migrations}) ---")
@@ -22237,7 +23762,7 @@ echo "AGENT_INSTALLED_OK"
                         self.logger.info(f"[{migration_round + 1}/{max_migrations}] Migrating {vm_name} (VMID {vmid}): {source_node} → {target_node}")
 
                     # an automatic leader that lost its lease starts no migration (#625)
-                    if not ha.confirm_step(f'balancing {vm_name} ({vmid})'):
+                    if self._stopping() or not ha.confirm_step(f'balancing {vm_name} ({vmid})'):
                         break
                     vm[BALANCE_WHY] = balance_reason(
                         'balance', source_node, target_node, node_status,
@@ -22262,7 +23787,8 @@ echo "AGENT_INSTALLED_OK"
             # NS: Apr 2026 - Predictive load balancing
             # Even if cluster looks balanced RIGHT NOW, check if any node is trending towards overload
             predictive_on = getattr(self.config, 'predictive_balancing', False)
-            if predictive_on and migrations_done == 0 and self.config.auto_migrate and not self.config.dry_run:
+            if predictive_on and migrations_done == 0 and self.config.auto_migrate and not self.config.dry_run \
+                    and not self._stopping():
                 try:
                     pred_threshold = getattr(self.config, 'predictive_threshold', PREDICTIVE_THRESHOLD_DEFAULT)
                     for nname, ndata in (node_status or {}).items():
@@ -22282,7 +23808,8 @@ echo "AGENT_INSTALLED_OK"
                             vm = self.find_migration_candidate(nname, tgt, exclude_vmids=already_migrated_vmids)
                             if vm:
                                 self.logger.info(f"[PREDICTIVE] Migrating {vm.get('name', '')} (VMID {vm.get('vmid')}): {nname} → {tgt}")
-                                if not ha.confirm_step(f"balancing {vm.get('vmid')} ahead of a trend"):
+                                if self._stopping() or not ha.confirm_step(
+                                        f"balancing {vm.get('vmid')} ahead of a trend"):
                                     break
                                 vm[BALANCE_WHY] = balance_reason(
                                     'predictive', nname, tgt, node_status, forecast=ps['score'],
@@ -22300,7 +23827,7 @@ echo "AGENT_INSTALLED_OK"
             # together until it has ended; the first cycle after it separates them
             if self.config.auto_migrate and not self.config.dry_run and self._anti_affinity_held():
                 self.logger.info("[AFFINITY] Enforcement waits until the rolling update has ended")
-            elif self.config.auto_migrate and not self.config.dry_run:
+            elif self.config.auto_migrate and not self.config.dry_run and not self._stopping():
                 try:
                     affinity_migrations = self._enforce_affinity_rules(node_status)
                     migrations_done += affinity_migrations
@@ -22312,8 +23839,9 @@ echo "AGENT_INSTALLED_OK"
             # guest already sitting off its pinned node was never brought back.
             # Audit that. Report-only unless proxlb_pins_auto_migrate is set.
             try:
-                pin_result = self.reconcile_proxlb_pins()
-                migrations_done += len(pin_result['migrated'])
+                if not self._stopping():
+                    pin_result = self.reconcile_proxlb_pins()
+                    migrations_done += len(pin_result['migrated'])
             except Exception as e:
                 self.logger.error(f"[PROXLB] pin reconciliation failed: {e}")
 
@@ -22414,6 +23942,9 @@ echo "AGENT_INSTALLED_OK"
         # sshd. One predicate now, used by both. MK Oct 2026 (#1136): per node, a node
         # with a password of its own has a credential on a token cluster too.
         _blocked = self.ssh_blocked_reason(node=node_name)
+        if _blocked == 'CLUSTER_PAUSED':
+            return ('CLUSTER_PAUSED', "the cluster is paused in PegaProx, which makes no calls "
+                                      "to it until it is resumed")
         if _blocked == 'SSH_DISABLED':
             return ('SSH_DISABLED',
                     "SSH to this cluster's nodes is switched off in its settings, and these "
@@ -22791,19 +24322,26 @@ chown root:root /etc/ssh/ssh_host_*_key.pub 2>/dev/null
 echo DONE""",
         },
         'ssh_crypto': {
-            'check': """{ /usr/sbin/sshd -T 2>/dev/null || sshd -T 2>/dev/null; } | awk '/^ciphers /{seen=1; if ($0 ~ /cbc|arcfour|3des/) bad=1} /^macs /{if ($0 ~ /md5|-96/) bad=1} /^gssapiauthentication yes/{bad=1} /^hostbasedauthentication yes/{bad=1} /^ignorerhosts no/{bad=1} /^permituserenvironment yes/{bad=1} END{print (seen && !bad) ? \"OK\" : \"FAIL\"}'""",
+            # MK Dec 2026 - shared with the XCP-ng control, see utils/pq_kex.py
+            'check': SSHD_CRYPTO_CHECK,
             'verbose_check': """grep -E '^(Ciphers|KexAlgorithms|MACs|GSSAPIAuthentication|HostbasedAuthentication|IgnoreRhosts|PermitUserEnvironment|Banner) ' /etc/ssh/sshd_config 2>/dev/null || echo '(no hardening directives found)'""",
             'apply': """cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.cis
-# remove existing crypto directives to avoid conflicts
-sed -i -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
-  -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
-  -e '/^IgnoreRhosts /d' -e '/^PermitUserEnvironment /d' \
-  -e '/^Banner /d' /etc/ssh/sshd_config
-cat >> /etc/ssh/sshd_config << 'SSHEOF'
-
+# the post-quantum hybrids this node's OpenSSH has go in front (ML-KEM since 9.9, sntrup761
+# since 8.5); a name sshd does not know would keep it from starting, so only those it lists
+PQ_KEX=''
+for k in mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do
+  ssh -Q kex 2>/dev/null | grep -qx "$k" && PQ_KEX="$PQ_KEX$k,"
+done
+# MK Dec 2026 - the block goes to the top, ahead of the Include of sshd_config.d: sshd keeps
+# the first value it reads, so a drop-in setting one of these won over the block appended at
+# the end (and a Match block at the end took the block in). The whole new file is made next
+# to the live one with its owner and mode, checked with sshd -t, and only then renamed over
+# it: a write cut short or a file sshd refuses never becomes the live one
+NEW=/etc/ssh/sshd_config.pegaprox-new
+rm -f -- "$NEW"
+if { cat << 'SSHEOF'
 # CIS SSH Cryptographic Hardening (5.1.4-5.1.22) - applied by PegaProx
 Ciphers aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
-KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512
 MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256
 GSSAPIAuthentication no
 HostbasedAuthentication no
@@ -22811,11 +24349,17 @@ IgnoreRhosts yes
 PermitUserEnvironment no
 Banner /etc/issue.net
 SSHEOF
-if sshd -t 2>/dev/null; then
+    printf 'KexAlgorithms %scurve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512\\n\\n' "$PQ_KEX"
+    # the rest of the file without the directives above
+    sed -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
+      -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
+      -e '/^IgnoreRhosts /d' -e '/^PermitUserEnvironment /d' \
+      -e '/^Banner /d' -e '/^# CIS SSH Cryptographic Hardening/d' /etc/ssh/sshd_config
+  } > "$NEW" && chown --reference=/etc/ssh/sshd_config -- "$NEW" && chmod --reference=/etc/ssh/sshd_config -- "$NEW" &&
+    sshd -t -f "$NEW" 2>/dev/null && mv -f -- "$NEW" /etc/ssh/sshd_config; then
   systemctl restart sshd
 else
-  cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config
-  systemctl restart sshd
+  rm -f -- "$NEW"
 fi
 echo DONE""",
             'backup_files': ['/etc/ssh/sshd_config'],
@@ -24099,11 +25643,11 @@ echo DONE""",
         Returns IPv4 addresses first, then IPv6."""
         return self._probe_qemu_agent(node, vmid)[0]
 
-    def _probe_qemu_agent(self, node: str, vmid: int) -> tuple:
+    def _probe_qemu_agent(self, node: str, vmid: int, unanswered=None) -> tuple:
         """(ips, agent) from one network-get-interfaces call: agent is True when the guest
         agent answered (a command error from inside the guest included), False when PVE says
         it is not running, not configured or timed out, None when this tells nothing (skipped,
-        or another error)."""
+        or another error). A call that got no answer at all is noted in `unanswered` (a list)."""
         if vmid in self._no_agent_vms:
             return [], None
         try:
@@ -24119,6 +25663,10 @@ echo DONE""",
             if resp.status_code != 200:
                 return [], None
             return self._agent_ips(resp.json().get('data', {}).get('result', [])), True
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if unanswered is not None:
+                unanswered.append(node)
+            return [], None
         except Exception:
             return [], None
 
@@ -24174,9 +25722,10 @@ echo DONE""",
         except Exception:
             return {}
 
-    def _fetch_lxc_ips(self, node: str, vmid: int) -> list:
+    def _fetch_lxc_ips(self, node: str, vmid: int, unanswered=None) -> list:
         """Fetch IP addresses for a running LXC container.
-        Proxmox returns either inet/inet6 strings or ip-addresses array depending on version."""
+        Proxmox returns either inet/inet6 strings or ip-addresses array depending on version.
+        A call that got no answer at all is noted in `unanswered` (a list)."""
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/lxc/{vmid}/interfaces"
             resp = self._create_session().get(url, timeout=8)
@@ -24212,8 +25761,20 @@ echo DONE""",
                         if ip not in ipv6s:
                             ipv6s.append(ip)
             return ipv4s + ipv6s
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if unanswered is not None:
+                unanswered.append(node)
+            return []
         except Exception:
             return []
+
+    # MK Dec 2026 - guest calls of one node that got no answer in a sweep before the rest of
+    # that node's guests are left out of it. A node that accepts the connection and lets its
+    # proxied agent calls hang cost two 8 s timeouts per guest, 100 guests 64 s of the
+    # 25-slot sweep pool all clusters share, and the 15 s of run_concurrent never cut it (the
+    # spawns wait for free slots before it starts). One guest whose agent hangs is one call,
+    # not the node; the node's breaker (_is_node_blocked) is asked as well.
+    SWEEP_NODE_UNANSWERED = 3
 
     def refresh_ip_cache(self) -> None:
         if not self.is_connected or not self.session:
@@ -24224,19 +25785,37 @@ echo DONE""",
             if not running:
                 return
 
+            unanswered = []     # one entry per guest call of this sweep that got no answer
+            gave_up = set()
+
             def fetch_one(r):
                 node = r.get('node', '')
                 vmid = r.get('vmid')
                 if not node or not vmid:
                     return None
+                # a guest left out keeps what the last sweep found
+                if node in gave_up or self._is_node_blocked(node)[0]:
+                    return None
+                # this guest's own calls without an answer: the shared list grows meanwhile by
+                # the other guests' calls, which say nothing about this one
+                mine = []
                 vm_type = r.get('type', 'qemu')
                 if vm_type == 'lxc':
-                    ips = self._fetch_lxc_ips(node, vmid)
-                    return (node, vmid, ips, None, None)
+                    ips = self._fetch_lxc_ips(node, vmid, unanswered=mine)
+                    result = (node, vmid, ips, None, None)
                 else:
-                    ips, agent = self._probe_qemu_agent(node, vmid)
-                    disk = self._fetch_qemu_disk_usage(node, vmid)
-                    return (node, vmid, ips, disk, agent)
+                    ips, agent = self._probe_qemu_agent(node, vmid, unanswered=mine)
+                    disk = self._fetch_qemu_disk_usage(node, vmid) if not mine else {}
+                    result = (node, vmid, ips, disk, agent)
+                if mine:
+                    unanswered.extend(mine)
+                    if unanswered.count(node) >= self.SWEEP_NODE_UNANSWERED and node not in gave_up:
+                        gave_up.add(node)
+                        self.logger.warning(f"[IP cache] node {node} did not answer "
+                                            f"{self.SWEEP_NODE_UNANSWERED} guest calls, its other "
+                                            f"guests are left out of this sweep")
+                    return None
+                return result
 
             tasks = [lambda r=r: fetch_one(r) for r in running]
             # own pool — this is the one sweep whose size follows the estate, not the nodes
@@ -24396,6 +25975,15 @@ echo DONE""",
         self._ip_refresh_thread = threading.Thread(target=self._ip_refresh_loop, daemon=True)
         self._ip_refresh_thread.start()
 
+    def _stopping(self) -> bool:
+        """stop() was called on this manager. MK Dec 2026 - the balancer asks before each move:
+        stop() only set the event and joined for 5 s, and a balance cycle under way (up to
+        three moves, a predictive one, the affinity pass, the pin reconcile, each waiting for
+        its PVE task) went on with its moves on a cluster that was reconfigured, with the new
+        manager's balancer beside it, or deleted."""
+        ev = getattr(self, 'stop_event', None)
+        return ev is not None and ev.is_set()
+
     def stop(self):
         """Stop the PegaProx daemon"""
         if not self.running:
@@ -24414,5 +26002,34 @@ echo DONE""",
         self.stop_event.set()
         if self.thread:
             self.thread.join(timeout=5)
+            if self.thread.is_alive():
+                # a PVE task the balancer started is still being waited for; it starts no
+                # further move (_stopping)
+                self.logger.info(f"[{self.config.name}] daemon still finishing its current step, "
+                                 f"it starts no further migration")
         self.running = False
         self.logger.info(f"Stopped PegaProx manager for {self.config.name}")
+
+    def hold(self):
+        """MK Dec 2026 - the manager of a paused cluster (config.paused). None of its threads
+        runs and it logs in no more (config.paused, which stays set on this object: a resume
+        builds a new manager from the stored row, as a start does). Unlike stop() nothing is
+        switched off: the HA settings, the self-fence agents on the nodes and the stored
+        config stay as they are, as on a stop of PegaProx."""
+        self.stop_event.set()
+        self.ha_heartbeat_stop.set()
+        # the HA loops of PegaProx itself (reach, claims) go by this one, not by the config
+        self.ha_enabled = False
+        self.running = False
+        self.is_connected = False
+        # its pooled connections to the cluster are closed, not left for the collector
+        held, self.session = getattr(self, 'session', None), None
+        if held is not None:
+            try:
+                held.close()
+            except Exception:
+                pass
+        self._ticket = None
+        self._csrf_token = None
+        self.connection_error = None
+        self.logger.info(f"Cluster {self.config.name} is paused - PegaProx makes no calls to it")

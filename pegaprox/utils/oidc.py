@@ -475,6 +475,7 @@ def oidc_id_token_verified(claims) -> bool:
 _ID_TOKEN_INVALID = 'Failed to validate identity token'
 _ID_TOKEN_EXPIRED = 'ID token has expired'
 _ID_TOKEN_NONCE = 'OIDC nonce mismatch - possible replay attack'
+_ID_TOKEN_NO_NONCE = 'The identity provider returned no nonce in the ID token'
 
 # every asymmetric algorithm PyJWT verifies. Keycloak, Authelia and Gitea let the admin
 # pick RS512 or ES384, Authentik signs with what its key gives. HS* (a shared secret) and
@@ -560,9 +561,20 @@ def _oidc_claims_refusal(claims, config: dict, expected_nonce, issuer, check_iss
         if not isinstance(iss, str) or _oidc_issuer_key(iss) != _oidc_issuer_key(expected):
             return _ID_TOKEN_INVALID, (f"its issuer {_sl(str(iss))[:200]!r} is not the "
                                        f"identity provider's {_sl(expected)[:200]!r}")
-    # only a nonce the token carries is compared, some Authentik setups send none
-    if expected_nonce and claims.get('nonce') and claims['nonce'] != expected_nonce:
-        return _ID_TOKEN_NONCE, 'its nonce is not the one this sign-in sent'
+    # MK Dec 2026 - a nonce this sign-in sent has to come back, and equal (OIDC Core
+    # 3.1.3.7). A token without one used to pass, for Authentik setups that leave it out,
+    # and that let a token issued to another sign-in of the same client through here.
+    if expected_nonce:
+        nonce = claims.get('nonce')
+        if nonce is None or nonce == '':
+            provider = config.get('provider') or 'entra'
+            where = config.get('authority') or config.get('tenant_id') or ''
+            return _ID_TOKEN_NO_NONCE, (
+                f"it carries no nonce, although this sign-in sent one. The identity provider "
+                f"({provider}{', ' + _sl(str(where))[:200] if where else ''}) has to return the "
+                f"nonce of the authorization request in the ID token")
+        if nonce != expected_nonce:
+            return _ID_TOKEN_NONCE, 'its nonce is not the one this sign-in sent'
     return None
 
 
@@ -1028,6 +1040,12 @@ def oidc_map_groups_to_role(config: dict, groups: list, id_token_claims: dict = 
             result['_authoritative'] = True
     
     # Build list of group identifiers (IDs for Entra, names for generic)
+    # MK Dec 2026 - a group from Graph ({'id', 'name'}) is matched by its object id and
+    # nothing else. The display name is no identifier: in plenty of Entra tenants any user
+    # may create a security group, and one named like a mapping got that mapping's role.
+    # group_names only keeps the display names to say so in the log. A group that comes
+    # as a plain string (a generic provider's groups claim) is known by that name alone,
+    # so it matches by it as before.
     group_ids = set()
     group_names = set()
     for g in groups:
@@ -1042,7 +1060,6 @@ def oidc_map_groups_to_role(config: dict, groups: list, id_token_claims: dict = 
                 group_names.add(gname)
         elif isinstance(g, str):
             group_ids.add(g.lower())
-            group_names.add(g.lower())
     
     # NS: Also check ID token 'groups' claim (Entra can embed group IDs in token)
     if id_token_claims:
@@ -1076,13 +1093,26 @@ def oidc_map_groups_to_role(config: dict, groups: list, id_token_claims: dict = 
     # otherwise a custom default_role silently swallows every mapping below.
     role_from_default = True
 
-    if admin_group and (admin_group in group_ids or admin_group in group_names):
+    # the mappings that met a group of this sign-in by its display name alone: they grant
+    # nothing, and the log says so once at the end
+    name_only = []
+
+    def _meets(group, label):
+        if not group:
+            return False
+        if group in group_ids:
+            return True
+        if group in group_names:
+            name_only.append(label)
+        return False
+
+    if _meets(admin_group, f"oidc_admin_group_id '{admin_group}'"):
         result['role'] = ROLE_ADMIN
         role_from_default = False
-    elif user_group and (user_group in group_ids or user_group in group_names):
+    elif _meets(user_group, f"oidc_user_group_id '{user_group}'"):
         result['role'] = ROLE_USER
         role_from_default = False
-    elif viewer_group and (viewer_group in group_ids or viewer_group in group_names):
+    elif _meets(viewer_group, f"oidc_viewer_group_id '{viewer_group}'"):
         result['role'] = ROLE_VIEWER
         role_from_default = False
 
@@ -1108,23 +1138,7 @@ def oidc_map_groups_to_role(config: dict, groups: list, id_token_claims: dict = 
 
     for mapping in config.get('group_mappings', []):
         map_group = (mapping.get('group_id') or mapping.get('group_dn') or '').strip().lower()
-        _by_id = bool(map_group) and map_group in group_ids
-        _by_name = bool(map_group) and map_group in group_names
-        if _by_name and not _by_id:
-            # MK Sep 2026 - a group's display name is not a stable identifier. In an Entra
-            # tenant where users may create security groups (the default in plenty of them),
-            # anyone can make a group called whatever a mapping names and inherit the role it
-            # grants. The id cannot be squatted that way. Removing name matching outright
-            # would break every install that configured mappings by name - the field is even
-            # called group_dn, so it was meant to be used that way - so for now say so, loudly
-            # and per match, and leave the decision about a migration to a release.
-            logging.warning(
-                "[OIDC] group mapping '%s' matched on display NAME, not on group id, and "
-                "granted role '%s'. Display names are not unique and are not stable - anyone "
-                "who can create a group in the directory can claim this mapping. Re-point it "
-                "at the group's object id.",
-                map_group, mapping.get('role') or '(no role)')
-        if _by_id or _by_name:
+        if _meets(map_group, f"group mapping '{map_group}' (role {mapping.get('role') or '(no role)'})"):
             if mapping.get('role') and mapping['role'] not in _role_prio:
                 matched_custom_roles.append(mapping['role'])
             # The configured default stands for "no group matched" (that is how the setting
@@ -1146,6 +1160,17 @@ def oidc_map_groups_to_role(config: dict, groups: list, id_token_claims: dict = 
                     'extra': mapping.get('permissions', [])  # MK: Must be 'extra' to match get_user_permissions()
                 }
             logging.info(f"[OIDC] Custom group mapping matched: {map_group} → role={mapping.get('role')}")
+
+    if name_only:
+        # MK Dec 2026 - such a match used to grant, with a warning. It grants nothing now: a
+        # mapping by display name is one anyone who may create a group can claim. An install
+        # that still has one hears so at every sign-in that meets it.
+        logging.warning(
+            "[OIDC] %s met a group of this sign-in by its display NAME only and granted "
+            "nothing. A display name is not unique - anyone who may create a group in the "
+            "directory can take it - so a group from Microsoft Graph is matched by its "
+            "object id alone. Name the group's object id in the mapping.",
+            ', '.join(name_only))
 
     if len(matched_custom_roles) > 1:
         logging.warning(
