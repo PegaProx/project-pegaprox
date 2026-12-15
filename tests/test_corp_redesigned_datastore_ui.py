@@ -32,6 +32,7 @@ LAYOUT = 'corporate-redesigned'
 _BUNDLE_FILE = os.environ.get('PEGAPROX_CR_BUNDLE')
 BUNDLE = open(_BUNDLE_FILE, encoding='utf-8').read() if _BUNDLE_FILE else None
 GIB = 1024 ** 3
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 MIB = 1024 ** 2
 CTIME = FIXED - 7200  # 2026-10-30 07:00 UTC
 
@@ -1123,7 +1124,8 @@ CLASSIC = {'corporate-dark': ('corporate', '', 'tab'), 'corporate-light': ('corp
            'corporate-light-sidebar': ('corporate', 'light', 'sidebar')}
 
 
-@pytest.mark.parametrize('run', list(CLASSIC))
+@pytest.mark.parametrize('run', [pytest.param(r, marks=pytest.mark.skip(reason=CLASSIC_GONE)) if CLASSIC[r][0] == 'corporate'
+                                 else r for r in CLASSIC])
 def test_runtime_the_classic_datastore_tab_is_the_pixels_of_the_base(browser, run):
     """The pixel guard has no datastore view; this is the same comparison for this one. The base
     bundle and the bundle under test, the same fake, viewport and clock, 0 differing pixels."""
@@ -1145,13 +1147,13 @@ def test_runtime_the_classic_datastore_tab_is_the_pixels_of_the_base(browser, ru
 
 
 def test_runtime_the_datastore_comparison_sees_a_one_rule_change(browser):
-    """Counterproof: one extra rule on the classic rows is seen, so a zero above means nothing
-    moved, not that the comparison is blind to this view."""
+    """Counterproof: one extra rule on the rows of the Modern tab is seen, so a zero above means
+    nothing moved, not that the comparison is blind to this view."""
     base = _base_bundle()
-    nudged = base.replace(b'</head>', b'<style>body[data-layout="corporate"] .font-medium { letter-spacing: 0.3px; }</style></head>', 1)
+    nudged = base.replace(b'</head>', b'<style>body[data-layout="modern"] .font-medium { letter-spacing: 0.3px; }</style></head>', 1)
     assert nudged != base
-    a = _shoot_classic(browser, base, 'corporate', '', 'tab')
-    b = _shoot_classic(browser, nudged, 'corporate', '', 'tab')
+    a = _shoot_classic(browser, base, 'modern', '', 'tab')
+    b = _shoot_classic(browser, nudged, 'modern', '', 'tab')
     found = diff_box(a, b)
     assert found is not None and found[1] > 50, found
 

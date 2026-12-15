@@ -37,6 +37,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAYOUT = 'corporate-redesigned'
 _BUNDLE_FILE = os.environ.get('PEGAPROX_CR_BUNDLE')
 BUNDLE = open(_BUNDLE_FILE, encoding='utf-8').read() if _BUNDLE_FILE else None
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 
 def _upid(node, n, kind, vmid, user='root@pam'):
@@ -1432,7 +1433,7 @@ DIALOG = '''() => { const t = Array.from(document.querySelectorAll('.fixed.inset
     return t ? t.outerHTML : null; }'''
 
 
-@pytest.mark.parametrize('layout', ['corporate', 'modern'])
+@pytest.mark.parametrize('layout', [pytest.param('corporate', marks=pytest.mark.skip(reason=CLASSIC_GONE)), 'modern'])
 def test_runtime_the_classic_detail_dialog_and_bar_are_the_markup_of_the_base(browser, layout):
     """The dialog became one render for both; without the preview's options it is the old markup."""
     from test_corp_redesigned_guard_ui import BASE_REV, _GuardServer, _corp_cluster, _modern_cluster

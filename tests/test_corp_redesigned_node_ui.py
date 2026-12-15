@@ -167,7 +167,9 @@ def _no_errors(app):
 
 
 def _open_node(page):
-    _corp_cluster(page)
+    # the node, not web01 as _corp_cluster waits for: with a long guest list the tree draws only the rows
+    # in view, and web01 sorts after those of the test with 245 guests
+    page.locator('.corp-tree-item', has_text='Testi').first.click()
     page.locator('.corp-tree-child', has_text='pve1').first.click()
 
 

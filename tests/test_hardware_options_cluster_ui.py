@@ -55,7 +55,9 @@ def _create_cpu_list(app, name):
 def test_runtime_the_create_dialog_offers_its_clusters_models(open_app):
     app = open_app(extra={('GET', '/api/clusters/c1/hardware-options'): (200, OPTIONS)})
     offered = _create_cpu_list(app, 'custom-fleet')
-    assert offered == LIVE, offered
+    # a new VM starts on x86-64-v2-AES as in Proxmox VE; a list without it (this one) gets it on top,
+    # so the select shows what goes out
+    assert offered == ['x86-64-v2-AES'] + LIVE, offered
     assert _asked(app) and all('/api/clusters/c1/hardware-options' in u for u in _asked(app)), _asked(app)
 
 

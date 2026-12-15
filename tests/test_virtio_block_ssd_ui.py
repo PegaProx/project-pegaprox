@@ -34,6 +34,10 @@ OPTIONS = {'cpu_types': ['host'], 'scsi_controllers': [], 'network_models': [], 
 STORAGE = [{'storage': 'local-lvm', 'type': 'lvmthin', 'content': 'images,rootdir', 'avail': 10 ** 11,
             'total': 2 * 10 ** 11, 'active': 1, 'enabled': 1}]
 SSD = 'SSD Emulation'
+# since 1.6 an account on classic Corporate opens Corporate Redesigned, and the redesign creates a VM in
+# a wizard of its own (web/src/cr_create.js), whose SSD rule is in test_corp_redesigned_create_wizard_vm_ui.py
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
+OWN_WIZARD = 'Corporate Redesigned creates a VM in a wizard of its own, tested in test_corp_redesigned_create_wizard_vm_ui.py'
 
 
 # -- source ------------------------------------------------------------------------------------
@@ -182,7 +186,8 @@ def _bus_select(card):
     return card.locator('select').filter(has=card.page.locator('option[value="virtio"]')).first
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'corporate-redesigned'])
+@pytest.mark.parametrize('layout', ['modern', pytest.param('corporate', marks=pytest.mark.skip(reason=CLASSIC_GONE)),
+                                    pytest.param('corporate-redesigned', marks=pytest.mark.skip(reason=OWN_WIZARD))])
 def test_runtime_the_create_wizard_offers_ssd_off_virtio_block_only(open_app, layout):
     app = open_app(layout)
     page = _open_create(app, layout)
