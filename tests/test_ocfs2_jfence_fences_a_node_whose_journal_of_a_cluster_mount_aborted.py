@@ -328,13 +328,19 @@ def test_the_unit_can_write_the_trigger_the_kernel_log_and_its_marker():
 
 def test_an_old_abort_waits_for_the_replay_to_reach_the_unmount_of_its_device(node):
     # MK Dec 2026 - the service starts again after the datastore was unmounted and mounted anew;
-    # reading the ring buffer takes longer than the 2 s an abort waits once the log is live.
-    # The node booted 120 s ago: every line stamped before that is the replay
+    # reading the ring buffer takes longer than the time an abort waits once the log is live.
+    # The node booted 120 s ago: every line stamped before that is the replay.
+    # The script runs with QUIET 3 s and HOLD 6 s here (0.5 and 2 shipped): the replay of 7 s
+    # in steps of 0.1 s is longer than HOLD, and no gap of a busy CI runner comes near QUIET.
+    with open(os.path.join(PKG, 'ocfs2-jfence')) as fh:
+        script = fh.read()
+    assert script.count('\nQUIET=0.5\n') == 1 and script.count('\nHOLD=2\n') == 1
+    slow = os.path.join(node.state, 'ocfs2-jfence-slow')
+    with open(slow, 'w') as fh:
+        fh.write(script.replace('\nQUIET=0.5\n', '\nQUIET=3\n').replace('\nHOLD=2\n', '\nHOLD=6\n'))
     major, minor = node.mm.split(':')
-    # 3 s of replay in steps of 0.1 s: longer than the 2 s an abort waits, and every gap far
-    # below the 0.5 s of quiet that ends the replay, also on a busy runner
-    fill = '\n'.join(f'sleep 0.1; echo "[{51 + k // 2:5d}.{(k % 2) * 500000:06d}] tg3 0000:01:00.0: link up"'
-                      for k in range(30))
+    fill = '\n'.join(f'sleep 0.1; echo "[{51 + k // 4:5d}.{(k % 4) * 250000:06d}] tg3 0000:01:00.0: link up"'
+                      for k in range(70))
     node.rec('dmesg', f'''\
         echo "[   50.000000] Aborting journal on device {node.dm}-553."
         {fill}
@@ -342,8 +348,9 @@ def test_an_old_abort_waits_for_the_replay_to_reach_the_unmount_of_its_device(no
         echo "[   71.000000] ocfs2: Mounting device ({major},{minor}) on (node 1, slot 0) with ordered data mode."
         sleep 1
     ''')
-    out = _run(node)
-    assert out.returncode == 0, out.stderr
+    out = subprocess.run([os.path.join(node.real, 'bash'), slow], capture_output=True, text=True, env=node.env(),
+                         timeout=90)
+    assert out.returncode == 0, (out.stdout, out.stderr)
     assert _fenced(node) == '' and not os.path.exists(node.path(MARKER)), out.stdout
 
 
