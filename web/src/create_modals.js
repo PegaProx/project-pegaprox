@@ -264,13 +264,19 @@
             // volumes, each row with the formats it takes. The whole list offered dir storages
             // without 'images', PBS and iSCSI for a container, and its first row as the default.
             // An iSCSI LUN is picked, not made (select_existing), so it is left out too.
+            // LW Dec 2026 - only the answer for the node picked last counts: one of a node left meanwhile
+            // put its storages (and its fallback for every disk, EFI and TPM) on the new node's form
+            const storageSeq = useRef(0);
             const fetchStorageList = async () => {
+                const my = ++storageSeq.current;
                 setStorageLoaded(false);
                 try {
                     const content = isXcpng ? '' : `?content=${isQemu ? 'images' : 'rootdir'}`;
                     const response = await authFetch(`${API_URL}/clusters/${clusterId}/nodes/${config.node}/storage${content}`);
+                    if (my !== storageSeq.current) return;
                     if(response && response.ok) {
                         const data = await response.json();
+                        if (my !== storageSeq.current) return;
                         const list = Array.isArray(data) ? data.filter(s => s && !(s.select_existing && !isXcpng)) : [];
                         setStorageList(list);
                         const names = new Set(list.map(s => s.storage));
@@ -296,7 +302,7 @@
                         setStorageList([]);
                     }
                 } catch (e) { console.error(e); }
-                setStorageLoaded(true);
+                if (my === storageSeq.current) setStorageLoaded(true);
             };
 
             // the "no ISO storage" hint asks for its own list, the one above holds disk storages only

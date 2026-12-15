@@ -359,6 +359,7 @@
                 setClusterStatus(null);
                 if (isCorpRedesigned) { setCrScRead(null); setCrDsRead(null); setCrEsxiErr({ hosts: '', vms: '' }); crDropAutoSync('crDsAutoSyncDropped'); }
                 setEsxiHosts([]);  // NS: reset ESXi hosts too
+                setEsxiRefused('');
                 setSelectedEsxi(null);
                 setEsxiVms([]);
 
@@ -1030,11 +1031,17 @@
             };
             
             // NS: ESXi Integration functions - Dec 2025
+            // LW Dec 2026 - the tab stays mounted across a cluster switch: an answer of the cluster before
+            // (its hosts, a linked site's refusal) is dropped
             const fetchEsxiHosts = async () => {
+                const cid = clusterId;
                 try {
-                    const r = await authFetch(`${API_URL}/clusters/${clusterId}/esxi-hosts`);
+                    const r = await authFetch(`${API_URL}/clusters/${cid}/esxi-hosts`);
+                    if (activeClusterIdRef.current !== cid) return;
                     if (r?.ok) {
-                        setEsxiHosts(await r.json());
+                        const hosts = await r.json();
+                        if (activeClusterIdRef.current !== cid) return;
+                        setEsxiHosts(hosts);
                         setEsxiRefused('');
                         if (isCorpRedesigned) setCrEsxiErr(x => ({ ...x, hosts: '' }));
                     } else if (isCorpRedesigned) {
@@ -1042,6 +1049,7 @@
                         setCrEsxiErr(x => ({ ...x, hosts: why }));
                     } else if (r) {
                         const body = await r.json().catch(() => null);
+                        if (activeClusterIdRef.current !== cid) return;
                         setEsxiRefused(body && body.code === 'FED_RELAY_RULE' ? String(body.error || '') : '');
                     }
                 } catch (e) {

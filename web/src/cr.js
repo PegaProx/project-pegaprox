@@ -885,12 +885,27 @@
                     ReactDOM.flushSync(() => setRange(r => [Math.max(0, n - Math.max(r[1] - r[0], 2 * SIDE_ROWS.over)), n]));
                 };
                 tail.addEventListener('tree-end', end);
+                // LW Dec 2026 - one row by its place in the list (detail), drawn before the caller focuses it:
+                // Up and Down of a row at the edge of what is drawn
+                const show = (ev) => {
+                    const i = Number(ev.detail);
+                    const { count: n, range: r } = now.current;
+                    if (!Number.isInteger(i) || i < 0 || i >= n || (i >= r[0] && i < Math.min(r[1], n))) return;
+                    pin.current = true;
+                    ReactDOM.flushSync(() => setRange(cur => {
+                        const span = Math.max(cur[1] - cur[0], 2 * SIDE_ROWS.over);
+                        const a = Math.max(0, Math.min(i - SIDE_ROWS.over, n - span));
+                        return [a, Math.min(n, a + span)];
+                    }));
+                };
+                tail.addEventListener('tree-show', show);
                 return () => {
                     scroller.removeEventListener('scroll', on);
                     if (scroller !== window) window.removeEventListener('scroll', on);
                     window.removeEventListener('resize', on);
                     if (grow) grow.disconnect();
                     tail.removeEventListener('tree-end', end);
+                    tail.removeEventListener('tree-show', show);
                 };
             }, []);
             // after every render: what moved above the list (a cluster opened, a filter typed)

@@ -3171,18 +3171,22 @@
             return out;
         }
 
+        // a log of an ended migration that stopped before its end is read again this often
+        const ESXI_LOG_RETRIES = 5;
         function EsxiMigrationLog({ mid, running, fallback, authFetch, t }) {
             const [blocks, setBlocks] = React.useState(null);
             const [total, setTotal] = React.useState(0);
             const [busy, setBusy] = React.useState(false);
             const [failed, setFailed] = React.useState(false);
             const [tried, setTried] = React.useState(false);
+            const [cut, setCut] = React.useState(false);
             const box = React.useRef(null);
             const stick = React.useRef(true);
             const runningRef = React.useRef(running);
             runningRef.current = running;
             React.useEffect(() => {
-                let live = true, timer = null, next = 0;
+                // last: the last page read, of any round. misses: failed reads in a row of a run that ended
+                let live = true, timer = null, next = 0, last = null, misses = 0;
                 const load = async () => {
                     let got = [], d = null, ok = false, rounds = 0;
                     do {
@@ -3191,18 +3195,30 @@
                         if (!live) return;
                         if (!d || !Array.isArray(d.lines)) { d = null; break; }
                         ok = true;
+                        last = d;
                         got = got.concat(d.lines);
                         next = d.next;
                         rounds++;
                     } while (d.next < d.total && rounds < 4);
                     if (ok) {
                         setBlocks(prev => got.length ? esxiLogAppend(prev || [], got) : (prev || []));
-                        if (d) setTotal(d.total);
+                        // LW Dec 2026 - the total of the last page read: a later page that failed takes none away
+                        setTotal(last.total);
                     }
                     setTried(true);
-                    // a failed read is tried again only while the run still goes on
+                    if (d) misses = 0;
+                    // a failed read is tried again while the run goes on, and after its end while lines
+                    // are known to be left (a few times, then the viewer says the log is cut short). A
+                    // server without the log route never gave a page: its fallback stays
+                    const left = !!last && last.next < last.total;
                     if (d ? (d.running || d.next < d.total) : runningRef.current) {
+                        setCut(false);
                         timer = setTimeout(load, d ? 3000 : 10000);
+                    } else if (!d && left && misses < ESXI_LOG_RETRIES) {
+                        misses++;
+                        timer = setTimeout(load, 5000);
+                    } else {
+                        setCut(!d && left);
                     }
                 };
                 load();
@@ -3235,6 +3251,7 @@
                 <div data-v2p-log>
                     <div className="px-3 py-2 border-b border-proxmox-border/50 flex items-center gap-3 text-xs text-gray-500">
                         <span>{blocks ? t('v2pLogLines').replace('{n}', total) : tried ? '' : t('v2pLogLoading')}</span>
+                        {cut && <span className="text-yellow-400" data-v2p-log-cut="">{t('v2pLogCut')}</span>}
                         {failed && <span className="text-red-400">{t('v2pLogDownloadFailed')}</span>}
                         <button onClick={download} disabled={busy} className="ml-auto flex items-center gap-1.5 px-2 py-1 rounded bg-proxmox-dark text-gray-300 hover:text-white disabled:opacity-50">
                             <Icons.Download /> {t('v2pLogDownload')}
@@ -12944,6 +12961,7 @@
         }
 
         // NS: Mar 2026 - Site Recovery tab component (#150)
+        const SR_CANCELLED = 'cancelled';
         function SiteRecoveryTab({ clusters, selectedCluster, authFetch, addToast, t, isCorporate, srProgress, user }) {
             // like can(): a standby reads the plans and changes none of them (#625)
             const { haReadOnly } = useAuth();
@@ -13128,11 +13146,13 @@
             };
             // LW Dec 2026 (#806) - a plan or guest that is failed over keeps its copy at the source from
             // running; removing it needs the plan's name typed, the server says which guests
+            // LW Dec 2026 - SR_CANCELLED: the prompt was closed. A null is a request that got no answer,
+            // which the caller reports as it reports any failure
             const srForced = async (r, url) => {
                 const e = r ? await r.clone().json().catch(() => ({})) : {};
                 if (!(r && r.status === 409 && e.code === 'SR_FAILED_OVER')) return r;
                 const name = prompt(`${e.error}\n\n${t('srDeleteFailedOver')}`);
-                if (!name) return null;
+                if (!name) return SR_CANCELLED;
                 return authFetch(`${url}${url.includes('?') ? '&' : '?'}force=1&confirm=${encodeURIComponent(name)}`, { method: 'DELETE' });
             };
             const handleDeletePlan = async (planId, force) => {
@@ -13140,7 +13160,7 @@
                 if (!confirm(msg)) return;
                 const url = force ? `${API_URL}/site-recovery/plans/${planId}?force=1` : `${API_URL}/site-recovery/plans/${planId}`;
                 const r = await srForced(await authFetch(url, { method: 'DELETE' }), `${API_URL}/site-recovery/plans/${planId}`);
-                if (r === null) return;
+                if (r === SR_CANCELLED) return;
                 if (r && r.ok) { addToast('Plan deleted'); setSelectedPlan(null); fetchPlans(); }
                 else { const e = r ? await r.json().catch(() => ({})) : {}; addToast(e.error || 'Delete failed', 'error'); }
             };
@@ -13394,7 +13414,7 @@
             const handleRemoveVm = async (vmId) => {
                 const url = `${API_URL}/site-recovery/plans/${planDetail.id}/vms/${vmId}`;
                 const r = await srForced(await authFetch(url, { method: 'DELETE' }), url);
-                if (r === null) return;
+                if (r === SR_CANCELLED) return;
                 if (r && r.ok) fetchPlanDetail(planDetail.id);
                 else { const e = r ? await r.json().catch(() => ({})) : {}; addToast(e.error || 'Remove failed', 'error'); }
             };
@@ -14091,6 +14111,9 @@
             const picked = (plan.vms || []).filter(v => vmids.includes(v.vmid));
             const stale = picked.filter(v => v.fence_state === 'fenced');
             const diverged = picked.filter(v => v.source_diverged);
+            // a yes is for the guests it was given on: another one diverging meanwhile asks again
+            const divergedKey = diverged.map(v => v.vmid).join(',');
+            useEffect(() => { setAckDiverged(false); }, [divergedKey]);
             const src = names(plan.source_cluster), tgt = names(plan.target_cluster);
             const ok = typed === plan.name && (!diverged.length || ackDiverged || action === 'authority');
             const go = () => {
@@ -14098,7 +14121,12 @@
                 if (action === 'discard') body.mode = mode;
                 if (action === 'failback' && offline) body.offline = true;
                 if (action === 'authority') body.side = side;
-                if (diverged.length && action !== 'authority') body.accept_diverged = true;
+                // LW Dec 2026 - with the guests the yes was given for: one that diverged after the dialog
+                // opened is not among them
+                if (diverged.length && action !== 'authority') {
+                    body.accept_diverged = true;
+                    body.accept_diverged_vmids = diverged.map(v => v.vmid);
+                }
                 onGo(body);
             };
             const title = action === 'failback' ? t('failback') : action === 'discard' ? t('srDiscardTitle') : t('srAuthorityTitle');
@@ -14163,27 +14191,30 @@
         // per cluster, kept for a while: nothing in it changes by the second) and from its tags
         const SR_ROLES_TTL = 20000;
         const srRolesRead = {};
+        // LW Dec 2026 - the roles go with the cluster they were read for: a view kept across a switch to
+        // another cluster shows none of the cluster before (a held copy there is no held copy here)
         function useSrRole(clusterId, vmid) {
             const { getAuthHeaders } = useAuth();
-            const [roles, setRoles] = useState(() => (srRolesRead[clusterId] || {}).data || null);
+            const [roles, setRoles] = useState(() => ({ cid: clusterId, data: (srRolesRead[clusterId] || {}).data || null }));
             useEffect(() => {
                 if (!clusterId) return undefined;
                 let gone = false;
                 const read = async () => {
                     const held = srRolesRead[clusterId];
-                    if (held && Date.now() - held.at < SR_ROLES_TTL) { if (!gone) setRoles(held.data); return; }
+                    if (held && Date.now() - held.at < SR_ROLES_TTL) { if (!gone) setRoles({ cid: clusterId, data: held.data }); return; }
                     try {
                         const r = await fetch(`${API_URL}/site-recovery/roles/${encodeURIComponent(clusterId)}`, { credentials: 'include', headers: getAuthHeaders() });
                         const data = r && r.ok ? await r.json() : {};
                         srRolesRead[clusterId] = { at: Date.now(), data };
-                        if (!gone) setRoles(data);
+                        if (!gone) setRoles({ cid: clusterId, data });
                     } catch (e) { /* none known: the server still refuses a start of a held copy */ }
                 };
                 read();
                 const iv = setInterval(read, SR_ROLES_TTL);
                 return () => { gone = true; clearInterval(iv); };
             }, [clusterId]);
-            return roles ? (roles[String(vmid)] || null) : null;
+            const data = roles && roles.cid === clusterId ? roles.data : null;
+            return data && Object.prototype.hasOwnProperty.call(data, String(vmid)) ? (data[String(vmid)] || null) : null;
         }
         function srGuestKind(vm, role) {
             if (role) return role.role;
@@ -16237,12 +16268,18 @@
             // answer is here, and for an entry that reaches beyond the guest, the account's own list
             const [guestPerms, setGuestPerms] = useState({});
             const guestPermsAt = useRef({});
+            // LW Dec 2026 - per cluster only the answer of the newest read counts: an older one that comes
+            // back last would put back what the newer one took away
+            const guestPermsSeq = useRef({});
             const loadGuestPerms = React.useCallback(async (cid, maxAge = 30000) => {
                 if (!cid || Date.now() - (guestPermsAt.current[cid] || 0) < maxAge) return;
                 guestPermsAt.current[cid] = Date.now();
+                const my = (guestPermsSeq.current[cid] || 0) + 1;
+                guestPermsSeq.current[cid] = my;
                 const res = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/guest-permissions`);
-                if (!res || !res.ok) return;
+                if (!res || !res.ok || guestPermsSeq.current[cid] !== my) return;
                 const body = await res.json().catch(() => null);
+                if (guestPermsSeq.current[cid] !== my) return;
                 if (body && Array.isArray(body.all) && body.guests && typeof body.guests === 'object') {
                     setGuestPerms(prev => ({ ...prev, [cid]: { all: body.all, guests: body.guests } }));
                 }
@@ -16294,7 +16331,14 @@
 
             // JB Nov 2026 - the EVPN and ESXi views call this with (title, detail, type): the detail ended up as
             // the type, so the reason a server gave was never shown and every toast came out in the info colour
+            // LW Dec 2026 - type may be { type, sticky }: a sticky toast stays until it is closed, for a
+            // warning that must not go by unread (a snapshot inside a qcow2 on OCFS2)
             const addToast = (message, type = 'success', typeAfterDetail) => {
+                let sticky = false;
+                if (type && typeof type === 'object') {
+                    sticky = type.sticky === true;
+                    type = type.type || 'warning';
+                }
                 if (typeAfterDetail) {
                     if (type) message = `${message}: ${type}`;
                     type = typeAfterDetail;
@@ -16303,7 +16347,8 @@
                 // the same message twice at once says nothing new (authFetch and its caller
                 // both report a standby refusal, #625). The newer one replaces the older and
                 // gets its own full lifetime, so a retry that fails the same way still shows.
-                setToasts(prev => [...prev.filter(x => x.message !== message || x.type !== type), { id, message, type }]);
+                setToasts(prev => [...prev.filter(x => x.message !== message || x.type !== type), { id, message, type, sticky }]);
+                if (sticky) return;
                 // auto remove after 5 seconds
                 setTimeout(() => {
                     setToasts(prev => prev.filter(t => t.id !== id));
@@ -16579,18 +16624,36 @@
                 if (sortedNodes.length === 0 && guests.total === 0) return null;
 
                 // LW: keyboard nav helper, all items in one flat list
-                const treeNavDown = (e) => {
+                // LW Dec 2026 - a long guest list draws only the rows near the view (SideRowWindow): the
+                // guest next in the list is drawn first when it is not, so Up and Down walk the whole list
+                // and not the part drawn (from the last node row down is the first guest, not the first drawn)
+                const treeNav = (e, step) => {
                     e.preventDefault();
-                    const all = Array.from(e.currentTarget.closest('.corp-inline-tree').querySelectorAll('[tabindex="0"]'));
+                    const box = e.currentTarget.closest('.corp-inline-tree');
+                    const all = Array.from(box.querySelectorAll('[tabindex="0"]'));
                     const idx = all.indexOf(e.currentTarget);
-                    if (idx >= 0 && idx < all.length - 1) all[idx + 1].focus();
+                    if (idx < 0) return;
+                    const near = all[idx + step];
+                    const posOf = (el) => (el && el.hasAttribute('data-tree-pos') ? Number(el.getAttribute('data-tree-pos')) : null);
+                    let want = null;
+                    if (windowed) {
+                        const pos = posOf(e.currentTarget);
+                        if (pos !== null) want = pos + step >= 0 && pos + step < filteredVms.length ? pos + step : null;
+                        else if (step > 0 && posOf(near) !== null) want = 0;
+                    }
+                    if (want !== null && posOf(near) !== want) {
+                        const row = () => box.querySelector(`:scope > [data-tree-pos="${want}"]`);
+                        if (!row()) {
+                            const rest = box.querySelectorAll(':scope > [data-tree-rest]');
+                            if (rest.length) rest[rest.length - 1].dispatchEvent(new CustomEvent('tree-show', { detail: want }));
+                        }
+                        const el = row();
+                        if (el) { el.focus(); return; }
+                    }
+                    if (near) near.focus();
                 };
-                const treeNavUp = (e) => {
-                    e.preventDefault();
-                    const all = Array.from(e.currentTarget.closest('.corp-inline-tree').querySelectorAll('[tabindex="0"]'));
-                    const idx = all.indexOf(e.currentTarget);
-                    if (idx > 0) all[idx - 1].focus();
-                };
+                const treeNavDown = (e) => treeNav(e, 1);
+                const treeNavUp = (e) => treeNav(e, -1);
 
                 const crTree = isCorpRedesigned;
                 // LW Dec 2026 - a long guest list draws the rows near the view (SideRowWindow, cr.js);
@@ -16609,7 +16672,7 @@
                             onClick={() => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }}
                             onContextMenu={(e) => { e.preventDefault(); setCtxMenu({type: 'vm', target: {...vm, _clusterId: clusterId}, position: {x: e.clientX, y: e.clientY}}); }}
                             role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isVmSelected : undefined}
-                            aria-setsize={setSize} aria-posinset={setSize ? lead + i + 1 : undefined}
+                            aria-setsize={setSize} aria-posinset={setSize ? lead + i + 1 : undefined} data-tree-pos={windowed ? i : undefined}
                             onKeyDown={(e) => {
                                 if (e.key === 'Enter') { e.preventDefault(); if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }
                                 else if (e.key === 'ArrowDown') treeNavDown(e);
@@ -20790,10 +20853,15 @@
 
             // List VMware Migrations
             const fetchVmwareMigrations = async () => {
+                // LW Dec 2026 - an answer for a limit that is no longer the one asked for (Show older came
+                // while a poll was out) says nothing over the longer list
+                const limit = vmwareHistoryLimit.current;
                 try {
-                    const resp = await authFetch(`${API_URL}/vmware/migrations?limit=${vmwareHistoryLimit.current}`);
+                    const resp = await authFetch(`${API_URL}/vmware/migrations?limit=${limit}`);
+                    if (limit !== vmwareHistoryLimit.current) return;
                     if (resp?.ok) {
                         const data = await resp.json();
+                        if (limit !== vmwareHistoryLimit.current) return;
                         setVmwareMigrations(Array.isArray(data) ? data : []);
                         setVmwareMigrationsMore(resp.headers.get('X-History-More') === '1');
                     }
@@ -22155,13 +22223,16 @@
             // what did not go with a create that did (an HA add PVE refused) comes as a warning of its own.
             // coded: a refusal with a code of its own (a full OCFS2 datastore) leads with its headline, as
             // the preview of the redesign's wizard has it; the classic wizard keeps the server's sentence
-            const handleCreateVm = async (vmType, node, config, { coded = false } = {}) => {
-                if (!selectedCluster) return { ok: false, error: t('connectionError') };
+            // LW Dec 2026 - clusterId: the cluster a wizard was opened and previewed on; the selection may
+            // have moved to another one since (the task center switches it)
+            const handleCreateVm = async (vmType, node, config, { coded = false, clusterId = null } = {}) => {
+                if (!selectedCluster && !clusterId) return { ok: false, error: t('connectionError') };
+                const cid = clusterId || selectedCluster.id;
                 
                 try {
                     const endpoint = vmType === 'qemu' ? 'qemu' : 'lxc';
                     const response = await authFetch(
-                        `${API_URL}/clusters/${selectedCluster.id}/nodes/${node}/${endpoint}`,
+                        `${API_URL}/clusters/${cid}/nodes/${node}/${endpoint}`,
                         {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
@@ -22175,7 +22246,7 @@
                         (Array.isArray(result.warnings) ? result.warnings : []).forEach(w => addToast(String(w), 'warning'));
                         setShowCreateVm(null);
                         setCreateVmNode(null);
-                        setTimeout(() => fetchClusterResources(selectedCluster.id), 2000);
+                        setTimeout(() => fetchClusterResources(cid), 2000);
                         return { ok: true };
                     } else if (response) {
                         const err = await response.json().catch(() => ({}));
@@ -22229,8 +22300,19 @@
                 let why = '';
                 while (Date.now() < until) {
                     await new Promise(ok => setTimeout(ok, FAST_CLONE_POLL_MS));
-                    const r = await authFetch(url);
-                    const job = r && r.ok ? await r.json().catch(() => null) : null;
+                    // the deadline holds over the read and its body: one read that stalls does not keep the
+                    // follower from telling that the end was not seen
+                    const left = until - Date.now();
+                    if (left <= 0) break;
+                    const ctrl = new AbortController();
+                    const timer = setTimeout(() => ctrl.abort(), left);
+                    let r = null, job = null;
+                    try {
+                        r = await authFetch(url, { signal: ctrl.signal });
+                        job = r && r.ok ? await r.json().catch(() => null) : null;
+                    } finally {
+                        clearTimeout(timer);
+                    }
                     if (job && typeof job === 'object' && typeof job.state === 'string') {
                         if (job.state === 'running') continue;
                         fetchClusterResources(cId);
@@ -22529,7 +22611,8 @@
                         addToast(`${t('snapshotCreated') || 'Snapshot created'}: '${snapname}'`);
                         // the answer warns of a snapshot that lands inside a qcow2 on OCFS2; it goes next to the success
                         const done = await res.json().catch(() => null);
-                        if (done && typeof done.warning === 'string' && done.warning) addToast(done.warning, 'warning');
+                        const warn = snapshotWarningText(done, t);
+                        if (warn) addToast(warn, { type: 'warning', sticky: true });
                         setDashSnapshotVm(null);
                     } else if (res) {
                         const err = await res.json();
@@ -22877,7 +22960,7 @@
                     React.createElement(BulkMigrateRuns, { key: 'bulk-runs', authFetch, openId: bulkRunOpen, onOpen: setBulkRunOpen,
                         tick: bulkRunsTick, canAct: !haReadOnly, onSettled: bulkRunSettled }),
                     toasts.map(toast =>
-                        React.createElement(Toast, { key: toast.id, message: toast.message, type: toast.type, onClose: () => removeToast(toast.id) })
+                        React.createElement(Toast, { key: toast.id, message: toast.message, type: toast.type, sticky: toast.sticky, onClose: () => removeToast(toast.id) })
                     )
                 ),
                 document.body
@@ -33541,12 +33624,13 @@
                         Proxmox VE cluster in its own wizard (cr_create.js); XCP-ng keeps this one */}
                     {showCreateVm && selectedCluster && (isCorpRedesigned && (selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (
                         <CrCreateGuest
+                            key={`${selectedCluster.id}|${showCreateVm}`}
                             vmType={showCreateVm}
                             clusterId={selectedCluster.id}
                             clusterName={selectedCluster.display_name || selectedCluster.name}
                             nodes={Object.keys(clusterMetrics)}
                             initialNode={createVmNode}
-                            onCreate={(type, node, body) => handleCreateVm(type, node, body, { coded: true })}
+                            onCreate={(type, node, body, cid) => handleCreateVm(type, node, body, { coded: true, clusterId: cid })}
                             onBlueprints={crTaskNav ? () => { setShowCreateVm(null); setCreateVmNode(null); crTaskNav.openBlueprints(selectedCluster.id); } : undefined}
                             onClose={() => { setShowCreateVm(null); setCreateVmNode(null); }}
                         />

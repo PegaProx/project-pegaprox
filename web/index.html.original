@@ -6605,7 +6605,9 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc { display: flex; flex-direction: column; gap: 10px; min-width: 0; container: cr-oc / inline-size; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc > .cr-nn-state { padding: 6px 4px; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc > .cr-nn-state .cr-btn { margin-left: 4px; }
-        @container cr-oc (max-width: 779px) { body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+        /* LW Dec 2026 - .cr-oc in front: a container query adds no specificity, and the default rule of the tiles
+           further down would win over an equal selector */
+        @container cr-oc (max-width: 779px) { body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc .cr-oc-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
         @container cr-oc (max-width: 899px) { body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc .cr-tabs .cr-ico { display: none; } }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-objhead-icon-ocfs2 { color: var(--cr-accent); background: var(--cr-accent-soft); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-upd-foot-slot { display: contents; }

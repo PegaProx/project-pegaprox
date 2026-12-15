@@ -764,7 +764,10 @@
         // The one-time token plus the finished prepare-iso command. Shared by the
         // editor's reveal box and the wizard's last page so both print the same thing.
         // CopyButton has the textarea fallback, so this also copies over plain http.
-        function AutoInstallTokenBox({ t, reveal, onCopied, onDismiss }) {
+        // LW Dec 2026 - isoNote: what the profile needs of the ISO (a bond or VLAN: 9.3-1). It stands where
+        // the hint for older ISO tools would: their fallback puts the token in access logs, and an older
+        // installer refuses such an answer file anyway
+        function AutoInstallTokenBox({ t, reveal, onCopied, onDismiss, isoNote }) {
             const cmd = autoInstallPrepareCmd(reveal.token, reveal.fp);
             const copyBtn = (value) => (
                 <span className="shrink-0 inline-flex" onClickCapture={() => onCopied && onCopied()}>
@@ -795,7 +798,9 @@
                             <pre className="flex-1 px-3 py-2 bg-black/40 rounded text-xs text-gray-200 overflow-x-auto whitespace-pre">{cmd}</pre>
                             {copyBtn(cmd)}
                         </div>
-                        <div className="text-[11px] text-gray-500 mt-1">{t('autoInstallOldIsoHint')}</div>
+                        {isoNote
+                            ? <div className="text-[11px] text-yellow-300 mt-1" data-ai-iso-note="">{isoNote}</div>
+                            : <div className="text-[11px] text-gray-500 mt-1">{t('autoInstallOldIsoHint')}</div>}
                     </div>
                 </div>
             );
@@ -2402,7 +2407,8 @@
                         <Icons.CheckCircle />
                         <span>{t('autoInstallCreated')}: <span className="text-white">{result.name}</span></span>
                     </div>
-                    <AutoInstallTokenBox t={t} reveal={result} onCopied={() => setCopied(true)} />
+                    <AutoInstallTokenBox t={t} reveal={result} onCopied={() => setCopied(true)}
+                        isoNote={bondVlan(draft) ? t('autoInstallBondVlanIso') : ''} />
                     <div>
                         <h4 className="text-sm font-medium text-white mb-2">{t('autoInstallNextSteps')}</h4>
                         <ol className="space-y-2 text-sm text-gray-300">
@@ -2882,27 +2888,42 @@
             const [loadError, setLoadError] = useState('');
             const [refused, setRefused] = useState('');
             const [saving, setSaving] = useState(false);
+            // LW Dec 2026 - the switches are edited only on a snapshot read after the last write: while a read
+            // is out (loading), and after a save until a read came back (stale), they are read-only. Only the
+            // newest read counts. keep: switches turned here and not saved (a refused save), laid over it
+            const [loading, setLoading] = useState(false);
+            const [stale, setStale] = useState(false);
+            const seq = useRef(0);
 
-            const load = useCallback(async () => {
+            const load = useCallback(async (keep) => {
+                const my = ++seq.current;
+                setLoading(true);
+                let got = null, why = '';
                 try {
                     const r = await fetch(`${API_URL}/settings/server`, { credentials: 'include', headers: getAuthHeaders() });
-                    if (!r.ok) { setLoadError(await PegaProxApiErrors.message(r, t('srvOcfs2LoadFailed'))); return; }
-                    const d = await r.json().catch(() => null);
-                    if (!d || typeof d !== 'object') { setLoadError(t('srvOcfs2LoadFailed')); return; }
-                    const got = ocfs2SwitchesRead(d);
-                    setRead(got);
-                    setDraft(got);
-                    setLoadError('');
+                    if (!r.ok) why = await PegaProxApiErrors.message(r, t('srvOcfs2LoadFailed'));
+                    else {
+                        const d = await r.json().catch(() => null);
+                        if (d && typeof d === 'object') got = ocfs2SwitchesRead(d);
+                        else why = t('srvOcfs2LoadFailed');
+                    }
                 } catch (_) {
-                    setLoadError(t('srvOcfs2LoadFailed'));
+                    why = t('srvOcfs2LoadFailed');
                 }
+                if (my !== seq.current) return;
+                setLoading(false);
+                if (!got) { setLoadError(why || t('srvOcfs2LoadFailed')); return; }
+                setRead(got);
+                setDraft(keep && typeof keep === 'object' ? { ...got, ...keep } : got);
+                setStale(false);
+                setLoadError('');
             }, [getAuthHeaders, t]);
-            useEffect(() => { load(); }, [load]);
+            useEffect(() => { load(null); }, [load]);
 
             const changes = ocfs2SwitchChanges(read, draft);
             const dirty = Object.keys(changes).length > 0;
             const save = async () => {
-                if (!dirty || saving || haStandby) return;
+                if (!dirty || saving || haStandby || loading || stale) return;
                 setSaving(true);
                 setRefused('');
                 try {
@@ -2913,15 +2934,22 @@
                     });
                     if (r.ok) {
                         addToast(t('srvOcfs2Saved'), 'success');
-                        await load();
-                    } else {
-                        setRefused(await PegaProxApiErrors.message(r, t('srvOcfs2SaveFailed')));
+                        setStale(true);
+                        setSaving(false);
+                        await load(null);
+                        return;
                     }
+                    setRefused(await PegaProxApiErrors.message(r, t('srvOcfs2SaveFailed')));
                 } catch (_) {
                     setRefused(t('srvOcfs2SaveFailed'));
                 }
+                // a refusal or no answer does not say the switches stayed: what holds is read again, the
+                // changes not taken stay in the draft for another Save
+                setStale(true);
                 setSaving(false);
+                await load(changes);
             };
+            const locked = haStandby || saving || loading || stale;
 
             const mainOn = !!(draft && draft.ocfs2_enabled);
             return (
@@ -2936,7 +2964,7 @@
                     {loadError && (
                         <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" data-ocfs2-switches-error="">
                             <span>{loadError}</span>
-                            <button onClick={load} className="shrink-0 text-xs text-gray-300 hover:text-white underline">{t('retry')}</button>
+                            <button onClick={() => load(ocfs2SwitchChanges(read, draft))} className="shrink-0 text-xs text-gray-300 hover:text-white underline" data-ocfs2-switches-retry="">{t('retry')}</button>
                         </div>
                     )}
                     {read && draft && OCFS2_SWITCH_ROWS.map((row, i) => {
@@ -2950,7 +2978,7 @@
                                     {sub && !mainOn && <p className="text-xs text-yellow-400 mt-1" data-ocfs2-switch-idle="">{t(row.idle || 'srvOcfs2NeedsMain')}</p>}
                                 </div>
                                 <label className="flex items-center gap-2 cursor-pointer shrink-0">
-                                    <input type="checkbox" checked={!!draft[row.key]} disabled={haStandby || saving}
+                                    <input type="checkbox" checked={!!draft[row.key]} disabled={locked}
                                         onChange={e => { const on = e.target.checked; setDraft(d => ({ ...d, [row.key]: on })); }}
                                         className="rounded border-proxmox-border bg-proxmox-darker" data-ocfs2-switch-input={row.key} />
                                     <span className="text-sm text-gray-300">{t('enabled')}</span>
@@ -2967,7 +2995,7 @@
                     {refused && <div className="px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" role="alert" data-ocfs2-switches-refused="">{refused}</div>}
                     {read && (haStandby ? <HaSettingsOnActive /> : (
                         <div className="pt-3 flex justify-end border-t border-proxmox-border">
-                            <button onClick={save} disabled={!dirty || saving} data-ocfs2-switches-save=""
+                            <button onClick={save} disabled={!dirty || locked} data-ocfs2-switches-save=""
                                 className="flex items-center gap-2 px-4 py-2 bg-proxmox-orange hover:bg-orange-600 rounded-lg text-sm font-medium transition-colors disabled:opacity-50">
                                 {saving ? <Icons.RotateCw /> : <Icons.Save />}
                                 {t('srvOcfs2Save')}
@@ -11890,8 +11918,11 @@
             // likewise a copy: an answer to a request sent before it was dismissed still lists it
             const copiesSeq = useRef(0);
             // LW Dec 2026 - the newest status shown: a poll that left before a save and comes
-            // back after the load the save made does not put the old state back
+            // back after the load the save made does not put the old state back.
+            // failedSeq: the newest failure shown. A failure moves only that one on, so a status
+            // that left earlier and comes later is still shown, under the newer failure
             const shownSeq = useRef(0);
+            const failedSeq = useRef(0);
             const load = async () => {
                 const seq = ++loadSeq.current;
                 try {
@@ -11900,8 +11931,8 @@
                         const error = await PegaProxApiErrors.message(r, t('pgHaLoadFailed'));
                         // in the same order as an answer: an older failure says nothing over a newer
                         // status, and the status shown stays while a newer refresh fails
-                        if (seq < shownSeq.current) return;
-                        shownSeq.current = seq;
+                        if (seq < shownSeq.current || seq < failedSeq.current) return;
+                        failedSeq.current = seq;
                         setLoadError(error);
                         return;
                     }
@@ -11915,14 +11946,15 @@
                         && c.expires_at * 1000 > Date.now() ? null : c);
                     if (seq <= copiesSeq.current) setStatus(s => ({ ...data, orphans: s?.orphans ?? data.orphans }));
                     else setStatus(data);
-                    setLoadError('');
+                    // a failure of a newer request stays said
+                    if (seq > failedSeq.current) setLoadError('');
                     // prefill once, never over something typed
                     setOwnUrl(v => v || data.suggested_url || '');
                     setJoinUrl(v => v || data.suggested_url || '');
                     setIntervalValue(v => v === '' ? String(data.interval || 30) : v);
                 } catch (e) {
-                    if (seq < shownSeq.current) return;
-                    shownSeq.current = seq;
+                    if (seq < shownSeq.current || seq < failedSeq.current) return;
+                    failedSeq.current = seq;
                     setLoadError(t('pgHaLoadFailed'));
                 }
             };
@@ -13339,6 +13371,19 @@
 
         // POST/PUT to /api/ha/*: the server's words and code on a refusal, and its body, which
         // carries the findings of a refused switch
+        // LW Dec 2026 - whether a status block (vip) holds what a save sent (payload): the same address,
+        // name, announce time and switch, and the same interface for every member the save named
+        function haVipTook(vip, payload) {
+            const c = vip && vip.config && typeof vip.config === 'object' ? vip.config : null;
+            if (!c || !payload) return false;
+            const low = (v) => String(v || '').toLowerCase();
+            if ((c.enabled !== false) !== (payload.enabled !== false)) return false;
+            if (low(c.v4) !== low(payload.v4) || low(c.v6) !== low(payload.v6) || low(c.hostname) !== low(payload.hostname)) return false;
+            if (Number(c.announce_s) !== Number(payload.announce_s)) return false;
+            const have = vip.interfaces && typeof vip.interfaces === 'object' ? vip.interfaces : {};
+            return Object.entries(payload.interfaces || {}).every(([id, iface]) => (have[id] || '') === (iface || ''));
+        }
+
         async function haGroupSend(getAuthHeaders, method, path, body, fallback) {
             let r;
             try {
@@ -14493,8 +14538,12 @@
                 setRefused(null);
                 const asked = draft.current;
                 const form0 = opened.current;
+                // LW Dec 2026 - accept_warnings: each warning ticked with the member it is about, as the admin
+                // read it; the code alone (accept) would also cover the same code about another member
+                const reviewed = (Array.isArray(findings) ? findings : [])
+                    .filter(f => f && f.level === 'warn' && ticked.includes(f.code)).map(f => ({ code: f.code, member: f.member || '' }));
                 const payload = dry ? { ...body(), dry_run: true }
-                    : { ...body(), accept: ticked, ...(seen.current ? { seen: seen.current } : {}), ...(sso ? {} : { user_password: password }) };
+                    : { ...body(), accept: ticked, accept_warnings: reviewed, ...(seen.current ? { seen: seen.current } : {}), ...(sso ? {} : { user_password: password }) };
                 let res;
                 try {
                     res = await haGroupSend(getAuthHeaders, 'PUT', 'vip', payload, t('pgHaActionFailed'));
@@ -14509,7 +14558,10 @@
                     // opened again meanwhile shows the fields of before, and keeps the snapshot of
                     // before with them, so its save is refused as stale instead of putting them back
                     const now = res.data.vip && typeof res.data.vip === 'object' ? res.data.vip : null;
-                    if (seen.current && now && form0 === opened.current) {
+                    // LW Dec 2026 - the answer is the live state, which may hold another admin's save made
+                    // right after this one: it becomes the baseline only where it is what this save sent.
+                    // Else the old baseline stays, and the draft's next save is refused as stale
+                    if (seen.current && now && form0 === opened.current && haVipTook(now, payload)) {
                         seen.current = { config: now.config && typeof now.config === 'object' ? now.config : null,
                             interfaces: { ...(now.interfaces && typeof now.interfaces === 'object' ? now.interfaces : {}) } };
                     }

@@ -3058,6 +3058,10 @@
 
             // LW Oct 2026 - one line per item a cancel could not undo
             const rollReportText = (item) => {
+                // LW Dec 2026 - pending: the node leaves maintenance through its OCFS2 rejoin job, nothing to do by hand
+                if (item.kind === 'maintenance' && item.pending && item.job) {
+                    return t('rollRunUndoneMaintRejoin').replace('{node}', item.node || '-').replace('{job}', String(item.job));
+                }
                 if (item.kind === 'maintenance') return t('rollRunUndoneMaint').replace('{node}', item.node || '-');
                 if (item.kind === 'ha_rules') return t('rollRunUndoneRules').replace('{rules}', (item.rules || []).join(', '));
                 if (item.kind === 'guests_stay') return t('rollRunUndoneGuests').replace('{count}', item.count || 0).replace('{node}', item.node || '-');

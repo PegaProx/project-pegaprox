@@ -84,21 +84,29 @@
         // LW Dec 2026 - what the account may do on this guest, as the per-VM check of its routes
         // decides it: an ACL row or a pool grant counts, a denial wins (GET .../guest-permissions).
         // null until it is read, and where it cannot be: the account's own list decides then
+        // LW Dec 2026 - a caller makes a new fetcher on every render: the latest is used, and the answer
+        // goes with the guest and the account it was read for, not with a render (a metrics update dropped
+        // it and asked again, the buttons of an ACL grant went away meanwhile)
         function useCrVmGuestPerms(authFetch, clusterId, vm) {
+            const { user } = useAuth();
             const [got, setGot] = useState(null);
+            const fetcher = useRef(authFetch);
+            fetcher.current = authFetch;
             const vmid = vm && vm.vmid != null ? String(vm.vmid) : '';
             const kind = vm && (vm.type === 'qemu' || vm.type === 'lxc') ? vm.type : '';
+            const who = user && user.username ? String(user.username) : '';
+            const has = !!authFetch;
             useEffect(() => {
                 let live = true;
                 setGot(null);
-                if (!authFetch || !clusterId || !vmid) return undefined;
+                if (!has || !clusterId || !vmid) return undefined;
                 const q = `vmid=${encodeURIComponent(vmid)}${kind ? `&type=${kind}` : ''}`;
-                Promise.resolve(authFetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/guest-permissions?${q}`))
+                Promise.resolve(fetcher.current(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/guest-permissions?${q}`))
                     .then(r => (r && r.ok ? r.json() : null))
                     .then(b => { if (live && b && Array.isArray(b.permissions)) setGot(b.permissions); })
                     .catch(() => {});
                 return () => { live = false; };
-            }, [authFetch, clusterId, vmid, kind]);
+            }, [has, clusterId, vmid, kind, who]);
             return got;
         }
 

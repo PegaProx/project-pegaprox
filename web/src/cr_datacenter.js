@@ -905,7 +905,8 @@
                                     <tr key={`${dev.name}-${i}`}>
                                         <td className="cr-mono">/dev/mapper/{dev.name}</td>
                                         <td className="cr-mono" title={dev.by_id || dev.wwid || undefined}>{dev.wwid || '-'}</td>
-                                        <td className="cr-right">{crDcNum(dev.size_gb) ? `${dev.size_gb} GB` : '-'}</td>
+                                        {/* LW Dec 2026 - a size the probe did not report comes as 0: that is no size */}
+                                        <td className="cr-right">{crDcNum(dev.size_bytes) && dev.size_bytes > 0 ? crBytes(dev.size_bytes) : '-'}</td>
                                         <td><CrBadge tone={crDcMpTone(dev.status)}>{crFill(t('crDcMpPathsOf'), { a: fig(dev.active_paths), t: fig(dev.total_paths) })}</CrBadge></td>
                                     </tr>
                                 ))}
@@ -934,7 +935,10 @@
                         </div>
                     </header>
                     <div className="cr-dc-mp-body">
-                        {!st ? (loading ? <CrNcState id="dc-mpath" kind="loading" /> : <CrNcState id="dc-mpath" kind="info">{t('crDcMpNotRead')}</CrNcState>) : (
+                        {/* LW Dec 2026 - a first read that failed is not "not read yet": it says so, with Refresh */}
+                        {!st ? (loading ? <CrNcState id="dc-mpath" kind="loading" />
+                            : stale ? <CrNcState id="dc-mpath" kind="error" onRetry={onRefresh}>{t('crDcMpReadFailed')}</CrNcState>
+                                : <CrNcState id="dc-mpath" kind="info">{t('crDcMpNotRead')}</CrNcState>) : (
                             <div className="cr-dc-mp">
                                 {stale && <CrNcState id="dc-mp-stale" kind="warning">{t('crDcMpStaleLine')}</CrNcState>}
                                 <div className="cr-stat-row cr-dc-mp-stats">

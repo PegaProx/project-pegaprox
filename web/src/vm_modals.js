@@ -218,6 +218,9 @@
             const [fastAnswer, setFastAnswer] = useState(askFast ? 'checking' : null);
             const [useFast, setUseFast] = useState(false);
             const [fastRefused, setFastRefused] = useState(null);
+            // LW Dec 2026 - a storage picked while the check was out is the user's: the fast clone is
+            // not ticked over it when the answer comes
+            const storagePicked = useRef(false);
             useEffect(() => {
                 if (!askFast) return;
                 let gone = false;
@@ -227,7 +230,7 @@
                     if (gone) return;
                     setFastAnswer(d);
                     // ticked from the start where it can be done, as the source storage
-                    if (fastCloneOffer(d).offer) {
+                    if (fastCloneOffer(d).offer && !storagePicked.current) {
                         setUseFast(true);
                         setCloneConfig(prev => ({ ...prev, target_storage: '' }));
                     }
@@ -239,6 +242,7 @@
             const fastOn = fastView.offer && useFast && cloneConfig.full;
             // another storage than the one the disks are on is a copy, so picking it unticks the fast clone
             const pickStorage = (name) => {
+                storagePicked.current = true;
                 if (name && name !== fastView.storage) setUseFast(false);
                 setCloneConfig(prev => ({ ...prev, target_storage: name }));
             };
@@ -1882,7 +1886,8 @@
                         // LW Dec 2026 - a snapshot inside a qcow2 on OCFS2 comes back with a warning: its images grow again
                         const body = await r.json().catch(() => null);
                         addToast?.(t('snapshotCreated') || 'Snapshot created');
-                        if (body && typeof body.warning === 'string' && body.warning) addToast?.(body.warning, 'warning');
+                        const warn = snapshotWarningText(body, t);
+                        if (warn) addToast?.(warn, { type: 'warning', sticky: true });
                         setShowCreateSnap(false); setSnapName(''); setSnapDesc(''); setSnapRam(false); fetchSnapshots();
                     }
                     else addToast?.(await PegaProxApiErrors.message(r, t('snapshotFailed')), 'error');
@@ -3445,7 +3450,9 @@
 
             // LW Dec 2026 - a guest with the guest identity of Proxmox VE 9.2.33 and newer moves to an
             // older node neither live nor offline: Proxmox VE refuses it, so the move is not sent there
-            const idRefused = targetNode && snapCheck && snapCheck.refused_targets ? (snapCheck.refused_targets[targetNode] || null) : null;
+            // own entries only: a node named constructor or toString is no refused target of Object's
+            const idRefused = targetNode && snapCheck && snapCheck.refused_targets && typeof snapCheck.refused_targets === 'object'
+                && Object.prototype.hasOwnProperty.call(snapCheck.refused_targets, targetNode) ? (snapCheck.refused_targets[targetNode] || null) : null;
 
             const snapVols = snapCheck && snapCheck.snapshot_count > 0 ? (snapCheck.volumes || []) : [];
             const snapLive = !isContainer && vm.status === 'running' && online;

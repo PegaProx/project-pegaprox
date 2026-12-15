@@ -92,6 +92,8 @@
                                         'i440fx', 'pc-i440fx-11.0+pve1', 'pc-i440fx-10.1', 'pc-i440fx-9.2+pve1', 'pc-i440fx-8.2', 'pc-i440fx-7.2'];
         const CR_CW_ADV_KEY = 'pegaprox.crCreate.advanced';
         const CR_CW_GIB = 1073741824;
+        // LW Dec 2026 - how long Confirm waits for the preview, its body included, before it offers Retry
+        const CR_CW_PREVIEW_MS = 45000;
 
         // the four quick starts of the classic wizard, without its emoji (create_modals.js keeps them)
         const CR_CW_PRESETS = [
@@ -358,6 +360,7 @@
                     const fld = (k) => crCwDiskField(i, k);
                     if (!slots[i]) bad(fld('type'), 'crCwNoSlot', { bus: CR_CW_BUS_NAME[d.type] });
                     if (x.storagesOk && names.length && !names.includes(d.storage)) bad(fld('storage'), 'required');
+                    if (x.storagesFailed && !crCwTrim(d.storage)) bad(fld('storage'), 'required');
                     if (d.kind === 'import') {
                         if (!CR_CW_IMPORT.test(d.import_from || '')) bad(fld('import_from'), 'crCwImportRequired');
                     } else if (!CR_CW_SIZE.test(crCwTrim(d.size)) || Number(d.size) < 0.001) {
@@ -398,7 +401,9 @@
                     if (!crCwWhole(min, 0)) bad('min_memory', 'crCwWholeMin', { min: 0 });
                     else if (crCwWhole(f.memory, 16) && Number(min) > Number(f.memory)) bad('min_memory', 'minMemoryAboveMemory');
                 }
-                if (crCwTrim(f.shares) !== '' && !crCwWhole(f.shares, 0, 50000)) bad('shares', 'crCwWholeRange', { min: 0, max: 50000 });
+                // the shares go out only with a minimum below the memory (crCwVmBody), the field is off otherwise
+                const sent = f.ballooning && min !== '' && crCwWhole(min, 0) && Number(min) < Number(f.memory);
+                if (sent && crCwTrim(f.shares) !== '' && !crCwWhole(f.shares, 0, 50000)) bad('shares', 'crCwWholeRange', { min: 0, max: 50000 });
             }
             if (step === 'network' && !f.net_none) {
                 const names = (x.bridges || []).map(b => b.iface);
@@ -602,6 +607,7 @@
                 f.disks.forEach((d, i) => {
                     const fld = (k) => crCwCtField(i, k);
                     if (x.storagesOk && names.length && !names.includes(d.storage)) bad(fld('storage'), 'required');
+                    if (x.storagesFailed && !crCwTrim(d.storage)) bad(fld('storage'), 'required');
                     if (!CR_CW_SIZE.test(crCwTrim(d.size)) || Number(d.size) < 0.001) bad(fld('size'), 'diskSizeInvalid');
                     if (i === 0) return;
                     // pve-lxc-mp-string: absolute, no comma, no /./ or /../ in it
@@ -653,18 +659,24 @@
         }
 
         // one request of the wizard: {ok, status, data, error, code}
-        async function crCwCall(getAuthHeaders, method, path, body) {
+        // LW Dec 2026 - opts.ctrl cancels the call, opts.ms is a deadline over the request and its body
+        // both: a body that stalls is no answer (timedOut), not an answer without JSON
+        async function crCwCall(getAuthHeaders, method, path, body, opts) {
+            const ctrl = opts && (opts.ctrl || (opts.ms ? new AbortController() : null));
+            const timer = ctrl && opts.ms ? setTimeout(() => ctrl.abort(), opts.ms) : null;
             try {
                 const res = await fetch(`${API_URL}${path}`, {
-                    method, credentials: 'include',
+                    method, credentials: 'include', signal: ctrl ? ctrl.signal : undefined,
                     headers: { ...getAuthHeaders(), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
                     body: body !== undefined ? JSON.stringify(body) : undefined,
                 });
-                const data = await res.json().catch(() => null);
+                const data = await res.json().catch(e => { if (e && e.name === 'AbortError') throw e; return null; });
                 const said = !!data && typeof data === 'object' && !Array.isArray(data);
                 return { ok: res.ok, status: res.status, data, error: said ? PegaProxApiErrors.said(data, '') : '', code: said && typeof data.code === 'string' ? data.code : '' };
-            } catch (_) {
-                return { ok: false, status: 0, data: null, error: '', code: '' };
+            } catch (e) {
+                return { ok: false, status: 0, data: null, error: '', code: '', timedOut: !!(e && e.name === 'AbortError') };
+            } finally {
+                if (timer) clearTimeout(timer);
             }
         }
 
@@ -894,6 +906,16 @@
         // a storage select, "name (N GiB free)": the free space is in the option, no bar under the select
         function CrCwStorage({ w, field, value, rows, onPick, label, size }) {
             const { t } = w;
+            // LW Dec 2026 - an unread list (a 403 for a caller without storage.view) is typed in, as the
+            // bridge is: the create takes a storage the list does not show, and PVE checks it
+            if (w.rd.storages && w.rd.storages.state === 'error') {
+                return (
+                    <CrCwF w={w} field={field} label={label}>
+                        <input id={w.id(field)} {...w.ctl(field, 'cr-input cr-vc-input cr-mono')} value={value || ''} spellCheck={false}
+                            autoComplete="off" placeholder="local-lvm" data-cr-cw-storage-typed="" onChange={(e) => onPick(e.target.value.trim())} />
+                    </CrCwF>
+                );
+            }
             const row = rows.find(s => s.storage === value);
             const free = row ? crCwGib(row.avail) : null;
             const over = row && size && CR_CW_SIZE.test(crCwTrim(size)) && Number(size) > free;
@@ -1072,7 +1094,8 @@
             const seen = new Set();
             const isos = isoRows.filter(r => (seen.has(r.volid) ? false : seen.add(r.volid)));
             const shown = isos.filter(r => !filter || r.volid.toLowerCase().includes(filter.toLowerCase()) || r.volid === f.iso);
-            const byStore = {};
+            // LW Dec 2026 - no prototype: a storage named constructor groups as any other name
+            const byStore = Object.create(null);
             shown.forEach(r => { const s = r.volid.split(':')[0]; (byStore[s] = byStore[s] || []).push(r); });
             const fileOf = (v) => v.replace(/^[^:]+:(iso\/)?/, '');
             const win = CR_CW_WIN_DRIVERS.includes(f.ostype);
@@ -2210,7 +2233,7 @@
                         <div className="cr-cw-cards" data-cr-cw-preview="ok">
                             {[...steps.filter(s => s !== 'confirm'), 'other'].filter(s => groups[s]).map(s => (
                                 <CrVcSection key={s} id={`kv-${s}`} title={s === 'other' ? t('crCwOther') : t(CR_CW_STEP_WORD[s])}
-                                    aside={s === 'other' ? null : <CrButton variant="ghost" icon={<Icons.Edit />} onClick={() => w.go(steps.indexOf(s))}
+                                    aside={s === 'other' ? null : <CrButton variant="ghost" icon={<Icons.Edit />} onClick={() => w.go(steps.indexOf(s))} disabled={w.busy}
                                         data-cr-cw-edit={s} aria-label={`${t('crCwEdit')}: ${t(CR_CW_STEP_WORD[s])}`}>{t('crCwEdit')}</CrButton>}>
                                     <CrCwKv rows={groups[s]} />
                                 </CrVcSection>
@@ -2218,7 +2241,7 @@
                             {ha && (
                                 <CrVcSection id="after" title={t('crCwSecAfter')}>
                                     <p className="cr-cw-after" data-cr-cw-after="ha">
-                                        {crCwT(t, 'crCwHaPost', { sid: `${ct ? 'ct' : 'vm'}:${params.vmid}`, state: f.start ? 'started' : 'stopped' })}
+                                        {crCwT(t, 'crCwHaPost', { sid: `${ct ? 'ct' : 'vm'}:${params.vmid}`, state: t(f.start ? 'crCwHaAsStarted' : 'crCwHaAsStopped') })}
                                         {ha.group ? ` (${t('haGroup')}: ${ha.group})` : ''}
                                     </p>
                                 </CrVcSection>
@@ -2228,7 +2251,7 @@
                     )}
                     {pv.state === 'error' && <div data-cr-cw-preview="error"></div>}
                     <div className="cr-cw-startrow">
-                        <CrCwToggle field="start" checked={f.start && w.canStart} disabled={!w.canStart} label={t('crCwStartAfter')} tip={t('crCwTipStartAfter')}
+                        <CrCwToggle field="start" checked={f.start && w.canStart} disabled={!w.canStart || w.busy} label={t('crCwStartAfter')} tip={t('crCwTipStartAfter')}
                             onChange={(c) => w.set('start', c)} />
                         {!w.canStart && <p className="cr-vc-hint">{t('crCwNoStartPerm')}</p>}
                         {w.canStart && f.ha_enabled && w.canHa && <p className="cr-vc-hint">{t('crCwHaStart')}</p>}
@@ -2307,6 +2330,8 @@
             const [preview, setPreview] = useState({ state: 'idle', key: '', answer: null });
             const [idCheck, setIdCheck] = useState(null);
             const idRef = useRef(null);
+            // the ID lookup on its way ({node, vmid, p}): a Next right after the blur waits for it
+            const idFlight = useRef(null);
             const [range, setRange] = useState(null);
             const [focusReq, setFocusReq] = useState(0);
             const rootRef = useRef(null);
@@ -2314,6 +2339,11 @@
             const noteRef = useRef(null);
             const alive = useRef(true);
             useEffect(() => () => { alive.current = false; }, []);
+            // the draft and step of the moment, for what comes back after an await
+            const fRef = useRef(f);
+            fRef.current = f;
+            const atRef = useRef(at);
+            atRef.current = at;
 
             // cluster reads, once
             const [nodeRead, setNodeRead] = useState({ state: 'loading', rows: [] });
@@ -2378,22 +2408,42 @@
                 });
             }, [f.node]);
 
-            const checkVmid = async () => {
+            // LW Dec 2026 - fresh: an explicit Next asks again, a guest that held the ID may be gone
+            // since; a lookup of the same node and ID on its way answers it as well
+            const checkVmid = async (fresh) => {
                 const id = crCwTrim(f.vmid);
-                if (!crCwWhole(id, 100, 999999999) || !f.node) return null;
-                if (idRef.current && String(idRef.current.vmid) === id) return idRef.current;
-                const r = await crCwCall(getAuthHeaders, 'GET', `${crCwBase(clusterId, f.node)}/nextid?vmid=${encodeURIComponent(id)}`);
-                // no answer (a confined caller, an old server): the create asks again
-                const ans = r.ok && r.data ? { vmid: id, free: r.data.free, in_range: r.data.in_range, range: r.data.range } : { vmid: id, free: null, in_range: null };
-                idRef.current = ans;
-                if (alive.current) setIdCheck(ans);
-                return ans;
+                const node = f.node;
+                if (!crCwWhole(id, 100, 999999999) || !node) return null;
+                const flight = idFlight.current;
+                if (flight && flight.node === node && flight.vmid === id) return flight.p;
+                if (!fresh && idRef.current && String(idRef.current.vmid) === id && idRef.current.node === node) return idRef.current;
+                const p = (async () => {
+                    const r = await crCwCall(getAuthHeaders, 'GET', `${crCwBase(clusterId, node)}/nextid?vmid=${encodeURIComponent(id)}`);
+                    if (idFlight.current && idFlight.current.p === p) idFlight.current = null;
+                    // no answer (a confined caller, an old server): the create asks again
+                    const ans = r.ok && r.data ? { vmid: id, node, free: r.data.free, in_range: r.data.in_range, range: r.data.range }
+                        : { vmid: id, node, free: null, in_range: null };
+                    // of a node or ID left meanwhile: the field shows nothing of it
+                    if (alive.current && fRef.current.node === node && crCwTrim(fRef.current.vmid) === id) {
+                        idRef.current = ans;
+                        setIdCheck(ans);
+                    }
+                    return ans;
+                })();
+                idFlight.current = { node, vmid: id, p };
+                return p;
             };
 
             // a list of a node coming in: what the new node does not have is replaced, its format
             // goes back to the preselect
             const storageRows = crCwRows(rd.storages);
             useEffect(() => {
+                // LW Dec 2026 - an unread list leaves the classic form's default, local-lvm, which the
+                // field takes another one over: the create itself needs vm.create only
+                if (rd.storages && rd.storages.state === 'error') {
+                    setF(p => ({ ...p, disks: p.disks.map(d => (d.storage ? d : { ...d, storage: 'local-lvm' })) }));
+                    return;
+                }
                 if (!rd.storages || rd.storages.state !== 'ok' || !storageRows.length) return;
                 const names = storageRows.map(s => s.storage);
                 const fallback = (storageRows.find(s => s.storage === 'local-lvm') || storageRows[0]).storage;
@@ -2470,7 +2520,8 @@
             }, [rd.imports]);
 
             const drivers = CR_CW_WIN_DRIVERS.includes(f.ostype) && f.virtio_cd && !!f.virtio_iso;
-            const ctx = { storages: storageRows, storagesOk: !!rd.storages && rd.storages.state === 'ok', bridges: crCwRows(rd.bridges),
+            const ctx = { storages: storageRows, storagesOk: !!rd.storages && rd.storages.state === 'ok',
+                          storagesFailed: !!rd.storages && rd.storages.state === 'error', bridges: crCwRows(rd.bridges),
                           bridgesOk: !!rd.bridges && rd.bridges.state === 'ok', idCheck, drivers, rootRefused };
             const errs = {};
             steps.forEach(s => { errs[s] = check(s, f, ctx); });
@@ -2596,15 +2647,27 @@
             const bodyKey = JSON.stringify([f.node, body]);
             const onConfirm = steps[at] === 'confirm';
             const pvTok = useRef(0);
+            const pvCtrl = useRef(null);
+            // LW Dec 2026 - a preview of a body that is gone (Confirm left, the draft changed) is cancelled,
+            // and what it answers, a refusal too, lands nowhere
+            const dropPreview = () => {
+                pvTok.current++;
+                if (pvCtrl.current) { pvCtrl.current.abort(); pvCtrl.current = null; }
+            };
+            useEffect(() => () => dropPreview(), []);
             const runPreview = () => {
-                const my = ++pvTok.current;
+                dropPreview();
+                const my = pvTok.current;
+                const ctrl = new AbortController();
+                pvCtrl.current = ctrl;
                 const sent = body;
                 const key = bodyKey;
                 const node = f.node;
                 setPreview(p => ({ ...p, state: 'loading', key }));
                 setSrvErr(rootErr.current && !rootAck ? rootErr.current : null);
-                crCwCall(getAuthHeaders, 'POST', `${crCwBase(clusterId, node)}/${kind}/preview`, sent).then(r => {
+                crCwCall(getAuthHeaders, 'POST', `${crCwBase(clusterId, node)}/${kind}/preview`, sent, { ctrl, ms: CR_CW_PREVIEW_MS }).then(r => {
                     if (!alive.current || pvTok.current !== my) return;
+                    pvCtrl.current = null;
                     if (r.ok && r.data && r.data.params) {
                         setPreview({ state: 'ok', key, answer: r.data });
                         return;
@@ -2621,13 +2684,14 @@
             };
             const firstPreview = useRef(true);
             useEffect(() => {
-                if (!onConfirm) { firstPreview.current = true; return undefined; }
+                if (!onConfirm) { firstPreview.current = true; dropPreview(); return undefined; }
                 if (firstPreview.current) {
                     firstPreview.current = false;
                     runPreview();
                     return undefined;
                 }
                 if (preview.key === bodyKey) return undefined;
+                dropPreview();
                 const timer = setTimeout(runPreview, 300);
                 return () => clearTimeout(timer);
             }, [onConfirm, bodyKey]);
@@ -2658,7 +2722,8 @@
             }, [srvErr]);
 
             const go = (n) => {
-                if (n === at) return;
+                // a create on its way took the draft as it is: no step opens to change it
+                if (busy || n === at) return;
                 if (steps[n] === 'confirm') { toConfirm(); return; }
                 setAt(n);
             };
@@ -2678,11 +2743,22 @@
             };
             const next = async () => {
                 const sid = steps[at];
+                const from = at;
                 let extra = null;
-                if (sid === 'general') extra = { idCheck: await checkVmid() };
+                let fNow = f;
+                if (sid === 'general') {
+                    const node = f.node;
+                    const id = crCwTrim(f.vmid);
+                    extra = { idCheck: await checkVmid(true) };
+                    if (!alive.current) return;
+                    // LW Dec 2026 - the draft moved on during the lookup (another ID or node, another step):
+                    // the answer is of the draft before, and the next Next checks the one now
+                    if (atRef.current !== from || fRef.current.node !== node || crCwTrim(fRef.current.vmid) !== id) return;
+                    fNow = fRef.current;
+                }
                 if (!alive.current) return;
                 setShown(sh => ({ ...sh, [sid]: true }));
-                if (check(sid, f, { ...ctx, ...(extra || {}) }).length) { setFocusReq(n => n + 1); return; }
+                if (check(sid, fNow, { ...ctx, ...(extra || {}) }).length) { setFocusReq(n => n + 1); return; }
                 if (steps[at + 1] === 'confirm') { toConfirm(extra); return; }
                 setAt(at + 1);
                 setReached(r => Math.max(r, at + 1));
@@ -2700,7 +2776,8 @@
                 if (busy || pv.state !== 'ok' || (rootRefused && !rootAck)) return;
                 setBusy(true);
                 setSrvErr(null);
-                const res = await onCreate(kind, f.node, body);
+                // the cluster the wizard was opened on and previewed against, not the one selected now
+                const res = await onCreate(kind, f.node, body, clusterId);
                 if (!alive.current) return;
                 setBusy(false);
                 if (!res || res.ok !== false) return;
@@ -2745,10 +2822,10 @@
 
             const w = {
                 t, kind, f, at, rd, reload, images, hw, nodeRows, pools, clusterTags, haGroups, range, preset, osNote,
-                canHa, canPool, canStart, canImport, isAdmin: !!isAdmin, rootRefused, drivers, preview: pv, diskGib, onBlueprints,
+                canHa, canPool, canStart, canImport, isAdmin: !!isAdmin, rootRefused, drivers, preview: pv, diskGib, onBlueprints, busy,
                 set, setMany, setWith, setDisk, addDisk, removeDisk, setOs, setDrivers, applyPreset, checkVmid, go, editIn, templates,
-                onRetry: onConfirm ? runPreview : null,
-                onRootAccept: onConfirm && rootRefused && !rootAck ? () => { rootErr.current = null; setRootAck(true); setSrvErr(null); } : null,
+                onRetry: onConfirm && !busy ? runPreview : null,
+                onRootAccept: onConfirm && rootRefused && !rootAck && !busy ? () => { rootErr.current = null; setRootAck(true); setSrvErr(null); } : null,
                 id: crCwFieldId,
                 err: (field) => errMap[field] || '',
                 // the error under a field is read out with it when it gets the focus again
@@ -2782,7 +2859,7 @@
                     sub={crCwT(t, kind === 'qemu' ? 'crCwSubVm' : 'crCwSubCt', { node: nodeNow, id: idNow })} busy={busy} onCancel={onClose} footer={footer} wide sticky>
                     <div className="cr-cw" data-cr-cw={kind} ref={rootRef}>
                         <div className="cr-cw-stepbar">
-                            <CrSteps id="create" steps={steps.map(s => ({ id: s, label: label(s) }))} at={at} reached={reached} onPick={go} label={t('crCwSteps')} />
+                            <CrSteps id="create" steps={steps.map(s => ({ id: s, label: label(s) }))} at={at} reached={reached} onPick={busy ? null : go} label={t('crCwSteps')} />
                             <span className="cr-cw-adv">
                                 <CrCwToggle field="advanced" checked={adv} label={t('crCwAdvanced')} tip={t('crCwTipAdvanced')} onChange={toggleAdv} />
                             </span>
@@ -2802,7 +2879,7 @@
             const d = r.data && typeof r.data === 'object' ? r.data : {};
             const root = kind === 'lxc' ? 'features' : 'cpu_affinity';
             return {
-                error: PegaProxApiErrors.coded(d, t, r.status ? t('creationFailed') : t('connectionError')),
+                error: r.timedOut ? t('crCwPreviewTimedOut') : PegaProxApiErrors.coded(d, t, r.status ? t('creationFailed') : t('connectionError')),
                 code: r.code || '', field: typeof d.field === 'string' ? d.field : (r.code === 'PVE_ROOT_REQUIRED' ? root : ''),
                 reason: typeof d.reason === 'string' ? d.reason : '', required: typeof d.required === 'string' ? d.required : '',
                 quota: d.quota && typeof d.quota === 'object' ? d.quota : null,
