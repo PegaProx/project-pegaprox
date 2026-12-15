@@ -5592,17 +5592,24 @@
             const [underlayLoading, setUnderlayLoading] = useState(false);
             const [underlayError, setUnderlayError] = useState(null);
             const [vnetMtu, setVnetMtu] = useState('1500');
+            // LW Dec 2026 - the peers as one key (order, case and repeats do not count) and the
+            // MTU as entered: what a result was asked with, so it reads as stale once either
+            // changes. An empty MTU is the server's 1500; anything else goes as typed and the
+            // server says what is wrong with it, a 0 never turns into 1500 here (#1154)
+            const peerKey = (s) => [...new Set(String(s || '').split(/[\s,]+/).filter(Boolean).map(x => x.toLowerCase()))].sort().join(',');
+            const mtuSent = () => { const m = String(vnetMtu).trim(); return m === '' ? undefined : (/^\d+$/.test(m) ? Number(m) : m); };
             const runUnderlay = async (mine) => {
                 setUnderlayLoading(true); setUnderlayError(null); setUnderlayData(null);
+                const askedPeers = peerKey(form.peers);
                 try {
                     const r = await authFetch(`${API_URL}/multi-sdn/underlay-checks`, {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ cluster_ids: form.cluster_ids, peers: form.peers, vnet_mtu: parseInt(vnetMtu, 10) || 1500 }),
+                        body: JSON.stringify({ cluster_ids: form.cluster_ids, peers: form.peers, vnet_mtu: mtuSent() }),
                     });
                     if (mine !== prereqSeq.current) return;
                     const j = r ? await r.json().catch(() => null) : null;
                     if (mine !== prereqSeq.current) return;
-                    if (r?.ok && j) setUnderlayData(j);
+                    if (r?.ok && j) setUnderlayData({ ...j, askedPeers });
                     else setUnderlayError((j && j.error) || t('mcevpnUnderlayFailed'));
                 } catch (e) { if (mine === prereqSeq.current) setUnderlayError(String(e?.message || e)); }
                 finally { if (mine === prereqSeq.current) setUnderlayLoading(false); }
@@ -5640,14 +5647,24 @@
                 });
                 return rows;
             })();
-            const checkRowsReady = checkRows.filter(r => r.items.every(i => i.status === 'ok' || i.status === 'warn')).length;
-            // the peers typed since the check are not the ones it probed
-            const underlayStale = (() => {
-                if (!underlayData) return false;
-                const now = form.peers.split(/[\s,]+/).filter(Boolean).sort().join(',');
-                const then = (underlayData.targets || []).map(x => x.ip).sort().join(',');
-                return now ? now !== then : underlayData.source === 'peers';
+            // LW Dec 2026 - a node is ready only once both lists are in and both have it: nothing
+            // failed or unknown, its own probes all made (planned = probed), and not a node the
+            // others could not probe (item address). Until both are in there is no count (#1154)
+            const checksDone = !prereqLoading && !underlayLoading && !!prereqData && !!underlayData;
+            const checkRowsReady = (() => {
+                const own = new Set((prereqData?.checks || []).map(nc => `${nc.cluster_id}:${nc.node}`));
+                const between = {};
+                (underlayData?.checks || []).forEach(uc => { between[`${uc.cluster_id}:${uc.node}`] = uc; });
+                return checkRows.filter(r => {
+                    const k = `${r.cluster_id}:${r.node}`, u = between[k];
+                    return own.has(k) && !!u && (u.planned || 0) === (u.probed || 0)
+                        && !u.items.some(i => i.id === 'address')
+                        && r.items.every(i => i.status === 'ok' || i.status === 'warn');
+                }).length;
             })();
+            // the peers or the MTU typed since the check are not the ones it probed with
+            const underlayStale = !!underlayData && (peerKey(form.peers) !== underlayData.askedPeers
+                || String(mtuSent() ?? 1500) !== String(underlayData.vnet_mtu));
             const useNodeIps = () => {
                 const ips = [...new Set(Object.values(prereqData?.node_ips || {}))];
                 if (!ips.length) return;
@@ -5675,6 +5692,9 @@
                     if (r?.ok) setVnets(await r.json());
                 } catch (e) { /* silent */ }
                 finally { setLoading(false); }
+                // LW Dec 2026 - the open span's check after the apply with it: Refresh, and a
+                // member added or removed, show what the server keeps now (#1154)
+                if (expanded && canManage) loadVerify(expanded);
             };
             const loadSetting = async () => {
                 if (!canAdminSettings) return; // /settings/server is admin.settings-gated
@@ -5826,39 +5846,56 @@
             // of every node (BGP sessions, VTEPs), the peer alerts it switches on, the runbook (#1154)
             const [verifyBy, setVerifyBy] = useState({});
             const setVerify = (vid, patch) => setVerifyBy(m => ({ ...m, [vid]: { ...(m[vid] || {}), ...patch } }));
+            // LW Dec 2026 - per span, only the answer of the last request counts: a read sent
+            // before a Verify or a Stop and answered after it would put the old check back
+            // (and hide Stop while the alerts are on). While one of those runs, no read starts
+            // for that span at all; it brings the fresh state itself (#1154)
+            const verifySeq = useRef({});
+            const verifyWriting = useRef({});
+            const nextVerify = (vid) => (verifySeq.current[vid] = (verifySeq.current[vid] || 0) + 1);
+            const lastVerify = (vid, n) => verifySeq.current[vid] === n;
             const loadVerify = async (vid) => {
+                if (verifyWriting.current[vid]) return;
+                const n = nextVerify(vid);
                 try {
                     const r = await authFetch(`${API_URL}/multi-sdn/vnets/${vid}/verify`);
                     const j = r ? await r.json().catch(() => null) : null;
+                    if (!lastVerify(vid, n)) return;
                     if (r?.ok && j) setVerify(vid, { data: j, error: null });
                     else setVerify(vid, { error: (j && j.error) || t('mcevpnVerifyFailed') });
-                } catch (e) { setVerify(vid, { error: String(e?.message || e) }); }
+                } catch (e) { if (lastVerify(vid, n)) setVerify(vid, { error: String(e?.message || e) }); }
             };
             const runVerify = async (vid) => {
+                const n = nextVerify(vid);
+                verifyWriting.current[vid] = true;
                 setVerify(vid, { busy: true, error: null });
                 try {
                     const r = await authFetch(`${API_URL}/multi-sdn/vnets/${vid}/verify`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
                     const j = r ? await r.json().catch(() => null) : null;
+                    if (!lastVerify(vid, n)) return;
                     if (r?.ok && j) setVerify(vid, { data: j });
                     else setVerify(vid, { error: (j && j.error) || t('mcevpnVerifyFailed') });
-                } catch (e) { setVerify(vid, { error: String(e?.message || e) }); }
-                finally { setVerify(vid, { busy: false }); }
+                } catch (e) { if (lastVerify(vid, n)) setVerify(vid, { error: String(e?.message || e) }); }
+                finally { verifyWriting.current[vid] = false; setVerify(vid, { busy: false }); }
             };
             const stopWatch = async (vid) => {
                 if (!window.confirm(t('mcevpnWatchStopConfirm'))) return;
+                const n = nextVerify(vid);
+                verifyWriting.current[vid] = true;
                 try {
                     const r = await authFetch(`${API_URL}/multi-sdn/vnets/${vid}/verify`, { method: 'DELETE' });
                     const j = r ? await r.json().catch(() => null) : null;
-                    if (r?.ok && j) setVerify(vid, { data: j, error: null });
-                    else addToast('Error', (j && j.error) || t('mcevpnVerifyFailed'), 'error');
-                } catch (e) { addToast('Error', e.message, 'error'); }
+                    if (r?.ok && j) { if (lastVerify(vid, n)) setVerify(vid, { data: j, error: null }); }
+                    else addToast(t('error'), (j && j.error) || t('mcevpnVerifyFailed'), 'error');
+                } catch (e) { addToast(t('error'), e.message, 'error'); }
+                finally { verifyWriting.current[vid] = false; }
             };
             const downloadRunbook = async (v) => {
                 try {
                     const r = await authFetch(`${API_URL}/multi-sdn/vnets/${v.id}/runbook`);
                     if (!r?.ok) {
                         const d = r ? await r.json().catch(() => null) : null;
-                        addToast('Error', (d && d.error) || t('mcevpnRunbookFailed'), 'error');
+                        addToast(t('error'), (d && d.error) || t('mcevpnRunbookFailed'), 'error');
                         return;
                     }
                     const blob = await r.blob();
@@ -5868,10 +5905,12 @@
                     document.body.appendChild(a);
                     a.click();
                     setTimeout(() => { a.remove(); URL.revokeObjectURL(a.href); }, 150);
-                } catch (e) { addToast('Error', e.message, 'error'); }
+                } catch (e) { addToast(t('error'), e.message, 'error'); }
             };
-            // a span that opens shows its last check without reading the nodes again
-            useEffect(() => { if (expanded && canManage && !verifyBy[expanded]) loadVerify(expanded); }, [expanded]);
+            // a span that opens shows its last check without reading the nodes again, read anew
+            // each time it opens: the watch reads it every 15 minutes, another admin may have
+            // stopped the alerts
+            useEffect(() => { if (expanded && canManage) loadVerify(expanded); }, [expanded]);
             const checkMark = (s) => s === 'fail' ? '✗' : s === 'unknown' ? '?' : '⚠';
             const verifyWord = (s) => s === 'ok' ? t('mcevpnVerifyOk') : s === 'issues' ? t('mcevpnVerifyIssues') : t('mcevpnVerifyUnknown');
             const verifyChip = (s) => s === 'ok' ? 'bg-green-500/20 text-green-400' : s === 'issues' ? 'bg-red-500/20 text-red-400' : 'bg-gray-500/20 text-gray-400';
@@ -6001,7 +6040,7 @@
                                                         {d && (
                                                             <div data-evpn-watch={d.watch ? 'on' : 'off'} className="text-[11px] text-gray-500 flex items-center gap-2 flex-wrap">
                                                                 <span>{d.watch ? t('mcevpnWatchOn').replace('{at}', when(d.watch.at)).replace('{by}', d.watch.by || '') : t('mcevpnWatchOff')}</span>
-                                                                {d.watch && <button onClick={() => stopWatch(v.id)} className="text-cyan-300 hover:text-white underline">{t('mcevpnWatchStop')}</button>}
+                                                                {d.watch && <button disabled={vs.busy} onClick={() => stopWatch(v.id)} className="text-cyan-300 hover:text-white underline disabled:opacity-50">{t('mcevpnWatchStop')}</button>}
                                                             </div>
                                                         )}
                                                     </div>
@@ -6084,7 +6123,7 @@
                                             <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
                                                 <span className="text-sm font-medium text-gray-300 flex items-center gap-2">
                                                     <svg className="w-4 h-4 text-blue-400" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="10"/></svg>
-                                                    {t('mcevpnPrereqTitle') || 'EVPN Prerequisites'} {checkRows.length > 0 && <span className="text-xs text-green-400">({checkRowsReady}/{checkRows.length} {t('mcevpnPrereqReady') || 'nodes ready'})</span>}
+                                                    {t('mcevpnPrereqTitle') || 'EVPN Prerequisites'} {checksDone && checkRows.length > 0 && <span data-evpn-ready="" className="text-xs text-green-400">({checkRowsReady}/{checkRows.length} {t('mcevpnPrereqReady') || 'nodes ready'})</span>}
                                                 </span>
                                                 <div className="flex items-center gap-2">
                                                     {/* LW Dec 2026 - what the guests send; the underlay has to carry it plus VXLAN (#1154) */}
