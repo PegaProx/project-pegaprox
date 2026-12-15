@@ -143,29 +143,64 @@
             return <CrBadge tone="neutral">{c.state === 'withdrawn' ? t('crCmpCompWithdrawn') : c.state}</CrBadge>;
         }
 
-        // marks the control, changes the mark or withdraws it; for a reader the mark and its history
-        function CrCmpCompDialog({ control, title, c, canManage, today, onClose, compSend, compHistory, addToast, t }) {
+        const crCmpFormOf = (c) => {
             const holds = !!c && c.state === 'compensated';
-            const [form, setForm] = useState(() => ({ justification: holds ? c.justification || '' : '',
-                                                      evidence: holds ? c.evidence || '' : '', review_by: holds ? c.review_by || '' : '' }));
+            return { justification: holds ? c.justification || '' : '', evidence: holds ? c.evidence || '' : '',
+                     review_by: holds ? c.review_by || '' : '' };
+        };
+
+        // marks the control, changes the mark or withdraws it; for a reader the mark and its history.
+        // base is the version the form was filled from, taken when the dialog opens and kept: a list
+        // read that lands meanwhile changes c, never what the save is made on, so a mark stored by
+        // someone else in between is refused (409) instead of overwritten. Load the newer version
+        // fills the form and base from the newest stored version together
+        function CrCmpCompDialog({ control, title, c, canManage, today, onClose, compSend, compHistory, onReload, addToast, t }) {
+            const [base, setBase] = useState(() => c || null);
+            const holds = !!base && base.state === 'compensated';
+            // what the dialog shows as the mark: for a reader the newest read, there is nothing to save
+            const shown = canManage ? base : c;
+            const [form, setForm] = useState(() => crCmpFormOf(c));
             const [busy, setBusy] = useState(false);
             const [error, setError] = useState('');
+            const [conflict, setConflict] = useState(false);
             const [withdrawing, setWithdrawing] = useState(false);
             const [reason, setReason] = useState('');
             const [hist, setHist] = useState({ loading: true });
+            const histRun = useRef(0);
+            const loadHistory = () => {
+                const run = ++histRun.current;
+                setHist({ loading: true });
+                return compHistory(control).then(h => { if (histRun.current === run) setHist(h); return h; });
+            };
             useEffect(() => {
-                let gone = false;
-                compHistory(control).then(h => { if (!gone) setHist(h); });
-                return () => { gone = true; };
+                loadHistory();
+                return () => { histRun.current += 1; };
             }, [control]);  // eslint-disable-line react-hooks/exhaustive-deps
-            // the version the form was filled from: a mark stored meanwhile by someone else is refused
-            const version = c ? c.version : 0;
+            const version = base ? base.version : 0;
+            const newer = conflict || (!!c && c.version > version);
+            const reload = async () => {
+                setBusy(true);
+                const h = await loadHistory();
+                setBusy(false);
+                if (onReload) onReload();
+                if (!h || !h.ok) { setError((h && h.error) || ''); return; }
+                const top = h.versions[0] || null;
+                setBase(top);
+                setForm(crCmpFormOf(top));
+                setWithdrawing(false);
+                setConflict(false);
+                setError('');
+            };
             const send = async (method, body, done) => {
                 setBusy(true);
                 setError('');
                 const r = await compSend(control, method, { ...body, version });
                 setBusy(false);
-                if (!r.ok) { setError(r.error || ''); return; }
+                if (!r.ok) {
+                    setError(r.error || '');
+                    if (r.status === 409) setConflict(true);
+                    return;
+                }
                 addToast(done(r.data), 'success');
                 onClose();
             };
@@ -176,13 +211,13 @@
                 : withdrawing ? (
                     <>
                         <CrButton onClick={() => { setWithdrawing(false); setError(''); }} disabled={busy}>{t('back')}</CrButton>
-                        <CrButton variant="danger" onClick={withdraw} disabled={busy} data-cr-cmp-comp-withdraw-confirm="">{t('crCmpCompWithdraw')}</CrButton>
+                        <CrButton variant="danger" onClick={withdraw} disabled={busy || newer} data-cr-cmp-comp-withdraw-confirm="">{t('crCmpCompWithdraw')}</CrButton>
                     </>
                 ) : (
                     <>
                         <CrButton onClick={onClose} disabled={busy}>{t('cancel')}</CrButton>
                         {holds && <CrButton variant="danger" onClick={() => { setWithdrawing(true); setError(''); }} disabled={busy} data-cr-cmp-comp-withdraw="">{t('crCmpCompWithdraw')}</CrButton>}
-                        <CrButton variant="primary" onClick={save} disabled={busy || !form.justification.trim()} data-cr-cmp-comp-save="">
+                        <CrButton variant="primary" onClick={save} disabled={busy || newer || !form.justification.trim()} data-cr-cmp-comp-save="">
                             {busy ? t('crNcSaving') : t('save')}
                         </CrButton>
                     </>
@@ -191,16 +226,27 @@
                 <CrUpdDialog id="cmp-comp" title={title} sub={<span className="cr-mono">{control}</span>} busy={busy} onCancel={onClose} wide footer={footer}>
                     <div className="cr-cmp-comp" data-cr-cmp-comp-dialog={control}>
                         <p className="cr-cmp-comp-note">{t('crCmpCompNote')}</p>
-                        {c && (
-                            <p className="cr-cmp-comp-now" data-cr-cmp-comp-now={c.version}>
-                                <CrCmpCompBadge c={c} t={t} />
-                                <span className="cr-muted">{crFill(t('crCmpCompVersionBy'), { n: c.version, who: c.by || '-', when: crCmpAt(c.at) })}</span>
+                        {shown && (
+                            <p className="cr-cmp-comp-now" data-cr-cmp-comp-now={shown.version}>
+                                <CrCmpCompBadge c={shown} t={t} />
+                                <span className="cr-muted">{crFill(t('crCmpCompVersionBy'), { n: shown.version, who: shown.by || '-', when: crCmpAt(shown.at) })}</span>
                             </p>
                         )}
                         {error && (
                             <div className="cr-callout cr-callout-error" role="alert" data-cr-cmp-comp-error="">
                                 <Icons.AlertTriangle className="w-4 h-4" />
                                 <div>{error}</div>
+                            </div>
+                        )}
+                        {canManage && newer && (
+                            <div className="cr-callout cr-callout-warning" role="status" data-cr-cmp-comp-stale="">
+                                <Icons.AlertTriangle className="w-4 h-4" />
+                                <div>
+                                    <p>{t('crCmpCompStale')}</p>
+                                    <button type="button" className="cr-btn" onClick={reload} disabled={busy} data-cr-cmp-comp-reload="">
+                                        <span className="cr-ico" aria-hidden="true"><Icons.RefreshCw /></span>{t('crCmpCompReload')}
+                                    </button>
+                                </div>
                             </div>
                         )}
                         {canManage && !withdrawing && (
@@ -228,11 +274,11 @@
                                 </CrNcField>
                             </div>
                         )}
-                        {!canManage && holds && (
+                        {!canManage && shown && shown.state === 'compensated' && (
                             <CrNcKv id="cmp-comp" rows={[
-                                { k: 'justification', label: t('crCmpCompJustification'), value: <span className="cr-cmp-pre">{c.justification}</span> },
-                                { k: 'evidence', label: t('crCmpEvidence'), value: c.evidence ? <CrCmpEvidence text={c.evidence} /> : '', missing: '-' },
-                                { k: 'review', label: t('crCmpCompReviewBy'), value: c.review_by, missing: t('crCmpCompNoReview') },
+                                { k: 'justification', label: t('crCmpCompJustification'), value: <span className="cr-cmp-pre">{shown.justification}</span> },
+                                { k: 'evidence', label: t('crCmpEvidence'), value: shown.evidence ? <CrCmpEvidence text={shown.evidence} /> : '', missing: '-' },
+                                { k: 'review', label: t('crCmpCompReviewBy'), value: shown.review_by, missing: t('crCmpCompNoReview') },
                             ]} />
                         )}
                         <h4 className="cr-nn-sub">{t('crCmpCompHistory')}</h4>
@@ -298,8 +344,15 @@
                                 auditCounts, progress, markOf, comps, overallWithComp, compSend, compHistory, onCompRetry, addToast }) {
             const [show, setShow] = useState('all');
             const [fwPick, setFwPick] = useState('');
-            // LW Dec 2026 - the control whose compensation dialog is open (#728)
+            // LW Dec 2026 - the control whose compensation dialog is open (#728), of the cluster it was
+            // opened on: another cluster picked meanwhile closes it, its form belongs to the first one
             const [dlg, setDlg] = useState(null);
+            const dlgCid = selectedCluster ? selectedCluster.id : '';
+            // read when clicked: the tables keep their columns, and this with them, across a pick
+            const dlgCidNow = useRef(dlgCid);
+            dlgCidNow.current = dlgCid;
+            const openDlg = (control) => setDlg({ cid: dlgCidNow.current, control });
+            useEffect(() => { setDlg(null); }, [dlgCid]);
             const tableRef = useRef(null);
             const compOk = !!comps && comps.status === 'ok';
             const items = compOk ? comps.items : {};
@@ -379,7 +432,7 @@
                               {badge && <CrCmpCompBadge c={c} t={t} />}
                               {offer && (
                                   <button type="button" className="cr-btn cr-btn-ghost cr-btn-xs" data-cr-cmp-comp-mark={r.id}
-                                      onClick={e => { e.stopPropagation(); setDlg(r.id); }}>
+                                      onClick={e => { e.stopPropagation(); openDlg(r.id); }}>
                                       {!canManage ? t('details') : marked ? t('edit') : t('crCmpCompMark')}
                                   </button>
                               )}
@@ -565,12 +618,13 @@
                                 emptyText={t('noData')} toolbar={<span className="cr-table-title">{t('nodes')}</span>} />
                             {compOk && (
                                 <div className="cr-cmp-comps" data-cr-cmp-comps={Object.values(items).filter(c => c && c.state === 'compensated').length}>
-                                    <CrCmpCompList items={items} titles={titles} canManage={canManage} onOpen={setDlg} t={t} />
+                                    <CrCmpCompList items={items} titles={titles} canManage={canManage} onOpen={openDlg} t={t} />
                                 </div>
                             )}
-                            {dlg && compOk && (
-                                <CrCmpCompDialog key={dlg} control={dlg} title={crDash(titles[dlg] || dlg)} c={items[dlg] || null}
-                                    canManage={canManage} today={comps.today} onClose={() => setDlg(null)}
+                            {dlg && dlg.cid === dlgCid && compOk && (
+                                <CrCmpCompDialog key={`${dlg.cid}:${dlg.control}`} control={dlg.control} title={crDash(titles[dlg.control] || dlg.control)}
+                                    c={items[dlg.control] || null}
+                                    canManage={canManage} today={comps.today} onClose={() => setDlg(null)} onReload={onCompRetry}
                                     compSend={compSend} compHistory={compHistory} addToast={addToast} t={t} />
                             )}
                         </>

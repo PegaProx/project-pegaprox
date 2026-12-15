@@ -11978,6 +11978,20 @@
             // Not read (yet), nothing is compensated and the page says so: a failed control stays failed
             const [comps, setComps] = useState({});
             const compRun = useRef({});
+            // the versions this page stored itself, per cluster and control, until a read has them
+            // too: on a standby the list comes from its own copy, which the sync brings up to date a
+            // moment after the active answered the write, and must not take the change back meanwhile
+            const compWrote = useRef({});
+            const withWrote = (cid, items) => {
+                const mine = compWrote.current[cid] || {};
+                const out = { ...items };
+                Object.entries(mine).forEach(([control, row]) => {
+                    const got = out[control];
+                    if (got && typeof got.version === 'number' && got.version >= row.version) delete mine[control];
+                    else out[control] = row;
+                });
+                return out;
+            };
             const compUrl = (cid, control) => `${API_URL}/clusters/${encodeURIComponent(cid)}/compliance/compensations`
                 + (control ? `/${encodeURIComponent(control)}` : '');
             const fetchComps = async (cid) => {
@@ -11990,7 +12004,7 @@
                     const r = await authFetch(compUrl(cid));
                     const d = r && r.ok ? await r.json().catch(() => null) : null;
                     next = d && d.compensations && typeof d.compensations === 'object'
-                        ? { status: 'ok', items: d.compensations, canManage: d.can_manage === true, today: d.today || '' }
+                        ? { status: 'ok', items: withWrote(cid, d.compensations), canManage: d.can_manage === true, today: d.today || '' }
                         : { status: 'error', code: r ? r.status : 0 };
                 } catch (_) {
                     next = { status: 'error', code: 0 };
@@ -12011,17 +12025,25 @@
                 const v = verdictOf(raw);
                 return v === null ? null : v ? 'passed' : compOf(cid) ? 'compensated' : 'failed';
             };
-            // the writes of the dialog: {ok, data} or {ok: false, error, current}
+            // the writes of the dialog: {ok, data} or {ok: false, error, status, current}. The answer
+            // holds the version that was stored: it counts at once, whatever the next read says
             const compSend = async (cid, control, method, body) => {
                 try {
                     const r = await authFetch(compUrl(cid, control), { method, headers: { 'Content-Type': 'application/json' },
                                                                        body: JSON.stringify(body || {}) });
                     const d = r ? await r.json().catch(() => null) : null;
                     if (r && r.ok && d) {
+                        const row = d.compensation;
+                        if (row && row.control === control && typeof row.version === 'number') {
+                            compWrote.current[cid] = { ...(compWrote.current[cid] || {}), [control]: row };
+                            setComps(prev => (prev[cid] && prev[cid].status === 'ok'
+                                ? { ...prev, [cid]: { ...prev[cid], items: withWrote(cid, prev[cid].items) } } : prev));
+                        }
                         fetchComps(cid);
                         return { ok: true, data: d };
                     }
-                    return { ok: false, error: (d && d.error) || (r ? `HTTP ${r.status}` : t('crAlNoAnswer')), current: d && d.current };
+                    return { ok: false, error: (d && d.error) || (r ? `HTTP ${r.status}` : t('crAlNoAnswer')),
+                             status: r ? r.status : 0, current: d && d.current };
                 } catch (e) {
                     return { ok: false, error: String(e) };
                 }
@@ -12794,6 +12816,23 @@
                         </div>
                     </div>
 
+                    {/* LW Dec 2026 - the marks could not be read: said here as well, every failed control
+                        stays failed and the cards show no compensated count until they can (#728) */}
+                    {compSel && compSel.status === 'error' && (
+                        <div role="status" className="bg-yellow-500/10 border border-yellow-500/30 rounded-lg p-3 text-sm text-yellow-300 flex items-start gap-2"
+                            data-cmp-comp-unread={compSel.code || ''}>
+                            <Icons.AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                            <div className="flex-1 min-w-0">
+                                <p className="font-medium">{t('crCmpCompUnread')}</p>
+                                <p className="text-xs text-yellow-300/80">{t('crCmpCompUnreadHint')}</p>
+                            </div>
+                            <button onClick={() => selectedCluster && fetchComps(selectedCluster.id)} data-cmp-comp-retry=""
+                                className="px-3 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-xs hover:bg-proxmox-hover">
+                                {t('retry')}
+                            </button>
+                        </div>
+                    )}
+
                     {/* Overall score */}
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
                         <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-4">
@@ -12817,7 +12856,7 @@
                                     {s.notChecked > 0 && (
                                         <p className="text-[11px] text-gray-400" title={t('hardenNotCheckedHint')}>{s.notChecked} {t('hardenNotChecked') || 'not checked'}</p>
                                     )}
-                                    {s.compensated > 0 && <p className="text-[11px] text-sky-300" title={t('crCmpCompHint')} data-cmp-compensated={s.compensated}>{crFill(t('crCmpCompensatedN'), { n: s.compensated })}</p>}
+                                    {s.compensated > 0 && <p className="text-[11px] text-blue-300" title={t('crCmpCompHint')} data-cmp-compensated={s.compensated}>{crFill(t('crCmpCompensatedN'), { n: s.compensated })}</p>}
                                 </div>
                             );
                         })()}
@@ -12850,7 +12889,7 @@
                                                 </p>
                                             )}
                                             {/* LW Dec 2026 - compensated results, never among the passed ones (#728) */}
-                                            {s.compensated > 0 && <p className="text-[11px] text-sky-300" title={t('crCmpCompHint')} data-cmp-compensated={s.compensated}>{crFill(t('crCmpCompensatedN'), { n: s.compensated })}</p>}
+                                            {s.compensated > 0 && <p className="text-[11px] text-blue-300" title={t('crCmpCompHint')} data-cmp-compensated={s.compensated}>{crFill(t('crCmpCompensatedN'), { n: s.compensated })}</p>}
                                             {fw.note && (
                                                 <p className="text-[10px] text-yellow-400/80 leading-tight" title={fw.note}>⚠ {fw.note.slice(0, 80)}{fw.note.length > 80 ? '…' : ''}</p>
                                             )}
