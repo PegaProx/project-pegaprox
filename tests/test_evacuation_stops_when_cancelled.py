@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pegaprox.core.manager as mm
 from pegaprox.core.manager import PegaProxManager
 from pegaprox.models.tasks import MaintenanceTask
+import gevent
 
 
 def _mgr():
@@ -33,7 +34,7 @@ def _guests(m, count=3):
 
 
 def test_it_stops_at_the_next_guest(monkeypatch):
-    monkeypatch.setattr(mm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mm.time, 'sleep', lambda s: gevent.sleep(0))
     m = _mgr()
     rows = _guests(m)
     task = MaintenanceTask('n1')
@@ -51,7 +52,7 @@ def test_it_stops_at_the_next_guest(monkeypatch):
 
 
 def test_all_of_them_move_while_it_stays_in_maintenance(monkeypatch):
-    monkeypatch.setattr(mm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mm.time, 'sleep', lambda s: gevent.sleep(0))
     m = _mgr()
     rows = _guests(m)
     task = MaintenanceTask('n1')
@@ -80,7 +81,7 @@ def _moving(m, rows, moved, on_move=None):
 def test_an_exit_before_the_thread_runs_stops_it(monkeypatch):
     # entering registers the task and then sets the Ceph flags and the HA flag over SSH before
     # the thread starts; an exit can land in that time
-    monkeypatch.setattr(mm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mm.time, 'sleep', lambda s: gevent.sleep(0))
     started = []
 
     class _Thread:
@@ -106,7 +107,7 @@ def test_an_exit_before_the_thread_runs_stops_it(monkeypatch):
 
 
 def test_an_exit_during_the_first_read_stops_it(monkeypatch):
-    monkeypatch.setattr(mm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mm.time, 'sleep', lambda s: gevent.sleep(0))
     m = _mgr()
     rows = _guests(m)
     task = MaintenanceTask('n1')
@@ -123,7 +124,7 @@ def test_an_exit_during_the_first_read_stops_it(monkeypatch):
 
 
 def test_an_exit_while_the_target_is_picked_starts_no_move(monkeypatch):
-    monkeypatch.setattr(mm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mm.time, 'sleep', lambda s: gevent.sleep(0))
     m = _mgr()
     rows = _guests(m)
     task = MaintenanceTask('n1')
@@ -169,7 +170,7 @@ def _with_templates(m, rows, count):
 
 
 def test_no_template_moves_after_an_exit_during_the_last_guest(monkeypatch):
-    monkeypatch.setattr(mm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mm.time, 'sleep', lambda s: gevent.sleep(0))
     m = _mgr()
     rows = _guests(m, count=1)
     _with_templates(m, rows, 1)
@@ -185,7 +186,7 @@ def test_no_template_moves_after_an_exit_during_the_last_guest(monkeypatch):
 
 
 def test_an_exit_during_a_template_stops_the_next_one(monkeypatch):
-    monkeypatch.setattr(mm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mm.time, 'sleep', lambda s: gevent.sleep(0))
     m = _mgr()
     rows = _guests(m, count=1)
     _with_templates(m, rows, 2)

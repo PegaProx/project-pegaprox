@@ -18,7 +18,7 @@ from pegaprox.globals import (
     cluster_managers, active_sessions, users_db,
     task_pegaprox_users_cache, task_pegaprox_users_lock,
 )
-from pegaprox.core.db import get_db
+from pegaprox.core.db import get_db, current_ui_layout
 from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.utils.rbac import acts_as_admin
 
@@ -47,6 +47,22 @@ def load_server_settings():
         # default → the drift scanner is detect-only (never writes to a production SDN
         # uninvited); opt in to let it re-push the desired definition to drifted members.
         'multi_sdn_drift_reconcile': False,
+        # MK Nov 2026 - OCFS2 datastores: nothing is written to a node or formatted while the
+        # first is off, and a mounted datastore is not grown online unless both are on
+        # (core/ocfs2_state.py). Written by their own path, see save_server_settings.
+        # Online grow is on until saved, as ocfs2_state.SWITCH_DEFAULTS has it: the lab ran
+        # it under load and cut off half way
+        'ocfs2_enabled': False,
+        'ocfs2_online_grow': True,
+        # the same for heartbeat regions changed while o2cb runs (on until saved: the lab ran
+        # them in every region stage, see ocfs2_state.SWITCH_DEFAULTS), and reflink clones
+        'ocfs2_online_regions': True,
+        'ocfs2_fast_clone': False,
+        # MK Dec 2026 - a node whose journal of a datastore aborted fences itself, on until saved
+        # (ocfs2_state.SWITCH_DEFAULTS); the nodes get it with their node scripts
+        'ocfs2_journal_fence': True,
+        # MK Dec 2026 - and the VM start guard of the nodes, on until saved as well
+        'ocfs2_vm_start_guard': True,
         # MK: Mar 2026 - ACME / Let's Encrypt auto-certs (#96)
         'acme_enabled': False,
         'acme_email': '',
@@ -200,6 +216,11 @@ def load_server_settings():
         'ui_layout_lock': '',
         'ui_language_lock': '',
         'ui_lock_admins': False,
+        # MK Dec 2026 (#1132) - the SMART history of the disks (background/smart_history.py):
+        # off until an admin switches it on, because a SMART read can wake a disk from
+        # standby; then one pass every smart_history_interval minutes
+        'smart_history_enabled': False,
+        'smart_history_interval': 15,
     }
     
     try:
@@ -291,9 +312,17 @@ def save_server_settings(settings):
         # MK Nov 2026 - nor the federation switches, which have their own routes: a settings
         # form that saves back what it read a while ago would undo a toggle
         from pegaprox.core.federation import SETTING_KEY as FEDERATION_SWITCH, DR_SETTING_KEY
+        # nor the OCFS2 switches, for the same reason and worse: one switched off to stop
+        # the node writes would be on again. The settings save writes them one by one
+        # (ocfs2_state.save_switch), and a config restore leaves them as they are here
+        from pegaprox.core.ocfs2_state import SWITCHES as OCFS2_SWITCHES
+        # MK Dec 2026 (#1132) - nor the SMART history switch and its interval: switched off
+        # because the reads wake disks, it must stay off. The settings save and a restore
+        # write them through smart_history.save, each turn with its audit line
+        from pegaprox.background.smart_history import SWITCH as SMART_SWITCH, INTERVAL as SMART_INTERVAL
         settings = {k: v for k, v in settings.items()
                     if k not in (STAMPS_ZONE_SETTING, BANNERS_KEY, FEDERATION_SWITCH,
-                                 DR_SETTING_KEY)}
+                                 DR_SETTING_KEY, SMART_SWITCH, SMART_INTERVAL) + OCFS2_SWITCHES}
         db = get_db()
         db.save_server_settings(settings)
         return True
@@ -304,9 +333,9 @@ def save_server_settings(settings):
 
 # The layouts and languages an admin can pin for everyone (#1189, #1167). The languages are
 # the ones the UI ships, SUPPORTED_LANGS in web/src/contexts.js.
-# MK Nov 2026 - corporate-redesigned can be pinned as well. A corporate lock still means the
-# classic Corporate, which is frozen, so without it nobody could be given the redesign
-UI_LAYOUT_LOCKS = ('modern', 'corporate', 'corporate-redesigned', 'cloud')
+# MK Dec 2026 - classic Corporate is gone with 1.6. A save that still names 'corporate' (an
+# older page, a script) pins the redesign, and a stored one reads as that (current_ui_layout)
+UI_LAYOUT_LOCKS = ('modern', 'corporate-redesigned', 'cloud')
 UI_LANGUAGE_LOCKS = ('de', 'en', 'it', 'fr', 'es', 'pt', 'ko', 'zh', 'pl', 'ru')
 UI_LOCKED = 'UI_LOCKED'
 
@@ -338,9 +367,12 @@ def apply_ui_lock(source, settings):
         if key not in source:
             continue
         value = source.get(key)
-        if not isinstance(value, str) or value.strip() not in ('',) + allowed:
+        value = value.strip() if isinstance(value, str) else None
+        if key == 'ui_layout_lock':
+            value = current_ui_layout(value)
+        if value is None or value not in ('',) + allowed:
             return '', f"{key} is empty or one of {', '.join(allowed)}"
-        changes[key] = value.strip()
+        changes[key] = value
     if 'ui_lock_admins' in source:
         flag = _checkbox(source.get('ui_lock_admins'))
         if flag is None:
@@ -365,10 +397,10 @@ def ui_lock(settings=None):
     """The lock as GET /api/interface/lock hands it out: {'layout', 'language', 'admins'}.
 
     A stored value outside the lists counts as no lock, as a restored or hand-edited
-    config can bring one."""
+    config can bring one. A stored 'corporate' pins the redesign."""
     if settings is None:
         settings = load_server_settings()
-    layout = settings.get('ui_layout_lock')
+    layout = current_ui_layout(settings.get('ui_layout_lock'))
     language = settings.get('ui_language_lock')
     layout = layout if isinstance(layout, str) and layout in UI_LAYOUT_LOCKS else ''
     language = language if isinstance(language, str) and language in UI_LANGUAGE_LOCKS else ''
@@ -489,6 +521,10 @@ def get_connected_manager(cluster_id):
         return None, (jsonify({'error': 'Cluster not found'}), 404)
     manager = cluster_managers[cluster_id]
     if not manager.is_connected:
+        if cluster_paused(manager):
+            # not connected on purpose: the UI says paused, not offline
+            return None, (jsonify({'error': CLUSTER_PAUSED_TEXT, 'code': 'CLUSTER_PAUSED',
+                                   'paused': True, 'offline': True}), 503)
         return None, (jsonify({
             'error': 'Cluster not connected',
             'offline': True,
@@ -612,6 +648,18 @@ def unambiguous_account(view):
     return guarded
 
 
+def kept_at_its_site(cluster_id):
+    """The answer for another site's cluster (its id carries the site after a '~', which no
+    cluster id of this instance holds) on a route that keeps its data on this instance
+    (schedules): that site leads the cluster and runs what is kept for it, so a row stored
+    here would never run. None for any other id."""
+    from flask import jsonify
+    if not isinstance(cluster_id, str) or '~' not in cluster_id or cluster_id in cluster_managers:
+        return None
+    return jsonify({'error': 'This is kept at the site that leads the cluster - set it up '
+                             'there', 'code': 'FED_KEPT_THERE'}), 409
+
+
 def check_cluster_access(cluster_id):
     """Check if current user can access a cluster based on tenant or VM ACLs.
     Returns (True, None) if allowed, (False, error_response) if not.
@@ -641,6 +689,27 @@ def check_cluster_access(cluster_id):
             pass
         return False, (jsonify({'error': 'Access denied to this cluster'}), 403)
     return True, None
+
+
+_BACKUP_VOLID_RES = (
+    re.compile(r'[A-Za-z][A-Za-z0-9_.-]*:backup/(vm|ct)/([1-9][0-9]*)/[^/\s]+'),
+    re.compile(r'[A-Za-z][A-Za-z0-9_.-]*:backup/vzdump-(qemu|lxc|openvz)-([1-9][0-9]*)-[^/\s]+'),
+)
+
+
+def backup_volid_guest(volid):
+    """(vmid, 'qemu' or 'lxc') of the guest a backup was taken of, or None when `volid` is not
+    a backup volume id of either shape PVE hands out: storage:backup/(vm|ct)/<id>/<time> of a
+    backup server, storage:backup/vzdump-<type>-<id>-... of a file storage.
+
+    MK Nov 2026 - the restore, verify and delete routes found the id anywhere in the string, so
+    a path of the host with /ct/<own id>/ in it passed as a backup of the caller's own guest,
+    and PVE restores a path as root when PegaProx signs in with root@pam's password."""
+    for rx in _BACKUP_VOLID_RES:
+        m = rx.fullmatch(str(volid or ''))
+        if m:
+            return int(m.group(2)), ('qemu' if m.group(1) in ('vm', 'qemu') else 'lxc')
+    return None
 
 
 def caller_is_scoped(user, cluster_id):
@@ -759,7 +828,9 @@ def alert_scope(user, cluster_id):
 # HA rules held off over them, which the maintenance plan does not show such a caller either.
 # Status, counts and the note stay; the note names no guest.
 MAINTENANCE_GUEST_FIELDS = ('failed_vms', 'pending_vms', 'current_vm', 'off_pin_vms',
-                            'templates_moved', 'templates_left', 'ha_rules_off', 'ha_rules_kept_on')
+                            'templates_moved', 'templates_left', 'ha_rules_off', 'ha_rules_kept_on',
+                            # how the node left its OCFS2 domain: a busy leave names what held a mount
+                            'ocfs2')
 
 
 def sees_whole_maintenance(user, cluster_id):
@@ -808,19 +879,21 @@ def guest_nodes_of(user, cluster_id, mgr, max_age=0):
     which nodes they may read. Asked guest by guest: get_user_vms knows the VM-ACLs only, so a
     caller confined by a pool came back as unrestricted (#1081). Raises when the guest list did
     not answer - an unread list is not a caller without guests."""
-    from pegaprox.utils.rbac import user_can_access_vm
+    from pegaprox.utils.rbac import user_vm_access
     if mgr is None:
         raise LookupError(f'no manager for {cluster_id}')
     rows = mgr.get_vm_resources(max_age=max_age) if max_age else mgr.get_vm_resources()
     if getattr(rows, 'unavailable', False):
         raise RuntimeError(f'the guest list of {cluster_id} did not answer')
+    # the account read once for all guests, not the per-VM gate per row
+    may_view = user_vm_access(user, cluster_id, 'vm.view')
     nodes = set()
     for r in rows or []:
         node = r.get('node')
         # one guest per node is enough, the rest of that node is not asked
         if not node or node in nodes or not str(r.get('vmid', '')).isdigit():
             continue
-        if user_can_access_vm(user, cluster_id, int(r['vmid']), 'vm.view', r.get('type')):
+        if may_view(int(r['vmid']), r.get('type')):
             nodes.add(node)
     return nodes
 
@@ -967,19 +1040,24 @@ def scope_vm_rows(cluster_id, rows, *, vmid_key='vmid', type_key='type'):
 
     Admins and plain cluster-wide operators keep every row (user_can_access_vm returns True for
     them); a pool-/ACL-scoped caller is confined to their VMs. A row whose vmid can't be parsed
-    is dropped (fail closed). Cheap at scale: the pool-perm read behind user_can_access_vm is
-    request-memoised (rbac._pool_perms_for), so this is one DB read for the whole list."""
+    is dropped (fail closed).
+
+    MK Dec 2026 - this asked user_can_access_vm row by row, and that is four or five SQL
+    statements and a walk over the cluster's ACL rows per guest: 2-3 s of blocked hub for one
+    global search at 10k guests, for a plain operator as well. user_vm_access reads the account
+    once and answers each row from that."""
     from flask import request
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm
+    from pegaprox.utils.rbac import user_vm_access
     user = build_authz_user(request.session.get('user', ''), request.session)
+    may_view = user_vm_access(user, cluster_id, 'vm.view')
     out = []
     for r in rows or []:
         try:
             vmid = int(r.get(vmid_key))
         except (TypeError, ValueError):
             continue
-        if user_can_access_vm(user, cluster_id, vmid, 'vm.view', r.get(type_key)):
+        if may_view(vmid, r.get(type_key)):
             out.append(r)
     return out
 
@@ -1274,13 +1352,31 @@ def node_shell_refusal(mgr):
     operator types into the dialog and never went through _ssh_connect, so with SSH
     switched off a node shell still opened. Only the switch counts here. A cluster
     without SSH credentials of its own still has a shell, the login is the operator's.
-    Asked by the main port shell and by the two answers the SSH server on port+2 opens
-    its shell with (ws token validate, cluster-creds), so that server cannot get round it.
+    Asked by the node shell socket (api/vms.py) and by the ws token validate call.
     """
     from pegaprox.utils.ssh import ssh_blocked_for
+    if mgr is not None and cluster_paused(mgr):
+        return CLUSTER_PAUSED_TEXT
     if mgr is not None and ssh_blocked_for(mgr) == 'SSH_DISABLED':
         return NODE_SHELL_SSH_OFF
     return None
+
+
+# MK Dec 2026 - a paused cluster (POST /api/clusters/<id>/pause) gets no call from PegaProx
+CLUSTER_PAUSED_TEXT = 'The cluster is paused in PegaProx - resume it first'
+
+
+def cluster_paused(mgr):
+    """Whether an admin paused this manager's cluster."""
+    return getattr(getattr(mgr, 'config', None), 'paused', False) is True
+
+
+def paused_refusal(mgr):
+    """409 for a route that would reach a paused cluster, None for any other."""
+    from flask import jsonify
+    if not cluster_paused(mgr):
+        return None
+    return jsonify({'error': CLUSTER_PAUSED_TEXT, 'code': 'CLUSTER_PAUSED', 'paused': True}), 409
 
 
 # NS Oct 2026 - an XCP-ng pool asks for its own xapi.vm.* permission next to the vm.* one,
@@ -1697,7 +1793,7 @@ def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
     and that is still in it gets one more try, and the negative affinity rules come back on.
     A node someone else put into maintenance is left alone. Returns what stays undone, for
     the log and the answer of a cancel: [{'kind': 'maintenance', 'node'}, {'kind': 'ha_rules',
-    'rules'}]."""
+    'rules'}]; a node an OCFS2 rejoin job takes out later is there with pending and job."""
     from pegaprox.core import rolling_runs
     state = rolling_runs.current(mgr) or {}
     try:
@@ -1726,9 +1822,17 @@ def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
             except Exception as e:
                 logging.error(f"[RollingUpdate] exit of the maintenance of {nn} failed: {e}")
                 ok = False
+            from pegaprox.core import ocfs2_maint
+            job = None if ok else ocfs2_maint.rejoin_job_of(mgr, nn)
             if ok:
                 rolling_runs.change(mgr, node=(nn, {'in_maintenance': False}),
                                     log=f"✓ {nn} maintenance cleared on retry")
+            elif job:
+                # the job takes it out once its datastores are mounted again
+                rolling_runs.change(mgr, log=f"{nn}: maintenance ends through the OCFS2 rejoin job {job}")
+                # MK Dec 2026 - still in maintenance until then, and the report of a cancel
+                # is kept: a rejoin that fails later writes only its own job row
+                undone.append({'kind': 'maintenance', 'node': nn, 'pending': True, 'job': job})
             else:
                 rolling_runs.change(mgr, add={'failed_nodes': {'node': nn, 'error': 'Stuck in maintenance after rolling update'}},
                                     log=f"✗ {nn} STILL stuck - run `ha-manager crm-command node-maintenance "

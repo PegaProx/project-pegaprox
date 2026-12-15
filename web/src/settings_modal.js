@@ -645,6 +645,21 @@
         // disk-list wants the installer's raw names; a by-id path never matches (_is_disk_path)
         const aiDiskNameOk = (n) => AUTOINSTALL_DISK_NAME_RE.test(n) && !n.startsWith('disk/');
 
+        // LW Dec 2026 - a bond and a VLAN tag for the management port ([network.bond],
+        // [network.vlan]). Same lists and bounds as the backend; both need a 9.3-1 or
+        // newer ISO, an older installer refuses the file.
+        const AUTOINSTALL_BOND_MODES = ['balance-rr', 'active-backup', 'balance-xor', 'broadcast', '802.3ad', 'balance-tlb', 'balance-alb'];
+        const AUTOINSTALL_BOND_HASHED = ['802.3ad', 'balance-xor'];
+        const AUTOINSTALL_BOND_HASH_POLICIES = ['layer2', 'layer2+3', 'layer3+4'];
+        const AUTOINSTALL_BOND_GUEST_UNSAFE = ['balance-tlb', 'balance-alb'];
+        const AUTOINSTALL_VLAN_MIN = 2, AUTOINSTALL_VLAN_MAX = 4094;
+        const AUTOINSTALL_MAC_RE = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/;
+        // one per line or comma separated, any of the usual spellings, written the way Linux shows them
+        const aiMacList = (txt) => String(txt || '').split(/[\s,;]+/).filter(Boolean).map(m => {
+            const hex = m.replace(/[:.\-]/g, '').toLowerCase();
+            return /^[0-9a-f]{12}$/.test(hex) ? hex.match(/../g).join(':') : m;
+        });
+
         const aiCryptOk = (v) => AUTOINSTALL_CRYPT_RE.some(re => re.test(v || ''));
 
         // returns a translation key, '' when fine. domainOnly = the DHCP fallback domain
@@ -749,7 +764,10 @@
         // The one-time token plus the finished prepare-iso command. Shared by the
         // editor's reveal box and the wizard's last page so both print the same thing.
         // CopyButton has the textarea fallback, so this also copies over plain http.
-        function AutoInstallTokenBox({ t, reveal, onCopied, onDismiss }) {
+        // LW Dec 2026 - isoNote: what the profile needs of the ISO (a bond or VLAN: 9.3-1). It stands where
+        // the hint for older ISO tools would: their fallback puts the token in access logs, and an older
+        // installer refuses such an answer file anyway
+        function AutoInstallTokenBox({ t, reveal, onCopied, onDismiss, isoNote }) {
             const cmd = autoInstallPrepareCmd(reveal.token, reveal.fp);
             const copyBtn = (value) => (
                 <span className="shrink-0 inline-flex" onClickCapture={() => onCopied && onCopied()}>
@@ -780,7 +798,9 @@
                             <pre className="flex-1 px-3 py-2 bg-black/40 rounded text-xs text-gray-200 overflow-x-auto whitespace-pre">{cmd}</pre>
                             {copyBtn(cmd)}
                         </div>
-                        <div className="text-[11px] text-gray-500 mt-1">{t('autoInstallOldIsoHint')}</div>
+                        {isoNote
+                            ? <div className="text-[11px] text-yellow-300 mt-1" data-ai-iso-note="">{isoNote}</div>
+                            : <div className="text-[11px] text-gray-500 mt-1">{t('autoInstallOldIsoHint')}</div>}
                     </div>
                 </div>
             );
@@ -1379,6 +1399,8 @@
                     host_mode: 'fixed', host_touched: false, fqdn: '', dhcp_domain: '', mailto: '',
                     pw_mode: 'set', root_password_hashed: '', pasted_hash: '', ssh_keys: '',
                     net_mode: 'dhcp', cidr: '', gateway: '', dns: '', nic_by: 'mac', nic_mac: '', nic_name: '',
+                    port_mode: 'single', bond_mode: 'active-backup', bond_by: 'mac', bond_macs: '', bond_name: '',
+                    bond_hash: '', bond_primary: '', vlan: '',
                     filesystem: 'ext4', raid: '', disk_by: 'name', disks: [], filter_key: 'ID_SERIAL', filter_glob: '',
                     wipe_ack: false, enabled: true, callback_url: ''
                 };
@@ -1415,6 +1437,9 @@
             const maxUses = (d) => d.servers === 'one' ? 1 : (d.servers === 'unlimited' ? 0 : (parseInt(d.several, 10) || 0));
             const sshLines = (txt) => String(txt || '').split('\n').map(s => s.trim()).filter(Boolean);
             const macHex = (v) => String(v || '').trim().replace(/[:\-]/g, '').toLowerCase();
+            // a tag only goes with a static address; with DHCP the host keeps the one the installer booted with
+            const vlanOf = (d) => d.net_mode === 'static' ? String(d.vlan || '').trim() : '';
+            const bondVlan = (d) => d.port_mode === 'bond' || !!vlanOf(d);
 
             const set = (patch) => {
                 setDraft(d => ({ ...d, ...patch }));
@@ -1439,11 +1464,26 @@
                 };
                 const keys = sshLines(d.ssh_keys);
                 if (keys.length) g.root_ssh_keys = keys;
-                // from-dhcp must carry nothing else, the installer refuses unknown fields there
+                // from-dhcp carries nothing but a bond, the installer refuses unknown fields there
                 const network = d.net_mode === 'dhcp' ? { source: 'from-dhcp' } : {
-                    source: 'from-answer', cidr: d.cidr.trim(), gateway: d.gateway.trim(), dns: d.dns.trim(),
-                    filter: d.nic_by === 'mac' ? { ID_NET_NAME_MAC: '*' + macHex(d.nic_mac) } : { ID_NET_NAME: d.nic_name.trim() }
+                    source: 'from-answer', cidr: d.cidr.trim(), gateway: d.gateway.trim(), dns: d.dns.trim()
                 };
+                if (d.port_mode === 'bond') {
+                    // bond0 is the management port then, a NIC filter would only be ignored
+                    const macs = aiMacList(d.bond_macs);
+                    const bond = { mode: d.bond_mode };
+                    if (d.bond_by === 'mac') bond.members = macs;
+                    else bond.filter = { ID_NET_NAME: d.bond_name.trim() };
+                    if (AUTOINSTALL_BOND_HASHED.includes(d.bond_mode) && d.bond_hash) bond.hash_policy = d.bond_hash;
+                    // the select only offers members, so one that left the list is not sent
+                    if (d.bond_mode === 'active-backup' && d.bond_by === 'mac' && macs.includes(d.bond_primary)) {
+                        bond.primary_interface = d.bond_primary;
+                    }
+                    network.bond = bond;
+                } else if (d.net_mode !== 'dhcp') {
+                    network.filter = d.nic_by === 'mac' ? { ID_NET_NAME_MAC: '*' + macHex(d.nic_mac) } : { ID_NET_NAME: d.nic_name.trim() };
+                }
+                if (vlanOf(d)) network.vlan = { vid: Number(vlanOf(d)) };
                 const disk = { filesystem: d.filesystem };
                 if (d.filesystem === 'zfs' || d.filesystem === 'btrfs') disk.raid = d.raid;
                 if (d.disk_by === 'name') disk.disk_list = d.disks;
@@ -1517,13 +1557,35 @@
                     };
                     ipCheck('gateway', d.gateway.trim());
                     ipCheck('dns', d.dns.trim());
-                    if (d.nic_by === 'mac') {
+                    if (d.port_mode === 'bond') {
+                        // bond0 is the port, its members are checked below
+                    } else if (d.nic_by === 'mac') {
                         if (!d.nic_mac.trim()) errs.nic_mac = t('required');
                         else if (!/^[0-9a-f]{12}$/.test(macHex(d.nic_mac))) errs.nic_mac = t('autoInstallErrMac');
                     } else {
                         const g = d.nic_name.trim();
                         if (!g) errs.nic_name = t('required');
                         else if (!AUTOINSTALL_GLOB_RE.test(g)) errs.nic_name = t('autoInstallErrPattern');
+                    }
+                    const vid = vlanOf(d);
+                    if (vid && (!/^[0-9]{1,4}$/.test(vid) || Number(vid) < AUTOINSTALL_VLAN_MIN || Number(vid) > AUTOINSTALL_VLAN_MAX)) {
+                        errs.vlan = t('autoInstallErrVlan');
+                    }
+                }
+                if (step === 3 && d.port_mode === 'bond') {
+                    if (!AUTOINSTALL_BOND_MODES.includes(d.bond_mode)) errs.bond_mode = t('required');
+                    if (d.bond_by === 'mac') {
+                        const macs = aiMacList(d.bond_macs);
+                        const bad = macs.find(m => !AUTOINSTALL_MAC_RE.test(m));
+                        const dup = macs.find((m, i) => macs.indexOf(m) !== i);
+                        if (!macs.length) errs.bond_macs = t('required');
+                        else if (bad) errs.bond_macs = `${bad}: ${t('autoInstallErrMac')}`;
+                        else if (dup) errs.bond_macs = t('autoInstallErrBondDup').replace('{mac}', dup);
+                        else if (macs.length < 2) errs.bond_macs = t('autoInstallErrBondTwo');
+                    } else {
+                        const g = d.bond_name.trim();
+                        if (!g) errs.bond_name = t('required');
+                        else if (!AUTOINSTALL_GLOB_RE.test(g)) errs.bond_name = t('autoInstallErrPattern');
                     }
                 }
                 if (step === 4) {
@@ -1646,6 +1708,9 @@
                 'global.root_ssh_keys': [2, 'ssh_keys'],
                 'network.source': [3, 'net_mode'], 'network.cidr': [3, 'cidr'], 'network.gateway': [3, 'gateway'],
                 'network.dns': [3, 'dns'], 'network.filter': [3, draft.nic_by === 'mac' ? 'nic_mac' : 'nic_name'],
+                'network.bond.mode': [3, 'bond_mode'], 'network.bond.members': [3, draft.bond_by === 'mac' ? 'bond_macs' : 'bond_name'],
+                'network.bond.filter': [3, 'bond_name'], 'network.bond.hash_policy': [3, 'bond_hash'],
+                'network.bond.primary_interface': [3, 'bond_primary'], 'network.vlan': [3, 'vlan'],
                 'disk.filesystem': [4, 'filesystem'], 'disk.raid': [4, 'raid'], 'disk.disk_list': [4, 'disks'],
                 'disk.filter': [4, 'filter_glob']
             })[key] || null;
@@ -1952,6 +2017,10 @@
                         const cidr = draft.cidr.trim(), gw = draft.gateway.trim();
                         const fam = cidr && !aiCidrError(cidr) ? aiIpFamily(cidr.split('/')[0]) : 0;
                         const gwOutside = fam && aiIpFamily(gw) === fam && !aiSameNet(cidr, gw);
+                        const isStatic = draft.net_mode === 'static';
+                        const bonded = draft.port_mode === 'bond';
+                        // the preferred port is one of the members typed so far
+                        const members = aiMacList(draft.bond_macs).filter(m => AUTOINSTALL_MAC_RE.test(m));
                         return (
                             <div className="space-y-4">
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
@@ -1959,7 +2028,7 @@
                                     {choice(draft.net_mode === 'static', () => pick({ net_mode: 'static' }), t('autoInstallNetStatic'), t('autoInstallNetStaticHint'))}
                                 </div>
                                 {errLine('net_mode')}
-                                {draft.net_mode === 'static' && (
+                                {isStatic && (
                                     <>
                                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                                             <div>
@@ -1982,33 +2051,123 @@
                                             </div>
                                         </div>
                                         {gwOutside && warn(t('autoInstallGatewayOutside'))}
+                                    </>
+                                )}
+                                <div>
+                                    <div className={labelCls}>{t('autoInstallMgmtPort')}</div>
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                        {choice(!bonded, () => pick({ port_mode: 'single' }), t('autoInstallPortSingle'),
+                                            isStatic ? t('autoInstallPortSingleHint') : t('autoInstallPortSingleDhcpHint'))}
+                                        {choice(bonded, () => pick({ port_mode: 'bond' }), t('autoInstallPortBond'), t('autoInstallPortBondHint'))}
+                                    </div>
+                                </div>
+                                {isStatic && !bonded && (
+                                    <div>
+                                        <div className={labelCls}>{t('autoInstallNic')}</div>
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                            {choice(draft.nic_by === 'mac', () => pick({ nic_by: 'mac' }), t('autoInstallNicByMac'))}
+                                            {choice(draft.nic_by === 'name', () => pick({ nic_by: 'name' }), t('autoInstallNicByName'))}
+                                        </div>
+                                        <div className="mt-2">
+                                            {draft.nic_by === 'mac' ? (
+                                                <>
+                                                    <input id="aiw-mac" value={draft.nic_mac} placeholder="3c:ec:ef:12:34:56" aria-label={t('autoInstallNicByMac')}
+                                                        onChange={e => set({ nic_mac: e.target.value })}
+                                                        className={`${inputCls('nic_mac')} font-mono`} {...aria('nic_mac')} />
+                                                    {errLine('nic_mac')}
+                                                </>
+                                            ) : (
+                                                <>
+                                                    <input id="aiw-nic" value={draft.nic_name} placeholder="enp1s0*" aria-label={t('autoInstallNicByName')}
+                                                        onChange={e => set({ nic_name: e.target.value })}
+                                                        className={`${inputCls('nic_name')} font-mono`} {...aria('nic_name')} />
+                                                    {errLine('nic_name') || hint(t('autoInstallNicNameHint'))}
+                                                </>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+                                {bonded && (
+                                    <div className="space-y-4">
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                            <div>
+                                                <label htmlFor="aiw-bond-mode" className={labelCls}>{t('autoInstallBondMode')}</label>
+                                                <select id="aiw-bond-mode" value={draft.bond_mode} onChange={e => set({ bond_mode: e.target.value })}
+                                                    className={inputCls('bond_mode')} {...aria('bond_mode')}>
+                                                    {AUTOINSTALL_BOND_MODES.map(m => <option key={m} value={m}>{m === '802.3ad' ? '802.3ad (LACP)' : m}</option>)}
+                                                </select>
+                                                {errLine('bond_mode') || (draft.bond_mode === '802.3ad' ? hint(t('autoInstallBondLacpHint')) : null)}
+                                            </div>
+                                            {AUTOINSTALL_BOND_HASHED.includes(draft.bond_mode) && (
+                                                <div>
+                                                    <label htmlFor="aiw-bond-hash" className={labelCls}>{t('autoInstallBondHash')}</label>
+                                                    <select id="aiw-bond-hash" value={draft.bond_hash} onChange={e => set({ bond_hash: e.target.value })}
+                                                        className={inputCls('bond_hash')} {...aria('bond_hash')}>
+                                                        {AUTOINSTALL_BOND_HASH_POLICIES.map(h => (
+                                                            <option key={h} value={h === 'layer2' ? '' : h}>{h === 'layer2' ? `${h} (${t('default')})` : h}</option>
+                                                        ))}
+                                                    </select>
+                                                    {errLine('bond_hash')}
+                                                </div>
+                                            )}
+                                            {draft.bond_mode === 'active-backup' && draft.bond_by === 'mac' && (
+                                                <div>
+                                                    <label htmlFor="aiw-bond-primary" className={labelCls}>{t('autoInstallBondPrimary')}</label>
+                                                    <select id="aiw-bond-primary" value={members.includes(draft.bond_primary) ? draft.bond_primary : ''}
+                                                        onChange={e => set({ bond_primary: e.target.value })}
+                                                        className={`${inputCls('bond_primary')} font-mono`} {...aria('bond_primary')}>
+                                                        <option value="">-</option>
+                                                        {members.map(m => <option key={m} value={m}>{m}</option>)}
+                                                    </select>
+                                                    {errLine('bond_primary')}
+                                                </div>
+                                            )}
+                                        </div>
+                                        {AUTOINSTALL_BOND_GUEST_UNSAFE.includes(draft.bond_mode) && warn(t('autoInstallBondAlbWarn'))}
                                         <div>
-                                            <div className={labelCls}>{t('autoInstallNic')}</div>
+                                            <div className={labelCls}>{t('autoInstallBondPorts')}</div>
                                             <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                                                {choice(draft.nic_by === 'mac', () => pick({ nic_by: 'mac' }), t('autoInstallNicByMac'))}
-                                                {choice(draft.nic_by === 'name', () => pick({ nic_by: 'name' }), t('autoInstallNicByName'))}
+                                                {choice(draft.bond_by === 'mac', () => pick({ bond_by: 'mac' }), t('autoInstallNicByMac'))}
+                                                {choice(draft.bond_by === 'name', () => pick({ bond_by: 'name' }), t('autoInstallNicByName'))}
                                             </div>
                                             <div className="mt-2">
-                                                {draft.nic_by === 'mac' ? (
+                                                {draft.bond_by === 'mac' ? (
                                                     <>
-                                                        <input id="aiw-mac" value={draft.nic_mac} placeholder="3c:ec:ef:12:34:56" aria-label={t('autoInstallNicByMac')}
-                                                            onChange={e => set({ nic_mac: e.target.value })}
-                                                            className={`${inputCls('nic_mac')} font-mono`} {...aria('nic_mac')} />
-                                                        {errLine('nic_mac')}
+                                                        <textarea id="aiw-bond-macs" rows={2} spellCheck={false} value={draft.bond_macs}
+                                                            placeholder={'3c:ec:ef:12:34:56\n3c:ec:ef:12:34:57'} aria-label={t('autoInstallNicByMac')}
+                                                            onChange={e => set({ bond_macs: e.target.value })}
+                                                            className={`${inputCls('bond_macs')} font-mono text-xs`} {...aria('bond_macs')} />
+                                                        {errLine('bond_macs') || hint(t('autoInstallBondMacsHint'))}
                                                     </>
                                                 ) : (
                                                     <>
-                                                        <input id="aiw-nic" value={draft.nic_name} placeholder="enp1s0*" aria-label={t('autoInstallNicByName')}
-                                                            onChange={e => set({ nic_name: e.target.value })}
-                                                            className={`${inputCls('nic_name')} font-mono`} {...aria('nic_name')} />
-                                                        {errLine('nic_name') || hint(t('autoInstallNicNameHint'))}
+                                                        <input id="aiw-bond-name" value={draft.bond_name} placeholder="enp65s0f*" aria-label={t('autoInstallNicByName')}
+                                                            onChange={e => set({ bond_name: e.target.value })}
+                                                            className={`${inputCls('bond_name')} font-mono`} {...aria('bond_name')} />
+                                                        {errLine('bond_name') || hint(t('autoInstallBondNameHint'))}
                                                     </>
                                                 )}
                                             </div>
                                         </div>
-                                        {multi && warn(t('autoInstallSameIpWarn'), t('autoInstallSwitchDhcp'), () => pick({ net_mode: 'dhcp' }))}
-                                    </>
+                                    </div>
                                 )}
+                                {isStatic ? (
+                                    <div>
+                                        <label htmlFor="aiw-vlan" className={labelCls}>{t('vlanTag')}</label>
+                                        <div className="max-w-xs">
+                                            <input id="aiw-vlan" inputMode="numeric" value={draft.vlan} placeholder="10"
+                                                onChange={e => set({ vlan: e.target.value })} className={`${inputCls('vlan')} font-mono`} {...aria('vlan')} />
+                                        </div>
+                                        {errLine('vlan') || hint(t('autoInstallVlanHint'))}
+                                    </div>
+                                ) : hint(t('autoInstallVlanDhcpHint'))}
+                                {bondVlan(draft) && (
+                                    <p className="flex items-center gap-2 text-xs text-gray-500">
+                                        <Icons.Info />
+                                        {t('autoInstallBondVlanIso')}
+                                    </p>
+                                )}
+                                {isStatic && multi && warn(t('autoInstallSameIpWarn'), t('autoInstallSwitchDhcp'), () => pick({ net_mode: 'dhcp' }))}
                             </div>
                         );
                     }
@@ -2123,6 +2282,8 @@
                     : (d.servers === 'unlimited' ? t('autoInstallUnlimitedServers') : `${t('autoInstallServerCount')}: ${d.several}`);
                 const kb = (AUTOINSTALL_KEYBOARDS.find(k => k[0] === d.keyboard) || [d.keyboard, d.keyboard])[1];
                 const keys = sshLines(d.ssh_keys).length;
+                const bond = d.port_mode !== 'bond' ? '' : `${t('autoInstallPortBond')} ${d.bond_mode}: `
+                    + (d.bond_by === 'mac' ? aiMacList(d.bond_macs).join(', ') : d.bond_name.trim());
                 return [
                     [0, [d.name.trim(), servers, cl ? (cl.display_name || cl.name || cl.id) : d.target_cluster_id,
                          d.expires_local ? `${t('autoInstallExpires')} ${new Date(d.expires_local).toLocaleString()}` : '']],
@@ -2131,9 +2292,10 @@
                          d.mailto.trim()]],
                     [2, [d.pw_mode === 'paste' ? t('autoInstallPasteHash') : t('autoInstallPwSet'),
                          keys ? t('autoInstallSshKeyCount').replace('{n}', String(keys)) : '']],
-                    [3, d.net_mode === 'dhcp' ? [t('autoInstallNetDhcp')]
+                    [3, d.net_mode === 'dhcp' ? [t('autoInstallNetDhcp'), bond]
                         : [d.cidr.trim(), `${t('gateway')} ${d.gateway.trim()}`, `${t('dnsServer')} ${d.dns.trim()}`,
-                           d.nic_by === 'mac' ? `MAC ${d.nic_mac.trim()}` : d.nic_name.trim()]],
+                           bond || (d.nic_by === 'mac' ? `MAC ${d.nic_mac.trim()}` : d.nic_name.trim()),
+                           vlanOf(d) ? `VLAN ${vlanOf(d)}` : '']],
                     [4, [({ ext4: 'ext4', xfs: 'xfs', zfs: 'ZFS', btrfs: 'Btrfs' })[d.filesystem] + (zfsLike ? ` ${d.raid}` : ''),
                          d.disk_by === 'name' ? d.disks.join(', ') : `${d.filter_key} = ${d.filter_glob.trim()}`]]
                 ];
@@ -2226,7 +2388,7 @@
 
                         <p className="flex items-center gap-2 text-xs text-gray-500">
                             <Icons.Info />
-                            {t('autoInstallIsoMin')}
+                            {bondVlan(draft) ? t('autoInstallBondVlanIso') : t('autoInstallIsoMin')}
                         </p>
 
                         {createError && (
@@ -2245,7 +2407,8 @@
                         <Icons.CheckCircle />
                         <span>{t('autoInstallCreated')}: <span className="text-white">{result.name}</span></span>
                     </div>
-                    <AutoInstallTokenBox t={t} reveal={result} onCopied={() => setCopied(true)} />
+                    <AutoInstallTokenBox t={t} reveal={result} onCopied={() => setCopied(true)}
+                        isoNote={bondVlan(draft) ? t('autoInstallBondVlanIso') : ''} />
                     <div>
                         <h4 className="text-sm font-medium text-white mb-2">{t('autoInstallNextSteps')}</h4>
                         <ol className="space-y-2 text-sm text-gray-300">
@@ -2689,6 +2852,160 @@
             );
         }
 
+        // LW Dec 2026 - the OCFS2 switches (core/ocfs2_state.py) in Settings > Server. They hold for
+        // every cluster of the installation: the block shows to an admin who sees every cluster, and
+        // the server decides again on each save (it also refuses an admin a tenant caps). Read here on
+        // their own and saved one by one, nothing else in the body: the form-data save of the tab never
+        // carries them, and a switch read a while ago is not sent back over what another admin set since
+        const OCFS2_SWITCH_ROWS = [
+            { key: 'ocfs2_enabled', label: 'srvOcfs2Enabled', hint: 'srvOcfs2EnabledHint' },
+            { key: 'ocfs2_online_grow', label: 'srvOcfs2Grow', hint: 'srvOcfs2GrowHint' },
+            { key: 'ocfs2_online_regions', label: 'srvOcfs2Regions', hint: 'srvOcfs2RegionsHint' },
+            { key: 'ocfs2_fast_clone', label: 'srvOcfs2FastClone', hint: 'srvOcfs2FastCloneHint' },
+            // the nodes act on this one themselves: with the main switch off it only stops reaching them
+            { key: 'ocfs2_journal_fence', label: 'srvOcfs2JFence', hint: 'srvOcfs2JFenceHint', idle: 'srvOcfs2JFenceIdle' },
+            // so does the VM start guard; PegaProx sets its hookscript on new VMs only under the main switch
+            { key: 'ocfs2_vm_start_guard', label: 'srvOcfs2VmGuard', hint: 'srvOcfs2VmGuardHint', idle: 'srvOcfs2VmGuardIdle' },
+        ];
+        // a stored true is on and anything else off, as the server reads them
+        function ocfs2SwitchesRead(settings) {
+            return Object.fromEntries(OCFS2_SWITCH_ROWS.map(r => [r.key, !!settings && typeof settings === 'object' && settings[r.key] === true]));
+        }
+        // what a save sends: the switches turned over since they were read, and nothing else
+        function ocfs2SwitchChanges(read, draft) {
+            const out = {};
+            if (!read || !draft) return out;
+            OCFS2_SWITCH_ROWS.forEach(({ key }) => {
+                if (typeof draft[key] === 'boolean' && typeof read[key] === 'boolean' && draft[key] !== read[key]) out[key] = draft[key];
+            });
+            return out;
+        }
+
+        function Ocfs2SwitchesSection({ t, addToast, getAuthHeaders }) {
+            const { haStandby } = useAuth();
+            const [read, setRead] = useState(null);
+            const [draft, setDraft] = useState(null);
+            const [loadError, setLoadError] = useState('');
+            const [refused, setRefused] = useState('');
+            const [saving, setSaving] = useState(false);
+            // LW Dec 2026 - the switches are edited only on a snapshot read after the last write: while a read
+            // is out (loading), and after a save until a read came back (stale), they are read-only. Only the
+            // newest read counts. keep: switches turned here and not saved (a refused save), laid over it
+            const [loading, setLoading] = useState(false);
+            const [stale, setStale] = useState(false);
+            const seq = useRef(0);
+
+            const load = useCallback(async (keep) => {
+                const my = ++seq.current;
+                setLoading(true);
+                let got = null, why = '';
+                try {
+                    const r = await fetch(`${API_URL}/settings/server`, { credentials: 'include', headers: getAuthHeaders() });
+                    if (!r.ok) why = await PegaProxApiErrors.message(r, t('srvOcfs2LoadFailed'));
+                    else {
+                        const d = await r.json().catch(() => null);
+                        if (d && typeof d === 'object') got = ocfs2SwitchesRead(d);
+                        else why = t('srvOcfs2LoadFailed');
+                    }
+                } catch (_) {
+                    why = t('srvOcfs2LoadFailed');
+                }
+                if (my !== seq.current) return;
+                setLoading(false);
+                if (!got) { setLoadError(why || t('srvOcfs2LoadFailed')); return; }
+                setRead(got);
+                setDraft(keep && typeof keep === 'object' ? { ...got, ...keep } : got);
+                setStale(false);
+                setLoadError('');
+            }, [getAuthHeaders, t]);
+            useEffect(() => { load(null); }, [load]);
+
+            const changes = ocfs2SwitchChanges(read, draft);
+            const dirty = Object.keys(changes).length > 0;
+            const save = async () => {
+                if (!dirty || saving || haStandby || loading || stale) return;
+                setSaving(true);
+                setRefused('');
+                try {
+                    const r = await fetch(`${API_URL}/settings/server`, {
+                        method: 'POST', credentials: 'include',
+                        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+                        body: JSON.stringify(changes),
+                    });
+                    if (r.ok) {
+                        addToast(t('srvOcfs2Saved'), 'success');
+                        setStale(true);
+                        setSaving(false);
+                        await load(null);
+                        return;
+                    }
+                    setRefused(await PegaProxApiErrors.message(r, t('srvOcfs2SaveFailed')));
+                } catch (_) {
+                    setRefused(t('srvOcfs2SaveFailed'));
+                }
+                // a refusal or no answer does not say the switches stayed: what holds is read again, the
+                // changes not taken stay in the draft for another Save
+                setStale(true);
+                setSaving(false);
+                await load(changes);
+            };
+            const locked = haStandby || saving || loading || stale;
+
+            const mainOn = !!(draft && draft.ocfs2_enabled);
+            return (
+                <div className="bg-proxmox-dark border border-proxmox-border rounded-xl p-4 space-y-4" data-ocfs2-switches="">
+                    <div>
+                        <h4 className="font-medium text-white flex items-center gap-2">
+                            <Icons.Database />
+                            {t('srvOcfs2Title')}
+                        </h4>
+                        <p className="text-sm text-gray-400 mt-1">{t('srvOcfs2Intro')}</p>
+                    </div>
+                    {loadError && (
+                        <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" data-ocfs2-switches-error="">
+                            <span>{loadError}</span>
+                            <button onClick={() => load(ocfs2SwitchChanges(read, draft))} className="shrink-0 text-xs text-gray-300 hover:text-white underline" data-ocfs2-switches-retry="">{t('retry')}</button>
+                        </div>
+                    )}
+                    {read && draft && OCFS2_SWITCH_ROWS.map((row, i) => {
+                        const sub = row.key !== 'ocfs2_enabled';
+                        return (
+                            <div key={row.key} className={`flex items-center justify-between gap-4 ${i ? 'border-t border-proxmox-border pt-4' : ''} ${sub ? 'pl-4' : ''}`}
+                                data-ocfs2-switch={row.key} data-on={read[row.key] ? '1' : '0'}>
+                                <div>
+                                    <div className="text-sm font-medium text-white">{t(row.label)}</div>
+                                    <p className="text-sm text-gray-400 mt-1">{t(row.hint)}</p>
+                                    {sub && !mainOn && <p className="text-xs text-yellow-400 mt-1" data-ocfs2-switch-idle="">{t(row.idle || 'srvOcfs2NeedsMain')}</p>}
+                                </div>
+                                <label className="flex items-center gap-2 cursor-pointer shrink-0">
+                                    <input type="checkbox" checked={!!draft[row.key]} disabled={locked}
+                                        onChange={e => { const on = e.target.checked; setDraft(d => ({ ...d, [row.key]: on })); }}
+                                        className="rounded border-proxmox-border bg-proxmox-darker" data-ocfs2-switch-input={row.key} />
+                                    <span className="text-sm text-gray-300">{t('enabled')}</span>
+                                </label>
+                            </div>
+                        );
+                    })}
+                    {read && draft && draft.ocfs2_enabled && !read.ocfs2_enabled && (
+                        <p className="px-3 py-2 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-xs text-yellow-400" data-ocfs2-switch-warn="on">{t('srvOcfs2TurnOn')}</p>
+                    )}
+                    {read && draft && !draft.ocfs2_enabled && read.ocfs2_enabled && (
+                        <p className="px-3 py-2 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-xs text-yellow-400" data-ocfs2-switch-warn="off">{t('srvOcfs2TurnOff')}</p>
+                    )}
+                    {refused && <div className="px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" role="alert" data-ocfs2-switches-refused="">{refused}</div>}
+                    {read && (haStandby ? <HaSettingsOnActive /> : (
+                        <div className="pt-3 flex justify-end border-t border-proxmox-border">
+                            <button onClick={save} disabled={!dirty || locked} data-ocfs2-switches-save=""
+                                className="flex items-center gap-2 px-4 py-2 bg-proxmox-orange hover:bg-orange-600 rounded-lg text-sm font-medium transition-colors disabled:opacity-50">
+                                {saving ? <Icons.RotateCw /> : <Icons.Save />}
+                                {t('srvOcfs2Save')}
+                            </button>
+                        </div>
+                    ))}
+                </div>
+            );
+        }
+
         // ═══════════════════════════════════════════════
         // PegaProx - Settings Modal
         // PegaProxSettingsModal (Server, SSL, SMTP, RBAC, Audit, Tenants)
@@ -2858,6 +3175,7 @@
                 acme_directory_url: '',
                 acme_allow_private_ca: false,
                 cert_info: null,
+                key_exchange: null,
                 reverse_proxy_enabled: false,
                 // NS Apr 2026 — compliance / hardened-environment settings
                 audit_retention_days: 90,
@@ -3740,6 +4058,7 @@
                             acme_dns_cloudflare_zone_id: acmeDnsConfig.zone_id || data.acme_dns_cloudflare_zone_id || '',
                             acme_dns_cloudflare_account_id: acmeDnsConfig.account_id || data.acme_dns_cloudflare_account_id || '',
                             cert_info: data.cert_info || null,
+                            key_exchange: data.key_exchange || ('key_exchange' in data ? { error: '' } : null),
                             http_redirect_port: data.http_redirect_port || 0,
                             http_redirect_state: data.http_redirect_state || null,
                             reverse_proxy_enabled: data.reverse_proxy_enabled || false,
@@ -3748,7 +4067,8 @@
                             trusted_proxies: data.trusted_proxies || '',
                             proxy_bind_address: data.proxy_bind_address || '',
                             default_theme: data.default_theme || 'proxmoxDark',
-                            ui_layout_lock: data.ui_layout_lock || '',
+                            // a pin on classic Corporate (an older server) is the redesign now
+                            ui_layout_lock: currentUiLayout(data.ui_layout_lock || ''),
                             ui_language_lock: data.ui_language_lock || '',
                             ui_lock_admins: data.ui_lock_admins === true,
                             login_background: data.login_background || '',
@@ -4577,6 +4897,10 @@
                     'cluster.deleted': t('clusterDeleted'),
                     'cluster.config_changed': t('clusterConfigChanged'),
                     'vm.started': t('vmStarted'),
+                    // LW Dec 2026 - a start is asked for; one whose task failed comes after it
+                    'vm.start_requested': t('vmStartRequested'),
+                    'vm.start_refused': t('vmStartRefused'),
+                    'vm.start_failed': t('vmStartFailed'),
                     'vm.stopped': t('vmStopped'),
                     'vm.restarted': t('vmRestarted'),
                     'vm.created': t('vmCreated'),
@@ -6074,6 +6398,11 @@
                                                             {tenants.filter(t => t.id !== 'default').map(t => (
                                                                 <option key={t.id} value={t.id}>{t.name}</option>
                                                             ))}
+                                                            {/* LW Dec 2026 - a group that has the default tenant from before shows it here,
+                                                                the list said "No tenant" for it and a save kept it all the same */}
+                                                            {editingGroup?.tenant_id === 'default' && (
+                                                                <option value="default" disabled>{(tenants.find(t => t.id === 'default') || {}).name || 'default'}</option>
+                                                            )}
                                                         </select>
                                                         <p className="text-xs text-gray-500 mt-1">If assigned, only this tenant can see clusters in this group</p>
                                                     </div>
@@ -6819,7 +7148,7 @@
                                                                 type="button"
                                                                 onClick={() => setPoolPermForm({
                                                                     ...poolPermForm,
-                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.console']
+                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console']
                                                                 })}
                                                                 className="px-2 py-1 text-xs bg-blue-500/20 text-blue-400 hover:bg-blue-500/30 rounded"
                                                             >
@@ -6829,7 +7158,7 @@
                                                                 type="button"
                                                                 onClick={() => setPoolPermForm({
                                                                     ...poolPermForm,
-                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.console', 'vm.config', 'vm.snapshot', 'vm.backup']
+                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.config', 'vm.snapshot', 'vm.backup']
                                                                 })}
                                                                 className="px-2 py-1 text-xs bg-green-500/20 text-green-400 hover:bg-green-500/30 rounded"
                                                             >
@@ -8158,11 +8487,8 @@
                                                 >
                                                     <option value="">{t('uiLockUsersChoose') || 'Users choose'}</option>
                                                     <option value="modern">{t('layoutModern') || 'Modern'}</option>
-                                                    {/* LW Nov 2026 - classic Corporate only while it is the pin, the redesign takes its place */}
-                                                    {serverSettings.ui_layout_lock === 'corporate' && (
-                                                        <option value="corporate">{t('layoutCorporate') || 'Corporate'}</option>
-                                                    )}
-                                                    {/* LW Nov 2026 - the redesign can be pinned too (ui_layout_lock takes it) */}
+                                                    {/* LW Nov 2026 - the redesign can be pinned too (ui_layout_lock takes it).
+                                                        LW Dec 2026 - and it is the only Corporate, classic Corporate is gone with 1.6 */}
                                                     <option value="corporate-redesigned">{t('layoutCorporateRedesigned')}</option>
                                                     <option value="cloud">Cloud ({t('preview') || 'Preview'})</option>
                                                 </select>
@@ -8391,6 +8717,59 @@
                                             code expecting the off position to do something and filed a bug about
                                             it, which is fair — a toggle shouldn't need the source to understand. */}
                                         <p className="text-xs text-gray-500 -mt-2">{t('sslAlwaysOnNote') || 'HTTPS is always on. This switch only controls whether your own certificate is used.'}</p>
+                                        {/* LW Dec 2026 - whether this host offers a post-quantum key exchange, for
+                                            HTTPS (its OpenSSL) and for SSH to the nodes (python cryptography). Behind
+                                            a reverse proxy that one serves HTTPS, so the line says so and the one for
+                                            PegaProx's own HTTPS to the nodes follows. data-kex: the light themes take
+                                            darker shades of the two colours (index.html.original) */}
+                                        {serverSettings.key_exchange && (() => {
+                                            const kxs = serverSettings.key_exchange;
+                                            // the reason in the UI language: a code and its values from the server
+                                            const WHY = { openssl_old: 'kexWhyOpensslOld', groups_config: 'kexWhyGroupsConfig',
+                                                groups_unknown: 'kexWhyGroupsUnknown',
+                                                no_mlkem: 'kexWhyNoMlkem', no_cryptography: 'kexWhyNoCryptography',
+                                                no_paramiko: 'kexWhyNoParamiko', paramiko_old: 'kexWhyParamikoOld' };
+                                            const why = kx => WHY[kx.reason_code]
+                                                ? Object.entries(kx.reason_args || {}).reduce((txt, [k, v]) => txt.replace(`{${k}}`, String(v)), t(WHY[kx.reason_code]))
+                                                : kx.reason;
+                                            if (kxs.error !== undefined) {
+                                                return <p data-kex="" className="text-xs text-gray-500">{t('kexUnavailable')}{kxs.error ? ` (${kxs.error})` : ''}</p>;
+                                            }
+                                            // LW Dec 2026 - null is also an OpenSSL configuration the server cannot
+                                            // read as OpenSSL does (groups_unknown): that one says so, not "proxy"
+                                            const byProxy = kxs.https?.post_quantum === null && kxs.https?.reason_code === 'proxy';
+                                            const httpsOut = kxs.https_out || kxs.https;
+                                            // the rows shown: the outgoing HTTPS only behind a proxy
+                                            const shown = byProxy ? ['https', 'https_out', 'ssh'] : ['https', 'ssh'];
+                                            const anyPq = shown.some(w => kxs[w]?.post_quantum);
+                                            return (
+                                                <div data-kex="" className="text-xs space-y-1">
+                                                    {[['https', t('kexHttps')], ['https_out', t('kexHttpsOut')], ['ssh', t('kexSsh')]].map(([which, label]) => {
+                                                        const kx = kxs[which];
+                                                        if (!kx || !shown.includes(which)) return null;
+                                                        if (kx.post_quantum === null && kx.reason_code === 'proxy') {
+                                                            return <p key={which} className="text-gray-500">{label}: {t('kexByProxy')}</p>;
+                                                        }
+                                                        if (kx.post_quantum === null) {
+                                                            return <p key={which} className="text-yellow-400">{label}: {t('kexUnknown')} ({why(kx)})</p>;
+                                                        }
+                                                        return (
+                                                            <p key={which} className={kx.post_quantum ? 'text-emerald-400' : 'text-yellow-400'}>
+                                                                {label}: {kx.post_quantum
+                                                                    ? `${t('kexPostQuantum')} (${kx.group || kx.method})`
+                                                                    : `${t('kexClassicalOnly')} (${why(kx)})`}
+                                                            </p>
+                                                        );
+                                                    })}
+                                                    {anyPq && <p className="text-gray-500">{t('kexPeerFallback')}</p>}
+                                                    {/* LW Dec 2026 - the notes go by the rows shown; the hint asks for OpenSSL 3.5,
+                                                        so only where that is the reason: not for a groups line, nor beside a
+                                                        served HTTPS that is post-quantum while the hidden outgoing one is not */}
+                                                    {httpsOut && httpsOut.reason_code === 'openssl_old' && <p className="text-gray-500">{t('kexHttpsHint')}</p>}
+                                                    {kxs.ssh && !kxs.ssh.post_quantum && <p className="text-gray-500">{t('kexSshHint')}</p>}
+                                                </div>
+                                            );
+                                        })()}
                                         
                                         {serverSettings.ssl_enabled && (
                                             <div className="space-y-4 pt-2">
@@ -9249,6 +9628,10 @@
                                         </button>
                                         )}
                                     </div>
+
+                                    {/* LW Dec 2026 - an admin who sees every cluster, the same answer that opens the
+                                        Federation tab. Saves on its own; the button above leaves the switches alone */}
+                                    {isAdmin && fedManage && <Ocfs2SwitchesSection t={t} addToast={addToast} getAuthHeaders={getAuthHeaders} />}
 
                                     {/* Restart Server Section */}
                                     <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-xl">
@@ -10793,8 +11176,8 @@
                             disabled={flipDisabled || askOn || askOff}
                             className={`toggle-switch flex-shrink-0 disabled:opacity-50 disabled:cursor-not-allowed ${on ? 'active' : ''}`} />
                     </div>
-                    <div className="flex items-start gap-2 text-xs text-yellow-300">
-                        <Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedSwitchExperimental')}</span>
+                    <div className="flex items-start gap-2 text-xs text-gray-400" data-fed-switch-stays>
+                        <Icons.AlertCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedSwitchStaysOn')}</span>
                     </div>
                     {forced && <p className="text-xs text-gray-400" data-fed-switch-forced>{fedFill(t('fedSwitchForced'), { value: on ? '1' : '0' })}</p>}
                     {!forced && on && blockers.length > 0 && (
@@ -10833,7 +11216,9 @@
                 </div>
             );
 
-            // ---- disaster recovery: its own switch, refused off while a cluster is enrolled
+            // ---- disaster recovery: its own switch, refused off while a cluster is enrolled.
+            // LW Dec 2026 - no part of the federation any more, and the server refuses to switch it on:
+            // the card shows only where it is on from an earlier release, to wind it down there
             async function flipDr(value) {
                 setBusy('dr'); setDrError('');
                 const r = await fedSend('POST', 'dr', { enabled: value }, t('fedActionFailed'));
@@ -10848,7 +11233,7 @@
                 if (r.code !== 'AUTH') { setDrError(r.error); addToast(r.error, 'error'); }
             }
             const drBlocked = drOn && Array.isArray(dr.disable_blockers) && dr.disable_blockers.length > 0;
-            const drCard = on && dr && (
+            const drCard = on && dr && drOn && (
                 <div className={HA_GROUP_CARD} data-fed-dr={drOn ? 'on' : 'off'}>
                     <div className="flex items-start justify-between gap-3">
                         <div>
@@ -10865,7 +11250,7 @@
                             <Icons.Power className="w-3.5 h-3.5" />{busy === 'dr' ? t('fedWorking') : (drOn ? t('fedDrOff') : t('fedDrOn'))}
                         </button>
                     </div>
-                    {!drOn && <p className="text-xs text-yellow-300 flex items-start gap-2"><Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedDrNote')}</span></p>}
+                    <p className="text-xs text-yellow-300 flex items-start gap-2" data-fed-dr-retired><Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedDrRetired')}</span></p>
                     {dr.forced && <p className="text-xs text-gray-400" data-fed-dr-forced>{fedFill(t('fedDrForced'), { value: drOn ? '1' : '0' })}</p>}
                     {drBlocked && <p className="text-xs text-gray-400" data-fed-dr-blocked>{t('fedDrBlocked')}</p>}
                     {drError && <p className="text-sm text-red-300" role="alert" data-fed-dr-error>{drError}</p>}
@@ -11532,15 +11917,28 @@
             const loadSeq = useRef(0);
             // likewise a copy: an answer to a request sent before it was dismissed still lists it
             const copiesSeq = useRef(0);
+            // LW Dec 2026 - the newest status shown: a poll that left before a save and comes
+            // back after the load the save made does not put the old state back.
+            // failedSeq: the newest failure shown. A failure moves only that one on, so a status
+            // that left earlier and comes later is still shown, under the newer failure
+            const shownSeq = useRef(0);
+            const failedSeq = useRef(0);
             const load = async () => {
                 const seq = ++loadSeq.current;
                 try {
                     const r = await fetch(`${API_URL}/ha/status`, { credentials: 'include', headers: getAuthHeaders() });
                     if (!r.ok) {
-                        setLoadError(await PegaProxApiErrors.message(r, t('pgHaLoadFailed')));
+                        const error = await PegaProxApiErrors.message(r, t('pgHaLoadFailed'));
+                        // in the same order as an answer: an older failure says nothing over a newer
+                        // status, and the status shown stays while a newer refresh fails
+                        if (seq < shownSeq.current || seq < failedSeq.current) return;
+                        failedSeq.current = seq;
+                        setLoadError(error);
                         return;
                     }
                     const data = await r.json();
+                    if (seq < shownSeq.current) return;
+                    shownSeq.current = seq;
                     // a code the server no longer reports open was spent (a member that was
                     // already listed re-paired with it, the count stays) or replaced from another
                     // tab. An expired one stays, the box says so itself.
@@ -11548,12 +11946,15 @@
                         && c.expires_at * 1000 > Date.now() ? null : c);
                     if (seq <= copiesSeq.current) setStatus(s => ({ ...data, orphans: s?.orphans ?? data.orphans }));
                     else setStatus(data);
-                    setLoadError('');
+                    // a failure of a newer request stays said
+                    if (seq > failedSeq.current) setLoadError('');
                     // prefill once, never over something typed
                     setOwnUrl(v => v || data.suggested_url || '');
                     setJoinUrl(v => v || data.suggested_url || '');
                     setIntervalValue(v => v === '' ? String(data.interval || 30) : v);
                 } catch (e) {
+                    if (seq < shownSeq.current || seq < failedSeq.current) return;
+                    failedSeq.current = seq;
                     setLoadError(t('pgHaLoadFailed'));
                 }
             };
@@ -12003,7 +12404,8 @@
                         name={nameOf(target.instance_id)} value={memberEdit.value}
                         phrase={typeof auto?.make_leader?.phrase === 'string' && auto.make_leader.phrase ? auto.make_leader.phrase : 'LEADER'}
                         getAuthHeaders={getAuthHeaders} onClose={() => setMemberEdit(null)} onDone={() => { setMemberEdit(null); load(); }}
-                        onRefused={load} onRestart={setRestarting} addToast={addToast} />
+                        onRefused={load} onRestart={setRestarting} addToast={addToast}
+                        vipLine={memberEdit.what === 'leader' ? haVipLine(t, status, 'make_leader', auto) : null} />
                 )
             );
             // the member whose form is open: it goes under the table, not into a row of it, where it
@@ -12307,6 +12709,9 @@
                             : confirmAction === 'remove' ? t('pgHaRemoveDesc').replace('{name}', () => removing.url || removing.instance_id.slice(0, 8))
                             : role === 'standby' ? t('pgHaUnpairStandbyDesc') : t('pgHaUnpairActiveDesc')}
                     </p>
+                    {confirmAction === 'promote' && haVipLine(t, status, 'promote')}
+                    {((confirmAction === 'unpair' && role === 'active') || (confirmAction === 'remove' && members.length === 1))
+                        && haVipLine(t, status, 'leave')}
                     {needForce && (
                         <div className="rounded-lg p-3 space-y-2 border bg-yellow-500/10 border-yellow-500/40" data-ha-promote-sync>
                             <div className="flex items-start gap-2 text-sm text-yellow-200">
@@ -12625,6 +13030,12 @@
                 const zone = zoned && <HaZoneCard {...shared} />;
                 // the split panel and who leads come with automatic failover as well: null on this release
                 const split = reported && status.split_safety && typeof status.split_safety === 'object' ? status.split_safety : null;
+                // the virtual IP: from a server that reports it, on the leader always, on a member once set
+                const vip = status.vip && typeof status.vip === 'object'
+                    && (leader || (status.vip.config && typeof status.vip.config === 'object')) && (
+                    <HaVipCard t={t} status={status} leader={leader} members={members} memberName={memberName}
+                        getAuthHeaders={getAuthHeaders} load={load} addToast={addToast} broken={broken} />
+                );
                 return (
                     <>
                         {reported && (leader || auto) && (
@@ -12634,6 +13045,7 @@
                             <HaLeadCard t={t} status={status} auto={auto} leader={leader} nameOf={nameOf} getAuthHeaders={getAuthHeaders}
                                 load={load} addToast={addToast} broken={broken} onRestart={setRestarting} />
                         )}
+                        {vip}
                         {split && (
                             <HaSplitCard t={t} status={status} split={split} auto={auto} nameOf={nameOf} ctl={memberCtl}
                                 selfForm={memberForm({ instance_id: status.instance_id, site: typeof auto?.site === 'string' ? auto.site : (status.site || ''),
@@ -12959,6 +13371,19 @@
 
         // POST/PUT to /api/ha/*: the server's words and code on a refusal, and its body, which
         // carries the findings of a refused switch
+        // LW Dec 2026 - whether a status block (vip) holds what a save sent (payload): the same address,
+        // name, announce time and switch, and the same interface for every member the save named
+        function haVipTook(vip, payload) {
+            const c = vip && vip.config && typeof vip.config === 'object' ? vip.config : null;
+            if (!c || !payload) return false;
+            const low = (v) => String(v || '').toLowerCase();
+            if ((c.enabled !== false) !== (payload.enabled !== false)) return false;
+            if (low(c.v4) !== low(payload.v4) || low(c.v6) !== low(payload.v6) || low(c.hostname) !== low(payload.hostname)) return false;
+            if (Number(c.announce_s) !== Number(payload.announce_s)) return false;
+            const have = vip.interfaces && typeof vip.interfaces === 'object' ? vip.interfaces : {};
+            return Object.entries(payload.interfaces || {}).every(([id, iface]) => (have[id] || '') === (iface || ''));
+        }
+
         async function haGroupSend(getAuthHeaders, method, path, body, fallback) {
             let r;
             try {
@@ -13962,6 +14387,453 @@
         }
 
         // ═══════════════════════════════════════════════
+        // LW Dec 2026 (#625) - the group's virtual IP: one address for users and API clients that
+        // moves with the leader. Set on the leader (Check runs everything and saves nothing, Save
+        // wants the password and the warnings ticked), read on a member. Every member's row says
+        // whether it could hold the address and, where it lacks the capabilities, the one line of
+        // its install path that gives them. Only from a server that reports vip.
+        // ═══════════════════════════════════════════════
+
+        const HA_VIP_GRAY = 'bg-gray-500/20 text-gray-300 border-gray-500/30';
+        const HA_VIP_BLUE = 'bg-blue-500/20 text-blue-300 border-blue-500/30';
+        const HA_VIP_AMBER = 'bg-yellow-500/20 text-yellow-300 border-yellow-500/40';
+        const HA_VIP_RED = 'bg-red-500/20 text-red-300 border-red-500/30';
+        const HA_VIP_STATE = {
+            off: ['haVipStateOff', HA_VIP_GRAY], unsupported: ['haVipStateUnsupported', HA_VIP_GRAY],
+            not_in_group: ['haVipStateNotInGroup', HA_VIP_GRAY], standby: ['haVipStateStandby', HA_VIP_GRAY],
+            waiting: ['haVipStateWaiting', HA_VIP_BLUE], probing: ['haVipStateProbing', HA_VIP_BLUE],
+            held: ['haVipStateHeld', 'bg-green-500/20 text-green-300 border-green-500/30'],
+            in_use: ['haVipStateInUse', HA_VIP_AMBER], no_privileges: ['haVipStateNoPrivileges', HA_VIP_AMBER],
+            no_interface: ['haVipStateNoInterface', HA_VIP_AMBER], static: ['haVipStateStatic', HA_VIP_AMBER],
+            foreign: ['haVipStateForeign', HA_VIP_AMBER], conflict: ['haVipStateConflict', HA_VIP_RED],
+            link_down: ['haVipStateLinkDown', HA_VIP_RED], error: ['haVipStateError', HA_VIP_RED],
+        };
+        const HA_VIP_FAMILIES = ['v4', 'v6'];
+        // what the install path of a member is called next to its fix line
+        const HA_VIP_INSTALL = { apt: 'haVipInstallApt', source: 'haVipInstallGit', docker: 'haVipInstallDocker', rpm: 'haVipInstallRpm' };
+
+        function haVipConfig(status) {
+            const cfg = status?.vip?.config;
+            return cfg && typeof cfg === 'object' && cfg.enabled !== false && (cfg.v4 || cfg.v6) ? cfg : null;
+        }
+
+        // The line a dialog adds while the group has a virtual IP: promote, Force leader, leaving
+        // the group, Make leader. null without one.
+        function haVipLine(t, status, kind, auto = null) {
+            const cfg = haVipConfig(status);
+            if (!cfg) return null;
+            const addrs = [cfg.v4, cfg.v6].filter(Boolean).join(', ');
+            let text;
+            if (kind === 'promote') {
+                const old = (Array.isArray(status.members) ? status.members : []).find(m => m && m.is_source)
+                    || (Array.isArray(status.members) ? status.members : []).find(m => m && m.role_seen === 'active');
+                text = t('haVipPromoteLine').replace('{old}', () => old?.url || String(old?.instance_id || '').slice(0, 8) || t('haVipTheActive'));
+            } else if (kind === 'force') {
+                text = t('haVipForceLine');
+            } else if (kind === 'leave') {
+                text = t('haVipLeaveLine').replace('{addr}', () => addrs);
+            } else {
+                // LW Dec 2026 - the wait the server's vote keeps (by the longest lease still in its
+                // config chain, longer than lease_s for a while after it was cut); worked out only
+                // where the status does not say
+                const lease = Number.isInteger(auto?.lease_s) ? auto.lease_s : 20;
+                const take = Number.isFinite(auto?.take_s) ? Math.round(auto.take_s)
+                    : Math.round(1.1 * (lease + 2) + Math.max(2, 0.05 * lease) + 5);
+                text = t('haVipMakeLeaderLine').replace('{s}', () => String(take));
+            }
+            return (
+                <p className="text-xs text-blue-200 flex items-start gap-2" data-ha-vip-line={kind} style={{ overflowWrap: 'anywhere' }}>
+                    <span className="flex-shrink-0"><Icons.Network className="w-4 h-4" /></span>
+                    <span>{text}</span>
+                </p>
+            );
+        }
+
+        function HaVipFix({ t, line, install, id }) {
+            if (typeof line !== 'string' || !line) return null;
+            return (
+                <div className="space-y-1" data-ha-vip-fix={install || 'source'} data-ha-vip-fix-for={id}>
+                    <div className="text-[11px] text-gray-400">{t(HA_VIP_INSTALL[install] || 'haVipInstallGit')}</div>
+                    <div className="flex items-start gap-2">
+                        <code className="flex-1 min-w-0 px-2 py-1.5 bg-black/40 rounded text-[11px] text-yellow-200 font-mono break-all select-all">{line}</code>
+                        <span className="shrink-0 inline-flex">
+                            <CopyButton value={line} title={t('copy')} className="w-7 h-7 border border-proxmox-border hover:border-gray-500" />
+                        </span>
+                    </div>
+                </div>
+            );
+        }
+
+        function HaVipCard({ t, status, leader, members, memberName, getAuthHeaders, load, addToast, broken }) {
+            const { user, logout } = useAuth();
+            const sso = ['oidc', 'entra'].includes(user?.auth_source);
+            const vip = status.vip;
+            const cfg = vip.config && typeof vip.config === 'object' ? vip.config : null;
+            const [form, setForm] = useState(null);           // the fields while the form is open
+            const [findings, setFindings] = useState(null);   // what the last check or save came back with
+            const [ticked, setTicked] = useState([]);         // the warnings the admin goes ahead with
+            const [password, setPassword] = useState('');
+            const [refused, setRefused] = useState(null);     // {code, error} of the last refusal
+            const [busy, setBusy] = useState('');
+            const draft = useRef(0);                          // bumped by every edit: an answer to an older draft is dropped
+            const seen = useRef(null);                        // the config and interfaces the form opened on
+            const opened = useRef(0);                         // bumped by every open and close of the form
+
+            const state = HA_VIP_STATE[vip.state] ? vip.state : 'off';
+            const own = vip.families && typeof vip.families === 'object' ? vip.families : {};
+            const fams = HA_VIP_FAMILIES.filter(f => cfg && cfg[f]);
+            const held = fams.map(f => own[f]).find(f => f && f.state === 'held');
+            const holder = vip.holder && typeof vip.holder === 'object' && typeof vip.holder.instance_id === 'string' ? vip.holder : null;
+            const nameOf = (id) => id === status.instance_id ? t('haVipThisInstance')
+                : memberName(members.find(m => m.instance_id === id) || { instance_id: String(id || '') });
+            const rows = (Array.isArray(vip.members) ? vip.members : []).filter(r => r && typeof r.instance_id === 'string');
+            const priv = vip.privileges && typeof vip.privileges === 'object' ? vip.privileges : {};
+            const lacks = priv.net_admin === false || priv.net_raw === false;
+            const list = Array.isArray(findings) ? findings : (Array.isArray(vip.findings) ? vip.findings : []);
+            const shown = list.filter(f => f && typeof f.code === 'string');
+            // what Save asks to be ticked comes from a check of this very draft only; the warnings
+            // of the running config are shown, never a gate (switching it off has none)
+            const warns = Array.isArray(findings)
+                ? [...new Set(findings.filter(f => f && typeof f.code === 'string' && f.level === 'warn').map(f => f.code))] : [];
+            const blocked = Array.isArray(findings) && findings.some(f => f && f.level === 'block');
+            const reauth = refused && (refused.code === 'HA_REAUTH' || refused.code === 'HA_REAUTH_RECENT');
+            const ifaceOf = (id) => (vip.interfaces && typeof vip.interfaces[id] === 'string') ? vip.interfaces[id] : '';
+            const seconds = (v) => Math.max(0, Math.round(Number(v) || 0));
+
+            const open = (on) => {
+                draft.current += 1;
+                opened.current += 1;
+                setFindings(null);
+                setTicked([]);
+                setPassword('');
+                setRefused(null);
+                // LW Dec 2026 - sent with a save: the server refuses it when another admin saved since
+                seen.current = on ? { config: cfg || null,
+                    interfaces: { ...(vip.interfaces && typeof vip.interfaces === 'object' ? vip.interfaces : {}) } } : null;
+                setForm(on ? {
+                    enabled: cfg ? cfg.enabled !== false : true, v4: cfg?.v4 || '', v6: cfg?.v6 || '',
+                    hostname: cfg?.hostname || '', announce: String(cfg?.announce_s || 60),
+                    ifaces: { ...(vip.interfaces && typeof vip.interfaces === 'object' ? vip.interfaces : {}) },
+                } : null);
+            };
+            // any edit of the draft: its check and the warnings ticked for it are gone (the server
+            // takes a tick by its code alone); a new password keeps them, it goes through setPassword
+            const field = (key, value) => {
+                draft.current += 1;
+                setForm(f => ({ ...f, [key]: value }));
+                setFindings(null);
+                setRefused(null);
+                setTicked([]);
+            };
+            // the interface of a member removed since the form opened is no longer sent
+            const current = (id) => id === status.instance_id || rows.some(r => r.instance_id === id);
+            const body = () => ({
+                enabled: form.enabled, v4: form.v4.trim(), v6: form.v6.trim(), hostname: form.hostname.trim(),
+                announce_s: /^\d+$/.test(form.announce.trim()) ? Number(form.announce.trim()) : form.announce,
+                interfaces: Object.fromEntries(Object.entries(form.ifaces).filter(([id]) => current(id))),
+            });
+
+            const send = async (dry) => {
+                setBusy(dry ? 'check' : 'save');
+                setRefused(null);
+                const asked = draft.current;
+                const form0 = opened.current;
+                // LW Dec 2026 - accept_warnings: each warning ticked with the member it is about, as the admin
+                // read it; the code alone (accept) would also cover the same code about another member
+                const reviewed = (Array.isArray(findings) ? findings : [])
+                    .filter(f => f && f.level === 'warn' && ticked.includes(f.code)).map(f => ({ code: f.code, member: f.member || '' }));
+                const payload = dry ? { ...body(), dry_run: true }
+                    : { ...body(), accept: ticked, accept_warnings: reviewed, ...(seen.current ? { seen: seen.current } : {}), ...(sso ? {} : { user_password: password }) };
+                let res;
+                try {
+                    res = await haGroupSend(getAuthHeaders, 'PUT', 'vip', payload, t('pgHaActionFailed'));
+                } finally {
+                    setBusy('');
+                }
+                // LW Dec 2026 - a save the server took while the draft was edited or closed is still
+                // said and loaded; a newer draft stays open, on top of the config this save made
+                if (asked !== draft.current && !dry && res.ok) {
+                    addToast?.(t(res.data.changed === false ? 'haVipUnchanged' : 'haVipSaved'), 'success');
+                    // only the form this save left from moves on to what it made: one closed and
+                    // opened again meanwhile shows the fields of before, and keeps the snapshot of
+                    // before with them, so its save is refused as stale instead of putting them back
+                    const now = res.data.vip && typeof res.data.vip === 'object' ? res.data.vip : null;
+                    // LW Dec 2026 - the answer is the live state, which may hold another admin's save made
+                    // right after this one: it becomes the baseline only where it is what this save sent.
+                    // Else the old baseline stays, and the draft's next save is refused as stale
+                    if (seen.current && now && form0 === opened.current && haVipTook(now, payload)) {
+                        seen.current = { config: now.config && typeof now.config === 'object' ? now.config : null,
+                            interfaces: { ...(now.interfaces && typeof now.interfaces === 'object' ? now.interfaces : {}) } };
+                    }
+                    load();
+                    return;
+                }
+                // edited or closed meanwhile: this answer is about a draft that is gone
+                if (asked !== draft.current) return;
+                if (Array.isArray(res.data?.findings)) {
+                    // a tick stands for the warnings it was given for: the same code about another
+                    // member is a new warning, and the admin ticks again
+                    const warned = (fs) => JSON.stringify((Array.isArray(fs) ? fs : [])
+                        .filter(f => f && f.level === 'warn').map(f => `${f.code}|${f.member || ''}`).sort());
+                    if (warned(findings) !== warned(res.data.findings)) setTicked([]);
+                    setFindings(res.data.findings);
+                }
+                if (!res.ok) {
+                    setRefused({ code: res.code, error: res.error });
+                    // another save came first: the card shows what holds now, Check runs again
+                    if (res.code === 'HA_VIP_CHANGED') load();
+                    return;
+                }
+                if (dry) return;
+                addToast?.(t(res.data.changed === false ? 'haVipUnchanged' : 'haVipSaved'), 'success');
+                setForm(null);
+                setPassword('');
+                load();
+            };
+
+            const row = (label, value, attr) => (
+                <div className="flex items-start justify-between gap-4 text-sm" {...attr}>
+                    <span className="text-gray-400 whitespace-nowrap">{label}</span>
+                    <span className="text-gray-200 text-right min-w-0" style={{ overflowWrap: 'anywhere' }}>{value}</span>
+                </div>
+            );
+            const badge = (s) => (
+                <span className={`px-2 py-0.5 rounded-full border text-xs whitespace-nowrap ${(HA_VIP_STATE[s] || HA_VIP_STATE.off)[1]}`}>
+                    {t((HA_VIP_STATE[s] || HA_VIP_STATE.off)[0])}
+                </span>
+            );
+
+            return (
+                <div className={HA_GROUP_CARD} data-ha-vip={state}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="font-medium text-white flex items-center gap-2">
+                            <Icons.Network />
+                            {t('haVipTitle')}
+                        </h4>
+                        <span data-ha-vip-state={state}>{badge(state)}</span>
+                    </div>
+                    <p className="text-sm text-gray-400">{t('haVipIntro')}</p>
+                    {cfg ? (
+                        <div className="space-y-1.5">
+                            {/* LW Dec 2026 - with both families each address says its own state: the badge
+                                above is the worse of the two, and IPv6 can be in use while IPv4 is held */}
+                            {row(t('haVipAddresses'), fams.length > 1 ? (
+                                <span className="inline-flex flex-col items-end gap-1" data-ha-vip-addresses>
+                                    {fams.map(f => (
+                                        <span key={f} className="inline-flex items-center gap-2" data-ha-vip-family={f}
+                                            data-ha-vip-family-state={own[f] && HA_VIP_STATE[own[f].state] ? own[f].state : ''}
+                                            title={own[f] && typeof own[f].why === 'string' ? own[f].why : undefined}>
+                                            <span className="font-mono">{cfg[f]}</span>
+                                            {own[f] && HA_VIP_STATE[own[f].state] && badge(own[f].state)}
+                                        </span>
+                                    ))}
+                                </span>
+                            ) : <span className="font-mono" data-ha-vip-addresses>{[cfg.v4, cfg.v6].filter(Boolean).join(', ')}</span>)}
+                            {cfg.hostname && row(t('haVipHostname'), <a className="font-mono text-blue-300 hover:underline"
+                                href={`https://${cfg.hostname}${window.location.port ? ':' + window.location.port : ''}`}
+                                target="_blank" rel="noopener noreferrer" data-ha-vip-hostname>{cfg.hostname}</a>)}
+                            {row(t('haVipHeldBy'), holder
+                                ? <span data-ha-vip-holder={holder.instance_id}>{nameOf(holder.instance_id)}{held ? ` · ${held.iface} · ${held.mac}` : ''}</span>
+                                : <span className="text-gray-500" data-ha-vip-holder="">{t('haVipNobody')}</span>)}
+                            {held && typeof held.lifetime_s === 'number' && row(t('haVipLifetime'),
+                                t(vip.guarantee === 'lease' ? 'haVipLifetimeLease' : 'haVipLifetimeManual').replace('{n}', () => String(seconds(held.lifetime_s))))}
+                            {held && typeof held.last_announce_ago === 'number' && row(t('haVipLastAnnounce'),
+                                t('haVipSecondsAgo').replace('{n}', () => String(seconds(held.last_announce_ago))))}
+                            {cfg.enabled === false && <p className="text-xs text-gray-400" data-ha-vip-disabled>{t('haVipSwitchedOff')}</p>}
+                            {typeof vip.text === 'string' && vip.text && state !== 'held' && (
+                                <p className="text-xs text-gray-400" data-ha-vip-text style={{ overflowWrap: 'anywhere' }}>{vip.text}</p>
+                            )}
+                        </div>
+                    ) : (
+                        <p className="text-xs text-gray-400" data-ha-vip-none>{t('haVipNone')}</p>
+                    )}
+                    {vip.guarantee === 'lease' && (
+                        <div className="rounded-lg p-3 text-sm border bg-blue-500/10 border-blue-500/30 text-blue-200 flex items-start gap-2" data-ha-vip-guarantee="lease">
+                            <span className="mt-0.5 flex-shrink-0"><Icons.Info /></span>
+                            <span style={{ overflowWrap: 'anywhere' }}>{t('haVipGuaranteeLease')}</span>
+                        </div>
+                    )}
+                    {vip.guarantee === 'probe' && (
+                        <div className="rounded-lg p-3 text-sm border bg-yellow-500/10 border-yellow-500/40 text-yellow-200 flex items-start gap-2" data-ha-vip-guarantee="probe">
+                            <span className="mt-0.5 flex-shrink-0"><Icons.AlertTriangle /></span>
+                            <span style={{ overflowWrap: 'anywhere' }}>{t('haVipManualNote')}</span>
+                        </div>
+                    )}
+                    {lacks && (
+                        <div className="rounded-lg p-3 space-y-2 border bg-yellow-500/10 border-yellow-500/40" data-ha-vip-privileges>
+                            <p className="text-sm text-yellow-200" style={{ overflowWrap: 'anywhere' }}>
+                                {t(priv.drop_in_present ? 'haVipRestartHere' : 'haVipLacksHere')}
+                            </p>
+                            {!priv.drop_in_present && <HaVipFix t={t} line={priv.fix} install={priv.install} id={status.instance_id} />}
+                        </div>
+                    )}
+                    {rows.length > 0 && (
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-xs" data-ha-vip-members={rows.length}>
+                                <thead>
+                                    <tr className="text-left text-gray-400 border-b border-proxmox-border">
+                                        <th className="py-1.5 pr-3 font-medium">{t('haVipColMember')}</th>
+                                        <th className="py-1.5 pr-3 font-medium">{t('haVipColInterface')}</th>
+                                        <th className="py-1.5 pr-3 font-medium">{t('haVipColReady')}</th>
+                                        <th className="py-1.5 font-medium">{t('haVipColHeard')}</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {rows.map(r => {
+                                        const fam = r.families && typeof r.families === 'object' ? r.families : {};
+                                        const checks = fams.map(f => fam[f]).filter(Boolean);
+                                        const ready = r.reported && checks.length > 0 && checks.every(c => c.ready === true);
+                                        const why = checks.map(c => c.why).filter(Boolean).join('; ');
+                                        const lacking = r.reported && r.privileges && (r.privileges.net_admin === false || r.privileges.net_raw === false);
+                                        // no address set yet: nothing to be ready for but the capabilities
+                                        const capable = r.reported && r.privileges?.net_admin === true && r.privileges?.net_raw === true;
+                                        const heard = r.observed && typeof r.observed === 'object'
+                                            ? [...new Set(Object.values(r.observed).flat().filter(m => typeof m === 'string'))] : [];
+                                        return (
+                                            <tr key={r.instance_id} className="border-b border-proxmox-border/50 align-top" data-ha-vip-member={r.instance_id}
+                                                data-ha-vip-ready={fams.length === 0 ? 'n/a' : ready ? 'yes' : 'no'}
+                                                data-ha-vip-capable={capable ? 'yes' : 'no'}>
+                                                <td className="py-1.5 pr-3 text-gray-200" style={{ overflowWrap: 'anywhere' }}>
+                                                    {nameOf(r.instance_id)}
+                                                    {r.may_lead === false && <div className="text-[11px] text-gray-500">{t('haVipMayNotLead')}</div>}
+                                                </td>
+                                                <td className="py-1.5 pr-3 font-mono text-gray-300">
+                                                    {checks.find(c => c.iface)?.iface || (ifaceOf(r.instance_id) || <span className="text-gray-500">{t('haVipAutomatic')}</span>)}
+                                                </td>
+                                                <td className="py-1.5 pr-3" style={{ overflowWrap: 'anywhere' }}>
+                                                    {!r.reported ? <span className="text-gray-500">{t('haVipNotReported')}</span>
+                                                        : fams.length === 0 ? (capable ? <span className="text-green-300">{t('haVipCapable')}</span>
+                                                            : <span className="text-yellow-200">{t('haVipNotCapable')}</span>)
+                                                        : ready ? <span className="text-green-300">{t('haVipReady')}</span>
+                                                        : <span className="text-yellow-200">{why || t('haVipNotReady')}</span>}
+                                                    {lacking && !r.drop_in && <div className="mt-1.5"><HaVipFix t={t} line={r.fix} install={r.install} id={r.instance_id} /></div>}
+                                                    {lacking && r.drop_in && <div className="text-[11px] text-yellow-200 mt-1">{t('haVipRestartThere')}</div>}
+                                                </td>
+                                                <td className="py-1.5 font-mono text-gray-400" style={{ overflowWrap: 'anywhere' }}>
+                                                    {heard.length ? heard.join(', ') : '-'}
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                    {shown.length > 0 && (
+                        <ul className="space-y-1.5" data-ha-vip-findings={shown.length}>
+                            {shown.map((f, i) => (
+                                <li key={`${f.code}:${i}`} data-ha-vip-finding={f.code} data-ha-vip-level={f.level} className="flex items-start gap-2 text-xs">
+                                    <span className={`mt-0.5 flex-shrink-0 ${HA_LEVEL_TONE[f.level] || HA_LEVEL_TONE.info}`}>
+                                        {f.level === 'block' ? <Icons.XCircle /> : f.level === 'warn' ? <Icons.AlertTriangle /> : <Icons.Info />}
+                                    </span>
+                                    <span className={f.level === 'block' ? 'text-red-300' : f.level === 'warn' ? 'text-yellow-200' : 'text-gray-300'}
+                                        style={{ overflowWrap: 'anywhere' }}>{typeof f.text === 'string' && f.text ? f.text : f.code}</span>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
+                    {Array.isArray(findings) && findings.length === 0 && <p className="text-xs text-green-300" data-ha-vip-clean>{t('haVipNothingFound')}</p>}
+                    {leader && !form && (
+                        <div className="flex flex-wrap gap-2">
+                            <button type="button" onClick={() => open(true)} disabled={broken} className={HA_GROUP_GHOST} data-ha-vip-edit>
+                                <Icons.Network className="w-4 h-4" />
+                                {t(cfg ? 'haVipChange' : 'haVipSet')}
+                            </button>
+                        </div>
+                    )}
+                    {leader && form && (
+                        <div className="rounded-lg p-3 space-y-3 border bg-proxmox-card border-proxmox-border" data-ha-vip-form>
+                            <label className="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+                                <input type="checkbox" checked={form.enabled} onChange={e => field('enabled', e.target.checked)} />
+                                <span>{t('haVipEnabled')}</span>
+                            </label>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-v4">{t('haVipV4')}</label>
+                                    <input id="pgha-vip-v4" value={form.v4} onChange={e => field('v4', e.target.value)} spellCheck={false}
+                                        autoComplete="off" placeholder="192.0.2.100" className={`w-full font-mono ${HA_GROUP_FIELD}`} />
+                                </div>
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-v6">{t('haVipV6')}</label>
+                                    <input id="pgha-vip-v6" value={form.v6} onChange={e => field('v6', e.target.value)} spellCheck={false}
+                                        autoComplete="off" placeholder="2001:db8::100" className={`w-full font-mono ${HA_GROUP_FIELD}`} />
+                                </div>
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-host">{t('haVipHostname')}</label>
+                                    <input id="pgha-vip-host" value={form.hostname} onChange={e => field('hostname', e.target.value)} spellCheck={false}
+                                        autoComplete="off" placeholder="pegaprox.example.com" className={`w-full font-mono ${HA_GROUP_FIELD}`} />
+                                </div>
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-every">{t('haVipAnnounce')}</label>
+                                    <input id="pgha-vip-every" type="number" min="10" max="600" step="1" value={form.announce}
+                                        onChange={e => field('announce', e.target.value)} className={`w-32 ${HA_GROUP_FIELD}`} />
+                                </div>
+                            </div>
+                            <div className="space-y-2">
+                                <div className="text-xs font-medium text-gray-400">{t('haVipInterfaces')}</div>
+                                {[status.instance_id, ...rows.map(r => r.instance_id)].map(id => {
+                                    const cands = id === status.instance_id
+                                        ? [...new Set(Object.values(vip.candidates || {}).flat().filter(x => typeof x === 'string'))]
+                                        : [...new Set(Object.values((rows.find(r => r.instance_id === id) || {}).families || {})
+                                            .flatMap(f => Array.isArray(f?.candidates) ? f.candidates : []).filter(x => typeof x === 'string'))];
+                                    return (
+                                        <div key={id} className="flex flex-wrap items-center gap-2" data-ha-vip-iface-for={id}>
+                                            <label className="text-sm text-gray-300 w-56 min-w-0 truncate" htmlFor={`pgha-vip-if-${id}`} title={nameOf(id)}>{nameOf(id)}</label>
+                                            <input id={`pgha-vip-if-${id}`} list={`pgha-vip-ifs-${id}`} value={form.ifaces[id] || ''}
+                                                onChange={e => field('ifaces', { ...form.ifaces, [id]: e.target.value })} spellCheck={false}
+                                                autoComplete="off" placeholder={t('haVipAutomatic')} className={`w-44 font-mono ${HA_GROUP_FIELD}`} />
+                                            <datalist id={`pgha-vip-ifs-${id}`}>
+                                                {cands.map(c => <option key={c} value={c} />)}
+                                            </datalist>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                            {warns.length > 0 && !blocked && (
+                                <div className="space-y-1" data-ha-vip-accept>
+                                    {warns.map(code => (
+                                        <label key={code} className="flex items-start gap-2 text-xs text-gray-200 cursor-pointer">
+                                            <input type="checkbox" checked={ticked.includes(code)} className="mt-0.5" data-ha-vip-accept-code={code}
+                                                onChange={e => { const v = e.target.checked; setTicked(k => v ? [...k, code] : k.filter(x => x !== code)); }} />
+                                            <span>{t('haVipAccept').replace('{code}', () => code)}</span>
+                                        </label>
+                                    ))}
+                                </div>
+                            )}
+                            <div className="max-w-sm">
+                                <HaGroupPassword t={t} id="pgha-vip-password" sso={sso} value={password} onChange={setPassword} refused={refused} logout={logout} />
+                            </div>
+                            {refused && !reauth && (
+                                <div role="alert" data-ha-vip-refused={refused.code || 'error'} style={{ overflowWrap: 'anywhere' }}
+                                    className="rounded-lg p-2 text-sm border bg-red-500/10 border-red-500/30 text-red-300">
+                                    {refused.code === 'HA_VIP_REFUSED' ? t('haVipRefused') : refused.code === 'HA_VIP_CONFIRM' ? t('haVipConfirmFirst')
+                                        : refused.code === 'HA_VIP_CHANGED' ? t('haVipChanged') : refused.error}
+                                </div>
+                            )}
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button type="button" onClick={() => send(true)} disabled={!!busy || broken} className={HA_GROUP_GHOST} data-ha-vip-check>
+                                    {busy === 'check' ? t('haVipChecking') : t('haVipCheck')}
+                                </button>
+                                <button type="button" onClick={() => send(false)} data-ha-vip-save
+                                    disabled={!!busy || broken || blocked || (!sso && !password) || warns.some(c => !ticked.includes(c))}
+                                    className={`${HA_GROUP_BTN} text-white bg-proxmox-orange hover:bg-proxmox-orange/90`}>
+                                    {t('save')}
+                                </button>
+                                <button type="button" onClick={() => open(false)} className={HA_GROUP_GHOST}>{t('cancel')}</button>
+                            </div>
+                        </div>
+                    )}
+                    {!leader && (
+                        <p className="text-xs text-gray-500 flex items-start gap-2">
+                            <span className="flex-shrink-0"><Icons.Lock className="w-4 h-4" /></span>
+                            <span>{t('haVipOnLeader')}</span>
+                        </p>
+                    )}
+                </div>
+            );
+        }
+
+        // ═══════════════════════════════════════════════
         // LW Oct 2026 (#625) - whether the group survives a split, and who leads it: the
         // split-safety panel (votes per site, the clusters with node HA, the findings the switch
         // goes by), the settings of one member on the leader, Make leader and, on a member whose
@@ -13988,7 +14860,7 @@
         // in automatic mode they are a change of the voter config; Make leader wants the word too.
         // self: Make leader on a member, for itself. A refusal stays in the form.
         function HaMemberForm({ t, what, target, name, value = null, phrase = 'LEADER', self = false, getAuthHeaders,
-                                onClose, onDone, onRefused, onRestart, addToast }) {
+                                onClose, onDone, onRefused, onRestart, addToast, vipLine = null }) {
             const { user, logout } = useAuth();
             const sso = ['oidc', 'entra'].includes(user?.auth_source);
             const before = typeof target.site === 'string' ? target.site : '';
@@ -14045,6 +14917,7 @@
                 <div data-ha-member-form={what} data-ha-member-form-for={id}
                     className={`rounded-lg p-3 space-y-3 border text-left ${leader ? 'bg-red-500/10 border-red-500/30' : 'bg-proxmox-card border-proxmox-border'}`}>
                     <p className={`text-sm ${leader ? 'text-red-300' : 'text-gray-300'}`} style={{ overflowWrap: 'anywhere' }}>{text}</p>
+                    {vipLine}
                     {what === 'site' ? (
                         <div className="max-w-sm">
                             <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-member-site">{t('haAutoSiteOf').replace('{name}', () => name)}</label>
@@ -14529,7 +15402,8 @@
                                 <HaMemberForm t={t} what="leader" self target={{ instance_id: status.instance_id }} name={t('haAutoThisInstance')}
                                     phrase={typeof auto.make_leader.phrase === 'string' && auto.make_leader.phrase ? auto.make_leader.phrase : 'LEADER'}
                                     getAuthHeaders={getAuthHeaders} onClose={() => setAsking(false)} onDone={() => { setAsking(false); load(); }}
-                                    onRefused={load} onRestart={onRestart} addToast={addToast} />
+                                    onRefused={load} onRestart={onRestart} addToast={addToast}
+                                    vipLine={haVipLine(t, status, 'make_leader', auto)} />
                             ) : (
                                 <button type="button" onClick={() => setAsking(true)} className={HA_GROUP_GHOST}>
                                     <Icons.Star className="w-4 h-4" />
@@ -14553,6 +15427,7 @@
                                 </button>
                             ) : (
                                 <div className="space-y-3" data-ha-force-form>
+                                    {haVipLine(t, status, 'force')}
                                     {typeof force.warning === 'string' && force.warning && (
                                         <div className="rounded-lg p-3 text-sm border bg-yellow-500/10 border-yellow-500/40 text-yellow-200 flex items-start gap-2" data-ha-force-warning>
                                             <span className="mt-0.5 flex-shrink-0"><Icons.AlertTriangle /></span>

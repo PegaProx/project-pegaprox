@@ -19,6 +19,10 @@ unread reads does not back the poll off.
 The runtime tests feed what this route answers into the built bundle (headless Chromium,
 the fake server of tests/test_ha_ui.py) and skip where Playwright is not installed.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import types
 
@@ -282,7 +286,7 @@ def _calls(app, cid):
     return [c for c in app.server.calls if c == _dc(cid)]
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_datacenter_summary_shows_a_read_status(open_app, answers, layout):
     app = open_app({'c1': answers['ok']}, layout=layout)
     page = _summary(app, layout)
@@ -292,7 +296,7 @@ def test_runtime_the_datacenter_summary_shows_a_read_status(open_app, answers, l
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_datacenter_summary_says_a_status_was_not_read(open_app, answers, layout):
     app = open_app({'c1': answers['refused']}, layout=layout)
     page = _summary(app, layout)
@@ -451,7 +455,7 @@ ENTRY_JS = '''([name, layout]) => {
 
 
 @pytest.mark.parametrize('view', ['all', 'group'])
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_cluster_never_read_has_no_figures_and_no_share_in_the_averages(open_app, answers, layout, view):
     clusters = (dict(CLUSTER, group_id='g1'), dict(BRANCH, group_id='g1'))
     app = open_app({'c1': answers['ok'], 'c2': answers['refused']}, clusters=clusters, layout=layout,

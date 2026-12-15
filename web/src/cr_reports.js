@@ -318,6 +318,7 @@
                 <ul className="cr-rp-foot" data-cr-rp-foot="">
                     <li data-cr-rp-history="">{crFill(t('crRpHistoryBasis'), { n: series.points, m: stepMin || 5 })}</li>
                     {series.gaps > 0 && <li data-cr-rp-gaps={series.gaps}>{crFill(t('crRpGaps'), { n: series.gaps })}</li>}
+                    {crRpNum(body.filled) && body.filled > 0 && <li data-cr-rp-filled={body.filled}>{crFill(t('crRpFilled'), { n: body.filled })}</li>}
                     {clamp && clamp.kind === 'kept' && <li data-cr-rp-clamp="kept">{crFill(t('crRpClampKept'), { asked: rangeLabel, at: crRpWhen(clamp.at) })}</li>}
                     {clamp && clamp.kind === 'oldest' && <li data-cr-rp-clamp="oldest">{crFill(t('crRpClampOldest'), { asked: rangeLabel, at: crRpWhen(clamp.at) })}</li>}
                     {Object.keys(series.skew).map(k => (
@@ -569,7 +570,6 @@
         function CrInsights({ cluster, clusters, authFetch, addToast, isAdmin, nav, onOpenConfig }) {
             const { t } = useTranslation();
             const { haStandby } = useAuth();
-            const { can } = crVmCan();
             // the snapshot writes this instance's own metrics: the classic rule (#625)
             const canSnap = isAdmin && !haStandby;
             const cid = cluster && cluster.id;
@@ -687,7 +687,7 @@
                     {snap && snap.state === 'ok' && <CrRpNote tone="success" id="snap-ok">{crFill(t('crInsSnapDone'), { at: crVmWhen(snap.at) })}</CrRpNote>}
 
                     <CrInsForecast read={fcNow} cid={cid} nav={nav} onRetry={readFc} narrow={narrow} />
-                    <CrInsRightSizing read={rsNow} cid={cid} nav={nav} can={can} onOpenConfig={onOpenConfig} onRetry={readRs} narrow={narrow} />
+                    <CrInsRightSizing read={rsNow} cid={cid} nav={nav} authFetch={authFetch} onOpenConfig={onOpenConfig} onRetry={readRs} narrow={narrow} />
                     <CrInsTalkers opts={tt} setOpts={setTt} cluster={cluster} clusters={clusters} nav={nav} narrow={narrow} />
                     <CrInsRollups opts={ru} setOpts={setRu} cluster={cluster} clusters={clusters} nav={nav} narrow={narrow} />
                 </div>
@@ -809,7 +809,7 @@
             );
         }
 
-        function CrInsRightSizing({ read, cid, nav, can, onOpenConfig, onRetry, narrow }) {
+        function CrInsRightSizing({ read, cid, nav, authFetch, onOpenConfig, onRetry, narrow }) {
             const { t } = useTranslation();
             const [pick, setPick] = useState(null);
             const body = read.state === 'ok' ? read.body : null;
@@ -858,7 +858,9 @@
 
             const open = pick && recs.find(r => String(r.vmid) === pick);
             const g = open ? rowOf(open) : null;
-            const mayConfig = !!(g && onOpenConfig && can && can('vm.config'));
+            // the guest's own answer once read (an ACL row or a pool grant counts), the account's list until then
+            const { can } = crVmCan(useCrVmGuestPerms(authFetch, cid, g));
+            const mayConfig = !!(g && onOpenConfig && can('vm.config'));
             return (
                 <CrPanel title={t('rightSizing')} className="cr-ins-panel" data-cr-ins-rs={read.state}
                     actions={(

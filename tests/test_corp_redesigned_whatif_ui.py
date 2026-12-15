@@ -15,6 +15,10 @@ Compliance > Config Drift and the Datacenter sections, and the classic layouts k
 PEGAPROX_CR_BUNDLE=<file> serves another bundle (the counterproof against the build before
 stage J). Skips without Playwright. LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import json
 import os
@@ -845,7 +849,7 @@ def test_runtime_a_guest_health_leads_to_config_drift_and_drift_to_the_datacente
 
 # --- classic, language, keyboard, layout ---------------------------------------------------------------
 
-@pytest.mark.parametrize('layout', ['corporate', 'modern'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_classic_layouts_keep_the_classic_what_if(open_app, layout):
     app = open_app(layout=layout)
     page = app.page

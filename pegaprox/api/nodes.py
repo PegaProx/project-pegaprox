@@ -21,7 +21,7 @@ from pegaprox.core.db import get_db
 
 from pegaprox.utils.auth import require_auth, load_users, verify_password
 from pegaprox.utils.audit import log_audit
-from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.utils.ssh import read_capped as _read_capped, login_uid
 from pegaprox.api.helpers import (check_cluster_access, safe_error, scope_vm_rows, caller_is_scoped, require_unconfined,
                                   bounded_limit, upstream_failure, UPSTREAM_AUTH_STATUSES, parse_pve_error,
                                   require_guest_node, caller_guest_nodes)
@@ -199,7 +199,8 @@ def _reject_bad_node(node):
     even though the SSH commands themselves don't interpolate `node`.
     Non-strings (e.g. a crafted JSON list `{"nodes":[123]}`) are rejected as
     invalid rather than blowing up the regex with a TypeError -> clean 400."""
-    if not isinstance(node, str) or not _NODE_NAME_RE.match(node):
+    # MK Dec 2026 - fullmatch: `$` of match() lets a trailing newline through
+    if not isinstance(node, str) or not _NODE_NAME_RE.fullmatch(node):
         return jsonify({'error': 'Invalid node name'}), 400
     return None, None
 
@@ -339,6 +340,9 @@ def get_node_metrics_history_api(cluster_id, node):
 
     Query params:
     - from, to: unix seconds, a year apart at most; cut to what is stored
+
+    filled lists the timestamps of the points PegaProx filled from the RRD of Proxmox VE
+    after it could not poll the node (5-minute averages); absent when there are none.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -1321,6 +1325,10 @@ def get_node_tasks_api(cluster_id, node):
     """Get task history for node, optionally filtered by vmid"""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
+    # MK Dec 2026 - the node goes into the Proxmox VE path of the task list, before the
+    # scoping of the rows below can look at anything
+    bad, code = _reject_bad_node(node)
+    if bad is not None: return bad, code
 
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
@@ -1341,9 +1349,12 @@ def get_node_tasks_api(cluster_id, node):
     # a scoped caller could read every VM's task history here instead. Confine the same way; admins
     # and plain cluster-wide operators keep the full history.
     from pegaprox.utils.auth import build_authz_user as _bau
-    from pegaprox.utils.rbac import user_can_access_vm as _ucav
+    from pegaprox.utils.rbac import user_vm_access as _uva
     _au = _bau(request.session.get('user', ''), request.session)
     if caller_is_scoped(_au, cluster_id):
+        # the account read once for every row, not the per-VM gate per task
+        _may_view = _uva(_au, cluster_id, 'vm.view')
+
         def _task_vmid(t):
             for k in ('vmid', 'id'):
                 try:
@@ -1354,7 +1365,7 @@ def get_node_tasks_api(cluster_id, node):
         _scoped = []
         for t in (tasks or []):
             _v = _task_vmid(t)
-            if _v is not None and _ucav(_au, cluster_id, _v, 'vm.view'):
+            if _v is not None and _may_view(_v):
                 _scoped.append(t)
         tasks = _scoped
 
@@ -1556,7 +1567,7 @@ def _ssh_sudo_prefix(ssh):
         return cached
     try:
         stdin, stdout, _ = ssh.exec_command('id -u', timeout=10)
-        uid = _read_capped(stdout).strip()
+        uid = login_uid(_read_capped(stdout))
         prefix = '' if uid == '0' else 'sudo -n '
     except Exception:
         prefix = ''

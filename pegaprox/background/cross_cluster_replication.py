@@ -31,6 +31,18 @@ _xcrepl_inflight_lock = threading.Lock()
 
 # jobs held for a federation lease, so the loop says so once and not every tick
 _held_logged = set()
+# jobs left out while a cluster of theirs is paused, said once as well
+_paused_logged = set()
+
+
+def _paused_cluster_of(job):
+    """The source or target of `job` an admin paused, None when neither is."""
+    from pegaprox.globals import cluster_managers
+    for cid in (job.get('source_cluster'), job.get('target_cluster')):
+        mgr = cluster_managers.get(cid or '')
+        if getattr(getattr(mgr, 'config', None), 'paused', False) is True:
+            return cid
+    return None
 
 
 def is_job_inflight(job_id):
@@ -51,6 +63,55 @@ def _claim_job(job_id):
 def _release_job(job_id):
     with _xcrepl_inflight_lock:
         _xcrepl_inflight.discard(job_id)
+        _abort_asked.discard(job_id)
+        _aborters.pop(job_id, None)
+
+
+# MK Dec 2026 (#806) - a Site Recovery failover that starts the replica of a job whose run is
+# under way asks the run to stop: its next step that writes to the replica refuses
+# (abort_asked), and a transfer it streams into the replica's disks is cut off by the
+# callable the run registered for it (the SSH sessions of an incremental relay)
+_abort_asked = set()
+_aborters = {}
+
+
+def on_abort(job_id, fn):
+    """fn cuts off what the run of job_id streams into its replica now."""
+    with _xcrepl_inflight_lock:
+        _aborters[job_id] = fn
+
+
+def drop_on_abort(job_id):
+    with _xcrepl_inflight_lock:
+        _aborters.pop(job_id, None)
+
+
+def abort_asked(job_id):
+    with _xcrepl_inflight_lock:
+        return job_id in _abort_asked
+
+
+def abort_run(job_id):
+    """Ask the run of job_id under way to stop. True when a transfer into its replica was
+    cut off, False when there was none (its next step stops by itself), 'failed' when the
+    cut-off raised: the transfer may still write into the replica.
+
+    MK Dec 2026 - a cut-off that raised answered True, and the failover started the replica
+    after its short wait as though the writer were gone."""
+    with _xcrepl_inflight_lock:
+        if job_id not in _xcrepl_inflight:
+            return False
+        _abort_asked.add(job_id)
+        fn = _aborters.pop(job_id, None)
+    if fn is None:
+        return False
+    try:
+        fn()
+    except Exception as e:
+        logger.error(f"[XCREPL] Job {job_id}: the transfer under way was not cut off: {e}")
+        return 'failed'
+    logger.warning(f"[XCREPL] Job {job_id}: run stopped, its guest was failed over")
+    return True
 
 
 def _tracked_run(handler, job):
@@ -124,6 +185,10 @@ def _xcrepl_loop():
             replay_failover_state()
             jobs = db.query('SELECT * FROM cross_cluster_replications r WHERE enabled = 1 '
                             f'AND NOT {HELD_JOB_SQL}') if ha.is_active() else []
+            # a job deleted or switched off while it was held or paused leaves no mark behind
+            live = {j['id'] for j in jobs}
+            _held_logged.intersection_update(live)
+            _paused_logged.intersection_update(live)
 
             if jobs:
                 now = time.time()
@@ -156,7 +221,17 @@ def _xcrepl_loop():
                     else:
                         elapsed = interval + 1  # never ran before -> run now
 
-                    if elapsed >= interval:
+                    paused = _paused_cluster_of(job)
+                    if not paused:
+                        _paused_logged.discard(job['id'])
+                    if elapsed >= interval and paused:
+                        # MK Dec 2026 - due while its source or target is paused: no run, said
+                        # once. It runs once at the first tick after the resume, none piles up
+                        if job['id'] not in _paused_logged:
+                            _paused_logged.add(job['id'])
+                            logger.info(f"[XCREPL] Job {job['id']} (VM {job['vmid']}) skipped: "
+                                        f"cluster {paused} is paused")
+                    elif elapsed >= interval:
                         # MK May 2026 (#455) — skip the tick if this job is still
                         # running from a previous fire. Real-world LXC migrations
                         # take 2-5 min, our tick is 60s, without this guard the

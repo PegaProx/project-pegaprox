@@ -26,7 +26,7 @@ KEYS = ['allStorageTitle', 'allStorageDesc', 'allStorageThreshold', 'allStorageO
         'allStorageUnreadable', 'allStorageConfined', 'allStorageShowAll', 'allStorageEmpty',
         'allStorageNoMatch', 'allStorageFailed', 'allStorageExpand',
         'inventoryCsv', 'inventoryCsvTitle', 'inventoryCsvExported', 'inventoryCsvEmpty', 'inventoryCsvFailed',
-        'inventoryCsvMissing']
+        'inventoryCsvMissing', 'inventoryCsvDisks', 'inventoryCsvDisksPending']
 HEADER = ['Cluster', 'VMID', 'Name', 'Type', 'Node', 'Status', 'Template', 'vCPU', 'CPU%', 'Mem (MiB)',
           'MemMax (MiB)', 'Disk allocated (GiB)', 'Disk used (GiB)', 'IP addresses', 'HA state', 'Pool', 'Tags']
 
@@ -77,7 +77,8 @@ def test_placeholders_survive_translation():
     tr = _read('web', 'src', 'translations.js')
     for key, phs in (('allStorageAbove', ('{n}', '{p}')), ('allStorageNodes', ('{n}',)),
                      ('allStorageInactiveOn', ('{nodes}',)), ('allStorageShowAll', ('{n}',)),
-                     ('inventoryCsvExported', ('{n}',)), ('inventoryCsvMissing', ('{clusters}',))):
+                     ('inventoryCsvExported', ('{n}',)), ('inventoryCsvMissing', ('{clusters}',)),
+                     ('inventoryCsvDisksPending', ('{n}',))):
         values = re.findall(rf'^\s*{key}: "(.*)",$', tr, re.M)
         assert len(values) == 10 and all(ph in v for v in values for ph in phs), (key, values)
 

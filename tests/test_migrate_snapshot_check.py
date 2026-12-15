@@ -105,7 +105,7 @@ def test_a_guest_without_snapshots_costs_one_read(api, admin):
     r = admin.get(URL)
     assert r.status_code == 200, r.data
     assert r.get_json() == {'supported': True, 'snapshot_count': 0, 'snapshots': [], 'volumes': [],
-                            'replicated_to': []}
+                            'replicated_to': [], 'refused_targets': {}}
     assert m.reads == ['/nodes/pve1/qemu/100/snapshot']
 
 

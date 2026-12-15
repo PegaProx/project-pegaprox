@@ -23,6 +23,7 @@ from pegaprox.core import ha
 from pegaprox.core import ha_transport
 from pegaprox.utils.realtime import broadcast_sse
 from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.utils.pq_kex import SSHD_CRYPTO_CHECK
 from pegaprox.utils.sanitization import scrub_session_id
 
 # XenAPI is optional - only needed for XCP-ng clusters
@@ -1196,8 +1197,9 @@ class XcpngManager:
 
             self.logger.info(f"Created VM {new_vmid} ({vm_name}) from template {tpl_ident}")
 
-            # optionally start
-            if vm_config.get('start'):
+            # optionally start ('false' as text is no start, as on Proxmox VE)
+            from pegaprox.core.manager import _switched_on
+            if _switched_on(vm_config.get('start')):
                 try:
                     api.Async.VM.start(new_ref, False, False)
                 except Exception as e:
@@ -1389,7 +1391,8 @@ class XcpngManager:
 
             self.logger.info(f"Created VM {new_vmid} ({vm_name}) via {method}, os_type={os_type}")
 
-            if vm_config.get('start'):
+            from pegaprox.core.manager import _switched_on
+            if _switched_on(vm_config.get('start')):
                 try:
                     api.Async.VM.start(new_ref, False, False)
                 except Exception as e:
@@ -4056,22 +4059,47 @@ chmod 644 /etc/ssh/ssh_host_*_key.pub 2>/dev/null
 echo DONE""",
         },
         'ssh_crypto': {
-            'check': "grep -q 'CIS SSH Cryptographic Hardening' /etc/ssh/sshd_config 2>/dev/null && echo OK || echo FAIL",
+            # MK Dec 2026 - what the running sshd uses, as on Proxmox VE (utils/pq_kex.py): the
+            # comment of ours read the same for the old classical list and the one with the hybrids
+            'check': SSHD_CRYPTO_CHECK,
             'apply': """cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.cis
-sed -i -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
-  -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
-  -e '/^IgnoreRhosts /d' /etc/ssh/sshd_config
-cat >> /etc/ssh/sshd_config << 'SSHEOF'
-
+# MK Dec 2026 - the post-quantum hybrids the host's OpenSSH has go in front, only those it lists
+PQ_KEX=''
+for k in mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do
+  ssh -Q kex 2>/dev/null | grep -qx "$k" && PQ_KEX="$PQ_KEX$k,"
+done
+# at the top, ahead of any Include (sshd keeps the first value it reads); made next to the live
+# file, checked with sshd -t, then renamed over it, as on Proxmox VE (core/manager.py)
+NEW=/etc/ssh/sshd_config.pegaprox-new
+rm -f -- "$NEW"
+if { cat << 'SSHEOF'
 # CIS SSH Cryptographic Hardening - applied by PegaProx
 Ciphers aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
-KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512
 MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256
 GSSAPIAuthentication no
 HostbasedAuthentication no
 IgnoreRhosts yes
 SSHEOF
-sshd -t 2>/dev/null && systemctl restart sshd || { cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config; systemctl restart sshd; }
+    printf 'KexAlgorithms %scurve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512\\n\\n' "$PQ_KEX"
+    sed -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
+      -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
+      -e '/^IgnoreRhosts /d' -e '/^# CIS SSH Cryptographic Hardening/d' /etc/ssh/sshd_config
+  } > "$NEW" && chown --reference=/etc/ssh/sshd_config -- "$NEW" && chmod --reference=/etc/ssh/sshd_config -- "$NEW" &&
+    sshd -t -f "$NEW" 2>/dev/null && mv -f -- "$NEW" /etc/ssh/sshd_config; then
+  # MK Dec 2026 - as on Proxmox VE: an sshd that does not restart runs the old config while the
+  # file and the check say the new one, so the old file goes back and the apply fails
+  if ! { systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; }; then
+    cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config
+    if systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; then
+      echo "sshd did not restart with the hardened config: the previous config is back and sshd runs with it"
+    else
+      echo "sshd did not restart with the hardened config: the previous config is back, and sshd did not restart with it either"
+    fi
+    exit 1
+  fi
+else
+  rm -f -- "$NEW"
+fi
 echo DONE""",
         },
         'shell_timeout': {
@@ -4864,6 +4892,21 @@ echo DONE""",
                     'lock_reason': ', '.join(ops.values()) if ops else None}
         except Exception as e:
             return {'success': False, 'error': str(e)}
+
+    def vdi_on_iso_sr(self, uuid):
+        """True when the VDI with this uuid sits on an ISO SR, False when not, None when it
+        cannot be read. MK Nov 2026"""
+        try:
+            # MK Dec 2026 - a disconnect between _api()'s check and its proxy raised past the
+            # caller's refusal; unreadable is None like any other failed read
+            api = self._api()
+            if not api:
+                return None
+            vdi_ref = api.VDI.get_by_uuid(uuid)
+            return api.SR.get_type(api.VDI.get_SR(vdi_ref)) == 'iso'
+        except Exception as e:
+            self.logger.warning(f"vdi_on_iso_sr {uuid}: {e}")
+            return None
 
     def get_iso_list(self, node, storage=None):
         """List ISOs on ISO-type SRs."""

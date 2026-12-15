@@ -226,6 +226,10 @@ class Pve:
         if url.endswith('/status/start'):
             self.running = True
             return _Resp(f'UPID:pve1:1:2:qmstart:{VMID}:root@pam:')
+        # MK Dec 2026 - a stop ends the VM, as Proxmox VE does: Live Mirror now switches only a
+        # VM it saw stopped. The guest here ignores the ACPI shutdown, as the recording has it
+        if url.endswith('/status/stop'):
+            self.running = False
         return _Resp('UPID:pve1:1:2:create')
 
 
@@ -438,7 +442,13 @@ class Run:
 # at the volume disk 0 was copied to (tests/test_esxi_followups.py). Then the tool probes
 # that say which tool is missing and the reachability probe of the ESXi host, the ESXi
 # password in a file on the node instead of on a command line, the drive options of every
-# attach, and the EFI disk a live pivot gives a guest left on Auto firmware.
+# attach, and the EFI disk a live pivot gives a guest left on Auto firmware. Then the package
+# checks and installs of the node behind one helper (#1252): only those steps changed. Then the
+# SSHFS mount with the ssh options inside its one ssh_command and without the FUSE 2 options:
+# only the mount step changed. Then the live run whose mirror does not start (sshfs_boot_live):
+# the recording held the run that copied nothing and attached the empty volumes; it cancels the
+# disk's job, copies every disk from ESXi with the guest running, gives the guest 5 minutes to
+# shut down and brings each copy up to the source by block checksums before it is attached.
 LEGACY_SCENARIOS = {
     'offline': dict(mode='offline'),
     'vmkfstools_clone': dict(mode='vmkfstools_clone'),
@@ -1200,8 +1210,9 @@ def test_runtime_the_wizard_maps_nics_and_disks_reviews_and_starts_what_it_revie
     _pick_target(page)
     # the dry run without maps fills the bridge lists with what the node has
     page.locator('option', has_text='dmz10 (vnet)').first.wait_for(state='attached', timeout=5000)
+    # (#1252) this read leaves out the package check of the review, one SSH call per target change
     assert _migrate_bodies(app)[0] == {'target_cluster': 'c1', 'target_node': 'pve1',
-                                       'target_storage': 'local-lvm', 'dry_run': True}
+                                       'target_storage': 'local-lvm', 'dry_run': True, 'check_packages': False}
     nic_selects = page.locator('select', has=page.locator('option', has_text='dmz10 (vnet)'))
     assert nic_selects.count() == 2
     nic_selects.nth(0).select_option('vmbr1')

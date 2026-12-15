@@ -21,12 +21,16 @@ LABEL maintainer="support@pegaprox.com"
 # docs/qdevice.md). Its package makes a CA when it is installed: that one goes again in
 # this same layer, or every container of the image would share one CA key. The sidecar
 # makes its own on its volume at first start
+# NS Dec 2026 - util-linux by name: its setpriv is the entrypoint of docker-compose.vip.yml,
+# which hands the process to the pegaprox user with the two capabilities of the HA group's
+# virtual IP (docs/ha-virtual-ip.md). The base image has it already; named, it stays
 ARG TARGETARCH
 ARG TARGETVARIANT
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     gcc libffi-dev libssl-dev \
     openssh-client sshpass \
     corosync-qnetd libnss3-tools \
+    util-linux \
     $(if [ "$TARGETARCH/$TARGETVARIANT" = "arm/v7" ]; then echo g++ make zlib1g-dev libjpeg62-turbo-dev; fi) \
     && rm -rf /etc/corosync/qnetd/nssdb \
     && rm -rf /var/lib/apt/lists/*
@@ -62,6 +66,9 @@ COPY --chown=pegaprox:pegaprox systemd/pegaprox-witness.service systemd/pegaprox
 # the QNetd helper: the sidecar serves it on its socket, and PegaProx copies it to the
 # QNetd hosts it reaches over SSH
 COPY --chown=pegaprox:pegaprox packaging/qnetd/pegaprox-qnetd-helper packaging/qnetd/pegaprox-qnetd-helper
+# the OCFS2 node scripts, units and installer: PegaProx sends them to the domain nodes
+# over SSH, nothing of it runs in the container
+COPY --chown=pegaprox:pegaprox packaging/ocfs2/ packaging/ocfs2/
 # NS Oct 2026 (#1134): plugins/ above is what the image ships. The plugins are loaded from
 # the config volume; PegaProx brings the shipped ones in from PEGAPROX_PLUGINS_SEED on
 # every start and leaves each plugin's config.json alone - a new image used to reset it
@@ -93,6 +100,7 @@ VOLUME ["/app/config", "/app/logs"]
 # Switch to non-root user
 USER pegaprox
 
+# the web UI, the API and the consoles; 5001/5002 answer consoles for older setups only
 EXPOSE 5000 5001 5002
 # the witness, when the container runs the command `witness`
 EXPOSE 5005

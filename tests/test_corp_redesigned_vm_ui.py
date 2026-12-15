@@ -1036,16 +1036,13 @@ def test_runtime_the_lines_lead_to_their_modules(open_app):
 
 # --- classic, language, layout --------------------------------------------------------------------------
 
-@pytest.mark.parametrize('layout', ['corporate'])
-def test_runtime_classic_corporate_keeps_the_classic_summary(open_app, layout):
-    app = open_app(layout=layout)
+def test_runtime_an_account_on_classic_corporate_gets_this_summary(open_app):
+    # classic Corporate kept the classic summary until 1.6 retired it
+    app = open_app(layout='corporate')
     page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('.corp-tree-child', has_text='web01').first.click()
-    page.locator('.corp-property-grid', has_text='QEMU Agent').first.wait_for(timeout=8000)
-    assert page.locator('[data-cr-vm-summary], [data-cr-vm-health]').count() == 0
-    assert _wait(page, lambda: _calls(app, '/qemu/100/guest-fsinfo'))
-    assert not _calls(app, '/lxc/')
+    _open_guest(page, 'web01')
+    _settled_health(page, ids=('agent', 'ha', 'lock'))
+    assert page.locator('[data-cr-vm-health]').count() == 1
     _no_errors(app)
 
 

@@ -60,7 +60,9 @@ def test_the_check_and_the_create_are_inside_it():
 
     assert '_tenant_create_lock(' in stripped, 'creation is not serialised at all'
     i_lock = stripped.index('_tenant_create_lock(')
-    i_check = stripped.index('check_tenant_quota(')
+    # the check is _checked_quota's, shared with the VM create
+    i_check = stripped.index('_checked_quota(')
     i_create = stripped.index('create_container(')
     assert i_lock < i_check < i_create, \
         'the quota check or the create sits outside the lock that is meant to cover both'
+    assert 'check_tenant_quota(' in inspect.getsource(P._checked_quota)

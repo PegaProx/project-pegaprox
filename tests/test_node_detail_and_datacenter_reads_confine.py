@@ -308,7 +308,8 @@ def test_the_ha_status_says_so_when_a_confined_callers_guests_cannot_be_read(who
 
 SCOPE_GATES = ('require_unconfined', 'require_guest_node', 'caller_guest_nodes', 'scope_vm_rows',
                'user_can_access_vm', 'caller_is_scoped', 'sees_whole_maintenance',
-               '_dir_mapping_manager', '_ha_sid_authorized', '_job_for_caller', 'ha_status_answer')
+               '_dir_mapping_manager', '_ha_sid_authorized', '_job_for_caller', 'ha_status_answer',
+               '_node_shell_authz')
 # reads that answer every caller with cluster access alike, and why
 OPEN_ON_PURPOSE = {
     # counts and totals of the whole cluster, no node and no guest named

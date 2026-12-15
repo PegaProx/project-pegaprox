@@ -1,7 +1,9 @@
 """Pixel guard for the Corporate Redesigned preview.
 
 The preview is a scoped skin on top of Corporate. Whatever it adds must not move a single
-pixel of the layouts people use today: classic Corporate (dark and light), Modern and Cloud.
+pixel of the layouts people use today: Modern and Cloud (classic Corporate, dark and light, until
+1.6 retired it). Since then the two classic runs check that an account still stored on classic
+Corporate opens exactly what a Corporate Redesigned account opens, both from this checkout.
 Each view is rendered twice, once with the bundle of the base revision (git show) and once
 with web/index.html of this checkout, with the same fake data, the same frozen clock and the
 same 1600x1000 viewport, and the screenshots must be identical. Nothing is masked: the clock
@@ -44,8 +46,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 57 px to the left (the Modern header wraps up to 1880 px now, at 1600 it took two lines already),
 # 314e9dfb the style rules of the utility classes the static stylesheet lacked (badges, gaps, min heights),
 # 44b1262d the version 1.5.0 in the footer and under the settings title, 8ef63aa3 the version 1.5.1
-# there and ed2eb455 the classic Corporate notice that says the switch cannot be undone
-BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', '8ef63aa3')
+# there and ed2eb455 the classic Corporate notice that says the switch cannot be undone,
+# abc5165a the node shell that connects on the page's own port and no longer names one,
+# fcc10910 the line under the Cloud storage tabs that says where OCFS2 datastores are set up,
+# e5b2a3ad the storage balancing without its experimental banner, d11a4d2c the "All disks"
+# box next to the inventory export in the Modern header, also behind an open dialog, and
+# 488988a8 the OCFS2 view of its own with Datacenter > Storage in the kit of the redesign, whose
+# hint under the Cloud storage config tabs now names Datacenter > OCFS2. MK Dec 2026 - b7092969
+# is the bump to 1.6.0, whose version shows in the footer and under the Settings title
+BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', 'b7092969')
+# the last bundle with classic Corporate in it (488988a8, before the layout went): what an account
+# on it saw there is what the counterproof below holds against the redesign it opens now
+CLASSIC_REV = '488988a8'
 
 # 2026-10-30 09:00:00 UTC, what Date.now() says in every guarded page
 FIXED = calendar.timegm((2026, 10, 30, 9, 0, 0))
@@ -1195,8 +1207,11 @@ VIEWS = ['dashboard', 'node', 'vm', 'ct', 'config', 'config_general', 'config_ha
          'node_timeline', 'vm_timeline', 'node_shell', 'node_subscription',
          'rep_cve', 'rep_costs', 'rep_power', 'rep_topology', 'rep_api', 'res_snapshots', 'auto_affinity',
          'auto_templates', 'res_list']
-RUNS = {'corporate-dark': ('corporate', ''), 'corporate-light': ('corporate', 'light'),
-        'modern': ('modern', ''), 'cloud': ('cloud', '')}
+# classic Corporate is gone with 1.6, an account on it opens the redesign. Its two
+# runs against the base would only find that out on every view, they check same_as_the_redesign now
+RUNS = {'modern': ('modern', ''), 'cloud': ('cloud', '')}
+# the views both open the same way, without a navigation of their own
+RETIRED_VIEWS = ['dashboard', 'settings']
 
 
 def _exact(text):
@@ -1730,11 +1745,13 @@ def bundles():
     try:
         base = subprocess.run(['git', 'show', f'{BASE_REV}:web/index.html'], cwd=ROOT,
                               capture_output=True, check=True, timeout=60).stdout
+        classic = subprocess.run(['git', 'show', f'{CLASSIC_REV}:web/index.html'], cwd=ROOT,
+                                 capture_output=True, check=True, timeout=60).stdout
     except (OSError, subprocess.SubprocessError):
-        pytest.skip(f'the base revision {BASE_REV} is not in this clone')
+        pytest.skip(f'the base revision {BASE_REV} or {CLASSIC_REV} is not in this clone')
     with open(os.path.join(ROOT, 'web', 'index.html'), 'rb') as fh:
         new = fh.read()
-    return {'base': base, 'new': new}
+    return {'base': base, 'classic': classic, 'new': new}
 
 
 def same_pixels(browser, bundles, run, view):
@@ -1766,15 +1783,33 @@ def same_pixels(browser, bundles, run, view):
     pytest.fail(f'{run}/{view}: {found[1]} pixels differ from {BASE_REV} in {found[0]}. Shots: {where or "-"}')
 
 
-@pytest.mark.parametrize('view', VIEWS)
-def test_classic_corporate_dark_renders_the_same_pixels(browser, bundles, view):
-    same_pixels(browser, bundles, 'corporate-dark', view)
+def same_as_the_redesign(browser, bundles, theme, view):
+    """An account stored on classic Corporate against one on Corporate Redesigned, both with the
+    bundle of this checkout: the page reads the old value as the redesign, to the pixel."""
+    classic = shoot(browser, bundles['new'], 'corporate', theme, view)
+    redesign = shoot(browser, bundles['new'], 'corporate-redesigned', theme, view)
+    found = diff_box(classic, redesign)
+    if found is None:
+        return
+    # one more pair, as above: a busy machine can land one anti-aliased line apart
+    if diff_box(shoot(browser, bundles['new'], 'corporate', theme, view),
+                shoot(browser, bundles['new'], 'corporate-redesigned', theme, view)) is None:
+        warnings.warn(f'corporate/{view}: one load differed ({found[1]} pixels), the next pair was identical')
+        return
+    where = keep(f'retired-{theme or "dark"}-{view}', base=classic, new=redesign)
+    pytest.fail(f'corporate/{view}: an account on classic Corporate draws {found[1]} pixels other than '
+                f'Corporate Redesigned in {found[0]}. Shots: {where or "-"}')
+
+
+@pytest.mark.parametrize('view', RETIRED_VIEWS)
+def test_classic_corporate_dark_opens_the_redesign(browser, bundles, view):
+    same_as_the_redesign(browser, bundles, '', view)
 
 
 def test_the_guard_sees_a_change(browser, bundles):
-    """Counterproof: the same view in the preview skin is not pixel-identical to classic
-    Corporate, so a zero above means nothing moved, not that the comparison is blind."""
-    classic = shoot(browser, bundles['new'], 'corporate', '', 'dashboard')
-    preview = shoot(browser, bundles['new'], 'corporate-redesigned', '', 'dashboard')
-    found = diff_box(classic, preview)
+    """Counterproof: classic Corporate of the last bundle that had it is not pixel-identical to what
+    the same account opens now, so a zero above means nothing moved, not that the comparison is blind."""
+    classic = shoot(browser, bundles['classic'], 'corporate', '', 'dashboard')
+    now = shoot(browser, bundles['new'], 'corporate', '', 'dashboard')
+    found = diff_box(classic, now)
     assert found is not None and found[1] > 1000, found

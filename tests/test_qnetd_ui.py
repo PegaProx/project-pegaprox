@@ -178,7 +178,7 @@ def test_the_alert_rule_is_in_the_dialog(dash):
     assert ": alertMetricSel === 'qnetd' ? `${t('qnetdAlertHelp')} ${t('qnetdAlertAdminNote')}`" in dash
     assert "if (alert.metric === 'qnetd') return t('qnetdAlertSummary');" in dash
     # the server pins the rule to the cluster: no target to pick
-    assert "{alertMetricSel !== 'ceph_health' && alertMetricSel !== 'qnetd' && (" in dash
+    assert "{alertMetricSel !== 'ceph_health' && alertMetricSel !== 'qnetd' && alertMetricSel !== 'site_recovery' && (" in dash
 
 
 def test_odd_node_counts_are_explained(block):
@@ -693,7 +693,9 @@ def test_runtime_the_hosts_panel_lists_and_adds_a_host_whose_password_goes_out_o
     assert form.locator('#qnetd-password').get_attribute('type') == 'password'
     form.locator('[data-qnetd-save]').click()
     assert _wait_for_call(app, ('POST', '/api/qnetd/hosts'), seconds=5)
-    sent = app.server.bodies['/api/qnetd/hosts'][-1]
+    # the list is read again once the add is answered, and that GET lands under the same path
+    # with an empty body: the last body with something in it is the add
+    sent = [b for b in app.server.bodies['/api/qnetd/hosts'] if b][-1]
     assert sent == {'name': 'site-c', 'kind': 'ssh', 'address': '10.0.5.5', 'port': 5403, 'ssh_host': '10.0.5.5',
                     'ssh_port': 22, 'ssh_user': 'root', 'password': SECRET}
     panel.locator('[data-qnetd-host="0f0f0f0f0f0f"]').wait_for(timeout=5000)

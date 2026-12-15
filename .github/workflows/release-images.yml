@@ -286,6 +286,7 @@ jobs:
                 install -d -m 0755 /etc/apt/keyrings
                 curl -fsSL https://git.gyptazy.com/api/packages/gyptazy/debian/repository.key \\
                   -o /etc/apt/keyrings/gyptazy.asc
+                echo "6f56e80f04828f509a4d10b85ba3f10e92a6da3ea38bcc006194399cd115eea0  /etc/apt/keyrings/gyptazy.asc" | sha256sum -c -
                 echo "deb [signed-by=/etc/apt/keyrings/gyptazy.asc] https://packages.gyptazy.com/api/packages/gyptazy/debian ${DEBIAN_RELEASE} main" \\
                   > /etc/apt/sources.list.d/gyptazy.list
                 apt-get update
@@ -467,8 +468,11 @@ jobs:
           set -e
 
           # --- gyptazy-Repo-Key + Sourceliste ---
+          # NS Dec 2026 - the key is pinned by its hash: a key that changed stops the build
+          # until the hash here is updated on purpose (the LXC template checks the same one)
           curl -fsSL https://git.gyptazy.com/api/packages/gyptazy/debian/repository.key \
             -o gyptazy.asc
+          echo "6f56e80f04828f509a4d10b85ba3f10e92a6da3ea38bcc006194399cd115eea0  gyptazy.asc" | sha256sum -c -
 
           cat > gyptazy.list <<GYPTLIST
           deb [signed-by=/etc/apt/keyrings/gyptazy.asc] https://packages.gyptazy.com/api/packages/gyptazy/debian ${DEBIAN_RELEASE} main

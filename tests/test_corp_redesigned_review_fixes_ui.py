@@ -83,7 +83,7 @@ def test_runtime_a_count_of_unread_stores_without_names_is_said_without_a_list(a
     note = page.locator('[data-cr-sla-unread-stores]')
     text = note.inner_text()
     assert note.get_attribute('data-cr-sla-unread-stores') == '2'
-    assert 'The server could not read 2 storage(s). Guests whose backups lie there may show no backup' in text, text
+    assert 'The server could not read 2 storage(s) or node(s). A guest without a backup within the target that may have one there is listed as unknown' in text, text
     assert '-, -' not in text and ': -' not in text, text
     assert app.errors == []
 
@@ -112,9 +112,10 @@ def test_runtime_the_browser_copy_of_another_account_is_not_copied(apps, who):
 
 
 def test_runtime_a_classic_check_names_the_account_that_ran_it(apps):
-    app = apps(_UpdClear(layout='corporate'))
+    # the classic section of Modern's Settings (and of classic Corporate's, until 1.6 retired it)
+    app = apps(_UpdClear(layout='modern'))
     page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.get_by_text('Testi').first.click()
     page.locator('button', has_text=re.compile(r'^\s*Automation\s*$')).first.click()
     page.wait_for_timeout(400)
     page.locator('button', has_text=re.compile(r'^\s*Settings\s*$')).last.click()

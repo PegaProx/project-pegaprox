@@ -143,12 +143,13 @@ def test_a_refused_lease_is_a_reason_too():
 
 
 def test_every_free_of_a_partial_volume_goes_through_the_helper():
-    """The XCP-ng transfer has three ways out that free the volume; none of them frees it
-    on its own any more, so none of them swallows why it stayed."""
+    """The XCP-ng transfer has four ways out that free the volume (the fourth: pvesm path
+    names no path for it); none of them frees it on its own any more, so none of them
+    swallows why it stayed."""
     import inspect
     rest = inspect.getsource(xhm).replace(inspect.getsource(xhm._free_partial), '')
     assert not re.findall(r'exec_command\(f?"pvesm free', rest)
-    assert inspect.getsource(xhm._run_xcpng_to_pve).count('_free_partial(') == 3
+    assert inspect.getsource(xhm._run_xcpng_to_pve).count('_free_partial(') == 4
 
 
 # --- ESXi to Proxmox, driven -----------------------------------------------------------------

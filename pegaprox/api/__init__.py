@@ -7,6 +7,10 @@ import logging
 
 def register_blueprints(app):
     """Register all API blueprints with the Flask app."""
+    # MK Dec 2026 (#1133) - the greenlets of the process are counted from the import of
+    # the collector of the host: first here, so those of the loops that start below are
+    # in the count
+    from pegaprox.background import host_status as _host_status  # noqa: F401
     from pegaprox.api.auth import bp as auth_bp
     from pegaprox.api.users import bp as users_bp
     from pegaprox.api.clusters import bp as clusters_bp
@@ -54,6 +58,8 @@ def register_blueprints(app):
     from pegaprox.api.timeline import bp as timeline_bp
     from pegaprox.api.changes import bp as changes_bp
     from pegaprox.api.qnetd import bp as qnetd_bp
+    from pegaprox.api.ocfs2 import bp as ocfs2_bp
+    from pegaprox.api.host_status import bp as host_status_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(users_bp)
@@ -102,8 +108,23 @@ def register_blueprints(app):
     app.register_blueprint(timeline_bp)
     app.register_blueprint(changes_bp)
     app.register_blueprint(qnetd_bp)
+    app.register_blueprint(ocfs2_bp)
+    app.register_blueprint(host_status_bp)
 
     # Initialize WebSocket support for realtime blueprint
+    # MK Nov 2026 - a ping from our side on every socket, as the console ports sent every
+    # 30 s: a proxy with nginx's default 60 s read timeout keeps an idle console, and a
+    # browser that went away (laptop lid, NAT drop) is noticed instead of holding its
+    # console until the session ends. simple-websocket hangs up when the pong is not back
+    # by the next ping, so the interval is also how long a stalled hub may take.
+    # max_message_size: a message is put together in memory before a route sees it, and the
+    # console ports took 1 MiB (1009 above it), so one console could fill the memory.
+    # receive_bytes: with a ping interval simple-websocket asks select() before each read,
+    # which does not see what OpenSSL already decrypted - with 4 KiB a paste over that stayed
+    # in OpenSSL until the next ping. One read takes a whole TLS record (16 KiB).
+    app.config.setdefault('SOCK_SERVER_OPTIONS', {'ping_interval': 40,
+                                                  'max_message_size': 1 << 20,
+                                                  'receive_bytes': 65536})
     from pegaprox.api.realtime import sock
     sock.init_app(app)
 

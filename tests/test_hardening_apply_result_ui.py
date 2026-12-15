@@ -12,6 +12,10 @@ its tooltip, and the rollback toast names the controls that came back only in pa
 Runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_hardening_custom_profiles_ui.py, for the modern and the corporate layout. NS Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 import time
@@ -197,7 +201,7 @@ def test_the_partial_rollback_key_is_in_every_language_next_to_its_neighbour():
 
 # --- runtime -----------------------------------------------------------------------------------
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_check_ticks_no_control_that_changes_nothing(open_app, layout):
     app = open_app(layout)
     page = app.page
@@ -225,7 +229,7 @@ def test_runtime_a_check_ticks_no_control_that_changes_nothing(open_app, layout)
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_toast_counts_only_real_successes(open_app, layout):
     app = open_app(layout)
     page = app.page
@@ -244,7 +248,7 @@ def test_runtime_the_toast_counts_only_real_successes(open_app, layout):
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_cluster_that_is_not_pve_says_why_once(open_app, layout):
     app = open_app(layout, refuse=True)
     page = app.page
@@ -261,7 +265,7 @@ def test_runtime_a_cluster_that_is_not_pve_says_why_once(open_app, layout):
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_tab_takes_the_noop_controls_from_the_server(open_app, layout):
     # a server that marks core_dumps noop and net_protocols not: the tab follows the server
     swapped = [dict(c, noop=c['id'] == 'core_dumps') for c in CATALOG]
@@ -280,7 +284,7 @@ def test_runtime_the_tab_takes_the_noop_controls_from_the_server(open_app, layou
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_server_without_the_noop_field_gets_the_old_list(open_app, layout):
     app = open_app(layout, catalog=CATALOG)
     page = app.page
@@ -296,7 +300,7 @@ def test_runtime_a_server_without_the_noop_field_gets_the_old_list(open_app, lay
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_failed_badge_carries_the_reason(open_app, layout):
     app = open_app(layout, hold='journald')
     page = app.page
@@ -327,7 +331,7 @@ def test_runtime_the_failed_badge_carries_the_reason(open_app, layout):
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_partial_rollback_is_named_in_the_toast(open_app, layout):
     app = open_app(layout)
     page = app.page

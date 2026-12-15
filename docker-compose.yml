@@ -7,16 +7,20 @@ services:
     # whatever it points at now, with nothing to compare against. That is fine for a
     # lab and wrong for anything that manages a production estate, so the tag is a
     # variable. Default unchanged, and an operator pins with one line:
-    #   PEGAPROX_VERSION=1.5.1 docker compose up -d
+    #   PEGAPROX_VERSION=1.6.0 docker compose up -d
     # Strictest is a digest, which cannot be repointed at all:
-    #   PEGAPROX_VERSION=1.5.1@sha256:<digest from `docker buildx imagetools inspect`>
+    #   PEGAPROX_VERSION=1.6.0@sha256:<digest from `docker buildx imagetools inspect`>
     image: ghcr.io/pegaprox/pegaprox:${PEGAPROX_VERSION:-latest}
     # build: .  # uncomment to build locally
     container_name: pegaprox
     ports:
-      - "5000:5000"   # web UI + API
-      - "5001:5001"   # VNC websocket (noVNC console)
-      - "5002:5002"   # SSH websocket (xterm.js)
+      - "5000:5000"   # web UI + API + consoles (VNC, shell, terminal)
+      # NS Nov 2026 - 5001/5002 only answer consoles for setups that still send them there
+      # NS Dec 2026 - a reverse proxy on this host that still sends consoles to 5001/5002
+      # (older nginx configs do) needs these two lines back before the container is made
+      # again from this file, or the single upstream of examples/nginx.conf instead
+      # - "5001:5001"
+      # - "5002:5002"
       # NS Nov 2026 - http://host:5000 is redirected to https://host:5000 with nothing set.
       # For http://host on port 80 and for ACME HTTP-01, uncomment this line, and below
       # environment: with PEGAPROX_HTTP_PORT. The image runs as the pegaprox user; Docker
@@ -34,6 +38,9 @@ services:
       # no longer needed for persistence — left here as a reference only.
       # - ./ssl:/app/ssl   # legacy path; only mount if you've got an external cert lifecycle
     restart: unless-stopped
+    # NS Dec 2026 - the virtual IP of an HA group (docs/ha-virtual-ip.md) wants the host's
+    # network and two capabilities: start with the override next to this file,
+    #   docker compose -f docker-compose.yml -f docker-compose.vip.yml up -d
     # environment:
     #   PEGAPROX_BEHIND_PROXY: "true"           # behind nginx/haproxy
     #   PEGAPROX_TRUSTED_PROXIES: "172.16.0.0/12"

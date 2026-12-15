@@ -224,6 +224,12 @@ def is_safe_outbound_url(
     if scheme not in {s.lower() for s in allowed_schemes}:
         return False, f'scheme {scheme!r} not allowed'
 
+    # MK Dec 2026 - requests (urllib3) ends the authority at a backslash, urlparse does not
+    # and takes the host after the last '@'. 'http://127.0.0.1\@<public ip>/' was judged as
+    # the public address and fetched from loopback. No real host carries one.
+    if '\\' in (parsed.netloc or ''):
+        return False, 'url authority contains a backslash'
+
     host = (parsed.hostname or '').strip()
     if not host:
         return False, 'missing host'

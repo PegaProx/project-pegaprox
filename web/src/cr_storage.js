@@ -1004,9 +1004,6 @@
                             </button>
                             {listOk && groups.length > 0 && createBtn}
                         </>} />
-                    <p className="cr-sb-fine cr-sb-exp" data-cr-sb-experimental="">
-                        <span className="cr-badge cr-badge-warning cr-badge-plain">{t('experimentalFeature')}</span> {t('crSbExperimental')}
-                    </p>
                     {standby && <CrSbCallout tone="info" id="standby"><p>{t('crSbStandby')}</p></CrSbCallout>}
                     {dsFail && (
                         <CrSbCallout tone={dsFail.hasData ? 'warning' : 'error'} id="ds-failed" onRetry={onDsRetry}>

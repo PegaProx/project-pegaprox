@@ -149,7 +149,8 @@ def _open_bar(page):
     page.wait_for_timeout(300)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+# classic Corporate had this task bar too until 1.6 retired it
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_task_that_ended_badly_is_counted_and_drawn_red(open_app, pve_tasks, layout):
     app = open_app(layout=layout, extra={('GET', '/api/clusters/c1/tasks'): (200, pve_tasks)})
     page = _select(app, layout)
@@ -222,9 +223,10 @@ def test_runtime_an_xcpng_task_log_shows_its_lines(open_app, api, seed):
 # --- Refresh in the corporate cluster header ---
 
 def test_runtime_the_cluster_header_refresh_reads_the_cluster_again(open_app):
-    app = open_app(layout='corporate')
+    # the header of Corporate Redesigned since 1.6 retired classic Corporate, the same reads
+    app = open_app(layout='corporate-redesigned')
     page = _select(app, 'corporate')
-    button = page.locator('.corp-content-header button', has_text='Refresh')
+    button = page.locator('[data-cr-refresh]')
     button.wait_for(timeout=8000)
     page.wait_for_timeout(500)
     before = len(app.server.calls)
@@ -255,7 +257,7 @@ RULES = {('GET', '/api/clusters/c1/affinity-rules'): (200, {'rules': [
 
 
 @pytest.mark.parametrize('engine', ['chromium', 'firefox'])
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_affinity_toggle_draws_the_rules(open_app, engine, layout):
     app = open_app(engine=engine, layout=layout, extra=RULES)
     page, toggle = _topology(app, layout)
@@ -274,9 +276,9 @@ def test_runtime_the_affinity_toggle_draws_the_rules(open_app, engine, layout):
 @pytest.mark.parametrize('answer', [(500, {'error': 'boom'}), (403, {'error': 'Access denied'}),
                                     (200, {'rules': [], 'error': 'Alert operation failed'})])
 def test_runtime_an_unread_rule_list_is_not_shown_as_no_rules(open_app, engine, answer):
-    app = open_app(engine=engine, layout='corporate',
+    app = open_app(engine=engine, layout='modern',
                    extra={('GET', '/api/clusters/c1/affinity-rules'): answer})
-    page, toggle = _topology(app, 'corporate')
+    page, toggle = _topology(app, 'modern')
     toggle.click()
     note = page.locator('[data-affinity-unread]')
     note.wait_for(timeout=5000)

@@ -42,12 +42,12 @@
    [
     "node",
     "pve1",
-    "if command -v sshfs >/dev/null 2>&1; then echo PRESENT; else   DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true;   DEBIAN_FRONTEND=noninteractive apt-get install -y sshfs >/tmp/v2p-sshfs-install.log 2>&1;   if command -v sshfs >/dev/null 2>&1; then echo INSTALLED;   else echo FAILED; tail -5 /tmp/v2p-sshfs-install.log 2>/dev/null; fi; fi"
+    "command -v sshfs >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshfs >/dev/null 2>&1; } || m=\"$m sshfs\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshfs >/dev/null 2>&1; } || s=\"$s sshfs\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
     "pve1",
-    "command -v sshpass >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y sshpass >/dev/null 2>&1 || true"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "pve_api",
@@ -140,7 +140,7 @@
    [
     "node",
     "pve1",
-    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,big_writes,large_read,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root,ssh_command=ssh -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput -o \"ssh_command=ssh -E $_log\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
+    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root -o \"ssh_command=ssh -E $_log -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
    ],
    [
     "node",
@@ -228,7 +228,7 @@
    [
     "node",
     "pve1",
-    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; which sshpass >/dev/null 2>&1"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -335,7 +335,7 @@
    [
     "node",
     "pve1",
-    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; which sshpass >/dev/null 2>&1"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -442,12 +442,12 @@
    [
     "node",
     "pve1",
-    "command -v sshfs >/dev/null 2>&1 && echo PRESENT || echo MISSING"
+    "command -v sshfs >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshfs >/dev/null 2>&1; } || m=\"$m sshfs\"; echo \"MISSING$m\"; }"
    ],
    [
     "node",
     "pve1",
-    "command -v sshpass >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y sshpass >/dev/null 2>&1 || true"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "pve_api",
@@ -540,7 +540,7 @@
    [
     "node",
     "pve1",
-    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,big_writes,large_read,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root,ssh_command=ssh -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput -o \"ssh_command=ssh -E $_log\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
+    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root -o \"ssh_command=ssh -E $_log -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
    ],
    [
     "node",
@@ -648,7 +648,7 @@
    [
     "node",
     "pve1",
-    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; which sshpass >/dev/null 2>&1"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -775,7 +775,7 @@
    [
     "node",
     "pve1",
-    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; which sshpass >/dev/null 2>&1"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -936,12 +936,12 @@
    [
     "node",
     "pve1",
-    "if command -v sshfs >/dev/null 2>&1; then echo PRESENT; else   DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true;   DEBIAN_FRONTEND=noninteractive apt-get install -y sshfs >/tmp/v2p-sshfs-install.log 2>&1;   if command -v sshfs >/dev/null 2>&1; then echo INSTALLED;   else echo FAILED; tail -5 /tmp/v2p-sshfs-install.log 2>/dev/null; fi; fi"
+    "command -v sshfs >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshfs >/dev/null 2>&1; } || m=\"$m sshfs\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshfs >/dev/null 2>&1; } || s=\"$s sshfs\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
     "pve1",
-    "command -v sshpass >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y sshpass >/dev/null 2>&1 || true"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "pve_api",
@@ -1034,7 +1034,7 @@
    [
     "node",
     "pve1",
-    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,big_writes,large_read,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root,ssh_command=ssh -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput -o \"ssh_command=ssh -E $_log\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
+    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root -o \"ssh_command=ssh -E $_log -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
    ],
    [
     "node",
@@ -1134,7 +1134,7 @@
    [
     "node",
     "pve1",
-    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; which sshpass >/dev/null 2>&1"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -1241,7 +1241,7 @@
    [
     "node",
     "pve1",
-    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; which sshpass >/dev/null 2>&1"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -1378,12 +1378,12 @@
    [
     "node",
     "pve1",
-    "if command -v sshfs >/dev/null 2>&1; then echo PRESENT; else   DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true;   DEBIAN_FRONTEND=noninteractive apt-get install -y sshfs >/tmp/v2p-sshfs-install.log 2>&1;   if command -v sshfs >/dev/null 2>&1; then echo INSTALLED;   else echo FAILED; tail -5 /tmp/v2p-sshfs-install.log 2>/dev/null; fi; fi"
+    "command -v sshfs >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshfs >/dev/null 2>&1; } || m=\"$m sshfs\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshfs >/dev/null 2>&1; } || s=\"$s sshfs\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
     "pve1",
-    "command -v sshpass >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y sshpass >/dev/null 2>&1 || true"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "pve_api",
@@ -1476,7 +1476,7 @@
    [
     "node",
     "pve1",
-    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,big_writes,large_read,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root,ssh_command=ssh -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput -o \"ssh_command=ssh -E $_log\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
+    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root -o \"ssh_command=ssh -E $_log -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
    ],
    [
     "node",
@@ -1576,7 +1576,7 @@
    [
     "node",
     "pve1",
-    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; which sshpass >/dev/null 2>&1"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -1683,7 +1683,7 @@
    [
     "node",
     "pve1",
-    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; which sshpass >/dev/null 2>&1"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -1790,12 +1790,12 @@
    [
     "node",
     "pve1",
-    "if command -v sshfs >/dev/null 2>&1; then echo PRESENT; else   DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true;   DEBIAN_FRONTEND=noninteractive apt-get install -y sshfs >/tmp/v2p-sshfs-install.log 2>&1;   if command -v sshfs >/dev/null 2>&1; then echo INSTALLED;   else echo FAILED; tail -5 /tmp/v2p-sshfs-install.log 2>/dev/null; fi; fi"
+    "command -v sshfs >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshfs >/dev/null 2>&1; } || m=\"$m sshfs\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshfs >/dev/null 2>&1; } || s=\"$s sshfs\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
     "pve1",
-    "command -v sshpass >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y sshpass >/dev/null 2>&1 || true"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "pve_api",
@@ -1884,7 +1884,7 @@
    [
     "node",
     "pve1",
-    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,big_writes,large_read,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root,ssh_command=ssh -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput -o \"ssh_command=ssh -E $_log\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
+    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root -o \"ssh_command=ssh -E $_log -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
    ],
    [
     "node",
@@ -1900,7 +1900,7 @@
    [
     "node",
     "pve1",
-    "which sshpass 2>/dev/null"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -1915,16 +1915,6 @@
    [
     "esxi_ssh",
     "echo LZ4=$(which lz4 2>/dev/null || echo NO);echo GZIP=$(which gzip 2>/dev/null || echo NO);echo PIGZ=$(which pigz 2>/dev/null || echo NO);echo XXHASH=$(which xxhsum 2>/dev/null || which xxh128sum 2>/dev/null || echo NO)"
-   ],
-   [
-    "node",
-    "pve1",
-    "which lz4 >/dev/null 2>&1 || apt-get install -y lz4 2>&1 | tail -1"
-   ],
-   [
-    "node",
-    "pve1",
-    "which mbuffer >/dev/null 2>&1 || apt-get install -y mbuffer 2>&1 | tail -1"
    ],
    [
     "node",
@@ -2160,12 +2150,12 @@
    [
     "node",
     "pve1",
-    "if command -v sshfs >/dev/null 2>&1; then echo PRESENT; else   DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true;   DEBIAN_FRONTEND=noninteractive apt-get install -y sshfs >/tmp/v2p-sshfs-install.log 2>&1;   if command -v sshfs >/dev/null 2>&1; then echo INSTALLED;   else echo FAILED; tail -5 /tmp/v2p-sshfs-install.log 2>/dev/null; fi; fi"
+    "command -v sshfs >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshfs >/dev/null 2>&1; } || m=\"$m sshfs\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshfs >/dev/null 2>&1; } || s=\"$s sshfs\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
     "pve1",
-    "command -v sshpass >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y sshpass >/dev/null 2>&1 || true"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "pve_api",
@@ -2258,7 +2248,7 @@
    [
     "node",
     "pve1",
-    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,big_writes,large_read,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root,ssh_command=ssh -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput -o \"ssh_command=ssh -E $_log\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
+    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root -o \"ssh_command=ssh -E $_log -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
    ],
    [
     "node",
@@ -2274,7 +2264,7 @@
    [
     "node",
     "pve1",
-    "which sshpass 2>/dev/null"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -2463,6 +2453,56 @@
    [
     "node",
     "pve1",
+    "echo 'block_job_cancel sshfs-disk0' | qm monitor 120 2>&1"
+   ],
+   [
+    "node",
+    "pve1",
+    "umask 077; f=$(mktemp /tmp/v2p-bgssh-t1-d0-XXXXXXXXXX) && cat > \"$f\" << 'V2P_NODE_SCRIPT' && echo \"$f\"\n#!/bin/bash\necho $$ > /sys/fs/cgroup/v2p-copy-120/cgroup.procs 2>/dev/null; \necho 1000 > /proc/self/oom_score_adj 2>/dev/null || true\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01-flat.vmdk skip=0 count=5 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-0 seek=0 2>/dev/null &\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01-flat.vmdk skip=5 count=5 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-0 seek=5 2>/dev/null &\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01-flat.vmdk skip=10 count=5 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-0 seek=10 2>/dev/null &\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01-flat.vmdk skip=15 count=5 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-0 seek=15 2>/dev/null &\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01-flat.vmdk skip=20 count=5 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-0 seek=20 2>/dev/null &\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01-flat.vmdk skip=25 count=5 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-0 seek=25 2>/dev/null &\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01-flat.vmdk skip=30 count=3 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-0 seek=30 2>/dev/null &\nwait\nV2P_NODE_SCRIPT\n"
+   ],
+   [
+    "node",
+    "pve1",
+    "bash /tmp/v2p-bgssh-t1-d0-0000000001 2>&1"
+   ],
+   [
+    "node",
+    "pve1",
+    "rm -f /tmp/v2p-bgssh-t1-d0-0000000001"
+   ],
+   [
+    "node",
+    "pve1",
+    "umask 077; f=$(mktemp /tmp/v2p-bgssh-t1-d1-XXXXXXXXXX) && cat > \"$f\" << 'V2P_NODE_SCRIPT' && echo \"$f\"\n#!/bin/bash\necho $$ > /sys/fs/cgroup/v2p-copy-120/cgroup.procs 2>/dev/null; \necho 1000 > /proc/self/oom_score_adj 2>/dev/null || true\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01_1-flat.vmdk skip=0 count=4 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-1 seek=0 2>/dev/null &\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01_1-flat.vmdk skip=4 count=4 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-1 seek=4 2>/dev/null &\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01_1-flat.vmdk skip=8 count=4 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-1 seek=8 2>/dev/null &\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01_1-flat.vmdk skip=12 count=4 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-1 seek=12 2>/dev/null &\nwait\nV2P_NODE_SCRIPT\n"
+   ],
+   [
+    "node",
+    "pve1",
+    "bash /tmp/v2p-bgssh-t1-d1-0000000002 2>&1"
+   ],
+   [
+    "node",
+    "pve1",
+    "rm -f /tmp/v2p-bgssh-t1-d1-0000000002"
+   ],
+   [
+    "node",
+    "pve1",
+    "umask 077; f=$(mktemp /tmp/v2p-bgssh-t1-d2-XXXXXXXXXX) && cat > \"$f\" << 'V2P_NODE_SCRIPT' && echo \"$f\"\n#!/bin/bash\necho $$ > /sys/fs/cgroup/v2p-copy-120/cgroup.procs 2>/dev/null; \necho 1000 > /proc/self/oom_score_adj 2>/dev/null || true\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01_2-flat.vmdk skip=0 count=4 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-2 seek=0 2>/dev/null &\nnice -n 19 ionice -c 3 ssh -i /tmp/v2p-key-fixed -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o HostKeyAlgorithms=+ssh-rsa,ssh-ed25519 -o PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519 -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256 -o Compression=no -o IPQoS=throughput -c aes128-gcm@openssh.com root@esx1.lab 'nice -n 19 ionice -c 3 dd iflag=fullblock bs=64M if=/vmfs/volumes/ds1/app01/app01_2-flat.vmdk skip=4 count=4 2>/dev/null | cat' | cat | nice -n 19 ionice -c 3 dd oflag=direct bs=64M conv=notrunc of=/dev/local-lvm/vm-120-disk-2 seek=4 2>/dev/null &\nwait\nV2P_NODE_SCRIPT\n"
+   ],
+   [
+    "node",
+    "pve1",
+    "bash /tmp/v2p-bgssh-t1-d2-0000000003 2>&1"
+   ],
+   [
+    "node",
+    "pve1",
+    "rm -f /tmp/v2p-bgssh-t1-d2-0000000003"
+   ],
+   [
+    "node",
+    "pve1",
     "rmdir /sys/fs/cgroup/v2p-copy-120 2>/dev/null || true"
    ],
    [
@@ -2486,7 +2526,7 @@
     [
      [
       "timeout",
-      30
+      300
      ]
     ]
    ],
@@ -2499,6 +2539,38 @@
     "node",
     "pve1",
     "sync"
+   ],
+   [
+    "node",
+    "pve1",
+    "sync"
+   ],
+   [
+    "esxi_ssh",
+    "i=0; while [ $i -lt 9 ]; do dd if=/vmfs/volumes/ds1/app01/app01-flat.vmdk bs=268435456 skip=$i count=1 2>/dev/null | md5sum | cut -d' ' -f1; i=$((i+1)); done"
+   ],
+   [
+    "node",
+    "pve1",
+    "i=0; while [ $i -lt 9 ]; do dd if=/dev/local-lvm/vm-120-disk-0 bs=268435456 skip=$i count=1 2>/dev/null | md5sum | cut -d' ' -f1; i=$((i+1)); done"
+   ],
+   [
+    "esxi_ssh",
+    "i=0; while [ $i -lt 4 ]; do dd if=/vmfs/volumes/ds1/app01/app01_1-flat.vmdk bs=268435456 skip=$i count=1 2>/dev/null | md5sum | cut -d' ' -f1; i=$((i+1)); done"
+   ],
+   [
+    "node",
+    "pve1",
+    "i=0; while [ $i -lt 4 ]; do dd if=/dev/local-lvm/vm-120-disk-1 bs=268435456 skip=$i count=1 2>/dev/null | md5sum | cut -d' ' -f1; i=$((i+1)); done"
+   ],
+   [
+    "esxi_ssh",
+    "i=0; while [ $i -lt 2 ]; do dd if=/vmfs/volumes/ds1/app01/app01_2-flat.vmdk bs=268435456 skip=$i count=1 2>/dev/null | md5sum | cut -d' ' -f1; i=$((i+1)); done"
+   ],
+   [
+    "node",
+    "pve1",
+    "i=0; while [ $i -lt 2 ]; do dd if=/dev/local-lvm/vm-120-disk-2 bs=268435456 skip=$i count=1 2>/dev/null | md5sum | cut -d' ' -f1; i=$((i+1)); done"
    ],
    [
     "node",
@@ -2660,12 +2732,12 @@
    [
     "node",
     "pve1",
-    "if command -v sshfs >/dev/null 2>&1; then echo PRESENT; else   DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true;   DEBIAN_FRONTEND=noninteractive apt-get install -y sshfs >/tmp/v2p-sshfs-install.log 2>&1;   if command -v sshfs >/dev/null 2>&1; then echo INSTALLED;   else echo FAILED; tail -5 /tmp/v2p-sshfs-install.log 2>/dev/null; fi; fi"
+    "command -v sshfs >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshfs >/dev/null 2>&1; } || m=\"$m sshfs\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshfs >/dev/null 2>&1; } || s=\"$s sshfs\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
     "pve1",
-    "command -v sshpass >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y sshpass >/dev/null 2>&1 || true"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "pve_api",
@@ -2758,7 +2830,7 @@
    [
     "node",
     "pve1",
-    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,big_writes,large_read,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root,ssh_command=ssh -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput -o \"ssh_command=ssh -E $_log\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
+    "mkdir -p /tmp/v2p-t1 && _log=$(mktemp /tmp/v2p-sshfs-XXXXXXXXXX) && { sshfs -o password_stdin,StrictHostKeyChecking=accept-new,ConnectTimeout=10,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,cache=yes,kernel_cache,max_read=1048576,max_write=1048576,entry_timeout=3600,negative_timeout=3600,attr_timeout=3600,no_check_root -o \"ssh_command=ssh -E $_log -o HostKeyAlgorithms=+ssh-rsa\\,ssh-ed25519\\,ecdsa-sha2-nistp256 -o KexAlgorithms=+diffie-hellman-group14-sha1\\,diffie-hellman-group14-sha256 -o PreferredAuthentications=keyboard-interactive\\,password -o Compression=no -o Ciphers=aes128-gcm@openssh.com\\,aes128-ctr\\,aes256-ctr -o TCPKeepAlive=yes -o IPQoS=throughput\" root@esx1.lab:/vmfs/volumes/ds1 /tmp/v2p-t1; _rc=$?; [ $_rc -eq 0 ] || cat \"$_log\" >&2; rm -f \"$_log\"; exit $_rc; }"
    ],
    [
     "node",
@@ -2846,7 +2918,7 @@
    [
     "node",
     "pve1",
-    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; which sshpass >/dev/null 2>&1"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -2953,7 +3025,7 @@
    [
     "node",
     "pve1",
-    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; which sshpass >/dev/null 2>&1"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",
@@ -3060,7 +3132,7 @@
    [
     "node",
     "pve1",
-    "which sshpass >/dev/null 2>&1 || apt-get install -y sshpass >/dev/null 2>&1; which sshpass >/dev/null 2>&1"
+    "command -v sshpass >/dev/null 2>&1 && echo PRESENT || { m=\"\"; { command -v sshpass >/dev/null 2>&1; } || m=\"$m sshpass\"; export DEBIAN_FRONTEND=noninteractive; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; if [ $rc -ne 0 ]; then apt-get update -qq >/dev/null 2>&1; out=$(apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 $m 2>&1); rc=$?; fi; s=\"\"; { command -v sshpass >/dev/null 2>&1; } || s=\"$s sshpass\"; printf \"%s\\n\" \"$out\" | tail -25; if [ -z \"$s\" ]; then echo \"INSTALLED$m\"; elif [ $rc -eq 0 ]; then echo \"UNVERIFIED$s\"; else echo \"FAILED$s\"; fi; }"
    ],
    [
     "node",

@@ -10,6 +10,10 @@ Runtime tests drive the built bundle in headless Chromium against the fake serve
 tests/test_ha_ui.py; they skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -228,7 +232,7 @@ def _row_text(page, rid):
     return page.locator(f'[data-bal-row="{rid}"]').inner_text()
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_moves_show_with_why(open_app, layout):
     app = open_app(layout=layout)
     page = _open_settings(app)
@@ -313,7 +317,7 @@ def _choices(page):
     return [o.strip() for o in page.locator('#bal-cooldown option').all_inner_texts()]
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_cooldown_is_set_in_minutes_and_saved_in_seconds(open_app, layout):
     app = open_app(layout=layout)
     page = _open_settings(app)
@@ -342,7 +346,7 @@ def test_runtime_a_cooldown_set_over_the_api_is_shown_as_it_is(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_standby_shows_the_cooldown_locked_and_still_reads_the_history(open_app, layout):
     app = open_app(layout=layout, role='standby')
     page = _open_settings(app)

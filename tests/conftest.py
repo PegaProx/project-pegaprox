@@ -154,10 +154,13 @@ def db():
     # the newest roster per cluster the metrics writer remembers is the last test's
     _metrics_store.forget()
     _metrics_store._mismatches.clear()
+    # and so are the audit rows on the SIEM queue
+    _forget_siem_events()
 
     database = dbmod.get_db()
     _reset_rbac_caches()  # start each test with empty process-global caches
     _reset_storage_groups()
+    _forget_storage_looks()
     try:
         yield database
     finally:
@@ -179,6 +182,8 @@ def db():
         dbcrypto._HEAVY_CACHE.clear()
         _metrics_store.forget()
         _reset_storage_groups()
+        _forget_storage_looks()
+        _forget_siem_events()
         shutil.rmtree(tmp, ignore_errors=True)
         _reset_rbac_caches()
     # a snapshot whose parts did not read back as written was kept as JSON and logged; in a
@@ -265,6 +270,21 @@ def _ha_state_out_of_the_checkout(tmp_path, monkeypatch, request):
     monkeypatch.setattr(ha, '_guard_said', set())
     monkeypatch.setattr(ha, '_recovery_live', set())
     monkeypatch.setattr(ha, '_missed_said', {})
+    # The group's virtual IP: no test touches an interface of this machine. The backend sees
+    # nothing and may change nothing (a test that wants a network hands its own fake,
+    # tests/_ha_vip_fake_net.py), the runtime of each instance starts over, nothing starts in
+    # the background and what would is run inline, the note goes to the tmp dir, and neither
+    # the certificate, the install path nor DNS of this machine reach a test
+    from pegaprox.core import ha_vip
+    monkeypatch.setattr(ha_vip, 'NET_FACTORY', lambda instance: ha_vip._NoNet())
+    monkeypatch.setattr(ha_vip, '_runtimes', {})
+    monkeypatch.setattr(ha_vip, 'NOTE_FILE', str(ha_dir / 'ha_vip.json'))
+    monkeypatch.setattr(ha_vip, 'DROP_IN', str(ha_dir / 'no-drop-in.conf'))
+    monkeypatch.setattr(ha_vip, 'start', lambda: False)
+    monkeypatch.setattr(ha_vip, '_spawn', lambda fn, name: fn())
+    monkeypatch.setattr(ha_vip, '_install_kind', lambda: ('source', False))
+    monkeypatch.setattr(ha_vip, 'cert_names', lambda: None)
+    monkeypatch.setattr(ha_vip, '_resolve_host', lambda name: None)
     ha.reset_for_tests()
     yield
     # in a test, a background write without a confirmed lease is a failure even where
@@ -295,6 +315,25 @@ def _federation_forgotten(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _held_sockets_forgotten():
+    """The open sockets and consoles counted per account (utils/realtime.hold_websocket)
+    are released when the request ends, and a socket view driven inside a bare request
+    context never ends one: each test starts with none counted, or a busy worker reaches
+    MAX_CONSOLES and refuses consoles no test opened."""
+    from pegaprox.utils import realtime as rtu
+    def forget():
+        with rtu._held_ws_lock:
+            rtu._held_ws.clear()
+            rtu._held_ws_sid.clear()
+            rtu._held_consoles.clear()
+            rtu._held_bodies.clear()
+        rtu._dropped_streams.clear()
+    forget()
+    yield
+    forget()
+
+
+@pytest.fixture(autouse=True)
 def _node_history_forgotten():
     """What core/node_history.py knows of each node lives as long as the process, and the
     next test's cluster_1 is another cluster with another database."""
@@ -302,6 +341,16 @@ def _node_history_forgotten():
     node_history.forget()
     yield
     node_history.forget()
+
+
+@pytest.fixture(autouse=True)
+def _plugin_backgrounds_forgotten():
+    """Which plugins' background tasks run is kept for the life of the process (plugins.
+    _bg_running), and the next test's plugin of the same name is another module."""
+    from pegaprox.api import plugins
+    plugins._bg_running.clear()
+    yield
+    plugins._bg_running.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -347,6 +396,16 @@ def _history_reports_forgotten():
     helpers.forget_reports()
     yield
     helpers.forget_reports()
+
+
+@pytest.fixture(autouse=True)
+def _ocfs2_fill_holds_forgotten():
+    """A datastore the fill lock holds stays held for as long as the process lives
+    (core/ocfs2_fill.py), and the next test's ocfsdata is another datastore."""
+    from pegaprox.core import ocfs2_fill
+    ocfs2_fill.forget()
+    yield
+    ocfs2_fill.forget()
 
 
 def _reset_api_rate_window():
@@ -409,6 +468,32 @@ def _reset_storage_groups():
     if mod is not None:
         mod.storage_clusters_config = {}
         mod._storage_clusters_loaded = True
+
+
+def _forget_storage_looks():
+    """MK Dec 2026 - the /storage list on_ocfs2 read lives a few seconds in a module global
+    (ocfs2_aio._storage_looks): one test's cluster answered the next one's with the same id."""
+    looks = getattr(sys.modules.get('pegaprox.background.ocfs2_aio'), '_storage_looks', None)
+    if looks is not None:
+        looks.clear()
+
+
+def _forget_siem_events():
+    """MK Dec 2026 - every audit row goes on the SIEM queue, a module global. A test that
+    drives the app through the test client never yields, so the session app's forwarder took
+    its rows at the first yield of a later test: it read that test's database for targets
+    and kept the connection it opened there, which the idle connection tests counted as
+    theirs. What a test left on the queue goes with its database, and so do the targets
+    it left held back after a slow failure."""
+    getattr(sys.modules.get('pegaprox.api.siem'), '_held', {}).clear()
+    q = getattr(sys.modules.get('pegaprox.api.siem'), '_queue', None)
+    while q is not None:
+        try:
+            q.get_nowait()
+        except Exception:
+            # empty, or the stand-in of a test that runs the worker loop by hand
+            return
+        q.task_done()
 
 
 def _seed_user(db, username, role='user', tenant_id=DEFAULT_TENANT, enabled=True,

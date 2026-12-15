@@ -464,14 +464,17 @@ def test_the_migration_engine_pins_the_address_it_dials(monkeypatch, known_hosts
     _pin(known_hosts, f'[{V6}]:2222', state.pinned)
     dialled = []
 
-    def transport(addr):
+    # the keyboard-interactive way dials its own socket (with a timeout) for the Transport
+    def create_connection(addr, timeout=None, **kw):
         dialled.append(addr)
-        return _Transport(state)
+        return types.SimpleNamespace(addr=addr)
 
     def connect(self, hostname, **kw):
         dialled.append((hostname, kw.get('port')))
         raise paramiko.AuthenticationException('not in a test')
-    monkeypatch.setattr(paramiko, 'Transport', transport)
+    import socket
+    monkeypatch.setattr(socket, 'create_connection', create_connection)
+    monkeypatch.setattr(paramiko, 'Transport', lambda sock: _Transport(state))
     monkeypatch.setattr(paramiko.SSHClient, 'connect', connect)
 
     with pytest.raises(paramiko.AuthenticationException):

@@ -107,6 +107,12 @@ def start_restore(mgr, volid, node, vmid, storage, overwrite, allow_identity_mis
     allow_identity_mismatch: overwrite a guest the backup is not of, on the caller's word;
     identity_warning says why it was not sent."""
     is_lxc = '/ct/' in volid or volid.endswith('.lxc.tar') or 'vzdump-lxc' in volid or 'vzdump-openvz' in volid
+    # MK Dec 2026 - no restore onto an OCFS2 datastore at its fill limit, nor one Proxmox VE
+    # would pick itself while some datastore is at it
+    from pegaprox.core import ocfs2_fill
+    fill = ocfs2_fill.restore_refusal(mgr, getattr(mgr, 'id', None), storage)
+    if fill:
+        return {'error': fill, 'status': 409, 'code': ocfs2_fill.LOCK_CODE}
     # a container restore is a create from the archive: pct takes it as ostemplate with
     # restore set, it has no archive parameter (qmrestore does)
     params = {'vmid': vmid, 'ostemplate': volid, 'restore': 1} if is_lxc else {'vmid': vmid, 'archive': volid}

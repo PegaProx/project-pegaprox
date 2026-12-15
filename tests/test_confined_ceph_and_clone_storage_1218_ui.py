@@ -12,6 +12,10 @@ user of the owning tenant (VM 100 on pve1, 101 on pve3) and the admin. Skips whe
 Playwright is not installed. Run without -n.
 LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -21,6 +25,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from test_ha_ui import _FakeServer, _App, browser, CLUSTER, VM_CONFIG, NODE_METRICS  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CID = 'c1'
@@ -211,6 +217,7 @@ def test_runtime_datacenter_ceph_says_a_refusal(open_app, kind):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_classic_corporate_node_view_says_a_ceph_refusal(open_app):
     app = open_app('confined', layout='corporate')
     page = app.page

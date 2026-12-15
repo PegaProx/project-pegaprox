@@ -441,6 +441,26 @@ def test_runtime_snapshot_of_several_guests_with_ram_where_it_applies(real_app, 
     assert not app.errors, app.errors
 
 
+def test_runtime_a_snapshot_inside_a_qcow2_on_ocfs2_keeps_its_warning_on_its_row(real_app, monkeypatch):
+    # LW Dec 2026 - the answer of such a snapshot carries a warning (ocfs2_datapath.snapshot_warning)
+    from pegaprox.core import ocfs2_datapath
+    said = 'VM 100 has qcow2 disks on the OCFS2 storage(s) san-ds1, which keep snapshots inside the qcow2.'
+    monkeypatch.setattr(ocfs2_datapath, 'snapshot_warning',
+                        lambda mgr, cid, node, vmid, kind: said if int(vmid) == 100 else None)
+    app = real_app(layout='modern')
+    _open_resources(app, 'modern')
+    _tick(app, 100, 200)
+    modal = _bulk(app, 'snapshot')
+    modal.locator('[data-testid="guest-bulk-snapname"]').fill('before-patch')
+    modal.locator('[data-testid="guest-bulk-run"]').click()
+    _wait_states(app, {'100': 'started', '200': 'started'})
+    rows = modal.locator('[data-testid="guest-bulk-results"]')
+    warn = rows.locator('[data-guest="100"] [data-guest-bulk-warning]')
+    assert warn.inner_text() == said and 'text-yellow-400' in warn.get_attribute('class')
+    assert rows.locator('[data-guest="200"] [data-guest-bulk-warning]').count() == 0
+    assert not app.errors, app.errors
+
+
 @pytest.mark.parametrize('layout', ['modern', 'corporate'])
 def test_runtime_tags_are_added_and_removed_on_the_proxmox_config(real_app, layout):
     app = real_app(layout=layout)
@@ -731,7 +751,8 @@ def test_runtime_stars_from_the_corporate_menus_fill_the_group_and_stay(real_app
     app.wait_for_app()
     _wait_rows(app, ['c:c1', 'n:c1:pve2', 'v:c1:101'])
     _group(app).locator('[data-fav-row="v:c1:101"]').click()
-    page.locator('.corp-breadcrumb-current', has_text='db01').first.wait_for(timeout=5000)
+    # the breadcrumb of Corporate Redesigned, which an account on 'corporate' opens since 1.6
+    page.locator('.cr-crumb-current', has_text='db01').first.wait_for(timeout=5000)
 
     # shut and open per viewer, through a reload
     page.locator('[data-testid="sidebar-favorites-toggle"]').click()

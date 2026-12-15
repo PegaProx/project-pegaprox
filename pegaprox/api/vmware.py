@@ -19,6 +19,7 @@ from pegaprox.utils.audit import log_audit
 # vmware_id from URL. Sanitise both before logging for consistency.
 from pegaprox.utils.sanitization import sanitize_log_message as _sl
 from pegaprox.utils.rbac import user_can_access_vmware_vm, acts_as_admin
+from pegaprox.utils.ratelimit import SlidingWindow
 from pegaprox.api.helpers import (check_cluster_access, check_vmware_access, caller_is_scoped,
                                   acting_user, vmware_server_reach, upstream_failure,
                                   UPSTREAM_AUTH_STATUSES, caller_acts_as_admin)
@@ -1333,6 +1334,10 @@ def get_vmware_migration_plan(vmware_id, vm_id):
     else:
         vm_data['nics'] = [{k: n[k] for k in _V2P_PLAN_NIC_KEYS if k in n} if isinstance(n, dict) else {}
                            for n in _nics]
+        # MK Dec 2026 - the export itself carries hardware and guest_OS (for the dialog's Auto
+        # labels): not adding them was not enough, they reached this caller from there
+        for _k in ('hardware', 'cpu', 'memory', 'guest_OS', 'notes'):
+            vm_data.pop(_k, None)
     vm_data['details'] = bool(_may_view)
     
     # Available Proxmox targets — only clusters the caller may reach (don't leak others' topology)
@@ -1369,7 +1374,7 @@ def get_vmware_migration_plan(vmware_id, vm_id):
         'estimated_downtime_seconds': max(10, int(vm_data.get('total_disk_gb', 10) * 0.3)),
         'requirements': [
             'SSH must be enabled on ESXi host',
-            'sshfs must be installed on target Proxmox node (apt install sshfs)',
+            'sshfs on the target Proxmox node; the review step lists every package the chosen options need there',
             'ESXi root password is required for SSHFS access',
             'Sufficient temp space on Proxmox node for disk conversion',
         ],
@@ -1403,9 +1408,35 @@ def start_vmware_migration(vmware_id, vm_id):
       EFI and TPM state stay on target_storage.
     - verify: 'sample' (default), 'full' (every copied disk compared with its source before
       the target starts; Live Clone, Auto and Offline Copy only) or 'off'.
+    - target_vmid (#1339): the VMID of the new guest, 100 to 999999999. It has to be free on
+      the target cluster, inside the caller's tenant range and allowed by the cluster's next-id
+      setting. It is asked again right before the guest is created, and the migration fails
+      when it got taken meanwhile. Empty: the next free VMID, inside the caller's tenant range.
+    - allow_package_install (#1252): default true. False installs nothing on the target node;
+      a run that misses a package it needs stops before it changes anything and names them.
+    - Windows guests are prepared fully automatically (MK Nov 2026), no login needed: the VirtIO
+      drivers and the guest agent are staged offline after the copy (virtio-win.iso from the
+      node, downloaded into its ISO storage when missing and package installs are allowed), the
+      static IPv4 of every adapter is carried over to the new VirtIO NIC at the first boot, the
+      old adapter's address is cleared, the old adapters are removed where Windows can, the ESXi
+      guest tools are uninstalled, and the two-stage boot (SATA first, then VirtIO SCSI) runs.
+      The source VM on ESXi is not changed by it.
+      install_virtio_drivers: absent = on for Windows guests, false turns the preparation off.
+      two_stage_boot: absent/null = on for Windows guests whose drivers will be there, false off,
+      true refused where it cannot run (Live Mirror, disk_bus sata/ide, another scsihw, agent
+      false, no drivers). Its failure is a warning, never a failed migration.
+      guest_prep: true prepares the guest in the running source VM first, over the ESXi guest
+      operations (SOAP connection, guest tools running), with guest_user and guest_password (a
+      Windows administrator; with UAC only the built-in Administrator gets a full token). They
+      are used for that and nothing else: never stored, logged or returned. Any problem before
+      the guest is released falls back to the offline preparation; a failure after it powers
+      the source on again with its guest tools installer mounted.
     - dry_run: true checks all of it against the target node and answers 200 with the
-      resolved plan ({ok, errors, warnings, nics, disks, storages, available}); nothing is
-      started and no ESXi password is needed.
+      resolved plan ({ok, errors, warnings, nics, disks, storages, available, node_packages});
+      nothing is started and no ESXi password is needed. node_packages lists what the options
+      may install on the target node and which of it is missing (one SSH call to that node;
+      checked false when it could not be asked). check_packages: false leaves that call out
+      (node_packages null), for a dry run that only wants the node's bridges and storages.
     """
     if vmware_id not in vmware_managers:
         return jsonify({'error': 'VMware server not found'}), 404
@@ -1445,6 +1476,9 @@ def start_vmware_migration(vmware_id, vm_id):
 
     if not dry_run and not data.get('esxi_password'):
         return jsonify({'error': 'esxi_password is required for SSHFS-based migration'}), 400
+    if data.get('guest_prep') is True and not dry_run and not (data.get('guest_user') and data.get('guest_password')):
+        return jsonify({'error': 'guest_user and guest_password are required for the Windows preparation in '
+                                 'the running guest (guest_prep)'}), 400
     if data['target_cluster'] not in cluster_managers:
         return jsonify({'error': 'Target cluster not found'}), 404
 
@@ -1483,6 +1517,13 @@ def start_vmware_migration(vmware_id, vm_id):
     mgr.ensure_connected()
     vm_detail = mgr.get_vm(vm_id)
     vm_name = vm_detail.get('data', {}).get('name', vm_id) if 'data' in vm_detail else vm_id
+    # MK Dec 2026 (#1248) - the door of the Windows fields, for what needs the guest: a SCSI
+    # controller on auto that this guest cannot boot from is refused, dry run or not
+    from pegaprox.core import v2p_twostage as _v2p_ts
+    _vd = vm_detail.get('data') if isinstance(vm_detail, dict) and isinstance(vm_detail.get('data'), dict) else {}
+    _ts_refused = _v2p_ts.guest_refusal(data, _vd)
+    if _ts_refused:
+        return jsonify({'error': _ts_refused}), 400
 
     # the plan against the target node: what a dry run answers with, and the allowlist the
     # bridges and storages of nic_map / disk_map have to be on before anything starts
@@ -1492,6 +1533,17 @@ def start_vmware_migration(vmware_id, vm_id):
         if _plan_err:
             return _plan_err
     _skipped = {i for i, e in (_opts['disk_map'] or {}).items() if e['skip']}
+
+    # MK Nov 2026 - the VMID it lands under: a chosen one asked of the target now (the
+    # task asks once more before it creates the guest), else the tenant range the task keeps to
+    _pick, _vmid_err = _vmid_pick(_v2p_u, data['target_cluster'], data.get('target_vmid'))
+    if dry_run:
+        _plan.update(_vmid_view(_pick))
+        if _vmid_err:
+            _plan['errors'].append(_vmid_err[1])
+            _plan['ok'] = False
+    elif _vmid_err:
+        return jsonify({'error': _vmid_err[1]}), _vmid_err[0]
 
     # MK Oct 2026 - the guest lands on the target as a new one, sized as core/v2p.py builds
     # it (the wizard's sockets, cores and memory over what ESXi reports): the tenant quota
@@ -1518,11 +1570,37 @@ def start_vmware_migration(vmware_id, vm_id):
             _plan['ok'] = False
         if _qwarn:
             _plan['warnings'].append(str(_qwarn.get('message') or 'Tenant quota exceeded (warning only)'))
+        # MK Nov 2026 (#1252) - what the options may install on the target node, and what of it is missing.
+        # The wizard's inventory read (bridges and storages on a target change) has no use for it.
+        _plan['node_packages'], _perr, _pwarn = _v2p_node_packages(data, _plan) \
+            if data.get('check_packages') is not False else (None, None, None)
+        if _perr:
+            _plan['errors'].append(_perr)
+            _plan['ok'] = False
+        if _pwarn:
+            _plan['warnings'].append(_pwarn)
+        # MK Nov 2026 - the in-guest preparation uploads from the node to ESXi's API port.
+        # MK Dec 2026 - the port of the server, 443 or not, in the warning too; reaches_esxi_443
+        # stays for its readers, reaches_esxi and esxi_port say what was checked
+        if data.get('guest_prep') is True and data.get('check_packages') is not False and _plan.get('guest_prep'):
+            from pegaprox.core.v2p_guestprep import _esxi_port
+            _gp_port = _esxi_port(mgr)
+            _gp_reach = _v2p._node_cannot_reach(cluster_managers.get(data['target_cluster']), data['target_node'],
+                                                mgr.host, _gp_port)
+            _gp_ok = None if _gp_reach is None else not _gp_reach
+            _plan['guest_prep'].update(reaches_esxi=_gp_ok, esxi_port=_gp_port, reaches_esxi_443=_gp_ok)
+            if _gp_reach:
+                _plan['warnings'].append(f"Prepare Windows in the running guest will fall back to the offline "
+                                         f"preparation: node {data['target_node']} cannot reach {mgr.host} on port "
+                                         f"{_gp_port} ({_gp_reach})")
         return jsonify({'dry_run': True, 'vm_name': vm_name, **_plan})
     if _plan is not None and not _plan['ok']:
+        # an OCFS2 datastore at its fill limit is a state of the target, not a bad request
+        _locked = bool(_plan.get('ocfs2_fill_locked'))
         return jsonify({'error': 'The migration plan does not fit the target node: '
                                  + '; '.join(_plan['errors']),
-                        'errors': _plan['errors'], 'warnings': _plan['warnings']}), 400
+                        'errors': _plan['errors'], 'warnings': _plan['warnings'],
+                        **({'code': 'OCFS2_FILL_LOCKED'} if _locked else {})}), 409 if _locked else 400
 
     # MK Oct 2026 - one job per guest. Taken here under the lock the bulk runs take theirs
     # with, given back when the job returns or on any way out below before it started
@@ -1538,6 +1616,13 @@ def start_vmware_migration(vmware_id, vm_id):
                                           hold={'cluster_id': data['target_cluster']})
         if _qerr:
             return _qerr
+        # the chosen VMID is this migration's until it ends, no other one here gets it
+        from pegaprox.core import target_vmid as _tvmid
+        _have = _pick['vmid'] and _tvmid.claim(data['target_cluster'], _pick['vmid'], _holder,
+                                               _tvmid.until_over(_v2p_task, mid))
+        if _have:
+            return jsonify({'error': f"VMID {_pick['vmid']} is promised to {_tvmid.held_by(_have)} "
+                                     f"under way - choose another one"}), 409
 
         # NS: pass all NICs from ESXi to migration task so multi-NIC + MAC works
         if 'selected_nics' not in data and 'data' in vm_detail:
@@ -1547,6 +1632,7 @@ def start_vmware_migration(vmware_id, vm_id):
 
         task = V2PMigrationTask(mid, vmware_id, vm_id, data['target_cluster'],
                                 data['target_node'], data['target_storage'], vm_name, data)
+        _tvmid.bind(task, _pick['vmid'], _pick['start'], _pick['end'], _pick['strict'], _holder)
 
         with _migration_lock_v2p:
             _vmware_migrations[mid] = task
@@ -1563,12 +1649,18 @@ def start_vmware_migration(vmware_id, vm_id):
         if not _started:
             _never_ran(mid)
             _ebulk.let_go(vmware_id, vm_id, _holder)
+            # a VMID claimed above is free again now, not only once the unstarted grace ends
+            from pegaprox.core.target_vmid import release as _vmid_release
+            _vmid_release(_holder)
 
     _extra = ''
     if _opts['nic_map'] is not None or _opts['disk_map'] is not None or _opts['verify'] != 'sample':
         _extra = (f" (verify {_opts['verify']}, {len(_skipped)} disk(s) skipped, "
                   f"per-disk storage {'yes' if _opts['disk_map'] else 'no'}, "
                   f"per-NIC network {'yes' if _opts['nic_map'] else 'no'})")
+    if _pick['vmid']:
+        _extra += f" as VMID {_pick['vmid']}"
+    _extra += _winprep_audit(vm_detail, data)
     log_audit(request.session.get('user', 'admin'), 'vmware.migration.started',
               f"V2P migration: {vm_name} @ {data.get('esxi_host', mgr.host)} -> "
               f"{data['target_cluster']}/{data['target_node']}/{data['target_storage']}{_extra}")
@@ -1579,6 +1671,98 @@ def start_vmware_migration(vmware_id, vm_id):
         'task': task.to_dict(),
         **({'quota_warning': _qwarn} if _qwarn else {}),
     }), 202
+
+
+@bp.route('/api/vmware/guest-prep-script', methods=['GET'])
+@require_auth(perms=['vmware.vm.migrate'])
+def get_vmware_guest_prep_script():
+    """The PowerShell script of the Windows preparation, for a run by hand
+
+    MK Nov 2026 - the same bytes the in-guest preparation (guest_prep) runs in the guest. Mount
+    virtio-win.iso in the Windows guest on ESXi, run it as administrator
+    (powershell -ExecutionPolicy Bypass -File Prepare-KvmMigration.ps1): it puts the VirtIO
+    drivers into the Driver Store, saves and releases the static IPv4, uninstalls the ESXi guest
+    tools and shuts the guest down (-NoShutdown leaves that to you). Then migrate it, and do not
+    power it on again on ESXi. Without it PegaProx prepares a Windows guest on its own after the
+    copy, no login needed."""
+    from flask import Response
+    from pegaprox.core.v2p_guestprep import script_bytes, SCRIPT_NAME
+    resp = Response(script_bytes(), status=200)
+    resp.headers['Content-Type'] = 'text/plain; charset=us-ascii'
+    resp.headers['Content-Disposition'] = f'attachment; filename="{SCRIPT_NAME}"'
+    resp.headers['Cache-Control'] = 'no-store'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    return resp
+
+
+# MK Nov 2026 - the login check's own windows, never the shared auth-action ones: its keys
+# hold a VM id from the URL, and 4096 made-up ones would push the password change and 2FA
+# windows of the same window size out. Per caller across all guests first (a domain account
+# is not sprayed over every guest), per caller and guest once ESXi knows the guest.
+_guest_login_callers = SlidingWindow(limit=15, window=300, max_keys=4096, name='esxi-guest-login-caller')
+_guest_login_guests = SlidingWindow(limit=5, window=300, max_keys=4096, name='esxi-guest-login-guest')
+
+
+@bp.route('/api/vmware/<vmware_id>/vms/<vm_id>/guest-login', methods=['POST'])
+@require_auth(perms=['vmware.vm.migrate'])
+def check_vmware_guest_login(vmware_id, vm_id):
+    """Check a Windows login for the preparation in the running guest
+
+    MK Nov 2026 - body {guest_user, guest_password}. One login attempt in the guest over the ESXi
+    guest operations per call (never retried: a wrong password tried in a loop locks the
+    account), at most 15 per caller in 5 minutes over all guests and 5 per caller and guest
+    (429). Answers {ok, tools_running, windows, error}. Nothing of the body is stored. A check
+    that tried the login and failed is audited (vmware.guest_login.failed) with the caller, the
+    guest and the account name tried, never the password: unaudited, the route was a way to
+    try Windows passwords against the guests unseen."""
+    from pegaprox.core import v2p_guestprep
+    from pegaprox.core.esxi_guestops import GuestSession, GuestOpsError
+    if vmware_id not in vmware_managers:
+        return jsonify({'error': 'ESXi server not found'}), 404
+    user = build_authz_user(request.session.get('user', ''), request.session)
+    if not user_can_access_vmware_vm(user, vmware_id, vm_id, 'vmware.vm.migrate'):
+        return jsonify({'error': 'Permission denied: You do not have access to this VM'}), 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'A JSON object is expected'}), 400
+    if not (data.get('guest_user') and data.get('guest_password')):
+        return jsonify({'error': 'guest_user and guest_password are required'}), 400
+    err = _winprep_refusal({'guest_user': data.get('guest_user'), 'guest_password': data.get('guest_password')})
+    if err:
+        return jsonify({'error': err}), 400
+    who = request.session.get('user', '') or '?'
+    if not _guest_login_callers.allow(who):
+        return jsonify({'error': 'Too many login checks, wait a few minutes'}), 429
+    mgr = vmware_managers[vmware_id]
+    mgr.ensure_connected()
+    gs = v2p_guestprep.guest_state(mgr, vm_id)
+    out = {'ok': False, 'tools_running': bool(gs.get('tools_running')),
+           'windows': (gs.get('family') == 'windowsGuest') if gs.get('family') else None, 'error': None}
+    why = v2p_guestprep.state_refusal(gs)
+    if why:
+        out['error'] = why
+        return jsonify(out)
+    # a guest ESXi answered for: the key space is the caller's real guests
+    if not _guest_login_guests.allow(f'{who}:{vmware_id}:{vm_id}'):
+        return jsonify({'error': 'Too many login checks for this guest, wait a few minutes'}), 429
+    sess = GuestSession(mgr, vm_id, data['guest_user'], data['guest_password'])
+    try:
+        sess.validate()
+        out['ok'] = True
+    except GuestOpsError as e:
+        out['error'] = e.msg
+    finally:
+        # the session goes first: an audit that fails must not leave it open in the guest
+        try:
+            sess.close()
+        finally:
+            if not out['ok']:
+                # MK Dec 2026 - the account name and nothing else of the body (no control
+                # characters in it, _winprep_refusal saw to that)
+                log_audit(who, 'vmware.guest_login.failed',
+                          f"Windows login check failed in guest {vm_id} @ {getattr(mgr, 'name', None) or vmware_id} "
+                          f"as '{data['guest_user']}'")
+    return jsonify(out)
 
 
 def _migrate_body_refusal(vmware_id, data, dry_run):
@@ -1626,12 +1810,22 @@ def _migrate_body_refusal(vmware_id, data, dry_run):
             _v2p._whole_number(data[_f], 0, _hi, _f)
         except ValueError as e:
             return str(e), None
+    # the VMID the guest lands under; whether it is free is asked later
+    from pegaprox.core import target_vmid as _tvmid
+    try:
+        _tvmid.parse(data.get('target_vmid'))
+    except ValueError as e:
+        return str(e), None
 
-    # NS Oct 2026 (#1090) - root loop-mounts this on the node; empty = the default places
+    # NS Oct 2026 (#1090) - root loop-mounts this on the node; empty = the default places.
+    # MK Nov 2026 - a Windows guest takes it without install_virtio_drivers too (the preset)
     from pegaprox.utils.sanitization import validate_node_iso_path
     _iso = data.get('virtio_iso_path')
-    if data.get('install_virtio_drivers') and _iso not in (None, '') and not validate_node_iso_path(_iso):
+    if _iso not in (None, '') and not validate_node_iso_path(_iso):
         return 'Invalid virtio_iso_path: an absolute path to an .iso file on the node', None
+    _wp_err = _winprep_refusal(data)
+    if _wp_err:
+        return _wp_err, None
 
     # NS Oct 2026 (#1106) - esxi_host decides which host the PVE node SSHes/sshfs-mounts and
     # reads disks from as root. Left to the caller it could aim the node at any SSH server,
@@ -1682,7 +1876,145 @@ def _migrate_body_refusal(vmware_id, data, dry_run):
         if _opts['verify'] == 'full' else None
     if _full_refusal and not dry_run:
         return _full_refusal, None
+    # MK Nov 2026 (#1252) - false: nothing is installed on the target node, and a run that
+    # misses a package it needs stops before it changes anything
+    if 'allow_package_install' in data and not isinstance(data['allow_package_install'], bool):
+        return 'allow_package_install must be true or false', None
     return None, _opts
+
+
+_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
+
+
+def _winprep_refusal(data):
+    """MK Nov 2026 - the shape of the Windows preparation fields, None when it is fine"""
+    if 'guest_prep' in data and data['guest_prep'] is not None and not isinstance(data['guest_prep'], bool):
+        return 'guest_prep must be true or false'
+    if data.get('two_stage_boot') is not None and not isinstance(data['two_stage_boot'], bool):
+        return 'two_stage_boot must be true, false or null'
+    u = data.get('guest_user')
+    if u not in (None, '') and (not isinstance(u, str) or len(u) > 256 or _CONTROL_CHARS.search(u)):
+        return 'guest_user is a Windows account name of at most 256 characters, without control characters'
+    pw = data.get('guest_password')
+    if pw not in (None, '') and (not isinstance(pw, str) or len(pw) > 1024 or '\x00' in pw):
+        return 'guest_password is a text of at most 1024 characters'
+    from pegaprox.core import v2p_twostage
+    return v2p_twostage.refusal(data)
+
+
+def _winprep_views(mgr, vm_id, vm_detail, data, plan):
+    """plan['windows_prep'], plan['two_stage'] and, with guest_prep, plan['guest_prep'] of a
+    dry run or bulk check; their errors and warnings go into the plan's lists"""
+    from pegaprox.core import v2p_twostage, v2p_winprep
+    vd = (vm_detail.get('data') or {}) if isinstance(vm_detail, dict) else {}
+    win = v2p_winprep.is_windows(data.get('ostype') or '', vd.get('guest_id'), vd.get('guest_OS'))
+    mode = data.get('transfer_mode') or 'auto'
+    offline = win and data.get('install_virtio_drivers') is not False and mode != 'sshfs_boot'
+    gp = data.get('guest_prep') is True
+    ts = v2p_twostage.plan_view(vm_detail, data, kept_disks=sum(1 for d in plan.get('disks') or [] if not d.get('skip')),
+                                drivers=offline or gp)
+    virtio_hw = bool(ts['on']) or gp
+    wp = {'windows': win, 'on': bool(offline or gp), 'offline': bool(offline), 'guest_prep': gp,
+          'scsihw': ts['scsihw'] if win else None,
+          'net_driver': ('virtio' if virtio_hw and data.get('net_driver') in (None, '', 'auto') else
+                         (data.get('net_driver') or 'auto')) if win else None,
+          'iso': None, 'errors': [], 'warnings': []}
+    if win and not wp['on']:
+        wp['warnings'].append('Windows guest without the automatic preparation: '
+                              + ('Live Mirror boots it before anything can be staged' if mode == 'sshfs_boot'
+                                 else 'install_virtio_drivers is off')
+                              + '; it keeps the disk controller and NICs of the source')
+    if not win and (gp or data.get('two_stage_boot') is True):
+        wp['warnings'].append('The guest does not look like Windows: the Windows preparation does not run')
+    # MK Nov 2026 - stage 1 runs after the clone: Live Clone copies what it writes (drivers and
+    # guest tools, several GB) at the switchover, in the downtime (34 min against 9 with
+    # Snapshot-Iterative in the lab), Auto takes Snapshot-Iterative for it
+    if win and gp and mode == 'vmkfstools_clone':
+        wp['warnings'].append('Live Clone copies what the preparation in the guest writes (drivers and guest tools, '
+                              'several GB) at the switchover, in the downtime: Snapshot-Iterative or Auto copy it '
+                              'while the source VM still runs')
+    plan['windows_prep'], plan['two_stage'] = wp, ts
+    # MK Nov 2026 - not for a guest that is no Windows: its check warned that it falls back to the
+    # offline preparation, which does not run for it either, and the bulk list tagged its tools
+    if gp and win:
+        from pegaprox.core import v2p_guestprep
+        plan['guest_prep'] = v2p_guestprep.plan_view(mgr, vm_id, vm_detail, data)
+    for part in (ts, plan.get('guest_prep') or {}):
+        for e in part.get('errors') or []:
+            plan['errors'].append(e)
+            plan['ok'] = False
+        plan['warnings'] += [w for w in part.get('warnings') or [] if w not in plan['warnings']]
+    plan['warnings'] += [w for w in wp['warnings'] if w not in plan['warnings']]
+
+
+def _winprep_audit(vm_detail, data):
+    """The words the audit line of a migration start gets for the Windows preparation, never
+    the account"""
+    from pegaprox.core import v2p_twostage, v2p_winprep
+    vd = (vm_detail.get('data') or {}) if isinstance(vm_detail, dict) else {}
+    if not v2p_winprep.is_windows(data.get('ostype') or '', vd.get('guest_id'), vd.get('guest_OS')):
+        return ''
+    mode = data.get('transfer_mode') or 'auto'
+    offline = data.get('install_virtio_drivers') is not False and mode != 'sshfs_boot'
+    gp = data.get('guest_prep') is True
+    out = ''
+    if offline:
+        out += ', Windows prepared automatically'
+    if gp:
+        out += ', guest preparation'
+    d = v2p_twostage.decide(data, windows=True, transfer_mode=mode, disk_bus_req=data.get('disk_bus'),
+                            scsihw_req=data.get('scsihw'), agent=data.get('agent', True) is not False,
+                            drivers=offline or gp)
+    if d['on']:
+        out += ', two-stage boot'
+    return out
+
+
+def _v2p_node_packages(data, plan=None):
+    """(report, error, warning): what the options of a migrate request may install on its
+    target node and which of it the node has, with one SSH call to that one node
+    (v2p_packages.package_report); the error when the run would stop on it, the warning
+    when the node could not be asked. The plan, when there is one, tells the storage type
+    of the boot disk; a bulk check hands in the disks of all its guests, and one boot disk
+    on rbd among them is enough for the rbd CLI."""
+    from pegaprox.core import v2p_packages as pk
+    # MK Nov 2026 - a Windows guest gets the injection unless it was turned off (the preset),
+    # and a virtio-win.iso the node may not have yet
+    wp = (plan or {}).get('windows_prep') or {}
+    windows = bool(wp.get('windows'))
+    mirror = (data.get('transfer_mode') or 'auto') == 'sshfs_boot'
+    virtio = bool(data.get('install_virtio_drivers')) or (windows and data.get('install_virtio_drivers') is None
+                                                          and not mirror)
+    guest_prep = data.get('guest_prep') is True
+    boot_type = ''
+    if virtio and plan:
+        types_of = {s.get('storage'): str(s.get('type') or '').lower()
+                    for s in (plan.get('available') or {}).get('storages') or []}
+        boots = [types_of.get(d.get('storage') or data.get('target_storage'), '')
+                 for d in plan.get('disks') or [] if d.get('boot')] \
+            or [types_of.get(data.get('target_storage'), '')]
+        boot_type = 'rbd' if 'rbd' in boots else boots[0]
+    pkplan = pk.package_plan(data.get('transfer_mode') or 'auto', virtio, boot_type, guest_prep=guest_prep,
+                             virtio_iso=(virtio or guest_prep) and not data.get('virtio_iso_path'))
+    report = pk.package_report(_v2p._pve_node_exec, cluster_managers.get(data['target_cluster']),
+                               str(data['target_node']), pkplan,
+                               allow_install=data.get('allow_package_install', True) is not False)
+    err, warn = pk.report_problem(report)
+    iso = next((it for it in report['items'] if it['package'] == 'virtio-win.iso'), None)
+    if iso is not None and wp:
+        wp.setdefault('warnings', [])
+        wp['iso'] = 'present' if iso['installed'] else ('missing' if iso['installed'] is False else None)
+        if iso['installed'] is False:
+            if report['allow_install']:
+                wp['warnings'].append(f"virtio-win.iso is not on node {data['target_node']}: the migration downloads "
+                                      f"it from fedorapeople.org into {pk.VIRTIO_ISO_DIR} first")
+            else:
+                wp['warnings'].append(f"virtio-win.iso is not on node {data['target_node']} and this migration may not "
+                                      f"download it: the Windows guest keeps the disk controller and NICs of the "
+                                      f"source, without the automatic preparation")
+        if plan is not None and isinstance(plan.get('warnings'), list):
+            plan['warnings'] += [w for w in wp['warnings'] if w not in plan['warnings']]
+    return report, err, warn
 
 
 def _v2p_footprint(vm_detail, data, skipped):
@@ -1736,6 +2068,32 @@ def _v2p_plan(mgr, vm_id, data, opts, vm_detail, inv=None, exp=None):
         inv, disks, nics, opts, data['target_storage'], data.get('network_bridge', 'vmbr0'),
         net_vlan_tag=data.get('net_vlan_tag'), transfer_mode=data.get('transfer_mode', 'auto'),
         needs_efi=needs_efi, needs_tpm=needs_tpm)
+    # MK Nov 2026 - what keeps Snapshot-Iterative from running (change tracking the VM does not
+    # support, a raw or independent disk, snapshots), said in the review and not at the start.
+    # The wizard picks it for the in-guest Windows preparation
+    if data.get('transfer_mode') == 'snapshot_zero' and plan['ok']:
+        keys = {str((disks[r['index']] or {}).get('key')) for r in plan.get('disks') or []
+                if not r.get('skip') and r['index'] < len(disks) and isinstance(disks[r['index']], dict)}
+        why = _v2p._snapshot_iterative_refusal(mgr, vm_id, disks, keys)
+        if why:
+            plan['errors'].append(why.replace(' Nothing was copied, the source VM was not touched.', ''))
+            plan['ok'] = False
+    # MK Dec 2026 - the disks land on the target storages: none onto an OCFS2 datastore they
+    # would take past its fill limit
+    if plan['ok']:
+        from pegaprox.core import ocfs2_fill
+        adds = {r['storage']: r['needed_bytes'] for r in plan.get('storages') or () if r.get('storage')}
+        fill = ocfs2_fill.refusal(pve, data['target_cluster'], sorted(adds), 'import', adds)
+        if fill:
+            plan['errors'].append(fill)
+            plan['ok'] = False
+            plan['ocfs2_fill_locked'] = True
+    # MK Nov 2026 (#1253) - the wizard's review and each guest of a bulk check list these
+    fw_warn = _v2p.firmware_mismatch(vd, bios)
+    if fw_warn:
+        plan['warnings'].append(fw_warn)
+    # MK Nov 2026 - the Windows preset, the two-stage boot and the in-guest preparation
+    _winprep_views(mgr, vm_id, vm_detail, data, plan)
     plan['target'] = {'cluster': data['target_cluster'], 'node': node, 'storage': data['target_storage']}
     plan['available'] = {
         'bridges': [{'name': n, 'kind': k} for n, k in sorted(inv['bridges'].items())],
@@ -1744,6 +2102,78 @@ def _v2p_plan(mgr, vm_id, data, opts, vm_detail, inv=None, exp=None):
                      if st['active'] and 'images' in st['content']],
     }
     return plan, None
+
+
+def _vmid_pick(user, cluster_id, raw, mine=()):
+    """(pick, refusal) of the VMID a migration of `user` lands under on the cluster. pick:
+    {vmid, start, end, strict}, the chosen id (None: the next free one) and the caller's
+    tenant range the task keeps to. refusal: (status, message) or None. A chosen id is
+    asked of the target cluster here; mine are holders of it that are this request's own.
+    MK Nov 2026 (#1339)"""
+    from pegaprox.core import target_vmid as tvmid
+    from pegaprox.utils.rbac import TenantRangeUnknown
+    vmid = tvmid.parse(raw)
+    try:
+        start, end, strict = tvmid.caller_range(user)
+    except TenantRangeUnknown:
+        # not "no range": nothing the task could keep to is known, so nothing starts
+        return ({'vmid': vmid, 'start': 0, 'end': 0, 'strict': True},
+                (403, 'Cannot verify the tenant VMID range right now - check the server logs'))
+    pick = {'vmid': vmid, 'start': start, 'end': end, 'strict': strict}
+    if vmid is None:
+        return pick, None
+    return pick, tvmid.refusal(user, cluster_id, cluster_managers[cluster_id], vmid, mine)
+
+
+def _vmid_view(pick):
+    """What a dry run shows of it: the chosen id, or the range the next free one comes from"""
+    return {'target_vmid': pick['vmid'],
+            'vmid_range': [pick['start'], pick['end']] if pick['start'] else None}
+
+
+def _bulk_vmid_check(res, user, vmware_id, settings, vms):
+    """The chosen VMID of each guest of a bulk check asked of the target cluster, a few at a
+    time, into the guest's errors; res gets the tenant range the others are picked from."""
+    from pegaprox.core import target_vmid as tvmid
+    from pegaprox.utils.concurrent import run_per_node
+    cid = settings['target_cluster']
+    chosen = {vm_id: maps['target_vmid'] for vm_id, maps in vms if maps.get('target_vmid')}
+    pick, err = _vmid_pick(user, cid, None)
+    res.update(_vmid_view(pick))
+    if err:
+        res['errors'].append(err[1])
+    pve = cluster_managers[cid]
+
+    def _ask(vm_id):
+        return ('asked', tvmid.refusal(user, cid, pve, chosen[vm_id]))
+    # a guest the caller may not migrate gets no question asked about it
+    asks = {vm_id: _ask for vm_id in chosen
+            if not err and not _bulk_vm_refusal(user, vmware_id, vm_id, settings)}
+    got = run_per_node(asks, max_concurrent=_BULK_READERS, timeout=60) if asks else {}
+    for it in res['items']:
+        it['target_vmid'] = chosen.get(it['vm_id'])
+        if it['vm_id'] in asks:
+            answer = got.get(it['vm_id'])
+            # a question that broke off or timed out cleared nothing
+            why = answer[1] if isinstance(answer, tuple) else \
+                (502, f"The target cluster could not say whether VMID {chosen[it['vm_id']]} is free")
+            if why:
+                it['errors'].append(why[1])
+        it['ok'] = not it['errors']
+    res['ok'] = not res['errors'] and all(it['ok'] for it in res['items'])
+
+
+def _bulk_vmid_alive(run, item):
+    """alive() of a run's hold on the chosen VMID of one of its guests: while the run still has
+    that guest to start, and a short while before the run is registered at all"""
+    from pegaprox.core import esxi_bulk as ebulk
+    since = time.time()
+
+    def alive():
+        if ebulk.get(run.id) is not run:
+            return time.time() - since < 5
+        return run.state == 'running' and item['state'] in (ebulk.WAITING, ebulk.STARTING)
+    return alive
 
 
 def _migration_reachable(t):
@@ -1765,6 +2195,67 @@ def _migration_reachable(t):
     return True
 
 
+def _reach_checker():
+    """_migration_reachable for the stored runs of one request (#1278): the same two questions,
+    the cluster asked once per cluster and the guest once per guest, the caller built once. A
+    stored run without its cluster or its guest is left to an admin.
+    MK Nov 2026"""
+    clusters, guests, me = {}, {}, []
+
+    def visible(target_cluster, vmware_id, vm_id):
+        if not (target_cluster and vmware_id and vm_id):
+            return caller_acts_as_admin()
+        if target_cluster not in clusters:
+            clusters[target_cluster] = bool(check_cluster_access(target_cluster)[0])
+        if not clusters[target_cluster]:
+            return False
+        key = (vmware_id, str(vm_id))
+        if key not in guests:
+            try:
+                if not me:
+                    me.append(build_authz_user(request.session.get('user', ''), request.session))
+                guests[key] = bool(user_can_access_vmware_vm(me[0], vmware_id, str(vm_id),
+                                                             'vmware.vm.migrate'))
+            except Exception:
+                guests[key] = False
+        return guests[key]
+    return visible
+
+
+def _v2p_history_ready():
+    """Before the migrations are read, and when a job starts (#1278): rows a stop of PegaProx cut
+    off read as interrupted (once per process), and runs that ended a while ago leave the
+    registry for the table."""
+    from pegaprox.core import v2p_history
+
+    def live():
+        with _migration_lock_v2p:
+            return set(_vmware_migrations)
+    try:
+        # MK Dec 2026 - the registry is read after the running rows, not before: a run that
+        # started in between was marked interrupted while it ran. A run whose last write
+        # failed is written again here before anything may leave the registry
+        v2p_history.sweep_once(live)
+        v2p_history.retry_finished(_vmware_migrations, _migration_lock_v2p)
+        v2p_history.evict(_vmware_migrations, _migration_lock_v2p)
+    except Exception as e:
+        logging.warning(f"[V2P] migration history housekeeping failed: {e}")
+
+
+def _stored_migration(mid):
+    """The stored row of a run this process does not hold, when the caller may see it, else None"""
+    from pegaprox.core import v2p_history
+    _v2p_history_ready()
+    try:
+        row = v2p_history.load(mid)
+    except Exception as e:
+        logging.warning(f"[V2P] stored migration {_sl(str(mid)[:64])} could not be read: {e}")
+        return None
+    if row is None or not _reach_checker()(row.get('target_cluster'), row.get('vmware_id'), row.get('vm_id')):
+        return None
+    return row
+
+
 # NS Aug 2026 (#654) — the route + auth decorators were stuck on the _migration_reachable helper
 # above (a copy-paste slip when the IDOR helper was inserted between them and this handler), so
 # GET /api/vmware/migrations called the helper with no args -> TypeError 500 and ESXi migration
@@ -1772,19 +2263,114 @@ def _migration_reachable(t):
 @bp.route('/api/vmware/migrations', methods=['GET'])
 @require_auth(perms=['vmware.vm.migrate'])
 def list_vmware_migrations():
-    """List all active and recent migrations"""
-    return jsonify([t.to_dict() for t in _vmware_migrations.values() if _migration_reachable(t)])
+    """List all active and recent migrations
+
+    The runs this instance holds (running, or ended a few minutes ago), newest first, then a
+    page of the stored ones the caller may see, newest first. Query: limit (stored runs, default
+    50, at most 500, 0 for none) and offset (stored runs to skip). Both count the stored runs
+    this instance still lists among the live ones too, which the page leaves out, so a run that
+    leaves the registry between two pages moves nothing. The header X-History-More: 1 says
+    older ones follow. A stored run carries its fields as of its last write, an empty log
+    and log_total; its whole log is at /api/vmware/migrations/{mid}/log.
+    """
+    # MK Nov 2026 (#1278) - stored runs and the page; the answer stays a list for old callers
+    from pegaprox.core import v2p_history
+    try:
+        limit = int(request.args.get('limit', v2p_history.PAGE_DEFAULT))
+        offset = int(request.args.get('offset', 0))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'limit and offset are whole numbers'}), 400
+    if not 0 <= limit <= v2p_history.PAGE_MAX or offset < 0:
+        return jsonify({'error': f'limit is 0 to {v2p_history.PAGE_MAX}, offset 0 or more'}), 400
+    _v2p_history_ready()
+    with _migration_lock_v2p:
+        live = list(_vmware_migrations.items())
+    out = [t.to_dict() for _, t in reversed(live) if _migration_reachable(t)]
+    more = False
+    if limit:
+        try:
+            rows, more = v2p_history.page({mid for mid, _ in live}, _reach_checker(), offset, limit)
+            out += [v2p_history.as_dict(r, with_log=False) for r in rows]
+        except Exception as e:
+            logging.warning(f"[V2P] the stored migrations could not be read: {e}")
+    resp = jsonify(out)
+    resp.headers['X-History-More'] = '1' if more else '0'
+    return resp
 
 
 @bp.route('/api/vmware/migrations/<mid>', methods=['GET'])
 @require_auth(perms=['vmware.vm.migrate'])
 def get_vmware_migration_status(mid):
-    """Get detailed status of a specific migration"""
-    if mid not in _vmware_migrations:
+    """Get detailed status of a specific migration, a stored one too"""
+    task = _vmware_migrations.get(mid)
+    if task is None:
+        row = _stored_migration(mid)
+        if row is None:
+            return jsonify({'error': 'Migration not found'}), 404
+        from pegaprox.core import v2p_history
+        return jsonify(v2p_history.as_dict(row))
+    if not _migration_reachable(task):
         return jsonify({'error': 'Migration not found'}), 404
-    if not _migration_reachable(_vmware_migrations[mid]):
-        return jsonify({'error': 'Migration not found'}), 404
-    return jsonify(_vmware_migrations[mid].to_dict())
+    return jsonify(task.to_dict())
+
+
+@bp.route('/api/vmware/migrations/<mid>/log', methods=['GET'])
+@require_auth(perms=['vmware.vm.migrate'])
+def get_vmware_migration_log(mid):
+    """The whole log of a migration, running or ended
+
+    Query: offset (the first line wanted, counted from the start of the run; the answer's next
+    is where the next read starts) and limit (lines, at most 5000). download=1 answers the whole
+    log as a plain-text file instead.
+
+    JSON: {id, offset, lines, next, total, dropped, status, running}. A log over 20000 lines
+    keeps its first 2000 and its newest lines; where lines were left out, one line says how
+    many. running stays true until the job has written its last line.
+    """
+    # MK Nov 2026 (#1278)
+    from pegaprox.core import v2p_history
+    try:
+        offset = int(request.args.get('offset', 0))
+        limit = int(request.args.get('limit', v2p_history.READ_MAX_LINES))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'offset and limit are whole numbers'}), 400
+    if offset < 0 or not 1 <= limit <= v2p_history.READ_MAX_LINES:
+        return jsonify({'error': f'offset is 0 or more, limit 1 to {v2p_history.READ_MAX_LINES}'}), 400
+    task, row = _vmware_migrations.get(mid), None
+    if task is not None:
+        if not _migration_reachable(task):
+            return jsonify({'error': 'Migration not found'}), 404
+    else:
+        row = _stored_migration(mid)
+        if row is None:
+            return jsonify({'error': 'Migration not found'}), 404
+    try:
+        if request.args.get('download') in ('1', 'true'):
+            info = task.to_dict() if task is not None else v2p_history.as_dict(row)
+            lines = v2p_history.whole_live(task) if task is not None else v2p_history.whole_stored(row)
+            return _log_download(mid, info if isinstance(info, dict) else {}, lines)
+        got = v2p_history.read_live(task, offset, limit) if task is not None else \
+            v2p_history.read_stored(row, offset, limit)
+    except Exception as e:
+        logging.warning(f"[V2P] log of migration {_sl(str(mid)[:64])} could not be read: {e}")
+        return jsonify({'error': 'The log could not be read'}), 500
+    return jsonify({'id': mid, 'offset': offset, **got})
+
+
+def _log_download(mid, info, lines):
+    from flask import Response
+    safe = lambda v: re.sub(r'[^A-Za-z0-9._-]+', '_', str(v or ''))[:60].strip('._') or 'run'
+    # a name from ESXi with a line break in it stays on its header line
+    one = lambda k, dflt='?': ' '.join(str(info.get(k) or '').split()) or dflt
+    head = [f"# ESXi migration {safe(mid)}: {one('vm_name', one('vm_id'))} "
+            f"({one('vmware_id')}/{one('vm_id')}) -> {one('target_cluster')}/{one('target_node')}/"
+            f"{one('target_storage')}",
+            f"# status {one('status')}, phase {one('phase')}, started {one('started_at')}, "
+            f"ended {one('completed_at', '-')}"]
+    name = f"esxi-migration-{safe(info.get('vm_name') or info.get('vm_id'))}-{safe(mid)}.log"
+    return Response('\n'.join(head + [str(x) for x in lines]) + '\n', mimetype='text/plain',
+                    headers={'Content-Disposition': f'attachment; filename="{name}"',
+                             'Cache-Control': 'no-store'})
 
 
 @bp.route('/api/vmware/migrations/<mid>/confirm-cutover', methods=['POST'])
@@ -1849,9 +2435,13 @@ def cancel_vmware_cutover(mid):
 # is not here refuses the request instead of being dropped without a word
 _BULK_COMMON = ('target_cluster', 'target_node', 'target_storage', 'network_bridge', 'net_vlan_tag',
                 'transfer_mode', 'verify', 'start_after', 'remove_source', 'wait_for_confirmation',
-                'confirmation_timeout', 'esxi_user', 'preserve_mac', 'bios', 'disk_format')
-_BULK_KEYS = frozenset(_BULK_COMMON + ('vms', 'width', 'dry_run', 'esxi_password'))
-_BULK_FLAGS = ('start_after', 'remove_source', 'wait_for_confirmation', 'preserve_mac')
+                'confirmation_timeout', 'esxi_user', 'preserve_mac', 'bios', 'disk_format',
+                'allow_package_install',
+                # MK Nov 2026 - the Windows preparation (two_stage_boot may be null: the rule)
+                'guest_prep', 'two_stage_boot', 'install_virtio_drivers', 'virtio_iso_path', 'guest_user')
+_BULK_KEYS = frozenset(_BULK_COMMON + ('vms', 'width', 'dry_run', 'esxi_password', 'guest_password'))
+_BULK_FLAGS = ('start_after', 'remove_source', 'wait_for_confirmation', 'preserve_mac', 'allow_package_install',
+               'guest_prep', 'install_virtio_drivers')
 _BULK_MODES = ('vmkfstools_clone', 'auto', 'sshfs_boot', 'snapshot_zero', 'offline')
 # what ESXi calls a guest: vm-42 over REST, a plain number on a lone host over SOAP
 _ESXI_VM_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
@@ -1889,10 +2479,15 @@ def _run_held(task, holder):
     """The migration job of one guest. However it ends, the guest is free for another job
     once it returns."""
     from pegaprox.core import esxi_bulk as ebulk
+    from pegaprox.core import v2p_history
     try:
+        # MK Nov 2026 (#1278) - its row is written as the job starts and once more when it returns
+        _v2p_history_ready()
+        v2p_history.track(task)
         _run_v2p_migration(task)
     finally:
         ebulk.let_go(task.vmware_id, task.vm_id, holder)
+        v2p_history.finish(task)
 
 
 def _never_ran(mid):
@@ -1903,6 +2498,17 @@ def _never_ran(mid):
     if t is not None and getattr(t, 'status', '') == 'running':
         t.status, t.phase = 'failed', 'failed'
         t.error = 'The migration could not be started'
+        # MK Nov 2026 - no job writes its row or lets it leave the registry, so both happen here.
+        # Runs in a finally before the guest is let go: it must not raise
+        try:
+            from datetime import datetime
+            from pegaprox.core import v2p_history
+            if not getattr(t, 'completed_at', None):
+                t.completed_at = datetime.now()
+            v2p_history.track(t)
+            v2p_history.finish(t)
+        except Exception as e:
+            logging.warning(f"[V2P] migration {_sl(str(mid)[:64])} that never started was not saved: {e}")
 
 
 def _answer_error(resp, default='The check failed'):
@@ -1923,16 +2529,25 @@ def _bulk_vm_refusal(user, vmware_id, vm_id, settings):
 
 
 def _bulk_vms(raw):
-    """[(vm_id, {nic_map, disk_map})] of a bulk request. Raises ValueError."""
+    """[(vm_id, {nic_map, disk_map, target_vmid})] of a bulk request. Raises ValueError."""
     from pegaprox.core import esxi_bulk as ebulk
+    from pegaprox.core import target_vmid as tvmid
     if not isinstance(raw, list) or not 1 <= len(raw) <= ebulk.ITEMS_MAX:
         raise ValueError(f'vms is a list of 1 to {ebulk.ITEMS_MAX} guests')
     out, seen = [], set()
+    vmids = {}
     for row in raw:
         if isinstance(row, str):
             row = {'vm_id': row}
         if not isinstance(row, dict):
             raise ValueError('every vms entry is a VM id or {vm_id, nic_map, disk_map}')
+        # a guest's own VMID; one run never gives the same one twice
+        vmid = tvmid.parse(row.get('target_vmid'), 'vms: target_vmid')
+        if vmid is not None and vmid in vmids:
+            raise ValueError(f"vms gives VMID {vmid} to {vmids[vmid]} and {str(row.get('vm_id'))[:64]}")
+        if vmid is not None:
+            vmids[vmid] = str(row.get('vm_id'))[:64]
+        row = {k: v for k, v in row.items() if k not in ('target_vmid', 'guest_user', 'guest_password')}
         extra = sorted(str(k)[:40] for k in row if k not in ('vm_id', 'nic_map', 'disk_map'))
         if extra:
             raise ValueError(f'vms: unknown field {extra[0]!r}')
@@ -1943,6 +2558,28 @@ def _bulk_vms(raw):
             raise ValueError(f'vms names {vm_id} twice')
         seen.add(vm_id)
         out.append((vm_id, {k: row[k] for k in ('nic_map', 'disk_map') if row.get(k) not in (None, [])}))
+        if vmid is not None:
+            out[-1][1]['target_vmid'] = vmid
+    return out
+
+
+def _bulk_guest_logins(raw):
+    """{vm_id: {'guest_user', 'guest_password'}} of the guests of a bulk request that bring their
+    own Windows login for the in-guest preparation (both or neither). Raises ValueError."""
+    out = {}
+    for row in raw if isinstance(raw, list) else []:
+        if not isinstance(row, dict) or ('guest_user' not in row and 'guest_password' not in row):
+            continue
+        vm_id = str(row.get('vm_id'))[:64]
+        user, pw = row.get('guest_user'), row.get('guest_password')
+        if user in (None, '') and pw in (None, ''):
+            continue
+        if not (user and pw):
+            raise ValueError(f'vms: {vm_id} needs guest_user and guest_password together')
+        err = _winprep_refusal({'guest_user': user, 'guest_password': pw})
+        if err:
+            raise ValueError(f'vms: {vm_id}: {err}')
+        out[vm_id] = {'guest_user': user, 'guest_password': pw}
     return out
 
 
@@ -2053,7 +2690,9 @@ def _bulk_check(vmware_id, settings, vms, user):
             it['errors'].append(_answer_error(perr))
             continue
         it.update(nics=plan['nics'], disks=plan['disks'], storages=plan['storages'],
-                  verify=plan['verify'], transfer_mode=plan['transfer_mode'])
+                  verify=plan['verify'], transfer_mode=plan['transfer_mode'],
+                  windows_prep=plan.get('windows_prep'), two_stage=plan.get('two_stage'),
+                  guest_prep=plan.get('guest_prep'))
         it['errors'] += plan['errors']
         it['warnings'] += plan['warnings']
         skipped = {i for i, e in (opts['disk_map'] or {}).items() if e['skip']}
@@ -2079,6 +2718,13 @@ def _bulk_check(vmware_id, settings, vms, user):
         else:
             row['ok'] = False
             errors.append(msg + ' - the copy writes every block of a disk')
+    # MK Dec 2026 - and together against the fill limit of an OCFS2 datastore: each guest was
+    # held to it on its own above, two that fit alone can take it past the limit together
+    if any(n > 1 for n in guests_on.values()):
+        from pegaprox.core import ocfs2_fill
+        fill = ocfs2_fill.refusal(pve, settings['target_cluster'], sorted(needed), 'import', needed)
+        if fill:
+            errors.append(f'The guests together: {fill}')
 
     def _adds():
         from pegaprox.utils.rbac import landing_adds, quota_tenant
@@ -2097,12 +2743,25 @@ def _bulk_check(vmware_id, settings, vms, user):
         errors.append(_answer_error(qerr, 'Tenant quota exceeded'))
     if qwarn:
         warnings.append(str(qwarn.get('message') or 'Tenant quota exceeded (warning only)'))
+    # MK Nov 2026 (#1252) - every guest shares the transfer mode and the node: the packages are
+    # asked once for the run, not once per guest. The boot disks of all guests decide rbd.
+    packages, perr, pwarn = _v2p_node_packages(settings, {
+        'disks': [d for it in items for d in it['disks']],
+        'available': {'storages': [{'storage': n, 'type': st.get('type')} for n, st in inv['storages'].items()]},
+        # MK Nov 2026 - one Windows guest among them is enough for the injection and the ISO
+        'windows_prep': {'windows': any((it.get('windows_prep') or {}).get('windows') for it in items),
+                         'warnings': []},
+    }) if todo else (None, None, None)
+    if perr:
+        errors.append(perr)
+    if pwarn:
+        warnings.append(pwarn)
 
     for it in items:
         it.pop('_footprint', None)
         it['ok'] = not it['errors']
     return {'ok': not errors and all(it['ok'] for it in items), 'errors': errors, 'warnings': warnings,
-            'items': items, 'storages': storages,
+            'items': items, 'storages': storages, 'node_packages': packages,
             'target': {'cluster': settings['target_cluster'], 'node': node, 'storage': settings['target_storage']},
             'available': {
                 'bridges': [{'name': n, 'kind': k} for n, k in sorted(inv['bridges'].items())],
@@ -2153,6 +2812,11 @@ def _bulk_start_item(app, run, item):
         if not plan['ok']:
             return {'state': 'failed', 'note': 'The plan no longer fits the target node: ' + '; '.join(plan['errors'])}
         skipped = {i for i, e in (opts['disk_map'] or {}).items() if e['skip']}
+        # MK Nov 2026 - its chosen VMID asked again (the run holds it since the submit),
+        # or the caller's tenant range as it stands now for the automatic one
+        pick, verr = _vmid_pick(user, s['target_cluster'], body.get('target_vmid'), mine=(run.holder,))
+        if verr:
+            return {'state': 'failed', 'note': verr[1]}
 
         # the run had the guest since the submit; its migration has it from here on, under the
         # same lock the single route takes a guest with
@@ -2181,8 +2845,20 @@ def _bulk_start_item(app, run, item):
             if nics:
                 body['selected_nics'] = nics
             body['esxi_password'] = pw
+            if s.get('guest_prep') is True:
+                login = run.guest_login(item)
+                if not login:
+                    return {'state': 'failed', 'note': 'No Windows login for the preparation in the guest: '
+                                                       'the run dropped it'}
+                body.update(login)
+            from pegaprox.core import target_vmid as tvmid
+            have = pick['vmid'] and tvmid.claim(s['target_cluster'], pick['vmid'], holder,
+                                                tvmid.until_over(_v2p_task, mid), replaces=run.holder)
+            if have:
+                return {'state': 'failed', 'note': f"VMID {pick['vmid']} went to {tvmid.held_by(have)}"}
             task = V2PMigrationTask(mid, run.vmware_id, vm_id, s['target_cluster'], s['target_node'],
                                     s['target_storage'], vm_name, body)
+            tvmid.bind(task, pick['vmid'], pick['start'], pick['end'], pick['strict'], holder)
             with _migration_lock_v2p:
                 _vmware_migrations[mid] = task
             box['task'] = task
@@ -2195,11 +2871,14 @@ def _bulk_start_item(app, run, item):
                 box['dead'] = True
                 _never_ran(mid)
                 ebulk.let_go(run.vmware_id, vm_id, holder)
+                from pegaprox.core.target_vmid import release as _vmid_release
+                _vmid_release(holder)
         maps = item.get('_maps') or {}
         log_audit(run.user, 'vmware.migration.started',
                   f"V2P migration: {vm_name} @ {body.get('esxi_host')} -> {s['target_cluster']}/"
                   f"{s['target_node']}/{s['target_storage']} (bulk run {run.id}, verify {opts['verify']}"
-                  f"{', own network' if 'nic_map' in maps else ''}{', own storage' if 'disk_map' in maps else ''})",
+                  f"{', own network' if 'nic_map' in maps else ''}{', own storage' if 'disk_map' in maps else ''}"
+                  f"{_winprep_audit(vm_detail, body)})",
                   ip_address=run.ip)
         return {'migration_id': mid, 'name': vm_name}
 
@@ -2234,15 +2913,24 @@ def start_vmware_bulk_migration(vmware_id):
     shares: target_cluster, target_node, target_storage (required), network_bridge,
     net_vlan_tag, transfer_mode, verify, start_after, remove_source (needs vmware.vm.manage
     on each guest), wait_for_confirmation, confirmation_timeout, esxi_user, preserve_mac,
-    bios, disk_format. Any other key is refused.
+    bios, disk_format, allow_package_install (#1252, default true), and the Windows
+    preparation as the single route takes it: install_virtio_drivers, virtio_iso_path,
+    two_stage_boot, guest_prep with guest_user / guest_password for the run (a guest's vms
+    row may bring its own guest_user and guest_password, only for the real start; never
+    stored, logged or shown). Any other key is refused.
 
     Each guest is checked like a dry run of POST .../vms/<vm_id>/migrate: the caller may
     migrate it, no other migration has it, its NICs and disks fit the target node, and the
     guests together fit the storages and the tenant quota. dry_run: true answers 200 with
-    that check ({ok, errors, warnings, items: one per guest, storages, available}), needs no
+    that check ({ok, errors, warnings, items: one per guest, storages, available,
+    node_packages: what the run may install on the target node, asked once}), needs no
     password and starts nothing. Without it, one guest that does not fit refuses the whole
     request (400, with the same items); otherwise the answer is the run (202, {run}), to
     follow with GET /api/vmware/bulk-migrate/<run_id>.
+
+    A guest's target_vmid in vms is its own VMID, checked as the single route checks it; no
+    two guests of a run get the same one. The others get the next free VMID each,
+    inside the caller's tenant range.
 
     Before each guest starts, the run asks all of it again. Each started guest is a normal
     migration in /api/vmware/migrations. The run lives in this process (a restart ends it),
@@ -2269,6 +2957,7 @@ def start_vmware_bulk_migration(vmware_id):
         return jsonify({'error': f'width is a number from 1 to {ebulk.WIDTH_MAX}'}), 400
     try:
         vms = _bulk_vms(data.get('vms'))
+        logins = _bulk_guest_logins(data.get('vms'))
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
     settings, serr = _bulk_settings(vmware_id, data, dry_run)
@@ -2279,6 +2968,16 @@ def start_vmware_bulk_migration(vmware_id):
         return jsonify({'error': 'esxi_password is a text of at most 1024 characters'}), 400
     if not dry_run and not pw:
         return jsonify({'error': 'esxi_password is required for SSHFS-based migration'}), 400
+    gpw_err = _winprep_refusal({'guest_password': data.get('guest_password')})
+    if gpw_err:
+        return jsonify({'error': gpw_err}), 400
+    run_login = {'guest_user': data['guest_user'], 'guest_password': data['guest_password']} \
+        if data.get('guest_user') and data.get('guest_password') else None
+    if settings.get('guest_prep') is True and not dry_run:
+        without = [vm_id for vm_id, _m in vms if vm_id not in logins and not run_login]
+        if without:
+            return jsonify({'error': f"guest_user and guest_password are required for the Windows preparation in "
+                                     f"the running guest: none for {', '.join(without[:20])}"}), 400
     target = settings['target_cluster']
     if target not in cluster_managers:
         return jsonify({'error': 'Target cluster not found'}), 404
@@ -2305,6 +3004,7 @@ def start_vmware_bulk_migration(vmware_id):
     res, rerr = _bulk_check(vmware_id, settings, vms, user)
     if rerr:
         return rerr
+    _bulk_vmid_check(res, user, vmware_id, settings, vms)
     res['width'] = width
     if dry_run:
         return jsonify({'dry_run': True, **res})
@@ -2315,13 +3015,25 @@ def start_vmware_bulk_migration(vmware_id):
         return jsonify({'error': why, **res}), 400
 
     mgr = vmware_managers[vmware_id]
-    items = [ebulk.new_item(vm_id, it['name'], maps) for (vm_id, maps), it in zip(vms, res['items'])]
+    items = [ebulk.new_item(vm_id, it['name'], maps, logins.get(vm_id) if settings.get('guest_prep') else None)
+             for (vm_id, maps), it in zip(vms, res['items'])]
     run = ebulk.EsxiBulkRun(vmware_id, str(getattr(mgr, 'name', '') or vmware_id), me, request.session,
-                            get_client_ip(), settings, width, items, pw)
+                            get_client_ip(), settings, width, items, pw,
+                            guest_login=run_login if settings.get('guest_prep') else None)
+    # the chosen VMIDs are the run's till each guest's migration takes its own over
+    from pegaprox.core import target_vmid as tvmid
+    for it in items:
+        vmid = (it.get('_maps') or {}).get('target_vmid')
+        have = vmid and tvmid.claim(target, vmid, run.holder, _bulk_vmid_alive(run, it))
+        if have:
+            tvmid.release(run.holder)
+            return jsonify({'error': f'VMID {vmid} went to {tvmid.held_by(have)} since the check - '
+                                     f'choose another one'}), 409
     try:
         ebulk.register(run)
     except (ebulk.TooMany, ebulk.Taken) as e:
         # Taken: a guest went to another run or the single route since the check above
+        tvmid.release(run.holder)
         return jsonify({'error': str(e)}), 409
     names = [it['name'] or it['vm_id'] for it in items]
     try:
@@ -2329,7 +3041,10 @@ def start_vmware_bulk_migration(vmware_id):
                   f"ESXi bulk migration {run.id} of {len(items)} guest(s) from {run.vmware_name} to "
                   f"{target}/{settings['target_node']}/{settings['target_storage']}, {width} at a time, "
                   f"{settings['transfer_mode']}, verify {settings.get('verify') or 'sample'}"
-                  f"{', source removed after' if settings.get('remove_source') else ''}: "
+                  f"{', source removed after' if settings.get('remove_source') else ''}"
+                  f"{', guest preparation' if settings.get('guest_prep') else ''}"
+                  f"{', no Windows preparation' if settings.get('install_virtio_drivers') is False else ''}"
+                  f"{', no two-stage boot' if settings.get('two_stage_boot') is False else ''}: "
                   f"{', '.join(names[:50])}{' ...' if len(names) > 50 else ''}", ip_address=run.ip)
         ebulk.launch(run, partial(_bulk_start_item, current_app._get_current_object()), _v2p_task)
     except Exception as e:

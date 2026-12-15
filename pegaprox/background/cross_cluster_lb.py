@@ -27,6 +27,10 @@ _xclb_thread = None
 _xclb_running = False
 
 
+# guests site recovery holds where they are that one pass passes over before it gives up
+HELD_CAP = 50
+
+
 def compute_cluster_score(manager):
     """Average node score across active nodes. Same formula as per-node, just averaged."""
     try:
@@ -137,6 +141,12 @@ def run_cross_cluster_balance_check(group):
     # MK Nov 2026 - the least loaded cluster, or the next one up when Proxmox VE would refuse
     # the move into it: a PVE 9.3 source and an older target cluster (core/migration_tunnel.py).
     # It refuses in the task only, so every interval made a token and a failed task there
+    # MK Dec 2026 - not the copy of a failed-over guest, nor the one left at its source: such a
+    # guest stays and the next candidate is asked for. It ended the pass, and every pass after
+    # it stopped on the same guest while the others ranked behind it
+    from pegaprox.background.sr_fence import move_refusal
+    from pegaprox.core import ocfs2_fill
+    held = []
     vm = None
     for lo_cid, lo_mgr, lo_score in scored[:-1]:
         if hi_score - lo_score <= threshold:
@@ -153,13 +163,29 @@ def run_cross_cluster_balance_check(group):
         # to be moved off the pin, and the "does the target have this storage" check asked our own
         # cluster about our own node and always said yes. target_mgr sends the storage lookup to
         # the cluster that will actually receive the guest.
-        vm = hi_mgr.find_migration_candidate(source_node, target_node,
-                                             include_containers=include_containers,
-                                             target_mgr=lo_mgr)
+        while True:
+            vm = hi_mgr.find_migration_candidate(source_node, target_node, exclude_vmids=list(held),
+                                                 include_containers=include_containers,
+                                                 target_mgr=lo_mgr)
+            if not vm:
+                break
+            _sr = move_refusal(hi_cid, vm.get('vmid'))
+            if not _sr:
+                break
+            logger.info(f"[XCLB] Group '{group_name}': {vm.get('type', 'qemu')}/{vm.get('vmid')} stays - {_sr}")
+            held.append(vm.get('vmid'))
+            if len(held) >= HELD_CAP:
+                vm = None
+                break
         if not vm:
             logger.info(f"[XCLB] No migration candidate on {hi_cid}/{source_node}")
             return
         why = migration_tunnel.refusal(hi_mgr, source_node, vm.get('type', 'qemu'), lo_mgr, target_node)
+        if not why:
+            # MK Dec 2026 - not onto an OCFS2 datastore of the target at its fill limit: the
+            # next cluster of the group is asked, as for a migration tunnel it would refuse
+            why = ocfs2_fill.remote_refusal(hi_mgr, source_node, vm.get('vmid'), vm.get('type', 'qemu'),
+                                            lo_cid, target_storage)
         if not why:
             break
         logger.warning(f"[XCLB] Group '{group_name}': not to {lo_cid} - {why}")

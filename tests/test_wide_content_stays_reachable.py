@@ -7,6 +7,10 @@ tabs, the actions of a resource card and the last column of the node tables went
 Drives the built bundle in headless Chromium with the fake server of the pixel guard; skips where
 Playwright is not installed.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import pathlib
 import re
 
@@ -15,11 +19,14 @@ import pytest
 from test_corp_redesigned_guard_ui import _GuardApp, _GuardServer, VIEW_READS, VIEW_RESOURCES, VIEW_STORAGE, go
 from test_ha_ui import CLUSTER, NODE_METRICS, SSE_TOKEN, VM, _App, _FakeServer, browser  # noqa: F401
 
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUNDLE = ROOT / 'web' / 'index.html'
 WIDTHS = [1366, 1280, 1024]
-CASES = [('corporate', 'alerts'), ('corporate', 'insights'), ('corporate', 'perf'), ('corporate', 'node_certs'),
-         ('corporate', 'node_repos'), ('corporate', 'node_network'), ('modern', 'harden'), ('modern', 'insights')]
+# 'corporate' opens Corporate Redesigned since 1.6; the alerts banner and the insights of classic Corporate went with it
+CASES = [('corporate', 'perf'), ('corporate', 'node_certs'), ('corporate', 'node_repos'), ('corporate', 'node_network'),
+         ('modern', 'harden'), ('modern', 'insights')]
 
 # a control is lost when its middle is out of the window and no box around it, itself inside the window, scrolls sideways
 LOST = '''() => {
@@ -98,6 +105,7 @@ def _node_view(browser, layout, view, width):  # noqa: F811
     return app
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 @pytest.mark.parametrize('width', [1100, 1024])
 def test_runtime_a_grid_of_classic_corporate_keeps_its_head_while_the_page_scrolls(browser, width):  # noqa: F811
     """A grid that is a scroll box of its own loses its sticky head, so only the pane of a node tab (below) is one:
@@ -129,6 +137,7 @@ def test_runtime_a_short_grid_of_classic_corporate_fills_its_space_below_1200(br
         app.close()
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 @pytest.mark.parametrize('width', [1100, 1024])
 def test_runtime_the_pane_of_a_node_tab_scrolls_the_grid_that_does_not_fit(browser, width):  # noqa: F811
     app = _node_view(browser, 'corporate', 'node_repos', width)
@@ -147,16 +156,14 @@ def test_runtime_the_pane_of_a_node_tab_scrolls_the_grid_that_does_not_fit(brows
         app.close()
 
 
-def test_runtime_the_pane_of_a_node_tab_is_no_scroll_box_in_the_redesign_and_above_1200(browser):  # noqa: F811
-    for layout, width in (('corporate-redesigned', 1024), ('corporate', 1400)):
-        app = _node_view(browser, layout, 'node_repos', width)
-        try:
-            panes = app.page.evaluate("[...document.querySelectorAll('.corp-node-pane')].map(p => getComputedStyle(p).overflowX)")
-            assert all(o == 'visible' for o in panes), (layout, width, panes)
-            if layout == 'corporate':
-                assert panes, 'the pane of a node tab is gone'
-        finally:
-            app.close()
+def test_runtime_the_pane_of_a_node_tab_is_no_scroll_box_in_the_redesign(browser):  # noqa: F811
+    # and none above 1200 px in classic Corporate, until 1.6 retired it
+    app = _node_view(browser, 'corporate-redesigned', 'node_repos', 1024)
+    try:
+        panes = app.page.evaluate("[...document.querySelectorAll('.corp-node-pane')].map(p => getComputedStyle(p).overflowX)")
+        assert all(o == 'visible' for o in panes), panes
+    finally:
+        app.close()
 
 
 def test_the_pane_is_the_scroll_box_and_no_grid_is_one():

@@ -19,7 +19,7 @@ from pegaprox.globals import cluster_managers
 from pegaprox.core.db import get_db
 from pegaprox.core import ha
 from pegaprox.utils.concurrent import run_per_node  # #601: SSH-aware bounded fan-out for per-node temp reads
-from pegaprox.background import metrics_store
+from pegaprox.background import metrics_store, metrics_gaps
 
 
 def _node_hottest_temp(mgr, node):
@@ -149,11 +149,12 @@ _WINDOW_ROW_CAP = 4000
 # nearly all of it the per-guest map, so a cached week held a few GB for figures the
 # reports never look at. Trimmed row by row, so the parse never holds them all either.
 def _cluster_totals_only(snap):
-    """Keep each cluster's name and totals, drop the guest, node and storage maps."""
+    """Keep each cluster's name and totals, drop the guest, node and storage maps. MK Dec
+    2026 - and the mark of a cluster filled from the RRD of Proxmox VE (metrics_gaps)."""
     clusters = snap.get('clusters')
     if isinstance(clusters, dict):
         # only keys that are there, so a reader's .get(key, default) still sees a gap as one
-        snap['clusters'] = {cid: {k: c[k] for k in ('name', 'totals') if k in c}
+        snap['clusters'] = {cid: {k: c[k] for k in ('name', 'totals', 'filled') if k in c}
                             for cid, c in clusters.items() if isinstance(c, dict)}
     return snap
 
@@ -217,8 +218,10 @@ def load_metrics_history(days=None, totals_only=False):
                 # to divide, so two times out of three the newest sample is
                 # dropped and a report's `current` is silently a stride older
                 # than the data it was read from.
-                where = ('WHERE timestamp >= ? AND '
-                         '((SELECT MAX(id) FROM metrics_history) - id) % ? = 0')
+                # MK Dec 2026 - the newest by its time, not its id: a snapshot filled in
+                # afterwards (metrics_gaps) has a higher id than the rows after it
+                where = ('WHERE timestamp >= ? AND ((SELECT id FROM metrics_history '
+                         'ORDER BY timestamp DESC LIMIT 1) - id) % ? = 0')
                 params = (cutoff, stride)
             else:
                 where = 'WHERE timestamp >= ?'
@@ -341,10 +344,11 @@ def load_metrics_range(start, end, pick, cluster_id=None, parts=None):
         return out
 
     # every n-th row, n from the count of the range (answered from the timestamp index),
-    # anchored on the newest row of the range so its right edge is always there
+    # anchored on the newest row of the range so its right edge is always there (by its
+    # time: a snapshot filled in afterwards, metrics_gaps, has a higher id than newer rows)
     in_range = 'FROM metrics_history WHERE timestamp >= ? AND timestamp <= ?'
     picked = (f'{in_range} '
-              f'AND ((SELECT MAX(id) {in_range}) - id) % '
+              f'AND ((SELECT id {in_range} ORDER BY timestamp DESC LIMIT 1) - id) % '
               f'MAX(1, ((SELECT COUNT(*) {in_range}) + ? - 1) / ?) = 0 '
               'ORDER BY timestamp ASC LIMIT ?')
     params = (lo, hi, lo, hi, lo, hi, _RANGE_ROWS, _RANGE_ROWS, _RANGE_ROWS * 2)
@@ -447,17 +451,24 @@ def history_series(rows, fields):
     """Rows of load_metrics_range, where pick kept one node or guest entry, in the shape
     of the RRD charts: {timestamps, metrics: {name: [...]}}. fields maps a chart name to
     the key in the entry. A snapshot without the entry, or without a number for a field,
-    is a gap (None), as in the RRD series."""
+    is a gap (None), as in the RRD series. MK Dec 2026 - filled: the timestamps of the
+    entries filled from the RRD of Proxmox VE after PegaProx could not poll (metrics_gaps),
+    left out where there are none, so such a series answers as it did before."""
     out = {'timestamps': [], 'metrics': {name: [] for name in fields}, 'source': 'history'}
+    filled = []
     for ts, entry in rows:
         try:
             out['timestamps'].append(int(datetime.fromisoformat(ts).timestamp()))
         except (TypeError, ValueError):
             continue
+        if isinstance(entry, dict) and entry.get('filled'):
+            filled.append(out['timestamps'][-1])
         for name, key in fields.items():
             v = entry.get(key) if isinstance(entry, dict) else None
             ok = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
             out['metrics'][name].append(v if ok else None)
+    if filled:
+        out['filled'] = filled
     return out
 
 
@@ -515,14 +526,19 @@ def save_metrics_snapshot(snapshot):
 
     MK Oct 2026 - the snapshot goes into its per-cluster parts (metrics_store.save), the
     row and its parts and the prune in one transaction, still off the hub.
+
+    MK Dec 2026 - True once it is stored, False when not: a snapshot that is not in the
+    history does not count as the one a cluster came back in (metrics_gaps).
     """
     try:
         from datetime import timedelta
         timestamp = snapshot.get('timestamp', datetime.now().isoformat())
         cutoff = (datetime.now() - timedelta(days=_retention_days())).isoformat()
         metrics_store.save(snapshot, timestamp, cutoff)
+        return True
     except Exception as e:
         logging.error(f"Error saving metrics snapshot: {e}")
+        return False
 
 
 def collect_metrics_snapshot():
@@ -766,7 +782,13 @@ def metrics_collector_loop():
             snapshot = collect_metrics_snapshot()
             
             # Save directly to SQLite
-            save_metrics_snapshot(snapshot)
+            saved = save_metrics_snapshot(snapshot)
+            # MK Dec 2026 - a cluster or node back after PegaProx could not poll it: what it
+            # missed of the last 35 minutes comes from the RRD of Proxmox VE, in the background.
+            # Only from a snapshot that was stored: one that was not leaves the clusters as
+            # missing as they were, and the next stored one finds them back
+            if saved:
+                metrics_gaps.after_snapshot(snapshot)
             
         except Exception as e:
             logging.error(f"Metrics collector error: {e}")

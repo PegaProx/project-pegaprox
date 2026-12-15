@@ -1,6 +1,6 @@
 """The layout choice at the first login offers Cloud next to Modern and Corporate Redesigned,
 and picking it sets the Cloud theme with it, as the card under My Profile does. Classic
-Corporate is no longer offered, only someone already on it still sees its card.
+Corporate is gone with 1.6: no card for it, also not for someone who was still on it.
 
 LW Oct 2026, Nov 2026
 """
@@ -56,23 +56,20 @@ def _cards(page):
                             box: [r.left, r.top, r.right]}; })""")
 
 
-@pytest.mark.parametrize('layout, offered', [
-    ('modern', ['Modern', 'Corporate Redesigned', 'Cloud']),
-    ('corporate', ['Modern', 'Corporate', 'Corporate Redesigned', 'Cloud']),
-])
-def test_runtime_corporate_redesigned_takes_the_place_of_classic_corporate(browser, layout, offered):  # noqa: F811
+@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+def test_runtime_corporate_redesigned_takes_the_place_of_classic_corporate(browser, layout):  # noqa: F811
     app, _ = _first_login(browser, layout=layout)
     try:
         page = app.page
         page.locator('[data-layout-pick="corporate-redesigned"]').wait_for(timeout=5000)
-        assert [c['name'] for c in _cards(page)] == offered
+        assert [c['name'] for c in _cards(page)] == ['Modern', 'Corporate Redesigned', 'Cloud']
         assert not app.errors, app.errors
     finally:
         app.ctx.close()
 
 
-# LW Nov 2026 - three cards, four for someone still on classic Corporate:
-# one row from 768 px, stacked on a phone
+# LW Nov 2026 - three cards, one row from 768 px, stacked on a phone; also for an account still
+# stored on classic Corporate, whose fourth card went with 1.6
 @pytest.mark.parametrize('layout', ['modern', 'corporate'])
 @pytest.mark.parametrize('width', [1280, 390])
 def test_runtime_the_cards_fit_without_scrolling_sideways(browser, width, layout):  # noqa: F811
@@ -83,7 +80,7 @@ def test_runtime_the_cards_fit_without_scrolling_sideways(browser, width, layout
         over = page.evaluate('() => document.documentElement.scrollWidth - window.innerWidth')
         assert over <= 0, over
         boxes = [c['box'] for c in _cards(page)]
-        assert len(boxes) == (4 if layout == 'corporate' else 3), boxes
+        assert len(boxes) == 3, boxes
         if width >= 768:
             assert len({round(t) for _, t, _ in boxes}) == 1, boxes   # one row
         else:

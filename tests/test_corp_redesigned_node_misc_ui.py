@@ -11,6 +11,10 @@ not read as "no subscription". Classic Corporate keeps its lists.
 The pure parts are checked through window.PegaProxNodeMisc. PEGAPROX_CR_BUNDLE=<file> serves another
 bundle (the counterproof against the build before this stage). Skips without Playwright. LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -20,6 +24,8 @@ import pytest
 
 from test_corp_redesigned_guard_ui import (DETERMINISTIC, FIXED, NODE_BASE_READS, NODE_SUB, TIMELINE_READS, _GuardApp,
                                            _GuardServer, _corp_cluster, _tl_event)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 LAYOUT = 'corporate-redesigned'
 _BUNDLE_FILE = os.environ.get('PEGAPROX_CR_BUNDLE')
@@ -407,6 +413,7 @@ def test_runtime_the_cluster_and_the_guest_draw_the_same_table(open_app):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_its_timeline_list(open_app):
     app = open_app(layout='corporate')
     page = app.page
@@ -469,7 +476,10 @@ def test_runtime_the_shell_bar_follows_the_session(open_app):
     page.locator('[data-cr-nsh="tab"][data-cr-nsh-state="login"]').wait_for(timeout=10000)
     assert page.locator('[data-cr-nsh-badge] .cr-badge').inner_text().strip() == 'Waiting for login'
     assert page.locator('[data-cr-nsh-at]').inner_text() == '10.0.0.11'
-    assert page.locator('[data-cr-nsh-port]').inner_text() == 'Shell port 82'
+    # the shell is a socket of the page's own address, port and all (no port+2 any more):
+    # the harness serves the page on plain http without a port
+    assert page.locator('[data-cr-nsh-port]').inner_text() == 'Shell port 80'
+    assert shell.sockets[0].url.startswith('ws://pegaprox.test/api/clusters/'), shell.sockets[0].url
     # the one terminal of the classic tab, clipped like it (#727), 500 px high
     term = page.locator('[data-cr-nsh-term]')
     assert term.evaluate('el => getComputedStyle(el).overflow') == 'clip' and round(term.bounding_box()['height']) == 500
@@ -531,6 +541,7 @@ def test_runtime_the_filled_window_keeps_the_session(open_app):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_the_bare_terminal(open_app):
     app = open_app(layout='corporate')
     page = app.page
@@ -628,6 +639,7 @@ def test_runtime_no_subscription_an_unknown_word_and_missing_fields(open_app):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_its_subscription_grid(open_app):
     app = open_app(layout='corporate')
     page = app.page

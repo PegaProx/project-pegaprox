@@ -22,6 +22,7 @@ import pegaprox.core.manager as manager_mod
 from pegaprox.core import ha
 from pegaprox.core.manager import PegaProxManager
 from test_ha_api import ha_env, _admin, _audit  # noqa: F401
+import gevent
 
 IPMI = {'type': 'ipmi', 'host': '10.8.0.2', 'user': 'ADMIN', 'password': 'bmc-pw'}
 
@@ -243,7 +244,7 @@ def _start_vm(m):
 
 @pytest.mark.parametrize('flag', ['two_node_mode', 'force_quorum_on_failure'])
 def test_quorum_is_forced_only_after_a_fence_that_was_read_back(monkeypatch, flag):
-    monkeypatch.setattr(manager_mod.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(manager_mod.time, 'sleep', lambda s: gevent.sleep(0))
     m = _mgr(**{flag: True})
 
     assert _start_vm(m) is True
@@ -255,7 +256,7 @@ def test_quorum_is_forced_only_after_a_fence_that_was_read_back(monkeypatch, fla
 
 
 def test_on_the_unsafe_switch_quorum_is_forced_as_before(monkeypatch):
-    monkeypatch.setattr(manager_mod.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(manager_mod.time, 'sleep', lambda s: gevent.sleep(0))
     m = _mgr(two_node_mode=True, unsafe_two_node_recovery=True)
 
     assert _start_vm(m) is True
@@ -263,7 +264,7 @@ def test_on_the_unsafe_switch_quorum_is_forced_as_before(monkeypatch):
 
 
 def test_a_cluster_that_forces_nothing_never_did(monkeypatch):
-    monkeypatch.setattr(manager_mod.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(manager_mod.time, 'sleep', lambda s: gevent.sleep(0))
     m = _mgr()
     m.__dict__['_ha_verified_fences'] = {'pve2': manager_mod.time.monotonic()}
 

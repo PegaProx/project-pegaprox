@@ -14,6 +14,8 @@ reads a query into a small tree and lets the caller say what a single term match
     name:"web 01"                    a value with a space in it
     id:100-199                       a VMID, or a range of them
     type:ct  cluster:lab  pool:dev   guest type (vm, ct, node), cluster, pool
+    lock:backup  lock:any            the config lock of a guest (backup, migrate, snapshot, ...)
+    ha:error  ha:managed             the Proxmox VE HA state of a guest, managed for any
 
 AND, OR and NOT are operators in capitals only; "and" is a word like any other. NOT
 binds before AND, AND before OR.
@@ -39,7 +41,7 @@ MAX_DEPTH = 8
 
 # the prefixes of the old search, in the order it tried them
 PLAIN_PREFIXES = ('tag', 'node', 'ip', 'status', 'mac', 'notes')
-FIELDS = PLAIN_PREFIXES + ('name', 'id', 'type', 'cluster', 'pool')
+FIELDS = PLAIN_PREFIXES + ('name', 'id', 'type', 'cluster', 'pool', 'lock', 'ha')
 _LONGEST_FIELD = max(len(f) for f in FIELDS)
 KEYWORDS = ('AND', 'OR', 'NOT')
 TYPES = {'vm': 'qemu', 'qemu': 'qemu', 'ct': 'lxc', 'lxc': 'lxc', 'container': 'lxc', 'node': 'node'}
@@ -48,7 +50,9 @@ TYPES = {'vm': 'qemu', 'qemu': 'qemu', 'ct': 'lxc', 'lxc': 'lxc', 'container': '
 NODE_SUBJECTS = (None, 'node', 'name', 'type', 'cluster')
 _INDEX_FIELDS = ('ip', 'mac', 'notes')
 # a hit on these only narrows the list; another hit says more about why a row is there
-_FILTER_FIELDS = ('type', 'status', 'cluster', 'pool')
+_FILTER_FIELDS = ('type', 'status', 'cluster', 'pool', 'lock', 'ha')
+# lock: and ha: with one of these take any lock or HA state; ha:managed says the same
+_ANY = ('any', '*')
 _ID = re.compile(r'([0-9]{1,9})(?:-([0-9]{1,9}))?')
 
 _MESSAGES = {
@@ -440,9 +444,10 @@ class _Parser:
 def guest_hit(term, g):
     """One term against one guest, (field, value, net) or None. g holds lower case
     name, vmid (str), node, ip (the one the row shows) with ip_raw as written, tags (list),
-    status, type (qemu/lxc), cluster_id, cluster (its name), pool, the guest index entry
-    and live_ips. With text set, free text looks there instead (the guest table's own).
-    Free text and the old prefixes match exactly as the search always did."""
+    status, type (qemu/lxc), cluster_id, cluster (its name), pool, lock and ha (PVE's lock
+    and hastate of the row, '' for none), the guest index entry and live_ips. With text set,
+    free text looks there instead (the guest table's own). Free text and the old prefixes
+    match exactly as the search always did."""
     field, value = term.field, term.value
     if field is None:
         if g.get('text') is not None:
@@ -481,6 +486,14 @@ def guest_hit(term, g):
         return ('cluster', None, None) if value in g['cluster'] or value == g['cluster_id'].lower() else None
     if field == 'pool':
         return ('pool', None, None) if g['pool'] and value in g['pool'] else None
+    if field in ('lock', 'ha'):
+        # a state word, matched from its start like status:; a guest without one has none
+        state = g.get(field) or ''
+        if not state:
+            return None
+        if value in _ANY or (field == 'ha' and value == 'managed') or state.startswith(value):
+            return field, None, None
+        return None
     return None
 
 

@@ -200,5 +200,5 @@ def test_the_rolling_update_waits_for_ha_to_let_go_before_the_next_node():
     body = ast.get_source_segment(src, fn)
     finishing = body[body.index("if todo('finishing'):"):body.index("if todo('ceph'):")]
     assert '_get_native_ha_maintenance_nodes' in finishing
-    assert finishing.index('mgr.exit_maintenance_mode(node_name)') < finishing.index('_get_native_ha_maintenance_nodes')
+    assert finishing.index('mgr.exit_maintenance_mode(node_name') < finishing.index('_get_native_ha_maintenance_nodes')
     assert 'idx < total - 1' in finishing, 'the last node has no next node to wait for'

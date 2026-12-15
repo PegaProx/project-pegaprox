@@ -441,6 +441,11 @@ def execute_scheduled_task(task):
     if cluster_id not in cluster_managers:
         logging.error(f"Scheduled task failed: Cluster {_sl(cluster_id)} not found")
         return 404, 'Cluster not found'
+    # MK Dec 2026 - a task that comes due while its cluster is paused is skipped, not kept
+    # for later: the pass that fired it has stamped its run already
+    if getattr(getattr(cluster_managers[cluster_id], 'config', None), 'paused', False) is True:
+        logging.info(f"Scheduled task {_sl(name)} skipped: cluster {_sl(cluster_id)} is paused")
+        return 409, 'The cluster is paused'
 
     refusal = task_refusal(cluster_id, action)
     if refusal:

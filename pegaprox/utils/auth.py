@@ -43,11 +43,15 @@ from pegaprox.utils.audit import get_client_ip
 
 
 def get_session_timeout():
-    """Get session timeout from server settings (late import to avoid circular dependency)"""
+    """Get session timeout from server settings.
+
+    MK Dec 2026 - the one row by its key. validate_session asks this on every authenticated
+    request, and load_server_settings read the whole table, parsed every row and merged about
+    200 defaults for it: 0.3-0.9 ms of hub per request. load_server_settings has the same
+    default for the key (SESSION_TIMEOUT) and answers its defaults when the read fails."""
     try:
-        from pegaprox.api.helpers import load_server_settings
-        settings = load_server_settings()
-        return settings.get('session_timeout', SESSION_TIMEOUT)
+        value = get_db().get_server_setting('session_timeout', SESSION_TIMEOUT)
+        return SESSION_TIMEOUT if value is None else value
     except Exception:
         return SESSION_TIMEOUT
 
@@ -703,46 +707,30 @@ def load_sessions():
     
     try:
         db = get_db()
-        active_sessions = db.get_all_sessions()
-        
+        loaded = db.get_all_sessions()
         # Clean up expired sessions
         timeout = get_session_timeout()
         now = time.time()
-        expired = [sid for sid, sess in active_sessions.items() 
+        expired = [sid for sid, sess in loaded.items()
                    if now - sess.get('last_activity', 0) > timeout]
         for sid in expired:
-            del active_sessions[sid]
-            db.delete_session(sid)
-        
-        logging.info(f"Loaded {len(active_sessions)} sessions from SQLite")
-        
+            del loaded[sid]
     except Exception as e:
-        logging.warning(f"Failed to load sessions from database: {e}")
-        # Try legacy fallback
-        _load_sessions_legacy()
-
-
-def _load_sessions_legacy():
-    """Legacy sessions loader - used as fallback"""
-    global active_sessions
-    fernet = get_fernet()
-    
-    if fernet and os.path.exists(SESSIONS_FILE_ENCRYPTED):
-        try:
-            with open(SESSIONS_FILE_ENCRYPTED, 'rb') as f:
-                encrypted = f.read()
-            decrypted = fernet.decrypt(encrypted)
-            active_sessions = json.loads(decrypted.decode('utf-8'))
-            logging.info(f"Loaded {len(active_sessions)} sessions from legacy encrypted file")
-        except Exception as e:
-            logging.debug(f"Could not load legacy encrypted sessions: {e}")
-    elif os.path.exists(SESSIONS_FILE):
-        try:
-            with open(SESSIONS_FILE, 'r') as f:
-                active_sessions = json.load(f)
-            logging.info(f"Loaded {len(active_sessions)} sessions from legacy JSON file")
-        except Exception as e:
-            logging.debug(f"Could not load legacy sessions file: {e}")
+        # MK Dec 2026 - no session then, and everyone signs in again. This used to read
+        # sessions.enc or sessions.json, which the move to SQLite left in place: the
+        # sessions of back then, a revoked one included, came back with no expiry pruned
+        logging.error(f"Failed to load sessions from database: {e} - starting without sessions")
+        return
+    active_sessions = loaded
+    logging.info(f"Loaded {len(active_sessions)} sessions from SQLite")
+    # MK Dec 2026 - the rows of the expired ones are cleanup only: they are out of memory
+    # above, and a failed delete leaves the loaded sessions working (it said none were)
+    try:
+        for sid in expired:
+            db.delete_session(sid)
+    except Exception as e:
+        logging.warning(f"Loaded {len(active_sessions)} sessions; removing the {len(expired)} expired "
+                        f"ones from the database failed: {e} - they are not used")
 
 def create_session(username: str, role: str, remember: bool = False) -> str:
     """Create a new session for a user
@@ -1385,6 +1373,13 @@ def revoke_user_api_tokens(username: str) -> int:
         return 0
 
 
+# MK Dec 2026 (#1133) - ids of the tokens whose "does not resolve" line was said.
+# A scraper keeps sending the same refused token every 15 s, and with metrics_public on
+# the scrape is still answered, so nobody stops it. Said once per token, and again only
+# after its role resolved in between. Only the line: the token is refused every time.
+_role_refusal_said = set()
+
+
 def validate_api_token(token: str) -> dict:
     """Validate an API token and return user info if valid
     
@@ -1427,10 +1422,13 @@ def validate_api_token(token: str) -> dict:
             from pegaprox.utils.rbac import token_role_tenant
             _owner = db.get_user(row_dict['username'])
             if _owner and token_role_tenant(_owner, _role) is None:
-                logging.warning(f"[APIToken] refused token id={row_dict['id']} of "
-                                f"{row_dict['username']!r}: its role does not resolve in "
-                                f"the owner's tenant")
+                if row_dict['id'] not in _role_refusal_said:
+                    _role_refusal_said.add(row_dict['id'])
+                    logging.warning(f"[APIToken] refused token id={row_dict['id']} of "
+                                    f"{row_dict['username']!r}: its role does not resolve in "
+                                    f"the owner's tenant")
                 return None
+            _role_refusal_said.discard(row_dict['id'])
 
         # Update last used timestamp
         cursor.execute('''
@@ -1737,3 +1735,40 @@ def cleanup_expired_sessions():
             active_sessions.pop(sid, None)
     if expired:
         logging.debug(f"Cleaned up {len(expired)} expired sessions")
+
+
+# the time an entry of login_attempts_by_ip counts over, by its key: the OIDC callback's limit
+# (oidc_cb_<address>) a minute, the password re-check's (verify_pw_<address>) five. A bare
+# address and the usernames keep the attempt window of the login.
+_ATTEMPT_KEY_WINDOWS = (('oidc_cb_', 60), ('verify_pw_', 300))
+
+
+def prune_login_attempts(attempt_window=LOGIN_ATTEMPT_WINDOW, now=None):
+    """Drop every login-attempt entry whose newest attempt is outside its window and whose
+    lockout is over; such an entry decides nothing any more. Returns how many went.
+
+    MK Dec 2026 - only a failed password login swept these. The OIDC callback (it needs no
+    login and counts before it looks whether OIDC is on) and the password re-check add one
+    key per source address, so on an instance where nobody mistypes a password a source that
+    rotates its address (an IPv6 /64) grew the dict until a restart, about 450 B a request.
+    The alert loop runs this every minute."""
+    now = time.time() if now is None else now
+    gone = 0
+    for store in (login_attempts_by_ip, login_attempts_by_user):
+        for key, entry in list(store.items()):
+            window = attempt_window
+            if store is login_attempts_by_ip and isinstance(key, str):
+                for prefix, own in _ATTEMPT_KEY_WINDOWS:
+                    if key.startswith(prefix):
+                        window = own
+                        break
+            try:
+                if entry.get('locked_until', 0) >= now:
+                    continue
+                if max(entry.get('attempts') or [0]) >= now - window:
+                    continue
+            except (AttributeError, TypeError, ValueError):
+                continue    # not an entry of ours, leave it
+            store.pop(key, None)
+            gone += 1
+    return gone

@@ -14,6 +14,10 @@ Corporate keeps its tables.
 The pure parts are checked through window.PegaProxNodeSum. PEGAPROX_CR_BUNDLE=<file> serves another
 bundle (the counterproof against the build before this stage). Skips without Playwright. LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import datetime
 import json
@@ -26,6 +30,8 @@ import pytest
 from test_corp_redesigned_guard_ui import (DETERMINISTIC, FIXED, GUESTS_PVE1, HW_CONSENT, METRICS, NODE_HW, NODE_IP,
                                            NODE_SENSORS, NODE_SUMMARY, NODE_TASK_LIST, NODE_TEMPS, RF_CONSENT,
                                            _GuardApp, _GuardServer, _corp_cluster)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 LAYOUT = 'corporate-redesigned'
 _BUNDLE_FILE = os.environ.get('PEGAPROX_CR_BUNDLE')
@@ -161,7 +167,9 @@ def _no_errors(app):
 
 
 def _open_node(page):
-    _corp_cluster(page)
+    # the node, not web01 as _corp_cluster waits for: with a long guest list the tree draws only the rows
+    # in view, and web01 sorts after those of the test with 245 guests
+    page.locator('.corp-tree-item', has_text='Testi').first.click()
     page.locator('.corp-tree-child', has_text='pve1').first.click()
 
 
@@ -706,6 +714,7 @@ def test_runtime_guests_empty(open_app):
 
 # --- classic and layout -----------------------------------------------------------------------
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_is_unchanged(open_app):
     app = open_app(layout='corporate')
     page = app.page

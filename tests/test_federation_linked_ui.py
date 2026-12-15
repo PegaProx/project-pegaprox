@@ -13,11 +13,17 @@ The sidebar asks for the linked sites only while the session check says the fede
 runs (#1372): off, the route answers 404, and every look left a failed request in the
 browser's console. The session check is what is read again then.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 
 import pytest
 
 from test_ha_ui import BASE, CLUSTER, VM, _App, _FakeServer, browser  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 IID = 'b' * 32
 RID = f'pve-b~{IID}'
@@ -137,6 +143,7 @@ def test_runtime_a_remote_cluster_opens_from_the_keyboard(open_app):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_shows_no_section(open_app):
     app = _open(open_app, 'corporate')
     page = app.page
@@ -283,9 +290,11 @@ def test_a_remote_console_goes_through_this_instance():
     assert '/api/federation/console?' in modals
     # the stable VNC mode keeps a handle at this instance's console server: never for a remote id
     assert "!String(clusterId).includes('~')" in modals
-    # and no hint to accept the certificate of a console port the tunnel does not use
-    assert "!reverseProxyEnabled && !fedRemote && (" in modals
-    assert modals.count('!fedRemote') == 2
+    # a console of this site's own clusters goes to the page's own address as well: no
+    # console port of its own, so no certificate of one to accept, remote or not
+    assert modals.count('//${window.location.host}/api/clusters/${clusterId}/') == 3
+    for gone in ('mainPort + 1', 'mainPort + 2', "t('acceptCert')", "t('certInstructions')"):
+        assert gone not in modals, gone
 
 
 def test_the_dialogs_and_the_pop_out_know_remote_clusters():
@@ -421,8 +430,12 @@ def test_the_cluster_view_asks_the_site_that_leads_it():
     # a menu entry of another site's cluster, node, pool or guest asks that site's permissions
     menu = dash[dash.index('const buildContextMenuItems = (type, target) => {'):]
     menu = menu[:menu.index('return out;')]
-    assert 'const kept = site ? raw.filter(siteAllows) : raw.filter(menuAllows);' in menu
-    assert 'const sub = site ? item.submenu.filter(siteAllows) : item.submenu.filter(menuAllows);' in menu
+    # (a guest asks its own guest permissions, of this site or through the relay of that site; the
+    # rest of another site that site's list, the rest of this site the account's list)
+    assert "const allows = type === 'vm' ? guestAllows(target, site ? siteAllows : menuAllows)" in menu
+    assert ': site ? siteAllows : menuAllows;' in menu
+    assert 'const kept = raw.filter(allows);' in menu
+    assert 'const sub = item.submenu.filter(allows);' in menu
 
 
 def test_a_migration_to_another_site_goes_through_the_federation():

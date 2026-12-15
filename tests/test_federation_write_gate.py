@@ -30,6 +30,7 @@ import pytest
 
 from pegaprox.core import federation
 from pegaprox.core import federation_lease as fl
+import gevent
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 START = 'https://10.0.0.8:8006/api2/json/nodes/n1/qemu/100/status/start'
@@ -337,7 +338,7 @@ def test_a_refused_deep_scan_closes_its_client(api, seed, led, monkeypatch):
 
 def test_the_ha_monitor_does_not_fence_without_a_lease(led, monkeypatch):
     from pegaprox.core import manager as mgr_mod
-    monkeypatch.setattr(mgr_mod.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mgr_mod.time, 'sleep', lambda s: gevent.sleep(0))
 
     def run_once():
         fake = MagicMock()
@@ -463,6 +464,8 @@ _FED_BODY_CLUSTER_WRITES = {
     ('POST', '/api/site-recovery/plans/<plan_id>/test'),
     ('POST', '/api/site-recovery/plans/<plan_id>/test/cleanup'),
     ('POST', '/api/site-recovery/plans/<plan_id>/failback'),
+    # deletes or detaches the copies a failover left at the source (#806)
+    ('POST', '/api/site-recovery/plans/<plan_id>/discard'),
     ('POST', '/api/multi-sdn/vnets/<vid>/apply'),
     ('POST', '/api/qnetd/hosts/<host_id>/bulk-setup'),
     ('POST', '/api/cross-cluster-migrate'),
@@ -1130,7 +1133,7 @@ def test_a_recovery_that_waited_past_the_lease_does_nothing(led, monkeypatch):
     import threading
     from pegaprox.core import ha
     from pegaprox.core import manager as mgr_mod
-    monkeypatch.setattr(mgr_mod.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mgr_mod.time, 'sleep', lambda s: gevent.sleep(0))
     monkeypatch.setattr(ha, 'is_active', lambda: True)
     monkeypatch.setattr(ha, 'recovery_begin', lambda *a, **k: 'run')
     monkeypatch.setattr(ha, 'recovery_end', lambda *a, **k: [])
@@ -1178,7 +1181,7 @@ def recovery(led, monkeypatch):
     from pegaprox.core import ha, ha_transport
     from pegaprox.core import manager as mgr_mod
     M = mgr_mod.PegaProxManager
-    monkeypatch.setattr(mgr_mod.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mgr_mod.time, 'sleep', lambda s: gevent.sleep(0))
     monkeypatch.setattr(ha, 'is_active', lambda: True)
     monkeypatch.setattr(ha, 'confirm_step', lambda *a, **k: True)
     for name in ('recovery_step', 'recovery_clear'):

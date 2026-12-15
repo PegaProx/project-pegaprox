@@ -224,6 +224,12 @@ def xhm_start():
 
     if direction in ('xcpng_to_pve', 'esxi_to_pve') and not data.get('target_node'):
         return jsonify({'error': 'target_node is required for migration to Proxmox'}), 400
+    # MK Dec 2026 - the copy lands on the target storage: not onto an OCFS2 datastore at its fill limit
+    if direction in ('xcpng_to_pve', 'esxi_to_pve'):
+        from pegaprox.core import ocfs2_fill
+        _fill = ocfs2_fill.refusal(tgt_mgr, data['target_cluster'], [data['target_storage']], 'import')
+        if _fill:
+            return jsonify({'error': _fill, 'code': ocfs2_fill.LOCK_CODE}), 409
     # MK Nov 2026 - a node of the Proxmox VE side goes into the API paths the task calls there
     # (the new guest and its config on the target, the config reads on the source). An XCP-ng
     # host keeps its free name, it is never part of a path

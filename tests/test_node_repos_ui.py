@@ -6,10 +6,18 @@ enabled: true. Drives the built bundle in headless Chromium against the fake ser
 tests/test_ha_ui.py.
 LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
+
+import pytest
 
 from test_ha_ui import CLUSTER, NODE_METRICS, NODE_PATH, NODE_READS, VM, _App, _FakeServer, browser  # noqa: F401
 from test_node_lvm_ui import _corp_sub, _run
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 REPOS = {'success': True, 'node': 'pve1', 'repositories': [
     {'id': 'pve-no-subscription', 'name': 'No-Subscription', 'file': '/etc/apt/sources.list.d/proxmox.sources',
@@ -32,6 +40,7 @@ def _server(layout):
                        metrics=NODE_METRICS, extra=extra)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_corporate_repositories_show_their_state_and_toggle_the_right_way(browser):
     def steps(page, server):
         _corp_sub(page, 'Repositories')

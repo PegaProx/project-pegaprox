@@ -133,6 +133,13 @@ def _run_slot(slot, policy):
         if _fed.enabled():
             managers = {cid: m for cid, m in cluster_managers.items() if _fed.worker_takes_writes_for(cid)}
             held = sorted(set(cluster_managers) - set(managers))
+        # MK Dec 2026 - a paused cluster is left out the same way, for the same reason: its
+        # guests would win the pick every week and be skipped every week
+        paused = sorted(cid for cid, m in list(managers.items())
+                        if getattr(getattr(m, 'config', None), 'paused', False) is True)
+        if paused:
+            managers = {cid: m for cid, m in managers.items() if cid not in paused}
+            logging.info(f"[RESTORE-TESTS] left out, paused: {', '.join(paused)}")
         picks = recovery.pick(policy, managers, busy=backup_verify.running_guests(), skipped=skipped)
         report['picked'] = [{k: p[k] for k in ('cluster_id', 'vmid', 'name', 'type', 'node', 'volid', 'backup_ts',
                                                'size')}
@@ -145,6 +152,9 @@ def _run_slot(slot, policy):
             if held:
                 report['reason'] += (f"; left out, as this instance holds no live federation lease on "
                                      f"them: {', '.join(held[:10])}" + (' ...' if len(held) > 10 else ''))
+            if paused:
+                report['reason'] += (f"; left out, as they are paused: {', '.join(paused[:10])}"
+                                     + (' ...' if len(paused) > 10 else ''))
         _write(report)
         for p in picks:
             cid, vmid = p['cluster_id'], p['vmid']

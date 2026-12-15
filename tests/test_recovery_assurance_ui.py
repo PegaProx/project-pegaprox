@@ -5,6 +5,10 @@ tests/test_ha_ui.py (skipped where Playwright is missing). The routes are tested
 tests/test_recovery_assurance.py.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 
@@ -104,7 +108,7 @@ def test_the_bundle_has_the_panel_and_the_cloud_tiles():
 
 # --- runtime -------------------------------------------------------------------------------
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_coverage_gaps_export_and_confirmation(open_app, layout):
     app = open_app(extra=_assurance_reads(), layout=layout)
     page = _open_tab(app, layout)

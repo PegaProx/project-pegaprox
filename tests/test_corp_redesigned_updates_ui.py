@@ -939,6 +939,20 @@ def test_runtime_cancel_asks_and_a_refusal_is_inline(open_app):
     assert app.errors == []
 
 
+def test_runtime_a_node_its_ocfs2_rejoin_takes_out_is_named_with_the_job(open_app):
+    # MK Dec 2026 - pending: the rejoin job takes the node out, nobody has to do it on its node page
+    report = [{'kind': 'maintenance', 'node': 'pve2', 'pending': True, 'job': '0123456789abcdef'},
+              {'kind': 'maintenance', 'node': 'pve3'}]
+    app = open_app(run=_run(status='cancelled', completed_at='2026-10-30 08:50:00', cancel_report=report))
+    page = _tab(app)
+    _need(page, '[data-cr-upd-cancel-report]', 'what a cancel could not undo is listed')
+    lines = page.locator('[data-cr-upd-cancel-report] [data-kind="maintenance"]').all_inner_texts()
+    assert lines == ['pve2 is still in maintenance and leaves it through the OCFS2 rejoin job 0123456789abcdef '
+                     'once its datastores are mounted again',
+                     'pve3 is still in maintenance - take it out on its node page'], lines
+    assert app.errors == []
+
+
 def test_runtime_continue_on_a_rebooting_run_needs_node_reboot(open_app):
     app = open_app(admin=False, permissions=['node.view', 'cluster.view', 'node.update'],
                    run=_run(status='paused', paused_reason='reboot_timeout', include_reboot=True,
@@ -1125,18 +1139,11 @@ def test_runtime_the_pending_updates_panel_opens_the_updates_tab(open_app):
     assert app.errors == []
 
 
-def test_runtime_classic_corporate_keeps_its_section(open_app):
-    app = open_app(layout='corporate', storage={'updateCheck_c1': json.dumps({'time': '2026-10-30T08:00:00.000Z',
-                                                                                'summary': _check_answer()['summary'],
-                                                                                'nodes': _check_answer()['nodes']})})
-    page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('button', has_text=re.compile(r'^\s*Automation\s*$')).first.click()
-    page.wait_for_timeout(400)
-    assert page.locator('.corp-tab-strip button', has_text=re.compile(r'^\s*Updates\s*$')).count() == 0
-    page.locator('button', has_text=re.compile(r'^\s*Settings\s*$')).last.click()
-    _need(page, '[data-update-manager] h3', 'classic Settings has its Update Manager')
-    assert page.locator('[data-cr-upd-link]').count() == 0
+def test_runtime_an_account_on_classic_corporate_gets_this_tab(open_app):
+    # classic Corporate kept the Update Manager in Settings until 1.6 retired it;
+    # an account still stored on it opens the redesign, with this tab
+    app = open_app(layout='corporate')
+    _tab(app)
     assert app.errors == []
 
 

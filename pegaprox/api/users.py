@@ -12,7 +12,7 @@ from flask import Blueprint, jsonify, request
 from pegaprox.constants import *
 from pegaprox.globals import *
 from pegaprox.models.permissions import *
-from pegaprox.core.db import get_db
+from pegaprox.core.db import get_db, current_ui_layout
 from pegaprox.utils.sanitization import sanitize_username, sanitize_log_message as _sl
 
 from pegaprox.utils.auth import (
@@ -341,6 +341,11 @@ def update_user_preferences():
     user = users_db[username]
     
     logging.info(f"update_user_preferences: user before update: ui_layout={user.get('ui_layout')}")
+
+    # MK Dec 2026 - classic Corporate is gone with 1.6. A request for it (an older page, an
+    # API script) gets the redesign, also where a lock pins that
+    if 'ui_layout' in data:
+        data['ui_layout'] = current_ui_layout(data['ui_layout'])
     
     # MK Oct 2026 (#1189, #1167) - a layout or language the admin pinned for everyone. The
     # whole request is refused before anything is saved; sending the pinned value is fine.
@@ -383,8 +388,8 @@ def update_user_preferences():
     if 'ui_layout' in data:
         layout = data['ui_layout']
         # MK Oct 2026 - corporate-redesigned is a skin over Corporate. A lock may name it
-        # (UI_LAYOUT_LOCKS); a corporate lock pins its users to the classic one
-        if layout in ['modern', 'classic', 'corporate', 'corporate-redesigned', 'cloud']:
+        # (UI_LAYOUT_LOCKS). 'corporate' was turned into it above
+        if layout in ['modern', 'classic', 'corporate-redesigned', 'cloud']:
             user['ui_layout'] = layout
             logging.info(f"update_user_preferences: Setting ui_layout to '{_sl(layout)}' for user '{_sl(username)}'")
         else:
@@ -2411,6 +2416,7 @@ POOL_PERMISSIONS = [
     'pool.view',        # View pool and members
     'vm.start',         # Start VMs in pool
     'vm.stop',          # Stop VMs in pool
+    'vm.restart',       # Reboot or reset VMs in pool
     'vm.console',       # Access VM console
     'vm.config',        # Modify VM config
     'vm.snapshot',      # Create/delete snapshots
@@ -2447,7 +2453,11 @@ def _pool_visibility(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/pools', methods=['GET'])
 @require_auth(perms=['cluster.view'])
 def get_cluster_pools(cluster_id):
-    """Get all resource pools from Proxmox"""
+    """Get all resource pools from Proxmox
+
+    Each pool with its members. ?members=0: poolid and comment only, without the request per
+    pool the members take (the pool picker of the create dialog). A pool- or ACL-scoped caller
+    sees the pools they hold a grant on either way."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
 
@@ -2461,8 +2471,14 @@ def get_cluster_pools(cluster_id):
     if _confined:
         pools = [p for p in pools if p.get('poolid') in _granted]
 
+    # MK Dec 2026 - a picker needs the names; one PVE request per pool for the members was
+    # 200 of them on a cluster with 200 pools, each time the create dialog opened
+    names_only = request.args.get('members') == '0'
+    if names_only:
+        pools = [{'poolid': p.get('poolid'), 'comment': p.get('comment') or ''}
+                 for p in pools if isinstance(p, dict)]
     # Add pool member details
-    for pool in pools:
+    for pool in ([] if names_only else pools):
         try:
             details = mgr.get_pool_members(pool['poolid'])
             members = details.get('members', [])

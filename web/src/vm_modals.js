@@ -148,6 +148,24 @@
             );
         }
 
+        // LW Dec 2026 - fast clone: a stopped VM whose disks sit on one OCFS2 datastore is cloned
+        // by reflink in seconds (POST .../clone with method reflink, a job). The dialog asks
+        // GET .../ocfs2/fast-clone once when it opens; the server checks everything again at the start
+        const FAST_CLONE_POLL_MS = 2000;
+        const FAST_CLONE_FOLLOW_MS = 600000;
+
+        // what the dialog makes of that answer: offer it (on the storage it names), or the first
+        // reason it cannot be done here. A guest that is not on OCFS2 at all gets no line
+        function fastCloneOffer(answer) {
+            if (!answer || typeof answer !== 'object') return { offer: false, storage: '', why: '' };
+            if (answer.eligible === true && typeof answer.storage === 'string' && answer.storage) {
+                return { offer: true, storage: answer.storage, why: '' };
+            }
+            if (typeof answer.datastore !== 'string' || !answer.datastore) return { offer: false, storage: '', why: '' };
+            const first = (Array.isArray(answer.refusals) ? answer.refusals : []).find(r => r && typeof r === 'object');
+            return { offer: false, storage: '', why: first ? String(first.message || first.code || '').trim() : '' };
+        }
+
         // Clone VM Modal
         // LW: Supports both linked clones and full clones
         // Full clone takes longer but is independent from source
@@ -193,6 +211,41 @@
             }, []);  // intentionally empty deps — snapshot once on mount
 
             const isQemu = vm.type === 'qemu';
+
+            // asked once, for a VM of a cluster of this site: a request relayed to another site is
+            // refused a fast clone anyway. Nothing comes of a refused or failed check
+            const askFast = isQemu && !!clusterId && !String(clusterId).includes('~');
+            const [fastAnswer, setFastAnswer] = useState(askFast ? 'checking' : null);
+            const [useFast, setUseFast] = useState(false);
+            const [fastRefused, setFastRefused] = useState(null);
+            // LW Dec 2026 - a storage picked while the check was out is the user's: the fast clone is
+            // not ticked over it when the answer comes
+            const storagePicked = useRef(false);
+            useEffect(() => {
+                if (!askFast) return;
+                let gone = false;
+                (async () => {
+                    const r = await authFetch(`${API_URL}/clusters/${clusterId}/ocfs2/fast-clone?node=${encodeURIComponent(vm.node)}&vmid=${encodeURIComponent(vm.vmid)}`);
+                    const d = r?.ok ? await r.json().catch(() => null) : null;
+                    if (gone) return;
+                    setFastAnswer(d);
+                    // ticked from the start where it can be done, as the source storage
+                    if (fastCloneOffer(d).offer && !storagePicked.current) {
+                        setUseFast(true);
+                        setCloneConfig(prev => ({ ...prev, target_storage: '' }));
+                    }
+                })();
+                return () => { gone = true; };
+                // eslint-disable-next-line react-hooks/exhaustive-deps
+            }, []);
+            const fastView = fastCloneOffer(fastAnswer === 'checking' ? null : fastAnswer);
+            const fastOn = fastView.offer && useFast && cloneConfig.full;
+            // another storage than the one the disks are on is a copy, so picking it unticks the fast clone
+            const pickStorage = (name) => {
+                storagePicked.current = true;
+                if (name && name !== fastView.storage) setUseFast(false);
+                setCloneConfig(prev => ({ ...prev, target_storage: name }));
+            };
 
             // LW Nov 2026 (#1218) - the cluster's datastores are refused to an account confined to some
             // guests, so `storages` comes empty: the picker then lists the target node's own storages
@@ -270,15 +323,18 @@
                 })();
             }, [clusterId]);
 
-            const handleClone = async () => {
+            const handleClone = async (method) => {
                 if (!cloneConfig.newid) return;
                 setLoading(true);
-                const ok = await onClone(vm, cloneConfig);
+                setFastRefused(null);
+                const ok = await onClone(vm, method ? { ...cloneConfig, method } : cloneConfig);
                 setLoading(false);
                 // #702 — close on success. Covers the table view too (its modal is ResourceTable's
                 // own state, which the parent's onClone can't reach); onClose maps to the right
                 // setter in both card and table callers.
-                if (ok) onClose();
+                if (ok === true) onClose();
+                // a fast clone turned down stays here with the reason and the plain clone next to it
+                else if (ok && ok.refused) { setFastRefused(ok.refused); setUseFast(false); }
             };
 
             return(
@@ -386,7 +442,7 @@
                                     <label className="block text-xs text-gray-400 mb-1">{t('targetStorage')}</label>
                                     <select
                                         value={cloneConfig.target_storage}
-                                        onChange={(e) => setCloneConfig({...cloneConfig, target_storage: e.target.value})}
+                                        onChange={(e) => pickStorage(e.target.value)}
                                         className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
                                     >
                                         <option value="">{t('sourceStorageDefault') || 'Source storage (default)'}</option>
@@ -399,6 +455,33 @@
                                             );
                                         })}
                                     </select>
+                                </div>
+                            )}
+
+                            {/* fast clone on an OCFS2 datastore: a full clone only, the disks stay where they are */}
+                            {cloneConfig.full && fastAnswer === 'checking' && (
+                                <p className="text-xs text-gray-500" data-fast-clone="checking">{t('fastCloneChecking')}</p>
+                            )}
+                            {cloneConfig.full && fastView.offer && (
+                                <label className="flex items-start gap-3 p-3 rounded-lg border border-proxmox-border cursor-pointer" data-fast-clone="offer">
+                                    <input type="checkbox" checked={useFast} className="mt-0.5"
+                                        onChange={e => { setUseFast(e.target.checked); if (e.target.checked) setCloneConfig(prev => ({ ...prev, target_storage: '' })); }} />
+                                    <span>
+                                        <span className="flex items-center gap-1.5 text-sm text-white"><Icons.Zap /> {t('fastCloneLabel')}</span>
+                                        <span className="block text-xs text-gray-500 mt-1">{t('fastCloneHint')}</span>
+                                    </span>
+                                </label>
+                            )}
+                            {cloneConfig.full && !fastView.offer && fastView.why && (
+                                <p className="text-xs text-gray-500" data-fast-clone="not-here">{t('fastCloneNotHere').replace('{why}', fastView.why)}</p>
+                            )}
+                            {fastRefused && (
+                                <div className="flex items-start justify-between gap-3 p-3 rounded-lg border border-yellow-500/30 bg-yellow-500/10" role="alert" data-fast-clone="refused" data-code={fastRefused.code}>
+                                    <span className="text-xs text-yellow-300">{t('fastCloneFailed').replace('{why}', fastRefused.error)}</span>
+                                    <button type="button" onClick={() => handleClone('copy')} disabled={loading || !cloneConfig.newid}
+                                        className="shrink-0 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg text-white text-xs" data-fast-clone="normally">
+                                        {t('fastCloneCloneNormally')}
+                                    </button>
                                 </div>
                             )}
 
@@ -469,12 +552,12 @@
                                 {t('cancel')}
                             </button>
                             <button
-                                onClick={handleClone}
+                                onClick={() => handleClone(fastOn ? 'reflink' : undefined)}
                                 disabled={loading || !cloneConfig.newid}
                                 className="flex items-center gap-2 px-4 py-2 bg-blue-600 rounded-lg text-white hover:bg-blue-700 disabled:opacity-50"
                             >
                                 {loading && <Icons.RotateCw />}
-                                <Icons.Copy />
+                                {fastOn ? <Icons.Zap /> : <Icons.Copy />}
                                 {t('startClone')}
                             </button>
                         </div>
@@ -860,11 +943,14 @@
 
         // VM Detail Panel Component (inline, not modal)
         // LW: this shows when you click a VM in detail view mode
-        function VmDetailPanel({ vm, clusterId, clusterType = 'proxmox', onAction, onOpenConsole, onOpenSpice, onOpenLxcShell, onOpenConfig, onMigrate, onClone, onForceStop, onDelete, onCrossClusterMigrate, showCrossCluster, actionLoading, onShowMetrics, addToast }) {
+        function VmDetailPanel({ vm, clusterId, clusterType = 'proxmox', nodeUiSuffix = '', onAction, onOpenConsole, onOpenSpice, onOpenLxcShell, onOpenConfig, onMigrate, onClone, onForceStop, onDelete, onCrossClusterMigrate, showCrossCluster, actionLoading, onShowMetrics, addToast }) {
             const { t } = useTranslation();
             const { getAuthHeaders, haReadOnly, haConsolesElsewhere } = useAuth();
             const acts = !haReadOnly;  // #625: a standby shows this VM, the active acts on it
             const consoles = !haConsolesElsewhere;  // a standby opens the console on the active, unless it serves users
+            // LW Dec 2026 (#806) - the copy a failover left here is not started from PegaProx
+            const srRole = useSrRole(clusterId, vm.vmid);
+            const srBlocked = srStartBlocked(srRole, t);
             
             // some quick helpers
             const isQemu = vm.type === 'qemu';
@@ -923,8 +1009,11 @@
                 vm.ipAddress,
                 vm.node
             ].find(value => typeof value === 'string' && value.trim());
-            const proxmoxUrl = proxmoxHost
-                ? `https://${proxmoxHost.trim()}:8006/#v1:0:=${encodeURIComponent(`${vm.type}/${vm.vmid}`)}:4:::::::`
+            // #1381 - with a node suffix on the cluster the link goes to <node>.<suffix>, as in the table
+            const proxmoxSuffix = (nodeUiSuffix || '').trim().replace(/^\.+/, '');
+            const proxmoxLinkHost = proxmoxSuffix && vm.node ? `${vm.node}.${proxmoxSuffix}` : (proxmoxHost || '').trim();
+            const proxmoxUrl = proxmoxLinkHost
+                ? `https://${proxmoxLinkHost}:8006/#v1:0:=${encodeURIComponent(`${vm.type}/${vm.vmid}`)}:4:::::::`
                 : null;
 
             const handleAction = async (action) => {
@@ -1102,6 +1191,7 @@
 
             return (
                 <div className="bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden" data-vm-detail-panel={`${clusterId}:${vm.vmid}`}>
+                    <SrGuestBanner vm={vm} role={srRole} t={t} />
                     {/* Header */}
                     <div className="p-6 border-b border-proxmox-border bg-gradient-to-r from-proxmox-dark to-proxmox-card">
                         <div className="flex items-center justify-between">
@@ -1416,7 +1506,8 @@
                             {!acts ? null : vm.status === 'stopped' ? (
                                 <button
                                     onClick={() => handleAction('start')}
-                                    disabled={actionLoading?.[`${vm.vmid}-start`]}
+                                    disabled={actionLoading?.[`${vm.vmid}-start`] || !!srBlocked}
+                                    title={srBlocked || undefined} data-sr-start-blocked={srBlocked ? '' : undefined}
                                     className="flex items-center justify-center gap-2 p-3 bg-green-500/10 hover:bg-green-500/20 border border-green-500/30 rounded-lg text-green-400 transition-all disabled:opacity-50"
                                 >
                                     {actionLoading?.[`${vm.vmid}-start`] ? <Icons.RotateCw /> : <Icons.PlayCircle />}
@@ -1635,7 +1726,7 @@
         }
 
         // LW: Feb 2026 - Corporate VM Detail View (experimental)
-        function CorporateVmDetailView({ vm, clusterId, clusterType = 'proxmox', clusterName, onAction, onOpenConsole, onOpenSpice, onOpenConfig, onBack, onMigrate, onClone, onForceStop, onDelete, onCrossClusterMigrate, showCrossCluster, actionLoading, onShowMetrics, addToast, backupStatus, backupFor, crNav, crOpen, crKind }) {
+        function CorporateVmDetailView({ vm, clusterId, clusterType = 'proxmox', clusterName, onAction, onOpenConsole, onOpenSpice, onOpenConfig, onBack, onMigrate, onClone, onForceStop, onDelete, onCrossClusterMigrate, showCrossCluster, actionLoading, onShowMetrics, addToast, backupStatus, backupFor, crNav, crOpen, crKind, crNodeVersion }) {
             const { t } = useTranslation();
             const { getAuthHeaders, haReadOnly, haStandby, haConsolesElsewhere } = useAuth();
             const { isCorpRedesigned } = useLayout();
@@ -1646,6 +1737,9 @@
             // the node) on every one
             const acts = !haReadOnly;
             const consoles = !haConsolesElsewhere;
+            // LW Dec 2026 (#806) - which copy of a failed-over guest this is; a held copy starts from nowhere here
+            const srRole = useSrRole(clusterId, vm.vmid);
+            const srBlocked = srStartBlocked(srRole, t);
             const [activeDetailTab, setActiveDetailTab] = useState('summary');
             // LW Oct 2026 - Monitor is a tab of Corporate Redesigned only; switched back to classic, show the summary
             useEffect(() => {
@@ -1788,7 +1882,14 @@
                         method: 'POST', headers: {'Content-Type': 'application/json'},
                         body: JSON.stringify({ snapname: snapName, description: snapDesc, vmstate: snapRam ? 1 : 0 })
                     });
-                    if (r?.ok) { addToast?.(t('snapshotCreated') || 'Snapshot created'); setShowCreateSnap(false); setSnapName(''); setSnapDesc(''); setSnapRam(false); fetchSnapshots(); }
+                    if (r?.ok) {
+                        // LW Dec 2026 - a snapshot inside a qcow2 on OCFS2 comes back with a warning: its images grow again
+                        const body = await r.json().catch(() => null);
+                        addToast?.(t('snapshotCreated') || 'Snapshot created');
+                        const warn = snapshotWarningText(body, t);
+                        if (warn) addToast?.(warn, { type: 'warning', sticky: true });
+                        setShowCreateSnap(false); setSnapName(''); setSnapDesc(''); setSnapRam(false); fetchSnapshots();
+                    }
                     else addToast?.(await PegaProxApiErrors.message(r, t('snapshotFailed')), 'error');
                 } catch { addToast?.(t('snapshotFailed'), 'error'); }
             };
@@ -2151,7 +2252,8 @@
             const vmToolbar = (
                 <>
                     {acts && !isRunning && (
-                        <button onClick={() => handleAction('start')} disabled={actionLoading?.[`${vm.vmid}-start`]}>
+                        <button onClick={() => handleAction('start')} disabled={actionLoading?.[`${vm.vmid}-start`] || !!srBlocked}
+                            title={srBlocked || undefined} data-sr-start-blocked={srBlocked ? '' : undefined}>
                             {actionLoading?.[`${vm.vmid}-start`] ? <Icons.RotateCw className="w-3 h-3 animate-spin" /> : <Icons.PlayCircle className="w-3 h-3" style={{color: '#60b515'}} />} {t('start')}
                         </button>
                     )}
@@ -2210,7 +2312,9 @@
                                 )}
                                 {isRunning && (
                                     <button onClick={() => { onForceStop(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: '#f54f47'}}>
-                                        <Icons.XCircle className="w-3.5 h-3.5" /> {t('forceStop')}
+                                        <Icons.XCircle className="w-3.5 h-3.5" /> {isCorpRedesigned
+                                            ? <CrVmStopLabel vm={vm} clusterId={clusterId} ha={haEnabled} pveversion={crNodeVersion} />
+                                            : t('forceStop')}
                                     </button>
                                 )}
                                 </>)}
@@ -2311,6 +2415,8 @@
                     </div>
                     )}
 
+                    {!isCorpRedesigned && <SrGuestBanner vm={vm} role={srRole} t={t} />}
+
                     {/* Tab Strip - Clarity style */}
                     {isCorpRedesigned ? (
                         <CrTabs id="guest" active={activeDetailTab} label={displayName}
@@ -2349,7 +2455,7 @@
                     {activeDetailTab === 'summary' && isCorpRedesigned && (
                         <div className="p-4">
                             <CrBoundary key={`${clusterId}:${vm.vmid}`} id="vm-summary">
-                            <CrVmSummary vm={vm} clusterId={clusterId} clusterName={clusterName} kind={clusterType || 'proxmox'} onLockChanged={rereadLock}
+                            <CrVmSummary vm={vm} clusterId={clusterId} clusterName={clusterName} kind={clusterType || 'proxmox'} onLockChanged={rereadLock} srRole={srRole}
                                 isQemu={isQemu} isRunning={isRunning} acts={acts} consoles={consoles} authFetch={authFetch}
                                 guestInfo={guestInfo} agentRead={agentRead} config={crConfig}
                                 lockInfo={lockInfo} lockRead={lockRead} onUnlock={() => setShowUnlockConfirm(true)}
@@ -3342,6 +3448,12 @@
                 return () => { gone = true; };
             }, [vm && vm.vmid, vm && vm.node, vm && vm.type, clusterId]);
 
+            // LW Dec 2026 - a guest with the guest identity of Proxmox VE 9.2.33 and newer moves to an
+            // older node neither live nor offline: Proxmox VE refuses it, so the move is not sent there
+            // own entries only: a node named constructor or toString is no refused target of Object's
+            const idRefused = targetNode && snapCheck && snapCheck.refused_targets && typeof snapCheck.refused_targets === 'object'
+                && Object.prototype.hasOwnProperty.call(snapCheck.refused_targets, targetNode) ? (snapCheck.refused_targets[targetNode] || null) : null;
+
             const snapVols = snapCheck && snapCheck.snapshot_count > 0 ? (snapCheck.volumes || []) : [];
             const snapLive = !isContainer && vm.status === 'running' && online;
             const snapNotThere = snapLive
@@ -3469,6 +3581,16 @@
                                                 </p>
                                             )}
                                         </div>
+                                    </div>
+                                </div>
+                            )}
+                            {idRefused && (
+                                <div className="p-3 rounded-lg border bg-red-500/10 border-red-500/30" data-mig-identity>
+                                    <div className="flex items-start gap-2">
+                                        <Icons.AlertTriangle />
+                                        <p className="flex-1 min-w-0 text-xs text-red-400">
+                                            {t('migIdentityRefused').replace(/\{node\}/g, () => targetNode).replace(/\{version\}/g, () => String(idRefused.version || '?'))}
+                                        </p>
                                     </div>
                                 </div>
                             )}
@@ -3612,7 +3734,7 @@
                             <button onClick={onClose} className="px-4 py-2 text-gray-300 hover:text-white">{t('cancel')}</button>
                             <button
                                 onClick={handleMigrate}
-                                disabled={!targetNode || loading || vfsRunning || vfsMissing.length > 0}
+                                disabled={!targetNode || loading || vfsRunning || vfsMissing.length > 0 || !!idRefused}
                                 className="flex items-center gap-2 px-4 py-2 bg-blue-600 rounded-lg text-white hover:bg-blue-700 disabled:opacity-50"
                             >
                                 {loading && <Icons.RotateCw />}
@@ -4099,8 +4221,10 @@
                     res = await authFetch(`${base}/config`, json('PUT', next.length ? { tags: next.join(';') } : { delete: 'tags' }));
                 }
                 if (!res) return { state: 'failed', note: t('connectionError') };
-                if (res.ok) return { state: action === 'tags' ? 'done' : 'started' };
+                if (res.ok && action !== 'snapshot') return { state: action === 'tags' ? 'done' : 'started' };
                 const body = await res.json().catch(() => null);
+                // the warning of a snapshot inside a qcow2 on OCFS2 stays on its row
+                if (res.ok) return { state: 'started', warning: body && typeof body.warning === 'string' ? body.warning : '' };
                 return { state: 'failed', note: guestBulkError(body && body.error, `${t('actionFailed')} (HTTP ${res.status})`) };
             };
 
@@ -4122,7 +4246,7 @@
             const boxCls = isCorporate ? 'p-2 space-y-1 overflow-y-auto' : 'p-3 bg-proxmox-dark rounded-lg space-y-1 overflow-y-auto';
             const boxStyle = isCorporate ? { maxHeight: '240px', background: 'var(--corp-surface-2)', border: '1px solid var(--corp-border-medium)' } : { maxHeight: '240px' };
 
-            const guestRow = (g, right, note, key) => (
+            const guestRow = (g, right, note, key, warn) => (
                 <div key={key} className="text-sm" data-guest={g.vmid}>
                     <div className="flex items-center gap-2">
                         <span className="font-mono text-xs text-gray-400">{g.vmid}</span>
@@ -4130,7 +4254,7 @@
                         <span className="text-xs text-gray-500 truncate">{g.node}</span>
                         {right}
                     </div>
-                    {note && <div className="text-xs text-red-400 pl-10 break-all">{note}</div>}
+                    {note && <div className={`text-xs ${warn ? 'text-yellow-400' : 'text-red-400'} pl-10 break-all`} data-guest-bulk-warning={warn ? '1' : undefined}>{note}</div>}
                 </div>
             );
 
@@ -4210,7 +4334,8 @@
                                 {targets.map((g, i) => {
                                     const r = results[i] || { state: 'wait' };
                                     return guestRow(g, <span className={`text-xs ${GUEST_BULK_BADGE[r.state] || ''}`} data-state={r.state}>{stateText(r)}{r.state === 'skipped' && r.note ? ` (${r.note})` : ''}</span>,
-                                        r.state === 'failed' ? r.note : null, `r-${g._clusterId}-${g.vmid}`);
+                                        r.state === 'failed' ? r.note : (r.warning || null), `r-${g._clusterId}-${g.vmid}`,
+                                        r.state !== 'failed' && !!r.warning);
                                 })}
                             </div>
                         )}
@@ -6768,14 +6893,24 @@
                 const c = clusters.find(x => x.id === r.cluster_id);
                 return (c && (c.display_name || c.name)) || r.cluster_name;
             };
+            // LW Dec 2026 (#1420) - a PBS row carries the cluster whose check read it last, and one
+            // linked to no cluster is checked with each: it belongs to none of them and says so, a
+            // linked one names its clusters
+            const linkedTo = (h) => (h.kind === 'pbs' && Array.isArray(h.linked_clusters) ? h.linked_clusters : null);
+            const where = (h) => {
+                const ids = linkedTo(h);
+                if (!ids) return label(h);
+                return ids.map(id => clusters.find(x => x.id === id)).filter(Boolean).map(c => c.display_name || c.name).join(', ') || '-';
+            };
+            const anyCluster = (h) => { const ids = linkedTo(h); return !!ids && ids.length === 0; };
             const all = (data && data.hosts) || [];
             const listed = (data && data.clusters) || [];
             const needsLook = (h) => !h.ok || h.count > 0;
             const q = query.trim().toLowerCase();
             const rows = all.filter(h => !pendingOnly || needsLook(h))
-                .filter(h => !q || `${label(h)} ${h.name}`.toLowerCase().includes(q));
+                .filter(h => !q || `${where(h)} ${h.name}`.toLowerCase().includes(q));
             const keyOf = {
-                cluster: h => label(h).toLowerCase(), host: h => (h.name || '').toLowerCase(),
+                cluster: h => where(h).toLowerCase(), host: h => (h.name || '').toLowerCase(),
                 // a check that failed comes before any count: it is the one to look at
                 count: h => h.ok ? h.count : Number.MAX_SAFE_INTEGER, security: h => h.security ?? -1,
                 channel: h => h.channel || '', subscription: h => h.subscription || '', checked: h => h.checked_at || 0,
@@ -6784,7 +6919,7 @@
             const sorted = [...rows].sort((a, b) => {
                 const x = pick(a), y = pick(b);
                 const c = typeof x === 'string' ? x.localeCompare(y) : x - y;
-                return (sort.dir === 'asc' ? c : -c) || label(a).localeCompare(label(b)) || (a.name || '').localeCompare(b.name || '');
+                return (sort.dir === 'asc' ? c : -c) || where(a).localeCompare(where(b)) || (a.name || '').localeCompare(b.name || '');
             });
             const shown = showAll ? sorted : sorted.slice(0, ROWS);
             const pending = all.reduce((sum, h) => sum + (h.ok ? h.count : 0), 0);
@@ -6930,8 +7065,8 @@
                                                     <tr key={rowKey(h)} data-updates-overview-row={rowKey(h)} className={onOpen ? 'table-row-hover cursor-pointer' : ''}
                                                         title={onOpen ? t('allUpdatesOpen') : undefined} onClick={() => go(h.cluster_id)}>
                                                         <td style={{fontWeight: 500}}>
-                                                            {label(h)}
-                                                            {rolling[h.cluster_id] && <>{' '}<span data-updates-overview-rolling className="ml-1 text-[11px]" style={{color: '#49afd9'}}>{rollingText(h.cluster_id)}</span></>}
+                                                            {where(h)}
+                                                            {rolling[h.cluster_id] && !anyCluster(h) && <>{' '}<span data-updates-overview-rolling className="ml-1 text-[11px]" style={{color: '#49afd9'}}>{rollingText(h.cluster_id)}</span></>}
                                                         </td>
                                                         <td style={{color: '#adbbc4'}}>
                                                             {h.name}
@@ -7013,8 +7148,8 @@
                                                         title={onOpen ? t('allUpdatesOpen') : undefined}
                                                         className={`hover:bg-proxmox-hover/50 transition-colors ${onOpen ? 'cursor-pointer' : ''}`}>
                                                         <td className="px-4 py-2 text-sm text-gray-300">
-                                                            {label(h)}
-                                                            {rolling[h.cluster_id] && <div data-updates-overview-rolling className="text-[11px] text-blue-400">{rollingText(h.cluster_id)}</div>}
+                                                            {where(h)}
+                                                            {rolling[h.cluster_id] && !anyCluster(h) && <div data-updates-overview-rolling className="text-[11px] text-blue-400">{rollingText(h.cluster_id)}</div>}
                                                         </td>
                                                         <td className="px-4 py-2 text-sm font-medium text-white">
                                                             {h.name}
@@ -8406,6 +8541,14 @@
                             </div>
                         )}
 
+                        {/* LW Dec 2026 - linked mode: the coverage, storage, Ceph and update checks below read
+                            this site's clusters; the other sites' clusters in the counts above are checked at their site */}
+                        {!topologyOnly && clusters.some(c => c.fed) && (
+                            <p className="text-xs text-gray-400 flex items-center gap-1.5" data-fed-overview-scope>
+                                <span className="flex" style={{zoom: 0.7}}><Icons.Globe /></span>{t('linkedOverviewScope')}
+                            </p>
+                        )}
+
                         {!topologyOnly && clusters.length > 0 && <GuestsWithoutBackup clusters={clusters} onSelectVm={onSelectVm} />}
 
                         {!topologyOnly && clusters.length > 0 && <StorageOverview clusters={clusters} />}
@@ -8646,7 +8789,8 @@
                                 )}
                                 {clusters.length > 0 && (
                                     <InventoryCsvButton clusters={clusters} addToast={addToast} label={t('inventoryCsv')}
-                                        className="flex items-center gap-2 px-3 py-1.5 bg-proxmox-darker rounded-lg text-sm text-gray-200 hover:bg-proxmox-hover border border-proxmox-border transition-colors disabled:opacity-50" />
+                                        className="flex items-center gap-2 px-3 py-1.5 bg-proxmox-darker rounded-lg text-sm text-gray-200 hover:bg-proxmox-hover border border-proxmox-border transition-colors disabled:opacity-50"
+                                        withDisks />
                                 )}
 
                                 {/* alerts */}
@@ -8856,6 +9000,13 @@
                                 </table>
                             </div>
                         </div>
+                    )}
+
+                    {/* LW Dec 2026 - linked mode: what the checks below read is this site's */}
+                    {clusters.some(c => c.fed) && (
+                        <p className="text-xs text-gray-400 flex items-center gap-1.5" data-fed-overview-scope>
+                            <span className="flex" style={{zoom: 0.7}}><Icons.Globe /></span>{t('linkedOverviewScope')}
+                        </p>
                     )}
 
                     {clusters.length > 0 && <GuestsWithoutBackup clusters={clusters} onSelectVm={onSelectVm} />}
