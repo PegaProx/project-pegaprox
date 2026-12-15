@@ -5451,10 +5451,49 @@ def _drive_mirror_to_local(pve_mgr, task, node, vmid, drive_id, target_path, dis
     return False
 
 
+def _qemu_refused(ok, out):
+    """True when QEMU itself turned a monitor command down: its HMP errors read 'Error: ...' (or
+    an unknown command). No answer at all, or qm's own 'ERROR: ... got timeout', says nothing
+    about whether QEMU took the command."""
+    text = str(out or '')
+    return bool(ok) and ('Error: ' in text or 'unknown command' in text.lower())
+
+
+def _job_list(ok, out):
+    """The drive ids an `info block-jobs` reply lists, None when the reply is no job list"""
+    text = str(out or '')
+    if not ok or ('No active jobs' not in text and 'device ' not in text):
+        return None
+    return set(re.findall(r'device ([^:\s]+):', text))
+
+
+def _pivot_moved(task):
+    """MK Dec 2026 - {disk index: 'local' | 'unknown' | 'source'} of a Live Mirror whose switch
+    to the local copies moved a disk or may have, None when it moved none. 'local' is a disk the
+    guest runs on from its local copy, 'unknown' one whose switch was under way or not confirmed
+    when the run lost sight of it, 'source' one still on the ESXi disk (_poll_drive_mirrors)."""
+    backing = getattr(task, '_pivot_backing', None)
+    if isinstance(backing, dict) and any(v != 'source' for v in backing.values()):
+        return dict(backing)
+    return None
+
+
 def _poll_drive_mirrors(pve_mgr, task, node, vmid, mirrors, timeout=7200):
     """poll drive-mirror jobs until ready, then pivot. for FUSE/SSHFS uses pause-pivot-resume (the guest pauses until QEMU takes the pivot)"""
     import time, re
-    
+
+    # MK Dec 2026 - where each disk is once this returns, for the caller (_pivot_moved): a False
+    # after some pivots went through leaves the guest on those local copies, and every copy
+    # fallback reads ESXi as the newest state of each disk
+    task._pivot_backing = {m[2]: 'source' for m in mirrors}
+
+    def _note_backing(finished, unsure):
+        for d, _, di in mirrors:
+            if d in finished:
+                task._pivot_backing[di] = 'local'
+            elif d in unsure:
+                task._pivot_backing[di] = 'unknown'
+
     drive_ids = {m[0] for m in mirrors}
     start_t = time.time()
     last_log = 0
@@ -5542,6 +5581,7 @@ def _poll_drive_mirrors(pve_mgr, task, node, vmid, mirrors, timeout=7200):
                 # is ready, so ask it again until it takes it; it answers nothing when it does.
                 pending = [d for d, _, _ in mirrors]
                 taken = []
+                unanswered = set()  # a complete without a word from QEMU: it may have taken it
                 pivot_ok = True
                 last_out = {}
                 while pending:
@@ -5556,10 +5596,15 @@ def _poll_drive_mirrors(pve_mgr, task, node, vmid, mirrors, timeout=7200):
                             # a mirror job ends only by complete, cancel or an error: this one
                             # is gone without its pivot, so its copy is not the disk
                             pending.remove(drive_id)
-                            task.log(f"  {drive_id}: the mirror job ended without a pivot")
+                            task.log(f"  {drive_id}: the mirror job ended without a pivot"
+                                     if drive_id not in unanswered else
+                                     f"  {drive_id}: the mirror job is gone after a complete QEMU did not "
+                                     f"answer, it may have switched")
                             pivot_ok = False
                         else:
                             last_out[drive_id] = str(out_p or '')
+                            if not _qemu_refused(ok_p, out_p):
+                                unanswered.add(drive_id)
                     if not pending or not pivot_ok or time.monotonic() - paused_at >= PIVOT_WAIT:
                         break
                     time.sleep(0.5)
@@ -5572,12 +5617,16 @@ def _poll_drive_mirrors(pve_mgr, task, node, vmid, mirrors, timeout=7200):
                 remaining = list(taken)
                 while remaining:
                     ok3, jobs3 = _qm_monitor_cmd(pve_mgr, node, vmid, "info block-jobs")
-                    if ok3:
-                        remaining = [d for d in taken if re.search(rf'device {re.escape(d)}:', jobs3 or '')]
+                    # MK Dec 2026 - a job list only: qm's error text in its place listed no job and
+                    # counted every pivot in flight as finished
+                    listed = _job_list(ok3, jobs3)
+                    if listed is not None:
+                        remaining = [d for d in taken if d in listed]
                     if not remaining or time.monotonic() - paused_at >= PIVOT_WAIT + 5:
                         break
                     time.sleep(0.5)
-                
+                _note_backing([d for d in taken if d not in remaining], set(remaining) | unanswered)
+
                 # Step 5: Resume VM, asked until QEMU says it runs (MK Nov 2026): a cont the
                 # monitor did not take, one SSH round trip that failed, left the guest stopped
                 # while the log said it resumed
@@ -5612,7 +5661,8 @@ def _poll_drive_mirrors(pve_mgr, task, node, vmid, mirrors, timeout=7200):
                     return True
                 else:
                     task.log(f"  Pivot during pause failed - {'VM resumed' if resumed else 'resume not confirmed'}, "
-                             f"falling back")
+                             + ("falling back" if not _pivot_moved(task) else
+                                "and a disk switched or may have: no fallback"))
                     return False
         
         # Log progress periodically
@@ -5647,26 +5697,33 @@ def _poll_drive_mirrors(pve_mgr, task, node, vmid, mirrors, timeout=7200):
     task.log(f"  All {len(mirrors)} disks synced in {elapsed:.0f}s ({total_gb:.1f} GB) - pivoting...")
 
     # Pivot ALL drives atomically
+    taken, unanswered = [], set()
     for drive_id, disk_total, di in mirrors:
         ok, out = _qm_block_job(pve_mgr, node, vmid, 'complete', drive_id, timeout=30)
-        if not ok:
-            task.log(f"  WARNING: pivot {drive_id} failed: {out[:150]}")
-    
+        low = str(out or '').lower()
+        if ok and 'error' not in low and 'unknown command' not in low:
+            taken.append(drive_id)
+        else:
+            task.log(f"  WARNING: pivot {drive_id} failed: {str(out or '')[:150]}")
+            if not _qemu_refused(ok, out):
+                unanswered.add(drive_id)
+
     # Wait for pivots to complete
     time.sleep(3)
-    ok, jobs = _qm_monitor_cmd(pve_mgr, node, vmid, "info block-jobs")
-    remaining = [d for d in drive_ids if d in str(jobs)]
-    if remaining:
+    listed = _job_list(*_qm_monitor_cmd(pve_mgr, node, vmid, "info block-jobs"))
+    if listed is None or listed & set(taken):
         time.sleep(5)
-        ok, jobs = _qm_monitor_cmd(pve_mgr, node, vmid, "info block-jobs")
-        remaining = [d for d in drive_ids if d in str(jobs)]
-    
-    if not remaining:
+        listed = _job_list(*_qm_monitor_cmd(pve_mgr, node, vmid, "info block-jobs"))
+
+    # MK Dec 2026 - a pivot that failed or was still pending was a warning, and the run went on as
+    # if every disk had switched: its config named copies the guest did not run on
+    finished = [d for d in taken if listed is not None and d not in listed]
+    _note_backing(finished, unanswered | (set(taken) - set(finished)))
+    if len(finished) == len(mirrors):
         task.log(f"  All pivots complete - VM now on local storage ✓")
-    else:
-        task.log(f"  WARNING: some pivots may be pending: {remaining}")
-    
-    return True
+        return True
+    task.log(f"  WARNING: the switch to the local copy is confirmed for {len(finished)} of {len(mirrors)} disks")
+    return False
 
 
 def _scsi_controller_args(pve_mgr, node, vmid, disk_bus):
@@ -7092,6 +7149,67 @@ def _live_stop_unconfirmed(task):
                              f"ESXi while the VM on Proxmox VE runs from its disks.")
 
 
+def _stop_live_guest(pve_mgr, task, shutdown_wait=300, stop_wait=20, poll=2):
+    """Shut the VM of a Live Mirror down, ACPI first and then a hard stop: True once Proxmox VE
+    says it is stopped."""
+    base = (f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{task.target_node}"
+            f"/qemu/{task.proxmox_vmid}/status")
+    for action, data, wait in (('shutdown', {'timeout': shutdown_wait}, shutdown_wait), ('stop', None, stop_wait)):
+        try:
+            pve_mgr._api_post(f"{base}/{action}", **({'data': data} if data else {}))
+        except Exception:
+            pass
+        deadline = time.monotonic() + wait
+        while True:
+            time.sleep(poll)
+            if _pve_vm_status(pve_mgr, task.target_node, task.proxmox_vmid) == 'stopped':
+                return True
+            if time.monotonic() >= deadline:
+                break
+        if action == 'shutdown':
+            task.log("  The guest did not shut down in time - stopping the VM")
+    return False
+
+
+def _partial_pivot_failed(task, backing, stopped, local_volumes, datastore, vm_dir, descriptor_files):
+    """MK Dec 2026 - the switch of a Live Mirror to the local copies went through for some disks
+    only, or could not be confirmed for one. The guest wrote to the copies it switched to, and
+    every way on from there (the copy fallbacks, importdisk, the catch-up) takes ESXi for the
+    newest state of each disk: it would write over those copies or free them. Nothing is copied,
+    caught up or freed, the run ends saying where the newest data of each disk is."""
+    vmid = task.proxmox_vmid
+    where = []
+    for di in sorted(backing):
+        vol = (local_volumes[di][0] if di < len(local_volumes) else '') or 'its local volume'
+        src = f"[{datastore}] {vm_dir}/{descriptor_files[di]}" if di < len(descriptor_files) else 'ESXi'
+        if backing[di] == 'local':
+            line = f"disk {di}: newest data on {vol} on Proxmox VE, the guest ran from it after the switch"
+        elif backing[di] == 'source':
+            line = f"disk {di}: newest data on ESXi in {src}, the guest never left it ({vol} holds an older copy)"
+        else:
+            line = (f"disk {di}: newest data on {vol} or on ESXi in {src}, its switch was under way or not "
+                    f"confirmed when the run lost sight of it: compare the two before you use either")
+        task.log(f"  {line}")
+        where.append(line)
+    if stopped:
+        first = (f"VM {vmid} is stopped, and its config still reads every disk from ESXi (its args: line): do "
+                 f"not start it like that.")
+    else:
+        first = (f"VM {vmid} could not be seen stopped and may still run with its disks in both places: stop it on "
+                 f"Proxmox VE first, and do not start it again as it is configured (its args: line reads every "
+                 f"disk from ESXi).")
+    _result_warning(task, f"Live Mirror did not switch every disk of VM {vmid} to its local copy, so nothing was "
+                          f"copied, caught up or freed: {'; '.join(where)}. {first} Attach the volume of each disk "
+                          f"whose newest data is on Proxmox VE, bring the others over from ESXi with the source VM "
+                          f"off, then remove the args: line and set the boot order. Running the whole migration "
+                          f"again would copy every disk from ESXi, the older ones too. The source VM stays off on "
+                          f"ESXi: not every disk there is current.")
+    task.set_phase('failed', f"The switch of VM {vmid} to its local disks went through for some of them only or "
+                             f"could not be confirmed, so nothing was copied, caught up or freed and the VM "
+                             f"{'is stopped' if stopped else 'could not be seen stopped'}. The warnings of this run "
+                             f"say where the newest data of each disk is.")
+
+
 def _catch_up_live_copies(pve_mgr, task, esxi_host, esxi_user, esxi_pass, datastore, vm_dir,
                           descriptor_files, local_volumes, key_path=None):
     """MK Nov 2026 - Live Mirror without a mirror copies the source disks while the guest runs on
@@ -8028,7 +8146,25 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 _qm_block_job(pve_mgr, task.target_node, task.proxmox_vmid,
                               'cancel', drive_id)
             task.log("  Cancelled mirror jobs")
-    
+
+    # MK Dec 2026 - a switch that went through for some disks only (or may have) leaves the guest
+    # on those local copies. Everything below reads ESXi as the newest state of every disk: the
+    # SSHFS copy and the dd copy write over the volumes, importdisk frees them first, the catch-up
+    # replays ESXi blocks onto them, and a restart attaches what that left. The run stops here
+    _moved = _pivot_moved(task) if vm_running_on_ssh and not mirror_success else None
+    if _moved:
+        task.log("=== Not every disk switched to its local copy for sure - stopping the VM, "
+                 "no volume is touched ===")
+        _stopped = _stop_live_guest(pve_mgr, task)
+        _cleanup_copy_isolation(pve_mgr, task.target_node, bg_iso)
+        if _stopped:
+            # the NBD bridges and the key serve a guest that runs, which it no longer does
+            for sock in nbd_sockets:
+                _pve_node_exec(pve_mgr, task.target_node, f"fuser -k {sock} 2>/dev/null; rm -f {sock}", timeout=5)
+            _cleanup_temp_ssh_key(pve_mgr, task.target_node, key_path, esxi_host, esxi_user)
+        _partial_pivot_failed(task, _moved, _stopped, local_volumes, datastore, vm_dir, descriptor_files)
+        return
+
     # ================================================================
     # Fallback for SSHFS: qemu-img convert -U (VM keeps running during copy)
     # Only brief restart (~5s) at end to swap disk config
