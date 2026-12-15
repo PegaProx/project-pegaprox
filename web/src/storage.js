@@ -14,7 +14,7 @@
             // check — a non-admin who holds e.g. storage.upload should get the button.
             // #625: a standby keeps the reading ones only.
             const hasPerm = (p) => (!haReadOnly || haReadPermission(p)) && (isAdmin || (Array.isArray(user?.permissions) && user.permissions.includes(p)));
-            const { isCorporate, isCorpRedesigned } = useLayout();
+            const { isCorporate, isCorpRedesigned, isCloud } = useLayout();
             const [loading, setLoading] = useState(true);
             const [datastores, setDatastores] = useState({ shared: [], local: {}, nodes: [] });
             const [selectedStorage, setSelectedStorage] = useState(null);
@@ -47,7 +47,7 @@
             const [slaLoading, setSlaLoading] = useState(false);
             const [slaSaving, setSlaSaving] = useState(false);
             const [slaDraftHours, setSlaDraftHours] = useState(0);
-            const [slaFilter, setSlaFilter] = useState('all'); // all, breached, no-backup, warning, ok
+            const [slaFilter, setSlaFilter] = useState('all'); // all, breached, no-backup, warning, unknown, ok
             // LW Nov 2026 - why the last read failed; only Corporate Redesigned shows it
             const [slaError, setSlaError] = useState('');
 
@@ -60,6 +60,8 @@
                             setSlaData(d);
                             setSlaDraftHours(d.max_age_hours || 0);
                             setSlaError('');
+                            // the unknown tile is gone once every guest was read, so is its filter
+                            if (!(d.summary?.unknown > 0)) setSlaFilter(f => (f === 'unknown' ? 'all' : f));
                         } else setSlaError((d && d.error) || t('crSlaNoAnswer'));
                     })
                     .catch(() => setSlaError(t('crSlaNoAnswer')))
@@ -236,6 +238,9 @@
             
             // NS: ESXi Integration state - Dec 2025
             const [esxiHosts, setEsxiHosts] = useState([]);
+            // LW Dec 2026 - linked mode: the ESXi hosts of another site's cluster are kept at that
+            // site, which refuses to list them here; its sentence replaces "no hosts"
+            const [esxiRefused, setEsxiRefused] = useState('');
             const [showAddEsxi, setShowAddEsxi] = useState(false);
             const [esxiForm, setEsxiForm] = useState({ host: '', username: 'root', password: '' });
             const [esxiLoading, setEsxiLoading] = useState(false);
@@ -1030,10 +1035,14 @@
                     const r = await authFetch(`${API_URL}/clusters/${clusterId}/esxi-hosts`);
                     if (r?.ok) {
                         setEsxiHosts(await r.json());
+                        setEsxiRefused('');
                         if (isCorpRedesigned) setCrEsxiErr(x => ({ ...x, hosts: '' }));
                     } else if (isCorpRedesigned) {
                         const why = await crReadWhy(r);
                         setCrEsxiErr(x => ({ ...x, hosts: why }));
+                    } else if (r) {
+                        const body = await r.json().catch(() => null);
+                        setEsxiRefused(body && body.code === 'FED_RELAY_RULE' ? String(body.error || '') : '');
                     }
                 } catch (e) {
                     console.error('fetching esxi hosts:', e);
@@ -1355,7 +1364,9 @@
                         </button>
                     </div>
                     )}
-                    
+                    {/* LW Nov 2026 - Cloud has no Datacenter > Storage, where the other layouts point to the OCFS2 datastores */}
+                    {isCloud && <p className="text-xs text-gray-400" data-ocfs2-hint="">{t('ocfs2OnlyInRedesign')}</p>}
+
                     {activeTab === 'sync' && isCorpRedesigned ? (
                         /* LW Nov 2026 - Corporate Redesigned: the Sync and Sync All of the classic sub tab, drawn by CrIsoSync */
                         <CrIsoSync key={clusterId} clusterId={clusterId} call={authFetch} datastores={datastores} dsLoading={loading}
@@ -1511,13 +1522,16 @@
 
                             {/* Summary tiles */}
                             {slaData && (
-                                <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">
+                                <div className={`grid grid-cols-2 ${slaData.summary?.unknown > 0 ? 'md:grid-cols-6' : 'md:grid-cols-5'} gap-3 mb-4`}>
                                     {[
                                         { key: 'compliance_pct', label: t('compliance') || 'Compliance', val: slaData.summary?.compliance_pct === null ? '—' : `${slaData.summary?.compliance_pct ?? 0}%`, color: 'text-blue-400', bg: 'bg-blue-500/10', filter: 'all' },
                                         { key: 'ok', label: t('compliant') || 'Compliant', val: slaData.summary?.ok ?? 0, color: 'text-green-400', bg: 'bg-green-500/10', filter: 'ok' },
                                         { key: 'warning', label: t('warning') || 'Warning', val: slaData.summary?.warning ?? 0, color: 'text-yellow-400', bg: 'bg-yellow-500/10', filter: 'warning' },
                                         { key: 'breached', label: t('breached') || 'Breached', val: slaData.summary?.breached ?? 0, color: 'text-red-400', bg: 'bg-red-500/10', filter: 'breached' },
                                         { key: 'no_backup', label: t('noBackup') || 'No backup', val: slaData.summary?.no_backup ?? 0, color: 'text-orange-400', bg: 'bg-orange-500/10', filter: 'no-backup' },
+                                        // #1416 - a node or store its backup may lie on did not answer: not counted.
+                                        // Only while there are such guests, the row of five stays as it was otherwise
+                                        ...(slaData.summary?.unknown > 0 ? [{ key: 'unknown', label: t('unknown') || 'Unknown', val: slaData.summary.unknown, color: 'text-gray-300', bg: 'bg-gray-500/10', filter: 'unknown' }] : []),
                                     ].map(tile => (
                                         <button
                                             key={tile.key}
@@ -1530,6 +1544,19 @@
                                     ))}
                                 </div>
                             )}
+
+                            {/* LW Dec 2026 - storages and nodes the server could not read, a confined account gets the count only */}
+                            {slaData && Array.isArray(slaData.unread) && slaData.unread.length > 0 && (() => {
+                                const named = slaData.unread.filter(u => u && (u.storage || u.node));
+                                return (
+                                    <div className="p-3 bg-yellow-500/5 border border-yellow-500/20 rounded-lg mb-4 text-sm text-yellow-300" data-sla-unread={slaData.unread.length}>
+                                        {named.length
+                                            ? crFill(t('crSlaUnreadStores'), { n: slaData.unread.length,
+                                                list: named.map(u => (u.storage ? `${u.storage}${u.node ? ` (${u.node})` : ''}` : u.node)).join(', ') })
+                                            : crFill(t('crSlaUnreadStoresCount'), { n: slaData.unread.length })}
+                                    </div>
+                                );
+                            })()}
 
                             {/* Disabled / no data state */}
                             {!slaData && !slaLoading && (
@@ -1568,6 +1595,7 @@
                                                         'warning': 'bg-yellow-500/15 text-yellow-400',
                                                         'breached': 'bg-red-500/15 text-red-400',
                                                         'no-backup': 'bg-orange-500/15 text-orange-400',
+                                                        'unknown': 'bg-gray-500/15 text-gray-300',
                                                         'disabled': 'bg-gray-500/15 text-gray-400',
                                                     }[v.sla_status] || 'bg-gray-500/15 text-gray-400';
                                                     return (
@@ -1695,7 +1723,7 @@
                                         {expandedNodes.esxi && (
                                             <div className="ml-6 space-y-2">
                                                 {esxiHosts.length === 0 ? (
-                                                    <p className="text-xs text-gray-500 py-2">{t('noEsxiHosts') || 'No ESXi hosts connected'}</p>
+                                                    <p className="text-xs text-gray-500 py-2" data-esxi-refused={esxiRefused ? '' : undefined}>{esxiRefused || t('noEsxiHosts') || 'No ESXi hosts connected'}</p>
                                                 ) : (
                                                     esxiHosts.map(host => (
                                                         <div 
@@ -1998,15 +2026,6 @@
             ) : (
                 /* Storage Balancing Tab with Storage Clusters */
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                    {/* Experimental warning */}
-                    <div className="lg:col-span-3 p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-xl flex items-center gap-3">
-                        <span className="text-2xl">🧪</span>
-                        <div>
-                            <p className="text-yellow-400 font-medium">{t('experimentalFeature') || 'Experimental Feature'}</p>
-                            <p className="text-yellow-300/70 text-sm">{t('storageBalancingExperimental') || 'Storage Balancing is still experimental. We appreciate your feedback!'}</p>
-                        </div>
-                    </div>
-                    
                     {/* Storage Clusters List */}
                             <div className="lg:col-span-1 bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden">
                                 <div className="p-4 border-b border-proxmox-border bg-proxmox-dark flex justify-between items-center">

@@ -1708,6 +1708,9 @@
                         );
                         if (response && response.ok) {
                             addToast(`${t('snapshotCreated') || 'Snapshot created'}: '${snapname}'`);
+                            // LW Dec 2026 - on OCFS2 the answer warns when the snapshot lands inside the qcow2
+                            const done = await response.json().catch(() => null);
+                            if (done && typeof done.warning === 'string' && done.warning) addToast(done.warning, 'warning');
                             setShowCreateSnapshot(false);
                             await fetchSnapshots();
                         } else if (response) {

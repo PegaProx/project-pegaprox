@@ -405,9 +405,12 @@
         // Datacenter Tab Component
         function DatacenterTab({ clusterId, addToast, initialSection, onSectionShown, crDc }) {
             const { t } = useTranslation();
-            const { getAuthHeaders } = useAuth();
+            const { getAuthHeaders, user, haReadOnly } = useAuth();
             const { isCorporate, isCorpRedesigned } = useLayout();
             const [activeSection, setActiveSection] = useState(initialSection || 'summary');
+            // LW Dec 2026 - OCFS2 has its own entry in Corporate Redesigned, for whoever may see storage
+            const ocView = isCorpRedesigned && crOcGate(user, haReadOnly, null).view;
+            useEffect(() => { if (activeSection === 'ocfs2' && !ocView) setActiveSection('storage'); }, [ocView, activeSection]);
             // LW Oct 2026 - opened from an overview on one section (the Ceph one): that once,
             // the next visit starts where the user left it
             useEffect(() => {
@@ -425,6 +428,24 @@
             const [showEditOptions, setShowEditOptions] = useState(false);
             const [editingOptions, setEditingOptions] = useState({});
             const [storage, setStorage] = useState([]);
+            // LW Nov 2026 - the storages that are a datastore of an OCFS2 domain PegaProx manages,
+            // per cluster: their remove (OCFS2 panel) unmounts them on every node first, so the
+            // list has no plain Delete for them
+            const [ocfs2Stores, setOcfs2Stores] = useState({ cid: null, ids: [] });
+            const ocfs2Managed = (sid) => ocfs2Stores.cid === clusterId && ocfs2Stores.ids.includes(sid);
+            // a storage may be one while the status of the cluster shown was never read, or every
+            // read of it failed. Such a datastore is a directory storage, so only those wait for a
+            // read; one the list does not have waits as well
+            const ocfs2Unread = (sid) => {
+                if (ocfs2Stores.cid === clusterId) return false;
+                const s = storage.find(x => x.storage === sid);
+                return !s || s.type === 'dir';
+            };
+            // an answer older than the one shown never lands: it would put back the ids from before
+            // a job ended, or those of the cluster shown before. A newer read that fails takes
+            // nothing away from an older one that answered
+            const ocfs2Seq = useRef(0);
+            const ocfs2Shown = useRef(0);
             const [showAddStorage, setShowAddStorage] = useState(false);
             const [subscriptions, setSubscriptions] = useState([]);
             const [subscriptionsLoading, setSubscriptionsLoading] = useState(false);
@@ -434,9 +455,12 @@
             
             // Multipath Easy Setup - NS Feb 2026
             const [multipathStatus, setMultipathStatus] = useState(null);
+            // the last refresh did not answer: what is shown is the read before it
+            const [multipathFailed, setMultipathFailed] = useState(false);
             const [multipathLoading, setMultipathLoading] = useState(false);
             const [showMultipathSetup, setShowMultipathSetup] = useState(false);
-            const [multipathSetupData, setMultipathSetupData] = useState({ vendor: 'default', policy: 'service-time', skipExistingConfig: false });
+            // LW Nov 2026 - allow_package_install is asked every time the dialog opens, never remembered
+            const [multipathSetupData, setMultipathSetupData] = useState({ vendor: 'default', policy: 'service-time', skipExistingConfig: false, allow_package_install: false });
             const [multipathSetupResult, setMultipathSetupResult] = useState(null);
             const [multipathSelectedNodes, setMultipathSelectedNodes] = useState(null);  // null = all nodes
             
@@ -446,6 +470,7 @@
                 setMultipathSetupResult(null);
                 setMultipathSelectedNodes(null);
                 setShowMultipathSetup(false);
+                setMultipathSetupData(d => ({ ...d, allow_package_install: false }));
             }, [clusterId]);
             const [newStorage, setNewStorage] = useState({ type: 'dir', storage: '', path: '', content: 'images,rootdir' });
             // LW: StarWind SAN plugin (starlvm) one-click install state
@@ -727,6 +752,7 @@
                 { id: 'cluster', labelKey: 'cluster', icon: Icons.Server, descKey: 'cluster' },
                 { id: 'options', labelKey: 'options', icon: Icons.Settings, descKey: 'options' },
                 { id: 'storage', labelKey: 'storage', icon: Icons.HardDrive, descKey: 'storage' },
+                ocView && { id: 'ocfs2', labelKey: 'ocfs2Nav', icon: Icons.Layers, descKey: 'ocfs2' },
                 { id: 'mappings', labelKey: 'rmTitle', icon: Icons.Link, descKey: 'mappings' },
                 { id: 'sdn', labelKey: 'sdn', icon: Icons.Network, descKey: 'sdn' },
                 { id: 'backup', labelKey: 'backup', icon: Icons.Clock, descKey: 'backup' },
@@ -737,7 +763,7 @@
                 { id: 'subscriptions', labelKey: 'subscriptions', icon: Icons.FileKey, descKey: 'subscriptions' },
                 { id: 'ceph', labelKey: 'ceph', icon: Icons.Database, descKey: 'ceph' },
                 { id: 'metricserver', labelKey: 'metricServer', icon: Icons.BarChart, descKey: 'metricserver' },
-            ];
+            ].filter(Boolean);
 
             const storageTypes = [
                 { id: 'dir', label: 'Directory', icon: '📁' },
@@ -966,6 +992,7 @@
                 if (activeSection === 'ceph') fetchCephData();
                 if (activeSection === 'metricserver') loadMetricServers();
                 if (activeSection === 'subscriptions') loadSubscriptions();
+                if (activeSection === 'storage') readOcfs2Stores();
             }, [activeSection, clusterId]);
 
             const loadMetricServers = async () => {
@@ -977,8 +1004,20 @@
                 }
             };
 
+            // LW Nov 2026 - from the OCFS2 status, the background's cache: no node is asked. A read
+            // that fails changes nothing; the server refuses the plain delete of such a storage
+            const readOcfs2Stores = async () => {
+                const cid = clusterId;
+                const my = ++ocfs2Seq.current;
+                const r = await crOcCall(getAuthHeaders, 'GET', `${crOcBase(cid)}/status`, undefined, 30000);
+                if (my < ocfs2Shown.current || !r.ok || !Array.isArray(r.data.domains)) return;
+                ocfs2Shown.current = my;
+                setOcfs2Stores({ cid, ids: crOcManagedStores(r.data) });
+            };
+
             // NS: Dedicated function to refresh only storage list without full reload
             const refreshStorage = async () => {
+                readOcfs2Stores();
                 try {
                     const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/storage`);
                     if (res?.ok) {
@@ -989,6 +1028,35 @@
                 } catch (e) {
                     console.error('Error refreshing storage:', e);
                 }
+            };
+
+            const readMultipath = async () => {
+                setMultipathLoading(true);
+                try {
+                    const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/multipath/status`);
+                    if (res.ok) {
+                        const data = await res.json();
+                        setMultipathStatus(data);
+                        setMultipathFailed(false);
+                    } else setMultipathFailed(true);
+                } catch (e) {
+                    console.error('Failed to get multipath status:', e);
+                    setMultipathFailed(true);
+                }
+                setMultipathLoading(false);
+            };
+            const openMultipathSetup = async () => {
+                // Load current status first
+                setMultipathLoading(true);
+                try {
+                    const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/multipath/status`);
+                    if (res.ok) {
+                        setMultipathStatus(await res.json());
+                    }
+                } catch (e) {}
+                setMultipathLoading(false);
+                setMultipathSetupData(d => ({ ...d, allow_package_install: false }));
+                setShowMultipathSetup(true);
             };
 
             const loadSubscriptions = async () => {
@@ -1693,6 +1761,7 @@
             };
 
             const deleteStorage = async (storageId) => {
+                if (ocfs2Managed(storageId) || ocfs2Unread(storageId)) return;
                 if (!confirm(t('deleteStorageConfirm'))) return;
                 try {
                     const res = await fetch(`${API_URL}/clusters/${clusterId}/datacenter/storage/${storageId}`, { 
@@ -1982,12 +2051,12 @@
             // LW Nov 2026 - the redesigned summary draws from what the dashboard holds: it does not wait for the reads below.
             // Another section still waits for them, with the section list kept so the summary stays one click away
             const crSummary = isCorpRedesigned && !!crDc;
-            if (loading && crSummary && activeSection !== 'summary') {
+            if (loading && crSummary && activeSection !== 'summary' && activeSection !== 'ocfs2') {
                 return (
                     <div className="flex gap-0" data-cr-dc-wait="">
                         <div className="corp-subnav" style={{position: 'sticky', top: 0, alignSelf: 'flex-start'}}>
                             {sections.map(section => (
-                                <button key={section.id} type="button" onClick={() => setActiveSection(section.id)}
+                                <button key={section.id} type="button" onClick={() => setActiveSection(section.id)} title={section.id === 'ocfs2' ? t('ocfs2Title') : undefined}
                                     className={`corp-subnav-item ${activeSection === section.id ? 'active' : ''}`} style={{display: 'flex', alignItems: 'center', gap: 6}}>
                                     <section.icon style={{width: 14, height: 14, flexShrink: 0}} />
                                     <span>{t(section.labelKey)}</span>
@@ -2001,7 +2070,7 @@
                     </div>
                 );
             }
-            if (loading && !(crSummary && activeSection === 'summary')) {
+            if (loading && !(crSummary && (activeSection === 'summary' || activeSection === 'ocfs2'))) {
                 return (
                     <div className="flex items-center justify-center h-64">
                         <Icons.RotateCw />
@@ -2095,6 +2164,7 @@
                                 <button
                                     key={section.id}
                                     onClick={() => setActiveSection(section.id)}
+                                    title={section.id === 'ocfs2' ? t('ocfs2Title') : undefined}
                                     className={`corp-subnav-item ${activeSection === section.id ? 'active' : ''}`}
                                     style={{display: 'flex', alignItems: 'center', gap: 6}}
                                 >
@@ -2111,6 +2181,7 @@
                                     <button
                                         key={section.id}
                                         onClick={() => setActiveSection(section.id)}
+                                        title={section.id === 'ocfs2' ? t('ocfs2Title') : undefined}
                                         className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-sm transition-all ${
                                             activeSection === section.id
                                                 ? 'bg-proxmox-orange text-white'
@@ -2127,7 +2198,7 @@
                     )}
 
                     {/* Content */}
-                    <div className={`flex-1 ${isCorporate ? 'space-y-3 p-3' : 'space-y-6'}`}>
+                    <div className={`flex-1 ${isCorporate ? 'space-y-3 p-3' : 'space-y-6'}${isCorpRedesigned ? ' min-w-0' : ''}`}>
                         {/* LW: Mar 2026 - corporate section header for active section */}
                         {isCorporate && (() => {
                             const sec = sections.find(s => s.id === activeSection);
@@ -2586,8 +2657,18 @@
                         {/* Storage */}
                         {activeSection === 'storage' && (
                             <div className={isCorporate ? 'space-y-2' : 'space-y-4'}>
+                                {/* LW Dec 2026 - the redesign lists storage.cfg in a kit table */}
+                                {isCorpRedesigned && (
+                                    <CrBoundary key={clusterId} id="dc-storage">
+                                        <CrDcStorage rows={storage} managed={ocfs2Managed} unread={ocfs2Unread}
+                                            onRefresh={refreshStorage} onAdd={() => setShowAddStorage(true)}
+                                            onEdit={s => { setNewStorage({ ...s, enabled: !s.disable }); setShowAddStorage(true); }}
+                                            onDelete={deleteStorage} onOpenOcfs2={ocView ? () => setActiveSection('ocfs2') : null} />
+                                        <CrDcMultipath status={multipathStatus} loading={multipathLoading} stale={multipathFailed} onRefresh={readMultipath} onSetup={openMultipathSetup} />
+                                    </CrBoundary>
+                                )}
                                 {/* NS: corporate storage cards variant */}
-                                {isCorporate && (
+                                {isCorporate && !isCorpRedesigned && (
                                     <div style={{background: 'var(--corp-header-bg)', border: '1px solid var(--corp-border-medium)'}}>
                                         <div className="flex justify-between items-center" style={{padding: '6px 12px', borderBottom: '1px solid var(--corp-divider)'}}>
                                             <span className="text-[12px] font-medium" style={{color: 'var(--corp-text-secondary)'}}>Storage Configuration</span>
@@ -2610,7 +2691,13 @@
                                                     <span className="text-[11px] flex-1 truncate" style={{color: 'var(--corp-text-muted)'}}>{s.path || s.server || s.pool || s.portal || s.export || ''}</span>
                                                     <div className="flex gap-0.5 ml-auto">
                                                         <button onClick={() => { setNewStorage({...s, enabled: !s.disable}); setShowAddStorage(true); }} className="corp-action-btn" title="Edit"><Icons.Cog style={{width: 13, height: 13}} /></button>
-                                                        <button onClick={() => deleteStorage(s.storage)} className="corp-action-btn danger" title={t('delete')}><Icons.Trash style={{width: 13, height: 13}} /></button>
+                                                        {ocfs2Managed(s.storage) ? (
+                                                            <span className="corp-action-btn" title={t('ocfs2DeleteInPanel')} data-ocfs2-managed={s.storage}><Icons.Lock style={{width: 13, height: 13}} /></span>
+                                                        ) : ocfs2Unread(s.storage) ? (
+                                                            <span className="corp-action-btn" title={t('ocfs2DeleteUnread')} data-ocfs2-unread={s.storage} style={{opacity: 0.4, cursor: 'not-allowed'}}><Icons.Trash style={{width: 13, height: 13}} /></span>
+                                                        ) : (
+                                                            <button onClick={() => deleteStorage(s.storage)} className="corp-action-btn danger" title={t('delete')}><Icons.Trash style={{width: 13, height: 13}} /></button>
+                                                        )}
                                                     </div>
                                                 </div>
                                             );
@@ -2713,13 +2800,23 @@
                                                                 >
                                                                     <Icons.Cog />
                                                                 </button>
-                                                                <button 
-                                                                    onClick={() => deleteStorage(s.storage)} 
-                                                                    className="p-1.5 hover:bg-red-500/20 rounded text-red-400 transition-colors" 
-                                                                    title={t('delete')}
-                                                                >
-                                                                    <Icons.Trash />
-                                                                </button>
+                                                                {ocfs2Managed(s.storage) ? (
+                                                                    <span className="p-1.5 text-gray-500" title={t('ocfs2DeleteInPanel')} data-ocfs2-managed={s.storage}>
+                                                                        <Icons.Lock />
+                                                                    </span>
+                                                                ) : ocfs2Unread(s.storage) ? (
+                                                                    <span className="p-1.5 text-gray-500 opacity-50 cursor-not-allowed" title={t('ocfs2DeleteUnread')} data-ocfs2-unread={s.storage}>
+                                                                        <Icons.Trash />
+                                                                    </span>
+                                                                ) : (
+                                                                    <button
+                                                                        onClick={() => deleteStorage(s.storage)}
+                                                                        className="p-1.5 hover:bg-red-500/20 rounded text-red-400 transition-colors"
+                                                                        title={t('delete')}
+                                                                    >
+                                                                        <Icons.Trash />
+                                                                    </button>
+                                                                )}
                                                             </div>
                                                         </td>
                                                     </tr>
@@ -2731,6 +2828,7 @@
                                 )}
 
                                 {/* Multipath Easy Setup */}
+                                {!isCorpRedesigned && (
                                 <div className={isCorporate ? '' : 'bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden'} style={isCorporate ? {background: 'var(--corp-header-bg)', border: '1px solid var(--corp-border-medium)'} : undefined}>
                                     <div className={isCorporate ? 'flex justify-between items-center' : 'p-4 border-b border-proxmox-border flex justify-between items-center'} style={isCorporate ? {padding: '6px 12px', borderBottom: '1px solid var(--corp-divider)'} : undefined}>
                                         <h3 className={isCorporate ? 'text-[12px] font-medium flex items-center gap-2' : 'font-semibold flex items-center gap-2'} style={isCorporate ? {color: 'var(--corp-text-secondary)'} : undefined}>
@@ -2739,37 +2837,14 @@
                                         </h3>
                                         <div className="flex gap-2">
                                             <button
-                                                onClick={async () => {
-                                                    setMultipathLoading(true);
-                                                    try {
-                                                        const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/multipath/status`);
-                                                        if (res.ok) {
-                                                            const data = await res.json();
-                                                            setMultipathStatus(data);
-                                                        }
-                                                    } catch (e) {
-                                                        console.error('Failed to get multipath status:', e);
-                                                    }
-                                                    setMultipathLoading(false);
-                                                }}
+                                                onClick={readMultipath}
                                                 className="flex items-center gap-2 px-3 py-1.5 bg-proxmox-dark hover:bg-proxmox-hover border border-proxmox-border rounded-lg text-sm"
                                             >
                                                 <Icons.RefreshCw className={multipathLoading ? 'animate-spin' : ''} />
                                                 {t('refresh')}
                                             </button>
                                             <button
-                                                onClick={async () => {
-                                                    // Load current status first
-                                                    setMultipathLoading(true);
-                                                    try {
-                                                        const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/multipath/status`);
-                                                        if (res.ok) {
-                                                            setMultipathStatus(await res.json());
-                                                        }
-                                                    } catch (e) {}
-                                                    setMultipathLoading(false);
-                                                    setShowMultipathSetup(true);
-                                                }}
+                                                onClick={openMultipathSetup}
                                                 className="flex items-center gap-2 px-3 py-1.5 bg-purple-600 hover:bg-purple-700 rounded-lg text-sm"
                                             >
                                                 <Icons.Zap /> Easy Setup
@@ -2807,6 +2882,11 @@
                                                         <div className="text-xs text-gray-400">Failed</div>
                                                     </div>
                                                 </div>
+                                                {(multipathStatus.name_conflicts || []).length > 0 && (
+                                                    <div className="text-xs text-yellow-400 bg-yellow-500/10 border border-yellow-500/30 rounded-lg p-2">
+                                                        {t('mpNameConflict').replace('{names}', () => multipathStatus.name_conflicts.join(', '))}
+                                                    </div>
+                                                )}
 
                                                 {/* Per-Node Status */}
                                                 {Object.entries(multipathStatus.nodes || {}).map(([nodeName, nodeData]) => (
@@ -2817,7 +2897,16 @@
                                                                 {nodeName}
                                                             </span>
                                                             <div className="flex items-center gap-2">
-                                                                {nodeData.running ? (
+                                                                {nodeData.managed_by_pve && (
+                                                                    <span className="px-2 py-0.5 bg-blue-500/20 text-blue-400 rounded text-xs" title={t('mpManagedByPveHint')}>{t('mpManagedByPve')}</span>
+                                                                )}
+                                                                {/* LW Nov 2026 - a node that did not answer is unknown, not "not installed"; one whose
+                                                                    maps could not be read is no green "running" over an empty device list either */}
+                                                                {nodeData.state === 'unknown' ? (
+                                                                    <span className="px-2 py-0.5 bg-gray-500/20 text-gray-400 rounded text-xs">{t('mpNoAnswer')}</span>
+                                                                ) : nodeData.state === 'error' ? (
+                                                                    <span className="px-2 py-0.5 bg-red-500/20 text-red-400 rounded text-xs">{t('mpNotReadable')}</span>
+                                                                ) : nodeData.running ? (
                                                                     <span className="px-2 py-0.5 bg-green-500/20 text-green-400 rounded text-xs">multipathd running</span>
                                                                 ) : nodeData.installed ? (
                                                                     <span className="px-2 py-0.5 bg-yellow-500/20 text-yellow-400 rounded text-xs">installed but stopped</span>
@@ -2830,7 +2919,10 @@
                                                             <div className="mt-2 space-y-1">
                                                                 {nodeData.devices.map((dev, idx) => (
                                                                     <div key={idx} className="flex items-center justify-between text-sm bg-proxmox-card/50 rounded px-2 py-1">
-                                                                        <span className="font-mono text-purple-400">/dev/mapper/{dev.name}</span>
+                                                                        <span className="flex items-baseline gap-2 min-w-0">
+                                                                            <span className="font-mono text-purple-400">/dev/mapper/{dev.name}</span>
+                                                                            {dev.wwid && <span className="font-mono text-xs text-gray-500 truncate" title={dev.by_id || dev.wwid}>{t('mpWwid')} {dev.wwid}</span>}
+                                                                        </span>
                                                                         <div className="flex items-center gap-3">
                                                                             <span className="text-gray-400">{dev.size_gb} GB</span>
                                                                             <span className={`px-2 py-0.5 rounded text-xs ${
@@ -2854,6 +2946,12 @@
                                         )}
                                     </div>
                                 </div>
+                                )}
+
+                                {/* LW Nov 2026 - OCFS2 shared datastores live in Corporate Redesigned (its own entry); the other layouts say where */}
+                                {!isCorpRedesigned && (
+                                    <p className="text-xs text-gray-400" data-ocfs2-hint="">{t('ocfs2OnlyInRedesign')}</p>
+                                )}
 
                                 {/* Multipath Easy Setup Modal */}
                                 {showMultipathSetup && (
@@ -2872,8 +2970,9 @@
                                                 <div className="bg-blue-500/10 border border-blue-500/30 rounded-lg p-3 text-sm">
                                                     <p className="text-blue-400 font-medium mb-1">What this does:</p>
                                                     <ul className="text-gray-300 text-xs space-y-1 list-disc list-inside">
-                                                        <li>Installs multipath-tools on all nodes (if not already installed)</li>
-                                                        <li>Generates optimized multipath.conf for your storage vendor</li>
+                                                        <li>{t('mpWhatInstall')}</li>
+                                                        <li>{t('mpWhatConfig')}</li>
+                                                        <li>{t('mpWhatPve')}</li>
                                                         <li>Enables and starts multipathd service</li>
                                                         <li>Scans for existing multipath devices</li>
                                                     </ul>
@@ -2889,11 +2988,13 @@
                                                         <div className="grid grid-cols-2 md:grid-cols-3 gap-2 text-xs">
                                                             {Object.entries(multipathStatus.nodes || {}).map(([nodeName, nodeData]) => (
                                                                 <div key={nodeName} className="flex items-center gap-2">
-                                                                    <span className={`w-2 h-2 rounded-full ${nodeData.running ? 'bg-green-500' : nodeData.installed ? 'bg-yellow-500' : 'bg-gray-500'}`}></span>
+                                                                    <span className={`w-2 h-2 rounded-full ${nodeData.running ? 'bg-green-500' : nodeData.installed ? 'bg-yellow-500' : nodeData.running == null ? 'bg-red-500' : 'bg-gray-500'}`}></span>
                                                                     <span>{nodeName}</span>
                                                                     <span className="text-gray-500">
-                                                                        {nodeData.running ? '(active)' : nodeData.installed ? '(stopped)' : '(not installed)'}
+                                                                        {nodeData.running ? '(active)' : nodeData.installed ? '(stopped)'
+                                                                            : nodeData.running == null ? `(${nodeData.state === 'unknown' ? t('mpNoAnswer') : t('mpNotReadable')})` : '(not installed)'}
                                                                     </span>
+                                                                    {nodeData.managed_by_pve && <span className="text-blue-400">{t('mpManagedByPve')}</span>}
                                                                 </div>
                                                             ))}
                                                         </div>
@@ -2942,8 +3043,10 @@
                                                                         <Icons.Server className="w-3 h-3 text-gray-400" />
                                                                         <span className="text-sm">{name}</span>
                                                                         {nodeStatus && (
-                                                                            <span className={`text-xs ml-auto ${nodeStatus.running ? 'text-green-500' : nodeStatus.installed ? 'text-yellow-500' : 'text-gray-500'}`}>
-                                                                                {nodeStatus.running ? 'active' : nodeStatus.installed ? 'stopped' : 'not installed'}
+                                                                            <span className={`text-xs ml-auto ${nodeStatus.running ? 'text-green-500' : nodeStatus.installed ? 'text-yellow-500' : nodeStatus.running == null ? 'text-red-400' : 'text-gray-500'}`}>
+                                                                                {nodeStatus.managed_by_pve ? `${t('mpManagedByPve')} · ` : ''}
+                                                                                {nodeStatus.running ? 'active' : nodeStatus.installed ? 'stopped'
+                                                                                    : nodeStatus.running == null ? (nodeStatus.state === 'unknown' ? t('mpNoAnswer') : t('mpNotReadable')) : 'not installed'}
                                                                             </span>
                                                                         )}
                                                                     </label>
@@ -3007,7 +3110,23 @@
                                                         <span className="text-sm">Write multipath.conf (uncheck to keep existing config)</span>
                                                     </label>
                                                     <p className="text-xs text-gray-500 mt-1 ml-6">
-                                                        If unchecked, only installs/enables multipathd without changing existing configuration.
+                                                        {t('mpKeepExistingHint')}
+                                                    </p>
+                                                </div>
+
+                                                <div>
+                                                    <label className="flex items-start gap-2 cursor-pointer">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={multipathSetupData.allow_package_install === true}
+                                                            onChange={e => setMultipathSetupData({...multipathSetupData, allow_package_install: e.target.checked})}
+                                                            className="w-4 h-4 rounded mt-0.5"
+                                                            data-multipath-allow-packages
+                                                        />
+                                                        <span className="text-sm">{t('mpAllowInstall')}</span>
+                                                    </label>
+                                                    <p className="text-xs text-gray-500 mt-1 ml-6">
+                                                        {t('mpAllowInstallHint')}
                                                     </p>
                                                 </div>
 
@@ -3027,9 +3146,17 @@
                                                                             {r.success ? '✓' : '✗'}
                                                                         </span>
                                                                         <span className="font-medium">{r.node}</span>
-                                                                        {r.skipped_config && <span className="text-yellow-400">(config preserved)</span>}
+                                                                        {r.managed_by_pve ? (
+                                                                            <span className="px-1.5 py-0.5 bg-blue-500/20 text-blue-400 rounded">{t('mpManagedByPve')}</span>
+                                                                        ) : r.skipped_config && <span className="text-yellow-400">(config preserved)</span>}
+                                                                        {r.code === 'package_missing' && <span className="px-1.5 py-0.5 bg-yellow-500/20 text-yellow-400 rounded">{t('mpPackageMissing')}</span>}
+                                                                        {r.code === 'sudo_refused' && <span className="px-1.5 py-0.5 bg-red-500/20 text-red-400 rounded">{t('mpSudoRefused')}</span>}
                                                                     </div>
+                                                                    {r.managed_by_pve && <p className="text-blue-300 text-xs ml-5 mt-0.5">{t('mpManagedByPveHint')}</p>}
                                                                     {r.error && <p className="text-red-400 text-xs ml-5 mt-0.5">{r.error}</p>}
+                                                                    {(r.steps || []).filter(s => s.action === 'config' && s.backup).map((s, bi) => (
+                                                                        <p key={bi} className="text-gray-400 text-xs ml-5 mt-0.5 font-mono">{t('mpBackupKept').replace('{path}', () => s.backup)}</p>
+                                                                    ))}
                                                                     {r.steps && r.steps.length > 0 && !r.success && (
                                                                         <div className="ml-5 mt-1 space-y-0.5 text-gray-500">
                                                                             {r.steps.map((step, si) => (
@@ -3898,6 +4025,13 @@
                                     </div>
                                 )}
                             </div>
+                        )}
+
+                        {/* LW Dec 2026 - OCFS2 shared datastores, a view of its own in Corporate Redesigned */}
+                        {activeSection === 'ocfs2' && isCorpRedesigned && (
+                            <CrBoundary key={clusterId} id="dc-ocfs2">
+                                <CrOcfs2 key={clusterId} clusterId={clusterId} onJobEnd={refreshStorage} />
+                            </CrBoundary>
                         )}
 
                         {/* SDN - Software Defined Networking - NS Feb 2026 */}

@@ -5,7 +5,7 @@
 
         // LW Nov 2026 - linked mode: the console of another site's guest or node opens on this
         // instance's main port, which tunnels it to that site (api/federation_relay.py). null for a
-        // cluster of this site, whose consoles keep their own servers
+        // cluster of this site, whose console sockets the callers build themselves
         function fedConsoleUrl(clusterId, params) {
             if (!String(clusterId || '').includes('~')) return null;
             const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -13,9 +13,10 @@
             return `${proto}//${window.location.host}/api/federation/console?${q}`;
         }
 
-        function getNodeProxmoxUrl(nodeIp = '', nodeName = '') {
-            if (!nodeIp || !nodeName) return null;
-            return `https://${nodeIp.trim()}:8006/#v1:0:=${encodeURIComponent(`node/${nodeName}`)}:4:=aptrepositories:=contentIso:::9::`;
+        // JB Nov 2026 (#1381) - the cluster's node suffix wins over the address, as on the node cards
+        function getNodeProxmoxUrl(nodeIp = '', nodeName = '', nodeUiSuffix = '') {
+            if (!nodeName || (!(nodeIp || '').trim() && !(nodeUiSuffix || '').trim())) return null;
+            return getProxmoxObjectUrl({ kind: 'node', name: nodeName, node_ip: nodeIp, node_ui_suffix: nodeUiSuffix });
         }
 
         // LW Oct 2026 (#1163) - the DNS read keeps why it failed. Mapped to {} like the other
@@ -72,7 +73,7 @@
             const wsRef = useRef(null);
             const termRef = useRef(null);
             const statusRef = useRef('loading');
-            const { sessionId, reverseProxyEnabled } = useAuth();
+            const { sessionId } = useAuth();
 
             // Keep statusRef in sync
             useEffect(() => {
@@ -252,9 +253,9 @@
                         // NS May 2026 — show the SSH auth dialog as soon as we
                         // know (or fail to know) the node IP, NOT when the
                         // WebSocket sends `need_credentials`. Air-gap deployments
-                        // were hitting silent WS handshake failures (self-signed
-                        // cert on port +2 not yet trusted, or reverse-proxy not
-                        // forwarding the secondary port) — the prior flow gated
+                        // were hitting silent WS handshake failures (back then a
+                        // self-signed cert on a port of its own, or a reverse proxy
+                        // not forwarding it) - the prior flow gated
                         // the form on a server message that never arrived, so
                         // the user just saw a blank terminal with no way to
                         // enter credentials. Proactive form ⇒ always visible.
@@ -277,21 +278,16 @@
                         // that nothing shows and nothing closes
                         if (cleanup) return;
 
-                        // Connect WebSocket - Shell runs on main port + 2 (unless reverse proxy port set)
+                        // LW Nov 2026 - the shell is a socket of the page's own address, port and all:
+                        // the SSH console server on port+2 is gone
                         const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-                        const mainPort = parseInt(window.location.port) || (window.location.protocol === 'https:' ? 443 : 80);
-                        
-                        let sshPortNum = reverseProxyEnabled ? mainPort : mainPort + 2;
-                        if (reverseProxyEnabled) {
-                            console.log(`Using main port for SSH (Reverse Proxy Enabled): ${sshPortNum}`);
-                        }
-
+                        const sshPortNum = parseInt(window.location.port) || (window.location.protocol === 'https:' ? 443 : 80);
                         setSshPort(sshPortNum);
                         // no ?ip= any more: the server resolves the node and would not take one (#1143)
                         const wsUrl = fedConsoleUrl(clusterId, { token: wsToken, kind: 'shell', node })
-                            || `${wsProtocol}//${window.location.hostname}:${sshPortNum}/api/clusters/${clusterId}/nodes/${node}/shellws?token=${encodeURIComponent(wsToken)}`;
+                            || `${wsProtocol}//${window.location.host}/api/clusters/${clusterId}/nodes/${node}/shellws?token=${encodeURIComponent(wsToken)}`;
                         
-                        term.write(`${t('connectingWs')} (Port ${sshPortNum})...\r\n`);
+                        term.write(`${t('connectingWs')}...\r\n`);
                         // NS: Mar 2026 - don't log wsUrl, contains session token
                         
                         ws = new WebSocket(wsUrl);
@@ -372,30 +368,14 @@
                         ws.onerror = (err) => {
                             console.error('WebSocket error:', err);
                             if (!cleanup) {
-                                const isHttps = window.location.protocol === 'https:';
-                                const displayPort = sshPort || sshPortNum;
-                                
-                                // Get translated messages
+                                // same origin as the page: no certificate of another port to accept
                                 const errorTitle = t('wsConnectionFailed');
-                                const certTitle = t('certInstructions');
-                                const step1 = t('certStep1');
-                                const step2 = t('certStep2');
-                                const step3 = t('certStep3');
                                 const checkLogs = t('checkServerLogs');
                                 
                                 term.write('\r\n\x1b[31m═══════════════════════════════════════════\x1b[0m\r\n');
                                 term.write(`\x1b[31m  ${errorTitle}\x1b[0m\r\n`);
                                 term.write('\x1b[31m═══════════════════════════════════════════\x1b[0m\r\n\r\n');
-                                
-                                if (isHttps) {
-                                    term.write(`\x1b[33m⚠️  ${certTitle}\x1b[0m\r\n\r\n`);
-                                    term.write(`\x1b[36m${step1}\x1b[0m\r\n`);
-                                    term.write(`   \x1b[4mhttps://${window.location.hostname}:${displayPort}/\x1b[0m\r\n\r\n`);
-                                    term.write(`\x1b[36m${step2}\x1b[0m\r\n\r\n`);
-                                    term.write(`\x1b[36m${step3}\x1b[0m\r\n\r\n`);
-                                } else {
-                                    term.write(`\x1b[90m${checkLogs}\x1b[0m\r\n`);
-                                }
+                                term.write(`\x1b[90m${checkLogs}\x1b[0m\r\n`);
                                 setStatus('error');
                             }
                         };
@@ -716,12 +696,15 @@
             const [status, setStatus] = useState('loading');
             const wsRef = useRef(null);
             const termRef = useRef(null);
-            const { sessionId, reverseProxyEnabled } = useAuth();
+            const { sessionId } = useAuth();
 
             useEffect(() => {
                 if (initRef.current || !containerRef.current) return;
                 initRef.current = true;
-                let term = null, ws = null, fitAddon = null, cleanup = false;
+                // LW Dec 2026 - closed means closed: the resize listener goes with the terminal (each
+                // closed one kept its listener, the disposed xterm and its scrollback until a reload),
+                // and a terminal closed while it still connects opens no socket afterwards
+                let term = null, ws = null, fitAddon = null, cleanup = false, handleResize = null;
 
                 const _airGap = (() => {
                     try { return localStorage.getItem('pegaprox-air-gap') === '1'; }
@@ -806,10 +789,12 @@
                             termInfo = await r.json();
                             if (!termInfo.success) throw new Error(termInfo.error || 'termproxy failed');
                         } catch (e) {
+                            if (cleanup) return;
                             term.write(`\r\n\x1b[31mFailed to get termproxy ticket: ${e.message}\x1b[0m\r\n`);
                             setStatus('error');
                             return;
                         }
+                        if (cleanup) return;
 
                         // Step 2: get short-lived WS token (avoids leaking session in URL)
                         let wsToken = '';
@@ -820,18 +805,12 @@
                             });
                             if (r.ok) wsToken = (await r.json()).token;
                         } catch (_) {}
+                        if (cleanup) return;
 
-                        // Step 3: open WS to standalone server (port +2)
-                        // Same server as /shellws — clean `websockets` lib, no flask-sock framing bug.
+                        // Step 3: open the WS on the page's own address. LW Nov 2026 - the
+                        // terminal used to live on the SSH console server at port+2 only, so a
+                        // proxy that sends everything to one port had none (#539 was half of it)
                         const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-                        const mainPort = parseInt(window.location.port) || (window.location.protocol === 'https:' ? 443 : 80);
-                        // MK 2026-06-11 (#539 markushergeth): this was gated on the
-                        // window.__pegaproxReverseProxy global, which isn't reliably set —
-                        // so behind a reverse proxy the term WS still went to main+2 (e.g.
-                        // :445) and Caddy/nginx couldn't route it. Key off reverseProxyEnabled
-                        // from the auth context like the VNC + node-shell paths already do.
-                        const sshPort = reverseProxyEnabled ? mainPort : (mainPort + 2);
-                        if (reverseProxyEnabled) console.log(`Using main port for Term (Reverse Proxy Enabled): ${sshPort}`);
                         // NS 2026-06-05 (C-1): auth_ticket (cluster PVEAuthCookie) is
                         // no longer passed through the browser — the WS server fetches
                         // it server-side from the cluster context. Only the scoped
@@ -845,7 +824,7 @@
                         }).toString();
                         const wsUrl = fedConsoleUrl(clusterId, { token: wsToken, kind: 'term', node: vm.node, type: vm.type, vmid: String(vm.vmid),
                                                                  ticket: termInfo.ticket, port: String(termInfo.port), host: termInfo.host, user: termInfo.user || '' })
-                            || `${wsProto}//${window.location.hostname}:${sshPort}/api/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/termwebsocket?${params}`;
+                            || `${wsProto}//${window.location.host}/api/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/termwebsocket?${params}`;
 
                         ws = new WebSocket(wsUrl);
                         wsRef.current = ws;
@@ -903,7 +882,7 @@
                         term.onData((d) => {
                             if (ws.readyState === WebSocket.OPEN) ws.send(d);
                         });
-                        const handleResize = () => {
+                        handleResize = () => {
                             if (!fitAddon) return;
                             fitAddon.fit();
                             if (ws.readyState === WebSocket.OPEN) {
@@ -919,6 +898,8 @@
                 start();
                 return () => {
                     cleanup = true;
+                    if (handleResize) window.removeEventListener('resize', handleResize);
+                    handleResize = null;
                     if (ws) try { ws.close(); } catch (_) {}
                     if (term) try { term.dispose(); } catch (_) {}
                 };
@@ -2410,7 +2391,8 @@
         // LW Oct 2026 - Set up QDevice next to Continue anyway of a rolling update held for its quorum,
         // where the cluster has no QDevice and an even node count. The gate counts the vote of a
         // connected QDevice, so the plain Continue goes on once it is set up.
-        function QdeviceQuorumButton({ clusterId, clusterName, held, onChanged }) {
+        // LW Dec 2026 - cr: the button of the Corporate Redesigned updates page, in its kit
+        function QdeviceQuorumButton({ clusterId, clusterName, held, onChanged, cr = false }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const access = useQnetdAccess();
@@ -2430,12 +2412,16 @@
             const close = () => { setOpen(false); qnetdAccess.at = 0; if (onChanged) onChanged(); };
             return (
                 <>
-                    {access && absent && even && (
+                    {access && absent && even && (cr ? (
+                        <CrButton icon={<Icons.Scale />} onClick={() => setOpen(true)} title={t('qdevQuorumHint')} data-cr-upd-act="qdevice">
+                            {t('qdevSetup')}
+                        </CrButton>
+                    ) : (
                         <button type="button" onClick={() => setOpen(true)} data-testid="rolling-qdevice-setup" title={t('qdevQuorumHint')}
                             className="px-4 py-2 bg-proxmox-orange hover:bg-orange-600 text-white rounded-lg text-sm font-medium flex items-center gap-2 transition-colors">
                             <Icons.Scale />{t('qdevSetup')}
                         </button>
-                    )}
+                    ))}
                     {open && <QdeviceSetupDialog clusterId={clusterId} clusterName={clusterName} nodeCount={nodes} onClose={close} />}
                 </>
             );
@@ -3300,6 +3286,20 @@
             return t('qdeviceConnectedOf').replace('{up}', answered.filter(n => n.connected).length).replace('{n}', answered.length);
         }
 
+        // the one next step for nodes without a daemon, by the node count of the cluster: set up
+        // again only where Proxmox VE supports a QDevice. The buttons are named by their own labels,
+        // and only for someone who has them (access: useQnetdAccess); anyone else is told who does
+        function qdeviceMissingStep(t, count, access) {
+            const even = count % 2 === 0;
+            if (!access) return even ? t('qdeviceMissingEvenAdmin') : t('qdeviceMissingOddAdmin').replace('{n}', () => String(count));
+            const removeLabel = () => t('qdevRemove');
+            if (even) {
+                return t('qdeviceMissingEven').replace('{remove}', removeLabel).replace('{setup}', () => t('qdevSetup'))
+                    .replace('{install}', () => t('qdevInstallPackages'));
+            }
+            return t('qdeviceMissingOdd').replace('{remove}', removeLabel).replace('{n}', () => String(count));
+        }
+
         function QdeviceDot({ q }) {
             const { t } = useTranslation();
             const tone = qdeviceTone(q);
@@ -3308,6 +3308,8 @@
 
         function QdeviceDetail({ q, clusterName, clusterId, corporate = false, onClose, onChanged }) {
             const { t } = useTranslation();
+            // what QdeviceRemoveButton checks too: whether this user has Remove and Set up at all
+            const access = useQnetdAccess();
             const d = q && q.present ? q : null;
             const muted = corporate ? { color: 'var(--corp-text-secondary)' } : undefined;
             const remove = (
@@ -3342,6 +3344,27 @@
                 <div data-qdevice-stale="" className={corporate ? 'p-2 text-[12px]' : 'bg-yellow-500/10 border border-yellow-500/30 rounded p-3 text-sm text-yellow-300'}
                     style={corporate ? { border: '1px solid var(--color-warning)', color: 'var(--color-warning)' } : undefined}>
                     {t('qdeviceStale')}
+                </div>
+            ) : null;
+            // LW Nov 2026 - nodes that answered without a daemon next to a QDevice: what a node that
+            // joined after the setup looks like, or one whose daemon stopped. Not asked or no answer
+            // says nothing either way, and a stale read is no reason to send anyone off removing it
+            const nodeCount = ((d && d.nodes) || []).length;
+            const lacking = d && !d.stale ? (d.nodes || []).filter(n => n && n.answered && n.present === false).map(n => n.node) : [];
+            const warnColor = corporate ? { color: 'var(--color-warning)' } : undefined;
+            const lackNote = lacking.length ? (
+                <div data-qdevice-lacking={lacking.join(',')} data-qdevice-lacking-count={nodeCount % 2 === 0 ? 'even' : 'odd'}
+                    className={corporate ? 'flex items-start gap-2 p-2 text-[12px]' : 'flex items-start gap-2 bg-yellow-500/10 border border-yellow-500/30 rounded p-3 text-sm text-gray-300'}
+                    style={corporate ? { border: '1px solid var(--color-warning)', color: 'var(--corp-text-secondary)' } : undefined}>
+                    <span className={corporate ? 'flex flex-shrink-0' : 'flex flex-shrink-0 text-yellow-300'} style={warnColor}><Icons.AlertTriangle /></span>
+                    <div className="space-y-1">
+                        <div className={corporate ? 'font-medium' : 'font-medium text-yellow-300'} style={warnColor}>
+                            {t('qdeviceMissingNodes').replace('{nodes}', () => lacking.join(', '))}
+                        </div>
+                        <div>{t('qdeviceMissingWhy')}</div>
+                        <div data-qdevice-lacking-step={access ? 'buttons' : 'admin'}>{qdeviceMissingStep(t, nodeCount, access)}</div>
+                        <div data-qdevice-lacking-stopped="">{t('qdeviceMissingStopped')}</div>
+                    </div>
                 </div>
             ) : null;
             const rows = ((d && d.nodes) || []).map(n => {
@@ -3399,6 +3422,7 @@
                     <div className="p-4 space-y-4">
                         {note}
                         {staleNote}
+                        {lackNote}
                         {!d &&<div className="text-[13px]" style={muted}>{t('qdeviceNoDaemon')}</div>}
                         {d && (
                             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -3443,6 +3467,7 @@
                         <div className="flex-1 overflow-y-auto p-4 space-y-4 text-sm">
                             {note}
                             {staleNote}
+                            {lackNote}
                             {!d &&<div className="text-gray-400">{t('qdeviceNoDaemon')}</div>}
                             {d && (
                                 <>
@@ -3466,6 +3491,34 @@
             );
         }
 
+        // LW Dec 2026 (#1222) - the link speed of an interface of a node as GET .../netstats gives it
+        // (speed_mbps of its row, what /sys/class/net/<interface>/speed says): "10 Gbit/s",
+        // "2.5 Gbit/s", "100 Mbit/s". null where the kernel gave none (-1 of a virtual interface, a
+        // file nobody can read) or the number is no number. Nothing is added up: a bond shows what
+        // its own row says.
+        function formatLinkSpeed(mbps) {
+            if (typeof mbps !== 'number' || mbps <= 0) return null;
+            return mbps >= 1000 ? `${mbps / 1000} Gbit/s` : `${mbps} Mbit/s`;
+        }
+
+        // the speed_mbps of the row of an interface in the answer of .../netstats: undefined where
+        // the answer has no row for it
+        function nicLinkSpeed(rows, name) {
+            const row = (rows || []).find(r => r && r.iface === name);
+            return row ? row.speed_mbps : undefined;
+        }
+
+        // the badge of the link speed in the head of the card of an interface: the speed where the
+        // node gave one, a muted "unknown" where it gave none
+        function NicSpeed({ rows, name }) {
+            const { t } = useTranslation();
+            const said = formatLinkSpeed(nicLinkSpeed(rows, name));
+            return (
+                <span className={`text-xs bg-proxmox-card px-2 py-0.5 rounded ${said ? 'text-gray-300' : 'text-gray-500'}`}
+                      title={t('linkSpeed')} data-nic-speed={name}>{said || t('unknown')}</span>
+            );
+        }
+
         // Node Management Modal Component
         // NS: Full node management - shell, network, disks, etc.
         // Shell tab uses xterm.js (web terminal), pretty cool
@@ -3477,6 +3530,9 @@
             const [activeTab, setActiveTab] = useState('summary');
             const [loading, setLoading] = useState(true);
             const [data, setData] = useState({});
+            // LW Dec 2026 - the newest request of each tab: a read that comes back after a newer
+            // one of its tab was sent is dropped
+            const tabSeq = useRef({});
             const isXcpng = clusterType === 'xcpng';
 
             // NS: Disk creation modal state - Dec 2025
@@ -3554,6 +3610,8 @@
                 // unmounted its terminal right after it mounted: two sessions per visit
                 // the timeline loads itself (TimelineView)
                 if (tab === 'shell' || tab === 'timeline') return;
+                const mine = (tabSeq.current[tab] || 0) + 1;
+                tabSeq.current[tab] = mine;
                 setLoading(true);
                 try {
                     const endpoints = {
@@ -3597,7 +3655,9 @@
                         ? fetch(u, { credentials: 'include', headers: authHeaders }).catch(() => null).then(readNodeDns)
                         : fetch(u, { credentials: 'include', headers: authHeaders }).then(r => { statuses[i] = r.status; return r.ok ? r.json() : null; }).catch(() => null)));
 
-                    const newData = { ...data };
+                    // what this tab read, merged into the state as it is when the answer comes:
+                    // a copy taken when the request left would put back what another tab read since
+                    const newData = {};
                     if (tab === 'summary') newData.summary = results[0];
                     else if (tab === 'network') {
                         newData.network = results[0];
@@ -3637,7 +3697,7 @@
                             denied: statuses[0] === 403
                         };
                     }
-                    setData(newData);
+                    if (tabSeq.current[tab] === mine) setData(d => ({ ...d, ...newData }));
                 } catch (e) { console.error(e); }
                 setLoading(false);
             };
@@ -4424,6 +4484,8 @@
                                                                 <span className="font-medium text-white">{iface.iface}</span>
                                                                 <span className="text-xs text-gray-500 bg-proxmox-card px-2 py-0.5 rounded">{iface.type}</span>
                                                                 {iface.active && <span className="text-xs text-green-400 bg-green-500/10 px-2 py-0.5 rounded">Active</span>}
+                                                                {/* LW Dec 2026 (#1222) - the link speed beside the type, where the counters were read; classic Corporate as before */}
+                                                                {!isCorporate && data.netstats && <NicSpeed rows={data.netstats} name={iface.iface} />}
                                                             </div>
                                                             <div className="flex items-center gap-2">
                                                                 <button 
@@ -6057,7 +6119,6 @@
             const keymapRef = useRef('');
             const [isFullscreen, setIsFullscreen] = useState(false);
             const [connectionStatus, setConnectionStatus] = useState('connecting');
-            const [vncPort, setVncPort] = useState(null);
             const [rfb, setRfb] = useState(null);
             const rfbRef = useRef(null);
             const containerRef = useRef(null);
@@ -6070,7 +6131,14 @@
             // does come back doesn't sit on a two-minute timer.
             const maxRetries = 8;
             const retryDelayMs = (n) => Math.min(1000 * Math.pow(2, Math.max(0, n - 1)), 15000);
-            const { getAuthHeaders, sessionId, reverseProxyEnabled } = useAuth();
+            // LW Nov 2026 - but no retry for a console the server refused for its account (close
+            // 4429): trying again opens nothing until one of the account's consoles is closed.
+            // When the server still hung up the account's oldest instead, each retry on a shared
+            // account hung up a colleague's. noVNC's disconnect only tells clean from not, so
+            // the code is read off the socket itself.
+            const ACCOUNT_FULL_CLOSE = 4429;
+            const [refusedWhy, setRefusedWhy] = useState('');
+            const { getAuthHeaders, sessionId } = useAuth();
             // NS May 2026 — view-mode toggle. 'vnc' = noVNC graphical (default,
             // existing behaviour); 'term' = xterm.js via PVE termproxy. Per-modal
             // state so each open starts on the user's preferred mode.
@@ -6156,16 +6224,9 @@
                             console.warn('VNC WS token failed');
                         }
 
-                        // Build WebSocket URL - VNC runs on main port + 1 (unless reverse proxy port set)
+                        // Build WebSocket URL - LW Nov 2026: on the page's own address, port and
+                        // all; the VNC server on port+1 is gone
                         const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-                        const mainPort = parseInt(window.location.port) || (window.location.protocol === 'https:' ? 443 : 80);
-                        
-                        let vncPortNum = reverseProxyEnabled ? mainPort : mainPort + 1;
-                        if (reverseProxyEnabled) {
-                            console.log(`Using main port for VNC (Reverse Proxy Enabled): ${vncPortNum}`);
-                        }
-
-                        setVncPort(vncPortNum);
                         const stableQS = stableHandle ? `&enc_session=${encodeURIComponent(stableHandle.session_id)}` : '';
                         // MK Apr 2026 (#352 follow-up) — pass the JS-issued vncproxy
                         // ticket+port to the WS handler so it doesn't issue its OWN
@@ -6177,7 +6238,7 @@
                                 : '';
                         const wsUrl = fedConsoleUrl(clusterId, { token: vncWsToken, kind: 'vnc', node: vm.node, type: vm.type, vmid: String(vm.vmid),
                                                                  ...(ticketData.ticket && ticketData.port ? { pve_ticket: ticketData.ticket, pve_port: String(ticketData.port) } : {}) })
-                            || `${wsProtocol}//${window.location.hostname}:${vncPortNum}/api/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/vncwebsocket?token=${encodeURIComponent(vncWsToken)}${stableQS}${pvePassthroughQS}`;
+                            || `${wsProtocol}//${window.location.host}/api/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/vncwebsocket?token=${encodeURIComponent(vncWsToken)}${stableQS}${pvePassthroughQS}`;
                         
                         // LW: Mar 2026 - removed wsUrl log (session leak)
                         
@@ -6263,6 +6324,15 @@
                         // of the URL string. noVNC's Websock.attach() accepts a WebSocket-shaped
                         // object as the second arg, so RFB negotiates the underlying transport
                         // through our wrapper which transparently encrypts/decrypts each frame.
+                        // Either socket is watched for the refusal (ACCOUNT_FULL_CLOSE) before
+                        // noVNC gets it: a listener added now runs ahead of the onclose noVNC sets
+                        let refused = false;
+                        const watchRefusal = (sock) => sock.addEventListener('close', (ev) => {
+                            if (ev.code !== ACCOUNT_FULL_CLOSE) return;
+                            refused = true;
+                            setRefusedWhy(ev.reason || '');
+                            setConnectionStatus('refused');
+                        });
                         let rfbInstance;
                         if (stableHandle && window.connectVnc) {
                             // MK Apr 2026 — fetch the polling-fallback ticket LAZILY (only if the
@@ -6270,7 +6340,9 @@
                             // front broke things on PVE 9.1.x: two concurrent vncproxy sessions
                             // on the same VM make PVE deliver only the initial handshake bytes
                             // (recv=60B / SHORT_OR_EMPTY pattern). One ticket per path, lazily.
-                            const pollUrl = `${window.location.protocol}//${window.location.host}${API_URL}/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/vnc-poll`;
+                            // API_URL carries the origin already; prefixing it again made the
+                            // fallback's address https://h:5000https://h:5000/api/...
+                            const pollUrl = `${API_URL}/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/vnc-poll`;
                             const forcePolling = window.localStorage &&
                                                  window.localStorage.getItem('pegaprox-vnc-force-polling') === '1';
                             const fetchPollHandle = async () => {
@@ -6297,15 +6369,27 @@
                                 forcePolling,
                                 onTransport: (t) => console.log('VNC: transport=' + t),
                             });
+                            // LW Nov 2026 - closed while it was connecting (the polling fallback takes
+                            // seconds): the cleanup found no RFB to end, so the console stayed open
+                            // behind the closed window, holding its PVE session
+                            if (cancelled) {
+                                try { secureSock.close(); } catch (e) {}
+                                return;
+                            }
                             secureSock.addEventListener('integrityerror', (ev) => {
                                 console.error('VNC: middlebox tampering detected:', ev.data);
                                 setConnectionStatus('integrity_failed');
                             });
+                            watchRefusal(secureSock);
                             rfbInstance = new window.RFB(canvasRef.current, secureSock, {
                                 credentials: { password: vncPassword }
                             });
                         } else {
-                            rfbInstance = new window.RFB(canvasRef.current, wsUrl, {
+                            // what noVNC does with a URL (new WebSocket(url) and attach), here so
+                            // the close can be watched
+                            const plainSock = new WebSocket(wsUrl);
+                            watchRefusal(plainSock);
+                            rfbInstance = new window.RFB(canvasRef.current, plainSock, {
                                 credentials: { password: vncPassword }
                             });
                         }
@@ -6328,6 +6412,8 @@
 
                         rfbInstance.addEventListener('disconnect', (e) => {
                             console.log('VNC: Disconnected', e.detail);
+                            // refused for the account: shown already, and no retry
+                            if (refused) return;
                             if (authFailed) {
                                 // ticket was rejected at RFB level — retrying just generates
                                 // another ticket that will fail the same way. Surface a
@@ -6541,9 +6627,6 @@
             // open PVE's own GUI (the External button below) and lose our console entirely.
             // Named window per guest, so clicking twice focuses the existing one instead of
             // stacking duplicates. The in-app tab closes: the session lives in the popup now.
-            // LW Nov 2026 - another site's console runs over this instance's main port
-            // (/api/federation/console): there is no second port whose certificate needs accepting
-            const fedRemote = String(clusterId || vm?._clusterId || '').includes('~');
             const popOutConsole = () => {
                 const cid = clusterId || vm?._clusterId;
                 if (!cid || !vm) return;
@@ -6805,40 +6888,15 @@
                                     </div>
                                 </div>
                             )}
-                            {viewMode === 'vnc' && (connectionStatus === 'error' || connectionStatus === 'load_error' || connectionStatus === 'auth_failed') && (
+                            {viewMode === 'vnc' && (connectionStatus === 'error' || connectionStatus === 'load_error' || connectionStatus === 'auth_failed' || connectionStatus === 'refused') && (
                                 <div className="absolute inset-0 flex items-center justify-center bg-proxmox-darker">
                                     <div className="text-center max-w-md p-6">
                                         <div className="text-red-400 text-xl mb-4">⚠️ {t('connectionError')}</div>
-                                        
-                                        {window.location.protocol === 'https:' && !reverseProxyEnabled && !fedRemote && (
-                                            <div className="text-gray-400 text-sm mb-4 p-4 bg-proxmox-dark rounded-lg text-left">
-                                                <p className="mb-3 font-medium text-white">{t('certInstructions')}</p>
-                                                <p className="mb-2">{t('certStep1')}</p>
-                                                <a
-                                                    href={`https://${window.location.hostname}:${vncPort || ((parseInt(window.location.port) || 443) + 1)}/`}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                    className="block text-proxmox-orange hover:underline mb-3 break-all"
-                                                >
-                                                    https://{window.location.hostname}:{vncPort || ((parseInt(window.location.port) || 443) + 1)}/
-                                                </a>
-                                                <p className="mb-2">{t('certStep2')}</p>
-                                                <p className="text-xs text-gray-500">{t('certStep3')}</p>
-                                            </div>
+                                        {connectionStatus === 'refused' && refusedWhy && (
+                                            <p className="text-gray-300 text-sm mb-4" data-console-refused="">{refusedWhy}</p>
                                         )}
-                                        
+
                                         <div className="flex gap-3 justify-center">
-                                            {!reverseProxyEnabled && !fedRemote && (
-                                                <button
-                                                    onClick={() => {
-                                                        const port = vncPort || ((parseInt(window.location.port) || 443) + 1);
-                                                        window.open(`https://${window.location.hostname}:${port}/`, '_blank');
-                                                    }}
-                                                    className="px-4 py-2 bg-blue-600 rounded-lg text-white hover:bg-blue-700 transition-colors text-sm"
-                                                >
-                                                    {t('acceptCert')}
-                                                </button>
-                                            )}
                                             <button
                                                 onClick={openInProxmox}
                                                 className="px-4 py-2 bg-proxmox-orange rounded-lg text-white hover:bg-orange-600 transition-colors text-sm"
@@ -6974,6 +7032,11 @@
                     setBmc(b);
                     if (b.configured) setBmcForm({ host: b.host || '', user: b.user || '', password: '********', verify_ssl: !!b.verify_ssl });
                     else setBmcForm({ host: '', user: '', password: '', verify_ssl: false });
+                } else if (r) {
+                    // LW Dec 2026 - linked mode: the BMC of another site's node is set at that site,
+                    // which refuses it here; its sentence stands in place of an empty form
+                    const b = await r.json().catch(() => null);
+                    if (b && b.code === 'FED_RELAY_RULE') setBmc({ refused: String(b.error || '') });
                 }
             };
             const loadRfConsent = async () => {
@@ -7213,7 +7276,10 @@
                                         )}
                                     </React.Fragment>
                                 )}
-                                {rfConsent.enabled && (
+                                {rfConsent.enabled && bmc && bmc.refused && (
+                                    <p className="text-[12px]" style={sub} data-bmc-refused>{bmc.refused}</p>
+                                )}
+                                {rfConsent.enabled && !(bmc && bmc.refused) && (
                                     <div className="space-y-2">
                                         <p className="text-[12px]" style={sub}>{t('redfishBmcHint') || 'BMC endpoint for this node. The password is stored encrypted and never shown again.'}</p>
                                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -7327,7 +7393,7 @@
             );
         }
 
-        function CorporateNodeDetailView({ node, clusterId, clusterHost, clusterName, clusterMetrics, clusterResources, onBack, onOpenNodeConfig, onMaintenanceToggle, onNodeAction, onStartUpdate, onSelectVm, addToast, crKind }) {
+        function CorporateNodeDetailView({ node, clusterId, clusterHost, clusterName, nodeUiSuffix, clusterMetrics, clusterResources, onBack, onOpenNodeConfig, onMaintenanceToggle, onNodeAction, onStartUpdate, onSelectVm, addToast, crKind }) {
             const { t } = useTranslation();
             const { getAuthHeaders, reverseProxyEnabled, haReadOnly, haConsolesElsewhere } = useAuth();
             const { isCorpRedesigned } = useLayout();
@@ -7406,7 +7472,7 @@
             const metrics = clusterMetrics?.[node] || {};
             const nodeOnline = metrics.status !== 'offline';
             const isMaint = metrics.maintenance_mode;
-            const proxmoxUrl = getNodeProxmoxUrl(nodeIp, node);
+            const proxmoxUrl = getNodeProxmoxUrl(nodeIp, node, nodeUiSuffix);
 
             const authFetch = async (url, opts = {}) => {
                 try { return await fetch(url, { ...opts, credentials: 'include', headers: { ...opts.headers, ...getAuthHeaders() } }); }
