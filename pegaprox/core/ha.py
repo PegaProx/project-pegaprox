@@ -432,6 +432,9 @@ LOCAL_TABLES = (
     # the ESXi migrations this instance ran and their logs: a run lives in the process that
     # started it, and a standby reads them from the active (#1278)
     'v2p_migration_runs', 'v2p_migration_log',
+    # the last EVPN prerequisite, underlay and after-apply checks this host ran; the spans
+    # it watches are in pegaprox_kv (#1154)
+    'multi_sdn_check_results',
 )
 
 # server_settings keys that describe this host, not the deployment

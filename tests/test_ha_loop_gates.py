@@ -55,6 +55,7 @@ GATES = [
      ['_create_session', 'acquire', 'post', 'save_storage_clusters'], ['sleep']),
     ('pegaprox/api/drift.py', '_scanner_loop', ['_scan_cluster'], ['sleep']),
     ('pegaprox/api/multi_sdn.py', '_msdn_scanner_loop', ['_msdn_scan_once'], ['sleep']),
+    ('pegaprox/api/multi_sdn_checks.py', '_watch_loop', ['_watch_once'], ['sleep']),
     ('pegaprox/api/snapshots.py', '_scheduler_loop', ['_execute_policy'], ['sleep']),
     ('pegaprox/core/manager.py', 'PegaProxManager.run_balance_check',
      ['get_node_status', 'find_migration_candidate', 'migrate_vm'], []),
@@ -396,6 +397,8 @@ def test_scheduled_actions_tick_waits_on_a_standby(which, role, monkeypatch):
                  '_heartbeat_check', id='sr-heartbeat'),
     pytest.param('pegaprox.api.multi_sdn', '_msdn_scanner_loop', '_msdn_scanner_running',
                  '_msdn_scan_once', id='multi-sdn'),
+    pytest.param('pegaprox.api.multi_sdn_checks', '_watch_loop', '_watch_running',
+                 '_watch_once', id='evpn-watch'),
 ])
 @pytest.mark.parametrize('which', ROLES)
 def test_single_call_loops(which, module_name, loop_name, flag, work, role, monkeypatch):
