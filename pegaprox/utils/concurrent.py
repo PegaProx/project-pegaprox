@@ -72,6 +72,24 @@ def yield_to_hub():
         sleep(0.001)
 
 
+def clock_now():
+    """Bring the loop's clock up to now before a wait with a timeout. MK Dec 2026 - gevent
+    times a timer from when its loop last read the clock, and a greenlet that ran plain
+    Python for a while never let it read again: a fan-out after such a stretch got a timeout
+    that had already run out by that much and came back empty (seen on a busy CI runner,
+    where the stretch was a few seconds of test setup)."""
+    try:
+        from gevent._hub_local import get_hub_if_exists
+    except ImportError:
+        return
+    hub = get_hub_if_exists()
+    if hub is not None:
+        try:
+            hub.loop.update_now()
+        except Exception:
+            pass
+
+
 class HubTurns:
     """yield_to_hub() from a loop at most every `every` seconds: a step costs a clock read,
     a turn a millisecond, so a loop of a thousand quick steps does not pay a second for it
@@ -109,6 +127,7 @@ def run_concurrent(tasks: list, timeout: float = 30.0) -> list:
             greenlets = [GEVENT_POOL.spawn(task) for task in tasks]
             # Wait for all with timeout
             from gevent import joinall
+            clock_now()
             joinall(greenlets, timeout=timeout)
 
             # Capture whatever finished within `timeout` (an unfinished greenlet isn't
@@ -241,6 +260,7 @@ def run_per_node(node_callables, max_concurrent=8, timeout=120, whole=False):
                     # bind node name into the closure so the callable receives it
                     jobs[node] = pool.spawn(_run_node_safe, node, fn)
             from gevent import joinall
+            clock_now()
             joinall(list(jobs.values()), timeout=max(end - time.monotonic(), 0) if whole else timeout)
             # #777 — NB: deliberately NOT reaping stragglers here. run_per_node uses a LOCAL,
             # bounded pool (not the shared GEVENT_POOL that caused the outage), so a straggler
