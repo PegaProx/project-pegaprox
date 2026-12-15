@@ -192,9 +192,11 @@ def parse_config(vm_type, cfg):
         if m and vm_type == 'qemu':
             ips.extend((f'net{m.group(1)}', ip) for ip in _addresses(value, ('ip', 'ip6')))
     notes = cfg.get('description')
+    # MK Dec 2026 (#1225) - the Notes column says so where the index kept only the start
+    cut = isinstance(notes, str) and len(notes) > NOTES_MAX
     notes = notes[:NOTES_MAX] if isinstance(notes, str) else ''
     disks, partial = _volumes(vm_type, cfg)
-    return {'macs': macs, 'ips': ips, 'notes': notes, 'notes_lc': notes.lower(),
+    return {'macs': macs, 'ips': ips, 'notes': notes, 'notes_lc': notes.lower(), 'notes_cut': cut,
             'disks': disks, 'disks_partial': partial}
 
 
@@ -286,6 +288,21 @@ def same_guest(entry, name):
     known = (entry or {}).get('name')
     name = str(name or '').strip().lower()
     return not known or not name or known == name
+
+
+def notes_of(entry, name):
+    """(state, notes, cut) of a guest the resource list shows under `name`, for the Notes
+    column of the guest lists. 'ok' with the notes as the index last read them, '' where the
+    guest has none, and cut True where they were longer than NOTES_MAX. 'pending' with None
+    where the index holds no read of the config yet: never asked, only failed reads, or read
+    from a guest of another name, which is how a VMID that went to a new guest shows (the
+    refresher reads it again first). MK Dec 2026 (#1225) - the same check as the search, so
+    a guest the column shows notes for is the one notes: finds by them, and 'not read yet'
+    is never shown as 'no notes'."""
+    entry = entry or {}
+    if 'read' not in entry or not same_guest(entry, name):
+        return 'pending', None, False
+    return 'ok', entry.get('notes') or '', bool(entry.get('notes_cut'))
 
 
 def listed_name(vm_type, vmid, name):

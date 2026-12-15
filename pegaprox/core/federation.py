@@ -4581,6 +4581,7 @@ def _drop_row(conn, table, keys, sql_keys, home, dropped_users):
         # half a snapshot, and a later failure would roll back only the rest
         _db().purge_user_grants(name, commit=False)
         conn.execute('DELETE FROM user_favorites WHERE username = ?', (name,))
+        conn.execute('DELETE FROM user_list_columns WHERE username = ?', (name,))
         dropped_users.add(name)
     cur = conn.execute(f'DELETE FROM "{table}" WHERE {kwhere} AND fed_home = ?',
                        (*sql_keys, home))
@@ -4772,6 +4773,7 @@ def drop_mirror_rows(home):
             for name in names:
                 _db().purge_user_grants(name)
                 conn.execute('DELETE FROM user_favorites WHERE username = ?', (name,))
+                conn.execute('DELETE FROM user_list_columns WHERE username = ?', (name,))
             conn.commit()
         except Exception as e:
             logging.warning(f"[FED] could not purge the grants of {home}'s users: {e}")

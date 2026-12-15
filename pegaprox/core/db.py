@@ -970,6 +970,19 @@ class PegaProxDB:
         except Exception as e:
             logging.error(f"user_favorites migration failed, favorites stay unavailable: {e}")
 
+        # MK Dec 2026 (#1225) - the columns each account shows in the guest lists, per list and
+        # view (core/list_columns.py): six rows per account at most
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS user_list_columns (
+                username TEXT NOT NULL,
+                list TEXT NOT NULL,
+                view TEXT NOT NULL,
+                columns TEXT NOT NULL,
+                updated_at TEXT,
+                PRIMARY KEY (username, list, view)
+            )
+        ''')
+
         # MK Nov 2026 - federation Phase 2: identity federation between PegaProx
         # instances: every row of users, api_tokens and webauthn_credentials says which
         # instance it is homed at. '' is a local row, an instance id is a mirror of
@@ -5918,6 +5931,7 @@ class PegaProxDB:
         cursor.execute('DELETE FROM users WHERE username = ?', (username,))
         # the next account under this name starts without them
         cursor.execute('DELETE FROM user_favorites WHERE username = ?', (username,))
+        cursor.execute('DELETE FROM user_list_columns WHERE username = ?', (username,))
         self.conn.commit()
         # the grants outlive the account otherwise, and the next account with this
         # name inherits them
