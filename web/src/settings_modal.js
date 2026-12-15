@@ -3672,6 +3672,9 @@
             const [vmAclUsers, setVmAclUsers] = useState([]);
             const [vmAclPerms, setVmAclPerms] = useState([]);
             const [vmAclInherit, setVmAclInherit] = useState(true);
+            // LW Dec 2026 - the directory groups a row grants its VM to, beside its users (#635)
+            const [vmAclGroups, setVmAclGroups] = useState([]);
+            const [vmAclGroupDraft, setVmAclGroupDraft] = useState('');
             const [availableVms, setAvailableVms] = useState([]);
             const [selectedClusterForAcl, setSelectedClusterForAcl] = useState('');
             
@@ -3696,9 +3699,20 @@
                 } catch(e) {}
             };
             
+            // a group name goes in once, as typed; the server matches it case-insensitively
+            const addVmAclGroup = () => {
+                const name = vmAclGroupDraft.trim();
+                if (!name) return;
+                if (!vmAclGroups.some(g => g.toLowerCase() === name.toLowerCase())) setVmAclGroups([...vmAclGroups, name]);
+                setVmAclGroupDraft('');
+            };
+
             // save VM ACL
             const saveVmAcl = async () => {
                 if(!selectedClusterForAcl || !selectedVmForAcl) return;
+                // a name typed and not added yet still counts
+                const draft = vmAclGroupDraft.trim();
+                const groups = draft && !vmAclGroups.some(g => g.toLowerCase() === draft.toLowerCase()) ? [...vmAclGroups, draft] : vmAclGroups;
                 try {
                     const r = await fetch(`${API_URL}/clusters/${selectedClusterForAcl}/vm-acls/${selectedVmForAcl}`, {
                         method: 'PUT',
@@ -3706,14 +3720,20 @@
                         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             users: vmAclUsers,
+                            groups,
                             permissions: vmAclPerms,
                             inherit_role: vmAclInherit
                         })
                     });
                     if(r.ok) {
                         setShowVmAclModal(false);
+                        setVmAclGroupDraft('');
                         fetchVmAcls(selectedClusterForAcl);
                         addToast(t('vmAclSaved') || 'VM permissions saved', 'success');
+                    } else {
+                        // LW Dec 2026 - a refused save said nothing (a group needs a global admin)
+                        const err = await r.json().catch(() => ({}));
+                        addToast(err.error || t('vmAclSaveFailed'), 'error');
                     }
                 } catch(e) { addToast('Error', 'error'); }
             };
@@ -6707,6 +6727,8 @@
                                                         onClick={() => {
                                                             setSelectedVmForAcl(null);
                                                             setVmAclUsers([]);
+                                                            setVmAclGroups([]);
+                                                            setVmAclGroupDraft('');
                                                             setVmAclPerms([]);
                                                             setVmAclInherit(true);
                                                             setShowVmAclModal(true);
@@ -6736,6 +6758,11 @@
                                                                             </div>
                                                                             <div className="text-xs text-gray-400 mt-1">
                                                                                 {acl.users?.length || 0} users • 
+                                                                                {(acl.groups || []).length > 0 && (
+                                                                                    <span data-vm-acl-row-groups={acl.vmid} title={(acl.groups || []).join(', ')}>
+                                                                                        {' '}{t('vmAclRowGroups').replace('{count}', String(acl.groups.length))} •
+                                                                                    </span>
+                                                                                )}
                                                                                 {acl.inherit_role ? ' Inherits role permissions' : ` ${acl.permissions?.length || 0} custom permissions`}
                                                                             </div>
                                                                         </div>
@@ -6744,6 +6771,8 @@
                                                                                 onClick={() => {
                                                                                     setSelectedVmForAcl(acl.vmid);
                                                                                     setVmAclUsers(acl.users || []);
+                                                                                    setVmAclGroups(acl.groups || []);
+                                                                                    setVmAclGroupDraft('');
                                                                                     setVmAclPerms(acl.permissions || []);
                                                                                     setVmAclInherit(acl.inherit_role !== false);
                                                                                     setShowVmAclModal(true);
@@ -6835,7 +6864,52 @@
                                                             ))}
                                                         </div>
                                                     </div>
-                                                    
+
+                                                    {/* LW Dec 2026 - directory groups with access: every member gets the VM (#635) */}
+                                                    <div data-vm-acl-groups>
+                                                        <label htmlFor="vm-acl-group-input" className="block text-sm text-gray-400 mb-1">{t('vmAclGroups')}</label>
+                                                        <div className="flex gap-2">
+                                                            <input
+                                                                id="vm-acl-group-input"
+                                                                type="text"
+                                                                value={vmAclGroupDraft}
+                                                                onChange={e => setVmAclGroupDraft(e.target.value)}
+                                                                onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addVmAclGroup(); } }}
+                                                                placeholder={t('directoryGroupExample')}
+                                                                maxLength={1024}
+                                                                className="flex-1 min-w-0 px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
+                                                            />
+                                                            <button
+                                                                type="button"
+                                                                onClick={addVmAclGroup}
+                                                                disabled={!vmAclGroupDraft.trim()}
+                                                                className="px-3 py-2 bg-proxmox-border hover:bg-gray-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg text-sm"
+                                                            >
+                                                                {t('vmAclGroupAdd')}
+                                                            </button>
+                                                        </div>
+                                                        {vmAclGroups.length > 0 && (
+                                                            <div className="flex flex-wrap gap-2 mt-2">
+                                                                {vmAclGroups.map(g => (
+                                                                    <span key={g} data-vm-acl-group={g} className="inline-flex items-center gap-1 max-w-full px-2 py-1 bg-proxmox-dark border border-proxmox-border rounded text-xs text-white">
+                                                                        <Icons.Users />
+                                                                        <span className="truncate" title={g}>{g}</span>
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => setVmAclGroups(vmAclGroups.filter(x => x !== g))}
+                                                                            aria-label={t('vmAclGroupRemove').replace('{name}', g)}
+                                                                            title={t('vmAclGroupRemove').replace('{name}', g)}
+                                                                            className="text-gray-400 hover:text-red-400"
+                                                                        >
+                                                                            <Icons.X />
+                                                                        </button>
+                                                                    </span>
+                                                                ))}
+                                                            </div>
+                                                        )}
+                                                        <p className="text-xs text-gray-500 mt-1">{t('vmAclGroupsHint')}</p>
+                                                    </div>
+
                                                     {/* Inherit role permissions */}
                                                     <label className="flex items-center gap-2 cursor-pointer">
                                                         <input
@@ -6877,7 +6951,7 @@
                                                 <div className="flex gap-2 mt-6">
                                                     <button
                                                         onClick={saveVmAcl}
-                                                        disabled={!selectedVmForAcl || vmAclUsers.length === 0}
+                                                        disabled={!selectedVmForAcl || (vmAclUsers.length === 0 && vmAclGroups.length === 0 && !vmAclGroupDraft.trim())}
                                                         className="flex-1 px-4 py-2 bg-proxmox-orange hover:bg-orange-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg text-sm font-medium"
                                                     >
                                                         {t('save') || 'Save'}
@@ -7105,7 +7179,7 @@
                                                                 type="text"
                                                                 value={poolPermForm.subject_id}
                                                                 onChange={e => setPoolPermForm({...poolPermForm, subject_id: e.target.value})}
-                                                                placeholder="developers"
+                                                                placeholder={t('directoryGroupExample')}
                                                                 className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
                                                             />
                                                         )}

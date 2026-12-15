@@ -12873,6 +12873,14 @@
                 srAlertTitle: "Site Recovery: Quellkopien",
                 srAlertHelp: "Löst aus für eine Kopie, die ein Failover auf diesem Cluster zurückgelassen hat und die nicht abgeschottet ist: das Abschotten schlug fehl, sie wartet länger als der Schwellwert (Minuten), während der Cluster antwortet, beide Kopien wurden beschrieben, oder eine Markierung einer früheren Version wartet auf Prüfung.",
                 srAlertSummary: "Quellkopie seit {n} min nicht abgeschottet",
+                // LW Dec 2026 - VM access for directory groups (#635)
+                vmAclGroups: 'Gruppen mit Zugriff',
+                vmAclGroupAdd: 'Gruppe hinzufügen',
+                vmAclGroupRemove: 'Gruppe {name} entfernen',
+                vmAclGroupsHint: 'Verzeichnisgruppen aus LDAP oder OIDC. Jedes Mitglied erhält diese VM mit den Berechtigungen dieser Regel, in PegaProx und im Client Portal. Eine Änderung im Verzeichnis gilt ab der nächsten Anmeldung. Ein bloßer Name passt auch auf den DN oder Pfad der Gruppe. Nur ein Administrator, der auf keinen Mandanten beschränkt ist, vergibt an Gruppen.',
+                vmAclRowGroups: '{count} Gruppen',
+                vmAclSaveFailed: 'Die VM-Berechtigung konnte nicht gespeichert werden',
+                directoryGroupExample: 'z. B. Entwickler',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Zurzeit kein Leader - Änderungen und Automatisierung pausieren. Konsolen funktionieren weiter.',
                 haTakeover: 'Leader {leader} übernimmt - Änderungen gehen in {n} s weiter.',
@@ -26280,6 +26288,14 @@
                 srAlertTitle: "Site Recovery: source copies",
                 srAlertHelp: "Fires for a copy a failover left on this cluster that is not fenced: the fence failed, it waits longer than the threshold (minutes) while the cluster answers, both copies took writes, or a mark of an earlier version waits for review.",
                 srAlertSummary: "Source copy not fenced for {n} min",
+                // LW Dec 2026 - VM access for directory groups (#635)
+                vmAclGroups: 'Groups with access',
+                vmAclGroupAdd: 'Add group',
+                vmAclGroupRemove: 'Remove group {name}',
+                vmAclGroupsHint: 'Directory groups from LDAP or OIDC. Every member gets this VM with the permissions of this rule, in PegaProx and in the Client Portal. A change in the directory counts from their next sign-in. A bare name also matches the group DN or path. Only an administrator who is not limited to a tenant grants to groups.',
+                vmAclRowGroups: '{count} groups',
+                vmAclSaveFailed: 'Could not save the VM permission',
+                directoryGroupExample: 'e.g. developers',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'No leader at the moment - changes and automation are paused. Consoles keep working.',
                 haTakeover: 'Leader {leader} is taking over - changes resume in {n} s.',
@@ -39470,6 +39486,14 @@
                 srAlertTitle: "站点恢复：源副本",
                 srAlertHelp: "当故障转移在此集群上留下的副本未被隔离时触发：隔离失败、集群可达时等待超过阈值（分钟）、两个副本都有写入，或较早版本的标记等待审核。",
                 srAlertSummary: "源副本已 {n} 分钟未隔离",
+                // LW Dec 2026 - VM access for directory groups (#635)
+                vmAclGroups: '有访问权限的组',
+                vmAclGroupAdd: '添加组',
+                vmAclGroupRemove: '移除组 {name}',
+                vmAclGroupsHint: '来自 LDAP 或 OIDC 的目录组。每个成员都会在 PegaProx 和客户门户中获得此虚拟机及本规则的权限。目录中的更改从成员下次登录时生效。仅填写组名也会匹配该组的 DN 或路径。只有不受租户限制的管理员才能授权给组。',
+                vmAclRowGroups: '{count} 个组',
+                vmAclSaveFailed: '无法保存虚拟机权限',
+                directoryGroupExample: '例如：开发人员',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '当前没有主实例 - 更改和自动化已暂停。控制台仍可继续使用。',
                 haTakeover: '主实例 {leader} 正在接管 - 更改将在 {n} 秒后恢复。',
@@ -52657,6 +52681,14 @@
                 srAlertTitle: "Site Recovery: kopie źródłowe",
                 srAlertHelp: "Uruchamia się dla kopii pozostawionej przez failover na tym klastrze, która nie jest odcięta: odcięcie się nie powiodło, czeka dłużej niż próg (minuty), choć klaster odpowiada, obie kopie przyjęły zapisy lub znacznik wcześniejszej wersji czeka na przegląd.",
                 srAlertSummary: "Kopia źródłowa nieodcięta od {n} min",
+                // LW Dec 2026 - VM access for directory groups (#635)
+                vmAclGroups: 'Grupy z dostępem',
+                vmAclGroupAdd: 'Dodaj grupę',
+                vmAclGroupRemove: 'Usuń grupę {name}',
+                vmAclGroupsHint: 'Grupy katalogowe z LDAP lub OIDC. Każdy członek otrzymuje tę VM z uprawnieniami tej reguły, w PegaProx i w portalu klienta. Zmiana w katalogu obowiązuje od jego następnego logowania. Sama nazwa pasuje też do DN lub ścieżki grupy. Tylko administrator nieograniczony do dzierżawcy nadaje uprawnienia grupom.',
+                vmAclRowGroups: 'Grupy: {count}',
+                vmAclSaveFailed: 'Nie udało się zapisać uprawnienia VM',
+                directoryGroupExample: 'np. programiści',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Obecnie brak lidera - zmiany i automatyzacja są wstrzymane. Konsole działają dalej.',
                 haTakeover: 'Lider {leader} przejmuje - zmiany wrócą za {n} s.',
@@ -66041,6 +66073,14 @@
                 srAlertTitle: "Site Recovery : copies source",
                 srAlertHelp: "Se déclenche pour une copie qu'un basculement a laissée sur ce cluster et qui n'est pas isolée : l'isolement a échoué, elle attend plus longtemps que le seuil (minutes) alors que le cluster répond, les deux copies ont reçu des écritures, ou une marque d'une version antérieure attend un examen.",
                 srAlertSummary: "Copie source non isolée depuis {n} min",
+                // LW Dec 2026 - VM access for directory groups (#635)
+                vmAclGroups: 'Groupes ayant accès',
+                vmAclGroupAdd: 'Ajouter un groupe',
+                vmAclGroupRemove: 'Retirer le groupe {name}',
+                vmAclGroupsHint: "Groupes d'annuaire LDAP ou OIDC. Chaque membre obtient cette VM avec les autorisations de cette règle, dans PegaProx et dans le portail client. Un changement dans l'annuaire compte à partir de sa prochaine connexion. Un nom seul correspond aussi au DN ou au chemin du groupe. Seul un administrateur qui n'est limité à aucun locataire accorde des droits aux groupes.",
+                vmAclRowGroups: '{count} groupes',
+                vmAclSaveFailed: "Impossible d'enregistrer l'autorisation de la VM",
+                directoryGroupExample: 'par ex. développeurs',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Aucun leader pour le moment - les modifications et l\'automatisation sont en pause. Les consoles continuent de fonctionner.',
                 haTakeover: 'Le leader {leader} prend le relais - les modifications reprennent dans {n} s.',
@@ -79451,6 +79491,14 @@
                 srAlertTitle: "Site Recovery: copias de origen",
                 srAlertHelp: "Se dispara para una copia que un failover dejó en este clúster y que no está aislada: el aislamiento falló, espera más que el umbral (minutos) mientras el clúster responde, ambas copias recibieron escrituras, o una marca de una versión anterior espera revisión.",
                 srAlertSummary: "Copia de origen sin aislar desde hace {n} min",
+                // LW Dec 2026 - VM access for directory groups (#635)
+                vmAclGroups: 'Grupos con acceso',
+                vmAclGroupAdd: 'Añadir grupo',
+                vmAclGroupRemove: 'Quitar el grupo {name}',
+                vmAclGroupsHint: 'Grupos de directorio de LDAP u OIDC. Cada miembro obtiene esta VM con los permisos de esta regla, en PegaProx y en el portal de clientes. Un cambio en el directorio cuenta desde su próximo inicio de sesión. Un nombre solo también coincide con el DN o la ruta del grupo. Solo un administrador no limitado a un inquilino concede permisos a grupos.',
+                vmAclRowGroups: '{count} grupos',
+                vmAclSaveFailed: 'No se pudo guardar el permiso de la VM',
+                directoryGroupExample: 'p. ej. desarrolladores',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Ahora mismo no hay líder - los cambios y la automatización están en pausa. Las consolas siguen funcionando.',
                 haTakeover: 'El líder {leader} está tomando el relevo - los cambios se reanudan en {n} s.',
@@ -92840,6 +92888,14 @@
                 srAlertTitle: "Site Recovery: cópias de origem",
                 srAlertHelp: "Dispara para uma cópia que um failover deixou neste cluster e que não está isolada: o isolamento falhou, ela espera mais que o limite (minutos) enquanto o cluster responde, ambas as cópias receberam gravações, ou uma marca de uma versão anterior aguarda revisão.",
                 srAlertSummary: "Cópia de origem não isolada há {n} min",
+                // LW Dec 2026 - VM access for directory groups (#635)
+                vmAclGroups: 'Grupos com acesso',
+                vmAclGroupAdd: 'Adicionar grupo',
+                vmAclGroupRemove: 'Remover o grupo {name}',
+                vmAclGroupsHint: 'Grupos de diretório do LDAP ou OIDC. Cada membro recebe esta VM com as permissões desta regra, no PegaProx e no portal do cliente. Uma alteração no diretório vale a partir do próximo login. Um nome simples também corresponde ao DN ou ao caminho do grupo. Só um administrador não limitado a um inquilino concede permissões a grupos.',
+                vmAclRowGroups: '{count} grupos',
+                vmAclSaveFailed: 'Não foi possível salvar a permissão da VM',
+                directoryGroupExample: 'ex.: desenvolvedores',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Sem líder no momento - alterações e automação estão pausadas. Os consoles continuam funcionando.',
                 haTakeover: 'O líder {leader} está assumindo - as alterações voltam em {n} s.',
@@ -106215,6 +106271,14 @@
                 srAlertTitle: "사이트 복구: 원본 사본",
                 srAlertHelp: "장애 조치가 이 클러스터에 남긴 사본이 격리되지 않은 경우 발생합니다: 격리 실패, 클러스터가 응답하는데 임계값(분)보다 오래 대기, 두 사본 모두 쓰기를 받음, 또는 이전 버전의 표시가 검토를 기다림.",
                 srAlertSummary: "원본 사본이 {n}분 동안 격리되지 않음",
+                // LW Dec 2026 - VM access for directory groups (#635)
+                vmAclGroups: '접근 권한이 있는 그룹',
+                vmAclGroupAdd: '그룹 추가',
+                vmAclGroupRemove: '{name} 그룹 제거',
+                vmAclGroupsHint: 'LDAP 또는 OIDC의 디렉터리 그룹입니다. 모든 구성원은 PegaProx와 클라이언트 포털에서 이 규칙의 권한으로 이 VM을 받습니다. 디렉터리의 변경은 다음 로그인부터 적용됩니다. 이름만 입력해도 그룹의 DN 또는 경로와 일치합니다. 테넌트로 제한되지 않은 관리자만 그룹에 권한을 부여할 수 있습니다.',
+                vmAclRowGroups: '그룹 {count}개',
+                vmAclSaveFailed: 'VM 권한을 저장할 수 없습니다',
+                directoryGroupExample: '예: 개발자',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '현재 리더 없음 - 변경과 자동화가 일시 중지됨. 콘솔은 계속 작동합니다.',
                 haTakeover: '리더 {leader}이(가) 넘겨받는 중 - {n}초 후 변경이 재개됩니다.',
@@ -119580,6 +119644,14 @@
                 srAlertTitle: "Site Recovery: copie di origine",
                 srAlertHelp: "Scatta per una copia che un failover ha lasciato su questo cluster e che non è isolata: l'isolamento è fallito, attende più della soglia (minuti) mentre il cluster risponde, entrambe le copie hanno ricevuto scritture, o un segno di una versione precedente attende un esame.",
                 srAlertSummary: "Copia di origine non isolata da {n} min",
+                // LW Dec 2026 - VM access for directory groups (#635)
+                vmAclGroups: 'Gruppi con accesso',
+                vmAclGroupAdd: 'Aggiungi gruppo',
+                vmAclGroupRemove: 'Rimuovi il gruppo {name}',
+                vmAclGroupsHint: 'Gruppi di directory da LDAP o OIDC. Ogni membro riceve questa VM con i permessi di questa regola, in PegaProx e nel portale clienti. Una modifica nella directory vale dal suo accesso successivo. Un nome semplice corrisponde anche al DN o al percorso del gruppo. Solo un amministratore non limitato a un tenant concede permessi ai gruppi.',
+                vmAclRowGroups: '{count} gruppi',
+                vmAclSaveFailed: 'Impossibile salvare il permesso della VM',
+                directoryGroupExample: 'es. sviluppatori',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Al momento nessun leader - modifiche e automazione sono in pausa. Le console continuano a funzionare.',
                 haTakeover: 'Il leader {leader} sta subentrando - le modifiche riprendono tra {n} s.',
@@ -132817,6 +132889,14 @@
                 srAlertTitle: "Site Recovery: исходные копии",
                 srAlertHelp: "Срабатывает для копии, которую failover оставил на этом кластере и которая не изолирована: изоляция не удалась, она ждёт дольше порога (минуты), пока кластер отвечает, обе копии получили записи, или отметка более ранней версии ждёт проверки.",
                 srAlertSummary: "Исходная копия не изолирована {n} мин",
+                // LW Dec 2026 - VM access for directory groups (#635)
+                vmAclGroups: 'Группы с доступом',
+                vmAclGroupAdd: 'Добавить группу',
+                vmAclGroupRemove: 'Удалить группу {name}',
+                vmAclGroupsHint: 'Группы каталога из LDAP или OIDC. Каждый участник получает эту VM с правами этого правила, в PegaProx и в клиентском портале. Изменение в каталоге действует со следующего входа. Простое имя также совпадает с DN или путём группы. Выдавать права группам может только администратор, не ограниченный арендатором.',
+                vmAclRowGroups: 'Групп: {count}',
+                vmAclSaveFailed: 'Не удалось сохранить права VM',
+                directoryGroupExample: 'например, разработчики',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Сейчас нет лидера: изменения и автоматизация приостановлены. Консоли продолжают работать.',
                 haTakeover: 'Лидер {leader} принимает управление: изменения возобновятся через {n} с.',
