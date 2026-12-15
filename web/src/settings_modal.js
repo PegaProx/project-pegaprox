@@ -3726,6 +3726,11 @@
                         })
                     });
                     if(r.ok) {
+                        // LW Dec 2026 - the list holds the saved row at once: an Edit before the
+                        // reload below came back opened the old one, and its save took the new
+                        // groups away again (#635)
+                        const saved = { vmid: selectedVmForAcl, users: vmAclUsers, groups, permissions: vmAclPerms, inherit_role: vmAclInherit };
+                        setVmAcls(list => list.some(a => a.vmid === saved.vmid) ? list.map(a => a.vmid === saved.vmid ? saved : a) : [...list, saved]);
                         setShowVmAclModal(false);
                         setVmAclGroupDraft('');
                         fetchVmAcls(selectedClusterForAcl);
@@ -3734,6 +3739,8 @@
                         // LW Dec 2026 - a refused save said nothing (a group needs a global admin)
                         const err = await r.json().catch(() => ({}));
                         addToast(err.error || t('vmAclSaveFailed'), 'error');
+                        // another admin changed the row meanwhile: the list shows it as it is now
+                        if (r.status === 409) fetchVmAcls(selectedClusterForAcl);
                     }
                 } catch(e) { addToast('Error', 'error'); }
             };
@@ -3749,10 +3756,17 @@
                         headers: getAuthHeaders()
                     });
                     if(r.ok) {
+                        setVmAcls(list => list.filter(a => a.vmid !== vmid));
                         fetchVmAcls(selectedClusterForAcl);
                         addToast(t('vmAclDeleted') || 'VM permissions removed', 'success');
+                    } else {
+                        // LW Dec 2026 - a refused delete (a row naming a group needs a global admin)
+                        // left the row with no word why (#635)
+                        const err = await r.json().catch(() => ({}));
+                        addToast(err.error || t('vmAclDeleteFailed'), 'error');
+                        if (r.status === 409) fetchVmAcls(selectedClusterForAcl);
                     }
-                } catch(e) {}
+                } catch(e) { addToast('Error', 'error'); }
             };
             
             // Pool Permissions functions - MK Jan 2026
@@ -6809,7 +6823,7 @@
                                     {/* VM ACL Modal */}
                                     {showVmAclModal && (
                                         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-                                            <div className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg">
+                                            <div data-vm-acl-dialog className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
                                                 <h3 className="text-lg font-semibold text-white mb-4">
                                                     {selectedVmForAcl ? t('editVmAcl') || 'Edit VM Permission' : t('addVmAcl') || 'Add VM Permission'}
                                                 </h3>
@@ -6823,7 +6837,17 @@
                                                                 value={selectedVmForAcl || ''}
                                                                 onChange={e => {
                                                                     const val = e.target.value;
-                                                                    setSelectedVmForAcl(val ? parseInt(val) : null);
+                                                                    const vmid = val ? parseInt(val) : null;
+                                                                    setSelectedVmForAcl(vmid);
+                                                                    // LW Dec 2026 - a VM that has a row opens with it: the blank one
+                                                                    // saved over its accounts and took its groups away (#635)
+                                                                    const row = vmid != null && vmAcls.find(a => a.vmid === vmid);
+                                                                    if (row) {
+                                                                        setVmAclUsers(row.users || []);
+                                                                        setVmAclGroups(row.groups || []);
+                                                                        setVmAclPerms(row.permissions || []);
+                                                                        setVmAclInherit(row.inherit_role !== false);
+                                                                    }
                                                                 }}
                                                                 className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
                                                             >
@@ -6889,7 +6913,7 @@
                                                             </button>
                                                         </div>
                                                         {vmAclGroups.length > 0 && (
-                                                            <div className="flex flex-wrap gap-2 mt-2">
+                                                            <div data-vm-acl-group-list className="flex flex-wrap gap-2 mt-2 max-h-40 overflow-y-auto">
                                                                 {vmAclGroups.map(g => (
                                                                     <span key={g} data-vm-acl-group={g} className="inline-flex items-center gap-1 max-w-full px-2 py-1 bg-proxmox-dark border border-proxmox-border rounded text-xs text-white">
                                                                         <Icons.Users />
@@ -6897,8 +6921,8 @@
                                                                         <button
                                                                             type="button"
                                                                             onClick={() => setVmAclGroups(vmAclGroups.filter(x => x !== g))}
-                                                                            aria-label={t('vmAclGroupRemove').replace('{name}', g)}
-                                                                            title={t('vmAclGroupRemove').replace('{name}', g)}
+                                                                            aria-label={t('vmAclGroupRemove').replace('{name}', () => g)}
+                                                                            title={t('vmAclGroupRemove').replace('{name}', () => g)}
                                                                             className="text-gray-400 hover:text-red-400"
                                                                         >
                                                                             <Icons.X />
@@ -6907,7 +6931,7 @@
                                                                 ))}
                                                             </div>
                                                         )}
-                                                        <p className="text-xs text-gray-500 mt-1">{t('vmAclGroupsHint')}</p>
+                                                        <p data-vm-acl-groups-hint className="text-xs text-gray-400 mt-1">{t('vmAclGroupsHint')}</p>
                                                     </div>
 
                                                     {/* Inherit role permissions */}
