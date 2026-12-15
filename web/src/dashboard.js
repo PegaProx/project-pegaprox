@@ -9096,6 +9096,10 @@
             );
         }
 
+        // LW Dec 2026 - the Add dialog of the template library, empty: what it opens with and goes back to
+        const TPL_ADD_EMPTY = { name: '', description: '', distro: '', version: '', image_url: '', default_user: 'root',
+                                cores: 2, memory: 2048, disk_gb: 10, tags: '', sha256: '' };
+
         // NS May 2026 — Cloud-Init Template Library.
         // Curated catalog of cloud images. Pick one, target cluster + node + storage,
         // backend SSHs in and runs the qm pipeline (download → import → cloudinit drive
@@ -9114,14 +9118,13 @@
             const [form, setForm] = React.useState({ node: '', storage: '', vmid: '', name: '' });
             const [submitting, setSubmitting] = React.useState(false);
             const [showAdd, setShowAdd] = React.useState(false);
-            const [addForm, setAddForm] = React.useState({
-                name: '', description: '', distro: '', version: '',
-                image_url: '', default_user: 'root',
-                cores: 2, memory: 2048, disk_gb: 10, tags: '', sha256: '',
-            });
+            const [addForm, setAddForm] = React.useState(TPL_ADD_EMPTY);
             const [adding, setAdding] = React.useState(false);
-            // LW Dec 2026 - the custom image the Add dialog changes, null while it adds one
+            // LW Dec 2026 - the custom image the Add dialog changes, null while it adds one; the button that
+            // opened the dialog gets the focus back when it closes
             const [editing, setEditing] = React.useState(null);
+            const addOpener = React.useRef(null);
+            const addLayer = React.useRef(null);
 
             const load = async () => {
                 if (!clusterId) return;
@@ -9228,11 +9231,10 @@
                 'alpine': 'border-purple-500/40',
             }[d] || 'border-proxmox-border');
 
-            const emptyAdd = { name: '', description: '', distro: '', version: '', image_url: '', default_user: 'root',
-                               cores: 2, memory: 2048, disk_gb: 10, tags: '', sha256: '' };
             // the Add dialog filled with a custom image of the catalog: its id stays, the blueprints that name
             // it keep it (the URL comes as the catalog shows it, the server keeps a login it hides)
             const openEdit = (tpl) => {
+                addOpener.current = document.activeElement;
                 setEditing(tpl);
                 setAddForm({ name: tpl.name || '', description: tpl.description || '', distro: tpl.distro === 'custom' ? '' : tpl.distro || '',
                              version: tpl.version || '', image_url: tpl.image_url || '', default_user: tpl.default_user || 'root',
@@ -9240,7 +9242,15 @@
                              tags: (tpl.tags || []).filter(x => x !== 'custom').join(', '), sha256: tpl.sha256 || '' });
                 setShowAdd(true);
             };
-            const closeAdd = () => { setShowAdd(false); setEditing(null); setAddForm(emptyAdd); };
+            const closeAdd = () => {
+                setShowAdd(false);
+                setEditing(null);
+                setAddForm(TPL_ADD_EMPTY);
+                const back = addOpener.current;
+                addOpener.current = null;
+                if (back && typeof back.focus === 'function' && document.contains(back)) setTimeout(() => back.focus(), 0);
+            };
+            useEscapeToClose(showAdd && !adding, closeAdd, addLayer);
 
             const submitAdd = async () => {
                 if (!addForm.name.trim() || !addForm.image_url.trim()) {
@@ -9249,6 +9259,10 @@
                 }
                 if (addForm.sha256.trim() && !/^[0-9a-fA-F]{64}$/.test(addForm.sha256.trim())) {
                     addToast(t('crImgErrSha'), 'error');
+                    return;
+                }
+                if (editing && crImgMaskedEdit(addForm.image_url, editing.image_url)) {
+                    addToast(t('crImgErrMasked'), 'error');
                     return;
                 }
                 setAdding(true);
@@ -9310,7 +9324,7 @@
                         </div>
                         <div className="flex gap-2">
                             {canAct && (
-                                <button onClick={() => setShowAdd(true)}
+                                <button onClick={() => { addOpener.current = document.activeElement; setShowAdd(true); }}
                                     className="px-3 py-1.5 bg-proxmox-card border border-proxmox-border text-gray-300 hover:text-white rounded-lg text-sm flex items-center gap-1.5">
                                     <Icons.Plus className="w-3.5 h-3.5" />
                                     {t('templateAddCustom') || 'Add Custom'}
@@ -9421,10 +9435,10 @@
 
                     {/* Add Custom modal */}
                     {showAdd && (
-                        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={() => !adding && closeAdd()}>
+                        <div ref={addLayer} className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={() => !adding && closeAdd()}>
                             <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-5 w-full max-w-lg max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}
-                                data-tpl-add={editing ? editing.id : ''}>
-                                <h3 className="text-base font-semibold text-white mb-1 flex items-center gap-2">
+                                role="dialog" aria-modal="true" aria-labelledby="tpl-add-title" data-tpl-add={editing ? editing.id : ''}>
+                                <h3 id="tpl-add-title" className="text-base font-semibold text-white mb-1 flex items-center gap-2">
                                     {editing ? <Icons.Edit className="w-4 h-4 text-proxmox-orange" /> : <Icons.Plus className="w-4 h-4 text-proxmox-orange" />}
                                     {editing ? crFill(t('crImgEditTitle'), { name: editing.name }) : (t('templateAddCustom') || 'Add Custom Template')}
                                 </h3>
@@ -9510,8 +9524,8 @@
                                             className="w-full px-3 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
                                     </div>
                                     <div>
-                                        <label className="text-xs text-gray-400 block mb-1">{t('crImgFSha')}</label>
-                                        <input type="text" value={addForm.sha256} maxLength={64} spellCheck={false} data-tpl-sha256=""
+                                        <label htmlFor="tpl-add-sha256" className="text-xs text-gray-400 block mb-1">{t('crImgFSha')}</label>
+                                        <input id="tpl-add-sha256" type="text" value={addForm.sha256} maxLength={64} spellCheck={false} data-tpl-sha256=""
                                             onChange={e => setAddForm({...addForm, sha256: e.target.value})}
                                             placeholder={t('optional') || 'optional'}
                                             className="w-full px-3 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm font-mono" />

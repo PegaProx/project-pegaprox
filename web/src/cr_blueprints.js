@@ -130,6 +130,12 @@
             const n = crBpInt(f[k]);
             return f.ha_enabled || crBpIn(n, [0, CR_BP_HA_MAX]) ? n : 1;
         };
+        // LW Dec 2026 - the HA group the same way: with HA off its field is gone, so a name the server would
+        // refuse goes as none rather than as a refusal nobody sees (#1220)
+        const crBpHaGroup = (f) => {
+            const g = String(f.ha_group || '').trim();
+            return f.ha_enabled || CR_BP_HA_GROUP_RE.test(g) ? g : '';
+        };
 
         // the memory of the form in MB, NaN when it is no number
         function crBpMemMb(f) {
@@ -154,7 +160,7 @@
                 ip_mode: f.ip_mode, nameserver: f.nameserver.trim(), searchdomain: win ? '' : f.searchdomain.trim(),
                 ciupgrade: win ? true : !!f.ciupgrade, tags: f.tags.split(',').map(s => s.trim()).filter(Boolean), start: !!f.start,
                 ha_enabled: !!f.ha_enabled, ha_max_restart: crBpHaN(f, 'ha_max_restart'), ha_max_relocate: crBpHaN(f, 'ha_max_relocate'),
-                ha_group: String(f.ha_group || '').trim(),
+                ha_group: crBpHaGroup(f),
                 locked: CR_BP_LOCKS.map(([k]) => k).filter(k => (f.locked || []).includes(k) && !(win && CR_BP_WIN_UNREAD.includes(k))),
             };
         }
@@ -452,7 +458,9 @@
             return (
                 <>
                     {off && <p className="cr-bp-fine" data-cr-bp-locked="ha">{t('crBpLockedHint')}</p>}
-                    <CrBpToggle checked={!!form.ha_enabled} onChange={x => set('ha_enabled', x)} label={t('crBpFHa')} disabled={off} {...crBpMark(v, 'ha_enabled')} />
+                    {/* LW Dec 2026 - an account without ha.config cannot switch HA on, only off where it is on (#1220) */}
+                    <CrBpToggle checked={!!form.ha_enabled} onChange={x => set('ha_enabled', x)} label={t('crBpFHa')}
+                        disabled={off || (can === false && !form.ha_enabled)} {...crBpMark(v, 'ha_enabled')} />
                     {/* LW Dec 2026 - a lock leaves no switching HA off: then the account cannot deploy at all (#1220) */}
                     {form.ha_enabled && can === false && (
                         <CrUpdNote tone="warning" id={`${pre}-ha-perm`}>
@@ -756,9 +764,10 @@
         // gets the VM, the checks, the deploy and then the deploy it started. initial: {node, vmid, name} the
         // wizard had before the blueprint was picked
         function crBpUseDeploy({ bp, clusters, clusterId, authFetch, t, onStarted, initial }) {
-            const { user, isAdmin } = useAuth();
-            // LW Dec 2026 - what the server asks of a start, HA, a pool and a grant, as the create wizard reads it
-            const holds = (p) => !!isAdmin || (Array.isArray(user && user.permissions) && user.permissions.includes(p));
+            const { user, isAdmin, haReadOnly } = useAuth();
+            // LW Dec 2026 - what the server asks of a start, HA, a pool and a grant, as the create wizard reads it;
+            // a read-only standby lets none of them through (#625)
+            const holds = (p) => (!haReadOnly || haReadPermission(p)) && (!!isAdmin || (Array.isArray(user && user.permissions) && user.permissions.includes(p)));
             const canStart = holds('vm.start');
             const canHa = holds('ha.config');
             const canPool = holds('pool.assign');
@@ -769,9 +778,13 @@
             const targets = (clusters || []).filter(c => c && (c.cluster_type ? c.cluster_type === 'proxmox' : true));
             const first = targets.find(c => c.id === clusterId) || targets[0] || null;
             const init = initial || {};
+            // what the accounts get by default: the first level the account may hand out itself (the server refuses
+            // one beyond its own rights), none when it may hand out none of them, so the deploy asks for a pick
+            const grantable = (l) => crBpHoldsAll({ holds }, crBpAccList(l));
             const [form, setForm] = useState({ cluster_id: first ? first.id : '', node: '', storage: '', name: init.name || crBpVmName(bp.name),
                                                vmid: init.vmid || '', ip: '', gw: '', password: '', start: bp.start !== false && canStart,
-                                               template_vmid: '', pool: '', users: [], level: 'operate' });
+                                               template_vmid: '', pool: '', users: [],
+                                               level: ['operate', 'view', 'full'].find(grantable) || '' });
             const [vmidTyped, setVmidTyped] = useState(!!init.vmid);
             // the blueprint's settings as the editor has them, and what this deploy makes of them
             const base = useMemo(() => crBpForm(bp), [bp]);
@@ -953,7 +966,7 @@
                 if (!crBpBlank(form.gw) && !crBpIsIp(form.gw)) errs.gw = t('crBpErrGw');
             }
             if (win && !form.password) errs.password = t('crBpErrPassword');
-            if (form.users.length && !CR_BP_ACCESS_WORD[form.level]) errs.access = t('crBpErrPick');
+            if (form.users.length && (!CR_BP_ACCESS_WORD[form.level] || !grantable(form.level))) errs.access = t('crBpErrPick');
             const err = (k) => (tried && errs[k]) || (server && server.field === k ? server.msg : '');
             const longName = win && !errs.name && form.name.trim().length > CR_BP_WIN_NAME;
             // the body the deploy sends: where to, what it changes of the blueprint, who gets the VM
@@ -1094,6 +1107,7 @@
                                 <div className="cr-nc-form">
                                     <CrBpField id="level" label={t('crBpFAccLevel')} error={d.err('access')} hint={t(CR_BP_ACCESS_HINT[form.level] || 'crBpAccOperateHint')}>
                                         <select id="cr-nc-bp-level" className="cr-select" value={form.level} onChange={e => set('level', e.target.value)} data-cr-bp-dep="level">
+                                            {!form.level && <option value="" disabled>{t('crBpErrPick')}</option>}
                                             {Object.keys(CR_BP_ACCESS_WORD).map(l => (
                                                 <option key={l} value={l} disabled={!crBpHoldsAll(d, crBpAccList(l))}>
                                                     {t(CR_BP_ACCESS_WORD[l])}{crBpHoldsAll(d, crBpAccList(l)) ? '' : ` (${t('crBpAccOverOwn')})`}

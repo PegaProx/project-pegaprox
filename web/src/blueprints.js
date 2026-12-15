@@ -369,7 +369,9 @@
             return (
                 <>
                     {off && <p className="text-xs text-gray-500" data-bp-locked="ha">{t('crBpLockedHint')}</p>}
-                    <BpCheck checked={!!form.ha_enabled} onChange={x => set('ha_enabled', x)} label={t('crBpFHa')} disabled={off} {...bpMark(v, 'ha_enabled')} />
+                    {/* LW Dec 2026 - an account without ha.config cannot switch HA on, only off where it is on (#1220) */}
+                    <BpCheck checked={!!form.ha_enabled} onChange={x => set('ha_enabled', x)} label={t('crBpFHa')}
+                        disabled={off || (can === false && !form.ha_enabled)} {...bpMark(v, 'ha_enabled')} />
                     {/* LW Dec 2026 - a lock leaves no switching HA off: then the account cannot deploy at all (#1220) */}
                     {form.ha_enabled && can === false && (
                         <BpNote tone="warning" id={`${pre}-ha-perm`}>
@@ -631,6 +633,7 @@
                                 <div style={bpGrid('15rem')}>
                                     <BpField id="level" label={t('crBpFAccLevel')} error={d.err('access')} hint={t(CR_BP_ACCESS_HINT[form.level] || 'crBpAccOperateHint')}>
                                         <select id="bp-f-level" className={kit.input} value={form.level} onChange={e => set('level', e.target.value)} data-bp-dep="level">
+                                            {!form.level && <option value="" disabled>{t('crBpErrPick')}</option>}
                                             {Object.keys(CR_BP_ACCESS_WORD).map(l => (
                                                 <option key={l} value={l} disabled={!crBpHoldsAll(d, crBpAccList(l))}>
                                                     {t(CR_BP_ACCESS_WORD[l])}{crBpHoldsAll(d, crBpAccList(l)) ? '' : ` (${t('crBpAccOverOwn')})`}
@@ -663,6 +666,10 @@
                     onToggle={e => { const o = e.currentTarget.open; setOpen(x => (x[id] === o ? x : { ...x, [id]: o })); }} data-bp-more={id}
                     style={kit.cloud ? { padding: 0 } : undefined}>
                     <summary className="px-3 py-2 text-sm bp-fg cursor-pointer flex items-center gap-2 flex-wrap">
+                        {/* LW Dec 2026 - a flex summary shows no marker of its own */}
+                        <span className="inline-flex bp-muted" data-bp-more-mark="" aria-hidden="true">
+                            <Icons.ChevronRight className={`w-3.5 h-3.5 transform transition-transform ${open[id] ? 'rotate-90' : ''}`} />
+                        </span>
                         <span className="font-medium">{title}</span>{badge}
                     </summary>
                     <div className="px-3 pb-3 space-y-4">{open[id] ? children : null}</div>

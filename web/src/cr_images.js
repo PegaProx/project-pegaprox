@@ -250,6 +250,13 @@
                                    cores: '2', memory: '2048', disk_gb: '10', tags: '', sha256: '' };
         // the SHA-256 a download is held against
         const CR_IMG_SHA256_RE = /^[0-9a-fA-F]{64}$/;
+        // LW Dec 2026 - an edited image URL that still has the login as the catalog hides it (****@): the server
+        // keeps the stored login only for the URL exactly as shown, any other one would take the stars for it,
+        // so the whole URL has to be typed (#1220). shown: the URL the dialog opened with
+        function crImgMaskedEdit(url, shown) {
+            const u = String(url || '').trim();
+            return u !== String(shown || '').trim() && /^https?:\/\/\*\*\*\*@/i.test(u);
+        }
 
         // the form of a custom image of the catalog (its URL as the catalog shows it, a login in it as ****,
         // which the server keeps as it is when it comes back unchanged)
@@ -273,6 +280,7 @@
             if (!form.name.trim()) errs.name = t('crImgErrRequired');
             if (!form.image_url.trim()) errs.image_url = t('crImgErrRequired');
             else if (!/^https?:\/\/\S+$/i.test(form.image_url.trim())) errs.image_url = t('crImgErrUrl');
+            else if (img && crImgMaskedEdit(form.image_url, img.image_url)) errs.image_url = t('crImgErrMasked');
             ['cores', 'memory', 'disk_gb'].forEach(k => { if (!(crImgInt(form[k]) >= 1)) errs[k] = t('crImgErrNumber'); });
             if (form.sha256.trim() && !CR_IMG_SHA256_RE.test(form.sha256.trim())) errs.sha256 = t('crImgErrSha');
             const err = (k) => (tried ? errs[k] || '' : '');

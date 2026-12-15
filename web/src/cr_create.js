@@ -968,12 +968,15 @@
                         <div className="cr-cw-bp-rows" role="list">
                             {rows.map(r => {
                                 const gone = !crBpIsTpl(r) && r.template_missing;
+                                // the list item holds the button, which stays a button to a screen reader
                                 return (
-                                    <button key={r.id} type="button" className="cr-cw-bp-row" role="listitem" disabled={gone}
-                                        title={gone ? t('crBpImageGoneHint') : r.description || undefined} onClick={() => b.pick(r)} data-cr-cw-bp-pick={r.id}>
-                                        <span className="cr-strong">{r.name}</span>
-                                        <span className="cr-cw-bp-meta">{gone ? t('crBpImageGone') : `${crBpSourceText(r, t)} · ${crBpHw(r, t)}`}</span>
-                                    </button>
+                                    <div key={r.id} className="cr-cw-bp-item" role="listitem">
+                                        <button type="button" className="cr-cw-bp-row" disabled={gone}
+                                            title={gone ? t('crBpImageGoneHint') : r.description || undefined} onClick={() => b.pick(r)} data-cr-cw-bp-pick={r.id}>
+                                            <span className="cr-strong">{r.name}</span>
+                                            <span className="cr-cw-bp-meta">{gone ? t('crBpImageGone') : `${crBpSourceText(r, t)} · ${crBpHw(r, t)}`}</span>
+                                        </button>
+                                    </div>
                                 );
                             })}
                         </div>
