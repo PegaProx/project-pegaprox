@@ -67,13 +67,18 @@ pool, with a group as the subject.
   own permissions. In the portal and in the main interface alike, as an account named on
   the row does.
 - **Who is a member** is what the account's last sign-in brought from the directory, stored
-  with the account. Someone taken out of the group loses the guest at their next sign-in,
-  and every session they have open from then on. A local account is in no group.
+  with the account. Someone taken out of the group loses the guest at their next sign-in
+  that brings the directory's whole group list, and every session and console they have open
+  from then on (an open console asks again within 30 seconds). An OIDC sign-in whose group
+  list could not be fetched, or whose provider sends no groups claim, takes nothing away:
+  the account keeps its stored groups until a sign-in that brings the list. A local account
+  is in no group, and PegaProx keeps no groups of its own: the groups are the directory's.
 - **How a name matches**: case does not count. A bare name (`Team-Web`) matches a group DN
   whose first part is that name (`CN=Team-Web,OU=Groups,DC=corp,DC=local`) and a group path
   that ends in it (`/Org/Team-Web`, as Keycloak sends it), so two groups of that name in
-  different OUs both match. A full DN matches only that DN. Each name goes in once, at most
-  50 per VM.
+  different OUs both match. A full DN matches only that DN. Where one directory holds
+  groups of the same name in different OUs, or serves more than one tenant, name the group
+  by its full DN or path. Each name goes in once, at most 50 per VM.
 - **A group's row confines its members** as a row naming the account does: on that cluster
   they reach the guests their rows and pool grants name, and not the others their role
   would show them.
@@ -89,10 +94,15 @@ pool, with a group as the subject.
 
 Through the API, the row's `groups` go with `PUT /api/clusters/<cluster>/vm-acls/<vmid>`
 next to `users`; a write without `groups` keeps the ones the row has, an empty list removes
-them. `GET /api/users/<name>/vm-access` says for each guest whether it came by the account
-(`via: user`), by a group (`via: group`, with the row's groups that matched) or by `*`.
-The audit log names the groups of a row that is saved, and the accounts and groups of a row
-that is removed.
+them. A save or a delete goes through only while the row is the one it was checked against:
+when another admin changed it in the meantime the answer is `409` with `code: ACL_CHANGED`,
+and nothing was written. `GET /api/users/<name>/vm-access` says for each guest whether it
+came by the account (`via: user`), by a group (`via: group`, with the row's groups that
+matched in `groups`) or by a `*` row (`via: wildcard`); a row that names one of the groups and
+`*` reads `via: group`. An administrator limited to a tenant gets the rows of the guests they
+may look up themselves. The audit log names the groups of a row that is saved, and the
+accounts and groups of a row that is removed. The audit log of a cluster shows a member the
+entries of the guests they may view.
 
 A config backup made before groups existed has rows without `groups`. Restored in merge
 mode, such a row keeps the groups the VM has here; in overwrite mode the table is emptied
@@ -100,9 +110,12 @@ first, so the rows come back without groups.
 
 When the groups of an account cannot be read (its row in the PegaProx database did not
 read), the rows that name a group grant it nothing and confine it on their cluster, as an
-answer the server does not have is no. The portal then still lists the guests granted to
-the account by name or by a pool, and its list answer carries `"partial": true` with
-`"partial_code": "GROUPS_UNREAD"`, so the list is not taken for all the customer has.
+answer the server does not have is no. A row that names the account itself, or `*`, still
+grants. The portal then still lists the guests granted to the account by name on a VM row,
+and its list answer carries `"partial": true` with `"partial_code": "GROUPS_UNREAD"`, so the
+list is not taken for all the customer has. The pool grants of a cluster where a pool is
+granted to a group need the same read: there the pool guests are left out as well, the ones
+granted to the account by name included.
 
 A standby of a PegaProx high availability group refuses the sign-in of a directory user
 whose directory dropped a group that its copy of the account still holds and that a VM row
