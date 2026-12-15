@@ -1582,9 +1582,10 @@ def get_server_settings():
         from pegaprox.utils.pq_kex import key_exchange_status, behind_reverse_proxy
         settings['key_exchange'] = key_exchange_status(behind_proxy=behind_reverse_proxy(settings))
     except Exception as e:
-        # the panel says the check failed instead of showing nothing
+        # the panel says the check failed instead of showing nothing. MK Dec 2026 - the
+        # reason stays in the log: an exception of the config reader can quote the file
         logging.warning(f"[SETTINGS] key exchange status failed: {e}")
-        settings['key_exchange'] = {'error': f'{type(e).__name__}: {e}'}
+        settings['key_exchange'] = {'error': 'The check failed, the PegaProx log has the reason'}
     # Don't return actual cert/key content or sensitive passwords
     # Mask SMTP password if set
     if settings.get('smtp_password'):
@@ -2770,7 +2771,10 @@ def delete_login_background():
             old.unlink(missing_ok=True)
     settings = load_server_settings()
     settings['login_background'] = ''
-    save_server_settings(settings)
+    if not save_server_settings(settings):
+        return jsonify({'error': 'Failed to save settings'}), 500
+    log_audit(getattr(request, 'session', {}).get('user', 'system'), 'settings.login_background_removed',
+              'Custom login background removed', ip_address=get_client_ip())
     return jsonify({'success': True})
 
 @bp.route('/api/settings/server/restart', methods=['POST'])
@@ -6441,6 +6445,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
         while True:
             verdict = rolling_runs.quorum_gate(mgr, node_name, sleep=time.sleep,
                                                stop=lambda: _status() != 'running')
+            if verdict['ok'] and _status() != 'running':
+                return False
             if verdict['ok']:
                 if not verdict.get('skipped'):
                     _log(rolling_runs.quorum_said(verdict))
@@ -6472,6 +6478,10 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             verdict = ocfs2_maint.rolling_gate(mgr, node_name, phase, sleep=time.sleep,
                                                stop=lambda: _status() != 'running', accepted=accepted,
                                                include_reboot=include_reboot)
+            # MK Dec 2026 - the gate waits and looks again for a while: a Cancel that came
+            # meanwhile is not overtaken by the OK it ends with
+            if verdict.get('ok') and _status() != 'running':
+                return False
             if verdict.get('ok'):
                 if not verdict.get('skipped'):
                     _log(f"OCFS2 domain of {node_name}: it can spare the node ({phase})")
@@ -6520,6 +6530,18 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             logging.warning(f"[RollingUpdate] Update check failed for {node_name}: {e}")
             return None
         return len(available_updates) if available_updates else 0
+
+    def _held_ocfs2_packages(node_name):
+        """Whether the run updates held OCFS2 packages on `node_name`: asked for, and its
+        managed domain holds some. Unreadable counts as yes, the package step decides."""
+        if not ocfs2_packages or is_xcpng:
+            return False
+        from pegaprox.core import ocfs2_maint
+        try:
+            d = ocfs2_maint.domain_of(cluster_id, node_name)
+        except Exception:
+            return True
+        return bool(d and d.get('held'))
 
     def _booted_since(row, since):
         try:
@@ -6607,7 +6629,12 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
         if todo('checking') and skip_up_to_date and not force_all:
             _log(f"Checking for available updates on {node_name}...")
             update_count = _pending(node_name)
-            if update_count == 0:
+            if update_count == 0 and _held_ocfs2_packages(node_name):
+                # MK Dec 2026 - Proxmox VE leaves held packages out of the list read above, so
+                # an empty list says nothing of the OCFS2 packages the run was asked to update
+                _log(f"{node_name} has no other updates; its held OCFS2 packages are looked at "
+                     f"once it is out of its domain")
+            elif update_count == 0:
                 _set(add={'skipped_nodes': node_name}, node=(node_name, {'phase': 'done', 'result': 'skipped'}),
                      log=f"⏭ {node_name} is already up-to-date - SKIPPING")
                 logging.info(f"[RollingUpdate] Node {node_name} is up-to-date, skipping")
@@ -6788,6 +6815,14 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 if got is not None:
                     _log(f"OCFS2 packages on {node_name}: {got.get('state')}"
                          + (f" - {got.get('message')}" if got.get('message') else ''))
+                # MK Dec 2026 - asked for and not done is a failed node, not a quiet log line:
+                # the summary counted it as updated. None is a node of no managed domain
+                if got is not None and got.get('state') not in ('current', 'updated'):
+                    raise Exception(f"OCFS2 packages {got.get('state') or 'failed'}"
+                                    + (f": {got.get('message')}" if got.get('message') else ''))
+                if _status() == 'cancelled':
+                    _log(f"Cancelled before the update of {node_name} started")
+                    return 'stop'
             update_task = mgr.start_node_update(node_name, reboot=include_reboot)
 
             if not update_task:
@@ -7193,7 +7228,11 @@ def _rolling_report_lines(report):
     """The log lines of what a cancel left undone."""
     lines = []
     for item in report:
-        if item.get('kind') == 'maintenance':
+        if item.get('kind') == 'maintenance' and item.get('pending') and item.get('job'):
+            # MK Dec 2026 - nothing to do by hand: its rejoin job takes it out
+            lines.append(f"Not undone yet: {item.get('node')} is still in maintenance and leaves it through the "
+                         f"OCFS2 rejoin job {item.get('job')} once its datastores are mounted again")
+        elif item.get('kind') == 'maintenance':
             lines.append(f"Not undone: {item.get('node')} is still in maintenance")
         elif item.get('kind') == 'ha_rules':
             lines.append(f"Not undone: negative affinity rules still off: {', '.join(item.get('rules') or [])}")
@@ -7294,7 +7333,9 @@ def resume_rolling_update(cluster_id):
     Continue; {"accept_quorum_risk": true} takes that one node down all the same. One paused
     by its OCFS2 domain goes on past a busy mount with {"accept_ocfs2_risk": true}, past a domain
     below three nodes only with the node name in "typed"; nothing else of the domain is
-    accepted."""
+    accepted. With accept_ocfs2_risk, "hold" ({node, code}) names the hold the admin was shown:
+    one that differs from the pause of the moment is refused (409 OCFS2_HOLD_CHANGED, with the
+    hold of now), so a yes given for one node never lets the run past another."""
     # NS Jul 2026 (CodeAnt re-scan auth-bypass/IDOR) - cluster-scoped route was missing the tenant gate
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -7355,6 +7396,13 @@ def resume_rolling_update(cluster_id):
             code, risk_node = details.get('code'), details.get('node') or state.get('current_node') or ''
             if paused_reason != ocfs2_maint.PAUSE_REASON or code not in ocfs2_maint.ACCEPTABLE:
                 return jsonify({'error': 'Only a run paused for an OCFS2 risk an admin may accept can go on anyway'}), 400
+            # MK Dec 2026 - the yes is for the hold the dialog showed: the run may have moved on to
+            # another node or another hold since, and that one nobody has seen yet
+            shown = data.get('hold')
+            if not (isinstance(shown, dict) and shown.get('node') == risk_node and shown.get('code') == code):
+                return jsonify({'error': f'The run is held for {code} on {risk_node} now, not for what was '
+                                         f'accepted: look at it and accept again',
+                                'code': 'OCFS2_HOLD_CHANGED', 'hold': {'node': risk_node, 'code': code}}), 409
             if code in ocfs2_maint.TYPED and typed != risk_node:
                 return jsonify({'error': f'Type the node name to accept {code}', 'code': 'typed'}), 400
             risk = {'add': {'ocfs2_risk_accepted': f'{risk_node}:{code}'}}

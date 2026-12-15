@@ -152,24 +152,60 @@ def storage_change(storages, nodes):
     return None
 
 
-def put_storage(mgr, change):
-    """(ok, why) of storage_change() written to Proxmox VE."""
+def put_storage(mgr, change, digest=None):
+    """(ok, why) of storage_change() written to Proxmox VE; digest: the one of the storage
+    configuration the change was worked out from, so that Proxmox VE refuses it once another
+    write came in between."""
     what, nodes = change
     if what == 'create':
         return FL._pve_write(mgr, 'POST', '/storage', {
             'storage': STORAGE, 'type': 'dir', 'path': ocfs2_files.SNIPPET_DIR, 'content': 'snippets', 'shared': 0,
             'nodes': ','.join(nodes)})
-    return FL._pve_write(mgr, 'PUT', f"/storage/{quote(STORAGE, safe='')}", {'nodes': ','.join(nodes)})
+    body = {'nodes': ','.join(nodes)}
+    if isinstance(digest, str) and digest:
+        body['digest'] = digest
+    return FL._pve_write(mgr, 'PUT', f"/storage/{quote(STORAGE, safe='')}", body)
+
+
+# the read of the node list of pegaprox-snippets and its write, one at a time in this process
+_storage_lock = threading.Lock()
+
+
+def offer_storage(mgr, nodes, tries=3):
+    """(change or None, ok, why): pegaprox-snippets made for, or offered on, the domain nodes
+    `nodes`, read and written under one lock and with the digest of the read. MK Dec 2026 - two
+    runs for two domains read the same node list and the second PUT dropped the nodes the first
+    had added: Proxmox VE takes the list it gets whole. A write refused because the list
+    changed meanwhile is worked out again from a new read."""
+    with _storage_lock:
+        why = 'the storages could not be read'
+        for _k in range(tries):
+            storages = ocfs2_health.pve_list(mgr, '/storage', timeout=API_TIMEOUT)
+            if storages is None:
+                return None, False, 'the storages of the cluster could not be read'
+            e = storage_entry(storages)
+            bad = storage_differs(e) if e is not None else None
+            if bad:
+                return None, False, f'it is there already, but {bad}'
+            change = storage_change(storages, nodes)
+            if change is None:
+                return None, True, None
+            ok, why = put_storage(mgr, change, (e or {}).get('digest'))
+            if ok:
+                return change, True, None
+        return change, False, why
 
 
 def _old_nodes(cid, d, nodes):
     """The domain nodes whose node scripts the last look found older than LOCAL_BUNDLE, or could
     not read: a node the look could not read is not taken for one with the snippet on it, where a
-    guarded VM that moves there would not start. Without a look at all nothing is known either
-    way and the step checks the node it runs on itself."""
+    guarded VM that moves there would not start. Without a look at all nothing is known of any
+    node, and each one counts."""
     scripts = (ocfs2_health.cached(cid, d['name']) or {}).get('scripts')
     if not isinstance(scripts, dict):
-        return []
+        # MK Dec 2026 - no look yet tells nothing of any node: a guarded VM that moves to one
+        # without the snippet would not start, so every node counts as unread until a look
+        return sorted(nodes)
     return sorted(n for n in nodes if not isinstance(scripts.get(n), int) or scripts[n] < LOCAL_BUNDLE)
 
 
@@ -371,9 +407,11 @@ def run_guard(run, plan):
     try:
         if change:
             run.check('storage')
-            ok, why = put_storage(mgr, change)
+            # read again under the lock: what the plan saw may have changed since
+            change, ok, why = offer_storage(mgr, sorted(n['node'] for n in d['nodes']))
             if not ok:
                 raise nodejobs.StepFailed('storage', f'Proxmox VE did not take the storage {STORAGE}: {why}')
+        if change:
             run.log('storage', 'ok', f"{STORAGE} on {ocfs2_files.SNIPPET_DIR}, for {', '.join(change[1])}")
             FL._audit(run, 'ocfs2.vm.guard', f"Storage {STORAGE} {'made' if change[0] == 'create' else 'offered'} "
                                              f"for {', '.join(change[1])}, for the hookscript of the VM start guard "
@@ -599,9 +637,9 @@ def guard_vm(mgr, cid, vmid, why=''):
         bad = storage_differs(e) if e is not None else None
         change = None if bad else storage_change(storages, nodes)
         if change:
-            ok, bad = put_storage(mgr, change)
+            change, ok, bad = offer_storage(mgr, nodes)
             bad = None if ok else f'Proxmox VE did not take it: {bad}'
-            if ok:
+            if ok and change:
                 # a change of the cluster's storages, audited as "Guard VM starts" audits it
                 _audit(mgr, cid, f"Storage {STORAGE} {'made' if change[0] == 'create' else 'offered'} for "
                                  f"{', '.join(change[1])}, for the hookscript of the VM start guard of OCFS2 domain "

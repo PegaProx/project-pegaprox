@@ -264,6 +264,27 @@ def _prune_old_logs():
         logging.debug(f"[Syslog] retention prune failed: {e}")
 
 
+# MK Dec 2026 - the prune under way, for the process and not per drain: turning syslog off
+# and on started a new drain with a marker of its own while the old drain's prune still ran,
+# and both spent the same size-cap budget. Taken before the prune thread starts and given
+# back when it ends, or right away when it could not be started (then it is due again)
+_prune_lock = threading.Lock()
+_prune_busy = []
+
+
+def _claim_prune():
+    with _prune_lock:
+        if _prune_busy:
+            return False
+        _prune_busy.append(1)
+        return True
+
+
+def _release_prune():
+    with _prune_lock:
+        _prune_busy.clear()
+
+
 def _drain_loop():
     """Batch queued syslog entries + flush them off the hub. Stop-aware (S5) so it
     exits within ~1s of stop_syslog_server (no leaked greenlet per OFF→ON toggle),
@@ -283,15 +304,15 @@ def _drain_loop():
     # the monotonic clock, which counts from the boot: on a host up for less than an hour the
     # first prune waited for the hour to pass
     last_prune = None
-    pruning = []       # the prune under way: beside the flushes, never two at once
 
     def _prune_job():
+        # beside the flushes, never two at once (_claim_prune)
         try:
             _offhub(_prune_old_logs)
         except Exception as e:
             logging.debug(f"[Syslog] prune error: {e}")
         finally:
-            pruning.clear()
+            _release_prune()
 
     while not _stop_event.is_set():
         batch = []
@@ -311,10 +332,13 @@ def _drain_loop():
                 # tying the budget to it would let one stuck flush stall ingestion.
                 _release_queue_bytes(batch)
                 _offhub(_flush_batch, (batch,))
-            if not pruning and (last_prune is None or time.monotonic() - last_prune > 3600):
+            if (last_prune is None or time.monotonic() - last_prune > 3600) and _claim_prune():
+                try:
+                    threading.Thread(target=_prune_job, daemon=True, name='syslog-prune').start()
+                except Exception:
+                    _release_prune()
+                    raise
                 last_prune = time.monotonic()
-                pruning.append(1)
-                threading.Thread(target=_prune_job, daemon=True, name='syslog-prune').start()
         except Exception as e:
             logging.debug(f"[Syslog] drain error: {e}")
             time.sleep(0.5)

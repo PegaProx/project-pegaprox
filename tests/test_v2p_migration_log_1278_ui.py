@@ -76,13 +76,15 @@ def test_the_markup_uses_classes_the_static_build_has():
 def test_the_log_panel_reads_the_log_route_and_polls_only_while_the_job_runs():
     comp = _component()
     assert '/log?offset=${next}' in comp and '/log?download=1' in comp
-    # a run that ended is read once; a failed read is tried again only while the run goes on
+    # a run that ended is read once; a failed read is tried again while the run goes on (and after
+    # it, while lines are known to be left: test_migration_log_reads_again_what_a_failed_page_left_ui)
     assert 'd.running || d.next < d.total' in comp
     assert 'setTimeout(load, d ? 3000 : 10000)' in comp
     assert 'return () => { live = false; clearTimeout(timer); };' in comp
     src = _read('web', 'src', 'dashboard.js')
     assert '<EsxiMigrationLog key={vmwareSelectedMigration} mid={vmwareSelectedMigration}' in src
-    assert '`${API_URL}/vmware/migrations?limit=${vmwareHistoryLimit.current}`' in src
+    assert 'const limit = vmwareHistoryLimit.current;' in src
+    assert '`${API_URL}/vmware/migrations?limit=${limit}`' in src
 
 
 def test_the_bundle_carries_it():

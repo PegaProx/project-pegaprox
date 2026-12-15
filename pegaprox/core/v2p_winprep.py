@@ -37,6 +37,8 @@ HELPER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'v2p_winp
 WORK_DIR = node_helper.WORK_DIR
 LOG_PREFIX = '[first boot] '
 FIRSTBOOT_STATES = ('applied', 'partial', 'failed', 'restored')
+# the reports after which the first boot task does not run again
+FIRSTBOOT_DONE = ('applied', 'failed', 'restored')
 # the ESXi NIC models a guest loses with the ESXi guest tools
 ESXI_NIC_MODELS = ('vmxnet3',)
 _NET_RE = re.compile(r'^net(\d+)$')
@@ -299,31 +301,65 @@ def after_injection(pve_mgr, task):
     keep_source_nics(pve_mgr, task, why)
 
 
+def _source_model_of(task, key, fallback):
+    """The NIC model the source had for netN: the run made net<idx> of the idx-th source NIC"""
+    from pegaprox.core import v2p
+    nics = getattr(task, '_source_nics', None) or []
+    try:
+        nic = nics[int(key[3:])]
+    except (IndexError, ValueError):
+        nic = None
+    model = str(nic.get('pve_model') or '') if isinstance(nic, dict) else ''
+    return model if model and model != 'virtio' and v2p.valid_nic_model(model) else fallback
+
+
 def keep_source_nics(pve_mgr, task, why):
     """The NICs the run made VirtIO for the drivers get the model of the source again, MAC,
-    bridge and the rest of the line as they are"""
+    bridge and the rest of the line as they are.
+
+    MK Dec 2026 - each NIC its own source model (an e1000 and a vmxnet3 got the same one), and
+    the fallback stays pending until the config shows every NIC back: a config that could not
+    be read or a qm set that failed ended it all the same, and a later call did nothing."""
     from pegaprox.core import v2p
     from pegaprox.core.v2p_twostage import qm_config, _qm
     if not getattr(task, '_nics_switched', False):
         return
-    model = str(getattr(task, '_source_nic_model', '') or 'e1000')
-    if not v2p.valid_nic_model(model):
-        model = 'e1000'
-    conf = qm_config(pve_mgr, task) or {}
-    done = []
+    fallback = str(getattr(task, '_source_nic_model', '') or 'e1000')
+    if not v2p.valid_nic_model(fallback):
+        fallback = 'e1000'
+    conf = qm_config(pve_mgr, task)
+    if conf is None:
+        v2p._result_warning(task, f"VirtIO network left out ({why}), but the VM's config could not be read: its NICs "
+                                  f"are still VirtIO. Set them to the model of the source ({fallback}) on Proxmox VE.")
+        return
+    done, failed, models = [], [], set()
     for key, line in sorted(conf.items()):
         if not _NET_RE.match(key) or not line.startswith('virtio'):
             continue
+        model = _source_model_of(task, key, fallback)
         rest = line[len('virtio'):]
         rc, said = _qm(pve_mgr, task, f'set {int(task.proxmox_vmid)} --{key} {shlex.quote(model + rest)}')
         if rc == 0:
-            done.append(key)
+            done.append(f'{key} ({model})')
+            models.add(model)
         else:
+            failed.append(f'{key} ({model})')
             task.log(f"  {key}: setting the model {model} failed ({said[-160:]})")
-    task._nics_switched = False
-    task._net_model = model
+    after = qm_config(pve_mgr, task)
+    left = [k for k, v in (after or {}).items() if _NET_RE.match(k) and str(v).startswith('virtio')]
+    if after is not None and not left:
+        task._nics_switched = False
+        # the tools uninstall asks this: a vmxnet3 among them is what counts
+        esxi = sorted(m for m in models if m in ESXI_NIC_MODELS)
+        task._net_model = esxi[0] if esxi else (sorted(models)[0] if models else fallback)
     if done:
-        v2p._result_warning(task, f"VirtIO network left out ({why}): {', '.join(done)} use {model} of the source again.")
+        v2p._result_warning(task, f"VirtIO network left out ({why}): {', '.join(done)} use the model of the source "
+                                  f"again.")
+    if failed or after is None or left:
+        still = ', '.join(failed) or ', '.join(sorted(left)) or 'its NICs'
+        v2p._result_warning(task, f"VirtIO network left out ({why}), but {still} could not be set back to the model "
+                                  f"of the source: they are VirtIO still, which the guest has no driver for. Set them "
+                                  f"on Proxmox VE.")
 
 
 # --------------------------------------------------------------------------- the first boot
@@ -342,8 +378,9 @@ def work_path(pve_mgr, task):
     return st['work']
 
 
-def read_first_boot(pve_mgr, task, wait):
-    """firstboot.json of this run once it has a state, None when it did not come within wait"""
+def read_first_boot(pve_mgr, task, wait, after_boots=0):
+    """firstboot.json of this run once it has a state, None when it did not come within wait.
+    after_boots: only a report of a later boot than that counts (a partial one is retried)."""
     from pegaprox.core.v2p_twostage import agent_file_read
     path = work_path(pve_mgr, task) + '\\firstboot.json'
     deadline = time.monotonic() + wait
@@ -355,20 +392,40 @@ def read_first_boot(pve_mgr, task, wait):
                 fb = json.loads(raw.lstrip('\ufeff'))
             except ValueError:
                 fb = None
-        if isinstance(fb, dict) and fb.get('run') == str(task.id) and fb.get('state') in FIRSTBOOT_STATES:
+        # the first read takes any report of this run, as before (a staged script of an older
+        # build writes no boot count); a re-read after a partial one needs a later boot
+        if isinstance(fb, dict) and fb.get('run') == str(task.id) and fb.get('state') in FIRSTBOOT_STATES \
+                and (not after_boots or _boots(fb) > after_boots):
             return fb
         if time.monotonic() >= deadline:
             return None
         time.sleep(10)
 
 
+def _boots(fb):
+    try:
+        return int(fb.get('boots') or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def log_first_boot(pve_mgr, task, fb):
     """The outcome of the first boot into the task log, what did not work as warnings, and the
-    lines of migrate.log of that boot"""
+    lines of migrate.log of that boot. MK Dec 2026 - a later report replaces a partial one: the
+    warning of the earlier one goes, it said the next boot tries again."""
     from pegaprox.core.v2p import _result_warning
     from pegaprox.core.v2p_twostage import agent_file_read
     st = state(task)
     st['first_boot'] = fb.get('state')
+    st['first_boot_boots'] = _boots(fb)
+    earlier = st.pop('first_boot_warnings', None) or []
+    if earlier and isinstance(getattr(task, 'warnings', None), list):
+        for w in earlier:
+            if w in task.warnings:
+                task.warnings.remove(w)
+        task.log(f"{LOG_PREFIX}boot {_boots(fb)}: the first boot task tried again ({fb.get('state')})")
+    retry = ' The first boot task tries again at the next boot.' if fb.get('state') == 'partial' else ''
+    said = []
     bad = []
     for a in fb.get('adapters') or []:
         if not isinstance(a, dict):
@@ -377,11 +434,21 @@ def log_first_boot(pve_mgr, task, fb):
             task.log(f"{LOG_PREFIX}static IPv4 {a.get('ip')} is on interface {a.get('index')} (matched by {a.get('by')})")
         else:
             bad.append(f"{a.get('ip')} ({a.get('why') or 'not applied'})")
-    task.log(f"{LOG_PREFIX}ESXi guest tools: {fb.get('tools')}; old network devices: {fb.get('devices')}")
+    task.log(f"{LOG_PREFIX}ESXi guest tools: {fb.get('tools')}; old network devices: {fb.get('devices')}"
+             + (f"; drivers: {fb.get('drivers')}; guest agent: {fb.get('agent')}" if 'drivers' in fb else ''))
     if bad:
-        retry = ' The first boot task tries again at the next boot.' if fb.get('state') == 'partial' else ''
-        _result_warning(task, f"Windows: the static IPv4 could not be put back for {'; '.join(bad)}.{retry} The saved "
-                              f"addresses are in {work_path(pve_mgr, task)}\\netconfig.json.")
+        said.append(f"Windows: the static IPv4 could not be put back for {'; '.join(bad)}.{retry} The saved "
+                    f"addresses are in {work_path(pve_mgr, task)}\\netconfig.json.")
+    # MK Dec 2026 - the packages report their own outcome: a failed one keeps the task for the
+    # next boot, and the guest could be left without NetKVM or the agent
+    for key, what in (('drivers', 'the VirtIO driver package'), ('agent', 'the QEMU guest agent package')):
+        if fb.get(key) == 'failed':
+            said.append(f"Windows: {what} could not be installed at the first boot (see {WORK_DIR}\\migrate.log)."
+                        f"{retry}")
+    for msg in said:
+        _result_warning(task, msg)
+    if fb.get('state') == 'partial' and said:
+        st['first_boot_warnings'] = [getattr(task, '_redact', str)(m) for m in said]
     if fb.get('tools') in ('disabled',):
         _result_warning(task, "Windows: the ESXi guest tools could not be uninstalled at the first boot, their service "
                               "is disabled. Uninstall them under Apps.")
@@ -409,15 +476,18 @@ def no_report(task, why):
 def first_boot_report(pve_mgr, task, agent_wait=300, wait=600):
     """After a start without the two-stage boot: what the first boot task did. Never fails the run."""
     st = state(task)
-    if st.get('state') != 'staged' or st.get('first_boot'):
+    if st.get('state') != 'staged' or st.get('first_boot') in FIRSTBOOT_DONE:
         return
     from pegaprox.core.v2p_twostage import agent_ping
     if not agent_ping(pve_mgr, task, agent_wait):
         no_report(task, f'the guest agent did not answer within {agent_wait // 60} min')
         return
-    fb = read_first_boot(pve_mgr, task, wait)
+    fb = read_first_boot(pve_mgr, task, wait, after_boots=st.get('first_boot_boots') or 0)
     if fb:
         log_first_boot(pve_mgr, task, fb)
+    elif st.get('first_boot_boots'):
+        task.log(f"{LOG_PREFIX}no newer report of the first boot task within {wait // 60} min, the last one said "
+                 f"{st.get('first_boot')}")
     else:
         no_report(task, f'the first boot task did not report within {wait // 60} min')
 

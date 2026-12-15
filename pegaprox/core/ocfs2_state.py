@@ -246,7 +246,9 @@ def _nodes_switch(key):
     try:
         got = get_db().get_server_setting(key, None)
     except Exception as e:
-        raise Ocfs2StateError(f'the setting {key} could not be read: {e}', key)
+        # MK Dec 2026 - the text goes into plans and answers: what the database said stays in the log
+        log.warning(f"[OCFS2] setting {key} unreadable: {type(e).__name__}: {e}")
+        raise Ocfs2StateError(f'the setting {key} could not be read', key)
     if got is None:
         return SWITCH_DEFAULTS[key]
     return got is True
@@ -807,7 +809,9 @@ def _check_kernel_check(f):
     if not isinstance(f, dict):
         raise Ocfs2StateError('a kernel check entry is an object', 'kernel_checks')
     checks = f.get('checks', [])
-    if not isinstance(checks, list) or not set(checks) <= set(KQ_CHECKS) or len(set(checks)) != len(checks):
+    # each entry a text first: a backup row with {} in the list is a bad row, not a TypeError
+    if not isinstance(checks, list) or not all(isinstance(c, str) for c in checks) \
+            or not set(checks) <= set(KQ_CHECKS) or len(set(checks)) != len(checks):
         raise Ocfs2StateError('checks names kernel checks, each once', 'checks')
     job = f.get('job_id', '')
     if job != '':
@@ -1174,7 +1178,9 @@ def _write(work):
             return out
         except IntegrityError as e:
             conn.rollback()
-            raise Ocfs2StateError(f'The database refused it: {e}') from e
+            # which constraint and table is the log's, not the API answer's
+            log.warning(f"[OCFS2] a write was refused by the database: {e}")
+            raise Ocfs2StateError('The database refused it: the rows would break one of its constraints') from e
         except Exception:
             conn.rollback()
             raise
@@ -2091,7 +2097,8 @@ def put_kernel_run(job_id, **fields):
 
 def start_job(cluster_id, kind, claim, holder, lease_seconds, *, domain='', digest='', started_by=''):
     """A running job that holds `claim`: its id. ClaimHeld when a running job holds the
-    claim already, whatever its lease says - only a change of state lets go of one."""
+    claim already, whatever its lease says - only a change of state lets go of one - or an
+    ended one whose last command may still run on a node (cover_until not past)."""
     now = time.time()
     lease = _int(lease_seconds, 'lease_seconds', LEASE_MIN, LEASE_MAX)
     stamp = _iso(now)
@@ -2102,8 +2109,9 @@ def start_job(cluster_id, kind, claim, holder, lease_seconds, *, domain='', dige
                     'steps': [], 'created_at': stamp, 'updated_at': stamp})
 
     def work(conn):
-        held = conn.execute("SELECT id FROM ocfs2_jobs WHERE claim = ? AND state = 'running'",
-                            (j['claim'],)).fetchone()
+        # an ended job whose command may still run on a node (cover_until) holds it as well
+        held = conn.execute("SELECT id FROM ocfs2_jobs WHERE claim = ? AND (state = 'running' OR cover_until > ?) "
+                            "ORDER BY state = 'running' DESC LIMIT 1", (j['claim'], int(now))).fetchone()
         if held:
             raise ClaimHeld(held['id'])
         _insert(conn, 'ocfs2_jobs', dict(j, steps='[]'))
@@ -2134,19 +2142,22 @@ def log_job_step(job_id, step, state, message='', hidden=()):
     return _write(work)
 
 
-def finish_job(job_id, state, error='', hidden=()):
-    """A running job ends in `state`, which lets go of its claim and lease. False when it
-    was not running (an end is never written twice)."""
+def finish_job(job_id, state, error='', hidden=(), cover_until=0):
+    """A running job ends in `state`, which lets go of its lease, and of its claim once
+    `cover_until` (epoch: the deadline of a command of it that may still run on a node, 0 for
+    none) is past: start_job refuses the claim until then. False when it was not running (an
+    end is never written twice)."""
     if state not in JOB_STATES or state == 'running':
         raise Ocfs2StateError('a job ends done, failed, partial or interrupted', 'state')
     hidden = {h for h in hidden if isinstance(h, str) and h}
     text = _log_text(error, hidden, MESSAGE_MAX) if error else ''
+    cover = _int(cover_until or 0, 'cover_until', 0, 2 ** 40)
     now = _now()
 
     def work(conn):
         cur = conn.execute("UPDATE ocfs2_jobs SET state = ?, error = ?, holder = '', lease_until = 0, "
-                           "cover_until = 0, finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'",
-                           (state, text, now, now, job_id))
+                           "cover_until = ?, finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'",
+                           (state, text, cover, now, now, job_id))
         return cur.rowcount == 1
     return _write(work)
 
@@ -2200,36 +2211,48 @@ def _interrupt(conn, job_id, steps_json, stamp):
     return cur.rowcount == 1
 
 
-def interrupt_expired(now=None):
+def interrupt_expired(now=None, cluster_id=None):
     """Every running job whose lease ran out ends 'interrupted', which lets go of its claim.
-    Never resumed: what it did on the nodes is read again by the next plan. Returns the ids."""
+    Never resumed: what it did on the nodes is read again by the next plan. Returns the ids.
+    cluster_id: the jobs of that cluster only."""
     now = time.time() if now is None else now
     stamp = _iso(now)
 
     def work(conn):
         gone = []
-        for r in conn.execute("SELECT id, steps FROM ocfs2_jobs WHERE state = 'running' AND lease_until < ?",
-                              (int(now),)).fetchall():
+        if cluster_id is None:
+            rows = conn.execute("SELECT id, steps FROM ocfs2_jobs WHERE state = 'running' AND lease_until < ?",
+                                (int(now),)).fetchall()
+        else:
+            rows = conn.execute("SELECT id, steps FROM ocfs2_jobs WHERE state = 'running' AND lease_until < ? "
+                                "AND cluster_id = ?", (int(now), cluster_id)).fetchall()
+        for r in rows:
             _interrupt(conn, r['id'], r['steps'], stamp)
             gone.append(r['id'])
         return gone
     return _write(work)
 
 
-def interrupt_orphans(host, gone, now=None):
+def interrupt_orphans(host, gone, now=None, cluster_id=None):
     """The running jobs of `host` whose process is gone (gone(pid) is True for it): each one
     whose last command on a node is past its deadline (cover_until) ends 'interrupted' now
     instead of when its lease runs out, so a restart hands its claim on at once. One with a
     command that may still run keeps its claim until that deadline, no longer. Returns (the
-    ids it ended, the earliest deadline it waits for or None)."""
+    ids it ended, the earliest deadline it waits for or None). cluster_id: the jobs of that
+    cluster only."""
     now = time.time() if now is None else now
     stamp = _iso(now)
     prefix = f'{host}:'
 
     def work(conn):
         ended, waits = [], []
-        for r in conn.execute("SELECT id, holder, lease_until, cover_until, steps FROM ocfs2_jobs "
-                              "WHERE state = 'running'").fetchall():
+        if cluster_id is None:
+            rows = conn.execute("SELECT id, holder, lease_until, cover_until, steps FROM ocfs2_jobs "
+                                "WHERE state = 'running'").fetchall()
+        else:
+            rows = conn.execute("SELECT id, holder, lease_until, cover_until, steps FROM ocfs2_jobs "
+                                "WHERE state = 'running' AND cluster_id = ?", (cluster_id,)).fetchall()
+        for r in rows:
             holder = r['holder'] or ''
             pid = holder[len(prefix):]
             if not holder.startswith(prefix) or not pid.isdigit() or not gone(int(pid)):

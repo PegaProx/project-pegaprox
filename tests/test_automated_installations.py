@@ -1527,6 +1527,10 @@ def _bond(**over):
     (_bond(members='["e4:3d:1a:fa:37:9a", "E4:3D:1A:FA:37:9A"]'), 'same port twice'),
     (_bond(**{'filter.ID_NET_NAME': '"enp65s0f*"'}), 'both "members" and "filter"'),
     (_bond(members=None, **{'filter.ID_NET_NAME': '7'}), 'udev properties to patterns'),
+    # a key that is there has its type, false is not "left out"
+    (_bond(members='false', **{'filter.ID_NET_NAME': '"enp*"'}), '"members" must be a list'),
+    (_bond(filter='false'), 'udev properties to patterns'),
+    (_bond(filter='"enp*"'), 'udev properties to patterns'),
     (_bond(members=None, **{'filter.ID_NET_NAME': '"enp*"', 'filter-match': '"some"'}), '"filter-match"'),
     (_bond(**{'hash-policy': '"layer2+4"'}), '"hash-policy" must be one of'),
     (_bond(**{'hash-policy': None, 'primary-interface': '"e4:3d:1a:fa:37:9a"'}), 'only allowed in active-backup'),
@@ -1560,6 +1564,13 @@ def test_the_validator_refuses_what_the_installer_refuses_in_a_bond_or_vlan(api,
     body = _validate(api, seed, answer)
     assert body['valid'] is False, (needle, body)
     assert any(needle in e for e in body['errors']), (needle, body['errors'])
+
+
+def test_an_empty_members_list_or_filter_next_to_the_other_one_is_taken(api, seed):
+    """The installer reads an empty list or table as left out."""
+    for answer in (_bond(members='[]', **{'filter.ID_NET_NAME': '"enp*"'}), _bond(filter='{}')):
+        body = _validate(api, seed, answer)
+        assert body['valid'] is True, (answer, body)
 
 
 @pytest.mark.parametrize('answer,needle', [
@@ -1818,6 +1829,23 @@ def test_an_installer_too_old_for_a_bond_is_told_and_its_run_fails(api, seed, ve
     assert len(runs) == 1 and runs[0]['status'] == 'installing' and runs[0]['message'] == '', runs
     assert _profile_row(created['id'])['uses'] == 1
     assert _fetch(api, created['token'], info=_info('1.1')).status_code == 403
+
+
+def test_a_refused_fetch_leaves_the_callback_of_an_earlier_answer_working(api, seed):
+    """The refusal hands no callback token out, so the one the earlier fetch of the
+    same machine got still closes the run."""
+    c = _admin(api, seed)
+    created = _bond_profile(c, max_uses=2)
+    served = _fetch(api, created['token'], info=_info('1.1'))
+    assert served.status_code == 200, served.data
+    assert _fetch(api, created['token'], info=_info('1.0')).status_code == 422
+    runs = _runs(c)
+    assert len(runs) == 1 and runs[0]['status'] == 'failed', runs
+
+    r = _report(api, served.data.decode())
+    assert r.status_code == 200, r.data
+    runs = _runs(c)
+    assert len(runs) == 1 and runs[0]['status'] == 'installed', runs
 
 
 @pytest.mark.parametrize('version', ['1.1', '1.3', '2.0', None, '', '1', 'x.y', '1.1.0', '1.0.5', ' 1.0', 7])

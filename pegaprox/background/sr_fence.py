@@ -674,25 +674,37 @@ def _locate(c):
     c.prior_new = True
 
 
+# MK Dec 2026 - rows whose record went into the database and not onto the disk: the pass that
+# wrote it stopped there, and the next one finds the record and would change the copy
+# without it being any safer on disk than before
+_record_unsynced = set()
+
+
 def _record(copies, what):
-    """The priors found in step 0, written and sent on before any of them is changed."""
+    """The priors found in step 0, written and sent on before any of them is changed. A
+    record an earlier pass could not sync is synced again first."""
     fresh = [c for c in copies if c.prior_new]
-    if not fresh:
+    again = [c for c in copies if not c.prior_new and c.ok and c.row['id'] in _record_unsynced]
+    if not fresh and not again:
         return True
-    db = get_db()
-    cur = db.conn.cursor()
-    cur.executemany('UPDATE site_recovery_vms SET source_restore = ? WHERE id = ?',
-                    [(json.dumps(c.prior), c.row['id']) for c in fresh])
-    db.conn.commit()
+    if fresh:
+        db = get_db()
+        cur = db.conn.cursor()
+        cur.executemany('UPDATE site_recovery_vms SET source_restore = ? WHERE id = ?',
+                        [(json.dumps(c.prior), c.row['id']) for c in fresh])
+        db.conn.commit()
     try:
         synced(what)
     except OSError as e:
-        for c in fresh:
+        for c in fresh + again:
+            _record_unsynced.add(c.row['id'])
             c.fail('what the fence changes could not be synced to disk', e)
         return False
     for c in fresh:
         c.prior_new = False
         c.row['source_restore'] = c.prior
+    for c in fresh + again:
+        _record_unsynced.discard(c.row['id'])
     return True
 
 
@@ -798,10 +810,38 @@ def _ask_stop(c):
         c.fail('not stopped', e)
 
 
-def _wait_stopped(site, copies):
+def _late_starts(site, watch):
+    """The copies of `watch` (stopped at the pass's read) that the guest list just read shows
+    running: entry taken over, the stop asked for."""
+    late = []
+    for c in watch:
+        g = site.guests.get(c.vmid)
+        if c.ok and g is not None and g.get('status') == 'running':
+            c.entry = g
+            late.append(c)
+    if late:
+        logger.warning(f"[SR] {_vmid_text(c.vmid for c in late)} on '{site.name}' started while the pass fenced "
+                       f"them: stopped as well")
+        _bounded(site, late, _ask_stop)
+        _note_diverged([c for c in late if c.newly_diverged])
+    return [c for c in late if c.ok]
+
+
+def _wait_stopped(site, copies, also=()):
     """Step 3, the wait: one guest list per poll for all of them. HA guests HA did not
-    stop in time are set ignored and stopped directly."""
+    stop in time are set ignored and stopped directly. also: the copies stopped at the
+    pass's read; the first look of the wait (one of its own when nothing runs) asks
+    about them too, and one found running is waited for as well."""
     waiting = [c for c in copies if c.ok and c.running]
+    watch = [c for c in also if c.ok]
+    if not waiting and watch:
+        try:
+            site.refresh_guests()
+        except Exception as e:
+            for c in watch:
+                c.fail('state after the fence not read', e)
+            return
+        waiting, watch = _late_starts(site, watch), []
     if not waiting:
         for c in copies:
             if c.ok:
@@ -814,9 +854,12 @@ def _wait_stopped(site, copies):
         try:
             site.refresh_guests()
         except Exception as e:
-            for c in waiting:
+            for c in waiting + watch:
                 c.fail('stop not seen', e)
             return
+        if watch:
+            waiting += _late_starts(site, watch)
+            watch = []
         left = []
         for c in waiting:
             g = site.guests.get(c.vmid)
@@ -927,13 +970,20 @@ def sweep(site, rows, worker=False):
         _record(part, what)
         _bounded(site, [c for c in part if c.ok], _ha_off)
         _bounded(site, [c for c in part if c.ok], _cut)
-    _wait_stopped(site, running)
+    # MK Dec 2026 - stopped as of this pass's read is not stopped now: PVE HA applies the
+    # disable after the write returns, and a start the LRM had dispatched can finish after
+    # the read. The wait looks at them again; one that runs takes the way of the running ones
+    _wait_stopped(site, running, also=stopped)
     for c in stopped:
-        if c.ok:
+        if c.ok and not c.running:
             c.stopped = True
     # (e) tag and note
     _bounded(site, [c for c in copies if c.ok], _mark)
     return copies
+
+
+def _vmid_text(vmids):
+    return ', '.join(str(v) for v in vmids)
 
 
 def _note_diverged(copies):
@@ -1178,30 +1228,37 @@ def prepare_target(site, r, job, vm_type=None):
 
 def retag_as_replica(site, r, job, ran):
     """Undo of prepare_target: the copy is the job's replica again (tags, onboot 0), and the
-    incremental base comes back only when the copy never ran."""
+    incremental base comes back only when the copy never ran. Returns (ok, note).
+
+    MK Dec 2026 - ok is False when the copy is there and could not be read or written: it
+    may still carry onboot 1 and the active tag, so the caller keeps the failover mark (it
+    holds the replication job) and tries again. The base and the job are left as they were
+    then; they change only once the copy is a replica again or is not there at all."""
     kind = _kind(r)
     dr = int(r.get('failed_over_vmid') or 0) or int(r['vmid'])
-    if job:
-        base = '' if ran else (r.get('failback_base') or '')
-        get_db().execute('UPDATE cross_cluster_replications SET last_snapshot = ? WHERE id = ?', (base, job['id']))
-    save(r['id'], failback_base='')
+    note = ''
     try:
         if site.guests is None:
             site.refresh_guests()
         entry = site.guests.get(dr)
         if entry is None:
-            return f'copy {dr} not found on {site.name}'
-        node = entry.get('node')
-        cfg = site.config(node, kind, dr)
-        tags = [t for t in _tags(cfg.get('tags')) if t != TAG_ACTIVE]
-        for t in [REPLICA_TAG] + ([f"xcrepl-job-{job['id']}"] if job else []):
-            if t not in tags:
-                tags.append(t)
-        site.put_config(node, kind, dr, {'tags': ';'.join(tags), 'onboot': 0},
-                        what=f'copy {dr} on {site.cid} back to a replica')
+            note = f'copy {dr} not found on {site.name}'
+        else:
+            node = entry.get('node')
+            cfg = site.config(node, kind, dr)
+            tags = [t for t in _tags(cfg.get('tags')) if t != TAG_ACTIVE]
+            for t in [REPLICA_TAG] + ([f"xcrepl-job-{job['id']}"] if job else []):
+                if t not in tags:
+                    tags.append(t)
+            site.put_config(node, kind, dr, {'tags': ';'.join(tags), 'onboot': 0},
+                            what=f'copy {dr} on {site.cid} back to a replica')
     except Exception as e:
-        return f'the copy on {site.name} keeps its tags: {e}'
-    return ''
+        return False, f'the copy on {site.name} keeps its tags and onboot: {e}'
+    if job:
+        base = '' if ran else (r.get('failback_base') or '')
+        get_db().execute('UPDATE cross_cluster_replications SET last_snapshot = ? WHERE id = ?', (base, job['id']))
+    save(r['id'], failback_base='')
+    return True, note
 
 
 def untag_active(site, kind, vmid):
@@ -1349,7 +1406,13 @@ def reconcile(r, sites):
                       f"Plan '{_sl(r.get('plan_name') or '')}': the failover of {vmid} that a restart cut short "
                       f"had started its copy on '{t.name}'; the target copy stays authoritative")
             return True
-        retag_as_replica(t, r, job_of(r), ran=False)
+        ok, note = retag_as_replica(t, r, job_of(r), ran=False)
+        if not ok:
+            # the mark stays and holds the job; the copy at the source stays held as well
+            logger.warning(f"[SR] the failover of {vmid} is not undone yet: {note}")
+            if r.get('fence_note') != f'undo: {note}'[:500]:
+                save(r['id'], fence_note=f'undo: {note}'[:500])
+            return False
         fs = RELEASE if r.get('source_restore') and r['fence_state'] in (FENCED, FAILED) else ''
         _unmark(r, fence_state=fs)
         log_audit('system', 'site_recovery.reconciled',
@@ -1453,7 +1516,7 @@ def reconcile(r, sites):
 
 # --- verification of fenced copies ------------------------------------------------------------
 
-_last_verify = {}
+_last_verify = {}       # row id -> when its copy at the source was last looked at
 _onboot_at = {}
 
 
@@ -1582,11 +1645,17 @@ def tick():
         if r['fence_state'] in (OWED, FAILED, RELEASE) or (r['fence_state'] == FENCED and r['failed_over']):
             by_src.setdefault(r['source_cluster'], []).append(r)
 
+    # MK Dec 2026 - the verify clock is kept per guest: a pass that fenced guests stamped the
+    # whole cluster, and a guest that failed its fence every pass kept every other fenced copy
+    # of that cluster from being looked at again
+    def due(group):
+        return any(now - _last_verify.get(r['id'], 0) >= VERIFY_EVERY for r in group)
+
     def one(cid, group):
         nonlocal quorum_wait
         work = [r for r in group if r['fence_state'] in (OWED, FAILED, RELEASE)]
         verify = [r for r in group if r['fence_state'] == FENCED]
-        if verify and now - _last_verify.get(cid, 0) < VERIFY_EVERY and not work:
+        if verify and not due(verify) and not work:
             return
         site = sites.get(cid)
         if site is None:
@@ -1619,12 +1688,16 @@ def tick():
             if owed:
                 touched.update(finish(sweep(site, owed)))
                 # the copies this pass fenced were just looked at: the next look in a minute
-                _last_verify[cid] = _now()
+                at = _now()
+                for x in owed:
+                    _last_verify[x['id']] = at
         finally:
             for r in mine:
                 let_go(r['id'])
-        if verify and now - _last_verify.get(cid, 0) >= VERIFY_EVERY:
-            _last_verify[cid] = now
+        if verify and due(verify):
+            # all of them while the cluster is read anyway: one read a minute, not one per guest
+            for r in verify:
+                _last_verify[r['id']] = now
             again, partial = [], []
             for r in verify:
                 what = _needs_refence(site, r)
@@ -1651,6 +1724,10 @@ def tick():
 
     jobs = [gevent.spawn(ha.carry(one), cid, group) for cid, group in by_src.items()]
     gevent.joinall(jobs)
+    # the stamps of guests no pass works on any more (failed back, discarded, deleted)
+    live = {r['id'] for r in rows}
+    for row_id in [k for k in _last_verify if k not in live]:
+        _last_verify.pop(row_id, None)
     for j in jobs:
         if j.exception is not None:
             logger.error(f"[SR] fence pass failed: {j.exception}")
@@ -1670,13 +1747,16 @@ def fence_loop():
     logger.info("[SR] fence loop started")
     while _running:
         wait = TICK
+        # MK Dec 2026 - cleared before the pass, not after it: a kick() while the pass runs
+        # (a fence asked for after it read its rows) shortens the next wait instead of
+        # being cleared with it
+        _wake.clear()
         try:
             # a standby fences nothing: the rows come to it with the sync
             if ha.is_active():
                 wait = tick()
         except Exception as e:
             logger.error(f"[SR] fence pass error: {e}")
-        _wake.clear()
         _wake.wait(wait)
 
 
@@ -1729,7 +1809,8 @@ def fence_counts(plan_id):
 
 def alert_view(cluster_id):
     """The copies failovers left on `cluster_id` for the site_recovery alert rule
-    (background/alert_events.py), None when the plans cannot be read."""
+    (background/alert_events.py), None when the plans cannot be read. Copies confirmed gone
+    are in it too: they close what was open for them."""
     try:
         rows = get_db().query("SELECT v.vmid, v.vm_name, v.fence_state, v.fence_note, v.source_diverged, "
                               "v.failed_over_at, v.fence_at, p.id AS plan_id, p.name AS plan_name, "
@@ -1744,8 +1825,8 @@ def alert_view(cluster_id):
     out = []
     for x in rows:
         state = x['fence_state'] or ''
-        if state == 'gone' and not x['source_diverged']:
-            continue
+        # MK Dec 2026 - a copy confirmed gone stays in the view: the rule closes its incident with
+        # the resolved notice, where leaving it out closed it silently as a guest nobody plans
         out.append({'vmid': int(x['vmid']), 'vm_name': x['vm_name'] or '', 'fence_state': state,
                     'fence_note': x['fence_note'] or '', 'source_diverged': bool(x['source_diverged']),
                     'plan_id': x['plan_id'], 'plan_name': x['plan_name'],
@@ -1840,15 +1921,42 @@ def start_refusals(cluster_id, vmids, confirmed=False):
         return out
     rest = [v for v in vmids if int(v) not in out]
     if rest:
-        for vmid, tags in _tags_now(cluster_id, rest).items():
+        tagged = _tags_now(cluster_id, rest)
+        planned = _in_a_plan(cluster_id, [v for v, tags in tagged.items() if TAG_FENCED in tags])
+        for vmid, tags in tagged.items():
             if TAG_DETACHED in tags:
                 out[vmid] = ('SR_DETACHED_CONFIRM',
                              f"Guest {vmid} is a copy Site Recovery detached after a failover; the guest runs on "
                              f"another cluster. Start it only if you mean to run both.")
+            elif TAG_FENCED in tags and vmid not in planned:
+                # MK Dec 2026 - fenced and no plan holds it any more: a forced removal whose
+                # detach did not reach the source. The same question as a detached copy
+                out[vmid] = ('SR_DETACHED_CONFIRM',
+                             f"Guest {vmid} is a copy Site Recovery fenced after a failover, and no recovery plan "
+                             f"holds it any more; the guest may run on another cluster. Start it only if you mean "
+                             f"to run both.")
             elif REPLICA_TAG in tags and TAG_ACTIVE not in tags:
                 out[vmid] = ('SR_REPLICA_CONFIRM',
                              f"Guest {vmid} is a replica kept stopped by cross-cluster replication. Started beside "
                              f"its source it runs the same guest twice; a test failover is the way to look at it.")
+    return out
+
+
+def _in_a_plan(cluster_id, vmids):
+    """The ones of `vmids` a recovery plan from `cluster_id` names at all (a fence being
+    released, say). None of them when the plans cannot be read: the start asks for each."""
+    out = set()
+    vmids = [int(v) for v in vmids]
+    try:
+        for i in range(0, len(vmids), 500):
+            part = vmids[i:i + 500]
+            rows = get_db().query("SELECT v.vmid FROM site_recovery_vms v JOIN site_recovery_plans p "
+                                  "ON p.id = v.plan_id WHERE p.source_cluster = ? "
+                                  f"AND v.vmid IN ({','.join('?' * len(part))})", (cluster_id, *part)) or []
+            out |= {int(x['vmid']) for x in rows}
+    except Exception as e:
+        logger.warning(f"[SR] recovery plans not read for the start gate: {e}")
+        return set()
     return out
 
 
@@ -1893,14 +2001,17 @@ def job_rows(job):
 def being_freed(cluster_id):
     """VMIDs on `cluster_id` a failback under way frees to bring a guest home under them:
     the stale copy there is deleted and the move takes the id a moment later. A clone or a
-    create that asks PVE for the next free id gets exactly that one in between."""
+    create that asks PVE for the next free id gets exactly that one in between.
+
+    MK Dec 2026 - raises when the failbacks under way cannot be read: an empty set said "none",
+    and the caller took the id a failback was about to need. The caller defers its pick then."""
     try:
         rows = get_db().query("SELECT v.vmid FROM site_recovery_vms v JOIN site_recovery_plans p "
                               "ON p.id = v.plan_id WHERE p.source_cluster = ? AND v.sr_phase = 'failing_back'",
                               (cluster_id,)) or []
     except Exception as e:
         logger.error(f"[SR] failbacks under way not read: {e}")
-        return set()
+        raise
     return {int(x['vmid']) for x in rows}
 
 

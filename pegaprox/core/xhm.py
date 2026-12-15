@@ -353,14 +353,22 @@ def plan_xcpng_to_pve(source_cluster_id, source_vmid, target_cluster_id):
     pve_ostype = _XCP_VIRIDIAN_OSTYPE if is_windows else _XCP_DEFAULT_OSTYPE
 
     # BIOS mode
+    # MK Dec 2026 - each field read on its own: a boot parameter read that timed out threw
+    # away a policy that already said UEFI, and the plan said seabios
     pve_bios = 'seabios'
+    boot = {}
     try:
         api = src._api()
         ref = src._resolve_vm(source_vmid)
-        pve_bios = _xcp_bios({'HVM_boot_policy': api.VM.get_HVM_boot_policy(ref),
-                              'HVM_boot_params': api.VM.get_HVM_boot_params(ref)})
+        for field, read in (('HVM_boot_policy', 'get_HVM_boot_policy'), ('HVM_boot_params', 'get_HVM_boot_params')):
+            try:
+                boot[field] = getattr(api.VM, read)(ref)
+            except Exception:
+                pass
     except Exception:
         pass
+    if boot:
+        pve_bios = _xcp_bios(boot)
 
     # disks (skip empty/CD)
     disks_info = []
@@ -627,6 +635,15 @@ _SSH_OFF = ('SSH is switched off for the {which} Proxmox cluster in its settings
             'disk transfer needs SSH to its node')
 
 
+def _ocfs2_fill_refusal(tgt_mgr, task, total):
+    """Why the copies (total bytes onto the target storage) may not start, None when they may.
+    MK Dec 2026 - the route refuses an OCFS2 datastore that is at its limit already; the disks
+    that come are counted here, right before the first allocation, with the level as it is now"""
+    from pegaprox.core import ocfs2_fill
+    storage = task.target_storage
+    return ocfs2_fill.refusal(tgt_mgr, task.target_cluster, [storage], 'import', {storage: max(0, int(total or 0))})
+
+
 def _run_xcpng_to_pve(task):
     """XCP-ng -> Proxmox: export raw VDI, stream via PegaProx, qm importdisk on target.
 
@@ -697,6 +714,10 @@ def _run_xcpng_to_pve(task):
 
         vdi_list.sort(key=lambda v: int(v['device']))
         task.log(f"Found {len(vdi_list)} disk(s), total {sum(v['size'] for v in vdi_list) / (1024**3):.1f} GB")
+        _fill = _ocfs2_fill_refusal(tgt_mgr, task, sum(v['size'] for v in vdi_list))
+        if _fill:
+            task.set_phase('failed', f'{_fill} Nothing was created on the target.')
+            return
 
         # get next VMID on target
         new_vmid = _next_pve_vmid(tgt_mgr)
@@ -835,9 +856,17 @@ def _run_xcpng_to_pve(task):
                             else:
                                 cr = export_resp.headers.get('Content-Range', '')
                                 mcr = re.match(r'bytes\s+(\d+)-', cr)
-                                if mcr and int(mcr.group(1)) != copied:
-                                    task.log(f"  resume: Content-Range {cr!r} != offset {copied} -> restarting from 0")
+                                if not mcr or int(mcr.group(1)) != copied:
+                                    # MK Dec 2026 - this answer starts elsewhere: written at 0 it
+                                    # was a wrong prefix a later range filled up to the full size.
+                                    # It goes unread, the next request asks for the disk from 0
+                                    task.log(f"  resume: Content-Range {cr!r} != offset {copied} -> a new export from 0")
                                     copied = 0
+                                    try:
+                                        export_resp.close()
+                                    except Exception:
+                                        pass
+                                    continue
 
                         seek = copied
                         # status=none: stderr carries ONLY errors (ENOSPC/zvol-full), no summary noise
@@ -1657,12 +1686,21 @@ def _attach_pve_volumes(tgt_mgr, task, new_vmid, volumes):
                                  f"and its volumes ({', '.join(v['vol_id'] for v in volumes)}) are left in place: "
                                  f"{'; '.join(failed)}")
         return False
-    # MK Dec 2026 - on an OCFS2 datastore the VM gets the hookscript of the VM start guard
+    # MK Dec 2026 - on an OCFS2 datastore the VM gets the hookscript of the VM start guard, set
+    # here and confirmed before anything starts the VM: queued (guard_soon), a slow config read
+    # or SSH login left it unset when the start went out. 'skipped' is a VM the guard does not
+    # cover (or a guard that is off); one it covers and could not get stays off
     try:
         from pegaprox.core import ocfs2_vmguard
-        ocfs2_vmguard.guard_soon(cid, new_vmid, 'import', mgr=tgt_mgr)
+        guarded = ocfs2_vmguard.guard_vm(tgt_mgr, cid, new_vmid, 'import')
     except Exception as e:
-        logger.warning(f"VM start guard of VM {new_vmid} not started: {e}")
+        logger.warning(f"VM start guard of VM {new_vmid}: {type(e).__name__}: {e}")
+        guarded = 'failed'
+    if guarded == 'failed':
+        task.set_phase('failed', f"The VM start guard of the OCFS2 datastore could not be set on VM {new_vmid}, so "
+                                 f"it is not started and the source VM stays; VM {new_vmid} on {task.target_node} "
+                                 f"and its volumes are in place. Set the guard in the OCFS2 panel, then start the VM.")
+        return False
     return True
 
 
@@ -1849,12 +1887,24 @@ def _scp_host(host):
     return f'[{h}]' if is_ipv6_literal(h) else h
 
 
+class _Left(str):
+    """Why a partial volume stayed; `mapped` the kernel map of it that stayed as well"""
+    mapped = ''
+
+
 def _free_partial(ssh, vol_id, mapped=''):
     """Free the partial target volume of a failed transfer. '' when it went, else why not:
     pvesm's error, or what the call raised (a refused lease too). `mapped`: the kernel map
-    of an RBD image this run made, undone first, as Ceph removes no image that is mapped."""
+    of an RBD image this run made, undone first, as Ceph removes no image that is mapped.
+
+    MK Dec 2026 - an unmap that failed was dropped and the operator was told pvesm free only,
+    which Ceph refuses while the map is there: the device and its error come back now."""
     if mapped:
-        _rbd_unmap(ssh, mapped)
+        unmapped = _rbd_unmap(ssh, mapped)
+        if unmapped:
+            left = _Left(f'{mapped} stays mapped ({unmapped})')
+            left.mapped = mapped
+            return left
     try:
         _, out, err = ssh.exec_command(f"pvesm free {shlex.quote(vol_id)}", timeout=15)
         why = err.read().decode('utf-8', errors='replace').strip()[:160]
@@ -1869,6 +1919,10 @@ def _left_behind(task, vol_id, why):
     if not why:
         return ''
     logger.warning(f"[XHM:{task.id}] partial volume {vol_id} not freed: {why}")
+    mapped = getattr(why, 'mapped', '')
+    if mapped:
+        return (f" - the partial volume {vol_id} stays on {task.target_storage}, mapped as {mapped} "
+                f"({why}): run 'rbd unmap {mapped}' on {task.target_node}, then 'pvesm free {vol_id}'")
     return (f" - the partial volume {vol_id} stays on {task.target_storage}: remove it with "
             f"'pvesm free {vol_id}'")
 
@@ -1975,8 +2029,11 @@ def _rbd_block_device(ssh, tgt_mgr, task, vol_id, dev_path):
         raise RuntimeError(f"rbd map of {vol_id} failed: {(why or said or f'exit {rc}')[:200]} - the copy "
                            f"needs the rbd tool (ceph-common) and the storage's keyring on {task.target_node}")
     if not _is_block_device(ssh, dev, tries=5):
-        _rbd_unmap(ssh, dev)
-        raise RuntimeError(f'{vol_id} was mapped as {dev}, but the node has no block device there')
+        # MK Dec 2026 - the caller never got the device: an unmap that failed is said here
+        unmapped = _rbd_unmap(ssh, dev, task)
+        raise RuntimeError(f'{vol_id} was mapped as {dev}, but the node has no block device there'
+                           + (f"; {dev} stays mapped ({unmapped}): run 'rbd unmap {dev}' before "
+                              f"'pvesm free {vol_id}'" if unmapped else ''))
     task.log(f"  Mapped {vol_id} as {dev} for the copy")
     return dev, dev
 
@@ -2005,9 +2062,23 @@ def _ssh_cleanup(ssh, path):
 
 def _xcp_pool(cluster_id, mgr):
     """The manager of the pool as it is now: a pool edited in the settings runs under a new one,
-    and the old one hands out no session any more."""
+    and the old one hands out no session any more.
+
+    MK Dec 2026 - the same pool only: a cluster id pointed at another host meanwhile has a
+    manager whose session would go to the host the run started on (the raw VDI urls keep that
+    one) and whose calls to another pool. ConnectionError before anything is sent."""
     live = cluster_managers.get(cluster_id)
-    return live if live is not None and callable(getattr(live, '_api', None)) else mgr
+    if live is None or live is mgr or not callable(getattr(live, '_api', None)):
+        return mgr
+    if _pool_endpoint(live) != _pool_endpoint(mgr):
+        raise ConnectionError(f'XCP-ng cluster {cluster_id} points to another host now '
+                              f'({getattr(live, "host", "?")}, the run started on {getattr(mgr, "host", "?")}): '
+                              f'nothing more is sent, the run stops')
+    return live
+
+
+def _pool_endpoint(mgr):
+    return str(getattr(mgr, 'host', '') or '').strip().lower()
 
 
 def _xcp_session_ref(cluster_id, mgr):
@@ -2073,6 +2144,21 @@ class _LiveXapi:
 
     def __repr__(self):
         return f'<XAPI of {self._cluster_id}: {self._path or "-"}>'
+
+
+def _drop_vdis(task, xapi, vdis):
+    """Destroy the VDIs a failed run made on XCP-ng before its VM existed; what the failed
+    phase adds about the ones that stayed ('' when all went). MK Dec 2026"""
+    stayed = []
+    for v in vdis or ():
+        try:
+            xapi.VDI.destroy(v['ref'])
+        except Exception as e:
+            logger.warning(f"[XHM:{task.id}] VDI {v.get('uuid') or v['ref']} not destroyed: {e}")
+            stayed.append(str(v.get('uuid') or v['ref']))
+    if not stayed:
+        return ''
+    return f" - the VDI(s) {', '.join(stayed)} stay on the target SR: destroy them in XCP-ng"
 
 
 def _xcp_bios(vm_rec):
@@ -2336,6 +2422,11 @@ def _run_esxi_to_pve(task):
         if not disks:
             task.set_phase('failed', 'No disks found on ESXi VM')
             return
+        _fill = _ocfs2_fill_refusal(tgt_mgr, task, sum(int(d.get('capacity_bytes') or 0) for d in disks
+                                                       if isinstance(d, dict) and d.get('vmdk_file')))
+        if _fill:
+            task.set_phase('failed', f'{_fill} Nothing was created on the target.')
+            return
 
         # resolve PVE node IP
         pve_host = _resolve_pve_node_ip(tgt_mgr, task.target_node)
@@ -2520,10 +2611,9 @@ def _run_esxi_to_pve(task):
                         pass
                     scp_exit = scp_out.channel.recv_exit_status()
                     if scp_exit != 0:
-                        err_msg = scp_err.read().decode()[:200]
-                        task.set_phase('failed', f'SCP failed: {err_msg}' + _volumes_left(task, imported_volumes))
-                        ssh_pve.close()
-                        return
+                        # MK Dec 2026 - through the handler below: it removes what scp wrote
+                        # of the copy and the scratch folder, and names what stays
+                        raise RuntimeError(f'SCP failed: {scp_err.read().decode()[:200]}')
 
                     # allocate volume and convert
                     vol_id, why = _alloc_raw_volume(ssh_pve, task.target_storage, new_vmid, cap)
@@ -2620,17 +2710,22 @@ def _run_esxi_to_pve(task):
                             undo += [f"fusermount -u {shlex.quote(mount_dir)} 2>/dev/null",
                                      f"rmdir {shlex.quote(mount_dir)} 2>/dev/null"]
                         undo.append(f"rmdir {shlex.quote(task.scratch)} 2>/dev/null")
+                        # last, so the status of the line says whether the mount is gone, or
+                        # (MK Dec 2026, the scp copy has no mount) whether the copy is
                         if mount_dir:
-                            # last, so the status of the line says whether the mount is gone
                             undo.append(f"! mountpoint -q {shlex.quote(mount_dir)}")
+                        else:
+                            undo.append(f"test ! -e {shlex.quote(tmp_path)}")
                         try:
                             _, u_out, _ = ssh_pve.exec_command('; '.join(undo), timeout=10)
-                            stays = bool(mount_dir) and u_out.channel.recv_exit_status() != 0
+                            stays = u_out.channel.recv_exit_status() != 0
                         except Exception:
-                            stays = bool(mount_dir)
-                        if stays:
+                            stays = True
+                        if stays and mount_dir:
                             left += (f" - the ESXi datastore stays mounted at {mount_dir} on node "
                                      f"{pve_host}: run 'fusermount -u {mount_dir}' there")
+                        elif stays:
+                            left += f" - the partial copy {tmp_path} stays on node {pve_host}: remove it there"
                     try: ssh_pve.close()
                     except Exception: pass
                 task.set_phase('failed', f'Transfer error: {e}{left}' + _volumes_left(task, imported_volumes))
@@ -2803,7 +2898,8 @@ def _run_esxi_to_xcpng(task):
             from pegaprox.utils.sanitization import validate_esxi_path_component
             _pcs = [datastore_name] + [c for c in vmdk_rel_path.split('/') if c]
             if not all(validate_esxi_path_component(c) for c in _pcs):
-                task.set_phase('failed', f'Unsafe ESXi path component in VMDK path: {vmdk!r}')
+                task.set_phase('failed', f'Unsafe ESXi path component in VMDK path: {vmdk!r}'
+                               + _drop_vdis(task, xapi, created_vdis))
                 return
             flat_path = vmdk_rel_path
             if flat_path.endswith('.vmdk') and '-flat.vmdk' not in flat_path:
@@ -2824,7 +2920,7 @@ def _run_esxi_to_xcpng(task):
                 new_vdi_ref = xapi.VDI.create(vdi_rec)
                 new_vdi_uuid = xapi.VDI.get_uuid(new_vdi_ref)
             except Exception as e:
-                task.set_phase('failed', f'VDI creation failed: {e}')
+                task.set_phase('failed', f'VDI creation failed: {e}' + _drop_vdis(task, xapi, created_vdis))
                 return
             task.log(f"  Created VDI {new_vdi_uuid}")
 
@@ -2857,9 +2953,10 @@ def _run_esxi_to_xcpng(task):
                 ]
                 proc = subprocess.run(scp_cmd, capture_output=True, timeout=7200,
                                       env={**os.environ, 'SSHPASS': esxi_pass or ''})
+                # MK Dec 2026 - a non-zero exit takes the one way out the exceptions take below:
+                # the VDIs of this run and the scratch files go there, what stays is named
                 if proc.returncode != 0:
-                    task.set_phase('failed', f'SCP failed: {proc.stderr.decode()[:200]}')
-                    return
+                    raise RuntimeError(f'SCP failed: {proc.stderr.decode()[:200]}')
 
                 # the -flat extent is raw already; read it as raw so qemu-img on this
                 # host never treats a datastore file as a descriptor (#1106)
@@ -2870,8 +2967,7 @@ def _run_esxi_to_xcpng(task):
                 )
                 os.remove(tmp_vmdk)  # free space
                 if conv.returncode != 0:
-                    task.set_phase('failed', f'qemu-img failed: {conv.stderr.decode()[:200]}')
-                    return
+                    raise RuntimeError(f'qemu-img failed: {conv.stderr.decode()[:200]}')
 
                 # stream raw to XCP-ng import_raw_vdi
                 session_ref = _xcp_session_ref(task.target_cluster, tgt_mgr)
@@ -2892,12 +2988,7 @@ def _run_esxi_to_xcpng(task):
                     pass
 
                 if resp.status_code not in (200, 204):
-                    try:
-                        xapi.VDI.destroy(new_vdi_ref)
-                    except:
-                        pass
-                    task.set_phase('failed', f'VDI import failed: HTTP {resp.status_code}')
-                    return
+                    raise RuntimeError(f'VDI import failed: HTTP {resp.status_code}')
 
                 task.log(f"  Imported to VDI {new_vdi_uuid}")
                 created_vdis.append({
@@ -2906,18 +2997,21 @@ def _run_esxi_to_xcpng(task):
                 })
 
             except Exception as e:
-                # cleanup temp files
-                for f in [tmp_vmdk, tmp_raw]:
+                logger.error(f"[XHM:{task.id}] ESXi->XCP disk error: {e}")
+                left = ''
+                for f in (tmp_vmdk, tmp_raw):
                     try:
                         os.remove(f)
-                    except:
+                    except FileNotFoundError:
                         pass
+                    except OSError as oe:
+                        left += f" - {f} stays on the PegaProx host ({oe.strerror or oe}): remove it there"
                 try:
-                    xapi.VDI.destroy(new_vdi_ref)
-                except:
+                    os.rmdir(task.scratch)
+                except OSError:
                     pass
-                logger.error(f"[XHM:{task.id}] ESXi->XCP disk error: {e}")
-                task.set_phase('failed', f'Transfer error: {e}')
+                mine = [{'ref': new_vdi_ref, 'uuid': new_vdi_uuid}] + created_vdis
+                task.set_phase('failed', f'Transfer error: {e}{left}' + _drop_vdis(task, xapi, mine))
                 return
 
         if not created_vdis:

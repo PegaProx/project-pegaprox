@@ -66,7 +66,7 @@ AGENT_IFACES = [
 # the guest owner writes this: a bidi override, an escape sequence, a line break, and far too long
 OS_NAME = 'Windows Server 2022\u202e Datacenter\x1b[31m\n' + 'x' * 200
 DETAIL_KEYS = {'vmid', 'type', 'ostype', 'os_family', 'os_label', 'os_name', 'cores', 'sockets',
-               'memory_mb', 'disks', 'cdrom', 'cdrom_drive', 'ciuser', 'ipv4', 'ipv6'}
+               'memory_mb', 'disks', 'cdrom', 'cdrom_drive', 'cdrom_media', 'ciuser', 'ipv4', 'ipv6'}
 RRD_KEYS = {'t', 'cpu', 'mem', 'maxmem', 'diskread', 'diskwrite', 'netin', 'netout'}
 
 
@@ -222,6 +222,22 @@ def test_an_empty_cdrom_and_a_vm_without_cloud_init_user(api, estate):
     out, _ = _call(api, portal._vm_details, cluster_id=CLUSTER, vmid='100')
 
     assert out['cdrom'] is None and 'ciuser' not in out
+    # the Cloud-Init drive in ide0 is nothing the customer put in, and nothing to eject
+    assert (out['cdrom_drive'], out['cdrom_media']) == (None, False), out
+
+
+@pytest.mark.parametrize('media', ['cdrom', '/dev/sr0', 'local:100/install.raw', 'local:iso/bad\x07name.iso'],
+                         ids=['drive_of_the_node', 'path_of_the_node', 'no_iso_volume', 'unprintable_name'])
+def test_a_disc_that_is_no_iso_has_no_name_and_can_be_ejected(api, estate, media):
+    """A CD the portal cannot name (the node's own drive, a path of the node, a volume that is
+    no ISO of a storage) is said to be there and its drive comes along for the eject, without
+    the name: a path of the node is not the customer's to see."""
+    raw = dict(VM_CONFIG, ide2=f'{media},media=cdrom')
+    estate._api_get.side_effect = lambda url, **kw: _ok(data=raw) if url.endswith('/config') else _pve(url, **kw)
+    out, status = _call(api, portal._vm_details, cluster_id=CLUSTER, vmid='100')
+
+    assert status == 200 and (out['cdrom'], out['cdrom_drive'], out['cdrom_media']) == (None, 'ide2', True), out
+    assert media == 'cdrom' or media not in json.dumps(out), out
 
 
 def test_a_config_that_cannot_be_read_is_no_answer(api, estate):
@@ -276,6 +292,7 @@ def test_the_drive_the_iso_is_in_comes_along(api, estate):
     out, status = _call(api, portal._vm_details, cluster_id=CLUSTER, vmid='100')
 
     assert status == 200 and (out['cdrom'], out['cdrom_drive']) == ('local:iso/virtio-win.iso', 'ide2'), out
+    assert out['cdrom_media'] is True
 
 
 def test_a_malformed_address_list_costs_nothing_else(api, estate):

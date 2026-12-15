@@ -939,6 +939,20 @@ def test_runtime_cancel_asks_and_a_refusal_is_inline(open_app):
     assert app.errors == []
 
 
+def test_runtime_a_node_its_ocfs2_rejoin_takes_out_is_named_with_the_job(open_app):
+    # MK Dec 2026 - pending: the rejoin job takes the node out, nobody has to do it on its node page
+    report = [{'kind': 'maintenance', 'node': 'pve2', 'pending': True, 'job': '0123456789abcdef'},
+              {'kind': 'maintenance', 'node': 'pve3'}]
+    app = open_app(run=_run(status='cancelled', completed_at='2026-10-30 08:50:00', cancel_report=report))
+    page = _tab(app)
+    _need(page, '[data-cr-upd-cancel-report]', 'what a cancel could not undo is listed')
+    lines = page.locator('[data-cr-upd-cancel-report] [data-kind="maintenance"]').all_inner_texts()
+    assert lines == ['pve2 is still in maintenance and leaves it through the OCFS2 rejoin job 0123456789abcdef '
+                     'once its datastores are mounted again',
+                     'pve3 is still in maintenance - take it out on its node page'], lines
+    assert app.errors == []
+
+
 def test_runtime_continue_on_a_rebooting_run_needs_node_reboot(open_app):
     app = open_app(admin=False, permissions=['node.view', 'cluster.view', 'node.update'],
                    run=_run(status='paused', paused_reason='reboot_timeout', include_reboot=True,

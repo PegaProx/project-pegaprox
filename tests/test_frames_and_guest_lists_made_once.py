@@ -281,3 +281,22 @@ def test_rows_that_are_not_the_snapshot_go_out_as_they_are(api, seed, whole_list
     fresh = _guests(5, start=900)
     mgr.get_vm_resources.return_value = fresh
     assert client.get(RES).get_json() == fresh
+
+
+def test_a_new_list_under_the_same_stamp_is_a_new_body(api, seed, whole_lists):
+    """MK Dec 2026 - the stamp is time.time() of the read: a clock set back can give a new
+    list the stamp of the one before, and its body and tag went out for the new rows."""
+    root = seed.user('root', role='admin')
+    rows = _guests(10)
+    mgr = _manager(api, rows)
+    client = api.as_user(root)
+    first = client.get(RES)
+    assert [r['vmid'] for r in first.get_json()] == [r['vmid'] for r in rows]
+
+    other = _guests(3, start=700)
+    mgr.get_vm_resources.return_value = other
+    mgr._vm_resources_cache = (mgr._vm_resources_cache[0], other)
+    again = client.get(RES, headers={'If-None-Match': first.headers['ETag']})
+    assert again.status_code == 200
+    assert [r['vmid'] for r in again.get_json()] == [r['vmid'] for r in other]
+    assert again.headers['ETag'] != first.headers['ETag']

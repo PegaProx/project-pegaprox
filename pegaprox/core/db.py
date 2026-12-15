@@ -91,7 +91,9 @@ _NON_EMPTY_GRANT = " AND permissions IS NOT NULL AND TRIM(permissions) NOT IN ('
 
 # MK Dec 2026 (#1132) - the thinning of the SMART history: a sample older than a day goes when
 # the same disk has an older sample in the same hour. The range of ts is that of the statement
-# (one slice at a time, PegaProxDB._smart_delete_in_slices)
+# (one slice at a time, PegaProxDB._smart_delete_in_slices). Older by its time, the id only
+# between two of the same second: after a clock that went back the later row can be the
+# earlier reading
 _SMART_THINNING = '''
     DELETE FROM smart_history
     WHERE ts >= ? AND ts < ?
@@ -101,8 +103,33 @@ _SMART_THINNING = '''
                     AND older.disk = smart_history.disk
                     AND older.ts >= (smart_history.ts / 3600) * 3600
                     AND older.ts < (smart_history.ts / 3600) * 3600 + 3600
-                    AND older.id < smart_history.id)
+                    AND (older.ts < smart_history.ts
+                         OR (older.ts = smart_history.ts AND older.id < smart_history.id)))
 '''
+
+
+def _migrate_atomically(conn, work):
+    """work(cursor), a schema change with the rows it fills, as one unit: all of it lands or
+    none of it, and a start after a failure finds it to do again. MK Dec 2026 - a column
+    added on its own committed at once (sqlite3 runs ALTER outside a transaction): a
+    migration that failed after its first column looked done to the next start, which
+    tests for that column. A savepoint, so it nests in a transaction already open."""
+    conn.execute('SAVEPOINT pp_migration')
+    try:
+        out = work(conn.cursor())
+    except BaseException:
+        conn.execute('ROLLBACK TO pp_migration')
+        conn.execute('RELEASE pp_migration')
+        raise
+    conn.execute('RELEASE pp_migration')
+    return out
+
+
+# the columns the fence of an emergency failover added to site_recovery_vms
+_SR_FENCE_COLUMNS = (('fence_state', "TEXT DEFAULT ''"), ('fence_note', "TEXT DEFAULT ''"),
+                     ('fence_at', "TEXT DEFAULT ''"), ('source_diverged', 'INTEGER DEFAULT 0'),
+                     ('source_restore', "TEXT DEFAULT ''"), ('sr_phase', "TEXT DEFAULT ''"),
+                     ('sr_phase_task', "TEXT DEFAULT ''"), ('failback_base', "TEXT DEFAULT ''"))
 
 # MK Dec 2026 (#1132) - the history of a deleted cluster goes in batches over the index of the
 # cluster, each committed on its own and a breath between two
@@ -405,11 +432,13 @@ class PegaProxDB:
         conn = getattr(self._local, 'conn', None)
         if conn is None or conn.in_transaction:
             return False
-        self._local.conn = None
         try:
             conn.close()
         except Exception as e:
+            # MK Dec 2026 - not closed is not released: it stays this thread's connection
             logging.debug(f"[DB] closing a released connection: {e}")
+            return False
+        self._local.conn = None
         return True
 
     @property
@@ -1991,12 +2020,20 @@ class PegaProxDB:
             # may be removed for the next run: a name or a tag on the guest can be written with
             # vm.config. A pinned local job that went through before, and whose replica was not
             # refused since, made the guest on its ID; one that never went through made nothing
+            # The column and what it is filled with go in together (_migrate_atomically): a fill
+            # that failed after the column had landed was never tried again
             if 'replica_vmid' not in cols:
-                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN replica_vmid INTEGER")
-                cursor.execute("UPDATE cross_cluster_replications SET replica_vmid = target_vmid "
-                               "WHERE source_cluster = target_cluster AND target_vmid > 0 "
-                               "AND last_ok_at IS NOT NULL AND COALESCE(last_error, '') NOT LIKE '%is not a replica%'")
-                logging.info("Added replica_vmid column to cross_cluster_replications")
+                def _replica_vmid(cur):
+                    cur.execute("ALTER TABLE cross_cluster_replications ADD COLUMN replica_vmid INTEGER")
+                    cur.execute("UPDATE cross_cluster_replications SET replica_vmid = target_vmid "
+                                "WHERE source_cluster = target_cluster AND target_vmid > 0 "
+                                "AND last_ok_at IS NOT NULL AND COALESCE(last_error, '') NOT LIKE '%is not a replica%'")
+                try:
+                    _migrate_atomically(conn, _replica_vmid)
+                    logging.info("Added replica_vmid column to cross_cluster_replications")
+                except Exception as e:
+                    logging.error(f"Adding replica_vmid to cross_cluster_replications failed, the next "
+                                  f"start tries again: {e}")
             # MK Dec 2026 (#806) - the source guest's onboot and PVE HA resource as the last
             # run read them: the copy a failover makes authoritative gets the source's onboot,
             # and a failback can give the guest its HA back when the record at home is lost.
@@ -2200,24 +2237,29 @@ class PegaProxDB:
             # admin to confirm (review), nothing is stopped on the upgrade
             try:
                 vm_cols = [row[1] for row in cursor.execute("PRAGMA table_info(site_recovery_vms)").fetchall()]
-                if 'fence_state' not in vm_cols:
-                    for col, decl in (('fence_state', "TEXT DEFAULT ''"), ('fence_note', "TEXT DEFAULT ''"),
-                                      ('fence_at', "TEXT DEFAULT ''"), ('source_diverged', 'INTEGER DEFAULT 0'),
-                                      ('source_restore', "TEXT DEFAULT ''"), ('sr_phase', "TEXT DEFAULT ''"),
-                                      ('sr_phase_task', "TEXT DEFAULT ''"), ('failback_base', "TEXT DEFAULT ''")):
-                        if col not in vm_cols:
-                            cursor.execute(f"ALTER TABLE site_recovery_vms ADD COLUMN {col} {decl}")
-                    cursor.execute("UPDATE site_recovery_vms SET fence_state = 'review' "
-                                   "WHERE failed_over = 'emergency'")
-                    cursor.execute("UPDATE site_recovery_vms SET fence_state = 'gone' "
-                                   "WHERE failed_over = 'planned'")
-                    # a plan whose last run went through stayed without auto-failover until now;
-                    # from here such a plan is armed. Nothing automatic changes with the update
-                    # itself: those plans get the switch off, an admin turns it on again
-                    cursor.execute("UPDATE site_recovery_plans SET auto_failover = 0 "
-                                   "WHERE auto_failover = 1 AND status = 'completed'")
-                    if cursor.rowcount:
-                        logging.warning(f"Site Recovery: auto-failover switched off on {cursor.rowcount} "
+                # MK Dec 2026 - every column is looked for, not the first one alone, and the columns
+                # go in with the marks they fill (_migrate_atomically). An upgrade that stopped after
+                # fence_state left the rest out for good, and the fence loop's query failed on
+                # sr_phase. Such a table is finished here; a mark a fence already wrote stays
+                if any(col not in vm_cols for col, _decl in _SR_FENCE_COLUMNS):
+                    def _fence_columns(cur):
+                        for col, decl in _SR_FENCE_COLUMNS:
+                            if col not in vm_cols:
+                                cur.execute(f"ALTER TABLE site_recovery_vms ADD COLUMN {col} {decl}")
+                        cur.execute("UPDATE site_recovery_vms SET fence_state = 'review' "
+                                    "WHERE failed_over = 'emergency' AND COALESCE(fence_state, '') = ''")
+                        cur.execute("UPDATE site_recovery_vms SET fence_state = 'gone' "
+                                    "WHERE failed_over = 'planned' AND COALESCE(fence_state, '') = ''")
+                        # a plan whose last run went through stayed without auto-failover until now;
+                        # from here such a plan is armed. Nothing automatic changes with the update
+                        # itself: those plans get the switch off, an admin turns it on again
+                        cur.execute("UPDATE site_recovery_plans SET auto_failover = 0 "
+                                    "WHERE auto_failover = 1 AND status = 'completed'")
+                        return cur.rowcount
+                    disarmed = _migrate_atomically(conn, _fence_columns)
+                    vm_cols = [row[1] for row in cursor.execute("PRAGMA table_info(site_recovery_vms)").fetchall()]
+                    if disarmed:
+                        logging.warning(f"Site Recovery: auto-failover switched off on {disarmed} "
                                         f"plan(s) whose last run completed; switch it on again in the plan "
                                         f"settings to arm them")
                     logging.info("Added the fence columns to site_recovery_vms; emergency marks "
@@ -5138,29 +5180,46 @@ class PegaProxDB:
         array (not a cluster_id column) — the caller prunes that separately.
         """
         cursor = self.conn.cursor()
-        # MK Dec 2026 (#1132) - the SMART history of a cluster can be half a million rows, a second
-        # and more of SQLite on the one thread of PegaProx: it goes first, two thousand rows per
-        # statement and each committed on its own, so the one transaction of everything else
-        # stays as it is. Over the index of the cluster: it seeks the rows of the cluster and
-        # walks none of the others, so a cluster without a history costs one lookup
-        while True:
-            cursor.execute('DELETE FROM smart_history WHERE rowid IN (SELECT rowid FROM smart_history '
-                           f'WHERE cluster_id = ? LIMIT {_SMART_DELETE_BATCH})', (cluster_id,))
+        has_smart = False
+        try:
+            cursor.execute('DELETE FROM clusters WHERE id = ?', (cluster_id,))
+            # table names come from sqlite_master (not user input) → safe to interpolate; cluster_id is bound
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+            for (tbl,) in cursor.fetchall():
+                if tbl == 'smart_history':
+                    has_smart = True
+                    continue        # below, after the commit
+                try:
+                    cols = [row[1] for row in cursor.execute('PRAGMA table_info("%s")' % tbl).fetchall()]
+                except Exception:
+                    continue
+                if 'cluster_id' in cols and tbl not in self.KEPT_ON_CLUSTER_DELETE:
+                    cursor.execute('DELETE FROM "%s" WHERE cluster_id = ?' % tbl, (cluster_id,))
             self.conn.commit()
-            if not cursor.rowcount:
-                break
-            _let_the_hub_breathe()
-        cursor.execute('DELETE FROM clusters WHERE id = ?', (cluster_id,))
-        # table names come from sqlite_master (not user input) → safe to interpolate; cluster_id is bound
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-        for (tbl,) in cursor.fetchall():
-            try:
-                cols = [row[1] for row in cursor.execute('PRAGMA table_info("%s")' % tbl).fetchall()]
-            except Exception:
-                continue
-            if 'cluster_id' in cols and tbl not in self.KEPT_ON_CLUSTER_DELETE:
-                cursor.execute('DELETE FROM "%s" WHERE cluster_id = ?' % tbl, (cluster_id,))
-        self.conn.commit()
+        except Exception:
+            # nothing of it, and no open transaction for the next commit on this connection
+            self.conn.rollback()
+            raise
+        # MK Dec 2026 - the SMART history of a cluster can be half a million rows, a second
+        # and more of SQLite on the one thread of PegaProx: two thousand rows per statement and
+        # each committed on its own, over the index of the cluster (a cluster without a history
+        # costs one lookup). After the cluster is gone, not before: a delete that failed above
+        # kept the cluster and lost its history. A database whose table was never made deletes
+        # the cluster all the same, and rows a failure here leaves go with the retention
+        if not has_smart:
+            return
+        try:
+            while True:
+                cursor.execute('DELETE FROM smart_history WHERE rowid IN (SELECT rowid FROM smart_history '
+                               'WHERE cluster_id = ? LIMIT ?)', (cluster_id, _SMART_DELETE_BATCH))
+                self.conn.commit()
+                if not cursor.rowcount:
+                    break
+                _let_the_hub_breathe()
+        except Exception as e:
+            self.conn.rollback()
+            logging.error(f"[DB] cluster {cluster_id} is deleted, its SMART history only in part "
+                          f"(the retention takes the rest): {e}")
 
     # MK Nov 2026 - audit_log got a cluster_id with #1121, so the sweep above took a deleted
     # cluster's entries with it. They are history, and every row is a link of the hash chain:
@@ -5292,12 +5351,13 @@ class PegaProxDB:
                   pending, media_errors, temperature, hours)
                  for disk, devpath, ts, health, wearout, reallocated, pending, media_errors,
                  temperature, hours in rows])
+            # the commit inside: one that fails leaves the batch open just the same
+            self.conn.commit()
         except Exception:
             # MK Dec 2026 (#1132) - a row SQLite refuses must not leave the rows before it in an
             # open transaction, where the next commit of anyone would land them
             self.conn.rollback()
             raise
-        self.conn.commit()
 
     def smart_history(self, cluster_id, node, disk, since, limit=2000, until=None):
         """The newest `limit` samples of one disk with ts >= since, and <= until where given,
@@ -5312,15 +5372,19 @@ class PegaProxDB:
             'ORDER BY ts DESC, id DESC LIMIT ?) ORDER BY ts, id',
             (cluster_id, node, disk, since, *params, int(limit)))]
 
-    def smart_history_disk_of(self, cluster_id, node, devpath=None, disk=None):
+    def smart_history_disk_of(self, cluster_id, node, devpath=None, disk=None, until=None):
         """(disk, devpath) of the newest sample of a node stored under a device path
-        (`devpath`), or of a disk key (`disk`); (None, None) when there is none."""
+        (`devpath`), or of a disk key (`disk`); (None, None) when there is none. until: only
+        samples with ts <= until, as smart_history() reads them: a row dated ahead by a clock
+        that went back does not pick the disk whose history then comes back empty."""
         if disk is not None:
             where, params = 'disk = ?', (disk,)
         elif devpath is not None:
             where, params = 'devpath = ?', (devpath,)
         else:
             return None, None
+        if until is not None:
+            where, params = where + ' AND ts <= ?', (*params, int(until))
         row = self.query_one(
             'SELECT disk, devpath FROM smart_history WHERE cluster_id = ? AND node = ? '
             f'AND {where} ORDER BY ts DESC, id DESC LIMIT 1', (cluster_id, node, *params))
@@ -5368,7 +5432,10 @@ class PegaProxDB:
             # nothing left the newest sample where it was, and the range grew by the interval
             # each time. Where the last pruning stood says where the unthinned samples begin;
             # after a restart the newest sample says it
-            since = max(int(newest['ts']), getattr(self, '_smart_thinned_at', 0)) - raw
+            # MK Dec 2026 - where the last pruning stood, when this process knows it: a sample that
+            # was dated ahead and is due now became the newest one without a pass having stored
+            # it, and the range began after the samples between the last pass and it
+            since = (getattr(self, '_smart_thinned_at', 0) or int(newest['ts'])) - raw
             if since < now - raw:
                 self._smart_delete_in_slices(_SMART_THINNING, since, now - raw, _smart.THIN_SLICE)
             self._smart_thinned_at = now
@@ -5955,16 +6022,21 @@ class PegaProxDB:
         live = {r[0] for r in rows}
         conn = self.conn
         cursor = conn.cursor()
-        cursor.executemany('''
-            INSERT OR REPLACE INTO sessions
-            (token, username, created_at, expires_at, ip_address, user_agent)
-            VALUES (?, ?, ?, ?, ?, ?)
-        ''', rows)
-        ended = [(t,) for (t,) in cursor.execute('SELECT token FROM sessions').fetchall()
-                 if t not in live]
-        if ended:
-            cursor.executemany('DELETE FROM sessions WHERE token = ?', ended)
-        conn.commit()
+        try:
+            cursor.executemany('''
+                INSERT OR REPLACE INTO sessions
+                (token, username, created_at, expires_at, ip_address, user_agent)
+                VALUES (?, ?, ?, ?, ?, ?)
+            ''', rows)
+            ended = [(t,) for (t,) in cursor.execute('SELECT token FROM sessions').fetchall()
+                     if t not in live]
+            if ended:
+                cursor.executemany('DELETE FROM sessions WHERE token = ?', ended)
+            conn.commit()
+        except Exception:
+            # MK Dec 2026 - half of it stays out of the next commit on this connection
+            conn.rollback()
+            raise
 
     # ========================================
     # AUDIT LOG OPERATIONS (with HMAC Integrity)
@@ -6896,23 +6968,24 @@ class PegaProxDB:
         made = []
         try:
             while True:
+                # MK Dec 2026 - each slice durable, in the worker, and with the SIEM targets before
+                # the next one starts: they were told of all of them at the end only, so a process
+                # that ended between two slices had deleted rows and signed for them and told
+                # nobody. The anchor keeps the newest only and still moves once, at the end (its
+                # fsync would be on the hub); until then it names an older checkpoint, which
+                # stays in the database
                 cp, more = dbcrypto.run_off_hub(lambda conn, f=not made: _work(conn, f), self.db_path,
-                                                commit=True)
+                                                commit=True, durable=True)
                 if not cp:
                     break
                 made.append(cp)
+                self._forward_checkpoint(cp)
                 if not more:
                     break
                 time.sleep(self._PRUNE_PAUSE_S)
         finally:
             if made:
-                # durable once for every slice (they share the WAL), before the anchor and the
-                # SIEM targets hear of them (_audit_chain_txn); the anchor keeps the newest
-                # only, and writing it with its fsync for each slice would be on the hub
-                dbcrypto.run_off_hub(lambda conn: None, self.db_path, commit=True, durable=True)
-                for cp in made[:-1]:
-                    self._forward_checkpoint(cp)
-                self._after_checkpoint(made[-1])
+                self._after_checkpoint(made[-1], forward=False)
         if not made:
             return None
         total = sum(int(cp.get('pruned_rows') or 0) for cp in made)

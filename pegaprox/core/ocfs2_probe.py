@@ -996,6 +996,8 @@ _boot() {
   case $g in
     '"'*'"'|"'"*"'") g=${g:1:${#g}-2} ;;
   esac
+  # a menu title has spaces: the answer keeps one word, as grubenv's do
+  g=${g//[![:graph:]]/?}
   printf 'grubdefault %s\n' "${g:--}"
   sv=; nx=
   if command -v grub-editenv >/dev/null 2>&1 && [ -e /boot/grub/grubenv ]; then
@@ -2609,8 +2611,11 @@ def parse_fw_text(text):
             if sep:
                 out['options'][k.strip()[:40]] = v.strip()[:80]
         elif sect == 'IPSET' and name:
-            entry = line.lstrip('!').split()[0]
-            out['ipsets'][name.lower()].append(entry[:64])
+            words = line.lstrip('!').split()
+            if not words:
+                # MK Dec 2026 - a "!" alone names nothing: the file is not what it claims to be
+                raise _Odd('an IPSet line without its entry')
+            out['ipsets'][name.lower()].append(words[0][:64])
         elif sect == 'RULES':
             enabled = not line.startswith('|')
             tokens = line.lstrip('|').split()
@@ -2636,7 +2641,12 @@ def _pmx_file(sec, name):
     if lines[0] == 'absent':
         return _blank('ok', present=False, text='', parsed=parse_fw_text(''))
     text = '\n'.join(lines[1:])
-    return _blank('ok', present=True, text=text, parsed=parse_fw_text(text))
+    try:
+        parsed = parse_fw_text(text)
+    except _Odd as e:
+        # the firewall part alone is unknown, never the rest of the probe
+        return _blank('unknown', f'the {name} could not be read ({e})', **defaults)
+    return _blank('ok', present=True, text=text, parsed=parsed)
 
 
 def parse_cluster_fw(sec):
@@ -2675,6 +2685,10 @@ def parse_net(sec):
     return _blank('ok', addrs=addrs, ifaces=ifaces, listen_7777=listen)
 
 
+# a storage id of 64 characters with .state, and room
+KV_NAME_MAX = 80
+
+
 def _kv_files(lines, heads):
     """{(head, name): {KEY: value}} of the blocks _kv in the script prints, each opened by a
     line '<head> <name>' with a head of `heads`. A value over PP_VALUE_MAX characters is None,
@@ -2684,7 +2698,10 @@ def _kv_files(lines, heads):
     for line in lines:
         head, sp, rest = line.partition(' ')
         if head in heads and sp:
-            cur = out.setdefault((head, rest[:64]), {})
+            # MK Dec 2026 - the whole name: a storage id of 60 characters makes a .conf name of
+            # 65, which a cut key never matched. A name longer than any of ours is nothing of
+            # PegaProx's: its keys are read and dropped
+            cur = out.setdefault((head, rest), {}) if len(rest) <= KV_NAME_MAX else {}
         elif head == 'kv' and sp and cur is not None:
             k, _sep, v = rest.partition('=')
             if _KEY.match(k):

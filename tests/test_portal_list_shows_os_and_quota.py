@@ -301,6 +301,35 @@ def test_the_list_leaves_a_silent_agent_alone_for_a_minute(api, estate, monkeypa
     assert len(agent()) == 1, agent()
 
 
+def test_the_list_asks_the_agent_and_the_container_on_the_port_the_cluster_answers(api, estate, monkeypatch):
+    """A cluster whose API is not on 8006: the list reads the guest agent and the container's
+    interfaces where the cluster answers, as the details do. A read on 8006 failed there, and
+    its failure kept the agent of the guest quiet for the details too."""
+    monkeypatch.setattr(portal, '_load_config', lambda: {'show_ip_addresses': True, 'show_resource_usage': True})
+    monkeypatch.setattr(portal, '_agent_quiet', {})
+    m = estate['c1']
+    m.api_port = 8443
+    m.get_vm_resources.return_value = [dict(ROWS[0]), dict(ROWS[3], status='running')]
+    agent = {'result': [{'name': 'eth0', 'ip-addresses': [{'ip-address': '198.51.100.7'}]}]}
+    ct = [{'name': 'eth0', 'inet': '198.51.100.8/24'}]
+
+    def pve(url, **kw):
+        if ':8443/' not in url:
+            return _ok(595)
+        if url.endswith('/agent/network-get-interfaces'):
+            return _ok(data=agent)
+        if url.endswith('/lxc/200/interfaces'):
+            return _ok(data=ct)
+        return _pve(url, **kw)
+    m._api_get.side_effect = pve
+
+    by_id = {v['vmid']: v for v in _list(api)['vms']}
+
+    assert by_id[100].get('ips') == ['198.51.100.7'] and by_id[200].get('ips') == ['198.51.100.8']
+    assert not portal._agent_silent('c1', 100)
+    assert all(':8443/' in c.args[0] for c in m._api_get.call_args_list), m._api_get.call_args_list
+
+
 def test_a_broken_os_read_does_not_cost_the_list(api, estate, monkeypatch):
     def boom(*a, **kw):
         raise RuntimeError('broken')

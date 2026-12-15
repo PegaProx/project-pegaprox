@@ -353,6 +353,27 @@ def test_a_row_that_is_no_mapping_hands_out_no_guest(estate, monkeypatch, row):
     assert not wider, wider
 
 
+@pytest.mark.parametrize('name,vmid,perm', [('alice', 100, 'vm.view'), ('carol', 101, 'vm.console'),
+                                            ('dave', 102, 'vm.view')])
+def test_a_readable_row_still_grants_its_guest_beside_one_that_is_no_mapping(estate, monkeypatch,
+                                                                            name, vmid, perm):
+    """The single check reads the guest's own row first; the frame of many guests answers the
+    same for that guest instead of refusing it with every other one."""
+    acls = rbac._Snapshot({cid: dict(rows) for cid, rows in rbac.load_vm_acls().items()})
+    acls['c1']['200'] = ['pete', 'quinn']
+    monkeypatch.setattr(rbac, 'load_vm_acls', lambda: acls)
+    rbac.invalidate_vm_acls_cache()
+    try:
+        u = estate[name]
+        assert rbac.user_can_access_vm(u, 'c1', vmid, perm, 'qemu') is True
+        allowed = rbac.user_vm_access(u, 'c1', perm)
+        assert allowed(vmid, 'qemu') is True
+        # every guest no readable row grants (102 is the '*' row's) stays refused
+        assert {v for v in (100, 101, 102, 105, 200, 201, 300) if allowed(v, 'qemu')} == {vmid, 102}
+    finally:
+        rbac.invalidate_vm_acls_cache()
+
+
 # --- the stream -------------------------------------------------------------------------------
 
 def _rows(n):

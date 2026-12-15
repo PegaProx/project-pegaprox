@@ -68,12 +68,20 @@ set "TARGET=MAC"
 set "TOOLS=kept"
 set "DEVS=kept"
 set "NET_OK=1"
+rem MK Dec 2026 - what the driver and the agent packages did, for the report: a package that
+rem failed keeps the first boot task (and the package) for the next boot, as an address does
+set "DRV=none"
+set "AGT=none"
 if exist "%W%\firstboot.nics" del /q "%W%\firstboot.nics" >nul 2>&1
 
 rem --- the VirtIO drivers and the balloon service of virtio-win
-if exist "%W%\drivers.done" goto :agent
+if exist "%W%\drivers.done" (
+    set "DRV=installed"
+    goto :agent
+)
 if not defined KM_DRIVER_MSI goto :agent
 if not exist "%W%\%KM_DRIVER_MSI%" (
+    set "DRV=missing"
     set "MSG=step drivers: %KM_DRIVER_MSI% is not there, skipped"
     call :log
     goto :agent
@@ -83,19 +91,27 @@ call :msiexec
 call :okcode 0 1641 3010
 set "MSG=step drivers: msiexec %KM_DRIVER_MSI% exit code !RC!"
 call :log
-if "!OK!"=="1" (echo done>"%W%\drivers.done")
+set "DRV=failed"
+if "!OK!"=="1" (
+    set "DRV=installed"
+    echo done>"%W%\drivers.done"
+)
 
 :agent
 rem --- the guest agent, a package of its own on the ISO
 sc query QEMU-GA >nul 2>&1
 if not errorlevel 1 if not exist "%W%\agent.done" (echo done>"%W%\agent.done")
-if exist "%W%\agent.done" goto :agent_start
+if exist "%W%\agent.done" (
+    set "AGT=installed"
+    goto :agent_start
+)
 if not defined KM_AGENT_MSI (
     set "MSG=step guest agent: no package for it on the ISO, PegaProx cannot talk to the guest"
     call :log
     goto :bootdrivers
 )
 if not exist "%W%\%KM_AGENT_MSI%" (
+    set "AGT=missing"
     set "MSG=step guest agent: %KM_AGENT_MSI% is not there, skipped"
     call :log
     goto :bootdrivers
@@ -105,7 +121,14 @@ call :msiexec
 call :okcode 0 1641 3010
 set "MSG=step guest agent: msiexec %KM_AGENT_MSI% exit code !RC!"
 call :log
-if "!OK!"=="1" (echo done>"%W%\agent.done")
+rem an exit code 0 without the service is no agent either
+sc query QEMU-GA >nul 2>&1
+if errorlevel 1 set "OK=0"
+set "AGT=failed"
+if "!OK!"=="1" (
+    set "AGT=installed"
+    echo done>"%W%\agent.done"
+)
 :agent_start
 sc start QEMU-GA >nul 2>&1
 
@@ -133,26 +156,38 @@ if "!NET_OK!"=="1" (echo done>"%W%\net.done")
 
 :devices
 rem --- the old adapters, hidden devices now
+rem MK Dec 2026 - devices.done holds what happened (removed, partial, skipped), and each device
+rem marks itself once pnputil removed it: the ones that failed are tried again while the first
+rem boot task still runs, an older build is skipped, not removed
 if exist "%W%\devices.done" (
-    set "DEVS=removed"
+    set /p DEVS=<"%W%\devices.done"
     goto :tools
 )
 if not "%KM_REMOVE_DEVICES%"=="1" (
     set "MSG=step old adapters: pnputil of build %KM_BUILD% cannot remove devices, they stay hidden and hold no address"
     call :log
-    echo done>"%W%\devices.done"
+    set "DEVS=skipped"
+    (echo skipped)>"%W%\devices.done"
     goto :tools
 )
 if not defined KM_OLDDEVS set "KM_OLDDEVS=0"
+set "DEVS=removed"
 for /l %%n in (1,1,%KM_OLDDEVS%) do (
-    if defined KM_OLDDEV%%n (
+    if defined KM_OLDDEV%%n if not exist "%W%\olddev%%n.done" (
         pnputil /remove-device "!KM_OLDDEV%%n!" >>"%LOG%" 2>&1
-        set "MSG=step old adapter !KM_OLDDEV%%n!: pnputil /remove-device exit code !errorlevel!"
+        set "RC=!errorlevel!"
+        call :okcode 0 3010
+        if "!OK!"=="1" (
+            (echo done)>"%W%\olddev%%n.done"
+        ) else (
+            set "DEVS=partial"
+        )
+        set "MSG=step old adapter !KM_OLDDEV%%n!: pnputil /remove-device exit code !RC!"
         call :log
     )
 )
-set "DEVS=removed"
-echo done>"%W%\devices.done"
+if "!DEVS!"=="removed" (echo removed>"%W%\devices.done")
+if "!DEVS!"=="partial" if !BOOTS! geq 3 (echo partial>"%W%\devices.done")
 
 :tools
 rem --- the ESXi guest tools, never while a disk or a NIC still runs on one of their drivers
@@ -206,13 +241,15 @@ call :log
 
 :finish
 set "STATE=applied"
-if "!NET_OK!"=="0" (
-    set "STATE=partial"
+if "!NET_OK!"=="0" set "STATE=partial"
+if "!DRV!"=="failed" set "STATE=partial"
+if "!AGT!"=="failed" set "STATE=partial"
+if "!STATE!"=="partial" (
     if !BOOTS! geq 3 set "STATE=failed"
 )
 call :report kvm
 if "!STATE!"=="partial" (
-    set "MSG=not every address is back, the next boot tries again"
+    set "MSG=not every step is done (all addresses back: !NET_OK!, drivers: !DRV!, guest agent: !AGT!), the next boot tries again"
     call :log
     exit /b 0
 )
@@ -235,21 +272,35 @@ call :log
 set "TARGET=SRCMAC"
 set "TOOLS=kept"
 set "DEVS=kept"
+set "DRV=none"
+set "AGT=none"
 set "NET_OK=1"
 if exist "%W%\firstboot.nics" del /q "%W%\firstboot.nics" >nul 2>&1
+if exist "%W%\sanpolicy.txt" call :san_back
 sc query VMTools >nul 2>&1
 if errorlevel 1 call :tools_back
 if not "%KM_NICS%"=="0" call :network
 set "STATE=restored"
-if "!NET_OK!"=="0" (
+if "!NET_OK!"=="0" set "STATE=partial"
+rem MK Dec 2026 - the guest tools are part of what comes back: without them the recovery stays
+rem pending for the next boot, the network alone does not end it
+sc query VMTools >nul 2>&1
+if errorlevel 1 (
     set "STATE=partial"
+    set "TOOLS=missing"
+)
+if "!STATE!"=="partial" (
     if !BOOTS! geq 5 set "STATE=failed"
 )
 call :report esxi
 if "!STATE!"=="partial" (
-    set "MSG=not every address is back, the next boot tries again"
+    set "MSG=not everything is back (all addresses back: !NET_OK!, guest tools: !TOOLS!), the next boot tries again"
     call :log
     exit /b 0
+)
+if "!TOOLS!"=="missing" (
+    set "MSG=the ESXi guest tools did not come back within 5 boots: install them by hand"
+    call :log
 )
 del /q "%W%\released.flag" >nul 2>&1
 schtasks /delete /tn PegaProxKvmFirstBoot /f >nul 2>&1
@@ -297,6 +348,28 @@ del /q "!TCD!" >nul 2>&1
 goto :eof
 
 rem ============================================================================ helpers
+
+:san_back
+rem MK Dec 2026 - the SAN policy as it was before stage 1 of the in-guest preparation set
+rem OnlineAll for the disks on their new controller: back on ESXi that change goes again
+set "SANWAS="
+set /p SANWAS=<"%W%\sanpolicy.txt"
+set "PK=HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters"
+set "SANOK="
+for %%v in (none 1 2 3 4) do if "!SANWAS!"=="%%v" set "SANOK=1"
+if not defined SANOK goto :eof
+if "!SANWAS!"=="none" (
+    reg delete "!PK!" /v SanPolicy /f >nul 2>&1
+    reg query "!PK!" /v SanPolicy >nul 2>&1
+    if errorlevel 1 (set "RC=0") else (set "RC=1")
+) else (
+    reg add "!PK!" /v SanPolicy /t REG_DWORD /d !SANWAS! /f >nul 2>&1
+    set "RC=!errorlevel!"
+)
+set "MSG=step SAN policy: back to !SANWAS!, reg exit code !RC!"
+call :log
+if "!RC!"=="0" del /q "%W%\sanpolicy.txt" >nul 2>&1
+goto :eof
 
 :network
 rem every saved adapter gets the adapter with its MAC (TARGET: MAC on Proxmox VE, SRCMAC on
@@ -377,10 +450,20 @@ if not defined IDX (
 if "%TARGET%"=="MAC" (
     rem the old interface holds no address any more: Windows would call it in use
     set "K=HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\!KM_NIC%N%_GUID!"
+    set "REGERR="
     reg add "!K!" /v EnableDHCP /t REG_DWORD /d 1 /f >nul 2>&1
-    for %%v in (IPAddress SubnetMask DefaultGateway DefaultGatewayMetric) do reg add "!K!" /v %%v /t REG_MULTI_SZ /d "" /f >nul 2>&1
+    if errorlevel 1 set "REGERR=1"
+    for %%v in (IPAddress SubnetMask DefaultGateway DefaultGatewayMetric) do (
+        reg add "!K!" /v %%v /t REG_MULTI_SZ /d "" /f >nul 2>&1
+        if errorlevel 1 set "REGERR=1"
+    )
     reg add "!K!" /v NameServer /t REG_SZ /d "" /f >nul 2>&1
-    set "MSG=step network: the old interface !KM_NIC%N%_GUID! holds no address any more"
+    if errorlevel 1 set "REGERR=1"
+    if defined REGERR (
+        set "MSG=step network: the old interface !KM_NIC%N%_GUID! could not be cleared completely"
+    ) else (
+        set "MSG=step network: the old interface !KM_NIC%N%_GUID! holds no address any more"
+    )
     call :log
 )
 set "GWARG=gateway=none"
@@ -388,6 +471,10 @@ if !KM_NIC%N%_GWS! geq 1 (
     set "GWARG=gateway=!KM_NIC%N%_GW1!"
     if not "!KM_NIC%N%_GWM1!"=="0" set "GWARG=!GWARG! gwmetric=!KM_NIC%N%_GWM1!"
 )
+rem MK Dec 2026 - every setting of the NIC counts: one that did not go on leaves the NIC
+rem unapplied and the step open for the next boot (set address starts the list over, so the
+rem adds run again cleanly there)
+set "NICERR="
 set /a TRY=0
 :apply_again
 set /a TRY+=1
@@ -406,11 +493,13 @@ if not "!RC!"=="0" (
 )
 for /l %%k in (2,1,!KM_NIC%N%_IPS!) do (
     netsh interface ipv4 add address name=!IDX! address=!KM_NIC%N%_IP%%k! mask=!KM_NIC%N%_MASK%%k! >>"%LOG%" 2>&1
+    if errorlevel 1 set "NICERR=!NICERR! address !KM_NIC%N%_IP%%k!"
 )
 for /l %%k in (2,1,!KM_NIC%N%_GWS!) do (
     set "GM="
     if not "!KM_NIC%N%_GWM%%k!"=="0" set "GM=gwmetric=!KM_NIC%N%_GWM%%k!"
     netsh interface ipv4 add address name=!IDX! gateway=!KM_NIC%N%_GW%%k! !GM! >>"%LOG%" 2>&1
+    if errorlevel 1 set "NICERR=!NICERR! gateway !KM_NIC%N%_GW%%k!"
 )
 set /a D=0
 for %%d in (!KM_NIC%N%_DNS!) do (
@@ -418,10 +507,20 @@ for %%d in (!KM_NIC%N%_DNS!) do (
     if !D! equ 1 (
         netsh interface ipv4 set dnsservers name=!IDX! source=static address=%%d register=primary validate=no >>"%LOG%" 2>&1
         if errorlevel 1 netsh interface ipv4 set dnsservers name=!IDX! source=static address=%%d register=primary >>"%LOG%" 2>&1
+        if errorlevel 1 set "NICERR=!NICERR! dns %%d"
     ) else (
         netsh interface ipv4 add dnsservers name=!IDX! address=%%d index=!D! validate=no >>"%LOG%" 2>&1
         if errorlevel 1 netsh interface ipv4 add dnsservers name=!IDX! address=%%d index=!D! >>"%LOG%" 2>&1
+        if errorlevel 1 set "NICERR=!NICERR! dns %%d"
     )
+)
+if defined REGERR set "NICERR=!NICERR! old interface"
+if defined NICERR (
+    set "NET_OK=0"
+    set "MSG=step network: !IP!/!KM_NIC%N%_MASK1! is on interface !IDX! (by !NBY%N%!), but not:!NICERR!"
+    call :log
+    >>"%W%\firstboot.nics" echo {"n":%N%,"ip":"!IP!","index":"!IDX!","by":"!NBY%N%!","applied":false,"why":"not all settings:!NICERR!"}
+    goto :eof
 )
 set "MSG=step network: !IP!/!KM_NIC%N%_MASK1! put on interface !IDX! (by !NBY%N%!), !KM_NIC%N%_IPS! address(es), !KM_NIC%N%_GWS! gateway(s), DNS !KM_NIC%N%_DNS!"
 call :log
@@ -432,7 +531,7 @@ goto :eof
 rem firstboot.json, which PegaProx reads through the guest agent
 set "SEP="
 > "%W%\firstboot.json" (
-    echo {"version":1,"run":"%KM_RUN%","platform":"%~1","state":"!STATE!","boots":!BOOTS!,"tools":"!TOOLS!","devices":"!DEVS!","adapters":[
+    echo {"version":1,"run":"%KM_RUN%","platform":"%~1","state":"!STATE!","boots":!BOOTS!,"tools":"!TOOLS!","devices":"!DEVS!","drivers":"!DRV!","agent":"!AGT!","adapters":[
     if exist "%W%\firstboot.nics" for /f "usebackq delims=" %%l in ("%W%\firstboot.nics") do (
         echo !SEP!%%l
         set "SEP=,"

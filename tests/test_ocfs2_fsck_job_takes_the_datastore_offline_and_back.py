@@ -293,7 +293,7 @@ def test_nothing_ever_forces_stops_or_kills_the_check():
     with open(F.os.path.join(F.packaging_dir(), 'ocfs2-fsck')) as fh:
         node_script = fh.read()
     runs = [ln for ln in node_script.splitlines() if re.search(r'^\s*fsck\.ocfs2\s', ln)]
-    assert runs == ['fsck.ocfs2 -f "$answer" "$DEV$WWID" < /dev/null >> "$LOG" 2>&1 || rc=$?']
+    assert runs == ['fsck.ocfs2 -f "$answer" "$DEV$WWID" < /dev/null >&"$lfd" 2>&1 || rc=$?']
     # no unit action of a job may name the fsck unit
     with pytest.raises(ocfs2_steps.StepError):
         ocfs2_steps.units([f'stop:pegaprox-ocfs2-fsck@{SID}.service'])

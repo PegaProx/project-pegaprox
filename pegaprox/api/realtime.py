@@ -1052,6 +1052,11 @@ def test_smtp():
         smtp_settings=smtp_settings
     )
 
+    # MK Dec 2026 - it sends mail with the stored login to an address of the caller's choice
+    from pegaprox.utils.audit import log_audit
+    log_audit(getattr(request, 'session', {}).get('user', 'system'), 'settings.smtp_test',
+              f"Test email to {test_email} via {smtp_host or 'the saved server'}: "
+              f"{'sent' if success else 'failed'}", ip_address=get_client_ip())
     if success:
         return jsonify({'success': True, 'message': f'Test email sent to {test_email}'})
     else:

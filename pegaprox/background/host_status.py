@@ -238,11 +238,14 @@ def _memory(text):
 
 
 def _uptime(text):
-    """The seconds since the host booted, from the first number of /proc/uptime."""
+    """The seconds since the host booted, the first number of /proc/uptime with its fraction.
+    MK Dec 2026 - the uptime of the process is worked out from it before either is cut to
+    whole seconds: cut first, 100.90 less a start at 30.50 made 69 seconds out of 70."""
     try:
-        return int(float((text or '').split()[0]))
-    except (ValueError, OverflowError, IndexError):    # inf, no number, nothing
+        up = float((text or '').split()[0])
+    except (ValueError, IndexError):    # no number, nothing
         return None
+    return up if up == up and up not in (float('inf'), float('-inf')) else None
 
 
 def _status(text):
@@ -331,6 +334,21 @@ def paths():
         _say_unread('the path of the database', e)
         database = None
     return {'config': constants.CONFIG_DIR, 'database': database, 'logs': constants.LOG_DIR}
+
+
+def _database_place(place):
+    """The directory SQLite writes the database to: where a link named as the database file
+    leads, as _db_bytes sizes it. MK Dec 2026 - the parent of the link showed the free space
+    of the volume the link is on, while the database fills another. Asked on the helper of
+    the read, as the link may lead onto a mount that hangs; a place that is not the
+    database's own directory is left as it is."""
+    try:
+        path = _db.get_db().db_path
+        if (os.path.dirname(path) or os.curdir) == place:
+            return os.path.dirname(os.path.realpath(path)) or os.curdir
+    except Exception as e:
+        _say_unread('the path of the database', e)
+    return place
 
 
 def _db_bytes():
@@ -450,7 +468,10 @@ def _sizes(where):
                 if name == 'db_bytes':
                     box['value'] = {fields[0]: _safe(_db_bytes)}
                 else:
-                    box['value'] = dict(zip(fields, _safe(_usage, where.get(name)) or (None, None)))
+                    place = where.get(name)
+                    if name == 'database' and place is not None:
+                        place = _database_place(place)
+                    box['value'] = dict(zip(fields, _safe(_usage, place) or (None, None)))
             finally:
                 _sizes_out.discard(name)
                 done.set()
@@ -501,7 +522,7 @@ def read(before=None):
     sizes = _safe(_sizes, where) or {}
     for field in SIZE_FIELDS:
         sample[field] = sizes.get(field)
-    sample['uptime'] = uptime
+    sample['uptime'] = int(uptime) if uptime is not None else None
     ticks = _safe(_ticks_per_second)
     run = uptime - started / ticks if uptime is not None and started is not None and ticks else None
     sample['process_uptime'] = int(run) if run is not None and run >= 0 else None

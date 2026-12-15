@@ -13,6 +13,8 @@ MK Nov 2026
 """
 import inspect
 
+import pytest
+
 import pegaprox.core.v2p as v2p
 
 import test_v2p_tpm_and_folder_copy as farm
@@ -24,10 +26,12 @@ def _no_mirror(monkeypatch, catch_up_ok=True):
     synced = []
     monkeypatch.setattr(v2p, '_drive_mirror_to_local', lambda *a, **k: False)
 
-    def delta(pve_mgr, task, host, user, pw, esxi_flat, vol_path, size, di, pve_checksums=None):
+    def delta(pve_mgr, task, host, user, pw, esxi_flat, vol_path, size, di, pve_checksums=None, key_path=None):
         synced.append((di, esxi_flat, vol_path, size))
+        r.keys.append(key_path)
         r.log.append(('delta_sync', di))
         return catch_up_ok
+    r.keys = []
     monkeypatch.setattr(v2p, '_delta_sync_blocks', delta)
     return r, synced
 
@@ -46,6 +50,44 @@ def test_the_background_copy_is_brought_up_to_date_from_the_source_before_it_is_
         assert vol_path.startswith('/dev/') and size == r.task.disk_progress[f'disk{di}']['total']
     assert _attaches(r) and min(_attaches(r)) > r.log.index(('delta_sync', 0)), \
         'a copy was attached before it was brought up to date'
+
+
+def test_the_catch_up_goes_with_the_key_the_run_has_on_esxi(monkeypatch):
+    # MK Dec 2026 - with sshpass, the replay of a block that differed failed on a node the run
+    # had copied to with its temporary key only
+    r, synced = _no_mirror(monkeypatch)
+    r.go()
+    assert r.task.status == 'completed', r.task.error
+    assert r.keys and set(r.keys) == {'/tmp/v2p-key-fixed'}, r.keys
+
+
+def test_a_vm_that_is_never_seen_stopped_is_not_caught_up_or_switched(monkeypatch):
+    # MK Dec 2026 - the force stop was polled and the catch-up ran on whatever the VM did then
+    r, synced = _no_mirror(monkeypatch)
+    r.pve.hold_running = True
+    r.go()
+    assert r.task.status == 'failed' and 'could not be seen stopped' in r.task.error, r.task.error
+    assert 'may still run from the source disks on ESXi' in r.task.error
+    assert synced == [] and not _attaches(r)
+    assert not any('RESTARTED on local storage' in ln for ln in r.task.log_lines)
+
+
+@pytest.mark.parametrize('refuse', ['--scsi1 ', '--boot order='])
+def test_a_switch_proxmox_refuses_is_not_started_or_called_done(monkeypatch, refuse):
+    # MK Dec 2026 - a refused qm set was logged as attached and the VM restarted without the disk
+    r, synced = _no_mirror(monkeypatch)
+    real = v2p._pve_node_exec
+
+    def node(mgr, n, cmd, *a, **kw):
+        if cmd.startswith(f'qm set {farm.VMID} {refuse}'):
+            r.log.append(('node', n, cmd))
+            return 255, 'unable to parse drive options', ''
+        return real(mgr, n, cmd, *a, **kw)
+    monkeypatch.setattr(v2p, '_pve_node_exec', node)
+    r.go()
+    assert r.task.status == 'failed' and 'was not started on its local disks' in r.task.error, r.task.error
+    assert 'unable to parse drive options' in r.task.error and 'stay in place' in r.task.error
+    assert not any('RESTARTED on local storage' in ln for ln in r.task.log_lines)
 
 
 def test_a_copy_that_cannot_be_brought_up_to_date_is_not_attached(monkeypatch):
@@ -173,3 +215,45 @@ def test_a_guest_on_the_qemu_ssh_backend_gets_its_disks_copied_when_the_mirror_f
     assert r.node.copied_from == {'/dev/local-lvm/vm-120-disk-1': 'app01-flat.vmdk',
                                   '/dev/local-lvm/vm-120-disk-2': 'app01_1-flat.vmdk'}, r.node.copied_from
     assert any('copying the disks from ESXi while the VM keeps running' in ln for ln in r.task.log_lines)
+
+
+def test_a_status_without_a_word_is_no_stop():
+    # the generic restart took an answer without 'status' as stopped
+    src = inspect.getsource(v2p._do_sshfs_boot_migration)
+    assert ".get('status') != 'running'" not in src
+    assert src.count('_live_stop_unconfirmed(task)') == 2
+
+
+def test_the_block_replay_with_a_key_needs_no_sshpass_and_no_password_file(monkeypatch):
+    sent, scripts, secrets = [], {}, []
+
+    def node(mgr, n, cmd, timeout=60, **kw):
+        sent.append(cmd)
+        if 'md5' in cmd or 'checksum' in cmd.lower():
+            return 0, 'a\nb\n', ''
+        if cmd.startswith('bash '):
+            return 0, 'DELTA_DONE errors=0\n', ''
+        return 0, '', ''
+    monkeypatch.setattr(v2p, '_pve_node_exec', node)
+    monkeypatch.setattr(v2p, '_ssh_exec', lambda *a, **k: (0, 'a\nX\n', ''))
+    monkeypatch.setattr(v2p, '_write_node_script', lambda m, n, body, tag, timeout=10: scripts.setdefault(tag, body) and f'/tmp/{tag}')
+    monkeypatch.setattr(v2p, '_node_secret_file', lambda *a, **k: secrets.append(a) or '/run/pw')
+    monkeypatch.setattr(v2p, '_pve_block_checksums_at', lambda *a, **k: ['X'])
+    task = _Task([2 * v2p.DELTA_BLOCK_SIZE])
+    task.id = 't1'
+    assert v2p._delta_sync_blocks(None, task, 'esx1.lab', 'root', 'pw', '/vmfs/volumes/ds1/a/a-flat.vmdk',
+                                  '/dev/pve/vm-1', 2 * v2p.DELTA_BLOCK_SIZE, 0, key_path='/tmp/v2p-key-x') is True
+    body = next(iter(scripts.values()))
+    assert 'sshpass' not in body and "ssh -i /tmp/v2p-key-x -o BatchMode=yes" in body
+    assert secrets == []
+
+
+def test_the_sshfs_restart_reads_its_attaches_back_before_it_starts():
+    # the SSHFS restart fallback: a refused attach or boot order ends the run before the start,
+    # and the post-pivot config of a running guest that lacks a disk is a warning of the run
+    src = inspect.getsource(v2p._do_sshfs_boot_migration)
+    first = src[src.index('refused = []'):src.index('RESTARTED on local storage')]
+    assert 'refused.append(' in first and "task.set_phase('failed'" in first and first.rstrip().endswith('(') is False
+    assert first.index('if refused:') < first.index('_start_or_warn')
+    pivot = src[src.index('# 3) boot order so the next reboot finds the disk'):src.index('if not mirror_success:')]
+    assert '_result_warning(task' in pivot and 'it would not boot from them' in pivot

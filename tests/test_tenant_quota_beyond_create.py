@@ -439,7 +439,11 @@ def test_a_failed_clone_leaves_no_hold_a_landed_one_lets_go(api, seed):
     # the clone shows on the cluster: counted as itself, the hold is gone
     m.get_vm_resources = lambda max_age=0: list(ROWS) + [dict(ROWS[0], vmid=150)]
     q = rbac.check_tenant_quota('acme', add_vms=0)
-    assert q['usage']['vms'] == 3 and 'pending' not in q and rbac._quota_holds == {}
+    assert q['usage']['vms'] == 3 and 'pending' not in q
+    # a check under the tenant's lock (the next create's) ends the hold; a display does not
+    with rbac.quota_tenant_lock('acme'):
+        rbac.check_tenant_quota('acme', add_vms=0)
+    assert rbac._quota_holds == {}
 
 
 def test_a_clone_without_a_vmid_is_held_under_the_one_it_gets(api, seed):

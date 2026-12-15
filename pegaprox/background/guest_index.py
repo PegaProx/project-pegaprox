@@ -337,7 +337,18 @@ def stands_for(entry, row, listed_at=None):
     row = row if isinstance(row, dict) else {}
     return (lists_as(entry, row.get('type'), row.get('vmid'), row.get('name'))
             and not ran_before(entry, row.get('uptime'), listed_at)
-            and not other_state(entry, row.get('status')))
+            and not other_state(entry, row.get('status'))
+            and not other_node(entry, row.get('node')))
+
+
+def other_node(entry, node):
+    """True when the config of the entry was read on another node than the one the
+    resource list shows the guest on. MK Dec 2026 - a move within RESTART_SLACK of the read
+    passes the uptime check, and so does a guest made anew on the id on another node. An
+    entry that does not know its node (a config read elsewhere) says nothing."""
+    seen = (entry or {}).get('node')
+    now = str(node or '').strip()
+    return bool(seen and now and seen != now)
 
 
 def other_state(entry, status):
@@ -353,11 +364,12 @@ def other_state(entry, status):
     return now == 'stopped' if not seen else seen.strip().lower() != now
 
 
-def ingest(cluster_id, vm_type, vmid, cfg, status=None):
+def ingest(cluster_id, vm_type, vmid, cfg, status=None, node=None):
     """Take a guest config that was read anyway. `status` is the state the resource list
     showed for the guest at the read (running, stopped): a guest in another state now is
-    not trusted with this entry (other_state). Never raises: a caller reads configs for
-    something else and must not fail over the index."""
+    not trusted with this entry (other_state). `node` is the node the config was read on
+    (other_node). Never raises: a caller reads configs for something else and must not
+    fail over the index."""
     try:
         if vm_type not in ('qemu', 'lxc') or not isinstance(cfg, dict):
             return
@@ -366,6 +378,8 @@ def ingest(cluster_id, vm_type, vmid, cfg, status=None):
         entry['at'] = entry['read'] = time.monotonic()
         if status:
             entry['status'] = status
+        if isinstance(node, str) and node.strip():
+            entry['node'] = node.strip()
         with _lock:
             _index.setdefault(cluster_id, {})[(vm_type, int(vmid))] = entry
     except Exception as e:
@@ -521,8 +535,12 @@ def _read_config(mgr, cluster_id, key, node, asked=None, status=None):
         resp = mgr._api_get(url, timeout=READ_TIMEOUT)
         answered = True
         if resp is not None and getattr(resp, 'status_code', 0) == 200:
-            ingest(cluster_id, vm_type, vmid, resp.json().get('data') or {}, status)
-            return True
+            # MK Dec 2026 - a 200 without a config (data null) is no read of a guest with
+            # no volumes: it goes as a failed one, and the list the entry had stays
+            data = resp.json().get('data')
+            if isinstance(data, dict):
+                ingest(cluster_id, vm_type, vmid, data, status, node)
+                return True
     except Exception as e:
         logging.debug(f"[guest-index] {cluster_id}/{vm_type}/{vmid}: {e}")
     finally:

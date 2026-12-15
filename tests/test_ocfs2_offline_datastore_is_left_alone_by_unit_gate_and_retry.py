@@ -1,7 +1,9 @@
 """A datastore PegaProx took offline (OFFLINE=fsck or slots in <storeid>.conf, format 2) and the
 node scripts, through a real bash:
 
-  * its mount unit refuses with exit 3 and the reason; one still mounted stays mounted
+  * its mount unit refuses with exit 3 and the reason; one still mounted stays mounted; a
+    start reads the hold again right before its mount and after it, and takes back a mount
+    the hold came in under
   * the gate does not count it as missing, whether its unit is disabled (as PegaProx leaves
     it) or someone enabled it again: its guests were stopped before, HA maintenance for it
     would only keep the node from running the others. Its lines name it as held, so "all
@@ -13,11 +15,13 @@ node scripts, through a real bash:
 MK Dec 2026
 """
 import os
+import subprocess
+import time
 
 import pytest
 
 from _ocfs2_node import DATA
-from _ocfs2_scripts import STOREID, ScriptNode, store_conf_v2
+from _ocfs2_scripts import PKG, STOREID, ScriptNode, store_conf_v2
 
 MP = f'/mnt/pve/{STOREID}'
 CONF = f'etc/pegaprox/ocfs2/{STOREID}.conf'
@@ -121,3 +125,48 @@ def test_a_datastore_of_format_2_without_a_hold_mounts(node):
     node.set_unit(f'pegaprox-ocfs2@{STOREID}.service', 'enabled', 'inactive')
     out = node.run_file('ocfs2-mount', 'start', STOREID, wait=2)
     assert out.returncode == 0 and (MP, 'ocfs2') in node.mounts(), out.stdout
+
+
+def _plain(node):
+    node.f(CONF, store_conf_v2(offline=None, oid=None, since=None, mode=None, node=None, remount=None, reenable=None))
+
+
+def test_a_hold_written_while_the_start_waits_for_the_map_keeps_it_unmounted(node):
+    # MK Dec 2026 - the offline job writes the hold, disables the unit and takes "not mounted"
+    # for done; a start that waited for the map meanwhile mounted all the same
+    _plain(node)
+    link = node.path(f'dev/disk/by-id/dm-uuid-mpath-{DATA}')
+    target = os.readlink(link)
+    os.unlink(link)
+    p = subprocess.Popen([os.path.join(node.real, 'bash'), os.path.join(PKG, 'ocfs2-mount'), 'start', STOREID],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         env=node.env(PEGAPROX_OCFS2_WAIT='10'))
+    time.sleep(1.5)
+    node.f(CONF, store_conf_v2())
+    os.symlink(target, link)
+    out, _err = p.communicate(timeout=60)
+    assert p.returncode == 3 and 'taken offline for fsck meanwhile' in out, out
+    assert node.called('mount') == [] and (MP, 'ocfs2') not in node.mounts()
+
+
+def test_a_mount_the_hold_came_in_under_is_taken_back(node):
+    _plain(node)
+    held = os.path.join(node.base, 'held.conf')
+    with open(held, 'w') as fh:
+        fh.write(store_conf_v2())
+    node.rec('mount', f'''\
+        cp "{held}" "{node.path(CONF)}"
+        for a; do mp=$a; done
+        echo "$mp ocfs2 $("{node.base}/devnum" "$mp")" >> "{node.state}/mounts"
+    ''')
+    out = node.run_file('ocfs2-mount', 'start', STOREID, wait=2)
+    assert out.returncode == 3 and 'unmounting it again' in out.stdout, out.stdout
+    assert node.called('umount') == [f'-- {MP}'] and (MP, 'ocfs2') not in node.mounts()
+    # without a hold it mounts as before
+    _plain(node)
+    node.rec('mount', f'''\
+        for a; do mp=$a; done
+        echo "$mp ocfs2 $("{node.base}/devnum" "$mp")" >> "{node.state}/mounts"
+    ''')
+    out = node.run_file('ocfs2-mount', 'start', STOREID, wait=2)
+    assert out.returncode == 0 and f'mounted {MP}' in out.stdout and (MP, 'ocfs2') in node.mounts()

@@ -133,6 +133,8 @@ def test_a_mirrored_admin_adds_promotes_forces_or_removes_no_member(ha_routes, s
 FAILOVER_ROUTES = (
     ('/api/ha/vip', {'enabled': False}),
     ('/api/ha/mode', {'mode': 'manual'}),
+    # who votes and who may lead on its own
+    (f'/api/ha/members/{OTHER}/vote', {'voter': True, 'may_lead': True}),
 )
 
 

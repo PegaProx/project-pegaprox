@@ -422,3 +422,37 @@ def test_exit_clears_the_persisted_row(db, monkeypatch):
     assert disabled == [N21]
     assert fresh.nodes_in_maintenance == {}
     assert db.get_node_maintenance('cluster1') == []
+
+
+def test_an_exit_that_waited_leaves_a_maintenance_begun_meanwhile_alone(db, monkeypatch):
+    """MK Dec 2026 - the exit asked only whether the node was in maintenance after its OCFS2
+    gate waited: a maintenance another task began meanwhile was ended by it, native HA flag,
+    record and all."""
+    from pegaprox.core.manager import PegaProxManager, MaintenanceTask
+    from pegaprox.core import ocfs2_maint
+    import pegaprox.core.manager as mgrmod
+    monkeypatch.setattr(mgrmod, 'get_db', lambda: db)
+    _enter_maintenance(db, monkeypatch, N21, native_ha_succeeds=True)
+    fresh = _mgr()
+    PegaProxManager._restore_persisted_maintenance(fresh)
+    disabled = []
+    fresh._try_disable_native_ha_maintenance = lambda n: disabled.append(n) or True
+    fresh._unset_ceph_maintenance_flags = lambda n: None
+    later = MaintenanceTask(N21)
+    later.native_ha = True
+
+    def gate(mgr, node, who, mode):
+        # task B takes the node over while task A's exit waits here
+        mgr.nodes_in_maintenance[node] = later
+        return None
+    monkeypatch.setattr(ocfs2_maint, 'exit_gate', gate)
+
+    assert PegaProxManager.exit_maintenance_mode(fresh, N21) is False
+    assert fresh.nodes_in_maintenance[N21] is later and disabled == []
+    assert [n for n, _ts, _ha in db.get_node_maintenance('cluster1')] == [N21]
+
+    # an exit for the maintenance that ended does nothing either; one for the new one ends it
+    monkeypatch.setattr(ocfs2_maint, 'exit_gate', lambda *a, **k: None)
+    assert PegaProxManager.exit_maintenance_mode(fresh, N21, task=object()) is False
+    assert PegaProxManager.exit_maintenance_mode(fresh, N21, task=later) is True
+    assert disabled == [N21] and fresh.nodes_in_maintenance == {}

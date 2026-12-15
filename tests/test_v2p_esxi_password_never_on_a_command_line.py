@@ -148,6 +148,36 @@ def test_a_secret_file_whose_write_failed_is_still_removed_at_the_end(monkeypatc
     assert t._node_secrets == [] and t.esxi_password == ''
 
 
+def test_a_secret_file_whose_removal_failed_stays_known_until_the_end_of_the_run(monkeypatch):
+    sent, refuse = [], {'rm': True}
+
+    def node(mgr, n, cmd, timeout=600, **kw):
+        sent.append(cmd)
+        if cmd.startswith('rm -f ') and refuse['rm']:
+            return 255, '', 'ssh: connect to host pve1 port 22: Connection timed out'
+        return 0, '', ''
+    monkeypatch.setattr(v2p, '_pve_node_exec', node)
+    monkeypatch.setattr(v2p, 'broadcast_sse', lambda *a, **k: None)
+    monkeypatch.setattr(v2p, 'log_audit', lambda *a, **k: None)
+    t = v2p.V2PMigrationTask('t1', 'vw1', 'vm-42', 'pve-cl', 'pve1', 'local-lvm',
+                             config={'esxi_password': PASSWORD})
+    mgr = object()
+    path = v2p._node_secret_file(mgr, t, 'ssh-0', PASSWORD)
+    v2p._drop_node_secret(mgr, t, path)
+    assert [h[2] for h in t._node_secrets] == [path]
+    assert any(path in ln and 'tries again' in ln for ln in t.log_lines)
+    # the end of the run cannot remove it either: the operator gets its name, never what is in it
+    t.set_phase('failed', 'the copy failed')
+    assert sent[-1] == f'rm -f {path}'
+    assert any(f'rm -f {path}' in ln and 'pve1' in ln for ln in t.log_lines), t.log_lines[-3:]
+    assert not any(PASSWORD in ln for ln in t.log_lines)
+    # a node that answers: gone from the list right away
+    refuse['rm'] = False
+    path = v2p._node_secret_file(mgr, t, 'curl-0', 'cfg')
+    v2p._drop_node_secret(mgr, t, path)
+    assert t._node_secrets == []
+
+
 @pytest.mark.parametrize('arrives', ['nothing', 'half'])
 def test_a_secret_file_counts_only_when_all_of_the_secret_arrived(monkeypatch, tmp_path, arrives):
     # the node runs the write in bash, /run is a folder of the test; the channel hands on

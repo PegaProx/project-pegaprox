@@ -219,6 +219,16 @@ def test_the_probe_checks_the_guest_with_one_login_and_the_script_from_a_private
     assert lab.task.warnings == []
 
 
+def test_a_check_folder_left_in_the_guest_is_named_in_a_warning(lab, monkeypatch):
+    tmp = 'C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\pegaprox-1'
+    monkeypatch.setattr(Session, 'remove_dir', lambda self, path: (
+        self._go('remove_dir', path), 'removing a folder: the guest tools do not take guest operations now')[1])
+    assert gp.probe(lab.esxi, lab.pve, lab.task) is True
+    assert ('remove_dir', tmp) in lab.guest.calls
+    assert any(tmp in w and 'still in the source guest' in w and 'guest tools' in w for w in lab.task.warnings), \
+        lab.task.warnings
+
+
 @pytest.mark.parametrize('change,word', [
     ({'probe_code': 10}, 'a token UAC filters'),
     ({'probe_code': 11}, 'no administrator of the guest'),
@@ -357,12 +367,50 @@ def test_a_guest_that_does_not_shut_down_is_powered_off_with_a_warning(lab, monk
     assert lab.esxi.actions == ['stop'] and any('powered off' in w for w in lab.task.warnings)
 
 
+def _status(stage):
+    return json.dumps({'run': 't1', 'stage': stage, 'ok': True, 'steps': []})
+
+
 def test_a_go_that_does_not_reach_the_guest_falls_back_to_the_normal_stop(lab, monkeypatch):
     _prepared(lab)
     lab.guest.put_fails.append('go.flag')
+    # MK Dec 2026 - the guest's own word that it took the abort
+    lab.guest.reads['status.json'] = _status('aborted')
     assert gp.go(lab.esxi, lab.pve, lab.task) == 'skipped'
     assert WORK + '\\abort.flag' in lab.guest.files and lab.task._guest_prep['state'] == 'fallback'
+    assert not gp.ran(lab.task)
     assert v2p._source_off_for_cutover(lab.esxi, lab.pve, lab.task) is False
+
+
+def test_a_go_whose_answer_got_lost_but_reached_the_guest_goes_on_as_a_go(lab, monkeypatch):
+    _prepared(lab)
+    lab.guest.put_fails.append('go.flag')
+    lab.guest.reads['status.json'] = _status('stage2')
+    monkeypatch.setattr(v2p, '_wait_power_state', Waits(lab.esxi, [True]))
+    assert gp.go(lab.esxi, lab.pve, lab.task) == 'off'
+    assert lab.task._guest_prep['state'] == 'shut_down' and gp.ran(lab.task)
+    assert lab.task._guest_password == ''
+
+
+def test_a_go_whose_outcome_is_unknown_keeps_the_way_back_open(lab, monkeypatch):
+    _prepared(lab)
+    lab.guest.put_fails.append('go.flag')
+    # the guest neither took the abort nor started stage 2 as far as anyone can read
+    lab.guest.reads['status.json'] = _status('ready')
+    assert gp.go(lab.esxi, lab.pve, lab.task) == 'skipped'
+    st = lab.task._guest_prep
+    assert st['state'] == 'go_unknown' and st['on'] is False and gp.ran(lab.task)
+    assert any('may or may not have reached the guest' in w and 'installer of its guest tools' in w
+               for w in lab.task.warnings), lab.task.warnings
+    assert not any(gp.KEEPS_RUNNING in w for w in lab.task.warnings)
+    monkeypatch.setattr(v2p, '_wait_power_state', Waits(lab.esxi, [True, True]))
+    monkeypatch.setattr(gp, '_unmount_when_back', lambda *a, **k: None)
+    import threading
+    monkeypatch.setattr(threading, 'Thread', lambda target, args, daemon: types.SimpleNamespace(
+        start=lambda: target(*args)))
+    lab.esxi.power = 'POWERED_OFF'
+    gp.roll_back(lab.esxi, _Pve(running=False), lab.task)
+    assert lab.esxi.actions == ['start', 'mount_tools']
 
 
 def test_the_cutover_helper_says_whether_the_prepared_guest_is_off(lab, monkeypatch):
@@ -410,6 +458,41 @@ def test_a_run_that_failed_after_the_release_brings_the_source_back_with_its_too
     assert lab.task._guest_prep['state'] == 'rolled_back'
     gp.roll_back(lab.esxi, _Pve(running=False), lab.task)
     assert lab.esxi.actions == ['start', 'mount_tools'], 'only once'
+
+
+class _PveDown:
+    """A Proxmox VE whose answers about the target VM cannot be had; listed: what the node's
+    VM list says, None when that cannot be had either"""
+    host, api_port = 'pve1.lab', 8006
+
+    def __init__(self, listed=None):
+        self.listed = listed
+
+    def _api_get(self, url, **kw):
+        if url.endswith('/qemu') and self.listed is not None:
+            return types.SimpleNamespace(status_code=200, json=lambda: {'data': [{'vmid': v} for v in self.listed]})
+        return types.SimpleNamespace(status_code=596, json=lambda: {})
+
+
+def test_a_target_whose_state_cannot_be_read_keeps_the_source_off(lab, monkeypatch):
+    _released(lab, monkeypatch)
+    gp.roll_back(lab.esxi, _PveDown(), lab.task)
+    assert lab.esxi.actions == []
+    assert any('target VM 120' in w and 'stays off on ESXi' in w for w in lab.task.warnings), lab.task.warnings
+    # the node lists the VM, its status still cannot be read: the same
+    lab.task._guest_prep.pop('rolled_back')
+    gp.roll_back(lab.esxi, _PveDown(listed=[100, 120]), lab.task)
+    assert lab.esxi.actions == []
+
+
+def test_a_target_the_node_does_not_list_lets_the_source_come_back(lab, monkeypatch):
+    _released(lab, monkeypatch)
+    monkeypatch.setattr(gp, '_unmount_when_back', lambda *a, **k: None)
+    import threading
+    monkeypatch.setattr(threading, 'Thread', lambda target, args, daemon: types.SimpleNamespace(
+        start=lambda: target(*args)))
+    gp.roll_back(lab.esxi, _PveDown(listed=[100]), lab.task)
+    assert lab.esxi.actions == ['start', 'mount_tools']
 
 
 def test_a_source_that_does_not_come_back_on_is_not_said_to_run(lab, monkeypatch):
@@ -470,6 +553,23 @@ def test_the_installer_is_unmounted_once_the_tools_run_again(lab, monkeypatch):
     lab.esxi.state['tools_running'] = True
     assert gp._unmount_when_back(lab.esxi, lab.task, wait=60, poll=1) is True
     assert lab.esxi.actions == ['unmount_tools']
+
+
+def test_a_refused_unmount_is_tried_again_and_said_when_it_never_went(lab, monkeypatch):
+    lab.esxi.state['tools_running'] = True
+    answers = [{'error': 'not allowed in the current state'}, {'data': 'ok'}]
+    monkeypatch.setattr(lab.esxi, 'unmount_tools_installer',
+                        lambda vm_id: (lab.esxi.actions.append('unmount_tools'), answers.pop(0))[1])
+    assert gp._unmount_when_back(lab.esxi, lab.task, wait=60, poll=15) is True
+    assert lab.esxi.actions == ['unmount_tools', 'unmount_tools']
+    assert any('their installer is unmounted' in line for line in lab.task.log_lines)
+    # refused every time: the watch ends without saying it is done
+    lab.esxi.actions.clear()
+    monkeypatch.setattr(lab.esxi, 'unmount_tools_installer',
+                        lambda vm_id: (lab.esxi.actions.append('unmount_tools'), {'error': 'busy'})[1])
+    assert gp._unmount_when_back(lab.esxi, lab.task, wait=60, poll=15) is False
+    assert len(lab.esxi.actions) > 1
+    assert any('could not be unmounted (busy)' in line and 'unmount it in ESXi' in line for line in lab.task.log_lines)
 
 
 def test_the_source_stays_off_when_the_target_may_run(lab, monkeypatch):

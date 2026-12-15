@@ -277,3 +277,56 @@ def test_every_value_the_script_reads_is_one_the_data_holds():
     missing = {r for r in read if r not in written and r not in ('KM_NICn', 'KM_NICn_n')}
     assert not missing, missing
     assert {'KM_NICn_MAC', 'KM_NICn_SRCMAC'} <= written
+
+
+# --------------------------------------------------------------------------- what a step reports
+
+def test_an_old_device_counts_as_removed_only_when_pnputil_removed_it():
+    # MK Dec 2026 - a failed pnputil said removed, and an older build's skip read as removed later
+    dev = _section('devices', 'tools')
+    assert 'set /p DEVS=<"%W%\\devices.done"' in dev and 'set "DEVS=removed"\n    goto :tools' not in dev
+    skip = dev[dev.index('if not "%KM_REMOVE_DEVICES%"=="1" ('):dev.index('if not defined KM_OLDDEVS')]
+    assert 'set "DEVS=skipped"' in skip and '(echo skipped)>"%W%\\devices.done"' in skip
+    loop = dev[dev.index('for /l %%n in (1,1,%KM_OLDDEVS%) do ('):]
+    assert 'if not exist "%W%\\olddev%%n.done"' in loop
+    assert loop.index('set "RC=!errorlevel!"') < loop.index('call :okcode 0 3010') < \
+        loop.index('(echo done)>"%W%\\olddev%%n.done"')
+    assert 'set "DEVS=partial"' in loop
+    assert 'if "!DEVS!"=="removed" (echo removed>"%W%\\devices.done")' in dev
+    assert 'if "!DEVS!"=="partial" if !BOOTS! geq 3 (echo partial>"%W%\\devices.done")' in dev
+
+
+def test_a_driver_or_agent_package_that_failed_keeps_the_first_boot_for_the_next_boot():
+    kvm = _section('kvm', 'source')
+    drv = kvm[kvm.index('set "MSIARGS=/i "%W%\\%KM_DRIVER_MSI%"'):kvm.index('\n:agent\n')]
+    assert drv.index('set "DRV=failed"') < drv.index('set "DRV=installed"')
+    agent = kvm[kvm.index('set "MSIARGS=/i "%W%\\%KM_AGENT_MSI%"'):kvm.index('\n:agent_start\n')]
+    assert agent.index('sc query QEMU-GA') < agent.index('set "AGT=failed"') < agent.index('set "AGT=installed"')
+    fin = _section('finish', 'source')
+    assert 'if "!DRV!"=="failed" set "STATE=partial"' in fin and 'if "!AGT!"=="failed" set "STATE=partial"' in fin
+    # the packages and the service stay while the state is partial
+    assert fin.index('if "!STATE!"=="partial" (\n    set "MSG=') < fin.index('del /q "%W%\\%KM_DRIVER_MSI%"')
+    assert '"drivers":"!DRV!","agent":"!AGT!"' in _section('report', 'msiexec')
+
+
+def test_back_on_esxi_the_recovery_stays_pending_until_the_guest_tools_are_back():
+    src = _section('source', 'tools_back')
+    net = src.index('call :network')
+    check = src.index('sc query VMTools >nul 2>&1', net)
+    assert check < src.index('set "TOOLS=missing"') < src.index('call :report esxi')
+    assert src.index('if !BOOTS! geq 5 set "STATE=failed"') < src.index('call :report esxi')
+    assert src.index('if "!STATE!"=="partial" (\n    set "MSG=') < src.index('del /q "%W%\\released.flag"')
+
+
+def test_a_nic_is_applied_only_when_each_of_its_settings_went_on():
+    apply = _section('apply', 'report')
+    assert 'set "NICERR="' in apply
+    for what in ('address !KM_NIC%N%_IP%%k!', 'gateway !KM_NIC%N%_GW%%k!', 'dns %%d'):
+        assert f'if errorlevel 1 set "NICERR=!NICERR! {what}"' in apply, what
+    # the DNS fallback without validate=no is what counts, the first try may fail on old Windows
+    dns = apply[apply.index('for %%d in (!KM_NIC%N%_DNS!) do ('):]
+    first = dns.index('register=primary validate=no')
+    assert first < dns.index('register=primary >>') < dns.index('if errorlevel 1 set "NICERR=!NICERR! dns %%d"')
+    assert 'if errorlevel 1 set "REGERR=1"' in apply and 'if defined REGERR set "NICERR=!NICERR! old interface"' in apply
+    bad = apply[apply.index('if defined NICERR ('):apply.index('"applied":true')]
+    assert 'set "NET_OK=0"' in bad and '"applied":false' in bad and 'goto :eof' in bad

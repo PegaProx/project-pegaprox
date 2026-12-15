@@ -823,6 +823,35 @@ def test_every_failure_drops_the_clone_holds_and_the_vmid(api, estate, monkeypat
     assert portal._vm_creates_running == {}
 
 
+@pytest.mark.parametrize('settled', ['finished', 'removed'])
+@pytest.mark.parametrize('fail', ['clone_call', 'clone_task'])
+def test_a_clone_in_doubt_stays_counted_until_the_cluster_settles_it(api, estate, monkeypatch, quota, fail, settled):
+    """A clone whose call or wait failed may still run, and PVE may still finish it. Its size
+    stays counted, tied to its VMID: while the cluster lists the VMID below the size asked for,
+    what is missing counts; a cluster that shows it at its full size, or lists no such VMID
+    (PVE refused the clone or removed a failed one), ends the hold."""
+    m = estate['cluster_a']
+    if fail == 'clone_call':
+        m.clone_vm.return_value = {'success': False, 'error': 'Read timed out'}
+    else:
+        m._wait_for_task.return_value = False
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', dict(VM_FORM, cores=2, memory=2048)):
+        res = portal._create_vm()
+
+    assert isinstance(res, tuple) and res[1] == 500, res
+    size = {'vms': 0.0, 'cores': 2.0, 'memory_gb': 2.0, 'disk_gb': 8.0}
+    assert [(h['adds'], h['vmids'], h['grow']) for h in _holds()] == [(size, {105}, True)]
+    assert target_vmid.claimed('cluster_a') == set()
+    # still cloning: PVE lists the VMID, with nothing of its size yet
+    cloning = {'cluster_a': {105: {'cores': 0.0, 'memory_gb': 0.0, 'disk_gb': 0.0}}}
+    assert rbac._pending_usage('t_cust', cloning) == {'vms': 0, 'cores': 2.0, 'memory_gb': 2.0, 'disk_gb': 8.0}
+    rows = {105: {'cores': 2.0, 'memory_gb': 2.0, 'disk_gb': 8.0}} if settled == 'finished' else {}
+    assert rbac._pending_usage('t_cust', {'cluster_a': rows}) == {'vms': 0, 'cores': 0.0, 'memory_gb': 0.0,
+                                                                  'disk_gb': 0.0}
+    assert _holds() == []
+
+
 def test_a_refused_quota_takes_no_hold_and_no_vmid(api, estate, monkeypatch):
     monkeypatch.setattr(rbac, 'check_tenant_quota', lambda tenant_id, counted=None, **kw: (
         _count_all(tenant_id, counted),
@@ -1454,14 +1483,17 @@ def test_the_clones_own_config_decides_what_is_taken_out(api, estate, monkeypatc
     assert m.update_vm_config.call_args.args[3].get('delete') == delete
 
 
-@pytest.mark.parametrize('clone', ['user_data', 'unreadable'])
+@pytest.mark.parametrize('clone', ['user_data', 'no_cloudinit_drive', 'unreadable'])
 def test_a_clone_that_cannot_take_the_login_is_removed(api, estate, monkeypatch, audits, clone):
     """A Cloud-Init user data file the template got after its check would replace the customer's
-    login; a clone whose config cannot be read cannot be checked for one."""
+    login, and without the Cloud-Init drive the template lost after its check the login is never
+    applied; a clone whose config cannot be read cannot be checked for either."""
     m = estate['cluster_a']
     copied = {k: v for k, v in TEMPLATE_RAW.items() if k != 'template'}
     if clone == 'user_data':
         _template_config(m, clone=dict(copied, cicustom='user=local:snippets/user.yaml'))
+    elif clone == 'no_cloudinit_drive':
+        _template_config(m, clone={k: v for k, v in copied.items() if k != 'ide2'})
     else:
         m._api_get.side_effect = lambda url, **kw: (
             _nextid(url) if '/cluster/nextid' in url

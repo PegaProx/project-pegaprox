@@ -12,7 +12,8 @@
     and a removal puts it back; a file nobody can tell PegaProx wrote is not removed, and
     a release leaves it in place without failing
   * the list of what PegaProx wrote is never lost to a copy that could not be written, and
-    a restore that stops halfway keeps the original for the next run
+    a restore that stops halfway keeps the original for the next run; a file goes on the
+    list before it goes in, and an original is kept only as a whole copy
   * the fstab entry of a datastore goes in with its marker and out again, the copy of
     /etc/fstab taken with it goes once the file matches it again, and an entry for the same
     mountpoint someone else wrote stops the edit
@@ -239,6 +240,44 @@ def test_the_list_of_what_pegaprox_wrote_survives_a_copy_that_cannot_be_written(
     assert not res['ok'] and 'could not be updated' in res['error'], out.stdout
     assert box.read('var/lib/pegaprox-ocfs2/ocfs2-installed') == listed
     assert not [p for p in os.listdir(box.p('var/lib/pegaprox-ocfs2')) if p.startswith('.')]
+
+
+def test_a_file_whose_listing_failed_is_listed_by_the_next_run_and_goes_at_the_removal(box):
+    # MK Dec 2026 - a file put in place before the list took it read as unchanged to the next
+    # run, which never listed it, and the removal left it behind as no file of PegaProx's
+    box.install({F.DOMAIN_CONF: F.HEADER + '\n'})
+    _grep_that_cannot_write_the_list(box)
+    out, res = box.install({F.O2CB_DEFAULTS: 'O2CB_ENABLED=true\n'})
+    assert not res['ok'] and 'could not be updated' in res['error'], out.stdout
+    os.unlink(os.path.join(box.node.bin, 'grep'))
+    out, res = box.install({F.O2CB_DEFAULTS: 'O2CB_ENABLED=true\n'})
+    assert res['ok'], out.stdout
+    assert F.O2CB_DEFAULTS in box.read('var/lib/pegaprox-ocfs2/ocfs2-installed').split()
+    out, res = box.install(removals=[F.O2CB_DEFAULTS])
+    assert res['ok'] and res['entries'][0]['result'] == 'removed', out.stdout
+    assert not os.path.exists(box.p(F.O2CB_DEFAULTS))
+
+
+def test_an_original_whose_copy_broke_off_is_not_kept_and_the_next_run_keeps_it_whole(box):
+    # MK Dec 2026 - a copy cut short (a full disk) that stayed as .pegaprox-orig kept the next
+    # run from taking a whole one, and the removal put the short one back
+    box.f(F.O2CB_DEFAULTS, 'O2CB_ENABLED=false\nO2CB_STACK=o2cb\n')
+    stub(box.node.bin, 'cp', '''\
+        for a; do src=$dst; dst=$a; done
+        head -c 5 "$src" > "$dst"
+        exit 1
+    ''')
+    out, res = box.install({F.O2CB_DEFAULTS: 'O2CB_ENABLED=true\n'})
+    assert not res['ok'] and 'could not be kept' in res['error'], out.stdout
+    assert not os.path.exists(box.p(F.O2CB_DEFAULTS + '.pegaprox-orig'))
+    assert not [n for n in os.listdir(box.p('etc/default')) if n.startswith('.')]
+    assert box.read(F.O2CB_DEFAULTS) == 'O2CB_ENABLED=false\nO2CB_STACK=o2cb\n'
+    os.unlink(os.path.join(box.node.bin, 'cp'))
+    out, res = box.install({F.O2CB_DEFAULTS: 'O2CB_ENABLED=true\n'})
+    assert res['ok'] and res['entries'][0]['original_kept'], out.stdout
+    out, res = box.install(removals=[F.O2CB_DEFAULTS])
+    assert res['ok'] and res['entries'][0]['result'] == 'restored'
+    assert box.read(F.O2CB_DEFAULTS) == 'O2CB_ENABLED=false\nO2CB_STACK=o2cb\n'
 
 
 def test_a_state_directory_another_user_can_change_stops_the_run_before_it_changes_anything(box, tmp_path):

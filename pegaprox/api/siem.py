@@ -537,6 +537,17 @@ _SLOW_FAIL_S = 1.0
 _HOLD_FIRST_S = 5.0
 _HOLD_MAX_S = 300.0
 _held = {}      # target id -> {'until': monotonic, 'wait': seconds, 'skipped': events}
+# MK Dec 2026 - a test that got through, or a new endpoint or login, ends the hold: the events
+# of the next five minutes were dropped for a target that had just answered. A send that was
+# on its way with the old settings and fails after that does not set the hold again
+_hold_epoch = {}    # target id -> how often its hold was ended that way
+_held_lock = threading.Lock()
+
+
+def _release_hold(tid):
+    with _held_lock:
+        _held.pop(tid, None)
+        _hold_epoch[tid] = _hold_epoch.get(tid, 0) + 1
 
 
 def _deliver_or_hold(target, event):
@@ -544,6 +555,7 @@ def _deliver_or_hold(target, event):
     False when the send failed, None when it was not tried."""
     tid = target['id']
     held = _held.get(tid)
+    epoch = _hold_epoch.get(tid, 0)
     start = time.monotonic()
     if held is not None and start < held['until']:
         held['skipped'] += 1
@@ -562,7 +574,10 @@ def _deliver_or_hold(target, event):
         return True
     if time.monotonic() - start >= _SLOW_FAIL_S:
         wait = min(_HOLD_MAX_S, held['wait'] * 2) if held else _HOLD_FIRST_S
-        _held[tid] = {'until': time.monotonic() + wait, 'wait': wait, 'skipped': skipped}
+        with _held_lock:
+            if _hold_epoch.get(tid, 0) != epoch:
+                return False
+            _held[tid] = {'until': time.monotonic() + wait, 'wait': wait, 'skipped': skipped}
         logging.warning(f"[siem] target {target.get('name') or tid} did not answer, "
                         f"not tried for {wait:.0f} s")
     elif held is not None:
@@ -711,6 +726,8 @@ def update_target(tid):
         get_db().conn.commit()
         if c.rowcount == 0:
             return jsonify({'error': 'not found'}), 404
+        if any(k in body for k in ('endpoint', 'type', 'settings', 'enabled')):
+            _release_hold(tid)
         c.execute('SELECT * FROM siem_targets WHERE id = ?', (tid,))
         row = c.fetchone()
         return jsonify({'target': _row_to_target(row) if row else None})
@@ -754,6 +771,8 @@ def test_target(tid):
             'details': f'Test event from PegaProx for target {target["name"]}',
         }
         ok = _deliver_one(target, evt)
+        if ok:
+            _release_hold(tid)
         c.execute('SELECT * FROM siem_targets WHERE id = ?', (tid,))
         return jsonify({'ok': ok, 'target': _row_to_target(c.fetchone())})
     except Exception as e:

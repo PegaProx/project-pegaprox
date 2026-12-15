@@ -3076,8 +3076,12 @@ def take_end():
         while noted:
             iid, end = noted.popitem()
             if valid_end(end, iid):
+                if _take_end(iid, end) is False:
+                    # MK Dec 2026 - not taken (the clusters could not be read): the record
+                    # stays for the next try, and this instance is still a member
+                    noted[iid] = end
+                    return False
                 noted.clear()
-                _take_end(iid, end)
                 return True
             logging.warning(f'[FED] {iid} answered with an end record that does not hold '
                             'here - ignored')

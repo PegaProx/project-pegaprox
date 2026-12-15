@@ -23,8 +23,9 @@ VENDOR = ''.join(map(chr, (86, 77, 119, 97, 114, 101)))
 LANGS = ('de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru')
 BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user'
 # create_modals.js as the create fixes before the wizard left it, and since 1.6 without the classic
-# Corporate card of My Profile, which lives in the same file (the wizard is as it was)
-CLASSIC_SHA256 = 'e3f94422b6720dc697ca3a93fb37b9897fdc034090ef67e3f0273bc35837bc54'
+# Corporate card of My Profile, which lives in the same file (the wizard is as it was), and with the
+# storage list of a node left meanwhile dropped (MK Dec 2026)
+CLASSIC_SHA256 = '523793b7d8356659f6ff50d95b7f5071da80e2c80afa6df7f74863c8a7ad256c'
 
 
 def _read(*parts):

@@ -2295,6 +2295,9 @@ def legacy_console_ports_on():
         '0', 'false', 'no', 'off')
 
 
+_CONSOLES_ONLY_BODY = b'Not Found - this port only answers consoles\n'
+
+
 class _ConsolePathsOnly:
     """The WSGI app of a legacy console port: a websocket upgrade (a GET) of a console path
     goes to the app, anything else gets a 404 - a plain GET there would spend its console
@@ -2311,7 +2314,7 @@ class _ConsolePathsOnly:
         if (environ.get('REQUEST_METHOD') != 'GET'
                 or 'websocket' not in str(environ.get('HTTP_UPGRADE', '')).lower()
                 or not _CONSOLE_PATHS.fullmatch(environ.get('PATH_INFO') or '')):
-            body = b'Not Found - this port only answers consoles\n'
+            body = _CONSOLES_ONLY_BODY
             start_response('404 Not Found', [('Content-Type', 'text/plain'),
                                              ('Content-Length', str(len(body)))])
             return [body]
@@ -2589,6 +2592,26 @@ def _answer_plain_http(client, addr, https_port, domain='', same_port=False):
 
 # clients the extra redirect port serves at once; the next one waits in the backlog
 _REDIRECT_CLIENTS = 64
+
+
+def _refuse_plain_http(client):
+    """MK Dec 2026 - the plain-HTTP branch of a legacy console port with TLS: the 404 of
+    _ConsolePathsOnly, read and answered like the redirect of the main port. It sent that
+    redirect (and an ACME token) before, on a port that answers consoles only."""
+    try:
+        if _read_request_head(client) is None:
+            return
+        client.settimeout(5.0)
+        client.sendall(b'HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n'
+                       b'Content-Length: %d\r\nConnection: close\r\n\r\n' % len(_CONSOLES_ONLY_BODY)
+                       + _CONSOLES_ONLY_BODY)
+    except Exception:
+        pass
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
 
 
 def _start_http_redirect(bind_host, http_redirect_port, https_port, domain):
@@ -3315,8 +3338,9 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
     class DualProtocolWSGIServer(QuietWSGIServer):
         """WSGI Server that detects HTTP vs HTTPS and redirects HTTP to HTTPS"""
 
-        def __init__(self, *args, redirect_domain=None, **kwargs):
+        def __init__(self, *args, redirect_domain=None, consoles_only=False, **kwargs):
             self._redirect_domain = redirect_domain
+            self._consoles_only = consoles_only
             super().__init__(*args, **kwargs)
 
         def wrap_socket_and_handle(self, client_socket, address):
@@ -3371,6 +3395,9 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
 
         def _handle_http_redirect(self, client_socket, address):
             """Send HTTP 301 redirect to HTTPS version, under one deadline for the head"""
+            if self._consoles_only:
+                _refuse_plain_http(client_socket)
+                return
             _answer_plain_http(client_socket, address, self.server_port, self._redirect_domain,
                                same_port=True)
 
@@ -3438,7 +3465,7 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
                 if ssl_context:
                     extra_server = DualProtocolWSGIServer(
                         _create_listener(bind_host, extra), _ConsolePathsOnly(app, extra),
-                        ssl_context=ssl_ctx, redirect_domain=domain, **extra_kwargs)
+                        ssl_context=ssl_ctx, redirect_domain=domain, consoles_only=True, **extra_kwargs)
                 else:
                     extra_server = QuietWSGIServer(_create_listener(bind_host, extra),
                                                    _ConsolePathsOnly(app, extra), **extra_kwargs)

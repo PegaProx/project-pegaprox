@@ -94,9 +94,11 @@ def test_the_resume_body_wants_the_node_typed_for_a_small_domain(cr):
     runs = [[dict(_paused(c), paused_details={'node': 'node2', 'code': c}), typed] for c, typed in cases]
     expr = json.dumps(runs) + '.map(([r, typed]) => crUpdOcfs2Accept(crUpdOcfs2Hold(r), typed))'
     out = _pure(cr, expr)
-    assert out[0] == out[1] == {'accept_ocfs2_risk': True}
+    # MK Dec 2026 - with the node and code of the hold the dialog showed, for the server to hold it
+    # against the pause of the moment
+    assert out[0] == out[1] == {'accept_ocfs2_risk': True, 'hold': {'node': 'node2', 'code': 'ocfs2_busy'}}
     assert out[2:6] == [None, None, None, None]
-    assert out[6] == out[7] == {'accept_ocfs2_risk': True, 'typed': ['node2']}
+    assert out[6] == out[7] == {'accept_ocfs2_risk': True, 'typed': ['node2'], 'hold': {'node': 'node2', 'code': 'ocfs2_domain_small'}}
     assert out[8] is None
     assert _pure(cr, 'crUpdOcfs2Accept(null, "node2")') is None
 
@@ -162,7 +164,7 @@ def test_runtime_a_busy_datastore_is_accepted_after_its_question(open_app):
     page.locator('[data-cr-upd-act="ocfs2-accept"]').click()
     page.locator('[data-cr-upd-confirm="ocfs2"]').click()
     _poll(app, lambda: _upd(app, 'POST', '/rolling/resume'))
-    assert _upd(app, 'POST', '/rolling/resume')[0][2] == {'accept_ocfs2_risk': True}
+    assert _upd(app, 'POST', '/rolling/resume')[0][2] == {'accept_ocfs2_risk': True, 'hold': {'node': 'node2', 'code': 'ocfs2_busy'}}
     assert app.errors == []
 
 
@@ -181,7 +183,8 @@ def test_runtime_a_small_domain_goes_on_only_with_the_node_typed(open_app):
     assert not confirm.is_disabled()
     confirm.click()
     _poll(app, lambda: _upd(app, 'POST', '/rolling/resume'))
-    assert _upd(app, 'POST', '/rolling/resume')[0][2] == {'accept_ocfs2_risk': True, 'typed': ['node2']}
+    assert _upd(app, 'POST', '/rolling/resume')[0][2] == {'accept_ocfs2_risk': True, 'typed': ['node2'],
+                                                          'hold': {'node': 'node2', 'code': 'ocfs2_domain_small'}}
     assert app.errors == []
 
 

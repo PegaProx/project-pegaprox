@@ -122,6 +122,9 @@ def pinned_key(host, port=443, verify=False, timeout=15):
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         server_name = None
+    # MK Dec 2026 - said out loud, not left to the Python and OpenSSL defaults: the curl on the
+    # node that gets this pin talks TLS 1.2 or later to ESXi as well
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     with socket.create_connection((addr, int(port or 443)), timeout=timeout) as sock:
         with ctx.wrap_socket(sock, server_hostname=server_name) as tls:
             der = tls.getpeercert(binary_form=True)
@@ -325,11 +328,19 @@ class GuestSession:
             time.sleep(poll)
 
     def remove_dir(self, path):
+        """'' once the folder is gone (or was never there), else why it is still there. Never
+        raises: the callers clean up on their way out.
+
+        MK Dec 2026 - every failure was swallowed, and a check whose guest tools stopped
+        answering read as cleaned up with its folder and script still in the guest."""
         try:
             self._call('removing a folder', lambda vm, ops, a: ops.fileManager.DeleteDirectoryInGuest(
                 vm=vm, auth=a, directoryPath=path, recursive=True))
-        except Exception:
-            pass
+        except GuestOpsError as e:
+            return '' if e.kind == 'notfound' else (e.msg or e.kind)
+        except Exception as e:
+            return _fault_text(e)
+        return ''
 
     def close(self):
         self._auth_obj = None

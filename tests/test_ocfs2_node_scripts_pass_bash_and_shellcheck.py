@@ -154,8 +154,9 @@ def test_the_datastore_unit_gives_its_script_the_time_of_every_wait():
     start = text[text.index('do_start() {'):text.index('do_stop() {')]
     wait = int(re.search(r'^WAIT=([0-9]+)$', text, re.M).group(1))
     bounded = [int(n) for n in re.findall(r'_bounded ([0-9]+) ', start)]
-    assert wait == 120 and sorted(bounded) == [20, 120]
-    # the map, the superblock and the mount one after the other, and a little for the rest
+    assert wait == 120 and sorted(bounded) == [15, 20, 120]
+    # the map, the superblock, the mount and taking it back one after the other, and a little
+    # for the rest
     assert _seconds('pegaprox-ocfs2@.service', 'TimeoutStartSec') >= wait + sum(bounded) + 15
 
 
@@ -172,8 +173,12 @@ def test_the_san_unit_gives_its_script_the_time_of_every_wait():
                                                   'SLOT_READ', 'SLOT_GAP')
     bounded = [int(n) for n in re.findall(r'_bounded ([0-9]+) ', text)]
     # the session list, the logins (the last one may start just before the budget ends), the
-    # region LUNs, the superblocks
-    assert sorted(bounded) == [15, 30, 60]
+    # region LUNs; the superblocks, read once more after the late logins, share SB_BUDGET and
+    # get 5 s at the least for the second read
+    assert sorted(bounded) == [15, 30]
+    (sb,) = _consts('ocfs2-san', 'SB_BUDGET')
+    assert sb == 60 and '_bounded_file "$SB_LEFT" mounted.ocfs2 -d' in text
+    assert '[ "$SB_LEFT" -ge 5 ] || SB_LEFT=5' in text
     # a rescan inside the region wait takes from it what it is given, half its interval at the
     # most, and starts only while a whole interval is left: it never draws the wait out
     every, budget_r = _consts('ocfs2-san', 'RESCAN_EVERY', 'RESCAN_BUDGET')
@@ -186,7 +191,7 @@ def test_the_san_unit_gives_its_script_the_time_of_every_wait():
     # those portals take what the region wait left over, 5 s at the least
     assert 'spare=$((deadline - SECONDS))' in text and '[ "$spare" -ge 5 ] || spare=5' in text
     assert 'portal_logins $((SECONDS + spare)) "$PORTAL_TRIES"' in text
-    assert _seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec') >= 15 + budget + 30 + wait + 60 + slots + 5
+    assert _seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec') >= 15 + budget + 30 + wait + sb + 5 + slots + 5
     # the wait for the longest dead time PegaProx sets and its margin, o2cb.init with its
     # regions, then the live check
     margin, high = _consts('ocfs2-san', 'DEAD_MARGIN', 'THRESHOLD_MAX')

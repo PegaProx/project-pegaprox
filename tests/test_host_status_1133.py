@@ -503,6 +503,34 @@ def test_the_places_are_the_configuration_the_database_and_the_logs(api):
                               'database': os.path.dirname(get_db().db_path)}
 
 
+def test_the_free_space_of_the_database_is_of_the_volume_a_link_leads_to(host, monkeypatch, tmp_path):
+    """The database file is a link onto another volume: the free space of its place is the
+    one of that volume, where SQLite writes, as its size and its log are taken there. The
+    link is followed on the helper of the read, not on the thread of the loop."""
+    mod = _mod()
+    real_paths = mod.paths
+    host.mod                                             # the kernel of the test is in place
+    named, target = tmp_path / 'etc-pegaprox', tmp_path / 'big-volume'
+    named.mkdir()
+    target.mkdir()
+    (target / 'pegaprox.db').write_bytes(b'x')
+    (named / 'pegaprox.db').symlink_to(target / 'pegaprox.db')
+    monkeypatch.setattr('pegaprox.core.db.get_db', lambda: types.SimpleNamespace(db_path=str(named / 'pegaprox.db')))
+    monkeypatch.setattr(mod, 'paths', real_paths)
+    asked = []
+    loop = _ident()
+
+    def usage(path):
+        asked.append((path, _ident()))
+        return (9000, 10) if path == str(target) else (9000, 8000)
+    monkeypatch.setattr(mod, '_usage', usage)
+    sample, _ = mod.read()
+    assert (sample['disk_total_database'], sample['disk_free_database']) == (9000, 10), asked
+    assert [ident for path, ident in asked if path == str(target)] != [loop]
+    # a place that is no directory of the database is not taken for one
+    assert mod._database_place('/somewhere/else') == '/somewhere/else'
+
+
 def test_where_the_database_cannot_be_named_its_place_and_its_size_are_none(monkeypatch):
     def broken():
         raise RuntimeError('the database is away')
@@ -531,6 +559,19 @@ def test_uptime_and_process_uptime_come_from_the_kernel(host):
     del host.kernel.files[host.mod.PROC_UPTIME]
     sample, _ = host.mod.read()
     assert sample['uptime'] is None
+
+
+def test_the_process_uptime_is_worked_out_before_the_seconds_are_cut(host):
+    """A host up for 100.90 seconds and a process started at 30.50 seconds after the boot: the
+    process runs for 70 whole seconds, not 69, and the host for 100."""
+    host.kernel.files[host.mod.PROC_UPTIME] = '100.90 0\n'
+    host.kernel.files[host.mod.PROC_SELF_STAT] = SELF_STAT.replace(' 250 ', ' 3050 ')
+    sample, _ = host.mod.read()
+    assert (sample['uptime'], sample['process_uptime']) == (100, 70), sample
+    for junk in ('inf 0\n', 'nan 0\n', 'x\n', ''):
+        host.kernel.files[host.mod.PROC_UPTIME] = junk
+        sample, _ = host.mod.read()
+        assert sample['uptime'] is None and sample['process_uptime'] is None, junk
 
 
 def test_the_process_says_its_memory_and_its_threads(host):

@@ -569,6 +569,9 @@ def exit_gate(mgr, node, who='system', mode='async', ip=None):
         except Exception as e:
             log.error(f"[OCFS2] rejoin of {node} did not start: {type(e).__name__}: {e}", exc_info=True)
             return f'The OCFS2 rejoin of {node} did not start ({type(e).__name__})'
+    # an async exit leaves the exit to the job, the one it started or the one a sync exit did,
+    # for the maintenance in place now (MK Dec 2026): one that began meanwhile is not its to end
+    _note_rejoin(cid, node, job, then_exit=mode == 'async', task=_maintenance_of(mgr, node))
     if mode == 'async':
         return f"rejoin job {job}"
     row = _wait_job(cid, job, REJOIN_DEADLINE) or {}
@@ -606,11 +609,66 @@ def exit_kwargs(mgr, mode):
     return {'ocfs2': mode} if takes else {}
 
 
+# MK Dec 2026 - {(cluster, node): job id} of the rejoin an exit started, kept apart from the text
+# the manager shows for the exit (a sync exit that timed out names the job only in words), and
+# {job id: the MaintenanceTask} of the jobs an async exit asked to take the node out of
+# maintenance once they are through: that maintenance, not one that began while the job ran
+_rejoins = {}
+_exit_after = {}
+_rejoins_lock = threading.Lock()
+
+
+def _maintenance_of(mgr, node):
+    """The MaintenanceTask of `node` in place on `mgr` now, None for none."""
+    held = getattr(mgr, 'nodes_in_maintenance', None)
+    return held.get(node) if isinstance(held, dict) else None
+
+
+def _note_rejoin(cid, node, job, then_exit=False, task=None):
+    with _rejoins_lock:
+        _rejoins[(cid, node)] = job
+        if then_exit:
+            # a second exit of the same maintenance keeps the task the first one named
+            _exit_after[job] = _exit_after.get(job) or task
+
+
+def _exits_after(job):
+    """Whether an async exit asked the rejoin `job` to take its node out of maintenance."""
+    with _rejoins_lock:
+        return job in _exit_after
+
+
+def _exit_task(job):
+    """The MaintenanceTask the async exit that asked `job` to take its node out was for."""
+    with _rejoins_lock:
+        return _exit_after.get(job)
+
+
 def rejoin_job_of(mgr, node):
-    """The id of the rejoin job an async exit of `node` started, None for none."""
+    """The id of the rejoin job an exit of `node` started, None for none: the one its held exit
+    names, else one an exit started that still runs."""
     held = (getattr(mgr, '_maint_exit_held', None) or {}).get(node)
     m = _JOB_RX.match(held) if isinstance(held, str) else None
-    return m.group(1) if m else None
+    if m:
+        return m.group(1)
+    cid = _cid(mgr)
+    with _rejoins_lock:
+        job = _rejoins.get((cid, node))
+    if job is None:
+        return None
+    try:
+        row = ocfs2_state.get_job(job, cid)
+    except Exception as e:
+        log.warning(f"[OCFS2] job {job} of {cid} unreadable: {e}")
+        return None
+    if row is not None and row.get('state') == 'running':
+        return job
+    # over: the exit that comes next starts a rejoin of its own
+    with _rejoins_lock:
+        if _rejoins.get((cid, node)) == job:
+            _rejoins.pop((cid, node), None)
+            _exit_after.pop(job, None)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -790,7 +848,9 @@ def _rolling_look(mgr, node, phase, accepted, include_reboot, try_leave=True):
     try:
         d = domain_of(cid, node)
     except Exception as e:
-        return _verdict('ocfs2_unreadable', node, f'The OCFS2 domains of this cluster could not be read ({e}).')
+        log.warning(f"[OCFS2] domains of {cid} unreadable for the rolling update: {type(e).__name__}: {e}")
+        return _verdict('ocfs2_unreadable', node, f'The OCFS2 domains of this cluster could not be read '
+                                                  f'({type(e).__name__}).')
     if d is None:
         return {'ok': True, 'skipped': True}
     stuck = _held_exits(mgr, d, node)
@@ -801,15 +861,26 @@ def _rolling_look(mgr, node, phase, accepted, include_reboot, try_leave=True):
     v = _domain_verdict(mgr, d, node, states, probes, accepted)
     if v:
         return v
-    if phase == 'updating' and include_reboot and try_leave and ocfs2_state.datastores_enabled():
+    if phase == 'updating' and include_reboot and ocfs2_state.datastores_enabled():
         task = (getattr(mgr, 'nodes_in_maintenance', None) or {}).get(node)
         state = ((getattr(task, 'ocfs2', None) or {}).get('state')) if task is not None else None
         if state != 'left' and states.get(node) != 'left':
-            got = leave(mgr, node)
-            if task is not None and got is not None:
-                task.ocfs2 = got
-            if got and got['state'] == 'busy' and 'ocfs2_busy' not in accepted:
-                return _busy(node, {'its datastores': got.get('users') or []})
+            if try_leave:
+                got = leave(mgr, node)
+                if task is not None and got is not None:
+                    task.ocfs2 = got
+                if got and got['state'] == 'busy' and 'ocfs2_busy' not in accepted:
+                    return _busy(node, {'its datastores': got.get('users') or []})
+            elif state == 'busy' and 'ocfs2_busy' not in accepted:
+                # MK Dec 2026 - a look after a busy leave tries no second leave, but the pause
+                # stays until the mounts are no longer held or the admin accepts it
+                mounted = [ds['storeid'] for ds in d['datastores'] if _mounted_here(ds, probes.get(node) or {})]
+                users = _users_of(mgr, node, mounted) if mounted else {}
+                if users is None:
+                    return _verdict('ocfs2_unreadable', node,
+                                    f'Whether processes on {node} still hold its OCFS2 mounts cannot be told.')
+                if users:
+                    return _busy(node, users)
     return {'ok': True}
 
 
@@ -939,10 +1010,15 @@ def run_leave(run, plan):
     run.outcome = {'state': 'failed', 'message': '', 'users': []}
 
     def remount():
-        if done:
-            FL._undo_mount(shells, [node], done[0])()
-            for sid in done[1:]:
+        # MK Dec 2026 - each one is tried, whatever the one before did; the failures together
+        bad = []
+        for sid in done:
+            try:
                 FL._undo_mount(shells, [node], sid)()
+            except nodejobs.StepFailed as e:
+                bad.append(e.message)
+        if bad:
+            raise nodejobs.StepFailed('rollback', '; '.join(bad))
 
     try:
         shells = FL._open(run, mgr, [node])
@@ -950,9 +1026,11 @@ def run_leave(run, plan):
         trail.add('datastores mounted again', remount)
         step = 'hold'
         run.check(step)
+        # MK Dec 2026 - before the command: the node writes the marker before it answers, and an
+        # answer that got lost would leave it there with nothing to take it away
+        trail.add('maintenance marker removed', FL._undo_units(shells, [node], ['leave-release'], 'marker'))
         res = FL._on(shells, [node], ocfs2_steps.units(['leave-hold']))
         FL._require(run, step, res, 'Maintenance marker written')
-        trail.add('maintenance marker removed', FL._undo_units(shells, [node], ['leave-release'], 'marker'))
         step = 'unmount'
         for sid in mounted:
             run.check(step)
@@ -1044,10 +1122,12 @@ def rejoin_steps(run, shells, d, node, datastores, stopped=False, trail=None, of
     StepFailed."""
     step = 'release'
     run.check(step)
-    FL._require(run, step, FL._on(shells, [node], ocfs2_steps.units(['leave-release'])), 'Maintenance marker removed')
     if trail is not None:
+        # before the command, for the same reason as the leave's hold: the marker may be gone
+        # with the answer lost
         trail.add('maintenance marker back', lambda: FL._require(run, 'rollback', FL._on(
             shells, [node], ocfs2_steps.units(['leave-hold'])), 'Maintenance marker back'))
+    FL._require(run, step, FL._on(shells, [node], ocfs2_steps.units(['leave-release'])), 'Maintenance marker removed')
     step = 'start'
     run.check(step)
     # san-start stops an o2cb taken offline by hand first (offline: the plan saw one), and runs
@@ -1081,6 +1161,9 @@ def run_rejoin(run, plan):
     what = f"{node} of OCFS2 domain {d['name']}"
     shells, step = {}, 'login'
     trail = FL._Trail(run)
+    # MK Dec 2026 - the maintenance this rejoin ends with then_exit: the one an async exit named,
+    # else the one in place as the job starts. Another that began while it ran stays
+    begun_in = _maintenance_of(mgr, node)
     try:
         shells = FL._open(run, mgr, [node])
         step = 'release'
@@ -1089,11 +1172,13 @@ def run_rejoin(run, plan):
         run.log('kernel', 'ok', f"{node} runs {plan.ctx.get('kernel') or 'a kernel the probe did not name'}")
         FL._audit(run, 'ocfs2.node.rejoin', f"{what}: back in the domain, {', '.join(plan.ctx['datastores']) or 'nothing'} "
                                             f"mounted")
-        if plan.ctx.get('then_exit'):
+        if plan.ctx.get('then_exit') or _exits_after(run.id):
             step = 'exit'
             ok = False
             try:
-                ok = mgr.exit_maintenance_mode(node, who=run.user or 'system', ocfs2='checked')
+                task = _exit_task(run.id) or begun_in
+                ok = mgr.exit_maintenance_mode(node, who=run.user or 'system', ocfs2='checked',
+                                               **({'task': task} if task is not None else {}))
             except Exception as e:
                 log.error(f"[OCFS2] exit of {node} after its rejoin: {type(e).__name__}: {e}", exc_info=True)
             if not ok:

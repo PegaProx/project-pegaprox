@@ -45,7 +45,8 @@ def world(db, monkeypatch):
     mgr = pve.manager()
     monkeypatch.setitem(cluster_managers, CID, mgr)
     monkeypatch.setattr(H, '_cache', {(CID, N.CLUSTER): {
-        'datastores': [{'storeid': 'ocfsdata'}],
+        # a fresh look that saw the datastore mounted on every node
+        'checked_at': H._now(), 'datastores': [{'storeid': 'ocfsdata', 'mounted_on': ['node1', 'node2', 'node3']}],
         # node1 lost the LUN of the datastore, node3 runs it read-only
         'items': [{'code': 'paths_failed', 'node': 'node1', 'wwid': N.DATA, 'severity': 'critical'},
                   {'code': 'datastore_read_only', 'node': 'node3', 'storage': 'ocfsdata', 'severity': 'critical'}],

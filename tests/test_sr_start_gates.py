@@ -109,6 +109,21 @@ def test_pegaprox_vm_ha_does_not_recover_the_copy(two):
     assert not [r for r in refused if r[0] == 'ha.sr_not_authoritative']
 
 
+def test_pegaprox_vm_ha_recovers_nothing_when_the_gate_cannot_be_asked(two, monkeypatch):
+    """MK Dec 2026 - a gate that raised was read as no refusal, and the recovery went on to
+    move the config and start the guest; the moved guests already refused the same."""
+    db, a, b, admin = two
+    import pegaprox.background.sr_fence as sr_fence
+
+    def broken(*args, **kw):
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(sr_fence, 'start_refusals', broken)
+    me, refused = _ha_self(a)
+    assert PegaProxManager._ha_start_vm_on_node(me, 101, 'qemu', 'n2', 'n1') is False
+    assert refused and refused[0][0] == 'ha.sr_not_authoritative' and 'could not be read' in refused[0][1]
+    assert _starts(a, 101) == []
+
+
 def test_the_guests_an_interrupted_recovery_moved_are_started_without_the_copy(two, monkeypatch):
     db, a, b, admin = two
     from pegaprox.core import ha

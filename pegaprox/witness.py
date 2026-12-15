@@ -96,7 +96,8 @@ BUNDLE_CALL_TIMEOUT = 60
 # the addresses of data voters this witness keeps, to fetch an update from (update_targets)
 KNOWN_MAX = 16
 # the members the leader said are out of the group, by id and key (_members_removed): its
-# tombstones and the members that left by themselves, 16 each at most there
+# tombstones and the members that left by themselves, 16 each at most there. The newest of
+# them, and on top every one the voter config held here still names
 REMOVED_KEEP = 32
 # what lies in a PegaProx config directory, or next to the state of a member: a witness
 # never keeps its vote there
@@ -955,12 +956,14 @@ class Witness:
             return ''
         return lead
 
-    def _from_leader(self, sender, data, node):
-        """Whether the order `data` of `sender` is the leader's (leader). In manual mode an
-        order that names a later epoch than the leader followed so far is that of the
-        active the group follows now: a member promoted by hand, Force leader. It is noted
-        for this config, so an older active is not taken for it again. In automatic mode
-        the lease alone says who leads."""
+    def _leader_word(self, sender, data, node):
+        """(whether the order `data` of `sender` is the leader's, the follows record that
+        takes it for the leader from now on or None). Nothing is written: an order is
+        checked before what it says moves whom this witness follows (_note_follow).
+
+        In manual mode an order that names a later epoch than the leader followed so far is
+        that of the active the group follows now: a member promoted by hand, Force leader.
+        In automatic mode the lease alone says who leads."""
         view = node.view
         epoch = data.get('epoch')
         rec = view.records.get(sender)
@@ -968,28 +971,60 @@ class Witness:
                 and not self._removed(sender, rec.get('public_key'))
                 and type(epoch) is int and 0 <= epoch <= ha_vote.EPOCH_MAX
                 and epoch > self._manual_lead(view)[0]):
+            follow = {'id': sender, 'epoch': epoch, 'cfg': ha_vote.cfg_digest(view.cfg)}
+            held = self.st
+            self.st = dict(held, follows=follow)
             try:
-                self.write(dict(self.st, follows={'id': sender, 'epoch': epoch,
-                                                  'cfg': ha_vote.cfg_digest(view.cfg)}))
-            except Exception:
-                # write() said so; the order goes by the leader held so far
-                return sender == self.leader(node)
-            self.events.append(('follows', {'leader': sender, 'epoch': epoch}))
+                said = sender == self.leader(node)
+            finally:
+                self.st = held
+            return said, (follow if said else None)
+        return sender == self.leader(node), None
+
+    def _note_follow(self, sender, follow, node):
+        """The follows record of an order checked and found sound, noted for this config,
+        so an older active is not taken for the leader again. Whether `sender` leads after
+        it: a record that could not be written leaves the leader held so far."""
+        if follow is None:
+            return sender == self.leader(node)
+        try:
+            self.write(dict(self.st, follows=follow))
+        except Exception:
+            # write() said so; the order goes by the leader held so far
+            return sender == self.leader(node)
+        self.events.append(('follows', {'leader': follow['id'], 'epoch': follow['epoch']}))
         return sender == self.leader(node)
+
+    def _from_leader(self, sender, data, node):
+        """Whether the order `data` of `sender` is the leader's, with a later epoch of a
+        member promoted by hand noted (_leader_word, _note_follow). For an order with no
+        more to check than this.
+
+        MK Dec 2026 - the orders with a body to check (removed members, the leader's code)
+        ask _leader_word first and note only once the body holds: a malformed order came
+        back BAD_REQUEST and still moved whom this witness follows."""
+        said, follow = self._leader_word(sender, data, node)
+        if not said:
+            return False
+        return self._note_follow(sender, follow, node)
 
     def _members_removed(self, sender, data):
         """The leader names the members that are out of the group ({epoch, removed:
         [{instance_id, public_key}]}): taken out by an admin, or gone by themselves. Their
         keys count for nothing here from then on, whatever config names them: no call, no
         bundle, no word as the leader. A member paired again since comes with a new key,
-        and that one is not refused. Kept until this witness leaves its group, the newest
-        REMOVED_KEEP of them. From anybody but the leader nothing is taken."""
+        and that one is not refused. Kept until this witness leaves its group: the newest
+        REMOVED_KEEP of them, and each the voter config held here names under that key. From
+        anybody but the leader nothing is taken."""
         node = self._node()
-        if not self._from_leader(sender, data, node):
+        said, follow = self._leader_word(sender, data, node)
+        if not said:
             return {'success': False, 'reason': 'NOT_LEADER'}
         entries = data.get('removed')
         if not isinstance(entries, list):
             return {'success': False, 'reason': 'BAD_REQUEST'}
+        if not self._note_follow(sender, follow, node):
+            return {'success': False, 'reason': 'NOT_LEADER'}
         held = [r for r in (self.st.get('removed_members') or []) if isinstance(r, dict)]
         have = {(r.get('instance_id'), r.get('public_key')) for r in held}
         took = []
@@ -1002,7 +1037,14 @@ class Witness:
                 continue
             have.add((mid, key))
             took.append({'instance_id': mid, 'public_key': key, 'by': sender, 'at': _now_text()})
-        kept = (held + took)[-REMOVED_KEEP:]
+        # MK Dec 2026 - only the newest were kept: 32 later removals dropped a member the
+        # config held here still names, and its key counted again. A config names a bounded
+        # number of members, so those stay on top of the newest
+        merged = held + took
+        named = node.view.records
+        kept = [r for i, r in enumerate(merged)
+                if i >= len(merged) - REMOVED_KEEP
+                or (named.get(r.get('instance_id')) or {}).get('public_key') == r.get('public_key')]
         if took:
             try:
                 self.write(dict(self.st, removed_members=kept))
@@ -1092,12 +1134,15 @@ class Witness:
         leader's code, which another data voter may serve for it (verify_bundle). From any
         other member nothing is kept (NOT_LEADER)."""
         node = self._node()
-        if not self._from_leader(sender, data, node):
+        said, follow = self._leader_word(sender, data, node)
+        if not said:
             return {'accepted': False, 'reason': 'NOT_LEADER'}
         release, wire = data.get('release'), data.get('wire')
         if not isinstance(release, str) or not witness_boot.RELEASE_RE.fullmatch(release) \
                 or type(wire) is not int or not 0 < wire < 1000:
             return {'accepted': False, 'reason': 'BAD_REQUEST'}
+        if not self._note_follow(sender, follow, node):
+            return {'accepted': False, 'reason': 'NOT_LEADER'}
         url, fp = self._address(data)
         paired = self.st.get('paired') or {}
         if not url and paired.get('instance_id') == sender:

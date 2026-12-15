@@ -1579,15 +1579,20 @@ def start_vmware_migration(vmware_id, vm_id):
             _plan['ok'] = False
         if _pwarn:
             _plan['warnings'].append(_pwarn)
-        # MK Nov 2026 - the in-guest preparation uploads from the node to ESXi's port 443
+        # MK Nov 2026 - the in-guest preparation uploads from the node to ESXi's API port.
+        # MK Dec 2026 - the port of the server, 443 or not, in the warning too; reaches_esxi_443
+        # stays for its readers, reaches_esxi and esxi_port say what was checked
         if data.get('guest_prep') is True and data.get('check_packages') is not False and _plan.get('guest_prep'):
+            from pegaprox.core.v2p_guestprep import _esxi_port
+            _gp_port = _esxi_port(mgr)
             _gp_reach = _v2p._node_cannot_reach(cluster_managers.get(data['target_cluster']), data['target_node'],
-                                                mgr.host, int(getattr(mgr, 'port', 443) or 443))
-            _plan['guest_prep']['reaches_esxi_443'] = None if _gp_reach is None else not _gp_reach
+                                                mgr.host, _gp_port)
+            _gp_ok = None if _gp_reach is None else not _gp_reach
+            _plan['guest_prep'].update(reaches_esxi=_gp_ok, esxi_port=_gp_port, reaches_esxi_443=_gp_ok)
             if _gp_reach:
                 _plan['warnings'].append(f"Prepare Windows in the running guest will fall back to the offline "
                                          f"preparation: node {data['target_node']} cannot reach {mgr.host} on port "
-                                         f"443 ({_gp_reach})")
+                                         f"{_gp_port} ({_gp_reach})")
         return jsonify({'dry_run': True, 'vm_name': vm_name, **_plan})
     if _plan is not None and not _plan['ok']:
         # an OCFS2 datastore at its fill limit is a state of the target, not a bad request
@@ -2222,10 +2227,16 @@ def _v2p_history_ready():
     off read as interrupted (once per process), and runs that ended a while ago leave the
     registry for the table."""
     from pegaprox.core import v2p_history
-    try:
+
+    def live():
         with _migration_lock_v2p:
-            live = set(_vmware_migrations)
+            return set(_vmware_migrations)
+    try:
+        # MK Dec 2026 - the registry is read after the running rows, not before: a run that
+        # started in between was marked interrupted while it ran. A run whose last write
+        # failed is written again here before anything may leave the registry
         v2p_history.sweep_once(live)
+        v2p_history.retry_finished(_vmware_migrations, _migration_lock_v2p)
         v2p_history.evict(_vmware_migrations, _migration_lock_v2p)
     except Exception as e:
         logging.warning(f"[V2P] migration history housekeeping failed: {e}")
@@ -2256,8 +2267,10 @@ def list_vmware_migrations():
 
     The runs this instance holds (running, or ended a few minutes ago), newest first, then a
     page of the stored ones the caller may see, newest first. Query: limit (stored runs, default
-    50, at most 500, 0 for none) and offset (stored runs to skip). The header X-History-More: 1
-    says older ones follow. A stored run carries its fields as of its last write, an empty log
+    50, at most 500, 0 for none) and offset (stored runs to skip). Both count the stored runs
+    this instance still lists among the live ones too, which the page leaves out, so a run that
+    leaves the registry between two pages moves nothing. The header X-History-More: 1 says
+    older ones follow. A stored run carries its fields as of its last write, an empty log
     and log_total; its whole log is at /api/vmware/migrations/{mid}/log.
     """
     # MK Nov 2026 (#1278) - stored runs and the page; the answer stays a list for old callers
@@ -2705,6 +2718,13 @@ def _bulk_check(vmware_id, settings, vms, user):
         else:
             row['ok'] = False
             errors.append(msg + ' - the copy writes every block of a disk')
+    # MK Dec 2026 - and together against the fill limit of an OCFS2 datastore: each guest was
+    # held to it on its own above, two that fit alone can take it past the limit together
+    if any(n > 1 for n in guests_on.values()):
+        from pegaprox.core import ocfs2_fill
+        fill = ocfs2_fill.refusal(pve, settings['target_cluster'], sorted(needed), 'import', needed)
+        if fill:
+            errors.append(f'The guests together: {fill}')
 
     def _adds():
         from pegaprox.utils.rbac import landing_adds, quota_tenant

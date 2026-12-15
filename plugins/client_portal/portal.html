@@ -623,6 +623,9 @@ function logout(){
         S.sid=null;S.user=null;S.vms=[];S.screen='login';S.err=null;S.modal=null;S.pending2fa=null;S.searchQuery='';S.filterStatus='all';sessionStorage.removeItem('portal-sid');
         S.sel=null;S.view='list';S.tab='overview';S.phoneDetail=false;S.menu=false;S.cardMenu=null;
         S.quota=null;S.usage=null;S.details={};S.snaps={};S.rrd={};S.isos={};S.pols={};
+        // the create forms carry the tenant's quota and usage. A list still on its way is
+        // dropped (loadVMs) and would leave the sign-in button busy
+        S.ctOpts=null;S.vmOpts=null;S.destroyOpts=null;S.loading=false;
         render();
     });
 }
@@ -687,10 +690,21 @@ async function checkSess(){
 }
 
 // DATA
-async function loadCfg(){try{const r=await api(`${P}/config`);if(r&&r.ok)S.cfg=await r.json();}catch(e){} try{const ro=await api(`${P}/ct/create-options`);if(ro&&ro.ok)S.ctOpts=await ro.json();}catch(e){} try{const rv=await api(`${P}/vm/create-options`);if(rv&&rv.ok)S.vmOpts=await rv.json();}catch(e){} try{const rd=await api(`${P}/vm/destroy-options`);if(rd&&rd.ok)S.destroyOpts=await rd.json();}catch(e){}}
+// MK Dec 2026 - an answer that comes in after a logout, or after another account signed in on
+// this page, belongs to the session that asked: dropped before anything of it lands, or the
+// next account would see the guests, the quota and the usage of the one before
+async function loadCfg(){
+    const sid=S.sid;
+    const take=async(path,put)=>{try{const r=await api(`${P}/${path}`);if(r&&r.ok){const d=await r.json();if(S.sid===sid)put(d);}}catch(e){}};
+    await take('config',d=>{S.cfg=d;});
+    await take('ct/create-options',d=>{S.ctOpts=d;});
+    await take('vm/create-options',d=>{S.vmOpts=d;});
+    await take('vm/destroy-options',d=>{S.destroyOpts=d;});
+}
 async function loadVMs(){
+    const sid=S.sid;
     S.loading=true;render();
-    try{const r=await api(`${P}/my-vms`);if(r&&r.ok){const d=await r.json();if(d.redirect){window.location.href=d.redirect;return;}
+    try{const r=await api(`${P}/my-vms`);if(r&&r.ok){const d=await r.json();if(S.sid!==sid)return;if(d.redirect){window.location.href=d.redirect;return;}
         const was={};S.vms.forEach(v=>{was[keyOf(v)]=v.status;});
         S.vms=d.vms||[];
         // a guest that started or stopped has other addresses and agent data now
@@ -709,6 +723,7 @@ async function loadVMs(){
         S.quota=(d.quota&&typeof d.quota==='object')?d.quota:null;
         S.usage=(d.usage&&typeof d.usage==='object')?d.usage:null;
     }}catch(e){}
+    if(S.sid!==sid)return;
     S.loading=false;S.lastRefresh=new Date();
     if(S.sel&&!curVm()){S.sel=null;S.view='list';S.phoneDetail=false;}
     render();
@@ -767,6 +782,8 @@ function afterRender(){
 async function vmAction(vm,action){
     const doing={start:'Starting',shutdown:'Shutting down',reboot:'Rebooting',stop:'Stopping'}[action]||action;
     try{const r=await api(`${P}/vm/power`,{method:'POST',body:{cluster_id:vm.cluster_id,vmid:vm.vmid,action}});if(r&&r.ok){const d=await r.json();if(d.success){toast(`${doing} ${vm.name}`,'success');setTimeout(loadVMs,2000);}else toast(d.error||'Failed','error');}
+    // MK Dec 2026 - an answer that is no 2xx (the plugin not loaded, an error of the server) said nothing
+    else if(r){let msg=`${doing} ${vm.name} failed`;try{const d=await r.json();if(d&&d.error)msg=d.error;}catch(_){}toast(msg,'error');}
     }catch(e){toast('Error','error');}
 }
 
@@ -895,8 +912,9 @@ function getFilteredVMs(){
         const q = S.searchQuery.toLowerCase().trim();
         vms = vms.filter(v => {
             if((v.name||'').toLowerCase().includes(q) || String(v.vmid).includes(q)) return true;
-            const d=(S.details[keyOf(v)]||{}).data;
-            return (v.ips||[]).concat(d&&Array.isArray(d.ipv4)?d.ipv4:[]).some(ip=>String(ip).toLowerCase().includes(q));
+            // MK Dec 2026 - the addresses the page shows, IPv6 of the details included
+            const ip=ipsOf(v,(S.details[keyOf(v)]||{}).data);
+            return ip.v4.concat(ip.v6).some(a=>a.toLowerCase().includes(q));
         });
     }
     return vms;
@@ -1320,7 +1338,7 @@ function renderDetail(v){
     h+=`<div class="sec"><h3 class="cap">Disks</h3>${diskItems(de)}</div>`;
     if(c.allow_snapshots&&mayGuest(v,'vm.snapshot'))h+=`<div class="sec">${snapsBlock(v,false)}</div>`;
     if(c.allow_iso_mount&&v.type==='qemu'&&mayGuest(v,'vm.config')){
-        const cd=d?(d.cdrom?isoName(d.cdrom):'empty'):'';
+        const cd=d?(d.cdrom?isoName(d.cdrom):(d.cdrom_media?'a disc that is no ISO of the list':'empty')):'';
         h+=`<div class="item">${IC.disc}<div class="grow"><div>Mount an ISO</div>${cd?`<div class="item-sub">CD drive: ${esc(cd)}</div>`:''}</div><button class="btn btn-sm" data-fk="iso" onclick="pIso(${jCid},${v.vmid})">Choose ISO</button></div>`;
     }
     if(S.destroyOpts&&S.destroyOpts.enabled&&mayGuest(v,'vm.stop'))h+=`<div class="danger-zone"><div class="grow note">Delete this server and its disks. You type its name to confirm.</div><button class="btn btn-danger btn-sm" data-fk="destroy" onclick="pDestroy(${jCid},${v.vmid})">Delete</button></div>`;
@@ -1431,9 +1449,11 @@ function renderDisksTab(v,de){
     let h=`<section class="panel box"><h2>${S.cfg.allow_iso_mount&&v.type==='qemu'&&mayGuest(v,'vm.config')?'Disks and installation media':'Disks'}</h2>${diskItems(de)}</section>`;
     if(S.cfg.allow_iso_mount&&v.type==='qemu'&&mayGuest(v,'vm.config')){
         const e=S.isos.all||{}, jCid=jsArg(v.cluster_id);
+        // MK Dec 2026 - a disc of the node or a volume that is no ISO has no name to show, and
+        // is ejected all the same: the drive comes from the details apart from the name
         const cd=d?(d.cdrom?isoName(d.cdrom):''):null;
-        h+=`<section class="panel box"><div class="box-h"><h2>ISO in the CD drive</h2>${cd&&d.cdrom_drive?`<button class="btn btn-sm" onclick="pUnmountIso(${jCid},${v.vmid},${jsArg(d.cdrom_drive)})">Eject</button>`:''}</div>
-            <div class="item item-lg">${IC.disc}<span class="grow ${cd?'mono':'note'}">${cd===null?'Loading...':(cd?esc(cd):'The drive is empty.')}</span></div>`;
+        h+=`<section class="panel box"><div class="box-h"><h2>ISO in the CD drive</h2>${d&&d.cdrom_drive?`<button class="btn btn-sm" onclick="pUnmountIso(${jCid},${v.vmid},${jsArg(d.cdrom_drive)})">Eject</button>`:''}</div>
+            <div class="item item-lg">${IC.disc}<span class="grow ${cd?'mono':'note'}">${cd===null?'Loading...':(cd?esc(cd):(d.cdrom_media?'A disc that is no ISO of the list is in the drive.':'The drive is empty.'))}</span></div>`;
         if(e.error)h+=failLine(e.error,'isos');
         else if(!e.data)h+=skelItem();
         else if(!e.data.length)h+=`<p class="note">No ISOs available. Ask your administrator to configure allowed ISOs.</p>`;
@@ -1804,7 +1824,7 @@ function renderIsoModal(){
     return`<div class="modal-bg" onclick="closeModal()">
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mt" style="max-width:32rem" onclick="event.stopPropagation()">
         ${modalHead('Mount ISO - '+vm.name)}
-        ${cd?`<p class="note">In the CD drive now: <span class="mono">${esc(isoName(cd))}</span></p>`:''}
+        ${cd?`<p class="note">In the CD drive now: <span class="mono">${esc(isoName(cd))}</span></p>`:(de&&de.data&&de.data.cdrom_media?'<p class="note">In the CD drive now: a disc that is no ISO of the list</p>':'')}
         ${isos.length===0?`<div class="empty"><p>No ISOs available</p><p class="note">Ask your administrator to configure allowed ISOs</p></div>`:`<div class="scroll-list">${renderIsoList(vm,isos)}</div>`}
         ${cdd?`<button class="btn" onclick="pUnmountIso(${jCid},${vm.vmid},${jsArg(cdd)})">Eject / Unmount CD-ROM</button>`:''}
     </div></div>`;
@@ -1968,7 +1988,9 @@ async function initVNC(container){
                 const dots=document.querySelectorAll('.vnc-status-dot');dots.forEach(d=>{d.className='vnc-status-dot connected';d.nextSibling&&(d.nextSibling.textContent='Connected');});}
         });
         rfb.addEventListener('disconnect',()=>{
-            if(S.modal&&S.modal.type==='console')S.modal.vncStatus='disconnected';
+            // MK Dec 2026 - the status dot, as on connect: it kept saying Connected
+            if(S.modal&&S.modal.type==='console'){S.modal.vncStatus='disconnected';
+                document.querySelectorAll('.vnc-status-dot').forEach(d=>{d.className='vnc-status-dot disconnected';d.nextSibling&&(d.nextSibling.textContent='Disconnected');});}
             setHTMLSafe(container, '<p style="color:#A1A7B0;padding:20px;text-align:center">Console disconnected</p>');
         });
     }catch(e){const p=document.createElement('p');p.style.cssText='color:#F2A3A3;padding:20px';p.textContent=e.message;container.replaceChildren(p);if(overlay)overlay.style.display='none';}

@@ -100,22 +100,29 @@ def _pid_gone(pid):
     return False
 
 
-def sweep(now=None):
+def sweep(now=None, cluster_id=None):
     """Mark every running job whose lease ran out interrupted, and have the status loop look
     at its domain at its next tick: the last look still says its change is under way, and
     from now on it is unfinished. A job this host ran in a process that is gone (PegaProx
     restarted) ends at once, unless a command it sent may still run on a node: then at that
-    command's deadline. Never raises."""
+    command's deadline. cluster_id: the jobs of that cluster only (a route of one cluster).
+    Never raises."""
     host = holder().rsplit(':', 1)[0]
     try:
-        orphans, _orphan_due[0] = ocfs2_state.interrupt_orphans(host, _pid_gone, now)
+        orphans, due = ocfs2_state.interrupt_orphans(host, _pid_gone, now, cluster_id=cluster_id)
+        # the deadline the ticks wait for is the one of every cluster: a sweep of one cluster
+        # only brings it forward
+        if cluster_id is None:
+            _orphan_due[0] = due
+        elif due is not None and (_orphan_due[0] is None or due < _orphan_due[0]):
+            _orphan_due[0] = due
     except Exception as e:
         log.warning(f"[OCFS2] jobs of a process that is gone could not be marked: {e}")
         orphans = []
     for jid in orphans:
         log.warning(f"[OCFS2] job {jid} ran in a PegaProx process that is gone and is interrupted; nothing resumes it")
     try:
-        gone = ocfs2_state.interrupt_expired(now)
+        gone = ocfs2_state.interrupt_expired(now, cluster_id=cluster_id)
     except Exception as e:
         log.warning(f"[OCFS2] jobs with a lapsed lease could not be marked: {e}")
         gone = []
@@ -189,6 +196,9 @@ class Run:
         # the deadlines of the commands out on nodes now, so that cover_until says when the
         # last of them is over and not the longest one the job ever sent
         self._out, self._out_lock, self._out_seq = {}, threading.Lock(), 0
+        # the tokens whose command gave no answer: kept until their deadline (keep_cover)
+        self._kept = set()
+        self._cover_lock = threading.RLock()
         # the command a thread let out last: a fan-out covers each node on its own thread
         self._mine = threading.local()
 
@@ -201,8 +211,16 @@ class Run:
         except ocfs2_state.ClaimHeld as e:
             raise Refused(f'Another OCFS2 job runs on this {"domain" if self.domain else "cluster"} '
                           f'(job {e.job_id}); wait until it is done', 409, 'claim_held')
-        self._keeper = threading.Thread(target=self._keep, daemon=True, name=f'ocfs2-lease-{self.id}')
-        self._keeper.start()
+        try:
+            self._keeper = threading.Thread(target=self._keep, daemon=True, name=f'ocfs2-lease-{self.id}')
+            self._keeper.start()
+        except Exception as e:
+            # MK Dec 2026 - no keeper, no runner: the row would sit on its claim until its
+            # lease ran out, as launch() would not let it
+            log.error(f"[OCFS2] job {self.id}: its lease keeper did not start: {type(e).__name__}: {e}")
+            self._end_row('failed', 'The job could not be started')
+            self.ended = 'failed'
+            raise Refused('The job could not be started', 503) from e
         return self.id
 
     def _keep(self):
@@ -261,20 +279,23 @@ class Run:
         need = math.ceil(seconds) + COVER_MARGIN
         if need > ocfs2_state.LEASE_MAX:
             return f'A command that may run {math.ceil(seconds)} s outlasts any lease of a job; it is not sent'
-        with self._out_lock:
-            self._out_seq += 1
-            token = self._out_seq
-            self._out[token] = int(time.time()) + need
-        try:
-            ok = ocfs2_state.renew_lease(self.id, self.holder, need, cover=True)
-        except Exception as e:
-            log.warning(f"[OCFS2] job {self.id}: lease not pushed out before a command: {e}")
-            self.uncover(token)
-            return LEASE_NOT_PUSHED
-        if not ok:
-            self.lost = True
-            self.uncover(token)
-            return LEASE_LOST
+        # MK Dec 2026 - the token and its write under one lock with uncover(): an uncover that
+        # worked out "nothing out" could otherwise write its 0 over this command's deadline
+        with self._cover_lock:
+            with self._out_lock:
+                self._out_seq += 1
+                token = self._out_seq
+                self._out[token] = int(time.time()) + need
+            try:
+                ok = ocfs2_state.renew_lease(self.id, self.holder, need, cover=True)
+            except Exception as e:
+                log.warning(f"[OCFS2] job {self.id}: lease not pushed out before a command: {e}")
+                self.uncover(token)
+                return LEASE_NOT_PUSHED
+            if not ok:
+                self.lost = True
+                self.uncover(token)
+                return LEASE_LOST
         self._mine.token = token
         return None
 
@@ -288,16 +309,33 @@ class Run:
         """A command cover() let out is over on its node: cover_until falls back to the deadline
         of the ones still out, 0 with none, so that a restart in between lets the job go at once
         (interrupt_orphans). A write that fails leaves the later deadline; the sweep waits for it."""
-        with self._out_lock:
-            if self._out.pop(token, None) is None:
+        with self._cover_lock:
+            with self._out_lock:
+                if self._out.pop(token, None) is None:
+                    return
+                left = max(self._out.values(), default=0)
+            if self.lost or self.id is None:
                 return
-            left = max(self._out.values(), default=0)
-        if self.lost or self.id is None:
-            return
-        try:
-            ocfs2_state.set_cover(self.id, self.holder, left)
-        except Exception as e:
-            log.warning(f"[OCFS2] job {self.id}: the end of a command not written: {e}")
+            try:
+                ocfs2_state.set_cover(self.id, self.holder, left)
+            except Exception as e:
+                log.warning(f"[OCFS2] job {self.id}: the end of a command not written: {e}")
+
+    def keep_cover(self, token):
+        """A command cover() let out whose end on the node is not known (no answer in time, a
+        login that broke): its deadline stays in cover_until, and the claim stays with this job
+        until then, also once the job has ended (finish)."""
+        with self._out_lock:
+            if token in self._out:
+                self._kept.add(token)
+
+    def _still_out(self):
+        """The deadline of the last command this job let out that may still run on a node, 0
+        when none may."""
+        now = int(time.time())
+        with self._out_lock:
+            last = max(self._out.values(), default=0)
+        return last if last > now else 0
 
     def finish(self, state, error=''):
         """End the row in `state`, once. A write that fails is tried again a few times: a job
@@ -308,7 +346,13 @@ class Run:
             return False
         self.ended = state
         try:
-            return self._end_row(state, error)
+            # MK Dec 2026 - a command the job got no answer to may run on to its deadline: the
+            # job ends now, its claim only then, so the next job's commands cannot overlap it
+            hold = 0 if self.lost or self.id is None else self._still_out()
+            if hold:
+                self.log('end', 'running', f'A command on a node gave no answer and may still run: the claim stays '
+                                           f'with this job until its deadline, {hold - int(time.time())} s from now')
+            return self._end_row(state, error, hold)
         finally:
             if self.domain:
                 # the status of the domain is the look from before the job
@@ -318,10 +362,10 @@ class Run:
                 except Exception as e:
                     log.warning(f"[OCFS2] job {self.id}: no look asked for after it: {e}")
 
-    def _end_row(self, state, error):
+    def _end_row(self, state, error, hold=0):
         for attempt in range(1, FINISH_TRIES + 1):
             try:
-                return ocfs2_state.finish_job(self.id, state, error)
+                return ocfs2_state.finish_job(self.id, state, error, cover_until=hold)
             except Exception as e:
                 log.error(f"[OCFS2] job {self.id} could not be ended ({state}), try {attempt}: {e}")
             # a write that raised may have gone through all the same

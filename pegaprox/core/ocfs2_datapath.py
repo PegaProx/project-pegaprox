@@ -32,6 +32,7 @@ Nothing here acts on its own; the status says so and the admin decides.
 
 import logging
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from urllib.parse import quote
@@ -377,7 +378,7 @@ def growing_items(look):
                         f"datastore does not change images made before. Move them to a datastore with metadata "
                         f"preallocation (Move disk, while the guest runs), or with the guest stopped convert them "
                         f"(qemu-img convert -O qcow2 -o preallocation=metadata) or extend the file to the fully "
-                        f"allocated size qemu-img measure gives (truncate -s); see the guide.",
+                        f"allocated size qemu-img measure gives (truncate -s '>'<size>, which only extends); see the guide.",
                         storage=sid, count=len(growing), running=sum(1 for e in named if e['running']),
                         vmids=sorted((e['vmid'] for e in named), key=str)[:VMIDS_MAX],
                         guests=[{k: e[k] for k in ('vmid', 'name', 'running')} for e in named][:GROWING_MAX],
@@ -484,11 +485,15 @@ def _chain_storage(mgr, cluster_id, sid):
     return False
 
 
+SNAPSHOT_WARNING_CODE = 'ocfs2_snapshot_in_qcow2'
+
+
 def snapshot_warning(mgr, cluster_id, node, vmid, vm_type):
     """The warning for the answer of a snapshot just taken of a VM with a qcow2 disk on an OCFS2
-    storage that keeps snapshots inside the qcow2, None for any other. Asks Proxmox VE nothing
-    on a cluster without OCFS2 storages, and never raises: a snapshot that was taken stays a
-    success whatever this could read."""
+    storage that keeps snapshots inside the qcow2, None for any other: {'warning' (the English
+    text), 'warning_code', 'warning_params' {vmid, storages}}, the code and params for a UI to
+    say it in its own language. Asks Proxmox VE nothing on a cluster without OCFS2 storages,
+    and never raises: a snapshot that was taken stays a success whatever this could read."""
     if vm_type != 'qemu':
         return None
     try:
@@ -502,7 +507,8 @@ def snapshot_warning(mgr, cluster_id, node, vmid, vm_type):
         inside = [sid for sid in on if not _chain_storage(mgr, cluster_id, sid)]
         if not inside:
             return None
-        return SNAPSHOT_WARNING.format(vmid=int(vmid), where=', '.join(inside))
+        return {'warning': SNAPSHOT_WARNING.format(vmid=int(vmid), where=', '.join(inside)),
+                'warning_code': SNAPSHOT_WARNING_CODE, 'warning_params': {'vmid': int(vmid), 'storages': inside}}
     except Exception as e:
         log.debug(f"[OCFS2] snapshot warning of {vmid} not worked out: {type(e).__name__}: {e}")
         return None
@@ -519,7 +525,7 @@ def paused_items(look, stores):
         if g.get('status') != 'io-error' or g.get('template'):
             continue
         p = (look.readable or {}).get(g.get('node'))
-        works = p is not None and _trouble(p, stores[sid]) is None
+        works = p is not None and _works(p, stores[sid])
         row = rows.setdefault(g.get('vmid'), {'node': g.get('node'), 'back': True})
         row['back'] = row['back'] and works
     out = []
@@ -1112,6 +1118,26 @@ def _trouble(p, ds):
     return None
 
 
+def _works(p, ds):
+    """Whether a node's probe shows the datastore usable there: mounted read-write and
+    answering, and where it has a LUN, that LUN with an active path. MK Dec 2026 - unlike
+    _trouble(), a mount or multipath part that could not be read is no answer here: Resume is
+    offered only for what was seen to work."""
+    mt = p.get('mounts') or {}
+    if mt.get('state') != 'ok':
+        return False
+    m = next((x for x in mt.get('mounts') or [] if x.get('target') == ocfs2_eval._mountpoint(ds)), None)
+    if m is None or (m.get('options') or {}).get('read_only') or m.get('check') != 'ok':
+        return False
+    if not ds.get('wwid'):
+        return True
+    mpp = p.get('multipath') or {}
+    if mpp.get('state') != 'ok':
+        return False
+    dev = next((x for x in mpp.get('devices') or [] if x.get('wwid') == ds['wwid']), None)
+    return dev is not None and (dev.get('active_paths') or 0) >= 1
+
+
 def affected_guests(look, stores):
     """[{vmid, node, storage, why}] of the guests whose disk is on a datastore their own node
     cannot use right now: the candidates for guests-recover. Never more than AFFECTED_MAX."""
@@ -1146,11 +1172,36 @@ def _pve_read(mgr, path):
     return ocfs2_health.pve_read(mgr, path)
 
 
+_prealloc_locks = {}
+_prealloc_guard = threading.Lock()
+
+
+def _prealloc_lock(cid, sid):
+    with _prealloc_guard:
+        return _prealloc_locks.setdefault((cid, sid), threading.Lock())
+
+
+def preallocation_drifted(mgr, ds):
+    """Whether the storage of a datastore preallocates otherwise than the database has it.
+    Raises OptionRefused when Proxmox VE cannot be read."""
+    sid = ds['storeid']
+    st, entry = _pve_read(mgr, f"/storage/{quote(sid, safe='')}")
+    if st != 200 or not isinstance(entry, dict):
+        raise OptionRefused(f'The storage {sid} could not be read in Proxmox VE', 502)
+    return ocfs2_eval.storage_prealloc(entry) != ds.get('preallocation')
+
+
 def set_preallocation(mgr, cid, ds, mode, user='', ip=None):
     """The preallocation of a datastore's storage: Proxmox VE first, the database second.
     When the database write fails the storage gets its old value back; when that fails too
     both are named, and the status shows storage_preallocation_changed until it is set
-    again. Raises OptionRefused; returns nothing."""
+    again. One change of a datastore at a time: two that crossed could leave Proxmox VE with
+    one value and the database with the other. Raises OptionRefused; returns nothing."""
+    with _prealloc_lock(cid, ds['storeid']):
+        return _set_preallocation(mgr, cid, ds, mode, user, ip)
+
+
+def _set_preallocation(mgr, cid, ds, mode, user, ip):
     from pegaprox.core import ocfs2_flows
     from pegaprox.utils.audit import log_audit
     sid = ds['storeid']
@@ -1319,8 +1370,6 @@ def _plan_guests_recover(p, reaches):
         p.add(FL._item('target_state_unknown', 'refusal',
                        'The status has not looked at the domain yet: whether the target can use the datastores is '
                        'not known.'))
-    trouble = {(i.get('node'), i.get('storage') or i.get('wwid')) for i in (entry or {}).get('items') or ()
-               if i.get('code') in TROUBLE}
     rows = {}
     for r in res:
         try:
@@ -1358,13 +1407,15 @@ def _plan_guests_recover(p, reaches):
                            f'VM {vmid} has a disk that is not on a datastore of the domain.'))
             continue
         mine = [by_mp[on[s]['mountpoint']] for s in sids if on[s]['mountpoint'] in by_mp]
-        bad = sorted(x for x in {m['storeid'] for m in mine} | {m['wwid'] for m in mine} if (target, x) in trouble)
-        if bad:
-            p.add(FL._item('target_unhealthy', 'refusal',
-                           f"{target} cannot use what VM {vmid} needs right now ({', '.join(bad)}).", target))
+        dss, wwids = sorted({m['storeid'] for m in mine}), sorted({m['wwid'] for m in mine if m.get('wwid')})
+        why = target_unready(entry, target, dss, wwids) if entry is not None else None
+        if why:
+            p.add(FL._item('target_unhealthy', 'refusal', f"{target} cannot be taken to run VM {vmid}: {why}.",
+                           target))
             continue
         guests.append({'vmid': vmid, 'node': node, 'name': str(r.get('name') or '')[:64],
-                       'status': str(r.get('status') or '')[:16], 'storages': sorted(sids)})
+                       'status': str(r.get('status') or '')[:16], 'storages': sorted(sids), 'datastores': dss,
+                       'wwids': wwids})
     p.facts.update(target=target, guests=guests)
     p.basis.update(guests=[[g['vmid'], g['node'], g['status']] for g in guests])
     # what the route vets the caller on: the guests this plan stops, moves and starts
@@ -1377,6 +1428,46 @@ def _plan_guests_recover(p, reaches):
         p.step(f'stop-{v}', f"Stop VM {v} on {g['node']} (up to {STOP_WAIT} s) and wait until it reads stopped")
         p.step(f'move-{v}', f'Move VM {v} offline to {target}; its disks stay on the datastore')
         p.step(f'start-{v}', f'Start VM {v} on {target}')
+
+
+# a heartbeat LUN that is the datastore's own LUN as well keeps it from the node just as much
+_TARGET_TROUBLE = TROUBLE + ('heartbeat_lun_missing', 'heartbeat_lun_paths_failed')
+
+
+def target_unready(entry, target, datastores, wwids, now=None):
+    """Why the status look `entry` does not show `target` able to run a guest of the
+    `datastores` (on the LUNs `wwids`), None when it does. MK Dec 2026 - a look that is old by
+    now, or that could not read the mounts of the target, said nothing wrong and passed: the
+    guest was stopped and its start on the target failed. Only a fresh look that saw each
+    datastore mounted there, and nothing wrong with it there, is evidence."""
+    from pegaprox.background import ocfs2_health
+    if not entry:
+        return 'the status has not looked at the domain yet'
+    now = ocfs2_health._now() if now is None else now
+    at = entry.get('checked_at')
+    if not isinstance(at, (int, float)) or not 0 <= now - at <= ocfs2_health.STALE_AFTER:
+        return 'the last look at the domain is too old to tell whether it can use the datastores'
+    views = {v.get('storeid'): v for v in entry.get('datastores') or () if isinstance(v, dict)}
+    for sid in datastores:
+        v = views.get(sid) or {}
+        if target not in (v.get('mounted_on') or ()):
+            return f'the last look did not see {sid} mounted there'
+    mine = set(datastores) | set(wwids)
+    bad = sorted({x for i in entry.get('items') or () if i.get('node') == target and i.get('code') in _TARGET_TROUBLE
+                  for x in (i.get('storage'), i.get('wwid')) if x in mine})
+    if bad:
+        return f"it cannot use {', '.join(bad)} right now"
+    return None
+
+
+def _where(mgr, vmid, node, target):
+    """(node, state) of a guest as Proxmox VE reads it on the target or the node it was on;
+    (None, None) when neither tells."""
+    for n in (target, node):
+        now = _state(mgr, n, vmid)
+        if now:
+            return n, now
+    return None, None
 
 
 def _post(mgr, path, data):
@@ -1439,10 +1530,15 @@ def _stopped_by(mgr, node, vmid, deadline):
 
 
 def run_guests_recover(run, plan):
+    from pegaprox.background import ocfs2_health
     from pegaprox.core import ocfs2_flows as FL
     mgr = cluster_managers.get(run.cluster_id)
     target = plan.facts['target']
+    domain = (plan.ctx.get('domain') or {}).get('name')
     moved, left = [], []
+    # MK Dec 2026 - where each guest stands as far as this job saw it confirmed: a failure
+    # between its steps names that, never "not touched" for a guest it stopped
+    stage = {}
     what = f"Guests {', '.join(str(g['vmid']) for g in plan.facts['guests'])} onto {target}"
     try:
         if mgr is None:
@@ -1451,6 +1547,15 @@ def run_guests_recover(run, plan):
             v, node = g['vmid'], g['node']
             base = f"/nodes/{quote(node, safe='')}/qemu/{v}"
             run.check(f'stop-{v}')
+            # the look the plan went by may be minutes old by now: the target is held against
+            # the last one again before each stop
+            why = target_unready(ocfs2_health.cached(run.cluster_id, domain) if domain else None, target,
+                                 g.get('datastores') or [], g.get('wwids') or [])
+            if why:
+                run.log(f'stop-{v}', 'failed', f'VM {v} is not stopped: {target} {why}')
+                left.append(f'{v} (not touched: {target} not confirmed ready)')
+                stage[v] = 'left'
+                continue
             upid, why = _post(mgr, f'{base}/status/stop', {'timeout': STOP_TIMEOUT})
             # MK Dec 2026 - a stop whose answer gave no task id to follow may run all the same
             # (in the lab it had stopped the guest a second later): then the guest's own state
@@ -1466,17 +1571,24 @@ def run_guests_recover(run, plan):
                        f"{now or 'unknown'}): it stays there and is not started on {target}"
                 run.log(f'stop-{v}', 'failed', said)
                 left.append(f"{v} ({'not stopped' if now else 'its state not read'})")
+                stage[v] = 'left'
                 continue
             run.log(f'stop-{v}', 'ok', f'VM {v} reads stopped on {node}')
+            stage[v] = f'stopped on {node}'
             run.check(f'move-{v}')
             upid, why = _post(mgr, f'{base}/migrate', {'target': target})
             why = why or _wait(mgr, node, upid, MOVE_WAIT)
-            if why or _state(mgr, target, v) != 'stopped':
-                run.log(f'move-{v}', 'failed', f'VM {v} did not move to {target}: {why or "it is not there"}; it '
-                                               f'stays stopped on {node}')
-                left.append(f'{v} (stopped on {node})')
+            at, now = _where(mgr, v, node, target)
+            if why or at != target or now != 'stopped':
+                # what the job read of it, whatever the move said: a lost answer may have moved it
+                where = f'it reads {now} on {at}' if at else 'where it is cannot be read'
+                run.log(f'move-{v}', 'failed', f'VM {v} did not move to {target}: {why or "it is not there"}; '
+                                               f'{where}, and it is not started')
+                left.append(f'{v} ({now} on {at})' if at else f'{v} (stopped, its place not read)')
+                stage[v] = 'left'
                 continue
             run.log(f'move-{v}', 'ok', f'VM {v} is on {target}')
+            stage[v] = f'stopped on {target}'
             run.check(f'start-{v}')
             upid, why = _post(mgr, f"/nodes/{quote(target, safe='')}/qemu/{v}/status/start", {})
             failed = None
@@ -1491,16 +1603,24 @@ def run_guests_recover(run, plan):
                                   refused, why, 'guests-recover of the OCFS2 datastores', ip=run.ip)
                 if refused:
                     why = f'the VM start guard refused it: {why}'
-            if why or _state(mgr, target, v) != 'running':
+            now = _state(mgr, target, v)
+            if why or now != 'running':
+                # only the state read now: a start whose answer got lost may have started it
                 run.log(f'start-{v}', 'failed', f'VM {v} did not start on {target}: {why or "it does not run"}')
-                left.append(f'{v} (stopped on {target})')
+                left.append(f'{v} ({now} on {target})' if now else f'{v} (on {target}, its state not read)')
+                stage[v] = 'left'
                 continue
             run.log(f'start-{v}', 'ok', f'VM {v} runs on {target}')
             moved.append(v)
+            stage[v] = 'done'
     except nodejobs.StepFailed as e:
         run.log(e.step, 'failed', e.message)
-        done = {str(x) for x in moved} | {x.split(' ', 1)[0] for x in left}
-        left.extend(f"{g['vmid']} (not touched)" for g in plan.facts['guests'] if str(g['vmid']) not in done)
+        for g in plan.facts['guests']:
+            st = stage.get(g['vmid'])
+            if st is None:
+                left.append(f"{g['vmid']} (not touched)")
+            elif st not in ('left', 'done'):
+                left.append(f"{g['vmid']} ({st})")
     except Exception as e:
         log.error(f"[OCFS2] guests-recover {run.id} broke off: {type(e).__name__}: {e}", exc_info=True)
         left.append(f'the job broke off ({type(e).__name__})')

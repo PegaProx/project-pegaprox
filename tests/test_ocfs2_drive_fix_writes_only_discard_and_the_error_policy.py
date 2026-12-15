@@ -39,6 +39,10 @@ def test_only_the_missing_keys_are_added_and_nothing_else_moves():
 def world(db, monkeypatch):
     seed_domain()
     ocfs2_state.save_switch('ocfs2_enabled', True)
+    # the datastore and the domain ask for both, as when the look listed the drives: the job
+    # holds each drive against them again before it writes
+    ocfs2_state.update_datastore(CID, 'ocfsdata', guest_trim=True)
+    ocfs2_state.update_domain(N.CLUSTER, CID, pause_on_error=True)
     pve = QemuPve({101: {'node': 'node1', 'status': 'stopped', 'config': {'scsi0': DRIVE.format(v=101)}},
                    102: {'node': 'node2', 'status': 'running', 'config': {'scsi0': DRIVE.format(v=102)}},
                    103: {'node': 'node1', 'status': 'stopped', 'config': {'scsi0': DRIVE.format(v=103)},

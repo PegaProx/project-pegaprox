@@ -183,9 +183,23 @@ def test_the_cleanup_of_a_run_says_the_rejoin_job_and_counts_no_failure(env, mon
     monkeypatch.setattr(helpers, 'rolling_log', lambda mgr, line: None)
     env.mgr.get_node_status.return_value = {}
     undone = helpers.rolling_wind_down(env.mgr, 'root', settle=0)
-    assert undone == []
+    # MK Dec 2026 - the node is still in maintenance till the job is done: the report of a
+    # cancel names it, pending on that job, and no failure is counted
+    assert undone == [{'kind': 'maintenance', 'node': 'node2', 'pending': True,
+                       'job': '0123456789abcdef'}]
     assert any('maintenance ends through the OCFS2 rejoin job 0123456789abcdef' in str(c.get('log')) for c in changes)
     assert not any('failed_nodes' in (c.get('add') or {}) for c in changes)
+
+
+def test_the_log_of_a_cancel_says_the_rejoin_job_takes_a_pending_node_out():
+    """MK Dec 2026 - a node whose rejoin job takes it out is no node to take out by hand: the
+    log of the cancel says which job does it, a node stuck for good stays a plain line."""
+    from pegaprox.api.settings import _rolling_report_lines
+    lines = _rolling_report_lines([{'kind': 'maintenance', 'node': 'node2', 'pending': True, 'job': '0123456789abcdef'},
+                                   {'kind': 'maintenance', 'node': 'node3'}])
+    assert lines == ['Not undone yet: node2 is still in maintenance and leaves it through the OCFS2 rejoin job '
+                     '0123456789abcdef once its datastores are mounted again',
+                     'Not undone: node3 is still in maintenance']
 
 
 # --- the routes ----------------------------------------------------------------------------

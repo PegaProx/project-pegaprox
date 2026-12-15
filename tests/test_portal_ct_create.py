@@ -158,8 +158,11 @@ def _with_quota(seed, **quota):
 
 
 def _fits(mem_gb):
-    """What another create of the tenant that adds mem_gb would hear from the quota now"""
-    return rbac.check_tenant_quota('t_cust', add_vms=0, add_mem_gb=mem_gb)['ok']
+    """What another create of the tenant that adds mem_gb would hear from the quota now: its
+    check runs under the tenant's quota lock, as every create's does (only such a check ends
+    a hold the cluster shows done)"""
+    with rbac.quota_tenant_lock('t_cust'):
+        return rbac.check_tenant_quota('t_cust', add_vms=0, add_mem_gb=mem_gb)['ok']
 
 
 def test_the_container_counts_from_the_check_until_the_cluster_shows_its_size(api, mgr, seed):

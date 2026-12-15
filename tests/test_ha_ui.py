@@ -1280,7 +1280,7 @@ def test_one_ha_standby_branch_in_the_dashboard_authfetch(dash):
     # the caller's own error toast with the same words replaces the first (review: a
     # dropped copy took a retry's failure off the screen with the first toast's timer)
     toast = _block(dash, 'const addToast = (message, type = ', '};')
-    assert '[...prev.filter(x => x.message !== message || x.type !== type), { id, message, type }]' in toast
+    assert '[...prev.filter(x => x.message !== message || x.type !== type), { id, message, type, sticky }]' in toast
     assert 'prev.some(' not in toast
 
 

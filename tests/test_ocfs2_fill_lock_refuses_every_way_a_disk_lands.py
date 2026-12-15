@@ -116,6 +116,29 @@ def test_a_migration_with_targetstorage_onto_it_is_refused_one_without_is_not(ri
     assert rig.m.migrate_vm_manual('node1', 180, 'qemu', 'node2', online=False)['success'] is True
 
 
+def test_a_container_migration_with_target_storage_onto_it_is_refused(rig):
+    """MK Dec 2026 - the fill check of a migration ran for a VM only: a container's root disk
+    and mount points went onto a datastore at its limit with target-storage."""
+    from _ocfs2_guests import _resp
+    real = rig.m._api_get
+    ct = {'hostname': 'ct', 'rootfs': 'local-lvm:vm-300-disk-0,size=8G',
+          'mp0': 'local-lvm:vm-300-disk-1,mp=/srv,size=4G'}
+
+    def get(url, timeout=None, **kw):
+        if url.split('?')[0].endswith('/nodes/node1/lxc/300/config'):
+            return _resp(200, dict(ct))
+        return real(url, timeout=timeout, **kw)
+    rig.m._api_get = get
+    res = rig.m.migrate_vm_manual('node1', 300, 'lxc', 'node2', online=False, options={'targetstorage': 'ocfsdata'})
+    assert _locked(res), res
+    assert rig.posts == []
+    # without target-storage nothing lands there, and below the limit it goes
+    assert rig.m.migrate_vm_manual('node1', 300, 'lxc', 'node2', online=False)['success'] is True
+    _open(rig)
+    assert rig.m.migrate_vm_manual('node1', 300, 'lxc', 'node2', online=False,
+                                   options={'targetstorage': 'ocfsdata'})['success'] is True
+
+
 def test_a_snapshot_of_a_guest_with_a_volume_on_it_is_refused(rig):
     rig.add(190, config={'scsi0': DISK.format(v=190)})
     rig.add(191, config={'scsi0': 'local-lvm:vm-191-disk-0,size=8G'})
@@ -185,7 +208,8 @@ def test_a_guest_copied_onto_another_cluster_counts_each_disk_where_the_map_send
 def test_the_hooks_sit_where_the_disks_land():
     import inspect
     import pegaprox.api.vmware as esxi_api
-    from pegaprox.api import federation_relay, storage, templates_lib, vms, xhm
+    from pegaprox.api import storage, templates_lib, vms, xhm
+    from pegaprox.core import federation_migrate as fmig
     from pegaprox.background import cross_cluster_lb, site_recovery
     checks = {
         vms.restore_vm_backup: 'ocfs2_fill.restore_refusal(',
@@ -193,7 +217,7 @@ def test_the_hooks_sit_where_the_disks_land():
         storage.run_auto_storage_balance: 'ocfs2_fill.balance_allows(',
         esxi_api._v2p_plan: 'ocfs2_fill.refusal(',
         xhm.xhm_start: 'ocfs2_fill.refusal(',
-        federation_relay.migration_target: 'ocfs2_fill.refusal(',
+        fmig.mint_target: 'ocfs2_fill.refusal(',
         templates_lib.deploy: 'ocfs2_fill.refusal(',
         vms.cross_cluster_migrate_api: 'ocfs2_fill.remote_refusal(',
         vms._execute_replication: 'ocfs2_fill.remote_refusal(',

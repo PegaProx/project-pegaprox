@@ -204,6 +204,7 @@ def tls_site(tmp_path, monkeypatch):
 
     srv = Server(('127.0.0.1', 0), Handler)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(str(tmp_path / 'c.pem'), str(tmp_path / 'k.pem'))
     srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     threading.Thread(target=srv.serve_forever, daemon=True).start()

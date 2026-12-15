@@ -416,7 +416,8 @@ def _slow_items(slow, seen, names, starts=None):
     for u in sorted(slow):
         by = slow[u]
         label = _label(u, names)
-        last = max((r.get('last_hung_at') or r.get('last_slow_at') or 0) for r in by.values())
+        # the later of both: a write that hung, then one that was slow, ends at the slow one
+        last = max(max(r.get('last_hung_at') or 0, r.get('last_slow_at') or 0) for r in by.values())
         late = sorted(n for n in seen[u] if n not in by and last and ((starts or {}).get(n) or {}).get(u, 0) > last)
         ran = [n for n in seen[u] if n not in late]
         everywhere = len(ran) > 1 and set(by) == set(ran)
@@ -660,12 +661,16 @@ def _locks(look, before, unknown):
                     'level': w['level'], 'requested': w['requested']}
                    for w in v['waiters'] if stats and w['age_us'] is not None
                    and w['age_us'] // 1000 >= LOCK_WAIT_SHOW_MS][:LOCK_TOP]
-            mean = _mean(v['totals'] if stats else None, (before.get(n) or {}).get(u))
+            # MK Dec 2026 - totals of a list the byte budget cut are of part of the locks: a lock
+            # that is in this one and was not in the last would count all its history as new.
+            # No mean from them, and no baseline for the next look
+            whole = not (v['cut'] or v['odd'])
+            mean = _mean(v['totals'] if stats and whole else None, (before.get(n) or {}).get(u))
             view[sid][n] = {'read': True, 'partial': bool(v['cut'] or v['odd']), 'stats': stats, 'lockres': v['lockres'],
                             'waiting': waiting, 'busy': v['busy'], 'oldest_ms': oldest, 'top': top,
                             'mean_ms': {'pr': mean['pr'], 'ex': mean['ex']} if stats else None,
                             'recovering': [numbers.get(x, x) for x in rec]}
-            if stats and v['totals']:
+            if stats and v['totals'] and whole:
                 kept[u] = {k: v['totals'][k] for k in ('gets_pr', 'gets_ex', 'ns_pr', 'ns_ex')}
             items.extend(_wait_items(n, sid, v, oldest, rec, numbers, dead, evicting.get(sid) or {},
                                      E.aborted_words(aborts, sid, n)))
@@ -934,7 +939,7 @@ def _mtu(look, unknown):
             unknown.append(E._unknown(n, 'path MTU', _why(p, 'mtu')))
         secs[n] = s
     ips = _peer_ips(look)
-    eff, untested = {}, {}
+    eff, untested, skipped = {}, {}, {}
     for a, s in secs.items():
         if s is None:
             continue
@@ -952,6 +957,10 @@ def _mtu(look, unknown):
                 eff[(a, b)] = d['eff']
             if s['ping_tool'] and (d is None or (pg and pg['small'] != 0)) and ip in s['dst']:
                 untested.setdefault(a, []).append(f'{b} ({ip})')
+            elif s['ping_tool'] and ip not in s['dst']:
+                # MK Dec 2026 - past the probe's limit of destinations: not tested at all, which
+                # is not a ping that got no answer
+                skipped.setdefault(a, []).append(f'{b} ({ip})')
     if len(set(eff.values())) > 1:
         per = {}
         for (a, _b), e in eff.items():
@@ -972,15 +981,19 @@ def _mtu(look, unknown):
             items.append(E.item('mtu_path_blocked', 'warning',
                                 f"{a} sends frames of {e} bytes that do not reach {b}; {other}, so TCP keeps to the "
                                 f"smaller size, but the path drops full frames.", node=a, peer=b, mtu=e))
-    items.extend(_iscsi_mtu(look, secs, iscv, untested))
+    items.extend(_iscsi_mtu(look, secs, iscv, untested, skipped))
     for a, what in sorted(untested.items()):
         items.append(E.item('mtu_not_testable', 'info',
                             f"{a} got no ping answer from {', '.join(what)}: the path MTU there could not be tested "
                             f"(ICMP may be filtered).", node=a))
+    for a, what in sorted(skipped.items()):
+        items.append(E.item('mtu_not_testable', 'info',
+                            f"{a} did not test the path MTU to {', '.join(what)}: the probe tests at most "
+                            f"{P.MTU_DESTS_MAX} destinations per node.", node=a))
     return items, {'o2net': o2v, 'iscsi': iscv}
 
 
-def _iscsi_mtu(look, secs, view, untested):
+def _iscsi_mtu(look, secs, view, untested, skipped=None):
     out, effs = [], {}
     wwids = _domain_wwids(look.domain)
     for n, s in secs.items():
@@ -1005,6 +1018,9 @@ def _iscsi_mtu(look, secs, view, untested):
             elif s['ping_tool'] and ip in s['dst'] and (d is None or (pg and pg['small'] != 0)):
                 if f'the portal {ip}' not in untested.get(n, []):
                     untested.setdefault(n, []).append(f'the portal {ip}')
+            elif s['ping_tool'] and ip not in s['dst'] and skipped is not None:
+                if f'the portal {ip}' not in skipped.get(n, []):
+                    skipped.setdefault(n, []).append(f'the portal {ip}')
         whole = sorted(w for w, paths in lun_paths.items()
                        if {s['conns'][sid] for sid, devs in sessions.items() if devs & paths}
                        and {s['conns'][sid] for sid, devs in sessions.items() if devs & paths} <= blocked)
@@ -1244,7 +1260,9 @@ def explain_locks(mgr, cid, storeid, node, opener=None):
                 unread.append(m)
                 continue
             for name in asks[m]:
-                if name in r['owners']:
+                # MK Dec 2026 - only the queue of a node that is the master still: one that
+                # names another master now shows its own lock, not who holds it
+                if name in r['owners'] and r['owners'][name] == names.get(m):
                     theirs[name] = r['queues'].get(name) or []
     out = []
     for w in first['waiters']:

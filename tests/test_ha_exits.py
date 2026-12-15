@@ -946,8 +946,9 @@ AUTOMATIONS = {
     # version, status and ca of the helper, in ha.reading() (READ_SITES)
     ('pegaprox/core/qnetd.py', 'kick_refresh'): (1, 'read'),
     # the deadline of one SSH command: it closes that channel of this process (the login,
-    # while the exec request is still unanswered), nothing is sent to anyone
-    ('pegaprox/core/nodejobs.py', 'exec_bounded'): (1, 'local'),
+    # while the exec request is still unanswered), nothing is sent to anyone; and the reader
+    # of its stderr beside stdout, on the same channel
+    ('pegaprox/core/nodejobs.py', 'exec_bounded'): (2, 'local'),
     ('pegaprox/core/v2p.py', '_ssh_pipe_transfer'): (1, 'read'),
     # verify=full: the md5 of the ESXi source file and of the node's copy side by side; the
     # node side runs on ha.carry, with the mark of the job it checks for
@@ -961,6 +962,9 @@ AUTOMATIONS = {
     ('pegaprox/utils/realtime.py', 'push_immediate_update'): (1, 'read'),
     ('pegaprox/utils/vnc_polling.py', 'VncPollSession.__init__'): (1, 'console'),
     ('pegaprox/utils/vnc_polling.py', '_start_reaper_once'): (1, 'console'),
+    # MK Dec 2026 - a polling console ended from outside (its session ended, or its next console
+    # needs the place) is dropped in a greenlet: the console registry is held there
+    ('pegaprox/utils/vnc_polling.py', 'end_later'): (1, 'console'),
     ('pegaprox/utils/vnc_tunnel.py', 'TunnelEndpoint.__init__'): (1, 'console'),
     ('pegaprox/utils/vnc_tunnel.py', '_echo_server'): (1, 'console'),
     ('pegaprox/utils/vnc_tunnel.py', '<module>'): (3, 'console'),

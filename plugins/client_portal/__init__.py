@@ -9,6 +9,7 @@ Hoster configures allowed actions via config.json.
 import os
 import re
 import json
+import functools
 import ipaddress
 import logging
 import math
@@ -236,14 +237,13 @@ def _get_my_vms(extras=False):
             # get IP addresses if guest agent available
             if cfg.get('show_ip_addresses', True) and vm.get('status') == 'running':
                 try:
-                    host = mgr.host
                     node = vm.get('node')
                     vt = vm.get('type', 'qemu')
                     if vt == 'qemu' and _agent_silent(cluster_id, vmid):
                         pass   # its agent did not answer a minute ago
                     elif vt == 'qemu':
                         agent_resp = mgr._api_get(
-                            f"https://{host}:8006/api2/json/nodes/{node}/qemu/{vmid}/agent/network-get-interfaces"
+                            f"{_pve_base(mgr)}/nodes/{node}/qemu/{vmid}/agent/network-get-interfaces"
                         )
                         if agent_resp.status_code != 200:
                             _agent_did_not_answer(cluster_id, vmid)
@@ -260,7 +260,7 @@ def _get_my_vms(extras=False):
                     elif vt == 'lxc':
                         # LXC: IPs from config
                         cfg_resp = mgr._api_get(
-                            f"https://{host}:8006/api2/json/nodes/{node}/lxc/{vmid}/interfaces"
+                            f"{_pve_base(mgr)}/nodes/{node}/lxc/{vmid}/interfaces"
                         )
                         if cfg_resp.status_code == 200:
                             interfaces = cfg_resp.json().get('data', [])
@@ -636,17 +636,24 @@ _ANY_CDROM = re.compile(r'(?:ide|sata|scsi)\d+')
 
 
 def _iso_of(raw):
-    """(ISO, drive) of the VM's CD-ROM drive, ide2 (where the portal mounts one) first; (None,
-    None) for an empty drive, the node's own drive and a path of the node."""
-    from pegaprox.api.blueprints import _volume
+    """(ISO, drive, loaded) of the VM's CD-ROM drives, ide2 (where the portal mounts one) first:
+    the first drive with an ISO of a storage, else the first one with other media in it (the
+    node's own drive, a path of the node, a volume that is no ISO), whose name is not handed
+    out but which can be ejected all the same; (None, None, False) when every drive is empty.
+    The Cloud-Init drive is no CD the customer put in."""
+    from pegaprox.api.blueprints import _CLOUDINIT, _volume
     keys = sorted((k for k in raw if isinstance(k, str) and _ANY_CDROM.fullmatch(k)), key=lambda k: k != 'ide2')
+    other = None
     for key in keys:
         line = raw.get(key)
         if isinstance(line, str) and 'media=cdrom' in line.split(',')[1:]:
             vol = _volume(line)
+            if vol in ('', 'none') or _CLOUDINIT.fullmatch(vol):
+                continue
             if _ISO_VOLID.fullmatch(vol) and not any(unicodedata.category(c)[0] == 'C' for c in vol):
-                return vol, key
-    return None, None
+                return vol, key, True
+            other = other or key
+    return None, other, other is not None
 
 
 def _agent_on(raw):
@@ -776,7 +783,9 @@ def _vm_details():
         out['memory_mb'] = _num_or(row.get('maxmem')) // (1024 * 1024)
     out['disks'] = _disks_of(raw, vm_type)
     if vm_type == 'qemu':
-        out['cdrom'], drive = _iso_of(raw)
+        # MK Dec 2026 - whether the drive holds something apart from the name shown: a disc of
+        # the node or a volume that is no ISO has no name here and is ejected all the same
+        out['cdrom'], drive, out['cdrom_media'] = _iso_of(raw)
         # the drive the eject goes to; a SCSI one the portal does not write
         out['cdrom_drive'] = drive if drive and _CDROM_DRIVE.match(drive) else None
         ciuser = _plain_text(raw.get('ciuser'), 64)
@@ -898,13 +907,12 @@ def _vm_power():
 
         node = vm.get('node')
         vm_type = vm.get('type', 'qemu')
-        host = mgr.host
 
         action_map = {
-            'start': f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/status/start",
-            'stop': f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/status/stop",
-            'shutdown': f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/status/shutdown",
-            'reboot': f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/status/reboot",
+            'start': f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/status/start",
+            'stop': f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/status/stop",
+            'shutdown': f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/status/shutdown",
+            'reboot': f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/status/reboot",
         }
 
         url = action_map.get(action)
@@ -995,7 +1003,6 @@ def _vm_snapshots():
         return {'error': 'Cluster not found'}
 
     mgr = cluster_managers[cluster_id]
-    host = mgr.host
 
     # find VM
     try:
@@ -1012,7 +1019,7 @@ def _vm_snapshots():
     if request.method == 'GET':
         # list snapshots
         try:
-            resp = mgr._api_get(f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/snapshot")
+            resp = mgr._api_get(f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/snapshot")
             if resp.status_code == 200:
                 snaps = [s for s in resp.json().get('data', []) if s.get('name') != 'current']
                 return {'snapshots': snaps, 'max': cfg.get('max_snapshots_per_vm', 5)}
@@ -1029,7 +1036,7 @@ def _vm_snapshots():
         # check limit
         max_snaps = cfg.get('max_snapshots_per_vm', 5)
         try:
-            resp = mgr._api_get(f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/snapshot")
+            resp = mgr._api_get(f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/snapshot")
             if resp.status_code == 200:
                 existing = [s for s in resp.json().get('data', []) if s.get('name') != 'current']
                 if len(existing) >= max_snaps:
@@ -1039,7 +1046,7 @@ def _vm_snapshots():
 
         try:
             snap_resp = mgr._api_post(
-                f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/snapshot",
+                f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/snapshot",
                 data={'snapname': snap_name, 'description': description}
             )
             if snap_resp.status_code == 200:
@@ -1125,7 +1132,6 @@ def _vm_snapshot_delete():
         return {'error': 'Cluster not found'}
 
     mgr = cluster_managers[cluster_id]
-    host = mgr.host
 
     try:
         resources = mgr.get_vm_resources()
@@ -1139,7 +1145,7 @@ def _vm_snapshot_delete():
         if not _valid_snapshot_name(snapname):
             return {'error': 'Invalid snapshot name'}
         resp = mgr._api_delete(
-            f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/snapshot/{snapname}"
+            f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/snapshot/{snapname}"
         )
         if resp.status_code == 200:
             from pegaprox.utils.audit import log_audit
@@ -1320,7 +1326,7 @@ def _mount_iso():
         refused = _cdrom_slot_refused(mgr, node, int(vmid), drive, empty_ok=True)
         if refused:
             return refused
-        url = f"https://{mgr.host}:8006/api2/json/nodes/{node}/qemu/{vmid}/config"
+        url = f"{_pve_base(mgr)}/nodes/{node}/qemu/{vmid}/config"
         resp = mgr._api_post(url, data={drive: f'{iso_volid},media=cdrom'})
         if resp.status_code == 200:
             from pegaprox.utils.audit import log_audit
@@ -1387,7 +1393,7 @@ def _unmount_iso():
         refused = _cdrom_slot_refused(mgr, node, int(vmid), drive, empty_ok=False)
         if refused:
             return refused
-        url = f"https://{mgr.host}:8006/api2/json/nodes/{node}/qemu/{vmid}/config"
+        url = f"{_pve_base(mgr)}/nodes/{node}/qemu/{vmid}/config"
         resp = mgr._api_post(url, data={drive: 'none,media=cdrom'})
         if resp.status_code == 200:
             from pegaprox.utils.audit import log_audit
@@ -2056,6 +2062,10 @@ def _configure_new_vm(mgr, node, cluster_id, new_vmid, form, facts, username):
     if cloned.get('_cicustom_user'):
         # PVE would write that file as the user data, without the login asked for
         return 'the template brings its own Cloud-Init user data'
+    if not cloned.get('cloudinit'):
+        # MK Dec 2026 - the drive was taken off the template after its check: the clone would
+        # boot without the login asked for, and the customer could not get in
+        return 'the template has no Cloud-Init drive any more'
     boot = cloned.get('boot_disk') or facts['boot_disk']
     boot_gb = cloned.get('_boot_gb') or facts['_boot_gb']
     if form['disk'] < boot_gb:
@@ -2157,6 +2167,27 @@ def _create_vm():
         return _clone_for_customer(username, tenant_id, vc, form)
     finally:
         _vm_create_slot_free(tenant_id)
+
+
+def _hold_clone_in_doubt(tenant_id, cluster_id, new_vmid, adds, holds):
+    """MK Dec 2026 - the clone's call or its wait failed, so whether it still runs is not known:
+    a call that timed out may have started it, and a clone the wait gave up on may still finish.
+    Its size stays counted as a grow hold on its VMID in place of the two holds the end of the
+    create releases. That goes once the cluster lists no such VMID (PVE refused the clone or
+    removed a failed one), once the VM shows at its full size (it finished after all), or when
+    it runs out. The VMID needs no claim of ours any more: PVE wrote the clone's config before
+    it answered and refuses the ID to anyone else."""
+    from pegaprox.utils import rbac
+    if not holds:
+        return
+    try:
+        with rbac.quota_tenant_lock(tenant_id):
+            rbac.quota_hold(tenant_id, cluster_id, {k: adds[k] for k in ('cores', 'memory_gb', 'disk_gb')},
+                            vmids=[new_vmid], grow=True, base={})
+    except Exception:
+        # the two holds stay then, until they run out: counted too long rather than not at all
+        logging.exception(f'[client_portal] VM {new_vmid}: could not hold the quota of a clone in doubt')
+        del holds[:]
 
 
 def _clone_for_customer(username, tenant_id, vc, form):
@@ -2261,6 +2292,7 @@ def _clone_for_customer(username, tenant_id, vc, form):
                       f'{cluster_id}/{node} ({str(res.get("error"))[:200]}); if the call timed out, check the '
                       f'node for a VM {new_vmid}',
                       cluster=cluster_name, cluster_id=cluster_id)
+            _hold_clone_in_doubt(tenant_id, cluster_id, new_vmid, adds, holds)
             return {'error': 'VM creation failed (cloning the template failed) - contact your administrator'}, 500
         upid = res.get('data')
         if not upid or not mgr._wait_for_task(node, upid, timeout=1800):
@@ -2274,6 +2306,7 @@ def _clone_for_customer(username, tenant_id, vc, form):
                       f'Client portal: cloning template {template} to VM {new_vmid} failed on {cluster_id}/{node}; '
                       f'check the node for a VM {new_vmid} or volumes left behind',
                       cluster=cluster_name, cluster_id=cluster_id)
+            _hold_clone_in_doubt(tenant_id, cluster_id, new_vmid, adds, holds)
             return {'error': 'VM creation failed (cloning the template failed) - contact your administrator'}, 500
 
         if holds:
@@ -2439,6 +2472,19 @@ def _destroy_guest():
     return {'success': True, 'vmid': vmid_int}
 
 
+# MK Dec 2026 - the plugin dispatcher (api/plugins.py) hands GET, POST, PUT and DELETE alike to
+# a handler, and the app's CSRF check (Origin / X-Requested-With) looks at the writing methods
+# only. A route here that changes something answers POST and nothing else, so a link or an
+# image on another site cannot reach it with the customer's session.
+def _post_only(handler):
+    @functools.wraps(handler)
+    def guarded():
+        if request.method != 'POST':
+            return {'error': 'Method not allowed', 'code': 'METHOD_NOT_ALLOWED'}, 405, {'Allow': 'POST'}
+        return handler()
+    return guarded
+
+
 def register(app):
     """Register plugin routes"""
     register_plugin_route('client_portal', 'config', _get_portal_config)
@@ -2447,21 +2493,21 @@ def register(app):
     register_plugin_route('client_portal', 'vm/details', _vm_details)
     register_plugin_route('client_portal', 'vm/rrd', _vm_rrd)
     register_plugin_route('client_portal', 'ct/create-options', _ct_create_options)
-    register_plugin_route('client_portal', 'ct/create', _create_ct)
+    register_plugin_route('client_portal', 'ct/create', _post_only(_create_ct))
     register_plugin_route('client_portal', 'vm/create-options', _vm_create_options)
-    register_plugin_route('client_portal', 'vm/create', _create_vm)
+    register_plugin_route('client_portal', 'vm/create', _post_only(_create_vm))
     register_plugin_route('client_portal', 'vm/destroy-options', _destroy_options)
-    register_plugin_route('client_portal', 'vm/destroy', _destroy_guest)
-    register_plugin_route('client_portal', 'vm/power', _vm_power)
+    register_plugin_route('client_portal', 'vm/destroy', _post_only(_destroy_guest))
+    register_plugin_route('client_portal', 'vm/power', _post_only(_vm_power))
     register_plugin_route('client_portal', 'vm/console', _vm_console)
     register_plugin_route('client_portal', 'vm/snapshots', _vm_snapshots)
-    register_plugin_route('client_portal', 'vm/snapshot-rollback', _vm_snapshot_rollback)
-    register_plugin_route('client_portal', 'vm/snapshot-delete', _vm_snapshot_delete)
-    register_plugin_route('client_portal', 'account/change-password', _change_password)
+    register_plugin_route('client_portal', 'vm/snapshot-rollback', _post_only(_vm_snapshot_rollback))
+    register_plugin_route('client_portal', 'vm/snapshot-delete', _post_only(_vm_snapshot_delete))
+    register_plugin_route('client_portal', 'account/change-password', _post_only(_change_password))
     # ISO mount for portal customers
     register_plugin_route('client_portal', 'vm/isos', _list_allowed_isos)
-    register_plugin_route('client_portal', 'vm/iso-mount', _mount_iso)
-    register_plugin_route('client_portal', 'vm/iso-unmount', _unmount_iso)
+    register_plugin_route('client_portal', 'vm/iso-mount', _post_only(_mount_iso))
+    register_plugin_route('client_portal', 'vm/iso-unmount', _post_only(_unmount_iso))
     # NS May 2026 — read-only view of snapshot policies that affect the
     # caller's VMs, plus latest run history. Lets customers see "yes my DB
     # gets snapshotted hourly" without any management surface.

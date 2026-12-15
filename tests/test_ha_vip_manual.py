@@ -244,7 +244,7 @@ def test_a_member_that_may_not_hold_it_is_named_with_its_fix(man, seed):
     assert r.status_code == 409 and r.get_json()['code'] == 'HA_VIP_CONFIRM'
     found = {(f['code'], f['member']) for f in r.get_json()['findings']}
     assert ('VIP_NOT_EVERYWHERE', IDS['b']) in found
-    r = man.put({'enabled': True, 'v4': VIP, 'accept': ['VIP_NOT_EVERYWHERE']})
+    r = man.put({'enabled': True, 'v4': VIP, 'accept_warnings': [{'code': 'VIP_NOT_EVERYWHERE', 'member': IDS['b']}]})
     assert r.status_code == 200, r.data
     row = next(m for m in r.get_json()['vip']['members'] if m['instance_id'] == IDS['b'])
     assert row['families']['v4']['ready'] is False and 'CAP_NET_ADMIN and CAP_NET_RAW' in row['families']['v4']['why']

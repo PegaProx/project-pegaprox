@@ -33,7 +33,8 @@ def CHECK(member):
 
 def SAVE(member, pw, accept=(), seen=None):
     body = {'enabled': True, 'v4': VIP, 'v6': '', 'hostname': 'pegaprox.example.com', 'announce_s': 60,
-            'interfaces': {IDS['a']: '', member: 'ens18'}, 'accept': list(accept), 'user_password': pw}
+            'interfaces': {IDS['a']: '', member: 'ens18'}, 'accept': list(accept),
+            'accept_warnings': [{'code': c, 'member': member} for c in accept], 'user_password': pw}
     if seen is not None:
         body['seen'] = seen
     return body
@@ -56,7 +57,9 @@ def test_the_ui_test_pins_these_bodies():
     ui = _read('tests', 'test_ha_vip_ui.py')
     assert ("{'enabled': True, 'v4': VIP, 'v6': '', 'hostname': 'pegaprox.example.com', 'announce_s': 60,\n"
             "                        'interfaces': {OWN: '', B: 'ens19', C: ''}, 'dry_run': True}") in ui
-    assert "'accept': ['VIP_NOT_EVERYWHERE'],\n                        'user_password': PASSWORD,\n" in ui
+    assert ("'accept': ['VIP_NOT_EVERYWHERE'],\n                        # each warning ticked with the member it is about\n"
+            "                        'accept_warnings': [{'code': 'VIP_NOT_EVERYWHERE', 'member': C}],\n"
+            "                        'user_password': PASSWORD,\n") in ui
     assert "'seen': {'config': None, 'interfaces': {OWN: '', B: '', C: ''}}}" in ui
 
 

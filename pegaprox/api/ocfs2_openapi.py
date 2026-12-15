@@ -262,7 +262,7 @@ def _plan():
                    {'type': 'integer', 'minimum': 1, 'maximum': ocfs2_state.PLAN_NODES_MAX}),
                 _q('dead_time', f'{creates}, dead-time: standard (default) or fast',
                    {'type': 'string', 'enum': list(ocfs2_eval.DEAD_TIME_MODES)}),
-                _q('snapshot_mode', f'{stores}: default internal',
+                _q('snapshot_mode', f'{creates}, {stores}: default internal',
                    {'type': 'string', 'enum': list(ocfs2_state.SNAPSHOT_MODES)}),
                 _q('preallocation', f'{creates}, {stores}: how new disks take their space; default metadata, '
                                     f'datastore-import keeps the one of a storage it takes over',
@@ -270,8 +270,9 @@ def _plan():
                 _q('thin_ack', f'{creates}, {stores}: 1 acknowledges that thin disks can lose writes on the current '
                                f'kernels; a plan that sets preallocation off is refused without it (default 0)',
                    _FLAG),
-                _q('guest_trim', f'{stores}: 1 puts discard=on on the disks PegaProx makes there (default 0)', _FLAG),
-                _q('space_reclaim', f'{stores}: the daily trim (default daily)',
+                _q('guest_trim', f'{creates}, {stores}: 1 puts discard=on on the disks PegaProx makes there '
+                                 f'(default 0)', _FLAG),
+                _q('space_reclaim', f'{creates}, {stores}: the daily trim (default daily)',
                    {'type': 'string', 'enum': list(ocfs2_state.RECLAIM_MODES)}),
                 _q('release', 'datastore-mount: 1 brings back a datastore whose fsck did not end clean (default 0)',
                    _FLAG),
@@ -446,7 +447,8 @@ def _options():
                 '400': 'Bad request: aio_autofix, ha_maintenance, ha_expected and pause_on_error, true or false, '
                        'at least one of them',
                 '403': _SWITCH_403,
-                '404': 'Cluster not found, or PegaProx manages no OCFS2 domain in this cluster',
+                '404': 'Cluster not found, or PegaProx manages no OCFS2 domain in this cluster, or the domain was '
+                       'gone when the change was to be kept (nothing changed; a job started before it is named)',
                 # no plan here: the job reads the domain row again, a vanished one is refused
                 '409': 'A job holds the claim of the domain (claim_held), a node or region change is not '
                        'finished (domain_change_pending), the database holds more than one OCFS2 domain for '
@@ -467,7 +469,8 @@ def _options():
                 '202': _STARTED_202,
                 '400': 'Bad request: guests is no list of {vmid, drives}, or names a VM or drive the '
                        'status does not list',
-                '403': _SWITCH_403,
+                '403': _SWITCH_403 + ', or vm.config is missing on one of the VMs the fix would change (those it '
+                                     'takes from the status as well)',
                 '404': 'Cluster not found, or PegaProx manages no OCFS2 datastore in this cluster',
                 '409': 'No VM is listed with a drive on io_uring, or a fix of the aio settings runs '
                        'in this cluster already',
@@ -707,9 +710,15 @@ def _operations():
                 'accept_quorum_risk': {'type': 'boolean', 'description': 'a run paused for its quorum goes on'},
                 'accept_ocfs2_risk': {'type': 'boolean', 'description': 'a run its OCFS2 domain paused goes on past '
                                                                          'ocfs2_busy or ocfs2_domain_small'},
+                'hold': {'type': 'object', 'description': 'with accept_ocfs2_risk: the hold that was accepted, as '
+                                                          'paused_details shows it',
+                         'properties': {'node': {'type': 'string'}, 'code': {'type': 'string'}}},
                 'typed': dict(typed_node, description='the node name, for ocfs2_domain_small')}), required=False),
             'responses': {'400': 'Bad request: not paused, nothing to accept for this pause, or the node name not typed '
-                                 'for ocfs2_domain_small (code typed)'},
+                                 'for ocfs2_domain_small (code typed)',
+                          '409': 'With accept_ocfs2_risk: the run is held for another node or code than hold names '
+                                 '(code OCFS2_HOLD_CHANGED, with the hold of now); or it is being continued or '
+                                 'cancelled right now'},
         },
         ('/api/clusters/{cluster_id}/storage-balancing/migrate', 'post'): {'responses': {'409': fill_409}},
         (f'{guest}/disks', 'post'): {'responses': {'409': new_disk_409, '500': 'The disk could not be added'}},
@@ -719,7 +728,8 @@ def _operations():
         (f'{guest}/snapshots', 'post'): {'responses': {
             '200': 'The snapshot task started: {message, task}, and warning (an English text) when the VM has a '
                    'qcow2 disk on an OCFS2 storage that keeps snapshots inside the qcow2: while the snapshot exists '
-                   'those images grow at their end again',
+                   'those images grow at their end again. With it warning_code ocfs2_snapshot_in_qcow2 and '
+                   'warning_params {vmid, storages}, to say it in another language',
             '409': 'An OCFS2 datastore with a volume of the guest (or its RAM state) is at its fill limit, or its fill '
                    'level cannot be read (code OCFS2_FILL_LOCKED)',
             '500': 'The snapshot could not be taken'}},
@@ -792,7 +802,8 @@ def _datapath():
                 '202': _STARTED_202,
                 '400': 'Bad request: guests is no list of {vmid, drives}, what names another change, or a VM or '
                        'drive the status does not list for this fix',
-                '403': _SWITCH_403,
+                '403': _SWITCH_403 + ', or vm.config is missing on one of the VMs the fix would change (those it '
+                                     'takes from the status as well)',
                 '404': 'Cluster not found, or PegaProx manages no OCFS2 datastore in this cluster',
                 '409': 'No VM is listed with a drive this fix changes, or a drive fix runs in this cluster already',
                 '503': _WRITE_503,
@@ -815,7 +826,10 @@ def _datapath():
             'requestBody': _json({'digest': _DIGEST, 'password': _PASSWORD}, required=('digest', 'password')),
             'responses': {
                 **_PASSWORD_WRITE,
-                '403': _SWITCH_403 + '; the job ends failed where vm.config is missing on one of the VMs',
+                # the VMs are known only to the plan the job reads under its claim
+                '202': _PLANNED_202 + '. A VM it would guard on which the caller lacks vm.config is such a '
+                                      'reason: the job ends failed and names it',
+                '403': _SWITCH_403,
             },
         },
         (f'{BASE}/fast-clone', 'get'): {
@@ -1038,7 +1052,8 @@ def _kernel_checks():
                 '400': 'Bad request: enabled is not true or false',
                 '401': _PASSWORD_401,
                 '403': 'The caller has not the Admin role or does not reach the whole cluster',
-                '404': 'Cluster not found, or PegaProx manages no OCFS2 domain in it',
+                '404': 'Cluster not found, or PegaProx manages no OCFS2 domain in it, or the domain was gone when '
+                       'the switch was to be kept',
                 '409': 'The cluster has more than one OCFS2 domain in the database',
                 '429': _TOO_MANY_429,
                 '500': 'The OCFS2 domains could not be read',
@@ -1096,7 +1111,9 @@ def _guest_timeouts():
                        'value that reads back counts as done. failed codes are those of GET plus write_failed, '
                        'not_taken and unconfirmed (the change was sent and did not report back as set: no answer '
                        'before the call ended, or an agent error or an answer that cannot be read once Proxmox VE '
-                       'took it; no guest gets a change after the answer)',
+                       'took it). No new command goes to a guest after the answer, but one the guest agent '
+                       'took already can still finish there: an unconfirmed guest may change after the answer, '
+                       'so read it again before you set it once more',
                 '400': 'Bad request: domain or guests is not one',
                 '401': _PASSWORD_401,
                 '403': _SWITCH_403 + ', or vm.config or vm.console is missing on one of the guests',

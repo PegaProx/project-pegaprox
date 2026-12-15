@@ -767,7 +767,10 @@ def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk
                         pass
             if rows is not None:
                 seen[cid] = rows
-        pending = _pending_usage(tenant_id, seen, retire=not observe)
+        # MK Dec 2026 - only a check under the tenant's lock retires holds, whatever the
+        # caller passed: a display that read the guests before a hold was placed (no lock,
+        # no observe=True) ended that hold early, and the growth behind it went uncounted
+        pending = _pending_usage(tenant_id, seen, retire=not observe and _holds_quota_lock(tenant_id))
         used_vms += pending['vms']
         used_cores += pending['cores']
         used_mem += pending['memory_gb']
@@ -868,6 +871,11 @@ _DISK_ALLOC_RETRY = 60
 _disk_alloc_cache = {}      # (cluster id, id(manager)) -> (read at, {vmid: GB} or None)
 
 
+class _PartialAllocations(dict):
+    """{vmid: GB} of the storage lists that answered when another did not: a lower bound
+    for each guest, never taken for a whole read."""
+
+
 def guest_disk_allocations(cluster_id, mgr, max_age=_DISK_ALLOC_TTL):
     """{vmid: GB} of the volumes each guest has on the cluster's storages (every disk of a
     VM, every mount point of a container, detached ones too), from the storage content
@@ -881,21 +889,29 @@ def guest_disk_allocations(cluster_id, mgr, max_age=_DISK_ALLOC_TTL):
     now = time.time()
     if hit and now - hit[0] < max_age:
         return hit[1]
+    lower = {}
     try:
-        got = _read_disk_allocations(mgr)
+        got = _read_disk_allocations(mgr, lower)
     except Exception as e:
         logging.debug(f"[quota] storage contents of {cluster_id} unreadable: {e}")
         got = None
     if got is None:
         # the last good answer beats none; asked again in a minute, not on every check
         got = hit[1] if hit else None
+        # MK Dec 2026 - with no whole read yet, what the lists that answered hold is still
+        # on the storages: a lower bound beats maxdisk alone, and it never stands in for a
+        # whole read later
+        if (got is None or isinstance(got, _PartialAllocations)) and lower:
+            got = _PartialAllocations(lower)
         _disk_alloc_cache[key] = (now - max_age + _DISK_ALLOC_RETRY, got)
         return got
     _disk_alloc_cache[key] = (now, got)
     return got
 
 
-def _read_disk_allocations(mgr):
+def _read_disk_allocations(mgr, lower=None):
+    """{vmid: GB}, None when not every storage list answered; then lower (a dict) gets the
+    sums of the lists that did."""
     base = f"https://{mgr.host}:{mgr.api_port}/api2/json"
     r = mgr._api_get(f"{base}/cluster/resources", params={'type': 'storage'}, timeout=15)
     if getattr(r, 'status_code', None) != 200:
@@ -932,7 +948,8 @@ def _read_disk_allocations(mgr):
     # MK Dec 2026 - a storage whose list did not answer counted as empty, and the smaller sum
     # was kept for the whole TTL: without every list the read did not answer, and the last
     # whole one stands (guest_disk_allocations)
-    if len(got) < len(lists) or any(got.get(f'{n}/{s}') is None for n, s in lists):
+    whole = len(got) >= len(lists) and all(got.get(f'{n}/{s}') is not None for n, s in lists)
+    if not whole and lower is None:
         return None
     vols = {}
     for where, items in got.items():
@@ -948,6 +965,9 @@ def _read_disk_allocations(mgr):
     out = {}
     for vmid, gb in vols.values():
         out[vmid] = out.get(vmid, 0.0) + gb
+    if not whole:
+        lower.update(out)
+        return None
     return out
 
 
@@ -1126,6 +1146,15 @@ def quota_tenant_lock(tenant_id):
     if lk is None:
         lk = _quota_tenant_locks.setdefault(tenant_id, threading.RLock())
     return lk
+
+
+def _holds_quota_lock(tenant_id):
+    """Whether this thread (greenlet) holds the tenant's quota lock. False when unsure."""
+    lk = _quota_tenant_locks.get(tenant_id)
+    try:
+        return bool(lk is not None and lk._is_owned())
+    except Exception:
+        return False
 
 
 def quota_hold(tenant_id, cluster_id, adds, vmids=(), grow=False, base=None, ttl=None,
@@ -2050,18 +2079,22 @@ def user_vm_access(user: dict, cluster_id: str, permission: str = 'vm.view'):
     cluster_acls = acls.get(cluster_id, {})
     # a row that is no mapping (only the legacy JSON fallback hands one over) made
     # user_can_access_vm raise on its guest for anyone: a store that did not load, not no row
-    if any(not isinstance(a, dict) for a in cluster_acls.values()):
-        logging.error(f"[VM-ACL] an ACL row of {cluster_id} is unreadable - denying {permission} "
-                      f"for '{username}' on every guest of {cluster_id}")
-        return lambda vmid, vm_type=None: False
+    unreadable = any(not isinstance(a, dict) for a in cluster_acls.values())
     # a guest whose own row names the account (or '*') is decided by that row and nothing else
     by_row = {}
     for key, vm_acl in cluster_acls.items():
-        if vm_acl and acl_grants_user(vm_acl, username):
+        if isinstance(vm_acl, dict) and vm_acl and acl_grants_user(vm_acl, username):
             if vm_acl.get('inherit_role', True):
                 by_row[key] = permission in ACL_INHERITED_VM_PERMISSIONS
             else:
                 by_row[key] = permission in vm_acl.get('permissions', [])
+    if unreadable:
+        # MK Dec 2026 - a readable row naming the account still decides its own guest, as in
+        # user_can_access_vm, which reads that row before anything else; every other answer
+        # depends on the unreadable row and is no
+        logging.error(f"[VM-ACL] an ACL row of {cluster_id} is unreadable - denying {permission} "
+                      f"for '{username}' on every guest of {cluster_id} its own row does not grant")
+        return lambda vmid, vm_type=None: by_row.get(str(vmid)) is True
 
     # a grant table that could not be read skips the pool step and confines below
     pool_unread = False

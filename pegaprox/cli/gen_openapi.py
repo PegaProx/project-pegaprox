@@ -391,9 +391,17 @@ def _check_part(source, key, part):
     for k, v in part.items():
         if not isinstance(v, _PART_KEYS[k]):
             raise ValueError(f'{where}: {k} is a {_PART_KEYS[k].__name__}')
+    # MK Dec 2026 - a parameter needs a schema (OpenAPI wants a schema or a content), and a
+    # name twice in the query is two parameters keyed alike. A path parameter of the same
+    # name is another (name, in) and stays fine
+    names = set()
     for q in part.get('query', ()):
-        if not isinstance(q, dict) or not isinstance(q.get('name'), str) or set(q) - _QUERY_KEYS:
+        if not isinstance(q, dict) or not isinstance(q.get('name'), str) or set(q) - _QUERY_KEYS \
+                or not isinstance(q.get('schema'), dict):
             raise ValueError(f'{where}: a query parameter is {{name, required, schema, description}}')
+        if q['name'] in names:
+            raise ValueError(f"{where}: the query parameter {q['name']!r} is there twice")
+        names.add(q['name'])
     for status, text in part.get('responses', {}).items():
         if not (isinstance(status, str) and _STATUS.fullmatch(status) and isinstance(text, str) and text):
             raise ValueError(f'{where}: an answer is "<status>": "<text>", got {status!r}')
@@ -551,6 +559,11 @@ def main(argv=None):
     # a broken part stops the run here; build() would only log it and write the file without them
     hand = hand_written_parts()
     doc = spec(app, PEGAPROX_VERSION)
+    # MK Dec 2026 - and so does a part for a route that is gone: build() leaves it out with a
+    # warning, and the count below said it was in the file
+    stale = sorted(f'{m.upper()} {p}' for p, m in hand if m not in doc['paths'].get(p, {}))
+    if stale:
+        raise ValueError(f"hand-written parts for routes nothing serves: {', '.join(stale[:5])}")
     with open(args.out, 'w', encoding='utf-8') as fh:
         json.dump(doc, fh, indent=2, ensure_ascii=False, sort_keys=False)
         fh.write('\n')

@@ -324,3 +324,35 @@ def test_the_unit_can_write_the_trigger_the_kernel_log_and_its_marker():
     for k, v in (('NoNewPrivileges', 'yes'), ('ProtectHome', 'yes'), ('PrivateTmp', 'yes'), ('MemoryMax', '64M'),
                  ('TasksMax', '16')):
         assert u[k] == [v], k
+
+
+def test_an_old_abort_waits_for_the_replay_to_reach_the_unmount_of_its_device(node):
+    # MK Dec 2026 - the service starts again after the datastore was unmounted and mounted anew;
+    # reading the ring buffer takes longer than the 2 s an abort waits once the log is live.
+    # The node booted 120 s ago: every line stamped before that is the replay
+    major, minor = node.mm.split(':')
+    # 3 s of replay in steps of 0.1 s: longer than the 2 s an abort waits, and every gap far
+    # below the 0.5 s of quiet that ends the replay, also on a busy runner
+    fill = '\n'.join(f'sleep 0.1; echo "[{51 + k // 2:5d}.{(k % 2) * 500000:06d}] tg3 0000:01:00.0: link up"'
+                      for k in range(30))
+    node.rec('dmesg', f'''\
+        echo "[   50.000000] Aborting journal on device {node.dm}-553."
+        {fill}
+        echo "[   70.000000] ocfs2: Unmounting device ({major},{minor}) on (node 1)"
+        echo "[   71.000000] ocfs2: Mounting device ({major},{minor}) on (node 1, slot 0) with ordered data mode."
+        sleep 1
+    ''')
+    out = _run(node)
+    assert out.returncode == 0, out.stderr
+    assert _fenced(node) == '' and not os.path.exists(node.path(MARKER)), out.stdout
+
+
+def test_a_marker_whose_writes_failed_is_not_put_in_place(node):
+    # MK Dec 2026 - a write that fails (here: no byte may be written) before a mode change that
+    # works left an empty marker in place; the fence itself still goes on
+    _play(node, _abort(node.dm))
+    out = subprocess.run([os.path.join(node.real, 'bash'), '-c', 'trap "" XFSZ; ulimit -f 0; exec "$0" "$1"',
+                          os.path.join(node.real, 'bash'), os.path.join(PKG, 'ocfs2-jfence')],
+                         capture_output=True, text=True, env=node.env(), timeout=60)
+    assert 'could not be written' in out.stdout and 'SysRq b' in out.stdout, out.stdout
+    assert os.listdir(node.path('var/lib/pegaprox-ocfs2')) == []

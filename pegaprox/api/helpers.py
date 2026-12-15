@@ -1793,7 +1793,7 @@ def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
     and that is still in it gets one more try, and the negative affinity rules come back on.
     A node someone else put into maintenance is left alone. Returns what stays undone, for
     the log and the answer of a cancel: [{'kind': 'maintenance', 'node'}, {'kind': 'ha_rules',
-    'rules'}]."""
+    'rules'}]; a node an OCFS2 rejoin job takes out later is there with pending and job."""
     from pegaprox.core import rolling_runs
     state = rolling_runs.current(mgr) or {}
     try:
@@ -1830,6 +1830,9 @@ def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
             elif job:
                 # the job takes it out once its datastores are mounted again
                 rolling_runs.change(mgr, log=f"{nn}: maintenance ends through the OCFS2 rejoin job {job}")
+                # MK Dec 2026 - still in maintenance until then, and the report of a cancel
+                # is kept: a rejoin that fails later writes only its own job row
+                undone.append({'kind': 'maintenance', 'node': nn, 'pending': True, 'job': job})
             else:
                 rolling_runs.change(mgr, add={'failed_nodes': {'node': nn, 'error': 'Stuck in maintenance after rolling update'}},
                                     log=f"✗ {nn} STILL stuck - run `ha-manager crm-command node-maintenance "

@@ -506,6 +506,24 @@ def test_the_window_is_counted_on_the_clock_of_the_samples_and_ends_now(estate, 
     assert [s['ts'] for s in got['samples']] == [NOW - 600, NOW - 60, NOW + 3600, NOW + 7200]
 
 
+def test_a_sample_dated_ahead_does_not_pick_the_disk_of_a_path_or_the_path_of_a_key(estate, monkeypatch):
+    """MK Dec 2026 - the disk of a device path, and the device path of a key, came from the
+    newest sample under it, one dated ahead included: after the clock went back the history
+    of that disk then came back empty, though another disk had samples under the path."""
+    stored = _sampled(estate)
+    _add(stored.db)('c1', 'n1', [_row('serial:now', NOW - 120, '/dev/sdf'),
+                                 _row('serial:ahead', NOW + 7 * DAY, '/dev/sdf'),
+                                 _row('serial:moved', NOW - 600, '/dev/sdg'),
+                                 _row('serial:moved', NOW + 2 * DAY, '/dev/sdz')])
+    body = _body(stored.admin, query='disk=sdf')
+    assert (body['disk'], body['devpath'], body['count']) == ('serial:now', '/dev/sdf', 1), body
+    body = _body(stored.admin, query='key=serial:moved')
+    assert (body['devpath'], body['count']) == ('/dev/sdg', 1), body
+    # once the clock passed it, the sample counts like any other
+    monkeypatch.setattr(smart_history, '_now', lambda: float(NOW + 8 * DAY))
+    assert _body(stored.admin, query='disk=sdf&hours=48')['disk'] == 'serial:ahead'
+
+
 def test_a_health_nobody_said_is_null(estate):
     """The table keeps '' for a sample without a health text; the answer says null, as for
     every other value a disk does not report."""

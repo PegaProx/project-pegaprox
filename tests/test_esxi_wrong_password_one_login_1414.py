@@ -432,6 +432,48 @@ def test_the_clone_poll_stops_at_a_refused_login_instead_of_asking_all_day(monke
     assert any('ESXi refused the password for root@esx1.lab' in line for line in log), log
 
 
+def test_a_refusal_in_the_clone_steps_marks_the_task_so_a_bulk_run_stops(monkeypatch):
+    # MK Dec 2026 - the clone noted the refusal but the task did not say it: the next guest of a
+    # bulk run cleared the refusal and sent the password once more
+    clock = _Clock()
+    monkeypatch.setattr(time, 'sleep', clock.sleep)
+    monkeypatch.setattr(time, 'monotonic', clock.monotonic)
+
+    def node_cmd(argv, **kw):
+        return subprocess.CompletedProcess(argv, 255, '', 'root@esx1.lab: Permission denied '
+                                                          '(publickey,keyboard-interactive).\n')
+    monkeypatch.setattr(ha_transport, 'node_cmd', node_cmd)
+    log = []
+    task = types.SimpleNamespace(log=log.append, login_refused=False)
+    assert v2p._esxi_vmkfstools_clone('esx1.lab', 'root', 'pw2', 'ds1', 'app01', 'app01.vmdk',
+                                      '_pegaprox_clone_1', task=task, timeout=600) == (None, None)
+    assert task.login_refused is True
+    assert any('ESXi refused the password for root@esx1.lab' in line for line in log), log
+    # a launch that failed for another reason leaves the flag alone
+    monkeypatch.setattr(ha_transport, 'node_cmd', lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 1, '', 'vmkfstools: no such file\n'))
+    other = types.SimpleNamespace(log=log.append, login_refused=False)
+    assert v2p._esxi_vmkfstools_clone('esx1.lab', 'root', 'pw3', 'ds1', 'app01', 'app01.vmdk',
+                                      '_pegaprox_clone_1', task=other, timeout=600) == (None, None)
+    assert other.login_refused is False
+
+
+def test_a_run_that_fails_after_a_later_refusal_says_the_password_was_refused(monkeypatch):
+    monkeypatch.setattr(v2p, 'broadcast_sse', lambda *a, **k: None)
+    monkeypatch.setattr(v2p, 'log_audit', lambda *a, **k: None)
+    monkeypatch.setattr(v2p, '_pve_node_exec', lambda *a, **k: (0, '', ''))
+    for refused in (True, False):
+        pw = f'late-{refused}'
+        task = v2p.V2PMigrationTask('m1', 'vw1', 'vm-42', 'pve-cl', 'pve1', 'local-lvm',
+                                    config={'esxi_password': pw})
+        task._esxi_login = ('esx1.lab', 'root')
+        if refused:
+            ssh_mod.note_login_refused('esx1.lab', 'root', pw)
+        task.set_phase('failed', 'the copy failed')
+        assert task.login_refused is refused
+        assert task.esxi_password == ''
+
+
 # --- the run -------------------------------------------------------------------------------------
 
 class _Esxi:
@@ -576,3 +618,21 @@ def test_a_migration_refused_before_the_worker_looked_again_starts_no_other_gues
                for v in ('vm-1', 'vm-2', 'vm-3')), items
     assert run.state == 'stopped' and run.reason == v2p.esxi_password_refused('root', 'esx1.lab')
     assert run.password() is None
+
+
+@both
+def test_a_command_that_fails_after_the_login_sends_no_second_login(sshd, methods, monkeypatch):
+    """MK Dec 2026 - the host took the password, then refused the session channel: the
+    failed command went on to sshpass, a second login with the same password."""
+    s = sshd(methods)
+    monkeypatch.setattr(_Server, 'check_channel_request',
+                        lambda self, kind, chanid: paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED)
+    fallback = []
+    monkeypatch.setattr(ha_transport, 'node_cmd', lambda argv, **kw: fallback.append(argv) or
+                        types.SimpleNamespace(returncode=255, stdout='', stderr='refused'))
+    rc, out, err = ssh_mod._ssh_exec('127.0.0.1', 'root', GOOD, 'hostname', port=s.port, one_login=True)
+    events = _settled(s, 2)
+    assert rc != 0 and 'after the login' in err, err
+    assert fallback == [], 'the sshpass leg ran after the host took the password'
+    assert s.logins() == 1, events
+    assert not ssh_mod.login_refused('127.0.0.1', 'root', GOOD, port=s.port)

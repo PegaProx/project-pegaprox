@@ -88,7 +88,7 @@ def test_a_busy_mount_can_be_accepted_for_that_node_only(api, seed, db, root, fa
     cluster = api.set_manager(CID, _Domain())
     _start(api, root)
     assert _paused(cluster)
-    r = _resume(api, root, {'accept_ocfs2_risk': True})
+    r = _resume(api, root, {'accept_ocfs2_risk': True, 'hold': {'node': ONE, 'code': 'ocfs2_busy'}})
     assert r.status_code == 200, r.get_json()
     assert _until(lambda: (rolling_runs.current(cluster).get('paused_details') or {}).get('node') == TWO)
     state = rolling_runs.current(cluster)
@@ -100,13 +100,38 @@ def test_a_busy_mount_can_be_accepted_for_that_node_only(api, seed, db, root, fa
     _worker_gone()
 
 
+def test_a_yes_for_one_hold_does_not_take_the_run_past_another(api, seed, db, root, fast, gate):  # noqa: F811
+    """MK Dec 2026 - the dialog asked about ONE; by the time the yes came, the run was held on
+    TWO. The yes named no node and was taken for TWO, which nobody had looked at."""
+    gate.script = {(ONE, 'updating'): [_held('ocfs2_busy')], (TWO, 'updating'): [_held('ocfs2_busy', TWO)]}
+    cluster = api.set_manager(CID, _Domain())
+    _start(api, root)
+    assert _paused(cluster)
+    assert _resume(api, root, {'accept_ocfs2_risk': True, 'hold': {'node': ONE, 'code': 'ocfs2_busy'}}).status_code == 200
+    assert _until(lambda: (rolling_runs.current(cluster).get('paused_details') or {}).get('node') == TWO)
+    assert _paused(cluster)
+    # the dialog of ONE, sent again; one that names no hold; one that names another code
+    for shown in ({'node': ONE, 'code': 'ocfs2_busy'}, None, {'node': TWO, 'code': 'ocfs2_domain_small'}):
+        body = {'accept_ocfs2_risk': True, **({'hold': shown} if shown else {})}
+        r = _resume(api, root, body)
+        assert r.status_code == 409, (shown, r.get_json())
+        assert r.get_json()['code'] == 'OCFS2_HOLD_CHANGED' and r.get_json()['hold'] == {'node': TWO, 'code': 'ocfs2_busy'}
+    state = rolling_runs.current(cluster)
+    assert state['status'] == 'paused' and state['ocfs2_risk_accepted'] == [f'{ONE}:ocfs2_busy']
+    # the hold of now, as shown, goes on
+    assert _resume(api, root, {'accept_ocfs2_risk': True, 'hold': {'node': TWO, 'code': 'ocfs2_busy'}}).status_code == 200
+    _worker_gone()
+    assert rolling_runs.current(cluster)['ocfs2_risk_accepted'] == [f'{ONE}:ocfs2_busy', f'{TWO}:ocfs2_busy']
+
+
 def test_a_small_domain_is_accepted_only_with_the_node_typed(api, seed, db, root, fast, gate):  # noqa: F811
     gate.script = {(ONE, 'maintenance'): [_held('ocfs2_domain_small')]}
     cluster = api.set_manager(CID, _Domain())
     _start(api, root)
     assert _paused(cluster)
-    for body in ({'accept_ocfs2_risk': True}, {'accept_ocfs2_risk': True, 'typed': TWO},
-                 {'accept_ocfs2_risk': True, 'typed': [TWO]}):
+    shown = {'node': ONE, 'code': 'ocfs2_domain_small'}
+    for body in ({'accept_ocfs2_risk': True, 'hold': shown}, {'accept_ocfs2_risk': True, 'typed': TWO, 'hold': shown},
+                 {'accept_ocfs2_risk': True, 'typed': [TWO], 'hold': shown}):
         r = _resume(api, root, body)
         assert r.status_code == 400 and r.get_json()['code'] == 'typed', body
     for bad in ({'accept_ocfs2_risk': 'yes'}, {'accept_ocfs2_risk': True, 'typed': 5},
@@ -114,7 +139,7 @@ def test_a_small_domain_is_accepted_only_with_the_node_typed(api, seed, db, root
         assert _resume(api, root, bad).status_code == 400
     assert rolling_runs.current(cluster)['status'] == 'paused'
     # the panel sends the typed name as a list of one, like every other OCFS2 confirmation
-    assert _resume(api, root, {'accept_ocfs2_risk': True, 'typed': [ONE]}).status_code == 200
+    assert _resume(api, root, {'accept_ocfs2_risk': True, 'typed': [ONE], 'hold': shown}).status_code == 200
     _worker_gone()
     state = rolling_runs.current(cluster)
     assert state['status'] == 'completed' and state['ocfs2_risk_accepted'] == [f'{ONE}:ocfs2_domain_small']
@@ -217,3 +242,72 @@ def test_the_update_task_says_why_its_reboot_was_held():
     t.reboot_held = {'code': 'ocfs2_busy'}
     assert t.to_dict()['reboot_held'] == {'code': 'ocfs2_busy'}
     assert getattr(UpdateTask(ONE), 'reboot_held', None) is None
+
+
+# MK Dec 2026 - a Cancel during a gate's wait, a package step that did not work, and a node
+# whose only updates are the held OCFS2 packages
+
+def test_a_cancel_during_the_gate_is_not_overtaken_by_its_ok(api, seed, db, root, fast, monkeypatch):  # noqa: F811
+    cluster = api.set_manager(CID, _Domain())
+
+    def gate(mgr, node, phase, *, sleep, stop, accepted=(), include_reboot=False):
+        # the admin cancels while the gate looks, then the domain can spare the node
+        rolling_runs.change(cluster, status='cancelled')
+        return {'ok': True}
+    monkeypatch.setattr(ocfs2_maint, 'rolling_gate', gate)
+    _start(api, root)
+    _worker_gone()
+    assert not [c for c in cluster.calls if c[0] in ('enter', 'update')], cluster.calls
+    assert rolling_runs.current(cluster)['status'] == 'cancelled'
+
+
+def test_a_cancel_during_the_package_step_starts_no_update(api, seed, db, root, fast, gate, monkeypatch):  # noqa: F811
+    cluster = api.set_manager(CID, _Domain())
+
+    def update_packages(mgr, node, who='system'):
+        rolling_runs.change(cluster, status='cancelled')
+        return {'state': 'updated', 'message': ''}
+    monkeypatch.setattr(ocfs2_maint, 'update_packages', update_packages)
+    _start(api, root, ocfs2_packages=True)
+    _worker_gone()
+    assert ('update', ONE) not in cluster.calls, cluster.calls
+
+
+@pytest.mark.parametrize('state', ['failed', 'refused'])
+def test_held_packages_that_were_not_updated_fail_the_node(api, seed, db, root, fast, gate, monkeypatch,  # noqa: F811
+                                                           state):
+    cluster = api.set_manager(CID, _Domain())
+    monkeypatch.setattr(ocfs2_maint, 'update_packages',
+                        lambda mgr, node, who='system': {'state': state, 'message': 'apt held back'})
+    _start(api, root, ocfs2_packages=True)
+    assert _paused(cluster)
+    run = rolling_runs.current(cluster)
+    assert run['paused_reason'] == 'node_failure', run['logs']
+    assert [f['node'] for f in run['failed_nodes']] == [ONE]
+    assert ('update', ONE) not in cluster.calls and ONE not in (run.get('completed_nodes') or [])
+    rolling_runs.change(cluster, status='cancelled')
+    _worker_gone()
+
+
+@pytest.mark.parametrize('on', [True, False])
+def test_a_node_with_only_held_ocfs2_updates_is_not_skipped_when_they_are_asked_for(
+        api, seed, db, root, fast, gate, monkeypatch, on):  # noqa: F811
+    domain = {'cluster_id': CID, 'name': 'ppdomain0001', 'held': ['ocfs2-tools'],
+              'nodes': [{'node': n} for n in NODES]}
+    monkeypatch.setattr(ocfs2_maint, 'domain_of', lambda cid, node: domain if node in NODES else None)
+    seen = []
+
+    def update_packages(mgr, node, who='system'):
+        seen.append(node)
+        return {'state': 'updated', 'message': 'ocfs2-tools 1.8.8 -> 1.8.9'}
+    monkeypatch.setattr(ocfs2_maint, 'update_packages', update_packages)
+    # the ordinary list of the nodes is empty
+    cluster = api.set_manager(CID, _Domain(pending={n: 0 for n in NODES}))
+    _start(api, root, ocfs2_packages=on)
+    _worker_gone()
+    run = rolling_runs.current(cluster)
+    if on:
+        assert seen == list(NODES) and run['completed_nodes'] == list(NODES), run['logs']
+        assert not run.get('skipped_nodes')
+    else:
+        assert seen == [] and run['skipped_nodes'] == list(NODES)

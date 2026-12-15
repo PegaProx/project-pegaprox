@@ -160,6 +160,7 @@ def db():
     database = dbmod.get_db()
     _reset_rbac_caches()  # start each test with empty process-global caches
     _reset_storage_groups()
+    _forget_storage_looks()
     try:
         yield database
     finally:
@@ -181,6 +182,7 @@ def db():
         dbcrypto._HEAVY_CACHE.clear()
         _metrics_store.forget()
         _reset_storage_groups()
+        _forget_storage_looks()
         _forget_siem_events()
         shutil.rmtree(tmp, ignore_errors=True)
         _reset_rbac_caches()
@@ -466,6 +468,14 @@ def _reset_storage_groups():
     if mod is not None:
         mod.storage_clusters_config = {}
         mod._storage_clusters_loaded = True
+
+
+def _forget_storage_looks():
+    """MK Dec 2026 - the /storage list on_ocfs2 read lives a few seconds in a module global
+    (ocfs2_aio._storage_looks): one test's cluster answered the next one's with the same id."""
+    looks = getattr(sys.modules.get('pegaprox.background.ocfs2_aio'), '_storage_looks', None)
+    if looks is not None:
+        looks.clear()
 
 
 def _forget_siem_events():

@@ -28,7 +28,7 @@ from pegaprox.utils.rbac import (
     user_can_access_vm, invalidate_pool_cache, user_vm_access,
 )
 from pegaprox.utils.realtime import broadcast_sse, broadcast_update, push_immediate_update
-from pegaprox.core.config import load_config, save_config
+from pegaprox.core.config import load_config, save_config, save_cluster_row
 from pegaprox.core.manager import PegaProxManager, ha_cache_node_status, management_token_form
 from pegaprox.core.manager import hold_paused
 from pegaprox.core.xcpng import XcpngManager, XENAPI_AVAILABLE
@@ -232,8 +232,10 @@ def _caller_lists(cluster_id):
     pool grant. The rule of get_clusters for one cluster."""
     user = build_authz_user(request.session.get('user', ''), request.session)
     allowed = get_user_clusters(user)
-    if has_permission(user, 'cluster.view') and (allowed is None or cluster_id in allowed):
-        return True
+    # MK Dec 2026 - with cluster.view the list goes by the tenant alone and never looks at
+    # VM ACLs or pool grants, so one of those on another tenant's cluster names nothing here
+    if has_permission(user, 'cluster.view'):
+        return allowed is None or cluster_id in allowed
     from pegaprox.utils.rbac import load_vm_acls, acl_grants_user
     name = user.get('username', '')
     if any(acl_grants_user(acl, name) for acl in (load_vm_acls().get(cluster_id) or {}).values()):
@@ -264,6 +266,20 @@ def _already_added_refusal(manager, exclude=None):
     return jsonify({'error': f"This Proxmox VE cluster is added already, as '{name}'",
                     'code': 'cluster_already_added',
                     'existing_cluster': {'id': cid, 'name': name}}), 409
+
+
+def _drop_candidate(manager, token=True):
+    """A manager a re-configure built and connected but does not put in place: the API
+    token its connect made goes (`token`), and its connections are closed."""
+    if token and getattr(manager, 'cluster_type', 'proxmox') != 'xcpng':
+        _drop_minted_token(manager)
+    for close in (getattr(getattr(manager, '_session_cache', None), 'close', None),
+                  getattr(manager, 'disconnect', None)):
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
 
 
 def _drop_minted_token(manager):
@@ -714,28 +730,44 @@ def reconfigure_cluster(cluster_id):
         if not new_mgr.connect_to_proxmox():
             return jsonify({'error': f'Connection failed: {new_mgr.connection_error or "unknown"}',
                             'error_code': getattr(new_mgr, 'connection_error_code', None)}), 400
-        # MK Dec 2026 - pointed at a cluster that is added here under another entry
-        refused = _already_added_refusal(new_mgr, exclude=cluster_id)
-        if refused:
-            return refused
 
-    # MK Oct 2026 (#1136) - the dialog types the cluster's credential again, never the
-    # nodes' own passwords. Where it points the cluster elsewhere those go, as in
-    # _config_edit_checks, before the new manager resolves a single node
-    cleared = []
-    if cluster_type != 'xcpng':
-        moved = _moved_by_reconfigure(old_mgr.config, new_config, data)
-        if moved:
-            cleared = _drop_node_passwords(cluster_id, data.get('name') or cluster_id, moved)
+    # MK Dec 2026 - the connection test above takes seconds. A pause, a resume, a delete or
+    # another re-configure can land meanwhile, and an add of the same Proxmox VE cluster can
+    # publish its entry: the checks below and the swap go together, under the lock an add
+    # and a pause take as well, against the manager as it is now
+    with _adding:
+        now = cluster_managers.get(cluster_id)
+        if now is not old_mgr or cluster_paused(old_mgr):
+            _drop_candidate(new_mgr)
+            if now is None:
+                return jsonify({'error': 'Cluster not found'}), 404
+            return paused_refusal(now) or (jsonify({
+                'error': 'The cluster was changed while the connection was tested - nothing was '
+                         're-configured', 'code': 'CLUSTER_CHANGED'}), 409)
+        if cluster_type != 'xcpng':
+            # pointed at a cluster that is added here under another entry
+            refused = _already_added_refusal(new_mgr, exclude=cluster_id)
+            if refused:
+                _drop_candidate(new_mgr, token=False)
+                return refused
 
-    # Stop old manager, swap in new one
-    try:
-        old_mgr.stop()
-    except Exception:
-        pass
+        # MK Oct 2026 (#1136) - the dialog types the cluster's credential again, never the
+        # nodes' own passwords. Where it points the cluster elsewhere those go, as in
+        # _config_edit_checks, before the new manager resolves a single node
+        cleared = []
+        if cluster_type != 'xcpng':
+            moved = _moved_by_reconfigure(old_mgr.config, new_config, data)
+            if moved:
+                cleared = _drop_node_passwords(cluster_id, data.get('name') or cluster_id, moved)
 
-    new_mgr.start()
-    cluster_managers[cluster_id] = new_mgr
+        # Stop old manager, swap in new one
+        try:
+            old_mgr.stop()
+        except Exception:
+            pass
+
+        new_mgr.start()
+        cluster_managers[cluster_id] = new_mgr
     save_config()
 
     log_audit(username, 'cluster.reconfigured', f"Re-configured cluster: {data.get('name')} ({data.get('host')})")
@@ -828,6 +860,12 @@ def _pause_note(data):
         return None, (jsonify({'error': f'note may be {PAUSE_NOTE_MAX} characters at most'}), 400)
     if any(ord(c) < 32 and c not in '\n\t' for c in note) or '\x7f' in note:
         return None, (jsonify({'error': 'note must not contain control characters'}), 400)
+    # MK Dec 2026 - a lone surrogate (JSON lets one through as \ud800) is no text the
+    # database stores: refused here, before the cluster is held for a pause never saved
+    try:
+        note.encode('utf-8')
+    except UnicodeEncodeError:
+        return None, (jsonify({'error': 'note must be valid text'}), 400)
     return note, None
 
 
@@ -851,19 +889,33 @@ def pause_cluster(cluster_id):
     note, err = _pause_note(data)
     if err:
         return err
-    if cluster_paused(mgr):
-        return jsonify({'error': 'The cluster is paused already', 'code': 'CLUSTER_PAUSED',
-                        'paused': True}), 409
 
     user = request.session['user']
-    cfg = mgr.config
-    # first the flag: a call under way when this lands finds it and does not go out
-    cfg.paused = True
-    cfg.paused_by = user
-    cfg.paused_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
-    cfg.paused_note = note
-    hold_paused(mgr)
-    save_config()
+    # MK Dec 2026 - under the lock a re-configure and a resume swap the manager with, and on
+    # the manager as it is now: one that was swapped meanwhile is the one to hold
+    with _adding:
+        mgr = cluster_managers.get(cluster_id)
+        if mgr is None:
+            return jsonify({'error': 'Cluster not found'}), 404
+        if cluster_paused(mgr):
+            return jsonify({'error': 'The cluster is paused already', 'code': 'CLUSTER_PAUSED',
+                            'paused': True}), 409
+        cfg = mgr.config
+        before = (cfg.paused, cfg.paused_by, cfg.paused_at, cfg.paused_note)
+        # first the flag: a call under way when this lands finds it and does not go out
+        cfg.paused = True
+        cfg.paused_by = user
+        cfg.paused_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        cfg.paused_note = note
+        # its own row, checked: a pause the next start does not know of is none
+        try:
+            save_cluster_row(cluster_id)
+        except Exception as e:
+            cfg.paused, cfg.paused_by, cfg.paused_at, cfg.paused_note = before
+            logging.error(f"Could not store the pause of cluster {_sl(cluster_id)}: {e}")
+            return jsonify({'error': 'The pause could not be stored, so the cluster was not paused '
+                                     '- check the server logs'}), 500
+        hold_paused(mgr)
 
     log_audit(user, 'cluster.paused', f"Paused cluster {cfg.name}" + (f": {note}" if note else ''),
               cluster=cfg.name)
@@ -882,27 +934,46 @@ def resume_cluster(cluster_id):
     mgr, err = _pause_target(cluster_id)
     if err:
         return err
-    if not cluster_paused(mgr):
-        return jsonify({'error': 'The cluster is not paused', 'code': 'CLUSTER_NOT_PAUSED'}), 409
 
     user = request.session['user']
-    cfg = mgr.config
-    # the held manager keeps its paused config: whatever still holds that object makes no
-    # call with it. The new one is built from the row as it is stored, less the pause
-    try:
-        row = get_db().get_all_clusters().get(cluster_id)
-        if row is None:
-            raise LookupError('the row of the cluster cannot be read')
-        row.update(paused=False, paused_by='', paused_at='', paused_note='')
-        from pegaprox.app import _start_managers
-        _start_managers({cluster_id: row}, only=())
-        if cluster_managers.get(cluster_id) is mgr:
-            raise RuntimeError('no new manager was built')
-    except Exception as e:
-        # it stays paused, as it was
-        logging.error(f"Could not resume cluster {_sl(cluster_id)}: {e}")
-        return jsonify({'error': safe_error(e, 'The cluster could not be resumed')}), 500
-    save_config()
+    # MK Dec 2026 - the swap under the lock of a pause and a re-configure, on the manager as
+    # it is now; and the row is checked: a resume the next start does not know of holds the
+    # cluster again there, so one that cannot be stored puts the held manager back
+    with _adding:
+        mgr = cluster_managers.get(cluster_id)
+        if mgr is None:
+            return jsonify({'error': 'Cluster not found'}), 404
+        if not cluster_paused(mgr):
+            return jsonify({'error': 'The cluster is not paused', 'code': 'CLUSTER_NOT_PAUSED'}), 409
+        cfg = mgr.config
+        # the held manager keeps its paused config: whatever still holds that object makes no
+        # call with it. The new one is built from the row as it is stored, less the pause
+        try:
+            row = get_db().get_all_clusters().get(cluster_id)
+            if row is None:
+                raise LookupError('the row of the cluster cannot be read')
+            row.update(paused=False, paused_by='', paused_at='', paused_note='')
+            from pegaprox.app import _start_managers
+            _start_managers({cluster_id: row}, only=())
+            if cluster_managers.get(cluster_id) is mgr:
+                raise RuntimeError('no new manager was built')
+        except Exception as e:
+            # it stays paused, as it was
+            logging.error(f"Could not resume cluster {_sl(cluster_id)}: {e}")
+            return jsonify({'error': safe_error(e, 'The cluster could not be resumed')}), 500
+        try:
+            save_cluster_row(cluster_id)
+        except Exception as e:
+            new = cluster_managers.get(cluster_id)
+            cluster_managers[cluster_id] = mgr
+            if new is not None and new is not mgr:
+                try:
+                    new.stop()
+                except Exception:
+                    logging.exception(f"stopping the manager of an unstored resume of {_sl(cluster_id)}")
+            logging.error(f"Could not store the resume of cluster {_sl(cluster_id)}: {e}")
+            return jsonify({'error': 'The resume could not be stored, so the cluster stays paused '
+                                     '- check the server logs'}), 500
 
     log_audit(user, 'cluster.resumed', f"Resumed cluster {cfg.name}, paused by {cfg.paused_by or '-'} "
               f"since {cfg.paused_at or '-'}", cluster=cfg.name)
@@ -2387,10 +2458,12 @@ _whole_lists = {}     # cluster_id -> _WholeList of the snapshot asked for last
 class _WholeList:
     """One snapshot's body as jsonify made it, its tag and the codings made of it so far."""
 
-    def __init__(self, stamp, made):
+    def __init__(self, stamp, made, rows=None):
         import hashlib
         from pegaprox.utils.index_page import CODINGS
         self.stamp = stamp
+        # the list itself: two reads can carry the same time.time() stamp (a clock set back)
+        self.rows = rows
         self.raw = made.get_data()
         self.mimetype = made.mimetype
         self.tag = hashlib.sha256(self.raw).hexdigest()[:32]
@@ -2449,8 +2522,8 @@ def _whole_list_answer(cluster_id, rows, snapshot):
     from flask import Response, current_app
     from pegaprox.utils.index_page import negotiate
     held = _whole_lists.get(cluster_id)
-    if held is None or held.stamp != snapshot[0]:
-        held = _WholeList(snapshot[0], jsonify(rows))
+    if held is None or held.stamp != snapshot[0] or held.rows is not rows:
+        held = _WholeList(snapshot[0], jsonify(rows), rows)
         _whole_lists[cluster_id] = held
         for gone in [c for c in _whole_lists if c not in cluster_managers]:
             _whole_lists.pop(gone, None)
@@ -2570,6 +2643,9 @@ GUEST_ACTION_PERMS = ('vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.con
                       'vm.backup', 'vm.clone', 'vm.migrate', 'vm.delete')
 
 
+_XEN_POWER_ASKS = {'vm.start': 'xapi.vm.power', 'vm.stop': 'xapi.vm.power', 'vm.restart': 'xapi.vm.power'}
+
+
 @bp.route('/api/clusters/<cluster_id>/guest-permissions', methods=['GET'])
 @require_auth()
 def get_guest_permissions(cluster_id):
@@ -2595,22 +2671,27 @@ def get_guest_permissions(cluster_id):
     # a denied backup.create holds over a grant on the guest, as on backup now (vms._role_or_grant)
     by_grant = not denied_outright(user, 'backup.create')
 
+    # MK Dec 2026 - the power route of an XCP-ng pool asks xapi.vm.power for start, stop and
+    # restart alike (vm_action_api), so that is what those three are checked against there
+    mgr = cluster_managers[cluster_id]
+    asks = _XEN_POWER_ASKS if getattr(mgr, 'cluster_type', 'proxmox') == 'xcpng' else {}
+
     one = request.args.get('vmid')
     if one is not None:
-        if not str(one).isdigit():
+        # isdigit() takes '²' as well, which int() refuses
+        if not (one.isascii() and one.isdigit() and len(one) <= 10):
             return jsonify({'error': 'vmid is a number'}), 400
         vmid, kind = int(one), request.args.get('type') or None
         if kind not in (None, 'qemu', 'lxc'):
             return jsonify({'error': 'type is qemu or lxc'}), 400
         if not user_can_access_vm(user, cluster_id, vmid, 'vm.view', kind):
             return jsonify({'vmid': vmid, 'permissions': []})
-        held = [p for p in GUEST_ACTION_PERMS if user_can_access_vm(user, cluster_id, vmid, p, kind)
+        held = [p for p in GUEST_ACTION_PERMS if user_can_access_vm(user, cluster_id, vmid, asks.get(p, p), kind)
                 and (p != 'vm.backup' or by_role or (by_grant and vm_grant_carries(user, cluster_id, vmid, p, kind)))]
         return jsonify({'vmid': vmid, 'permissions': held})
 
     if acts_as_admin(user):
         return jsonify({'all': list(GUEST_ACTION_PERMS), 'guests': {}})
-    mgr = cluster_managers[cluster_id]
     rows = mgr.get_vm_resources(max_age=6) if mgr.is_connected else []
     if getattr(rows, 'unavailable', False):
         rows = []
@@ -2619,7 +2700,7 @@ def get_guest_permissions(cluster_id):
               if isinstance(r, dict) and r.get('vmid') is not None and sees(r.get('vmid'), r.get('type'))]
     everywhere, per_guest = [], {}
     for perm in GUEST_ACTION_PERMS:
-        may = user_vm_access(user, cluster_id, perm)
+        may = user_vm_access(user, cluster_id, asks.get(perm, perm))
         if getattr(may, 'everything', False) and (perm != 'vm.backup' or by_role):
             everywhere.append(perm)
             continue

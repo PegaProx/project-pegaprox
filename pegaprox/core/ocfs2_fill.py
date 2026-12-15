@@ -417,10 +417,24 @@ def image_unknown_text(sid, image):
             f'its storage, or import it onto another storage.')
 
 
+FILL_UNREAD = 'The fill level of the OCFS2 datastores cannot be read right now; PegaProx puts nothing new there blind.'
+
+
+class _Unresolved(Exception):
+    """A target whose storage could not be told apart from one on an OCFS2 datastore."""
+
+
+def _broke(e):
+    """The refusal of a fill check that broke off: why, where it can be said."""
+    return str(e) if isinstance(e, _Unresolved) else FILL_UNREAD
+
+
 def _on_ocfs2(mgr, cluster_id, targets):
     """(the targets on an OCFS2 datastore, /storage list or None). The database and the
     status cache first; /storage once only while the cluster has OCFS2 mounts at all and a
-    target is none PegaProx knows (a dir storage made below a mount since the last look)."""
+    target is none PegaProx knows (a dir storage made below a mount since the last look).
+    Raises _Unresolved when that list cannot be read: an unknown target may lie below a
+    mount, and none is taken for a storage without OCFS2 unread."""
     from pegaprox.background import ocfs2_aio, ocfs2_health
     known = ocfs2_aio.ocfs2_storages(cluster_id)
     if not known:
@@ -429,6 +443,12 @@ def _on_ocfs2(mgr, cluster_id, targets):
     storages = None
     if len(hit) < len(targets) and mgr is not None:
         storages = ocfs2_health.pve_list(mgr, '/storage', timeout=API_TIMEOUT)
+        if storages is None:
+            # MK Dec 2026 - a timeout here left the target unclassified, which read as "no OCFS2"
+            # and let the disk through without a fill check
+            left = sorted({t for t in targets if t not in known})
+            raise _Unresolved(f"Whether {', '.join(left)} lies on an OCFS2 datastore cannot be read right now "
+                              f"(Proxmox VE did not list its storages); PegaProx puts nothing there blind.")
         if storages:
             known = ocfs2_aio.ocfs2_storages(cluster_id, storages)
             hit = [t for t in targets if t in known]
@@ -491,7 +511,7 @@ def refusal(mgr, cluster_id, targets, action='copy', adds=None):
         return got
     except Exception as e:
         log.warning(f"[OCFS2] fill check of {cluster_id} broke off: {type(e).__name__}: {e}")
-        return 'The fill level of the OCFS2 datastores cannot be read right now; PegaProx puts nothing new there blind.'
+        return _broke(e)
 
 
 def _drives(config):
@@ -571,7 +591,7 @@ def config_refusal(mgr, cluster_id, config, node=None):
         return _judge(mgr, cluster_id, wanted, copies=False, copied=copied)
     except Exception as e:
         log.warning(f"[OCFS2] fill check of {cluster_id} broke off: {type(e).__name__}: {e}")
-        return 'The fill level of the OCFS2 datastores cannot be read right now; PegaProx puts nothing new there blind.'
+        return _broke(e)
 
 
 def _config(mgr, node, vmid, vm_type, snapname=None):
@@ -599,6 +619,31 @@ def _volumes(cfg):
     return out
 
 
+# MK Dec 2026 - qm.conf(5) has size= optional for the EFI vars and the TPM state: those count at
+# what the largest of them takes, any other volume without one is of unknown size
+SMALL_VOLUME_KEYS = ('efidisk0', 'tpmstate0')
+SMALL_VOLUME_MAX = 8 * 1024 * 1024
+
+
+def _bytes_of(key, size):
+    if size is not None:
+        return size
+    return SMALL_VOLUME_MAX if key in SMALL_VOLUME_KEYS else None
+
+
+def _unsized_refusal(mgr, cluster_id, vmid, unsized, what):
+    """The refusal for copying volumes of unknown size, [(key, target storage)], where one of
+    them lands on an OCFS2 datastore; None where none does."""
+    if not unsized:
+        return None
+    hit, _st = _on_ocfs2(mgr, cluster_id, sorted({w for _k, w in unsized if isinstance(w, str) and w}))
+    bad = sorted({k for k, w in unsized if w in hit})
+    if not bad:
+        return None
+    return (f"The config of VM {vmid} gives no size for {', '.join(bad)}, so how much the {what} puts on "
+            f"{', '.join(sorted(set(hit)))} is not known; PegaProx copies nothing of unknown size onto OCFS2.")
+
+
 def clone_refusal(mgr, cluster_id, node, vmid, vm_type, full=True, target_storage=None, snapname=None):
     """A clone onto `target_storage`, or with each disk onto its own storage: the copied
     disks count with their size (a linked clone copies nothing). None when it fits."""
@@ -618,14 +663,20 @@ def clone_refusal(mgr, cluster_id, node, vmid, vm_type, full=True, target_storag
             return None if not ocfs2_aio.ocfs2_storages(cluster_id) else \
                 f'The config of {vmid} could not be read, so whether the clone lands on a full OCFS2 datastore is ' \
                 f'not known; PegaProx does not copy it blind.'
-        adds = {}
-        for _key, store, size in _volumes(cfg):
+        adds, unsized = {}, []
+        for key, store, size in _volumes(cfg):
             where = target_storage or store
-            adds[where] = adds.get(where, 0) + ((size or 0) if full else 0)
+            b = _bytes_of(key, size)
+            if full and b is None:
+                unsized.append((key, where))
+            adds[where] = adds.get(where, 0) + ((b or 0) if full else 0)
+        why = _unsized_refusal(mgr, cluster_id, vmid, unsized, 'clone')
+        if why:
+            return why
         return refusal(mgr, cluster_id, sorted(adds), 'clone', adds)
     except Exception as e:
         log.warning(f"[OCFS2] fill check of a clone of {vmid} broke off: {type(e).__name__}: {e}")
-        return 'The fill level of the OCFS2 datastores cannot be read right now; PegaProx puts nothing new there blind.'
+        return _broke(e)
 
 
 def drives_refusal(mgr, cluster_id, node, vmid, vm_type, routes):
@@ -639,14 +690,19 @@ def drives_refusal(mgr, cluster_id, node, vmid, vm_type, routes):
         if cfg is None:
             return (f'The config of {vmid} could not be read, so how much the move puts on '
                     f"{', '.join(hit)} is not known; PegaProx moves nothing onto OCFS2 blind.")
-        sizes = {k: s for k, _store, s in _volumes(cfg)}
-        adds = {}
+        sizes = {k: _bytes_of(k, s) for k, _store, s in _volumes(cfg)}
+        adds, unsized = {}, []
         for key, target in routes.items():
+            if sizes.get(key) is None:
+                unsized.append((key, target))
             adds[target] = adds.get(target, 0) + (sizes.get(key) or 0)
+        why = _unsized_refusal(mgr, cluster_id, vmid, unsized, 'move')
+        if why:
+            return why
         return refusal(mgr, cluster_id, sorted(adds), 'move', adds)
     except Exception as e:
         log.warning(f"[OCFS2] fill check of a move of {vmid} broke off: {type(e).__name__}: {e}")
-        return 'The fill level of the OCFS2 datastores cannot be read right now; PegaProx puts nothing new there blind.'
+        return _broke(e)
 
 
 def migrate_refusal(mgr, cluster_id, node, vmid, vm_type, targetstorage, copied):
@@ -664,7 +720,7 @@ def migrate_refusal(mgr, cluster_id, node, vmid, vm_type, targetstorage, copied)
                               {k: ocfs2_aio.storage_route(targetstorage, stores.get(k)) for k in copied})
     except Exception as e:
         log.warning(f"[OCFS2] fill check of a migration of {vmid} broke off: {type(e).__name__}: {e}")
-        return 'The fill level of the OCFS2 datastores cannot be read right now; PegaProx puts nothing new there blind.'
+        return _broke(e)
 
 
 def remote_refusal(src_mgr, node, vmid, vm_type, cluster_id, target_storage):
@@ -687,14 +743,20 @@ def remote_refusal(src_mgr, node, vmid, vm_type, cluster_id, target_storage):
         if cfg is None:
             return (f'The config of {vmid} could not be read, so how much the migration puts on the OCFS2 datastores '
                     f'of the target is not known; PegaProx copies nothing onto OCFS2 blind.')
-        adds = {}
-        for _key, store, size in _volumes(cfg):
+        adds, unsized = {}, []
+        for key, store, size in _volumes(cfg):
             where = ocfs2_aio.storage_route(target_storage, store)
-            adds[where] = adds.get(where, 0) + (size or 0)
+            b = _bytes_of(key, size)
+            if b is None:
+                unsized.append((key, where))
+            adds[where] = adds.get(where, 0) + (b or 0)
+        why = _unsized_refusal(dst, cluster_id, vmid, unsized, 'migration')
+        if why:
+            return why
         return refusal(dst, cluster_id, sorted(adds), 'migration', adds) if adds else None
     except Exception as e:
         log.warning(f"[OCFS2] fill check of a migration of {vmid} to {cluster_id} broke off: {type(e).__name__}: {e}")
-        return 'The fill level of the OCFS2 datastores cannot be read right now; PegaProx puts nothing new there blind.'
+        return _broke(e)
 
 
 def attention(mgr, cluster_id):

@@ -64,6 +64,25 @@ def test_the_last_whole_read_stands_while_a_list_fails(monkeypatch):
     assert rbac.guest_disk_allocations('c1', whole) == {100: 240.0, 101: 8.0}
 
 
+def test_a_cold_cache_counts_what_the_lists_that_answered_hold(monkeypatch):
+    """No whole read yet: VM 100's 40 GB on ceph and VM 101's 8 GB are on the storages all
+    the same, a lower bound that beats maxdisk alone. It never stands in for a whole read."""
+    monkeypatch.setattr(rbac, '_disk_alloc_cache', {})
+    m = _mgr(broken={'pve1/local-lvm'})
+    got = rbac.guest_disk_allocations('c1', m)
+    assert got == {100: 40.0, 101: 8.0}
+    assert rbac.guest_footprint({'vmid': 100, 'maxdisk': 10 * GIB}, got)['disk_gb'] == 40.0
+    # the list answers again: the whole read replaces the lower bound
+    key = ('c1', id(m))
+    rbac._disk_alloc_cache[key] = (0, rbac._disk_alloc_cache[key][1])
+    m._api_get = _mgr()._api_get
+    assert rbac.guest_disk_allocations('c1', m) == {100: 240.0, 101: 8.0}
+    # and a failed read later keeps that whole one, not a new lower bound
+    rbac._disk_alloc_cache[key] = (0, rbac._disk_alloc_cache[key][1])
+    m._api_get = _mgr(broken={'pve1/local-lvm'})._api_get
+    assert rbac.guest_disk_allocations('c1', m) == {100: 240.0, 101: 8.0}
+
+
 def _hold(tenant='t_obs'):
     return rbac.quota_hold(tenant, 'c1', {'vms': 1, 'cores': 2, 'memory_gb': 4, 'disk_gb': 32}, vmids=[105])
 
@@ -97,7 +116,39 @@ def test_check_tenant_quota_observe_hands_retire_false_on(monkeypatch):
     monkeypatch.setattr(rbac, '_pending_usage', lambda tenant, seen_rows, retire=True: seen.append(retire) or
                         {'vms': 0, 'cores': 0, 'memory_gb': 0, 'disk_gb': 0})
 
-    rbac.check_tenant_quota('t_obs', add_vms=0, observe=True)
-    rbac.check_tenant_quota('t_obs', add_vms=0)
+    with rbac.quota_tenant_lock('t_obs'):
+        rbac.check_tenant_quota('t_obs', add_vms=0, observe=True)
+        rbac.check_tenant_quota('t_obs', add_vms=0)
 
     assert seen == [False, True]
+
+
+def test_a_check_outside_the_tenant_lock_ends_no_hold(monkeypatch):
+    """A quota read that does not hold the lock (a usage display that did not say observe)
+    read the guests before a growth hold was placed: the guest is not in what it read, which
+    a check under the lock takes for "the guest went". It must not end the hold for good."""
+    import threading
+    monkeypatch.setattr(rbac, '_quota_holds', {})
+    monkeypatch.setattr(rbac, 'tenants_db', {})
+    monkeypatch.setattr(rbac, 'load_tenants', lambda: {'t_obs': {'quota_max_disk_gb': 500}})
+    monkeypatch.setattr(rbac, 'get_user_clusters', lambda user: ['c1'])
+    monkeypatch.setattr(rbac, 'guest_disk_allocations', lambda cid, mgr, max_age=0: None)
+    import pegaprox.globals as ppglobals
+    mgr = MagicMock()
+    mgr.get_vm_resources.return_value = []          # read before guest 105 was there
+    monkeypatch.setitem(ppglobals.cluster_managers, 'c1', mgr)
+    tok = rbac.quota_hold('t_obs', 'c1', {'disk_gb': 100}, vmids=[105], grow=True,
+                          base={'disk_gb': 32})
+
+    rbac.check_tenant_quota('t_obs', add_vms=0)
+    assert tok in rbac._quota_holds
+    # nor from another thread while one holds the lock
+    with rbac.quota_tenant_lock('t_obs'):
+        t = threading.Thread(target=rbac.check_tenant_quota, args=('t_obs',), kwargs={'add_vms': 0})
+        t.start()
+        t.join()
+    assert tok in rbac._quota_holds
+    # the check that holds the lock decides
+    with rbac.quota_tenant_lock('t_obs'):
+        rbac.check_tenant_quota('t_obs', add_vms=0)
+    assert tok not in rbac._quota_holds

@@ -37,6 +37,7 @@ from pegaprox.utils.auth import require_auth
 from pegaprox.api.helpers import check_cluster_access, scope_vm_rows
 from pegaprox.core.db import get_db
 from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.utils.audit import log_audit
 
 bp = Blueprint('templates_lib', __name__)
 
@@ -525,7 +526,16 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name):
         run(f"wget -q --max-redirect=0 -O {q_img_path} {q_url}", 'download')
         _update_dep(dep_id, progress=35, log_append='download done')
 
-        # 2. qm create skeleton
+        # 2. MK Dec 2026 - the datastore may have locked while the image came down, and a
+        # library blueprint without a template of its own comes here without the deploy route's
+        # check: asked again before the VM shell and the import put anything on it
+        from pegaprox.core import ocfs2_fill
+        _fill = ocfs2_fill.refusal(mgr, cluster_id, [storage], 'template deploy')
+        if _fill:
+            run(f"rm -rf {shlex.quote(_img_dir)}", 'cleanup', weight=2)
+            raise RuntimeError(_fill)
+
+        # qm create skeleton
         cores = int(tpl.get('cores', 2))
         memory = int(tpl.get('memory', 2048))
         create_cmd = (
@@ -847,6 +857,11 @@ def deploy(cluster_id):
         daemon=True, name=f"ci-deploy-{dep_id}"
     )
     t.start()
+    # MK Dec 2026 - asked for, not done: the deployment row says how it ends
+    log_audit(user, 'template.deploy',
+              f"Template deploy {dep_id} of {tpl['name']} as {name} (VMID {vmid}) onto {node}, "
+              f"storage {storage}",
+              cluster=getattr(getattr(mgr, 'config', None), 'name', '') or cluster_id)
 
     return jsonify({
         'deployment_id': dep_id,

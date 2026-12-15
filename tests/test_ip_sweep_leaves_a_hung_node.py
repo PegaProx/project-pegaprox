@@ -118,3 +118,33 @@ def test_a_guest_that_answered_keeps_its_answer_while_another_node_goes_quiet(mg
     assert len([c for c in healthy if c[1] == 'get-fsinfo']) == 60, healthy
     missing = [100 + i for i in range(0, 120, 2) if mgr._ip_cache.get(('pve1', 100 + i)) != ['10.0.0.5']]
     assert not missing, missing
+
+
+def test_the_guests_left_out_of_a_sweep_go_first_in_the_next(mgr):
+    """MK Dec 2026 - three guests at the front of a node that never answer left the guests
+    behind them out of every sweep: the list comes by VMID. The guests left out go first next
+    time, those that got no answer last, so each of them is asked in turn."""
+    stuck = {100, 101, 102}
+    mgr.guests = [{'vmid': 100 + i, 'node': 'pve2', 'type': 'qemu', 'status': 'running',
+                   'maxmem': 1, 'mem': 0} for i in range(8)]
+    real_get = _Session.get
+
+    def get(self, url, params=None, timeout=None):
+        vmid = int(url.split('/qemu/')[1].split('/')[0]) if '/qemu/' in url else None
+        if vmid in stuck:
+            self.pve.calls.append(('pve2', f'stuck-{vmid}'))
+            raise requests.exceptions.ReadTimeout('read timed out')
+        return real_get(self, url, params, timeout)
+    mgr._create_session = lambda: type('S', (_Session,), {'get': get})(mgr)
+    mgrmod_run = mgrmod.run_concurrent
+
+    def one_by_one(tasks, timeout=None, pool=None):
+        return [t() for t in tasks]
+    mgrmod.run_concurrent = one_by_one
+    try:
+        mgr.refresh_ip_cache()
+        assert not any(k[1] == 103 for k in mgr._ip_cache), 'the node was given up before 103'
+        mgr.refresh_ip_cache()
+    finally:
+        mgrmod.run_concurrent = mgrmod_run
+    assert all(mgr._ip_cache.get(('pve2', v)) == ['10.0.0.5'] for v in range(103, 108)), mgr._ip_cache

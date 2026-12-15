@@ -239,3 +239,24 @@ def test_another_member_that_serves_other_code_is_not_taken(auto, host, seed, tm
     # what b served is signed by a data voter, and it is not the code the leader named
     with pytest.raises(wm.WitnessError, match='is not the code the leader named'):
         host.w.verify_bundle(other, named=named)
+
+
+@pytest.mark.parametrize('path,body', [
+    (wm.UPDATE_PATH, {'release': 'not a release', 'wire': 0}),
+    (wm.REMOVED_PATH, {'removed': 'not a list'}),
+], ids=['update', 'members-removed'])
+def test_a_malformed_order_of_a_member_promoted_by_hand_moves_nothing(auto, host, seed, path, body):
+    """MK Dec 2026 - the order was checked for its sender first, and that check noted the later
+    epoch as the leader's on the way: an order refused as malformed still moved whom the
+    witness follows. A sound order of the same member moves it, as before."""
+    _manual(auto, host, seed)
+    r = _promote(auto.g, auto.admin, 'b')
+    assert r.status_code == 200, r.data
+    auto.watch()
+    b_epoch = int(auto.file('b')['epoch'])
+    status, ans = _order(host, _private(auto, 'b'), IDS['b'], path, dict(body, epoch=b_epoch))
+    assert ans.get('reason') == 'BAD_REQUEST', ans
+    assert host.w.leader() == IDS['a'] and 'follows' not in host.file()
+    status, ans = _order(host, _private(auto, 'b'), IDS['b'], wm.UPDATE_PATH, _update_word(b_epoch, update=False))
+    assert ans == {'accepted': False, 'reason': 'NOT_UPDATABLE'}, ans
+    assert host.w.leader() == IDS['b'] and host.file()['follows']['id'] == IDS['b']

@@ -136,7 +136,10 @@ def download_script(name, install=True):
 
     MK Nov 2026 - the temporary file goes on every way out: a trap for the end of the shell and
     for a hang-up or kill of the SSH session, a time limit below the caller's exec timeout, and
-    the temporary files of earlier downloads nobody could clean up (SIGKILL) are removed first."""
+    the temporary files of earlier downloads nobody could clean up (SIGKILL) are removed first.
+
+    MK Dec 2026 - OK and INSTALLED only once the file is at its path: mv -T never moves it into
+    a directory of that name, and a failed chmod or mv is FAILED, not a path nobody can use."""
     d = DOWNLOADS[name]
     path = f"{d['dir']}/{name}"
     have = _check(name)
@@ -157,8 +160,11 @@ def download_script(name, install=True):
         f'if [ $rc -ne 0 ] || [ "$sz" -lt {d["min_bytes"]} ]; then '
         f'echo "the download of {d["url"]} failed (exit code $rc, $sz bytes): $(tail -c 300 "$t.err" | tr "\n" " ")"; '
         f'rm -f "$t" "$t.err"; echo "FAILED {name}"; '
-        f'else sum=$(sha256sum "$t" | cut -d" " -f1); chmod 0644 "$t" && mv -f "$t" {path}; rm -f "$t.err"; '
-        f'echo "V2P_DL OK $sum $sz {path}"; echo "INSTALLED {name}"; fi; }}'
+        f'else sum=$(sha256sum "$t" | cut -d" " -f1); '
+        f'if chmod 0644 "$t" && mv -fT "$t" {path} && [ -f {path} ]; then rm -f "$t.err"; '
+        f'echo "V2P_DL OK $sum $sz {path}"; echo "INSTALLED {name}"; '
+        f'else echo "the download could not be moved to {path}"; rm -f "$t" "$t.err"; echo "FAILED {name}"; fi; '
+        f'fi; }}'
     )
 
 
@@ -232,7 +238,21 @@ def probe_script(names):
 
 def parse_probe(out, names):
     """{name: installed} from a probe_script answer, None when the probe did not run to
-    its end. Never an empty dict for "nothing missing"."""
+    its end. Never an empty dict for "nothing missing".
+
+    MK Dec 2026 - installed is what the run itself checks before it uses a package
+    (PACKAGE_CHECKS), a tool from elsewhere counts as well. dpkg's word alone does not: an
+    ntfs-3g dpkg lists without ntfsfix passed here and the injection skipped later."""
+    got = _read_probe(out, names)
+    if got is None:
+        return None
+    _status, binaries = got
+    return {n: n in binaries for n in names}
+
+
+def _read_probe(out, names):
+    """({name: dpkg says installed}, {names whose check passed}) of a probe_script answer,
+    None when it did not run to its end"""
     text = str(out or '')
     if _PROBE_END not in text.split():
         return None
@@ -245,7 +265,7 @@ def parse_probe(out, names):
             binaries.add(words[1])
     if set(status) != set(names):
         return None
-    return {n: status[n] or n in binaries for n in names}
+    return status, binaries
 
 
 def missing_message(node, items, run=True):
@@ -266,10 +286,11 @@ def package_report(node_exec, pve_mgr, node, plan, allow_install=True, timeout=2
     """What the node has of the packages of `plan` (package_plan), with one call to it.
 
     {node, checked, error, allow_install, items: [{package, feature, purpose, needed,
-    installed}], missing, missing_needed, apt_command}. When the probe did not run,
-    checked is False, installed None and missing None: unknown is never "nothing missing"."""
+    installed, dpkg}], missing, missing_needed, apt_command}. When the probe did not run,
+    checked is False, installed None and missing None: unknown is never "nothing missing".
+    dpkg is dpkg's own status, for the reader only: installed decides (parse_probe)."""
     items = [{'package': p, 'feature': f, 'purpose': NODE_PACKAGES[f]['purpose'], 'needed': bool(needed),
-              'installed': None} for f, needed in plan for p in packages_of(f)]
+              'installed': None, 'dpkg': None} for f, needed in plan for p in packages_of(f)]
     names = [it['package'] for it in items]
     report = {'node': node, 'checked': False, 'error': None, 'allow_install': bool(allow_install),
               'items': items, 'missing': None, 'missing_needed': None, 'apt_command': ''}
@@ -283,8 +304,10 @@ def package_report(node_exec, pve_mgr, node, plan, allow_install=True, timeout=2
         said = ' '.join(str(err or out or '').split())[:200]
         report['error'] = said or f'exit code {rc}'
         return report
+    status = _read_probe(out, names)[0]
     for it in items:
         it['installed'] = found[it['package']]
+        it['dpkg'] = status[it['package']]
     report['checked'] = True
     report['missing'] = [it['package'] for it in items if not it['installed']]
     report['missing_needed'] = [it['package'] for it in items if it['needed'] and not it['installed']]

@@ -303,6 +303,31 @@ def test_a_member_paired_again_under_a_new_key_is_not_refused(tmp_path, monkeypa
     assert box.call(C, 'status')[0] == 200
 
 
+def test_a_removed_member_the_held_config_names_stays_refused_past_the_newest_kept(tmp_path, monkeypatch):
+    """MK Dec 2026 - the witness kept only the newest REMOVED_KEEP removals: enough later ones
+    dropped a member the voter config it holds still names, and that key counted again.
+    Those stay; the ones no config names are still capped."""
+    import test_ha_witness
+    from test_ha_witness import KEYS, Box, A, B, C, body, sign_as
+    monkeypatch.setitem(test_ha_witness.PATHS, 'removed', wm.REMOVED_PATH)
+    box = Box(tmp_path / 'w', hv.make_cfg(None, 1, A, body(data=(A, B, C)), sign_as(A)))
+    c_pub = ha_wire.public_of(ha_wire.private_key(KEYS[C]))
+    assert box.call(A, 'removed', {'epoch': 1, 'removed': [{'instance_id': C, 'public_key': c_pub}]})[0] == 200
+    assert box.call(C, 'status')[0] == 401
+    later = [{'instance_id': os.urandom(16).hex(),
+              'public_key': ha_wire.public_of(ha_wire.private_key(ha_wire.new_signing_key()))}
+             for _ in range(wm.REMOVED_KEEP + 8)]
+    status, ans = box.call(A, 'removed', {'epoch': 1, 'removed': later})
+    assert status == 200 and ans['success'] is True
+    held = box.file()['removed_members']
+    assert (C, c_pub) in {(r['instance_id'], r['public_key']) for r in held}
+    assert len(held) == wm.REMOVED_KEEP + 1
+    assert box.call(C, 'status')[0] == 401, 'the removed member C got its say back'
+    # and after a restart, from the file
+    box.restart()
+    assert box.call(C, 'status')[0] == 401
+
+
 # --- releases side by side ---------------------------------------------------------------------------
 
 def test_a_witness_of_an_earlier_release_leaves_the_removal_to_the_leader_which_says_so(auto, host, seed,
