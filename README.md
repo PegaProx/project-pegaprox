@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.5.1-blue" alt="Version"/>
+  <img src="https://img.shields.io/badge/version-1.6.0-blue" alt="Version"/>
   <img src="https://img.shields.io/badge/python-3.10+-green" alt="Python"/>
   <img src="https://img.shields.io/badge/license-AGPL--3.0--License-orange" alt="License"/>
 </p>
@@ -127,6 +127,8 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 🔄 **Live Migration** - Migrate VMs between nodes with one click
 - ⚖️ **Cross-Cluster Load Balancing** - Distribute workloads across clusters
 - 🛣️ **Transfer Network** - A dedicated network per cluster for the disk data of cross-cluster migrations, replications and Site Recovery runs, off the management network ([docs](docs/transfer-network.md))
+- ⏸️ **Pause a Cluster** - A cluster in maintenance stays configured while PegaProx makes no calls to it: no polling, balancing, HA monitoring, scheduled jobs or alerts until it is resumed ([docs](docs/clusters.md#pausing-a-cluster))
+- 🪪 **Added Twice** - A Proxmox VE 9.3 cluster that is added a second time is told by its cluster id and refused ([docs](docs/clusters.md#a-cluster-added-twice))
 - 🔄 **Cross-Hypervisor Migration** - Migrate VMs between ESXi, Proxmox VE, and XCP-ng 
 
 ### VM & Container Management
@@ -139,6 +141,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 🖱️ **noVNC / xterm.js Console** - Browser-based console for QEMU and LXC
 - ⚖️ **Load Balancing** - Automatic VM distribution across nodes
 - 🔁 **High Availability** - Restart the guests of a failed node elsewhere, with fencing, a self-fence agent and only guests whose volumes are on shared storage
+- 🗄️ **OCFS2 Shared Datastores (off by default)** - Shared datastores on whole iSCSI or Fibre Channel LUNs over dm-multipath for 3 to 8 Proxmox VE nodes per domain: planned, set up, grown, checked and removed from PegaProx, mounted at boot before HA and the guests, watched with runbooks for path, array and node failures, and with io_uring disks switched to aio=native ([docs](docs/ocfs2.md))
 - 📍 **Affinity Rules** - Keep VMs together or apart on hosts (QEMU + LXC)
 
 ### XCP-ng Integration (Tech Preview)
@@ -173,6 +176,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 📸 **Snapshot Schedules** - Tag-based or VMID-list snapshot policies with retention pruning (hourly / daily / weekly + “keep last N” + “keep N days”)
 - 🔄 **Rolling Node Updates** - Update cluster nodes one by one with automatic evacuation
 - 🚨 **Alerts** - Get notified on high CPU, memory, or disk usage
+- 💾 **SMART History** - The SMART values of every disk stored as a history, kept 30 days by default, while an admin has switched the collector on, a pass 15 minutes after the last one ended by default, with a read API ([docs](docs/smart-history.md))
 - 📜 **Audit Logging** - Track all user actions with IP addresses
 - 🔎 **Audit Search** - Full-text + date-range + severity + IP filter, paginated, CSV export
 - 🛰️ **SIEM Forwarder** - Stream audit events to Syslog (UDP/TCP RFC 5424), Splunk HEC, Elasticsearch, Loki, or generic webhooks. VAPID-style per-target TLS verification.
@@ -195,8 +199,8 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 🚑 **Site Recovery** - Configure DR plans (boot order, dependencies, replication mappings) and execute controlled failover with audit trail.
 - 📦 **Backup SLA Tracking** - SLA dashboard per cluster + datastore: last-backup age vs configured RPO, integrated with the Alert pipeline.
 - 🔁 **ZFS / Cross-Cluster Replication** - Native PVE replication monitor + cross-cluster replication for clusters without shared storage.
-- 🪽 **PegaProx High Availability** - Pair up to 4 PegaProx instances: standbys keep a copy of the configuration, show a live view and pass changes on to the leader; failover is a confirmed, manual promote, or (beta, switched on per group) automatic by majority vote, with an optional witness as the third vote
-- 🛰️ **Federation (experimental, off by default)** - Pair up to 4 PegaProx instances at different sites: accounts are mirrored between the sites, and every site's clusters show in your own sidebar and open there, consoles, uploads, live updates and migrations between sites included, from any site you sign in at, with the site that leads a cluster deciding what you may do. A disaster recovery of its own, also off by default, lets the clusters of a lost site be taken over; with three or more sites a majority fences the writes PegaProx sends to an enrolled Proxmox VE cluster against two writers (changes made in Proxmox VE directly are not fenced). With two sites an admin takes a cluster over by hand; if the other site was only cut off, both write to it until they reach each other again ([docs](docs/federation.md))
+- 🪽 **PegaProx High Availability** - Pair up to 4 PegaProx instances: standbys keep a copy of the configuration, show a live view and pass changes on to the leader; failover is a confirmed, manual promote, or (beta, switched on per group) automatic by majority vote, with an optional witness as the third vote, and an optional virtual IP that follows the leader ([docs](docs/ha-virtual-ip.md))
+- 🛰️ **Federation (off by default)** - Pair up to 4 PegaProx instances at different sites: each site leads its own clusters, accounts are mirrored between the sites, and every site's clusters show in your own sidebar and open there, consoles, uploads, live updates and migrations between sites included, from any site you sign in at, with the site that leads a cluster deciding what you may do. A site that is down makes its clusters unreachable, nothing more ([docs](docs/federation.md))
 - 🧩 **Automated PVE Installations** - Serve answer files for the Proxmox VE auto-installer from profiles (guided setup or editor) and follow every installation run
 - 🛠️ **V2P / ESXi Migration** - Pyvmomi + SSHFS-based, with VirtIO driver pre-staging via MSI bulk-install (Windows guests).
 
@@ -206,7 +210,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 📲 **PWA / Installable App** - Service Worker shell-cache, offline boot, install prompt, theme-color matching layout.
 
 ### Plugins
-- 🌐 **Client Portal** - Self-service portal for hosting customers with VM power actions, noVNC console, snapshots, ISO mount, snapshot policies (read-only), 2FA, and password management
+- 🌐 **Client Portal** - Self-service portal for hosting customers with VM power actions, noVNC console, snapshots, ISO mount, snapshot policies (read-only), 2FA, and password management; optionally customers create VMs from your templates and containers within their tenant quota ([docs](docs/client-portal.md))
 - 📊 **Public Status Page** - Cluster health dashboard for monitoring screens with URL-based auth key (no login required)
 - 🔔 **Notifications Plugin** - ntfy + Apprise integration for unified channel routing
 - 🐳 **Docker Swarm Manager** *(Community)* - Manage Swarm services from the same UI
@@ -216,7 +220,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 ### Advanced Features
 - 🌐 **Offline Mode** - Works without internet (local assets, air-gap mode disables external CVE/sponsor lookups for VS-NfD / classified networks)
 - 🎨 **Themes** - 17 themes including Dark/Light, Proxmox, Corporate (light/dark), Dracula, Nord, Monokai, Solarized, Cyberpunk, etc.
-- 🏢 **Corporate Redesigned** - Tree-based sidebar with dense tables, in place of classic Corporate in the layout choice (classic Corporate is deprecated)
+- 🏢 **Corporate Redesigned** - Tree-based sidebar with dense tables. Classic Corporate is gone since 1.6: accounts that used it, and an interface lock that pinned it, moved to Corporate Redesigned
 - 🌍 **Multi-Language** - English, German, French, Spanish, Portuguese, Polish, Korean, Italian, Simplified Chinese, Russian
 - 📱 **Responsive + PWA** - Works on desktop and mobile, installable as native-feeling app
 - 📦 **PBS Integration** - Proxmox Backup Server management with backup verification
@@ -261,9 +265,13 @@ Running PegaProx from source can be useful for debugging, contributing to the pr
 ```bash
 git clone https://github.com/PegaProx/project-pegaprox.git
 cd project-pegaprox
+python3 -m venv venv
+. venv/bin/activate
 pip install -r requirements.txt
 python3 pegaprox_multi_cluster.py
 ```
+
+Debian 12 and newer (and so Proxmox VE 8 and 9) refuse a `pip install` into the system Python (PEP 668), which is why the packages go into a virtual environment. If `python3 -m venv` is missing, install it with `apt install python3-venv`. Run `. venv/bin/activate` again in each new shell before you start PegaProx.
 
 ### Docker
 ```bash
@@ -273,12 +281,14 @@ docker compose up -d
 Or without Compose:
 ```bash
 docker run -d --name pegaprox \
-  -p 5000:5000 -p 5001:5001 -p 5002:5002 \
+  -p 5000:5000 \
   -v pegaprox-config:/app/config \
   -v pegaprox-logs:/app/logs \
   --restart unless-stopped \
   ghcr.io/pegaprox/pegaprox:latest
 ```
+
+The consoles (VNC, node shell, VM terminal) run on the same port as the web UI. Ports 5001 and 5002 still answer consoles for older setups that send them there, so an existing `-p 5001:5001 -p 5002:5002` does no harm, but a new install needs only 5000.
 
 The same image is on Docker Hub as [`pegaprox/pegaprox`](https://hub.docker.com/r/pegaprox/pegaprox), with the identical digest, so `pegaprox/pegaprox:latest` works just as well. Other PegaProx images on Docker Hub are not ours and may be outdated.
 
@@ -295,7 +305,7 @@ git clone https://github.com/PegaProx/project-pegaprox.git
 cd project-pegaprox
 docker build -t pegaprox .
 docker run -d --name pegaprox \
-  -p 5000:5000 -p 5001:5001 -p 5002:5002 \
+  -p 5000:5000 \
   -v pegaprox-config:/app/config \
   -v pegaprox-logs:/app/logs \
   --restart unless-stopped \

@@ -138,6 +138,16 @@ PegaProx implements the following security measures:
   versions are upgraded at the next login.
 - **Two-factor authentication:** TOTP and WebAuthn (FIDO2). Administrators can require 2FA for
   all users.
+- **Directory sign-in (LDAP, OIDC):** Every OIDC sign-in sends a nonce, and the ID token has to
+  carry it back unchanged (OIDC Core 3.1.3.7). A token without it is refused; the log names
+  the identity provider, which has to be set to return the nonce. Groups from Microsoft Entra
+  ID are matched by their object id only: a group mapping or admin, user or viewer group that
+  names a display name grants nothing, because anyone allowed to create groups in the tenant
+  can take a name, and the log says so at each sign-in it meets. Groups a generic provider
+  sends by name in the ID token are matched by that name, LDAP groups by their DN. Only an
+  administrator who is not limited to a tenant or to specific clusters (by the role stored on
+  the account, not a custom role or extra permission that carries `admin.settings`) can set
+  the LDAP or OIDC default role to admin, name an admin group or map a group to the admin role.
 - **Transport security:** The web interface is served over HTTPS, with a self-signed
   certificate until you add your own or use the built-in ACME support. TLS certificate
   verification can be enabled per connection for Proxmox VE clusters, XCP-ng pools and ESXi
@@ -201,8 +211,9 @@ To keep your PegaProx installation secure:
    OS user `pegaprox_admin` on first boot.
 2. **Enable 2FA** for all user accounts, especially administrators, preferably with WebAuthn.
 3. **Use HTTPS** with a valid TLS certificate in production instead of the self-signed one.
-4. **Restrict network access** to the PegaProx web interface (port 5000, and 5001-5002 for the
-   consoles) using firewall rules.
+4. **Restrict network access** to the PegaProx web interface (port 5000, which also serves the
+   consoles) using firewall rules. Ports 5001-5002 still answer consoles for older setups; with
+   `PEGAPROX_LEGACY_CONSOLE_PORTS=0` they stay closed.
 5. **Keep PegaProx updated** to the latest version.
 6. **Use a dedicated Proxmox VE user or API token** for each cluster connection instead of
    `root@pam`, with only the privileges PegaProx uses (see

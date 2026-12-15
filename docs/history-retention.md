@@ -1,10 +1,11 @@
 # History and how long it is kept
 
-PegaProx keeps two kinds of history in its database: the metrics snapshots behind Reports,
-Insights, Costs, Power and the node and guest charts, and the drift events of Config Drift
-Detection. Both are kept per instance (a PegaProx HA standby keeps its own and never syncs
-them). The settings below are environment variables of the PegaProx service: in the systemd
-unit (`Environment=` lines, then `systemctl daemon-reload` and a restart) or in the
+PegaProx keeps four kinds of history in its database: the metrics snapshots behind Reports,
+Insights, Costs, Power and the node and guest charts, the drift events of Config Drift
+Detection, the ESXi migrations with their logs, and the SMART values of the disks. All are
+kept per instance (a PegaProx HA standby keeps its own and never syncs them). The settings
+below are environment variables of the PegaProx service: in the systemd unit
+(`Environment=` lines, then `systemctl daemon-reload` and a restart) or in the
 `environment:` section of the Docker container.
 
 ## Metrics history
@@ -17,6 +18,48 @@ guests, the storage and the totals.
 | `PEGAPROX_METRICS_RETENTION_DAYS` | `30` | Days of snapshots kept, 7 to 365. Older ones are deleted with every new snapshot. |
 | `PEGAPROX_HEAVY_READ_TTL` | `60` | Seconds a large history read (the report windows) is kept in memory for the next request (a value that is no number, such as `60s`, means 60). |
 | `PEGAPROX_HEAVY_READ_MAX_KEYS` | `64` | How many of those reads are kept at most, at least 1 (a value that is no whole number means 64). Past it, the ones that expire first make room; expired ones are dropped on every read and after every snapshot. |
+| `PEGAPROX_METRICS_GAP_FILL` | `1` | `0` (or `off`, `false`, `no`) turns off filling missed snapshots from the RRD of Proxmox VE (below). |
+
+### Missed snapshots, filled from Proxmox VE
+
+When PegaProx could not poll for a while (it was stopped or restarting, a cluster was not
+reachable, a node was offline), the history has no snapshot of it there. Proxmox VE keeps
+its own RRD of every node and guest, one point a minute for the last hour. So when a cluster
+is in a snapshot again, or a node of it, PegaProx fills what is missing of the last 35
+minutes from that RRD, once, in the background. Anything older stays a gap.
+
+- A stretch without any snapshot gets one every 5 minutes. A snapshot the cluster is missing
+  from gets the cluster; a snapshot of the cluster without a node gets the node.
+- Each value is the average of the RRD points within 2.5 minutes of the snapshot's time.
+  Where the RRD has no point there (the node was really down), nothing is filled.
+- A snapshot PegaProx took is never changed, only completed. A cluster or node that was in
+  no snapshot of the day before is new to PegaProx and gets nothing filled.
+- Proxmox VE clusters only; an XCP-ng pool keeps its gaps.
+
+What a filled snapshot carries:
+
+| Part | Filled from the RRD | Left out |
+|---|---|---|
+| Node | CPU and memory in percent, cores, memory size | temperature, hardware health |
+| Cluster totals | CPU and memory, over the filled nodes | the guest counts where the guests are not filled |
+| Guests | type, running, CPU and memory in percent, cores, memory size | the node it ran on (the RRD of a guest does not say) |
+| Storage | | all of it |
+
+The guests are filled only for a cluster of at most 2,000 guests, and only where the RRD of
+every one of them answered. Otherwise the filled snapshots of that cluster have no guests,
+like a snapshot whose guest list could not be read: no guest counts, and in Power the energy
+of the nodes is not split among guests for that time. Since a filled guest has no node,
+Power places it where it runs today, as for snapshots stored before PegaProx recorded the
+node of a guest.
+
+The reads stay bounded: one RRD read per node (8 at a time), and for the guests one per
+guest (4 at a time, at most once every 30 minutes per cluster), one cluster after the other.
+
+Filled snapshots are marked. In Corporate Redesigned the node and guest charts say how many
+points of a zoomed range were filled, and so does the summary in Reports. In the API,
+`metrics-history` of a node or guest lists their times in `filled`, the cluster's
+`reports/summary` counts them in `filled` (both only where there are any), and
+`insights/history` marks them with `filled: true`.
 
 ### Stored per cluster, in parts
 
@@ -76,6 +119,46 @@ The pruning runs when PegaProx starts and then once a day, in small chunks, and 
 to the log when it removed something. As with the metrics, the freed space is reused and the
 file does not shrink on its own. The first start after the update adds an index for it to the
 drift events before PegaProx serves: about a second for a few hundred thousand events, once.
+
+## ESXi migrations
+
+Every ESXi migration keeps its whole log. The Tasks & Events tab of the ESXi server shows it
+while the migration runs and after it ended, and **Download log** saves it as a text file. A
+migration and its log are written to the database when it starts, every few seconds while it
+runs and when it ends, so ended migrations and their logs are still there after a restart of
+PegaProx. A migration that was running when PegaProx stopped shows as `interrupted`, with a
+last line in its log that says so: check the source guest on ESXi and what was created on
+Proxmox before you start it again.
+
+| What | Kept |
+|---|---|
+| Lines per migration | 20,000. A longer log keeps its first 2,000 and its newest lines, with one line in between that says how many were left out. A single line is cut after 2,000 characters. |
+| Migrations | The newest 500 of the last 90 days. Older ones are removed whenever a migration ends. |
+
+These limits are fixed. A configuration backup does not include the migrations, and a standby
+of an HA group reads them from the active. The log never holds the ESXi password: PegaProx
+masks it, URL-encoded and in a Basic authorization header as well, before a line is stored or
+shown.
+
+Each line also goes to the PegaProx log at level INFO, marked `[V2P:<id>]`. At the default
+level (WARNING) these lines do not reach the journal; with `PEGAPROX_LOG_LEVEL=INFO` in the
+environment of the service they do, and `journalctl -u pegaprox | grep 'V2P:<id>'` finds them.
+
+## SMART history
+
+While an administrator has switched the collector on, the active instance stores the SMART
+values of every disk of the Proxmox VE clusters, one sample per disk every 15 minutes by
+default ([SMART history of the disks](smart-history.md)). A disk keeps every sample of its
+last 24 hours and after that the first of every hour, for 30 days by default.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PEGAPROX_SMART_HISTORY_RETENTION_DAYS` | `30` | Days a sample is kept, 7 to 365. A value that is no whole number means 30. |
+
+The old samples are pruned before every pass, and once an hour while the collector is
+switched off or the instance stands by, so they go after the retention also when nothing is
+collected. At 200 nodes with 8 disks each the default 30 days are about 1.3 million rows,
+some 375 MB. A standby collects nothing and reads the history from the active.
 
 ## The database and a power cut
 

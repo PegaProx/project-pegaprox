@@ -66,7 +66,11 @@ SHA = re.compile(r'^[0-9a-f]{40}$')
 ZERO_SHA = '0' * 40
 WORKFLOW_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml$')
 RUN_STATES = ('queued', 'in_progress', 'waiting', 'requested', 'pending')
-MAX_COMMITS = 40     # commits of one push looked at one by one
+# A push is listed through the compare API, 100 commits a page, and a commit of it is read
+# one by one (for its files) only when its author or the pusher could make it an alarm.
+MAX_COMPARE_PAGES = 30    # 3000 commits of one push
+MAX_COMMIT_READS = 200    # commits read one by one in a run, all pushes together
+RATE_RESERVE = 500        # calls left to the later checks and the other workflows
 MAX_NEW_TAGS = 10
 COVER_MARGIN = timedelta(minutes=10)
 
@@ -218,6 +222,13 @@ class Api:
         self.calls = 0
         self.truncated = False
         self.ratelimit = None
+
+    def rate_left(self):
+        """What the last answer said is left of the rate limit, None when it did not say."""
+        try:
+            return int(self.ratelimit)
+        except (TypeError, ValueError):
+            return None
 
     def _headers(self, url):
         h = {'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
@@ -383,6 +394,7 @@ class Ctx:
         self.trusted = {}           # branch -> its baseline, when it matches its own pin
         self._commits = {}
         self._compares = {}
+        self.commit_reads = 0
         self._explained = {}
         self._manifests = {}
         self._activity = None
@@ -417,6 +429,27 @@ class Ctx:
             # base...head in one path segment: both are checked SHAs here
             self._compares[k] = self.api.get(self.rp('compare') + f'/{base}...{head}', {'per_page': 100})
         return self._compares[k]
+
+    def compare_commits(self, base, head):
+        """(the commits of base...head, None), or (those listed, why not all). GitHub lists
+        100 a page, the oldest first, and the files on the first page only, so the first page
+        is the cached compare."""
+        r, got = self.compare(base, head), {}
+        total = r.data.get('total_commits') if (r.ok and isinstance(r.data, dict)) else None
+        if not isinstance(total, int):
+            return [], 'no commit count in the answer' if r.ok else r.why()
+        for page in range(1, MAX_COMPARE_PAGES + 1):
+            if page > 1:
+                r = self.api.get(self.rp('compare') + f'/{base}...{head}', {'per_page': 100, 'page': page})
+            batch = r.data.get('commits') if (r.ok and isinstance(r.data, dict)) else None
+            if not isinstance(batch, list):
+                return list(got.values()), f'page {page} of its commits unreadable, {r.why()}'
+            got.update((c['sha'], c) for c in batch if isinstance(c, dict) and SHA.match(str(c.get('sha') or '')))
+            if len(got) >= total or not batch:
+                break
+        if len(got) < total:
+            return list(got.values()), f'{len(got)} of {total} commits listed'
+        return list(got.values()), None
 
     def is_ancestor(self, a, b):
         """True when commit a is b or behind it, None when GitHub does not say."""
@@ -841,13 +874,31 @@ def _paths(entries):
     return out
 
 
+def _commit_files(ctx, d):
+    """(file names of a commit, why not all). GitHub lists 300 a page and Link pages the rest,
+    3000 at most."""
+    entries = list(d.data.get('files') or [])
+    nxt = next_link(d.headers.get('link'))
+    if nxt:
+        if not nxt.startswith(ctx.api.base + '/'):
+            return _paths(entries), 'its file list goes on off the API host'
+        more, fail = ctx.api.pages(nxt, None, max_pages=9, key='files')
+        entries += more
+        if fail:
+            return _paths(entries), f'the rest of its files unreadable, {fail.why()}'
+        if ctx.api.truncated or len(entries) >= 3000:
+            return _paths(entries), 'more files than GitHub lists'
+    return _paths(entries), None
+
+
 def check_workflow_files(ctx):
     guarded = tuple(ctx.b['guarded_paths'])
     items, fail = ctx.activity()
     if fail:
         ctx.not_checked(f'repository activity unreadable, {fail.why()}')
         items = []
-    touched_pushes = guarded_commits = 0
+    touched_pushes = listed = 0
+    read, guarded_commits = set(), set()
     maintainers = ', '.join(sorted(ctx.maintainers))
     for a in items:
         ref = str(a.get('ref') or '')
@@ -878,19 +929,39 @@ def check_workflow_files(ctx):
         if own and actor not in ctx.maintainers:
             ctx.alarm(own_key, f'{where} changes {", ".join(v(f) for f in own)}; only {maintainers} '
                                'change the watchdog')
-        commits = [c for c in cmp.data.get('commits') or [] if SHA.match(str(c.get('sha') or ''))]
-        total = cmp.data.get('total_commits', len(commits))
-        if not isinstance(total, int) or total > min(len(commits), MAX_COMMITS):
-            ctx.not_checked(f'{where}: {total} commits, only the first {min(len(commits), MAX_COMMITS)} looked at')
-        for c in commits[:MAX_COMMITS]:
+        commits, cut = ctx.compare_commits(before, after)
+        listed += len(commits)
+        if cut:
+            ctx.not_checked(f'{where}: {cut}')
+        # The compare list carries each author, so only a commit by someone outside
+        # allowed_authors needs its files read, or every commit when the pusher does not
+        # maintain the watchdog (its own files changed and changed back in between).
+        if actor in ctx.maintainers:
+            todo = [c for c in commits if not _author(ctx, c)[0]]
+        else:
+            todo = sorted(commits, key=lambda c: _author(ctx, c)[0])
+        for i, c in enumerate(todo):
+            if c['sha'] not in ctx._commits:
+                left = ctx.api.rate_left()
+                stop = (f'{MAX_COMMIT_READS} read in this run already' if ctx.commit_reads >= MAX_COMMIT_READS
+                        else f'the rate limit is down to {left}' if left is not None and left < RATE_RESERVE
+                        else '')
+                if stop:
+                    ctx.not_checked(f'{where}: {len(todo) - i} of its commits not read one by one, {stop}')
+                    break
+                ctx.commit_reads += 1
+            read.add(c['sha'])
             d = ctx.commit(c['sha'])
             if not d.ok or not isinstance(d.data, dict):
                 ctx.not_checked(f'commit {c["sha"][:8]} unreadable, {d.why()}')
                 continue
-            mine = [f for f in _paths(d.data.get('files')) if f.startswith(guarded)]
+            names, gap = _commit_files(ctx, d)
+            if gap:
+                ctx.not_checked(f'commit {c["sha"][:8]} ({where}): {gap}')
+            mine = [f for f in names if f.startswith(guarded)]
             if not mine:
                 continue
-            guarded_commits += 1
+            guarded_commits.add(c['sha'])
             if actor not in ctx.maintainers and any(f in OWN_FILES for f in mine):
                 ctx.alarm(own_key, f'{where} changes the watchdog\'s own files in {c["sha"][:8]}; '
                                    f'only {maintainers} change the watchdog')
@@ -900,7 +971,8 @@ def check_workflow_files(ctx):
                           f'{c["sha"][:8]} by {v(who)} changes {", ".join(v(f) for f in mine[:3])}'
                           f'{" and more" if len(mine) > 3 else ""} ({where})')
     ctx.ok(f'{touched_pushes} push(es) touching {", ".join(guarded)} since {hhmm(ctx.since)}, '
-           f'{guarded_commits} commit(s) of them looked at one by one')
+           f'{listed} commit(s) in them, {len(read)} read one by one (an author off the list, or a pusher '
+           f'who does not maintain the watchdog), {len(guarded_commits)} of those change a guarded path')
 
     known = ctx.known_workflows()
     for branch in ctx.b['branches']:
