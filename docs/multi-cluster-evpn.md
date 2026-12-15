@@ -26,16 +26,18 @@ PVE version (8 or later), FRR, frr-pythontools, the FRR service, ifupdown2, the
 Every online node of every picked cluster probes every peer. The peers are the addresses in
 the **peers** field; with that field empty they are the addresses PegaProx reaches the nodes
 on, and the page says which of the two it used. A node leaves out its own addresses. A
-loopback, multicast or link-local address (169.254.0.0/16, fe80::/10) is refused as a peer.
-Per peer the node runs:
+loopback, multicast or link-local address (169.254.0.0/16, fe80::/10) is refused as a peer,
+and so is an IPv6 address with a zone (`fe80::1%eth0`). Per peer the node runs:
 
 - one ping;
 - a TCP connect to port 179, closed at once. *Open* means a BGP daemon answers, *refused*
   means the way is open and nothing listens yet (what you expect before the apply), *no
   answer* means something drops it on the way;
 - one UDP datagram of one byte to port 4789. A *port unreachable* coming back means the way
-  is open. Silence is a warning, not a pass: after the apply VXLAN listens there and answers
-  nothing, before it silence means something drops UDP 4789;
+  is open. Silence is a warning, not a pass, and it does not say which way is shut: after the
+  apply VXLAN listens there and answers nothing; before it, something may drop the datagram
+  on the way, or the ICMP answer on the way back. Check that UDP 4789 gets through toward the
+  peers and ICMP back from them;
 - one more ping with the don't-fragment bit set, at the size a full vNet frame has once VXLAN
   wraps it, and the MTU of the interface the node routes to the peer over.
 
@@ -43,14 +45,17 @@ The **vNet MTU** next to Run checks is what the guests send on the vNet: 1500 un
 is set lower. VXLAN adds 50 bytes over IPv4 and 70 over IPv6, so a 1500 vNet needs an underlay
 of 1550 (or 1570). A 1500 underlay fails this, and the hint offers both ways out: raise the
 underlay MTU (9000 is common) on every node and every link between the sites, or keep the
-vNet at 1450 (the zone MTU, and `mtu=1` on the guest NICs so they take the bridge's).
+vNet at 1450 over an IPv4 underlay, 1430 over IPv6 or where the peers are of both (the zone
+MTU, and `mtu=1` on the guest NICs so they take the bridge's). The field takes whole numbers
+from 1280 to 9216; left empty it is 1500, anything else is refused, never taken for 1500.
 
 The host firewall of every node is read over the API: the datacenter options and rules, the
-security groups they use, and the node's own options and rules, in the order the host chain
-has them (host rules first). The item says which rule accepts or drops TCP 179 and UDP 4789,
-or that nothing accepts them and the input policy is DROP. A rule that depends on what
-PegaProx cannot match (an interface, a destination, an IP set, a group it could not read)
-makes the item a warning. A `source` of plain addresses and networks is matched against the
+security groups they or the node's own rules use (read once per cluster, 32 at the most),
+and the node's own options and rules, in the order the host chain has them (host rules
+first). The item says which rule accepts or drops TCP 179 and UDP 4789, or that nothing
+accepts them and the input policy is DROP. A rule that depends on what PegaProx cannot match
+(an interface, a destination, a source port, an IP set, a group it could not read) makes the
+item a warning. A `source` of plain addresses and networks is matched against the
 peers. The firewall item is read even when SSH to the node fails.
 
 Each item is *ok*, *warning*, *failed* or *not known*, with a hint how to fix it. A node or
@@ -58,8 +63,13 @@ a peer that could not be probed is never passed: a node that ran out of time say
 peers it did not reach, an unreachable or offline node has every item unknown. With the
 peers field empty, an online node PegaProx found no address for is no target: its row gets
 the warning *Probed by the other nodes: not probed*, and every other node says how many
-nodes it could not probe for that reason. When the peers change after a check, the page
-says the check probed other ones.
+nodes it could not probe for that reason. The same goes for a node whose address comes past
+the first 256 targets. When the peers or the vNet MTU change after a check, the page says
+the check probed with other ones.
+
+The header counts a node as ready only once both lists are in and both have it, with no
+item failed or unknown, all of its own probes made and none of the warnings *not probed*.
+While a list is still running there is no count.
 
 Scale: one SSH command per node, 8 clusters at a time and 8 nodes per cluster, more for a
 big cluster so it goes through in about five rounds (40 at the most: 200 nodes in five
@@ -71,7 +81,10 @@ side by side, up to 64 for a long list, at most 256 peers. The whole check has 9
 the script on one node 55; a node late in the queue gets the time that is left, and one with
 too little left is not started and says so. The node's firewall is read beside its SSH
 command. The answer's `coverage` says how many probes from a node to a peer were planned,
-how many came back and which nodes had no address.
+how many came back, which nodes had no address and which came past the 256 targets. Every
+run is in the audit log as `multi_sdn.underlay_checks` (and Run checks per node as
+`multi_sdn.prereq_checks`): who had the nodes send the probes, from how many nodes, toward
+how many addresses.
 
 ## After the apply: Verify
 
@@ -79,13 +92,19 @@ The row of a span has **Verify**. It reads on every online node of every member,
 (`vtysh`):
 
 - `show bgp l2vpn evpn summary`: every peer of the span has an established session (and how
-  many EVPN routes came in); a peer the node has no session to fails;
-- `show evpn vni <vni>`: the span's VNI is on the node, with the remote VTEPs it learned. A
-  member cluster none of whose peers the node learned fails by name; a single peer missing
-  is a warning.
+  many EVPN routes came in); a peer the node has no session to fails. The peers are the BGP
+  neighbours: every node in a full mesh, or the route reflectors;
+- `show evpn vni <vni>`: the span's VNI is on the node, with the remote VTEPs it learned.
+  These are held against the VTEP every other node of the span says it has for the VNI, not
+  against the peers, so route reflectors are fine and a node that learned only the VTEPs of
+  its own cluster is not passed. A member cluster none of whose VTEPs the node learned fails
+  by name; a single VTEP missing is a warning; a member none of whose nodes could be read
+  leaves the item *not known*.
 
 A node that could not be read, or without FRR, is unknown. The row keeps the last check and
-shows it the next time it opens.
+reads it again each time it opens and on Refresh. Each Verify is in the audit log as
+`multi_sdn.vnet_verified`. A check read while a cluster was still a member is not shown once
+that cluster has left the span; Verify reads it again.
 
 ### Peer alerts
 
@@ -98,8 +117,18 @@ session that was established is not any more. It goes out like every other alert
 plugins and the configured webhook channels. A node that cannot be read raises nothing and
 keeps what it had up for the next read. A Verify of a span whose peer alerts are on compares
 the same way and raises the same alert for a session that went down since the last read, so
-a click between two watch passes does not hide the drop from the alert. A standby watches
-nothing; the spans watched go over with the sync, so a promoted standby goes on.
+a click between two watch passes does not hide the drop from the alert. Of two reads that
+end out of order the later one stands. A node or a whole member cluster that cannot be read
+for a while keeps what it had up, so a session still down when it can be read again raises
+the alert then. **Stop** also holds back a read already under way.
+
+The alert names the nodes of its cluster and how many sessions each lost, and nothing of the
+other members; which peers went down is in Verify. It reaches a push subscriber only who may
+see that cluster's nodes.
+
+A standby watches nothing; the spans watched, with the sessions each node had up, go over
+with the sync, so a promoted standby goes on comparing. An instance that loses the active
+role while it reads raises nothing from that read.
 
 ## The runbook
 
@@ -109,25 +138,28 @@ for reading it again later:
 - the values chosen (vNet, alias, zone, controller, VNI, VRF-VXLAN, ASN, peers, subnets,
   members, who created it and when);
 - per member cluster the objects and what this span made there, with the `pvesh` lines that
-  make the same by hand (the alias shell-quoted; an alias with a code fence or a line break
-  is left out of the line, and the runbook says so);
+  make the same by hand (every value one shell-quoted word; an alias with a code fence or a
+  line break is left out of the line, another such value leaves its line out, and the
+  runbook says so);
 - the last checks of each member this instance stored (Run checks, each node and between the
-  nodes), with when and by whom, and what was not probed;
+  nodes), with when and by whom, and what was not probed. A check that also covered a
+  cluster the reader does not reach is not shown, as it names that cluster's nodes;
 - the last Verify and whether the peer alerts are on;
 - the `vtysh` commands that read it on a node.
 
 The checks are kept on the instance that ran them (not synced to a standby), the latest per
-cluster and per span.
+cluster and per span. A standby that hands its changes on to the active reads Verify and the
+runbook there too, since the checks it forwards are kept there.
 
 ## API
 
 | Route | What it does |
 |---|---|
 | `POST /api/multi-sdn/prerequisites` | Each node on its own (since 1.5.0); now also kept for the runbook |
-| `POST /api/multi-sdn/underlay-checks` | Between the nodes. Body: `cluster_ids`, `peers` (list or comma-separated), `vnet_mtu` (1280 to 9216, default 1500). Answer per node with `planned` and `probed`, and `coverage` for the whole check |
-| `POST /api/multi-sdn/vnets/<id>/verify` | Verify after the apply; switches the peer alerts on unless the body says `{"watch": false}`, and raises the peer alert itself when the span was watched and a session went down |
+| `POST /api/multi-sdn/underlay-checks` | Between the nodes. Body, a JSON object: `cluster_ids`, `peers` (list or comma-separated), `vnet_mtu` (a whole number from 1280 to 9216, default 1500). Answer per node with `planned` and `probed`, and `coverage` for the whole check |
+| `POST /api/multi-sdn/vnets/<id>/verify` | Verify after the apply; switches the peer alerts on unless the body (a JSON object, or none) says `{"watch": false}`, and raises the peer alert itself when the span was watched and a session went down. 503 when the result could not be saved |
 | `GET /api/multi-sdn/vnets/<id>/verify` | The last Verify kept, with `checked_at`, `checked_by` and `watch` |
-| `DELETE /api/multi-sdn/vnets/<id>/verify` | Switches the peer alerts off; the last check stays |
+| `DELETE /api/multi-sdn/vnets/<id>/verify` | Switches the peer alerts off; the last check stays. 503 when it could not be saved |
 | `GET /api/multi-sdn/vnets/<id>/runbook` | The runbook as `text/markdown` |
 
 All of them need `sdn.manage` and `admin.settings`, as an API token does too. A caller confined
