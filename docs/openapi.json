@@ -902,6 +902,74 @@
         ]
       }
     },
+    "/api/user/list-columns": {
+      "get": {
+        "operationId": "users.get_list_columns_get",
+        "tags": [
+          "users"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "The columns the current account picked for the guest lists",
+        "description": "lists: {list: {view: {column: shown}}} for every list and view the account chose\nfor. The lists are all_guests (the All Guests page) and resources (the guest list of\na cluster); a view is all (every guest), qemu (filtered to virtual machines) or lxc\n(to containers). A list or view without a choice is not in it and shows its defaults,\na view of its own falling back to all. columns names the optional columns of each list,\nviews the views. The account's own choice only, whoever else signs in.",
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ]
+      },
+      "put": {
+        "operationId": "users.put_list_columns_put",
+        "tags": [
+          "users"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "Keep the columns the current account shows in one guest list",
+        "description": "Body: {\"list\": \"all_guests\" | \"resources\", \"view\": \"all\" | \"qemu\" | \"lxc\" (all when left\nout), \"columns\": {column: true or false}} with columns of that list only (GET names\nthem), or {\"list\", \"view\", \"reset\": true} to drop the view's own choice, so it shows\nwhat all shows (all itself then shows the defaults). Answers the account's lists as\nGET does; 400 for a list, view or column it does not know. Audited.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ]
+      }
+    },
     "/api/user/avatar": {
       "put": {
         "operationId": "users.update_user_avatar_put",
@@ -5556,7 +5624,47 @@
           }
         },
         "summary": "One page of the guests of every cluster the caller reaches",
-        "description": "The guests the caller may see, of every Proxmox cluster and XCP-ng pool or of one\n(?cluster=), filtered, sorted and cut to a page. Query:\n- limit (1-500, default 100), offset (default 0)\n- q: text in the name, VMID, node, cluster, pool, IP addresses or tags\n- status: running, stopped or other; type: qemu, lxc or template; tag: one tag\n- sort: name, vmid, cluster, node, status, type, cpu, mem, disk or uptime; dir: asc or desc\n\nThe answer has the rows of the page (guests, each with lock and ha_state as Proxmox VE\nreports them, '' for none, and `can`: which of start, stop, reboot, snapshot and\nmigrate the caller may do to it), total (the guests the filters\nleave), count (all the caller sees), status_counts (by status, the status filter aside),\ntags (every tag among the guests) and clusters (each with its state and guest count).\nThe figures are those of the cluster's guest list, a few seconds old at most.\nq also takes the expressions of the global search (tag:web OR node:pve2, -status:running,\nlock:any, ha:error); one that cannot be read answers 400 with code SEARCH_SYNTAX.",
+        "description": "The guests the caller may see, of every Proxmox cluster and XCP-ng pool or of one\n(?cluster=), filtered, sorted and cut to a page. Query:\n- limit (1-500, default 100), offset (default 0)\n- q: text in the name, VMID, node, cluster, pool, IP addresses or tags\n- status: running, stopped or other; type: qemu, lxc or template; tag: one tag\n- sort: name, vmid, cluster, node, status, type, cpu, mem, disk, uptime or pool; dir: asc or desc\n- notes: 1 (or true) adds the PVE notes of the guests of the page\n\nThe answer has the rows of the page (guests, each with lock and ha_state as Proxmox VE\nreports them, '' for none, and `can`: which of start, stop, reboot, snapshot and\nmigrate the caller may do to it), total (the guests the filters\nleave), count (all the caller sees), status_counts (by status, the status filter aside),\ntags (every tag among the guests) and clusters (each with its state and guest count).\nThe figures are those of the cluster's guest list, a few seconds old at most.\nq also takes the expressions of the global search (tag:web OR node:pve2, -status:running,\nlock:any, ha:error); one that cannot be read answers 400 with code SEARCH_SYNTAX.\n\nWith notes=1 each row of the page carries notes, notes_state and notes_cut. The notes\ncome from the guest search index, which reads the guest configs in the background, not\nfrom Proxmox VE per request: notes_state 'ok' with the notes as last read ('' for a guest\nwithout any, notes_cut true where only the first 2048 characters were kept), 'pending'\nwith notes null where the config was not read yet, 'unsupported' for a guest of an\nXCP-ng pool. notes:<text> in q finds guests by their notes.",
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/guest-notes": {
+      "get": {
+        "operationId": "clusters.get_guest_notes_get",
+        "tags": [
+          "clusters"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "The PVE notes of guests of one cluster, for the Notes column of its guest list",
+        "description": "Query (one of the two at least):\n- vmids: the guests to answer for, comma separated, at most 500\n- q: text to look for in the notes of every guest, at most 200 characters, case\n  ignored (what notes:<text> finds in the search field of the list)\n\nThe notes come from the guest search index, which reads the guest configs in the\nbackground; nothing is asked of Proxmox VE per guest. The answer has supported (false\nfor an XCP-ng pool, whose guests have no notes here) and, with vmids, notes: per VMID\n{state, text, cut}. state 'ok' with text as last read ('' for a guest without notes,\ncut true where only the first 2048 characters were kept), 'pending' with text null\nwhere the config was not read yet. A guest the caller may not see, or one the guest\nlist of the cluster does not show, is left out. With q, matches (the VMIDs whose notes\nhold the text, ascending) and pending (how many guests the caller sees whose notes are\nnot read yet, so may hold it unseen). 503 where the cluster is not connected or its\nguest list cannot be read.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "x-pegaprox-auth": "decorator",
         "security": [
           {
