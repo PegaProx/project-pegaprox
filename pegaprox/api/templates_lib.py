@@ -220,6 +220,7 @@ def _row_to_template(r):
         'tags': tag_list + ['custom'],
         'custom': True,
         'created_by': r['created_by'] or '',
+        'sha256': (r['sha256'] if 'sha256' in r.keys() else '') or '',
     }
 
 
@@ -525,6 +526,15 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name):
         run(f"mkdir -m 700 -p {shlex.quote(_img_dir)}", 'staging dir', weight=1)
         run(f"wget -q --max-redirect=0 -O {q_img_path} {q_url}", 'download')
         _update_dep(dep_id, progress=35, log_append='download done')
+        # MK Dec 2026 - a custom image with a checksum: the download has to have it
+        want_sum = (tpl.get('sha256') or '').strip().lower()
+        if want_sum:
+            got_sum = (run(f"sha256sum -- {q_img_path}", 'checksum', weight=2).split() or [''])[0].lower()
+            if got_sum != want_sum:
+                run(f"rm -rf {shlex.quote(_img_dir)}", 'cleanup', weight=2)
+                raise RuntimeError(f"the download has SHA-256 {got_sum or '(none read)'}, the library "
+                                   f"expects {want_sum}")
+            _update_dep(dep_id, log_append='SHA-256 checksum matches')
 
         # 2. MK Dec 2026 - the datastore may have locked while the image came down, and a
         # library blueprint without a template of its own comes here without the deploy route's
@@ -604,18 +614,17 @@ def catalog():
     return jsonify({'templates': list(CATALOG) + [_public_template(t) for t in _load_custom_templates()]})
 
 
-@bp.route('/api/templates/custom', methods=['POST'])
-@require_auth(perms=['vm.create'])
-def add_custom_template():
-    """Persist a user-defined cloud-init template. Body shape mirrors the
-    built-in catalog entries: name, image_url required; the rest gets sane
-    defaults if omitted."""
-    body = request.get_json(silent=True) or {}
+_SHA256 = re.compile(r'^[0-9A-Fa-f]{64}$')
+
+
+def _custom_fields(body):
+    """The fields of a custom image from a request body, checked as add and edit take them:
+    (fields, None) or (None, the 400 to answer with)."""
     name = (body.get('name') or '').strip()
     image_url = (body.get('image_url') or '').strip()
 
     if not name or not image_url:
-        return jsonify({'error': 'name and image_url required'}), 400
+        return None, (jsonify({'error': 'name and image_url required'}), 400)
     # NS May 2026 — parse the URL properly and reject anything that's not a
     # plain http(s) host[:port]/path. Earlier we only checked the prefix, which
     # let strings like "https://x; reboot ;" through and they ended up in a
@@ -627,7 +636,7 @@ def add_custom_template():
         u = None
     if (not u or u.scheme not in ('http', 'https') or not u.netloc
             or any(ord(c) < 0x20 or c in (' ', ';', '|', '&', '`', '$', '\n', '\t', '"', "'", '\\') for c in image_url)):
-        return jsonify({'error': 'image_url must be a clean http(s) URL'}), 400
+        return None, (jsonify({'error': 'image_url must be a clean http(s) URL', 'field': 'image_url'}), 400)
 
     # NS Jul 2026 (CodeAnt SSRF) — the char check above blocks shell metachars but NOT SSRF;
     # this URL is wget'd on the PVE node. Gate it (allow_private=True keeps internal/air-gapped
@@ -637,51 +646,74 @@ def add_custom_template():
         sanitize_outbound_url(image_url, allowed_schemes=('https', 'http'),
                               allow_private=True, allow_loopback=False)
     except SsrfError as _se:
-        return jsonify({'error': f'image_url rejected by SSRF guard: {_se}'}), 400
-
-    # MK: keep IDs predictable + URL-safe so frontend keys don't break
-    import re, secrets
-    base = re.sub(r'[^a-z0-9-]+', '-', name.lower()).strip('-')[:40] or 'tpl'
-    tpl_id = f"custom-{base}-{secrets.token_hex(3)}"
+        return None, (jsonify({'error': f'image_url rejected by SSRF guard: {_se}', 'field': 'image_url'}), 400)
 
     try:
         cores = int(body.get('cores') or 2)
         memory = int(body.get('memory') or 2048)
         disk_gb = int(body.get('disk_gb') or 10)
     except Exception:
-        return jsonify({'error': 'cores/memory/disk_gb must be integers'}), 400
+        return None, (jsonify({'error': 'cores/memory/disk_gb must be integers'}), 400)
     # MK Oct 2026 - the tenant quota counts a deploy by these: none of them may be zero or less
     if cores < 1 or memory < 1 or disk_gb < 1:
-        return jsonify({'error': 'cores, memory and disk_gb must be at least 1'}), 400
+        return None, (jsonify({'error': 'cores, memory and disk_gb must be at least 1'}), 400)
+
+    # MK Dec 2026 - the SHA-256 a download has to have, '' for none
+    sha256 = body.get('sha256') or ''
+    if not isinstance(sha256, str) or (sha256.strip() and not _SHA256.match(sha256.strip())):
+        return None, (jsonify({'error': 'the checksum is the 64 hex digits of a SHA-256', 'field': 'sha256'}), 400)
 
     tags = body.get('tags', [])
     if isinstance(tags, list):
         tags = ','.join(str(t) for t in tags)
     elif not isinstance(tags, str):
         tags = ''
+    return {
+        'name': name,
+        'description': (body.get('description') or '').strip(),
+        'distro': (body.get('distro') or 'custom').strip().lower(),
+        'version': (body.get('version') or '').strip(),
+        'image_url': image_url,
+        'default_user': (body.get('default_user') or 'root').strip(),
+        'cores': cores, 'memory': memory, 'disk_gb': disk_gb, 'tags': tags,
+        'sha256': sha256.strip().lower(),
+    }, None
+
+
+@bp.route('/api/templates/custom', methods=['POST'])
+@require_auth(perms=['vm.create'])
+def add_custom_template():
+    """Persist a user-defined cloud-init template. Body shape mirrors the
+    built-in catalog entries: name, image_url required; the rest gets sane
+    defaults if omitted. sha256: the checksum a download is held against."""
+    body = request.get_json(silent=True) or {}
+    f, bad = _custom_fields(body)
+    if bad:
+        return bad
+
+    # MK: keep IDs predictable + URL-safe so frontend keys don't break
+    import secrets
+    base = re.sub(r'[^a-z0-9-]+', '-', f['name'].lower()).strip('-')[:40] or 'tpl'
+    tpl_id = f"custom-{base}-{secrets.token_hex(3)}"
 
     try:
         c = get_db().conn.cursor()
         c.execute('''
             INSERT INTO custom_cloud_templates
                 (id, name, description, distro, version, image_url, default_user,
-                 cores, memory, disk_gb, tags, created_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 cores, memory, disk_gb, tags, created_by, created_at, sha256)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
-            tpl_id,
-            name,
-            (body.get('description') or '').strip(),
-            (body.get('distro') or 'custom').strip().lower(),
-            (body.get('version') or '').strip(),
-            image_url,
-            (body.get('default_user') or 'root').strip(),
-            cores, memory, disk_gb, tags,
+            tpl_id, f['name'], f['description'], f['distro'], f['version'], f['image_url'],
+            f['default_user'], f['cores'], f['memory'], f['disk_gb'], f['tags'],
             _current_user(),
             datetime.now().isoformat(),
+            f['sha256'],
         ))
         get_db().conn.commit()
     except Exception as e:
         return jsonify({'error': f'db insert failed: {e}'}), 500
+    log_audit(_current_user(), 'template.custom_added', f"Custom image '{f['name']}' ({tpl_id}) added")
 
     # Return the newly-created entry in catalog shape so the UI can splice
     # it into the list without a full reload
@@ -689,6 +721,134 @@ def add_custom_template():
     c.execute('SELECT * FROM custom_cloud_templates WHERE id = ?', (tpl_id,))
     row = c.fetchone()
     return jsonify({'template': _public_template(_row_to_template(row)) if row else {'id': tpl_id}})
+
+
+def _custom_owned(tpl_id):
+    """(row, admin, None) for a custom image the caller may change, else (None, False, the
+    answer): the catalog is world-readable, so only its creator or an admin changes or removes one"""
+    if tpl_id in CATALOG_BY_ID:
+        return None, False, (jsonify({'error': 'cannot change a built-in template'}), 400)
+    row = get_db().conn.execute('SELECT * FROM custom_cloud_templates WHERE id = ?', (tpl_id,)).fetchone()
+    if row is None:
+        return None, False, (jsonify({'error': 'not found'}), 404)
+    from pegaprox.utils.rbac import acts_as_admin
+    from pegaprox.utils.auth import build_authz_user
+    admin = acts_as_admin(build_authz_user(_current_user(), request.session))
+    if (row['created_by'] or '') != _current_user() and not admin:
+        return None, False, (jsonify({'error': 'Access denied'}), 403)
+    return row, admin, None
+
+
+def _listed_templates(mgr):
+    """The VMIDs of the QEMU templates in the guest list the manager read last, None where it
+    keeps none. No read of its own: the poll keeps that list fresh for the clusters in use"""
+    cached = getattr(mgr, '_vm_resources_cache', None) if mgr is not None else None
+    if not (isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[1], list)):
+        return None
+    out = set()
+    for g in cached[1]:
+        if isinstance(g, dict) and g.get('type') == 'qemu' and g.get('template') == 1:
+            try:
+                out.add(int(g.get('vmid')))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _in_use(tpl_id):
+    """{blueprints, templates, templates_unread}: the blueprints the caller sees that name the
+    image; the templates built from it on the clusters the caller reaches that the cluster's
+    last guest list still has, each cluster and VMID once however often it was built there;
+    and the built ones on clusters with no guest list read yet, which cannot be told apart."""
+    from pegaprox.api import blueprints
+    seen = blueprints._seen_by(blueprints._caller())
+    conn = get_db().conn
+    bps = sum(1 for r in conn.execute('SELECT * FROM vm_blueprints WHERE template_id = ?', (tpl_id,)).fetchall()
+              if seen(r))
+    # MK Dec 2026 - a build row stays when its template is deleted, and a rebuild under the
+    # same VMID is a row of its own: counting rows said more templates than there are (#1220)
+    per_cluster = {}
+    for r in conn.execute("SELECT DISTINCT cluster_id, vmid FROM cloud_init_deployments WHERE template_id = ? "
+                          "AND status = 'completed' AND vmid IS NOT NULL", (tpl_id,)).fetchall():
+        try:
+            per_cluster.setdefault(r['cluster_id'], set()).add(int(r['vmid']))
+        except (TypeError, ValueError):
+            continue
+    there = unread = 0
+    for cluster_id, vmids in per_cluster.items():
+        if not check_cluster_access(cluster_id)[0]:
+            continue
+        listed = _listed_templates(cluster_managers.get(cluster_id))
+        if listed is None:
+            unread += len(vmids)
+        else:
+            there += len(vmids & listed)
+    return {'blueprints': bps, 'templates': there, 'templates_unread': unread}
+
+
+# the blueprints an audit entry names one by one
+_AUDIT_NAMES = 20
+
+
+@bp.route('/api/templates/custom/<tpl_id>', methods=['PUT'])
+@require_auth(perms=['vm.create'])
+def update_custom_template(tpl_id):
+    """Change a custom image: the whole object, as POST takes it (name, image_url, sha256,
+    description, distro, version, default_user, cores, memory, disk_gb, tags). MK Dec 2026 (#1220)
+
+    The id stays, so the blueprints that name the image keep it. A template a cluster built
+    from it stays what it is: blueprint deploys there go on cloning it until it is deleted,
+    the next build takes the new URL. An image_url sent back as the catalog shows it (a
+    login in it as ****) keeps the stored one. Only its creator or an admin changes it, and
+    a new image_url or sha256 of an image that blueprints of other accounts name only an
+    admin (403 code IMAGE_IN_USE with blueprints, their number); the audit entry names
+    those blueprints. Answers {template, url_changed, in_use: {blueprints, templates,
+    templates_unread}}: templates counts those built from the image that the last guest
+    list of their cluster still has, templates_unread those on clusters not read yet."""
+    row, admin, err = _custom_owned(tpl_id)
+    if err:
+        return err
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'error': 'the body is a JSON object'}), 400
+    body = dict(body)
+    if isinstance(body.get('image_url'), str) and body['image_url'].strip() == _shown_url(row['image_url']):
+        body['image_url'] = row['image_url']
+    f, bad = _custom_fields(body)
+    if bad:
+        return bad
+    url_changed = f['image_url'] != row['image_url'] or f['sha256'] != ((row['sha256'] if 'sha256' in row.keys() else '') or '')
+    db = get_db()
+    named = []
+    if url_changed:
+        me = _current_user()
+        named = db.conn.execute('SELECT id, name, created_by FROM vm_blueprints WHERE template_id = ? ORDER BY name, id',
+                                (tpl_id,)).fetchall()
+        # MK Dec 2026 - the catalog is everyone's: once other accounts deploy an image, new
+        # content under its id reaches their VMs unseen, which is an admin's call (#1220)
+        others = sum(1 for r in named if (r['created_by'] or '') != me)
+        if others and not admin:
+            return jsonify({'error': f'{others} blueprint(s) of other accounts deploy this image: only an admin '
+                                     f'changes its image URL or checksum', 'code': 'IMAGE_IN_USE',
+                                     'blueprints': others}), 403
+    db.conn.execute('''
+        UPDATE custom_cloud_templates SET name = ?, description = ?, distro = ?, version = ?, image_url = ?,
+            default_user = ?, cores = ?, memory = ?, disk_gb = ?, tags = ?, sha256 = ?, updated_at = ?
+        WHERE id = ?
+    ''', (f['name'], f['description'], f['distro'], f['version'], f['image_url'], f['default_user'],
+          f['cores'], f['memory'], f['disk_gb'], f['tags'], f['sha256'], datetime.now().isoformat(), tpl_id))
+    db.conn.commit()
+    what = ''
+    if url_changed:
+        what = '; new image URL or checksum'
+        if named:
+            shown = ', '.join(f"'{r['name']}' ({r['id']})" for r in named[:_AUDIT_NAMES])
+            more = len(named) - _AUDIT_NAMES
+            what += f"; blueprints on it: {shown}" + (f" and {more} more" if more > 0 else '')
+    log_audit(_current_user(), 'template.custom_updated', f"Custom image '{f['name']}' ({tpl_id}) changed{what}")
+    new = db.conn.execute('SELECT * FROM custom_cloud_templates WHERE id = ?', (tpl_id,)).fetchone()
+    return jsonify({'template': _public_template(_row_to_template(new)), 'url_changed': url_changed,
+                    'in_use': _in_use(tpl_id)})
 
 
 @bp.route('/api/templates/custom/<tpl_id>', methods=['DELETE'])
@@ -719,6 +879,7 @@ def delete_custom_template(tpl_id):
         get_db().conn.commit()
         if c.rowcount == 0:
             return jsonify({'error': 'not found'}), 404
+        log_audit(_current_user(), 'template.custom_deleted', f"Custom image {tpl_id} removed")
         return jsonify({'ok': True})
     except Exception as e:
         logging.exception('handler error in templates_lib.py'); return jsonify({'error': 'internal error'}), 500

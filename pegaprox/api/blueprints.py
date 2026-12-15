@@ -20,6 +20,12 @@ template is picked per cluster at the first deploy there and remembered. For Win
 writes a configdrive2 that cloudbase-init reads; it drops the Cloud-Init user and the search
 domains there and keeps the password in plain text in the VM config, so a Windows blueprint
 stores neither user nor keys, and each deploy has to send a password.
+
+MK Dec 2026 - a deploy may change the settings the blueprint gives for its one VM
+(hardware, NICs, Cloud-Init, tags, HA) unless the blueprint locks them. A blueprint can put
+the VM into HA (max restart and relocate, an HA group where the cluster still has groups),
+and a deploy can hand the new VM to accounts (a VM ACL row) and put it into a resource pool,
+whose grants name groups as well: never more than the deploying account may grant itself (#1220).
 """
 import ipaddress
 import json
@@ -56,6 +62,19 @@ WINDOWS_QEMU_SERVER = (8, 2, 4)
 NETBIOS_MAX = 15
 # config reads per template probe
 MAX_TEMPLATE_READS = 50
+# what a deploy may change of a blueprint unless the blueprint locks it; 'ha' stands for the
+# four HA settings together
+LOCKABLE = ('cores', 'memory', 'cpu', 'disk_gb', 'nics', 'ciuser', 'sshkeys', 'ip_mode', 'nameserver',
+            'searchdomain', 'ciupgrade', 'tags', 'ha')
+# the body keys of a deploy that change a setting, with the lock that keeps each
+_DEPLOY_KEYS = {k: k for k in LOCKABLE if k != 'ha'}
+_DEPLOY_KEYS.update({'ha_enabled': 'ha', 'ha_max_restart': 'ha', 'ha_max_relocate': 'ha', 'ha_group': 'ha'})
+# nothing reads them on Windows (see _fields)
+_NOT_ON_WINDOWS = ('ciuser', 'sshkeys', 'searchdomain', 'ciupgrade')
+# max_restart and max_relocate of an HA resource, as the HA dialogs offer them
+HA_LIMIT = 10
+# the accounts one deploy hands the new VM to
+MAX_ACCESS_USERS = 50
 
 _NAME_CTRL = re.compile(r'[\x00-\x1f\x7f]')
 _SAFE = re.compile(r'^[A-Za-z0-9._-]+$')
@@ -70,6 +89,10 @@ _DOMAIN = re.compile(r'^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0
                      r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$')
 _SSH_KEY = re.compile(r'^(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521)|'
                       r'sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,3}(?: [^\r\n]*)?$')
+# pve-configid, what an HA group is named (core/manager.py has the same), and pve-access-
+# control's pool name with its three levels of nesting
+_HA_GROUP = re.compile(r'^[A-Za-z][A-Za-z0-9_\-]+$')
+_POOL = re.compile(r'^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,2}$')
 
 
 def _now_iso():
@@ -215,6 +238,69 @@ def _tags(raw):
     return out
 
 
+def _ha_group(text):
+    if text and not _HA_GROUP.match(text):
+        raise _Bad('the HA group is the name of an HA group: letters, digits, - and _', 'ha_group')
+    return text
+
+
+def _locked(raw, windows):
+    if raw in (None, ''):
+        return []
+    if not isinstance(raw, list) or not all(isinstance(k, str) for k in raw):
+        raise _Bad('locked is a list of settings', 'locked')
+    bad = [k for k in raw if k not in LOCKABLE]
+    if bad:
+        raise _Bad(f"{', '.join(bad)} cannot be locked; a lock is one of {', '.join(LOCKABLE)}", 'locked')
+    return [k for k in LOCKABLE if k in raw and not (windows and k in _NOT_ON_WINDOWS)]
+
+
+def _setting(key, body, library):
+    """One setting a blueprint gives its VMs, checked as the blueprint and a deploy that
+    changes it take it. Raises _Bad."""
+    if key == 'cores':
+        return _int(body, 'cores', 1, 512, 2)
+    if key == 'memory':
+        return _int(body, 'memory', 64, 4194304, 2048)
+    if key == 'disk_gb':
+        return _int(body, 'disk_gb', 0, 65536, 0)
+    if key == 'cpu':
+        cpu = _str(body, 'cpu', 64)
+        if cpu and not _CPU.match(cpu):
+            raise _Bad('the CPU type is a name like host or x86-64-v2-AES', 'cpu')
+        return cpu
+    if key == 'nics':
+        # a template brings NICs of its own, which an empty list keeps
+        return _nics(body.get('nics', [{'bridge': 'vmbr0'}] if library else []), 1 if library else 0)
+    if key == 'ciuser':
+        ciuser = _str(body, 'ciuser', 32)
+        if ciuser and not validate_ssh_user(ciuser):
+            raise _Bad('the Cloud-Init user is letters, digits and ._- only', 'ciuser')
+        return ciuser
+    if key == 'sshkeys':
+        return _ssh_keys(_str(body, 'sshkeys', 16384))
+    if key == 'ip_mode':
+        ip_mode = body.get('ip_mode', 'dhcp')
+        if ip_mode not in IP_MODES:
+            raise _Bad('the IP mode is dhcp, static or none', 'ip_mode')
+        return ip_mode
+    if key == 'nameserver':
+        return _nameservers(_str(body, 'nameserver', 200))
+    if key == 'searchdomain':
+        return _searchdomains(_str(body, 'searchdomain', 300))
+    if key == 'ciupgrade':
+        return _bool(body, 'ciupgrade', True)
+    if key == 'tags':
+        return _tags(body.get('tags'))
+    if key == 'ha_enabled':
+        return _bool(body, 'ha_enabled', False)
+    if key in ('ha_max_restart', 'ha_max_relocate'):
+        return _int(body, key, 0, HA_LIMIT, 1)
+    if key == 'ha_group':
+        return _ha_group(_str(body, 'ha_group', 64))
+    raise KeyError(key)
+
+
 def _fields(body):
     """The editable fields of a blueprint from a request body, checked. Raises _Bad."""
     if not isinstance(body, dict):
@@ -236,43 +322,27 @@ def _fields(body):
         if not isinstance(template_id, str) or not templates_lib._lookup_template(template_id):
             raise _Bad('pick an image from the template library', 'template_id')
     windows = os_kind == 'windows'
-    # cloudbase-init sets the password on the administrator account named in its own config
-    # (Administrator or Admin) and PVE drops the search domains
-    # for Windows, so none of that is kept where nothing would read it
-    ciuser = '' if windows else _str(body, 'ciuser', 32)
-    if ciuser and not validate_ssh_user(ciuser):
-        raise _Bad('the Cloud-Init user is letters, digits and ._- only', 'ciuser')
-    cpu = _str(body, 'cpu', 64)
-    if cpu and not _CPU.match(cpu):
-        raise _Bad('the CPU type is a name like host or x86-64-v2-AES', 'cpu')
-    ip_mode = body.get('ip_mode', 'dhcp')
-    if ip_mode not in IP_MODES:
-        raise _Bad('the IP mode is dhcp, static or none', 'ip_mode')
+    library = source_kind == 'library'
     description = _str(body, 'description', 500)
     if _NAME_CTRL.search(description.replace('\r\n', '\n').replace('\n', ' ')):
         raise _Bad('the description has control characters', 'description')
-    library = source_kind == 'library'
-    return {
+    out = {
         'name': name,
         'description': description,
         'source_kind': source_kind,
         'os': os_kind,
         'template_id': template_id,
-        'cores': _int(body, 'cores', 1, 512, 2),
-        'memory': _int(body, 'memory', 64, 4194304, 2048),
-        'disk_gb': _int(body, 'disk_gb', 0, 65536, 0),
-        'cpu': cpu,
-        # a template brings NICs of its own, which an empty list keeps
-        'nics': _nics(body.get('nics', [{'bridge': 'vmbr0'}] if library else []), 1 if library else 0),
-        'ciuser': ciuser,
-        'sshkeys': '' if windows else _ssh_keys(_str(body, 'sshkeys', 16384)),
-        'ip_mode': ip_mode,
-        'nameserver': _nameservers(_str(body, 'nameserver', 200)),
-        'searchdomain': '' if windows else _searchdomains(_str(body, 'searchdomain', 300)),
-        'ciupgrade': True if windows else _bool(body, 'ciupgrade', True),
-        'tags': _tags(body.get('tags')),
         'start': _bool(body, 'start', True),
+        'locked': _locked(body.get('locked'), windows),
     }
+    # cloudbase-init sets the password on the administrator account named in its own config
+    # (Administrator or Admin) and PVE drops the search domains
+    # for Windows, so none of that is kept where nothing would read it
+    out.update(ciuser='', sshkeys='', searchdomain='', ciupgrade=True)
+    for key in _DEPLOY_KEYS:
+        if not (windows and key in _NOT_ON_WINDOWS):
+            out[key] = _setting(key, body, library)
+    return out
 
 
 def _kind(r):
@@ -301,6 +371,20 @@ def _mappings(bp_id=None):
         if _may_clone(caller, cid, int(r['vmid'])):
             out.setdefault(r['blueprint_id'], {})[cid] = int(r['vmid'])
     return out
+
+
+def _col(r, key, default):
+    """A column of a blueprint row, `default` where it is NULL"""
+    v = r[key] if key in r.keys() else None
+    return default if v is None else v
+
+
+def _locks(r):
+    try:
+        got = json.loads(_col(r, 'locked', '') or '[]')
+    except ValueError:
+        got = []
+    return [k for k in LOCKABLE if isinstance(got, list) and k in got]
 
 
 def _row(r, me='', admin=False, templates=None):
@@ -333,6 +417,11 @@ def _row(r, me='', admin=False, templates=None):
         'ciupgrade': bool(r['ciupgrade']),
         'tags': [t for t in (r['tags'] or '').split(';') if t],
         'start': bool(r['start']),
+        'ha_enabled': bool(_col(r, 'ha_enabled', 0)),
+        'ha_max_restart': int(_col(r, 'ha_max_restart', 1)),
+        'ha_max_relocate': int(_col(r, 'ha_max_relocate', 1)),
+        'ha_group': _col(r, 'ha_group', '') or '',
+        'locked': _locks(r),
         'created_by': r['created_by'] or '',
         'created_at': r['created_at'],
         'updated_at': r['updated_at'],
@@ -382,7 +471,8 @@ def _store_values(f):
     return (f['name'], f['description'], f['template_id'], f['cores'], f['memory'], f['disk_gb'],
             f['cpu'], json.dumps(f['nics']), f['ciuser'], f['sshkeys'], f['ip_mode'],
             f['nameserver'], f['searchdomain'], int(f['ciupgrade']), ';'.join(f['tags']),
-            int(f['start']), f['source_kind'], f['os'])
+            int(f['start']), f['source_kind'], f['os'], int(f['ha_enabled']), f['ha_max_restart'],
+            f['ha_max_relocate'], f['ha_group'], json.dumps(f['locked']))
 
 
 def _answer(bp_id, code=200):
@@ -415,8 +505,11 @@ def create_blueprint():
     library image, '' for a template source), cores, memory (MB), disk_gb (0 keeps the
     image's size), cpu, nics [{bridge, vlan, model, firewall}] (1 to 4; for a template source
     0 to 4, none keeps the template's own), ciuser, sshkeys, ip_mode (dhcp/static/none),
-    nameserver, searchdomain, ciupgrade, tags, start. Windows keeps no ciuser, sshkeys or
-    searchdomain, and ciupgrade stays on."""
+    nameserver, searchdomain, ciupgrade, tags, start, ha_enabled, ha_max_restart and
+    ha_max_relocate (0 to 10, 1 each by default), ha_group ('' or the name of an HA group),
+    locked (what a deploy may not change: any of cores, memory, cpu, disk_gb, nics, ciuser,
+    sshkeys, ip_mode, nameserver, searchdomain, ciupgrade, tags, ha). Windows keeps no ciuser,
+    sshkeys or searchdomain, and ciupgrade stays on."""
     try:
         f = _fields(request.get_json(silent=True))
     except _Bad as e:
@@ -429,8 +522,9 @@ def create_blueprint():
         INSERT INTO vm_blueprints
             (name, description, template_id, cores, memory, disk_gb, cpu, nics, ciuser, sshkeys,
              ip_mode, nameserver, searchdomain, ciupgrade, tags, start, source_kind, os,
+             ha_enabled, ha_max_restart, ha_max_relocate, ha_group, locked,
              id, created_by, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ''', _store_values(f) + (bp_id, _current_user(), now, now))
     db.conn.commit()
     log_audit(_current_user(), 'blueprint.created', f"Blueprint '{f['name']}' ({bp_id}) saved")
@@ -463,6 +557,7 @@ def update_blueprint(bp_id):
         UPDATE vm_blueprints SET name = ?, description = ?, template_id = ?, cores = ?, memory = ?,
             disk_gb = ?, cpu = ?, nics = ?, ciuser = ?, sshkeys = ?, ip_mode = ?, nameserver = ?,
             searchdomain = ?, ciupgrade = ?, tags = ?, start = ?, source_kind = ?, os = ?,
+            ha_enabled = ?, ha_max_restart = ?, ha_max_relocate = ?, ha_group = ?, locked = ?,
             updated_at = ?
         WHERE id = ?
     ''', _store_values(f) + (_now_iso(), bp_id))
@@ -976,10 +1071,124 @@ def disk_gb_of(drive):
     return n * {'K': 1 / 1048576, 'M': 1 / 1024, 'G': 1, 'T': 1024, '': 1 / 1073741824}[m.group(2)]
 
 
+# what a setting is kept as in a blueprint row, where that is not the checked value itself
+_ROW_FORM = {'nics': json.dumps, 'tags': ';'.join, 'ciupgrade': int, 'ha_enabled': int}
+
+
+def deploy_settings(row, body):
+    """(settings, changed): the blueprint row with what this deploy changes of it, in the
+    form the row keeps, and the body keys that changed something. A key the body leaves out
+    keeps the blueprint's value; a locked one may come as the blueprint has it, not changed.
+    Windows keeps no user, keys, search domains or upgrade choice, as the blueprint has none.
+    Raises _Bad."""
+    have = _row(row)
+    locked = set(have['locked'])
+    library, windows = _kind(row) == 'library', _os(row) == 'windows'
+    settings, changed = dict(row), []
+    for key, lock in _DEPLOY_KEYS.items():
+        if key not in body or (windows and key in _NOT_ON_WINDOWS):
+            continue
+        value = _setting(key, body, library)
+        if value == have[key]:
+            continue
+        if lock in locked:
+            raise _Bad(f'the blueprint locks {key}: a deploy takes it as the blueprint has it', key)
+        settings[key] = _ROW_FORM.get(key, lambda v: v)(value)
+        changed.append(key)
+    return settings, changed
+
+
+def _ha_of(settings):
+    """{group, max_restart, max_relocate} of a deploy that puts the VM into HA, else None"""
+    if not int(_col(settings, 'ha_enabled', 0)):
+        return None
+    return {'group': _col(settings, 'ha_group', '') or '', 'max_restart': int(_col(settings, 'ha_max_restart', 1)),
+            'max_relocate': int(_col(settings, 'ha_max_relocate', 1))}
+
+
+def _pool_of(body):
+    pool = body.get('pool')
+    if pool in (None, ''):
+        return ''
+    if not isinstance(pool, str) or not _POOL.match(pool):
+        raise _Bad('the pool is the name of a resource pool', 'pool')
+    return pool
+
+
+def _access_of(body):
+    """The VM ACL row a deploy writes for the new VM, as the VM ACL route takes one: {users,
+    permissions, inherit_role}; None without one. Raises _Bad."""
+    raw = body.get('access')
+    if raw in (None, '', {}):
+        return None
+    from pegaprox.models.permissions import PERMISSIONS
+    if not isinstance(raw, dict):
+        raise _Bad('access is {users, permissions, inherit_role}', 'access')
+    users = raw.get('users')
+    if not isinstance(users, list) or not users or not all(isinstance(u, str) and u.strip() for u in users):
+        raise _Bad('access names the accounts that get the VM', 'access')
+    users = list(dict.fromkeys(u.strip() for u in users))
+    if len(users) > MAX_ACCESS_USERS:
+        raise _Bad(f'at most {MAX_ACCESS_USERS} accounts per deploy', 'access')
+    perms = raw.get('permissions', [])
+    inherit = raw.get('inherit_role', False)
+    if not isinstance(perms, list) or not all(isinstance(p, str) for p in perms):
+        raise _Bad('the permissions are a list of names', 'access')
+    if not isinstance(inherit, bool):
+        raise _Bad('inherit_role is true or false', 'access')
+    unknown = [p for p in perms if p not in PERMISSIONS]
+    if unknown:
+        raise _Bad(f"no such permission: {', '.join(unknown)}", 'access')
+    if not inherit and not perms:
+        raise _Bad('pick what the accounts may do with the VM', 'access')
+    # an account that is not there, or a user table that does not answer, grants nobody
+    known = load_users()
+    gone = [u for u in users if u not in known]
+    if gone:
+        raise _Bad(f"no such account: {', '.join(gone)}", 'access')
+    return {'users': users, 'permissions': list(dict.fromkeys(perms)), 'inherit_role': inherit}
+
+
+def _holds(caller, perm):
+    from pegaprox.utils.rbac import has_permission
+    return has_permission(caller, perm)
+
+
+def _missing(caller, perm, ha_locked=False):
+    """None, or the 403 when the caller lacks `perm` for what the deploy asks: the routes that
+    do it on their own ask for the same one, a deploy is no way around them"""
+    if _holds(caller, perm):
+        return None
+    what = {'vm.start': 'Starting the VM after the deploy', 'ha.config': 'Adding the new VM to HA',
+            'pool.assign': 'Putting the new VM into a resource pool',
+            'admin.users': 'Handing the new VM to accounts'}[perm]
+    error = f'{what} needs the {perm} permission'
+    if perm == 'ha.config':
+        # MK Dec 2026 - an HA lock leaves no deploy without HA, an open one does (#1220)
+        error += (', and this blueprint locks HA on: an account without it cannot deploy this blueprint'
+                  if ha_locked else '; send ha_enabled false to deploy the VM without HA')
+    return jsonify({'error': error, 'code': 'MISSING_PERMISSION', 'required': perm}), 403
+
+
+def grant_access(cluster_id, vmid, access, user, cluster_name=''):
+    """Writes the VM ACL row of a deploy for the VM it made. The deploy route weighed it
+    against what the account may grant before the job started."""
+    from pegaprox.utils.rbac import invalidate_vm_acls_cache
+    get_db().save_vm_acl(cluster_id, str(int(vmid)), {'users': access['users'], 'permissions': access['permissions'],
+                                                      'inherit_role': access['inherit_role']})
+    invalidate_vm_acls_cache()
+    what = 'the role default' if access['inherit_role'] else ', '.join(access['permissions'])
+    log_audit(user, 'vm.acl_updated', f"VM {vmid} ACL set by a blueprint deploy: {', '.join(access['users'])} "
+              f"({what})", cluster=cluster_name or cluster_id, cluster_id=cluster_id)
+
+
 def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, build,
-               ipconfig0, cipassword, start, user):
-    """The deploy job: the template (built first where needed), the full clone, the
-    blueprint's settings, the disk size, the start."""
+               ipconfig0, cipassword, start, user, extra=None):
+    """The deploy job: the template (built first where needed), the full clone (into the
+    pool asked for), the blueprint's settings, the disk size, the accounts the VM is handed
+    to, HA, the start. extra: {ha, pool, access, cluster_name}, what the route checked."""
+    extra = extra or {}
+    ha, pool, access = extra.get('ha'), extra.get('pool') or '', extra.get('access')
     mgr = cluster_managers.get(cluster_id)
     if mgr is None:
         _update(dep_id, status='failed', error='cluster not found', finished_at=_now_iso())
@@ -1005,9 +1214,13 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
         res = mgr.clone_vm(node=template['node'], vmid=template['vmid'], vm_type='qemu', newid=vmid,
                            name=name, full=True,
                            target_node=node if template['node'] != node else None,
-                           target_storage=storage, description=f"From blueprint {bp_row['name']}")
+                           target_storage=storage, description=f"From blueprint {bp_row['name']}",
+                           **({'pool': pool} if pool else {}))
         if not res.get('success'):
             raise RuntimeError(f"clone refused: {str(res.get('error'))[:300]}")
+        if pool:
+            from pegaprox.utils.rbac import invalidate_pool_cache
+            invalidate_pool_cache(cluster_id)
         upid = res.get('data')
         if upid:
             from pegaprox.api.helpers import register_task_user
@@ -1050,7 +1263,22 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
                 _update(dep_id, log='the disk size could not be read, the disk stays as cloned')
         _update(dep_id, progress=92)
 
-        if start:
+        if access:
+            _update(dep_id, step='access')
+            grant_access(cluster_id, vmid, access, user, extra.get('cluster_name') or '')
+            _update(dep_id, log=f"VM {vmid} handed to {', '.join(access['users'])}")
+        if ha:
+            # started or stopped as PVE's own create puts a new guest into HA: with started the
+            # HA stack starts it, so the job does not start it a second time
+            _update(dep_id, step='ha')
+            hr = mgr.add_vm_to_proxmox_ha(vmid, 'vm', ha['group'] or None, ha['max_restart'], ha['max_relocate'],
+                                          'started' if start else 'stopped')
+            if not hr.get('success'):
+                raise RuntimeError(f"adding the VM to HA refused: {str(hr.get('error'))[:300]}")
+            _update(dep_id, log=f"VM {vmid} in HA (max restart {ha['max_restart']}, max relocate "
+                                f"{ha['max_relocate']}{', group ' + ha['group'] if ha['group'] else ''})"
+                                + ('; HA starts it' if start else ''))
+        if start and not ha:
             _update(dep_id, step='start')
             sr = mgr.vm_action(node, vmid, 'qemu', 'start')
             if not sr.get('success'):
@@ -1079,13 +1307,38 @@ def deploy_blueprint(bp_id):
     template, remembered for the cluster when the caller may edit the blueprint. A clone
     from another node goes into shared storage only, as PVE has it. The NIC
     bridges have to be on the node or SDN VNets, a Windows deploy needs qemu-server 8.2.4 on
-    it. 202 with the deployment to poll and warnings: [str] (also in its log)."""
+    it.
+
+    For this one VM the body may change what the blueprint gives, in the keys a blueprint
+    has: cores, memory, cpu, disk_gb, nics, ciuser, sshkeys, ip_mode, nameserver,
+    searchdomain, ciupgrade, tags, ha_enabled, ha_max_restart, ha_max_relocate, ha_group. A
+    key left out keeps the blueprint's value; one the blueprint locks is a 400 when it
+    differs. pool? puts the VM into that resource pool (pool.assign), access? {users,
+    permissions, inherit_role} writes its VM ACL row (admin.users, and never more than the
+    caller may grant). start true needs vm.start and HA ha.config, as for a create (403 code
+    MISSING_PERMISSION with required); start left out takes the blueprint's, and an account
+    without vm.start gets the VM stopped with a warning. A blueprint that locks HA on is a 403
+    naming ha.config to an account without it.
+    202 with the deployment to poll, warnings: [str] (also in its log), changed: [keys],
+    start, ha, access (booleans) and pool."""
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return jsonify({'error': 'the body is a JSON object'}), 400
-    row = _get_seen(bp_id)
-    if row is None:
+    caller = _caller()
+    blueprint = _get_seen(bp_id, caller)
+    if blueprint is None:
         return jsonify({'error': 'not found'}), 404
+    # MK Dec 2026 - a blueprint that locks HA on has no deploy without HA: the missing right is
+    # the answer, not the lock that refuses ha_enabled false (#1220)
+    if int(_col(blueprint, 'ha_enabled', 0)) and 'ha' in _locks(blueprint):
+        perr = _missing(caller, 'ha.config', ha_locked=True)
+        if perr:
+            return perr
+    try:
+        row, changed = deploy_settings(blueprint, body)
+        ha, pool, access = _ha_of(row), _pool_of(body), _access_of(body)
+    except _Bad as e:
+        return e.answer()
     library, windows = _kind(row) == 'library', _os(row) == 'windows'
     tpl = None
     if library:
@@ -1131,8 +1384,13 @@ def deploy_blueprint(bp_id):
     warnings = []
     if windows and len(name) > NETBIOS_MAX:
         warnings.append(f'Windows keeps the first {NETBIOS_MAX} characters of {name} as its computer name')
+    # MK Dec 2026 - the start a body leaves out is the blueprint's: an account without vm.start
+    # gets the VM stopped rather than a refusal, as clients from before the check send no start.
+    # A start the body asks for still needs the right (#1220)
+    if start and 'start' not in body and not _holds(caller, 'vm.start'):
+        start = False
+        warnings.append('the VM stays stopped: starting it needs the vm.start permission, which this account lacks')
 
-    caller = _caller()
     # the same two questions the library's deploy and the create route ask: a caller
     # confined to their own guests places none, a tenant's VMID stays in its range
     if not _is_admin(caller):
@@ -1140,6 +1398,29 @@ def deploy_blueprint(bp_id):
         cerr = require_unconfined(cluster_id)
         if cerr:
             return cerr
+    # and what the create route asks of a start, HA and a pool, and the VM ACL route of a grant
+    for wanted, perm in ((start, 'vm.start'), (ha, 'ha.config'), (pool, 'pool.assign'), (access, 'admin.users')):
+        perr = wanted and _missing(caller, perm)
+        if perr:
+            return perr
+    if access:
+        from pegaprox.api.users import _authz_object_write
+        from pegaprox.utils.rbac import ACL_INHERITED_VM_PERMISSIONS
+        # weighed by what the row hands out: inherit_role grants the fixed set, not the list
+        aerr = _authz_object_write(cluster_id, subjects=access['users'], permissions=list(
+            ACL_INHERITED_VM_PERMISSIONS) if access['inherit_role'] else access['permissions'])
+        if aerr:
+            return aerr
+    from pegaprox.core.manager import CreateRefused
+    try:
+        if ha and ha['group']:
+            from pegaprox.core.manager import _ha_group_check
+            _ha_group_check(mgr, ha['group'])
+        if pool:
+            from pegaprox.core.manager import create_pool_refused
+            create_pool_refused(mgr, {'pool': pool})
+    except CreateRefused as e:
+        return jsonify({'error': str(e), 'field': e.field}), 400
     vmid = body.get('vmid')
     if vmid in (None, ''):
         try:
@@ -1250,7 +1531,8 @@ def deploy_blueprint(bp_id):
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, '', ?, ?)
     ''', (dep_id, bp_id, row['name'], cluster_id, node, vmid, name,
           (build or template)['vmid'], build['dep_id'] if build else None,
-          'template' if build else 'clone', ''.join(f"[{now}] warning: {w}\n" for w in warnings),
+          'template' if build else 'clone', ''.join(f"[{now}] warning: {w}\n" for w in warnings)
+          + (f"[{now}] changed for this VM: {', '.join(changed)}\n" if changed else ''),
           user, now))
     # the next deploy onto this cluster starts from the same template, if the caller may
     # change the blueprint; anyone else's pick is for this deploy only
@@ -1265,20 +1547,25 @@ def deploy_blueprint(bp_id):
     log_audit(user, 'blueprint.deploy',
               f"Blueprint '{row['name']}' deploying {name} (VMID {vmid}) onto {node}"
               + (f", building template {build['vmid']} first" if build else '')
-              + ('' if library else f", cloning template {template['vmid']}"),
+              + ('' if library else f", cloning template {template['vmid']}")
+              + (f", changed: {', '.join(changed)}" if changed else '')
+              + (', into HA' if ha else '') + (f", into pool {pool}" if pool else '')
+              + (f", for {', '.join(access['users'])}" if access else ''),
               cluster=cluster_name)
 
     # a user job: in an automatic group each call it sends asks for the lease (#625)
-    from pegaprox.core import ha
+    from pegaprox.core import ha as ha_core
     threading.Thread(
-        target=ha.as_job(run_deploy, f'blueprint deploy {dep_id}'),
-        args=(dep_id, cluster_id, dict(row), node, storage, vmid, name, template, build,
-              ipconfig0, cipassword, start, user),
+        target=ha_core.as_job(run_deploy, f'blueprint deploy {dep_id}'),
+        args=(dep_id, cluster_id, row, node, storage, vmid, name, template, build,
+              ipconfig0, cipassword, start, user,
+              {'ha': ha, 'pool': pool, 'access': access, 'cluster_name': cluster_name}),
         daemon=True, name=f"bp-deploy-{dep_id}",
     ).start()
 
     return jsonify({'deployment_id': dep_id, 'vmid': vmid, 'name': name, 'status': 'queued',
-                    'build_needed': build is not None, 'warnings': warnings,
+                    'build_needed': build is not None, 'warnings': warnings, 'changed': changed,
+                    'start': start, 'ha': ha is not None, 'access': access is not None, 'pool': pool,
                     **({'quota_warning': qwarn} if qwarn else {})}), 202
 
 

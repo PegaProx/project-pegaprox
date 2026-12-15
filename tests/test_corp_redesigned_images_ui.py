@@ -425,7 +425,7 @@ def test_runtime_add_custom_image_checks_and_sends_the_classic_body(open_app):
     assert app.server.bodies['/api/templates/custom'][-1] == {
         'name': 'Rocky 9 GenericCloud', 'description': '', 'distro': 'custom', 'version': '',
         'image_url': 'https://dl.rockylinux.org/rocky9.qcow2', 'default_user': 'rocky', 'cores': 4, 'memory': 4096,
-        'disk_gb': 20, 'tags': ['rhel', 'lab']}
+        'disk_gb': 20, 'tags': ['rhel', 'lab'], 'sha256': ''}
     assert _wait(page, lambda: page.locator('[data-cr-img-add-form]').count() == 0)
     assert _wait(page, lambda: page.locator('[data-cr-img-row="custom-new-1"]').count() == 1)
     assert _count(app, 'GET', '/api/templates/catalog') == reads + 1
@@ -856,9 +856,11 @@ def test_the_module_is_built_shipped_and_plain():
     assert 'web/src/cr_images.js' in json.loads(_read('version.json'))['update_files']
     # it writes only through the library's routes, as the classic tab does
     sends = [ln.strip() for ln in src.split('\n') if 'await crImgSend(authFetch' in ln]
-    assert len(sends) == 3, sends
+    assert len(sends) == 4, sends
     assert any("`${base}/templates/deploy`, 'POST'" in s for s in sends)
     assert any("`${API_URL}/templates/custom`, 'POST'" in s for s in sends)
+    # the edit of a custom image (#1220)
+    assert any("`${API_URL}/templates/custom/${encodeURIComponent(img.id)}`, 'PUT'" in s for s in sends)
     assert any("`${API_URL}/templates/custom/${encodeURIComponent(del.id)}`, 'DELETE'" in s for s in sends)
     # one poll, armed only while something runs (or once after) and cleared with the page
     assert src.count('setTimeout(readHere, CR_IMG_POLL)') == 1
