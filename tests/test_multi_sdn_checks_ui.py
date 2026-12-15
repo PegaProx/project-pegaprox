@@ -89,10 +89,26 @@ class _EvpnServer(_FakeServer):
         extra.update(kw.pop('extra', {}))
         super().__init__(extra=extra, **kw)
         self.kept = {'status': 'not_checked', 'clusters': [], 'checked_at': None, 'checked_by': None, 'watch': None}
+        # LW Dec 2026 - answers held back until the test lets them go: the checks between the
+        # nodes take their time, and a read of the span can be overtaken by a Verify (#1154)
+        self.hold = set()
+        self.held_back = []
+
+    def let_go(self):
+        held, self.held_back = self.held_back, []
+        for route, data in held:
+            route.fulfill(status=200, body=json.dumps(data), headers={'Content-Type': 'application/json'})
 
     def handle(self, route):
         req = route.request
         path = re.sub(r'^https?://[^/]+', '', req.url).split('?')[0]
+        if (req.method, path) in self.hold:
+            self.calls.append((req.method, path))
+            if req.method != 'GET':
+                self.bodies.setdefault(path, []).append(json.loads(req.post_data or '{}'))
+            data = self.extra[(req.method, path)][1] if (req.method, path) in self.extra else dict(self.kept)
+            self.held_back.append((route, data))
+            return None
         if path in ('/api/multi-sdn/vnets/n1/verify', '/api/multi-sdn/vnets/n1/runbook'):
             self.calls.append((req.method, path))
             if path.endswith('/runbook'):
@@ -158,8 +174,8 @@ def test_run_checks_shows_both_lists_in_one_row_per_node(open_evpn, layout):
         'cluster_ids': ['c1', 'c2'], 'peers': '10.0.0.1, 10.1.0.3', 'vnet_mtu': 1500}
     assert page.locator('[data-evpn-underlay-targets]').inner_text() == \
         'Probed from every node to 2 addresses (the peer list), for a vNet MTU of 1500.'
-    # one ready out of two, counted over both lists
-    assert '(1/2 nodes ready)' in dialog.inner_text()
+    # counted over both lists: pve1 has failures, pve3 is not in the per-node list at all
+    assert '(0/2 nodes ready)' in dialog.inner_text()
 
     dialog.locator('details summary').click()
     pve1 = dialog.locator('[data-evpn-check-node="c1:pve1"]')
@@ -181,11 +197,17 @@ def test_run_checks_shows_both_lists_in_one_row_per_node(open_evpn, layout):
     page.get_by_placeholder('10.0.0.1, 10.0.0.2').fill('10.0.0.1, 10.1.0.3, 10.2.0.5')
     page.locator('[data-evpn-underlay-stale]').wait_for(timeout=3000)
 
-    # the MTU of the form goes along with the next run
+    # the MTU of the form goes along with the next run, and the run with the new peers and
+    # MTU is not stale once it is in (not merely while it runs)
     dialog.locator('input[type="number"]').fill('1450')
+    app.server.extra[('POST', '/api/multi-sdn/underlay-checks')] = (200, dict(
+        UNDERLAY, vnet_mtu=1450, targets=UNDERLAY['targets'] + [{'ip': '10.2.0.5', 'label': ''}]))
     page.get_by_role('button', name='Run checks').click()
-    page.wait_for_function('() => !document.querySelector("[data-evpn-underlay-stale]")', timeout=5000)
+    page.wait_for_function('() => (document.querySelector("[data-evpn-underlay-targets]") || {}).innerText'
+                           ' === "Probed from every node to 3 addresses (the peer list), for a vNet MTU of 1450."',
+                           timeout=5000)
     assert _bodies(app, '/api/multi-sdn/underlay-checks')[-1]['vnet_mtu'] == 1450
+    assert page.locator('[data-evpn-underlay-stale]').count() == 0
     assert not app.errors, app.errors
 
 
@@ -255,6 +277,123 @@ def test_without_the_sdn_rights_there_is_no_check_and_no_read(open_evpn):
     assert not app.errors, app.errors
 
 
+# --- LW Dec 2026 - what the review of the first version found (#1154) -------------------
+
+def _form(page, peers='10.0.0.1, 10.1.0.3'):
+    page.locator('button', has_text='Create EVPN vNet').first.click()
+    dialog = page.locator('[data-evpn-checks]')
+    dialog.wait_for(timeout=5000)
+    for name in ('Testi', 'Remote'):
+        page.locator('label', has_text=name).locator('input[type="checkbox"]').last.check()
+    page.get_by_placeholder('10.0.0.1, 10.0.0.2').fill(peers)
+    return dialog
+
+
+def _ok_row(cid, cname, node, ip, **kw):
+    return dict({'cluster_id': cid, 'cluster_name': cname, 'node': node, 'self': [ip], 'error': None, 'problems': [],
+                 'planned': 1, 'probed': 1,
+                 'items': [_i(k, k, 'ok') for k in ('reach', 'bgp_port', 'vxlan_port', 'mtu', 'firewall')]}, **kw)
+
+
+PREREQ_BOTH = dict(PREREQ, errors=[], checks=[
+    {'cluster_id': 'c1', 'cluster_name': 'Testi', 'node': 'pve1', 'mgmt_ip': '10.0.0.1', 'items': [_i('pve', 'PVE', 'ok')]},
+    {'cluster_id': 'c2', 'cluster_name': 'Remote', 'node': 'pve3', 'mgmt_ip': '10.1.0.3', 'items': [_i('pve', 'PVE', 'warn')]}])
+# pve1 probed one of its two peers before its time ran out: its items are warnings, not a pass
+UNDERLAY_PART = dict(UNDERLAY, checks=[
+    _ok_row('c1', 'Testi', 'pve1', '10.0.0.1', planned=2, probed=1,
+            items=[_i(k, k, 'warn', '1 not probed before the time limit of the node')
+                   for k in ('reach', 'bgp_port', 'vxlan_port', 'mtu')] + [_i('firewall', 'fw', 'ok')]),
+    _ok_row('c2', 'Remote', 'pve3', '10.1.0.3')])
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_a_node_is_ready_only_with_both_lists_in_and_all_its_probes_made(open_evpn, layout):
+    app = open_evpn(layout, extra={('POST', '/api/multi-sdn/prerequisites'): (200, PREREQ_BOTH),
+                                   ('POST', '/api/multi-sdn/underlay-checks'): (200, UNDERLAY_PART)})
+    page = app.page
+    dialog = _form(page)
+    app.server.hold.add(('POST', '/api/multi-sdn/underlay-checks'))
+    page.get_by_role('button', name='Run checks').click()
+    # the list per node is in, the one between the nodes not yet: no count until both are
+    page.locator('[data-evpn-check-node="c1:pve1"]').first.wait_for(state='attached', timeout=5000)
+    page.wait_for_timeout(300)
+    assert page.locator('[data-evpn-ready]').count() == 0
+    app.server.let_go()
+    page.locator('[data-evpn-ready]').wait_for(timeout=5000)
+    # pve3: both lists, warnings and passes only; pve1: a probe it never made
+    assert page.locator('[data-evpn-ready]').inner_text() == '(1/2 nodes ready)'
+    assert not app.errors, app.errors
+
+
+def test_repeated_peers_are_not_other_peers_and_another_mtu_is_stale(open_evpn):
+    app = open_evpn('corporate-redesigned')
+    page = app.page
+    dialog = _form(page, '10.0.0.1, 10.0.0.1, 10.1.0.3')
+    page.get_by_role('button', name='Run checks').click()
+    page.locator('[data-evpn-underlay-targets]').wait_for(timeout=5000)
+    page.wait_for_timeout(200)
+    # the server took the same peer twice as one: the check probed the peers as typed
+    assert page.locator('[data-evpn-underlay-stale]').count() == 0
+    # another vNet MTU after the check is not what it probed with
+    dialog.locator('input[type="number"]').fill('9000')
+    page.locator('[data-evpn-underlay-stale]').wait_for(timeout=3000)
+    dialog.locator('input[type="number"]').fill('1500')
+    page.wait_for_function('() => !document.querySelector("[data-evpn-underlay-stale]")', timeout=3000)
+    # a 0 goes to the server as 0, which refuses it; it never turns into 1500 on the way
+    dialog.locator('input[type="number"]').fill('0')
+    page.get_by_role('button', name='Run checks').click()
+    page.wait_for_function('() => !!document.querySelector("[data-evpn-underlay-targets]")', timeout=5000)
+    assert _bodies(app, '/api/multi-sdn/underlay-checks')[-1]['vnet_mtu'] == 0
+    assert not app.errors, app.errors
+
+
+def test_a_read_of_the_span_answered_after_a_verify_does_not_put_the_old_check_back(open_evpn):
+    app = open_evpn('corporate-redesigned')
+    page = app.page
+    app.server.hold.add(('GET', '/api/multi-sdn/vnets/n1/verify'))
+    page.get_by_text('evpn10').first.click()
+    panel = page.locator('[data-evpn-verify="n1"]')
+    panel.wait_for(timeout=5000)
+    deadline = 50
+    while not app.server.held_back and deadline:
+        page.wait_for_timeout(100)
+        deadline -= 1
+    assert len(app.server.held_back) == 1   # the read of the opened span, with nothing checked yet
+    app.server.hold.clear()
+    panel.get_by_role('button', name='Verify').click()
+    panel.locator('[data-evpn-watch="on"]').wait_for(timeout=5000)
+    app.server.let_go()
+    page.wait_for_timeout(500)
+    assert panel.locator('[data-evpn-verify-status="issues"]').count() == 1
+    assert panel.locator('[data-evpn-watch="on"]').count() == 1
+    assert 'Not checked yet.' not in panel.inner_text()
+    assert not app.errors, app.errors
+
+
+def test_a_span_opened_again_reads_its_check_again(open_evpn):
+    app = open_evpn('corporate-redesigned')
+    page = app.page
+    page.get_by_text('evpn10').first.click()
+    panel = page.locator('[data-evpn-verify="n1"]')
+    panel.wait_for(timeout=5000)
+    panel.get_by_role('button', name='Verify').click()
+    panel.locator('[data-evpn-watch="on"]').wait_for(timeout=5000)
+    reads = app.server.calls.count(('GET', '/api/multi-sdn/vnets/n1/verify'))
+    # another admin stops the alerts meanwhile; closed and opened again, the row says so
+    app.server.kept = dict(app.server.kept, watch=None)
+    page.get_by_text('evpn10').first.click()
+    page.wait_for_function('() => !document.querySelector(\'[data-evpn-verify="n1"]\')', timeout=3000)
+    page.get_by_text('evpn10').first.click()
+    panel.locator('[data-evpn-watch="off"]').wait_for(timeout=5000)
+    assert app.server.calls.count(('GET', '/api/multi-sdn/vnets/n1/verify')) == reads + 1
+    # and Refresh reads it as well
+    app.server.kept = dict(app.server.kept, watch={'by': 'other', 'at': '2026-12-15T11:00:00'})
+    bar = page.locator('button', has_text='Create EVPN vNet').first.locator('xpath=..')
+    bar.locator('button', has_text='Refresh').click()
+    panel.locator('[data-evpn-watch="on"]').wait_for(timeout=5000)
+    assert not app.errors, app.errors
+
+
 # --- source ----------------------------------------------------------------------------
 
 KEYS = ['mcevpnUnderlayMtu', 'mcevpnUnderlayMtuHint', 'mcevpnUnderlayHint', 'mcevpnUnderlayChecking',
@@ -293,3 +432,9 @@ def test_the_bundle_carries_the_view():
     for marker in ('multi-sdn/underlay-checks', 'data-evpn-verify', '/runbook'):
         assert marker in bundle, marker
     assert os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'web', 'i18n', 'de.json'))
+
+
+def test_the_new_toasts_have_a_translated_title():
+    comp = _component()
+    part = comp[comp.index('const verifySeq'):comp.index('const checkMark')]
+    assert "addToast('Error'" not in part and part.count("addToast(t('error')") == 4

@@ -21,15 +21,18 @@ is decided between the nodes, and it only shows after the apply. This module add
 
 Nothing here changes a cluster. The probes are pings, a TCP connect that is closed at
 once and a datagram of one byte. Results are kept per host (multi_sdn_check_results); which
-spans are watched is shared with the standbys (pegaprox_kv), so a promoted one goes on.
+spans are watched, and the sessions each node had up when it was last read, are shared
+with the standbys (pegaprox_kv), so a promoted one goes on comparing.
 """
 import ipaddress
+import itertools
 import json
 import logging
 import re
 import shlex
 import threading
 import time
+import uuid
 from datetime import datetime
 from urllib.parse import quote
 
@@ -66,6 +69,7 @@ _ON_NODE_MAX = 64       # and at the most, so a long list takes about three roun
 _GROUPS_MAX = 32        # security groups read per cluster
 _GROUP_SHARE = 20       # what the security group reads of one cluster may take together
 _MAX_CLUSTERS = 50
+_WATCH_SPANS = 3        # watched spans read side by side in one pass
 _MTU_MIN, _MTU_MAX = 1280, 9216
 # what VXLAN adds to a frame (outer IP, UDP, VXLAN and the inner Ethernet header), and the
 # IP + ICMP headers a ping adds to its payload
@@ -91,7 +95,9 @@ def _api_json(mgr, path):
     except Exception as e:
         return None, f'request failed: {str(e)[:120] or type(e).__name__}'
     if resp.status_code != 200:
-        return None, parse_pve_error(resp.text) or f'HTTP {resp.status_code}'
+        # a message for the item, never the status of an answer of ours
+        err = parse_pve_error(resp.text) or f'HTTP {resp.status_code}'
+        return None, err
     try:
         return resp.json().get('data'), None
     except Exception:
@@ -122,7 +128,8 @@ def _cluster_name(mgr, cid):
 
 def _online_nodes(mgr):
     node_map = getattr(mgr, 'nodes', None) or {}
-    return node_map, [n for n, d in node_map.items() if isinstance(d, dict) and d.get('status') == 'online']
+    online = [n for n, d in node_map.items() if isinstance(d, dict) and d.get('status') == 'online']
+    return node_map, online
 
 
 def _parallel(count):
@@ -140,8 +147,14 @@ def _ip_version(ip):
 
 
 def _canon_ip(raw):
+    """The address in its one spelling, or None. A scoped IPv6 address (fe80::1%eth0) is
+    none: ipaddress keeps whatever follows the %, line breaks included, and these
+    addresses go into the script a node runs."""
+    text = str(raw).strip()
+    if '%' in text:
+        return None
     try:
-        return str(ipaddress.ip_address(str(raw).strip()))
+        return str(ipaddress.ip_address(text))
     except ValueError:
         return None
 
@@ -208,13 +221,26 @@ def _peer_list(raw):
 def _vnet_mtu(raw):
     if raw in (None, ''):
         return 1500, None
+    # true is no MTU, and 1500.5 or Infinity (which JSON lets through) none either
+    if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+        return None, 'vnet_mtu must be a whole number'
     try:
         v = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, 'vnet_mtu must be a number'
-    if isinstance(raw, bool) or not (_MTU_MIN <= v <= _MTU_MAX):
+    if not (_MTU_MIN <= v <= _MTU_MAX):
         return None, f'vnet_mtu must be between {_MTU_MIN} and {_MTU_MAX}'
     return v, None
+
+
+def _body():
+    """(dict, err) of the request body: a JSON object, or {} where there is no body."""
+    if not (request.get_data(cache=True) or b'').strip():
+        return {}, None
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None, 'the body must be a JSON object'
+    return data, None
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +280,20 @@ def _forget(scope, kind):
         pass
 
 
+def _readable(result, members=None):
+    """Whether the caller may read a kept result: it names every cluster it was read from
+    ('clusters'), and the caller reaches each of them unconfined. A check of A and B kept
+    under A names nodes of B; a verify from before B left the span names them too.
+    `members`: the span's members now; a result read with a cluster that is no member any
+    more is not the span's (MK Dec 2026, #1154)."""
+    scope = (result or {}).get('scope')
+    if not isinstance(scope, list) or not scope:
+        return False
+    if members is not None and not set(scope) <= set(members):
+        return False
+    return _caller_can_access_all(scope)
+
+
 def _kv_conn():
     conn = get_db().conn
     conn.execute('CREATE TABLE IF NOT EXISTS pegaprox_kv (k TEXT PRIMARY KEY, v TEXT)')
@@ -261,23 +301,42 @@ def _kv_conn():
 
 
 def watch_of(vid):
-    """{'by', 'at'} while the span `vid` is watched, else None."""
+    """The watch of span `vid` while it is watched, else None: {'by', 'at', 'gen', and
+    'baseline' {cluster id: {node: [the peers it had established when last read]}}}.
+    gen is new each time the watch is switched on, so a read from before a Stop is not
+    taken for one of the watch that came after it."""
     try:
         row = _kv_conn().execute('SELECT v FROM pegaprox_kv WHERE k = ?', (WATCH_KV + str(vid),)).fetchone()
         rec = json.loads(row[0]) if row and row[0] else None
     except Exception:
         return None
-    return rec if isinstance(rec, dict) else None
+    if not isinstance(rec, dict):
+        return None
+    # a record from before gen and baseline were kept: a watch all the same
+    rec.setdefault('gen', '')
+    rec.setdefault('baseline', {})
+    return rec
 
 
 def _set_watch(vid, rec):
-    conn = _kv_conn()
-    if rec is None:
-        conn.execute('DELETE FROM pegaprox_kv WHERE k = ?', (WATCH_KV + str(vid),))
-    else:
-        conn.execute('INSERT OR REPLACE INTO pegaprox_kv (k, v) VALUES (?, ?)',
-                     (WATCH_KV + str(vid), json.dumps(rec)))
-    conn.commit()
+    """Writes (None: ends) the watch of `vid`. False where it could not be written."""
+    try:
+        conn = _kv_conn()
+        if rec is None:
+            conn.execute('DELETE FROM pegaprox_kv WHERE k = ?', (WATCH_KV + str(vid),))
+        else:
+            conn.execute('INSERT OR REPLACE INTO pegaprox_kv (k, v) VALUES (?, ?)',
+                         (WATCH_KV + str(vid), json.dumps(rec)))
+        conn.commit()
+        return True
+    except Exception as e:
+        logging.warning(f"[MultiSDN] the watch of vnet {vid} was not written: {type(e).__name__}: {e}")
+        return False
+
+
+def _watch_shown(w):
+    """What the answers say of a watch: who switched it on and when, not its baseline."""
+    return {'by': w.get('by'), 'at': w.get('at')} if w else None
 
 
 def _watched():
@@ -290,17 +349,24 @@ def _watched():
 
 def keep_prereqs(results, errors, by):
     """Keeps the answer of POST /api/multi-sdn/prerequisites per cluster, for the runbook of
-    a span built on them. Never raises: the check answers whatever happens here."""
+    a span built on them, and audits the check (an SSH read of every node). Never raises:
+    the check answers whatever happens here."""
     try:
         per = {}
         for check in results or []:
             per.setdefault(check.get('cluster_id'), []).append(check)
+        kept = []
         for cid, checks in per.items():
-            if cid:
-                _store(cid, 'prereq', {'nodes': checks}, by)
+            if cid and _store(cid, 'prereq', {'nodes': checks, 'scope': [cid]}, by):
+                kept.append(str(cid))
         for err in errors or []:
             if err.get('cluster_id'):
-                _store(err['cluster_id'], 'prereq', {'nodes': [], 'error': err.get('reason')}, by)
+                _store(err['cluster_id'], 'prereq', {'nodes': [], 'error': err.get('reason'),
+                                                     'scope': [err['cluster_id']]}, by)
+        nodes = sum(len(v) for v in per.values())
+        log_audit(by or 'system', 'multi_sdn.prereq_checks',
+                  f"Cross-cluster EVPN prerequisite checks: {nodes} node(s) read on {', '.join(kept) or 'no cluster'}"
+                  + (f", {len(errors)} cluster(s) not read" if errors else ''))
     except Exception as e:
         logging.debug(f"[MultiSDN] prerequisite results not kept: {e}")
 
@@ -314,11 +380,32 @@ def _on(value, default):
     return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def _group_names(rules):
+    return {str(r.get('action')) for r in rules if str(r.get('type', '')).lower() == 'group'}
+
+
+def _read_groups(mgr, cfw, names, end=None):
+    """Reads the security groups `names` not read yet into cfw['groups'], one cluster's
+    _GROUPS_MAX in all, side by side within _GROUP_SHARE (and what is left before `end`).
+    One that did not come back is None, which the verdict takes as a rule that may do
+    either; one over the cap is not there, which it takes the same way."""
+    groups = cfw['groups']
+    todo = sorted(n for n in names if n not in groups)[:max(_GROUPS_MAX - len(groups), 0)]
+    if not todo:
+        return
+    left = _GROUP_SHARE if end is None else min(_GROUP_SHARE, end - time.monotonic())
+    got = run_per_node({n: (lambda nn: _api_json(mgr, f'cluster/firewall/groups/{quote(nn, safe="")}'))
+                        for n in todo}, max_concurrent=_PARALLEL, timeout=max(left, 1), whole=True)
+    for name in todo:
+        data, gerr = got.get(name) or (None, 'timeout')
+        groups[name] = [r for r in (data or []) if isinstance(r, dict)] if not gerr else None
+
+
 def _cluster_firewall(mgr, end=None):
     """The datacenter part of the host firewall, read once per cluster: its options, its
     rules and the security groups those use. {'error': ...} where a read failed. The groups
-    are read side by side within _GROUP_SHARE (and what is left before `end`); one that
-    did not come back is None, which the verdict takes as a rule that may do either."""
+    a node's own rules use are read with that node (_firewall_item) into the same map, once
+    for the cluster."""
     opts, err = _api_json(mgr, 'cluster/firewall/options')
     if err:
         return {'error': f'datacenter firewall options: {err}'}
@@ -329,16 +416,9 @@ def _cluster_firewall(mgr, end=None):
     if err:
         return {'error': f'datacenter firewall rules: {err}'}
     rules = [r for r in (rules or []) if isinstance(r, dict)]
-    names = sorted({str(r.get('action')) for r in rules if r.get('type') == 'group'})[:_GROUPS_MAX]
-    groups = {}
-    if names:
-        left = _GROUP_SHARE if end is None else min(_GROUP_SHARE, end - time.monotonic())
-        got = run_per_node({n: (lambda nn: _api_json(mgr, f'cluster/firewall/groups/{quote(nn, safe="")}'))
-                            for n in names}, max_concurrent=_PARALLEL, timeout=max(left, 1), whole=True)
-        for name in names:
-            data, gerr = got.get(name) or (None, 'timeout')
-            groups[name] = [r for r in (data or []) if isinstance(r, dict)] if not gerr else None
-    return {'options': opts, 'rules': rules, 'groups': groups}
+    cfw = {'options': opts, 'rules': rules, 'groups': {}, 'lock': threading.Lock()}
+    _read_groups(mgr, cfw, _group_names(rules), end)
+    return cfw
 
 
 def _ports(spec):
@@ -400,7 +480,8 @@ def _rule_hit(rule, proto, port, peers):
         hit = _in_source(rule['source'], peers)
         if hit == 'no':
             return 'no'
-    if rule.get('iface') not in (None, '') or rule.get('dest') not in (None, ''):
+    # a source port: BGP and VXLAN pick theirs, so whether it matches is not known here
+    if any(rule.get(k) not in (None, '') for k in ('iface', 'dest', 'sport')):
         hit = 'maybe'
     return hit
 
@@ -440,7 +521,7 @@ def _verdict(chain, policy, proto, port, peers):
         if hit == 'yes' and action == 'ACCEPT':
             if maybe_drop:
                 return 'warn', (f'{label} accepts {what}, but {", ".join(maybe_drop)} before it may '
-                                'drop it (an interface, a destination or an IP set)')
+                                'drop it (an interface, a destination, a source port or an IP set)')
             return 'ok', f'{label} accepts {what}'
         if hit == 'yes' and action in ('DROP', 'REJECT'):
             if maybe_accept:
@@ -459,7 +540,7 @@ def _verdict(chain, policy, proto, port, peers):
         return 'ok', f'the input policy accepts {what}'
     if maybe_accept:
         return 'warn', (f'only {", ".join(maybe_accept)} may accept {what} (it depends on an interface, '
-                        f'a destination or an IP set); everything else meets the input policy {policy}')
+                        f'a destination, a source port or an IP set); everything else meets the input policy {policy}')
     return 'fail', f'no rule accepts {what} and the input policy is {policy}'
 
 
@@ -468,7 +549,7 @@ _FW_FIX = ('Add IN ACCEPT rules for TCP 179 (or the BGP macro) and UDP 4789 from
            'in Datacenter > Firewall or in a security group used there')
 
 
-def _firewall_item(mgr, node, cfw, peers):
+def _firewall_item(mgr, node, cfw, peers, end=None):
     if cfw.get('error'):
         return _item('firewall', _FW_LABEL, 'unknown', cfw['error'], _FW_FIX)
     if not _on(cfw['options'].get('enable'), False):
@@ -483,6 +564,11 @@ def _firewall_item(mgr, node, cfw, peers):
         return _item('firewall', _FW_LABEL, 'unknown', f'host firewall rules: {err}', _FW_FIX)
     policy = str(cfw['options'].get('policy_in') or 'DROP').upper()
     host = [r for r in (nrules or []) if isinstance(r, dict)]
+    # a group only this node's rules use is read here, into the cluster's map: the other
+    # nodes wait for it under the lock and find it there, so it is read once (#1154)
+    if _group_names(host) - set(cfw['groups']):
+        with cfw['lock']:
+            _read_groups(mgr, cfw, _group_names(host), end)
     found = []
     for proto, port in (('tcp', 179), ('udp', 4789)):
         # the host rules come first in the host chain, the datacenter rules after them
@@ -608,31 +694,41 @@ def _unknown_underlay(node, why, vnet_mtu, fw=None, planned=0):
 
 
 _ADDR_LABEL = 'Probed by the other nodes'
+_NO_ADDRESS = 'no address'
+_OVER_LIMIT = f'over the limit of {_TARGETS_MAX} targets'
 
 
-def _no_address_item():
-    """For an online node PegaProx found no address for: with the peers left empty it is
-    no target, so nobody probed it. Said, never passed over (#1154)."""
+def _unprobed_item(why=_NO_ADDRESS):
+    """For an online node nobody probed: with the peers left empty its address is the
+    target, and PegaProx found none, or it came after the first _TARGETS_MAX. Said, never
+    passed over (#1154)."""
+    if why == _NO_ADDRESS:
+        return _item('address', _ADDR_LABEL, 'warn',
+                     'not probed: PegaProx found no address for this node, so no other node probed it',
+                     'Enter the peers (the underlay address of every node), or run the checks again once '
+                     'PegaProx can read the address of this node')
     return _item('address', _ADDR_LABEL, 'warn',
-                 'not probed: PegaProx found no address for this node, so no other node probed it',
-                 'Enter the peers (the underlay address of every node), or run the checks again once '
-                 'PegaProx can read the address of this node')
+                 f'not probed: the address of this node is {why}, so no other node probed it',
+                 f'Check fewer clusters at once, or enter the peers (at most {_TARGETS_MAX})')
 
 
 def _missing_note(missing):
-    """'; 2 nodes not probed: no address (A/pve7, B/pve9)' of the labels in `missing`."""
-    if not missing:
-        return ''
-    shown = ', '.join(missing[:4]) + (f' and {len(missing) - 4} more' if len(missing) > 4 else '')
-    return f"; {len(missing)} node{'s' if len(missing) != 1 else ''} not probed: no address ({shown})"
+    """'; 2 nodes not probed: no address (A/pve7, B/pve9)' of `missing` [(label, why)], one
+    part for each reason."""
+    out = ''
+    for why in dict.fromkeys(w for _label, w in missing or ()):
+        labels = [label for label, w in missing if w == why]
+        shown = ', '.join(labels[:4]) + (f' and {len(labels) - 4} more' if len(labels) > 4 else '')
+        out += f"; {len(labels)} node{'s' if len(labels) != 1 else ''} not probed: {why} ({shown})"
+    return out
 
 
 def underlay_items(raw, targets, vnet_mtu, labels, cut_off=False, missing=(), note=''):
     """The four probe items of one node from its script output, the rows per peer, its own
-    addresses among the targets and (planned, probed) counts. `missing`: the labels of the
-    online nodes no target stands for (no address found), which keep every item from a
-    pass; `note`: said after the reachability count (the share of a node when the pairs
-    are shared)."""
+    addresses among the targets and (planned, probed) counts. `missing`: (label, why) of
+    the online nodes no target stands for (no address found, or one past the limit of
+    targets), which keep every item from a pass; `note`: said after the reachability count
+    (the share of a node when the pairs are shared)."""
     me, skipped, rows = _parse_underlay(raw, targets)
     own = [t for t in targets if t in me or t in skipped]
     todo = [t for t in targets if t not in own]
@@ -686,10 +782,11 @@ def underlay_items(raw, targets, vnet_mtu, labels, cut_off=False, missing=(), no
     failed = [t for t in probed if t not in answered + quiet]
     if quiet:
         vx = _item('vxlan_port', _VXLAN, 'warn',
-                   f'no answer from {_names(quiet, labels)}: VXLAN may listen there already, or something '
-                   f'drops UDP 4789 on the way{lost_note}',
-                   'Before the apply nothing listens on UDP 4789, so a node that answers nothing drops it: let '
-                   'UDP 4789 through in the PVE firewall (see its item) and in every firewall between the sites')
+                   f'no answer from {_names(quiet, labels)}: VXLAN may listen there already, something may '
+                   f'drop UDP 4789 on the way, or the ICMP answer may not come back{lost_note}',
+                   'Silence does not tell which way it is: before the apply nothing listens on UDP 4789, so the '
+                   'peer should answer with an ICMP port unreachable. Let UDP 4789 through toward the peers and '
+                   'ICMP back from them, in the PVE firewall (see its item) and in every firewall between the sites')
     else:
         detail = f'{len(answered)} of {len(todo)} peers let UDP 4789 through'
         if failed:
@@ -781,9 +878,9 @@ def plan_targets(probers, targets):
     return plan, shared
 
 
-def _firewall_safe(mgr, node, cfw, peers):
+def _firewall_safe(mgr, node, cfw, peers, end=None):
     try:
-        return _firewall_item(mgr, node, cfw, peers)
+        return _firewall_item(mgr, node, cfw, peers, end)
     except Exception as e:
         return _item('firewall', _FW_LABEL, 'unknown', f'error: {str(e)[:120] or type(e).__name__}', _FW_FIX)
 
@@ -816,7 +913,7 @@ def _probe_underlay_node(mgr, node, share, vnet_mtu, labels, cfw, fw_peers, end,
     `end`. What came back in time is kept, the rest is unknown."""
     left = min(_NODE_BUDGET, end - time.monotonic())
     got = run_per_node({
-        'firewall': lambda _k: _firewall_safe(mgr, node, cfw, fw_peers),
+        'firewall': lambda _k: _firewall_safe(mgr, node, cfw, fw_peers, end),
         'probe': lambda _k: _underlay_node(mgr, node, share, vnet_mtu, labels, end, planned, missing, note),
     }, max_concurrent=2, timeout=max(left, 1), whole=True)
     fw = got.get('firewall') or _item('firewall', _FW_LABEL, 'unknown', 'timeout', _FW_FIX)
@@ -827,7 +924,7 @@ def _probe_underlay_node(mgr, node, share, vnet_mtu, labels, cfw, fw_peers, end,
     return check
 
 
-def _underlay_cluster(mgr, cid, plan, targets, vnet_mtu, labels, end, own_of, no_address, shared):
+def _underlay_cluster(mgr, cid, plan, targets, vnet_mtu, labels, end, own_of, unprobed, shared):
     """(node map, {node: check}) of one member, or why there is none."""
     try:
         node_map, online = _online_nodes(mgr)
@@ -841,7 +938,7 @@ def _underlay_cluster(mgr, cid, plan, targets, vnet_mtu, labels, end, own_of, no
         def _one(n):
             key = (cid, n)
             share = plan.get(key, targets)
-            missing = [label for k, label in no_address.items() if k != key]
+            missing = [v for k, v in unprobed.items() if k != key]
             note = ''
             if key in shared:
                 k, others = shared[key]
@@ -883,9 +980,10 @@ def _addresses(members, end):
 def check_underlay():
     """Underlay checks of a planned cross-cluster EVPN span, node to node (#1154).
 
-    Body: cluster_ids (1 to 50), peers (the EVPN peer addresses, a list or the form's
-    comma-separated string, no loopback, multicast or link-local address; empty: the
-    addresses PegaProx reaches the online nodes on), vnet_mtu (1280 to 9216, default 1500).
+    Body, a JSON object: cluster_ids (1 to 50), peers (the EVPN peer addresses, a list or
+    the form's comma-separated string, no loopback, multicast, link-local or scoped address;
+    empty: the addresses PegaProx reaches the online nodes on, the first 256), vnet_mtu (a
+    whole number from 1280 to 9216, default 1500).
 
     Every online node of every cluster probes every peer except its own addresses, over one
     read-only SSH command: a ping, TCP 179 (open, refused or no answer), one UDP datagram to
@@ -899,14 +997,18 @@ def check_underlay():
     8 clusters at once, 90 s for all; a node late in the queue gets a shorter script limit,
     and one with too little time left is not started. A node or peer that could not be
     probed is unknown or a warning, never passed. With the peers empty, an online node
-    without an address gets the warning item `address` and every other node a warning that
-    it was not probed. The answer per node has the items reach, bgp_port, vxlan_port, mtu and
-    firewall, each with a fix hint, `planned` and `probed` counts, and in `problems` the rows
-    of the peers something was wrong with; `coverage` sums up {shared, planned, probed,
-    not_probed, no_address}. The result is kept per cluster for the runbook. Needs
-    sdn.manage and admin.settings, and every cluster unconfined, as the prerequisite check.
+    without an address, or with one past the first 256, gets the warning item `address` and
+    every other node a warning that it was not probed. The answer per node has the items
+    reach, bgp_port, vxlan_port, mtu and firewall, each with a fix hint, `planned` and
+    `probed` counts, and in `problems` the rows of the peers something was wrong with;
+    `coverage` sums up {shared, planned, probed, not_probed, no_address, over_limit}. The
+    result is kept per cluster for the runbook, readable by who reaches every cluster of
+    the check. Audited. Needs sdn.manage and admin.settings, and every cluster unconfined,
+    as the prerequisite check.
     """
-    data = request.get_json(silent=True) or {}
+    data, err = _body()
+    if err:
+        return jsonify({'error': err}), 400
     cluster_ids, err = _cluster_ids(data.get('cluster_ids'))
     if err:
         return jsonify({'error': err}), 400
@@ -937,44 +1039,54 @@ def check_underlay():
     source = 'peers' if peers else 'node_addresses'
     targets = peers or list(dict.fromkeys(_canon_ip(ip) for c in cluster_ids
                                           for ip in (addresses.get(c) or {}).values()))
+    # MK Dec 2026 - the node addresses past the limit are no target: their nodes are told
+    # apart below like those without an address, never left out unsaid (#1154)
     capped = len(targets) > _TARGETS_MAX
+    over = set(targets[_TARGETS_MAX:])
     targets = targets[:_TARGETS_MAX]
 
-    # who probes what. An online node without an address is no target when the peers come
-    # from the node addresses: every other node says so, and so does its own row
-    probers, own_of, no_address = [], {}, {}
+    # who probes what. An online node no target stands for (no address, or one past the
+    # limit) when the peers come from the node addresses: every other node says so, and so
+    # does its own row
+    probers, own_of, unprobed = [], {}, {}
     for cid, mgr in members.items():
         for n in _online_nodes(mgr)[1]:
             own = _canon_ip((addresses.get(cid) or {}).get(n) or '')
             probers.append(((cid, n), own))
             own_of[(cid, n)] = own
-            if not own and source == 'node_addresses':
-                no_address[(cid, n)] = f'{_cluster_name(mgr, cid)}/{n}'
+            if source == 'node_addresses' and (not own or own in over):
+                unprobed[(cid, n)] = (f'{_cluster_name(mgr, cid)}/{n}', _OVER_LIMIT if own else _NO_ADDRESS)
     plan, shared = plan_targets(probers, targets)
 
     probes = run_per_node({cid: (lambda c: _underlay_cluster(members[c], c, plan, targets, vnet_mtu, labels, end,
-                                                             own_of, no_address, shared))
+                                                             own_of, unprobed, shared))
                            for cid in members},
                           max_concurrent=_CLUSTERS, timeout=max(end - time.monotonic(), 1) + 5,
                           whole=True) if members and targets else {}
 
-    def _coverage(rows, lost=0):
+    def _left_out(why, cid=None):
+        return sorted(label for k, (label, w) in unprobed.items() if w == why and (cid is None or k[0] == cid))
+
+    def _coverage(rows, lost=0, cid=None):
         planned = sum(int(c.get('planned') or 0) for c in rows) + lost
         done = sum(int(c.get('probed') or 0) for c in rows)
-        return {'shared': bool(shared), 'planned': planned, 'probed': done, 'not_probed': planned - done}
+        return {'shared': bool(shared), 'planned': planned, 'probed': done, 'not_probed': planned - done,
+                'no_address': _left_out(_NO_ADDRESS, cid), 'over_limit': _left_out(_OVER_LIMIT, cid)}
 
-    checks, unprobed = [], 0
+    # a result kept under one cluster names the nodes and addresses of every cluster of the
+    # check (the labels of the peers): it is read back only by who reaches them all (_readable)
+    scope = list(members) or list(cluster_ids)
+    user = _caller()
+    checks, lost_all = [], 0
     for cid, mgr in members.items():
         got = probes.get(cid)
         if targets and not isinstance(got, tuple):
             errors.append({'cluster_id': cid, 'reason': got or 'timeout'})
             lost = sum(_planned(plan.get((cid, n), targets), own_of.get((cid, n))) for n in _online_nodes(mgr)[1])
-            unprobed += lost
+            lost_all += lost
             _store(cid, 'underlay', {'nodes': [], 'error': got or 'timeout', 'targets': targets,
-                                     'source': source, 'vnet_mtu': vnet_mtu,
-                                     'coverage': dict(_coverage([], lost),
-                                                      no_address=[v for k, v in no_address.items() if k[0] == cid])},
-                   _caller())
+                                     'source': source, 'vnet_mtu': vnet_mtu, 'scope': scope,
+                                     'coverage': _coverage([], lost, cid)}, user)
             continue
         node_map, probed = got if isinstance(got, tuple) else (_online_nodes(mgr)[0], {})
         name = _cluster_name(mgr, cid)
@@ -990,22 +1102,27 @@ def check_underlay():
                     why = 'timeout' if online else 'node offline'
                 planned = _planned(plan.get((cid, node), targets), own_of.get((cid, node))) if online else 0
                 check = _unknown_underlay(node, why, vnet_mtu, planned=planned)
-            if (cid, node) in no_address:
-                check['items'].append(_no_address_item())
+            if (cid, node) in unprobed:
+                check['items'].append(_unprobed_item(unprobed[(cid, node)][1]))
             check['cluster_id'] = cid
             check['cluster_name'] = name
             checks.append(check)
             mine.append(check)
         _store(cid, 'underlay', {'nodes': mine, 'targets': targets, 'source': source, 'vnet_mtu': vnet_mtu,
-                                 'coverage': dict(_coverage(mine),
-                                                  no_address=[v for k, v in no_address.items() if k[0] == cid])},
-               _caller())
+                                 'scope': scope, 'coverage': _coverage(mine, cid=cid)}, user)
     for e in errors:
         if e.get('cluster_id') and e['cluster_id'] not in members:
             _store(e['cluster_id'], 'underlay', {'nodes': [], 'error': e['reason'], 'targets': targets,
-                                                 'source': source, 'vnet_mtu': vnet_mtu}, _caller())
+                                                 'source': source, 'vnet_mtu': vnet_mtu,
+                                                 'scope': [e['cluster_id']]}, user)
 
     ok = sum(1 for c in checks if all(i['status'] in ('ok', 'warn') for i in c['items']))
+    coverage = _coverage(checks, lost_all)
+    # every node sent pings, TCP connects and a datagram to the targets: who had them sent
+    log_audit(user, 'multi_sdn.underlay_checks',
+              f"Cross-cluster EVPN underlay checks from {len(checks)} node(s) of {', '.join(members) or 'no cluster'} "
+              f"toward {len(targets)} address(es) from {source.replace('_', ' ')}, vNet MTU {vnet_mtu}: "
+              f"{coverage['probed']} of {coverage['planned']} probes made")
     return jsonify({
         'checks': checks,
         'errors': errors,
@@ -1016,7 +1133,7 @@ def check_underlay():
         'summary': {'nodes_checked': len(checks), 'nodes_ok': ok, 'nodes_with_issues': len(checks) - ok},
         # what was planned and what came back, so a check cut short or a node left out reads
         # as such and never as a pass
-        'coverage': dict(_coverage(checks, unprobed), no_address=sorted(no_address.values())),
+        'coverage': coverage,
     })
 
 
@@ -1168,8 +1285,12 @@ _VNI_FIX = ("On the node: vtysh -c 'show evpn vni <vni>'. A missing VNI means th
             'the node; missing remote VTEPs mean no EVPN routes come in from there')
 
 
-def _classify(raw, cid, peers, vni, owner, member_names):
-    """The items of one node of member `cid` read, with what the watch compares next time."""
+def _classify(raw, cid, peers, vni, owner, member_names, vteps=None, members=()):
+    """The items of one node of member `cid` read. The sessions go by the span's peers (the
+    BGP neighbours: every node, or the route reflectors). The remote VTEPs go by what the
+    other nodes of the span said their own VTEP of the VNI is (`vteps` {(cluster id, node):
+    address}): a route reflector is no VTEP a node misses, and a node that learned only the
+    VTEPs of its own cluster is not passed for want of peers to compare with (#1154)."""
     node = raw['node']
     if not raw.get('read'):
         why = raw.get('error') or 'not read'
@@ -1212,26 +1333,38 @@ def _classify(raw, cid, peers, vni, owner, member_names):
         vitem = _item('vni', _VNI_LABEL, 'fail', f'VNI {vni} is not on this node', _VNI_FIX)
     else:
         remote = vinfo.get('remote') or []
-        missing = [p for p in expected if p not in remote]
-        # another member whose peers this node learned none of
-        by_member = {}
-        for p in expected:
-            o = owner.get(p)
-            if o and o[0] != cid:
-                by_member.setdefault(o[0], []).append(p)
-        dark = sorted(cid for cid, ps in by_member.items() if not any(p in remote for p in ps))
-        base = f"local VTEP {vinfo.get('vtep') or '?'}, {len(remote)} remote VTEPs learned"
-        if expected and not remote:
-            vitem = _item('vni', _VNI_LABEL, 'fail', base + ', none of the peers', _VNI_FIX)
+        mine = vinfo.get('vtep')
+        learned = set(remote)
+        others = {k: ip for k, ip in (vteps or {}).items() if k != (cid, node) and ip and ip != mine}
+        told = {}
+        for (c, _n), ip in others.items():
+            told.setdefault(c, set()).add(ip)
+        missing = sorted({ip for ip in others.values() if ip not in learned})
+        # another member whose VTEPs this node learned none of
+        dark = sorted(c for c, ips in told.items() if c != cid and not ips & learned)
+        # another member none of whose nodes said its VTEP: not read, or no VNI there
+        silent = [c for c in members if c != cid and c not in told]
+        base = f"local VTEP {mine or '?'}, {len(remote)} remote VTEPs learned"
+        if not others:
+            vitem = _item('vni', _VNI_LABEL, 'unknown',
+                          base + '; no other node of the span said its VTEP, so there is nothing to compare with',
+                          _VNI_FIX)
+        elif not remote:
+            vitem = _item('vni', _VNI_LABEL, 'fail', base + ', none from the other nodes', _VNI_FIX)
         elif dark:
             vitem = _item('vni', _VNI_LABEL, 'fail',
                           base + '; none from ' + ', '.join(member_names.get(c, c) for c in dark), _VNI_FIX)
         elif missing:
-            vitem = _item('vni', _VNI_LABEL, 'warn', base + f'; not from {_names(missing, {})}', _VNI_FIX)
-        elif not expected and not remote:
-            vitem = _item('vni', _VNI_LABEL, 'warn', base + '; the span records no peers to compare with', _VNI_FIX)
+            vitem = _item('vni', _VNI_LABEL, 'warn',
+                          base + f'; not from {_names(missing, {ip: _label(ip) for ip in missing})}', _VNI_FIX)
         else:
             vitem = _item('vni', _VNI_LABEL, 'ok', base)
+        if silent and others:
+            vitem['detail'] += '; nothing known of ' + ', '.join(member_names.get(c, c) for c in silent) + \
+                ' to compare with'
+            if vitem['status'] == 'ok':
+                # not seen is not passed
+                vitem['status'], vitem['fix_hint'] = 'unknown', _VNI_FIX
     items = [bgp, vitem]
     status = 'ok' if all(i['status'] == 'ok' for i in items) else (
         'unknown' if all(i['status'] in ('ok', 'unknown') for i in items) else 'issues')
@@ -1240,12 +1373,32 @@ def _classify(raw, cid, peers, vni, owner, member_names):
             'remote_vteps': [{'ip': ip, 'label': _label(ip)} for ip in remote]}
 
 
+# Each read of a span is numbered when it starts, in this process: of two reads that settle
+# out of order the later one stands (_settle). Another process (a restart, a promoted
+# standby) numbers its own, and its first read stands over what it finds.
+_BOOT = uuid.uuid4().hex[:12]
+_READS = itertools.count(1)
+
+
+def _started_after(a, b):
+    """Whether the read of result `a` began after that of result `b`, both in this process."""
+    ra, rb = (a or {}).get('read') or {}, (b or {}).get('read') or {}
+    if ra.get('boot') != _BOOT or rb.get('boot') != _BOOT:
+        return False
+    try:
+        return int(ra.get('seq')) > int(rb.get('seq'))
+    except (TypeError, ValueError):
+        return False
+
+
 def verify_span(rec):
     """The check after the apply of one span record: every online node of every member,
     read over SSH (vtysh, read-only), 8 per cluster and more for a big one (_parallel), 90 s
-    for all."""
+    for all. The result names the members it was read from (scope) and when the read
+    began (read)."""
     defn = rec.get('desired_state') or {}
     members = list(rec.get('member_clusters') or [])
+    mark = {'boot': _BOOT, 'seq': next(_READS)}
     vni = int(defn.get('vni') or rec.get('vni'))
     peers = [p for p in (_canon_ip(x) for x in (defn.get('peers') or [])) if p]
     names, mgrs, out_clusters = {}, {}, []
@@ -1262,14 +1415,18 @@ def verify_span(rec):
                          max_concurrent=_CLUSTERS, timeout=_DEADLINE + 5, whole=True) if mgrs else {}
     # which member and node an address belongs to, from what every node said of itself. An
     # address more than one node has (the anycast gateway of a vNet is on all of them) is
-    # nobody's
-    claims = {}
+    # nobody's. And the VTEP each node has for the VNI, which the others should have learned
+    claims, vteps = {}, {}
     for cid in mgrs:
         got = reads.get(cid)
         if isinstance(got, tuple):
             for n, raw in (got[1] or {}).items():
-                for ip in (raw or {}).get('own') or []:
+                raw = raw or {}
+                for ip in raw.get('own') or []:
                     claims.setdefault(ip, set()).add((cid, n))
+                v = raw.get('vni') or {}
+                if raw.get('read') and v.get('present') and v.get('vtep'):
+                    vteps[(cid, n)] = v['vtep']
     owner = {ip: next(iter(who)) for ip, who in claims.items() if len(who) == 1}
     for cid, mgr in mgrs.items():
         got = reads.get(cid)
@@ -1285,7 +1442,7 @@ def verify_span(rec):
                 info = node_map.get(n) or {}
                 raw = {'node': n, 'read': False,
                        'error': 'node offline' if info.get('status') != 'online' else 'timeout'}
-            nodes.append(_classify(raw, cid, peers, vni, owner, names))
+            nodes.append(_classify(raw, cid, peers, vni, owner, names, vteps, members))
         states = {x['status'] for x in nodes}
         status = 'issues' if 'issues' in states else ('unknown' if 'unknown' in states or not nodes else 'ok')
         out_clusters.append({'cluster_id': cid, 'cluster_name': names[cid], 'status': status,
@@ -1301,6 +1458,8 @@ def verify_span(rec):
         'summary': {'nodes': len(every), 'nodes_ok': sum(1 for n in every if n['status'] == 'ok'),
                     'sessions': sum(len(n['sessions']) for n in every),
                     'established': sum(len(n['established']) for n in every)},
+        'scope': members,
+        'read': mark,
     }
 
 
@@ -1308,41 +1467,46 @@ def _sessions_read(node):
     return bool(node.get('read')) and node['items'][0]['status'] != 'unknown'
 
 
-def _carry_baseline(prior, fresh):
-    """Each node of `fresh` keeps, as last_established, the sessions it had up when they
-    were last read: a node whose sessions could not be read this time keeps the ones from
-    before, so a restart or an SSH hiccup does not wipe what the watch compares with."""
-    before = {}
-    for c in (prior or {}).get('clusters') or []:
+def baseline_after(result, prior, members):
+    """The watch's baseline after a read, {cluster id: {node: [the peers it had
+    established]}}. A node that was read takes what it has up now. A node or a whole member
+    that was not read keeps what it had: unknown is not down, and a member out of reach
+    for a while still compares once it is back. A member no longer in the span goes, and
+    so does a node its cluster, read, no longer lists."""
+    members = set(members or [])
+    out = {cid: dict(nodes) for cid, nodes in (prior or {}).items()
+           if cid in members and isinstance(nodes, dict)}
+    for c in result.get('clusters') or []:
+        cid = c.get('cluster_id')
+        if cid not in members:
+            continue
+        mine = out.setdefault(cid, {})
+        if not c.get('error'):
+            listed = {n.get('node') for n in c.get('nodes') or []}
+            for n in [n for n in mine if n not in listed]:
+                del mine[n]
         for n in c.get('nodes') or []:
-            before[(c.get('cluster_id'), n.get('node'))] = n
-    for c in fresh.get('clusters') or []:
-        for n in c.get('nodes') or []:
-            old = before.get((c.get('cluster_id'), n.get('node'))) or {}
-            n['last_established'] = (list(n['established']) if _sessions_read(n)
-                                     else list(old.get('last_established') or []))
-    return fresh
+            if _sessions_read(n):
+                mine[n['node']] = sorted(n.get('established') or [])
+    return {cid: nodes for cid, nodes in out.items() if nodes}
 
 
-def dropped_sessions(prior, fresh):
-    """{cluster id: [(node, peer, label, state)]} of the sessions that were up when the node
-    was last read and are not now. A node not read now drops nothing: unknown is not down."""
-    before = {}
-    for c in (prior or {}).get('clusters') or []:
-        for n in c.get('nodes') or []:
-            before[(c.get('cluster_id'), n.get('node'))] = set(n.get('last_established') or [])
+def dropped_sessions(baseline, fresh):
+    """{cluster id: [(node, peer, state)]} of the sessions that were up when the node was
+    last read (`baseline`) and are not now. A node not read now drops nothing: unknown is
+    not down."""
     out = {}
     for c in fresh.get('clusters') or []:
+        cid = c.get('cluster_id')
         for n in c.get('nodes') or []:
             if not _sessions_read(n):
                 continue
-            was = before.get((c.get('cluster_id'), n.get('node'))) or set()
+            was = set(((baseline or {}).get(cid) or {}).get(n.get('node')) or [])
             now = {s['peer']: s for s in n.get('sessions') or []}
             for peer in sorted(was):
                 s = now.get(peer)
                 if s is None or s.get('state') != 'Established':
-                    out.setdefault(c['cluster_id'], []).append(
-                        (n['node'], peer, (s or {}).get('label', ''), (s or {}).get('state', 'gone')))
+                    out.setdefault(cid, []).append((n['node'], peer, (s or {}).get('state', 'gone')))
     return out
 
 
@@ -1367,20 +1531,30 @@ def _alert_out(alert):
 
 def alert_drops(rec, drops, names):
     """One alert per member cluster with sessions down, anchored to that cluster so the push
-    fan-out reaches its tenant (as the drift alert of multi_sdn)."""
+    fan-out reaches its tenant (as the drift alert of multi_sdn). It names that cluster's
+    nodes and counts their sessions, and nothing of another member: the peers are mostly
+    the nodes of the other clusters, which a subscriber of this one may not see. Each node
+    is a target too, so the push reaches only who may see this cluster's nodes
+    (helpers.alert_scope). Which peers went down is in the span's check after the apply,
+    behind its rights (#1154)."""
     for cid, lost in drops.items():
-        shown = ', '.join(f"{node} to {(label + ' ') if label else ''}{peer} ({state})"
-                          for node, peer, label, state in lost[:6])
-        more = f' and {len(lost) - 6} more' if len(lost) > 6 else ''
+        per = {}
+        for node, _peer, _state in lost:
+            per[node] = per.get(node, 0) + 1
+        nodes = sorted(per)
+        shown = ', '.join(f'{n} ({per[n]})' for n in nodes[:6]) + \
+            (f' and {len(nodes) - 6} more nodes' if len(nodes) > 6 else '')
         _alert_out({
             'alert_name': 'Cross-cluster EVPN peer down',
             'severity': 'warning',
             'cluster_id': cid,
-            'message': (f"EVPN vNet '{rec.get('name')}' on cluster '{names.get(cid, cid)}': "
-                        f"{len(lost)} BGP session(s) that were established are not: {shown}{more}"),
+            'message': (f"EVPN vNet '{rec.get('name')}' on cluster '{names.get(cid, cid)}': {len(lost)} BGP "
+                        f"session(s) that were established are not any more, on {shown}. The check after the "
+                        f"apply of the vNet names the peers"),
             'metric': 'multi_sdn_bgp_peer',
             'target_type': 'cluster',
             'target_name': rec.get('name'),
+            'targets': [['node', n] for n in nodes],
             'timestamp': datetime.now().isoformat(),
         })
 
@@ -1393,31 +1567,78 @@ def _load_span(vid):
 _settle_lock = threading.Lock()
 
 
-def _settle(vid, fresh, by, compare):
-    """Keeps a new read of span `vid` over the one kept, each node's baseline carried on,
-    and gives back the sessions that dropped since that one ({} unless `compare`). Under one
-    lock: a watch pass and a Verify click that read at the same time never both compare
-    with the same kept read, so one drop raises one alert."""
+def _settle(vid, fresh, by, gen, watched_only=False):
+    """Keeps a new read of span `vid` and gives back (drops, outcome). `gen`: the watch the
+    read began under (None: the span was not watched then). Under one lock, so a watch pass
+    and a Verify click never compare with the same baseline and one drop raises one alert:
+
+    - a read that began before the one kept is dropped ('older'): the later read stands, as
+      the result and as the baseline;
+    - drops count only for the watch the read began under: one stopped meanwhile (or
+      stopped and switched on again) raises nothing, and with `watched_only` the read is
+      not even kept ('stopped');
+    - the baseline (pegaprox_kv, so a promoted standby has it) moves on for each node that
+      was read, the rest keep theirs (baseline_after);
+    - nothing is settled before it is written: where the result or the baseline could not
+      be saved nothing is alerted ('unsaved'), and the next read compares with the same
+      baseline again."""
     with _settle_lock:
         prior = _stored(vid, 'verify')
-        before = prior['result'] if prior else None
-        fresh = _carry_baseline(before, fresh)
-        drops = dropped_sessions(before, fresh) if compare else {}
-        _store(vid, 'verify', fresh, by)
-    return drops
+        if prior and _started_after(prior['result'], fresh):
+            return {}, 'older'
+        w = watch_of(vid)
+        live = w if (w and gen is not None and w.get('gen') == gen) else None
+        if watched_only and not live:
+            return {}, 'stopped'
+        drops, base = {}, None
+        if live:
+            span = _load_span(vid) or {}
+            members = span.get('member_clusters') or fresh.get('scope') or []
+            drops = dropped_sessions(live.get('baseline'), fresh)
+            base = baseline_after(fresh, live.get('baseline'), members)
+        if not _store(vid, 'verify', fresh, by):
+            return {}, 'unsaved'
+        if live and base != (live.get('baseline') or {}):
+            if not _set_watch(vid, dict(live, baseline=base)):
+                return {}, 'unsaved'
+    return drops, 'kept'
+
+
+def _switch_watch(vid, user, want, members):
+    """Switches the watch of `vid` on (with the baseline of the kept result) or off: 'on',
+    'off', '' where it already was, None where it could not be written. Under the settle
+    lock: a watch pass settles before or after it, never across it."""
+    with _settle_lock:
+        w = watch_of(vid)
+        if want and not w:
+            kept = _stored(vid, 'verify')
+            base = baseline_after(kept['result'], None, members) if kept else {}
+            rec = {'by': user, 'at': datetime.now().isoformat(), 'gen': uuid.uuid4().hex[:12], 'baseline': base}
+            return 'on' if _set_watch(vid, rec) else None
+        if not want and w:
+            return 'off' if _set_watch(vid, None) else None
+        return ''
 
 
 def _member_names(result):
     return {c['cluster_id']: c.get('cluster_name') or c['cluster_id'] for c in result.get('clusters') or []}
 
 
-def _verify_answer(vid):
+def _verify_answer(vid, rec):
+    """The kept check after the apply with checked_at, checked_by and the watch, or status
+    'not_checked'. A kept result read with a cluster that is no member now, or with one the
+    caller does not reach unconfined, is not handed out (_readable)."""
     kept = _stored(vid, 'verify')
-    out = dict(kept['result']) if kept else {'status': 'not_checked', 'clusters': []}
+    if kept and not _readable(kept['result'], rec.get('member_clusters') or []):
+        kept = None
+    out = {k: v for k, v in kept['result'].items() if k != 'read'} if kept else {'status': 'not_checked', 'clusters': []}
     out['checked_at'] = kept['checked_at'] if kept else None
     out['checked_by'] = kept['checked_by'] if kept else None
-    out['watch'] = watch_of(vid)
+    out['watch'] = _watch_shown(watch_of(vid))
     return out
+
+
+_UNSAVED = 'The check ran, but this instance could not save its result; the peer alerts were not switched'
 
 
 @bp.route('/api/multi-sdn/vnets/<vid>/verify', methods=['POST'])
@@ -1428,15 +1649,19 @@ def verify_multi_vnet(vid):
     Reads on every online node of every member, over one read-only SSH command (vtysh):
     the sessions of `show bgp l2vpn evpn summary` and the VNI of the span from
     `show evpn vni <vni>` with its remote VTEPs. Per node the item bgp (every peer of the span
-    established, the EVPN routes received) and the item vni (the VNI present, a remote VTEP
-    from every other member, the peers not learned). A node that could not be read is
-    unknown. The result is kept and the span is watched from then on: every 15 minutes the
-    active instance reads it again and raises the alert 'Cross-cluster EVPN peer down' for a
-    session that was established and is not any more. A Verify of a span that is watched
-    compares the same way and raises that alert itself, so a session that dropped since the
-    last read is never passed over by moving the baseline on. Body {"watch": false} checks
-    without watching (and ends a watch). Needs sdn.manage and admin.settings and every
-    member unconfined; switching the watch is audited.
+    established, the EVPN routes received) and the item vni (the VNI present, and the VTEP
+    every other node of the span has for it learned, at least one from each other member).
+    A node that could not be read is unknown. The result is kept and the span is watched
+    from then on: every 15 minutes the active instance reads it again and raises the alert
+    'Cross-cluster EVPN peer down' for a session that was established and is not any more.
+    A Verify of a span that is watched compares the same way and raises that alert itself,
+    so a session that dropped since the last read is never passed over by moving the
+    baseline on. Of two reads that end out of order the later one stands.
+
+    Body, a JSON object or none: {"watch": false} checks without watching (and ends a
+    watch). 503 where the result could not be saved (nothing switched, nothing alerted).
+    Needs sdn.manage and admin.settings and every member unconfined; the check and
+    switching the watch are audited.
     """
     rec = _load_span(vid)
     if not rec:
@@ -1449,55 +1674,74 @@ def verify_multi_vnet(vid):
         int(defn.get('vni') or rec.get('vni'))
     except (TypeError, ValueError):
         return jsonify({'error': 'the record has no VNI to verify'}), 500
-    body = request.get_json(silent=True) or {}
+    body, err = _body()
+    if err:
+        return jsonify({'error': err}), 400
     want_watch = body.get('watch', True) is not False
     user = _caller()
     was = watch_of(vid)
     result = verify_span(rec)
     # a watched span compares as the watch does: a drop found here is alerted here, or the
     # next pass would see the new baseline and nothing to alert
-    drops = _settle(vid, result, user, compare=bool(was))
+    drops, outcome = _settle(vid, result, user, was.get('gen') if was else None)
+    if outcome == 'unsaved':
+        return jsonify({'error': _UNSAVED}), 503
     if drops:
         alert_drops(rec, drops, _member_names(result))
-    if want_watch and not was:
-        _set_watch(vid, {'by': user, 'at': datetime.now().isoformat()})
+    sm = result.get('summary') or {}
+    log_audit(user, 'multi_sdn.vnet_verified',
+              f"Checked cross-cluster vnet '{rec.get('name')}' after the apply: {result.get('status')}, "
+              f"{sm.get('established', 0)} of {sm.get('sessions', 0)} BGP sessions established"
+              + (', a later check stands' if outcome == 'older' else ''))
+    # on only where it was off when this check began: a Stop that came while it read wins
+    switched = ('' if want_watch and was else
+                _switch_watch(vid, user, want_watch, rec.get('member_clusters') or []))
+    if switched is None:
+        return jsonify({'error': 'The check is saved, but the peer alerts could not be switched '
+                                 + ('on' if want_watch else 'off')}), 503
+    if switched == 'on':
         log_audit(user, 'multi_sdn.vnet_watch_on',
                   f"Watching the BGP sessions of cross-cluster vnet '{rec.get('name')}' for peers that go down")
-    elif not want_watch and was:
-        _set_watch(vid, None)
+    elif switched == 'off':
         log_audit(user, 'multi_sdn.vnet_watch_off',
                   f"Stopped watching the BGP sessions of cross-cluster vnet '{rec.get('name')}'")
-    return jsonify(_verify_answer(vid))
+    return jsonify(_verify_answer(vid, rec))
 
 
 @bp.route('/api/multi-sdn/vnets/<vid>/verify', methods=['GET'])
 @require_auth(perms=['sdn.manage', 'admin.settings'])
 def get_multi_vnet_verify(vid):
-    """The last check after the apply this instance kept for a cross-cluster EVPN vNet, with
-    checked_at, checked_by and the watch ({by, at} or null). status 'not_checked' where none
-    is kept. 404 for a span the caller cannot see on every member unconfined."""
+    """The last check after the apply kept for a cross-cluster EVPN vNet, with checked_at,
+    checked_by and the watch ({by, at} or null). status 'not_checked' where none is kept,
+    or where the one kept was read with a cluster that is no member any more or that the
+    caller does not reach unconfined. A forwarding standby reads it on the active, where
+    the checks and the watch run. 404 for a span the caller cannot see on every member
+    unconfined."""
     rec = _load_span(vid)
     if not rec or not _caller_can_access_all(rec.get('member_clusters', [])):
         return jsonify({'error': 'not found'}), 404
-    return jsonify(_verify_answer(vid))
+    return jsonify(_verify_answer(vid, rec))
 
 
 @bp.route('/api/multi-sdn/vnets/<vid>/verify', methods=['DELETE'])
 @require_auth(perms=['sdn.manage', 'admin.settings'])
 def stop_multi_vnet_watch(vid):
-    """Stops watching a cross-cluster EVPN vNet for BGP peers that go down. The last check
-    stays. Audited. Same rights as the check."""
+    """Stops watching a cross-cluster EVPN vNet for BGP peers that go down; a read of the
+    watch still under way raises nothing after it. The last check stays. Audited. 503
+    where it could not be written. Same rights as the check."""
     rec = _load_span(vid)
     if not rec:
         return jsonify({'error': 'not found'}), 404
     deny = _require_members_access(rec.get('member_clusters', []), mutating=True)
     if deny:
         return deny
-    if watch_of(vid):
-        _set_watch(vid, None)
+    switched = _switch_watch(vid, _caller(), False, rec.get('member_clusters') or [])
+    if switched is None:
+        return jsonify({'error': 'The peer alerts could not be switched off'}), 503
+    if switched == 'off':
         log_audit(_caller(), 'multi_sdn.vnet_watch_off',
                   f"Stopped watching the BGP sessions of cross-cluster vnet '{rec.get('name')}'")
-    return jsonify(_verify_answer(vid))
+    return jsonify(_verify_answer(vid, rec))
 
 
 # ---------------------------------------------------------------------------
@@ -1507,23 +1751,42 @@ _watch_running = False
 _watch_lock = threading.Lock()
 
 
+def _watch_span(vid):
+    """One watched span: read it, then settle and alert while this instance is still the
+    active one and the watch is still the one the read began under."""
+    try:
+        rec = _load_span(vid)
+        if not rec:
+            _set_watch(vid, None)
+            _forget(vid, 'verify')
+            return
+        if not rec.get('enabled', True) or not rec.get('member_clusters'):
+            return
+        w = watch_of(vid)
+        if not w:
+            return
+        fresh = verify_span(rec)
+        # the role can go while the nodes are read: a former active alerts nothing, and
+        # the one after it compares with the baseline as it was
+        if not ha.is_active():
+            return
+        drops, _outcome = _settle(vid, fresh, 'system', w.get('gen'), watched_only=True)
+        if drops and ha.is_active():
+            alert_drops(rec, drops, _member_names(fresh))
+    except Exception as e:
+        logging.warning(f"[MultiSDN] watch of vnet {vid} failed: {e}")
+
+
 def _watch_once():
-    """One pass over the watched spans. A span whose record is gone is no longer watched."""
-    for vid in _watched():
-        try:
-            rec = _load_span(vid)
-            if not rec:
-                _set_watch(vid, None)
-                _forget(vid, 'verify')
-                continue
-            if not rec.get('enabled', True) or not rec.get('member_clusters'):
-                continue
-            fresh = verify_span(rec)
-            drops = _settle(vid, fresh, 'system', compare=True)
-            if drops:
-                alert_drops(rec, drops, _member_names(fresh))
-        except Exception as e:
-            logging.warning(f"[MultiSDN] watch of vnet {vid} failed: {e}")
+    """One pass over the watched spans, _WATCH_SPANS side by side. Each read ends by its own
+    deadline (verify_span), so a long list takes rounds of that, not one span after the
+    other. A span whose record is gone is no longer watched."""
+    vids = _watched()
+    if not vids:
+        return
+    rounds = -(-len(vids) // _WATCH_SPANS)
+    run_per_node({vid: _watch_span for vid in vids}, max_concurrent=_WATCH_SPANS,
+                 timeout=rounds * (_DEADLINE + 15) + 15, whole=True)
 
 
 def _watch_loop():
@@ -1547,7 +1810,12 @@ def start_watch():
         if _watch_running:
             return
         _watch_running = True
-    threading.Thread(target=_watch_loop, daemon=True, name='multi-sdn-evpn-watch').start()
+        try:
+            threading.Thread(target=_watch_loop, daemon=True, name='multi-sdn-evpn-watch').start()
+        except Exception:
+            # no worker: the next start_watch() tries again
+            _watch_running = False
+            raise
     logging.info("[MultiSDN] EVPN peer watch started (15 min, the spans verified once)")
 
 
@@ -1570,6 +1838,9 @@ def _check_lines(kept, title):
     if not kept:
         return lines + ['No check stored on this instance.', '']
     res = kept['result'] or {}
+    if not _readable(res):
+        # it names nodes of a cluster the reader does not reach (#1154)
+        return lines + ['The last check here also covered a cluster outside your reach, so it is not shown.', '']
     lines.append(f"Checked {_md(kept['checked_at'])} by {_md(kept['checked_by'])}.")
     if res.get('vnet_mtu'):
         src = 'the peer list' if res.get('source') == 'peers' else 'the node addresses'
@@ -1579,11 +1850,14 @@ def _check_lines(kept, title):
     cov = res.get('coverage') or {}
     if cov.get('shared'):
         lines.append('The pairs of nodes were shared: each pair was probed from one end.')
-    if cov.get('not_probed') or cov.get('no_address'):
+    if cov.get('not_probed') or cov.get('no_address') or cov.get('over_limit'):
         lines.append(f"Not probed: {int(cov.get('not_probed') or 0)} of {int(cov.get('planned') or 0)} "
                      'probes from a node to a peer'
                      + (f"; no address for {_md(', '.join(str(x) for x in cov['no_address']))}, so nobody "
-                        'probed it' if cov.get('no_address') else '') + '.')
+                        'probed it' if cov.get('no_address') else '')
+                     + (f"; the address of {_md(', '.join(str(x) for x in cov['over_limit']))} came past the "
+                        f'first {_TARGETS_MAX} targets, so nobody probed it' if cov.get('over_limit') else '')
+                     + '.')
     lines.append('')
     for n in res.get('nodes') or []:
         items = n.get('items') or []
@@ -1641,13 +1915,46 @@ def runbook(rec, user):
         '',
     ]
     ctl, zone, vnet = _controller_body(defn), _zone_body(defn), _vnet_body(defn)
-    # the alias goes into the vnets line shell-quoted, as the span sets it (_vnet_body); one
-    # that could end the code block around the lines stays out of it
-    alias = str(vnet.get('alias') or '')
-    alias_out = bool(alias) and ('```' in alias or '\n' in alias or '\r' in alias)
+
+    def _line(*words):
+        """One pvesh line, each value of the span one shell-quoted word (a peer list or a
+        gateway of an older record can hold anything), or None where one holds a line
+        break or a code fence, which the block around the lines cannot carry (#1154)."""
+        quoted = []
+        for w in words:
+            text = str(w)
+            if '\n' in text or '\r' in text or '```' in text:
+                return None
+            quoted.append(shlex.quote(text))
+        return ' '.join(quoted)
 
     def _args(body, skip):
-        return ' '.join(f"--{k} {v}" for k, v in body.items() if k != skip and v not in (None, ''))
+        words = []
+        for k, v in body.items():
+            if k != skip and v not in (None, ''):
+                words += [f'--{k}', v]
+        return words
+
+    # the alias goes into the vnets line as the span sets it (_vnet_body); one the block
+    # cannot carry leaves the line without it
+    alias = str(vnet.get('alias') or '')
+    vnet_words = ['pvesh', 'create', '/cluster/sdn/vnets', '--vnet', vnet['vnet'], '--zone', vnet['zone'],
+                  '--tag', vnet['tag']]
+    vnet_line = _line(*vnet_words, *(['--alias', alias] if alias else []))
+    alias_out = bool(alias) and vnet_line is None and _line(*vnet_words) is not None
+    if alias_out:
+        vnet_line = _line(*vnet_words)
+    lines = [_line('pvesh', 'create', '/cluster/sdn/controllers', '--controller', ctl['controller'],
+                   *_args(ctl, 'controller')),
+             _line('pvesh', 'create', '/cluster/sdn/zones', '--zone', zone['zone'], *_args(zone, 'zone')),
+             vnet_line]
+    for s in subnets:
+        lines.append(_line('pvesh', 'create', f"/cluster/sdn/vnets/{vnet['vnet']}/subnets", '--subnet', s.get('cidr'),
+                           '--type', 'subnet', *(['--gateway', s['gateway']] if s.get('gateway') else []),
+                           *(['--snat', '1'] if s.get('snat') else [])))
+    left_out = sum(1 for x in lines if x is None)
+    block = [x for x in lines if x is not None] + ['pvesh set /cluster/sdn']
+
     for cid in members:
         st = status.get(cid) or {}
         out += [f"### {_md(names[cid])} ({_md(cid)})", '',
@@ -1656,25 +1963,20 @@ def runbook(rec, user):
                 + (f". Made by this span: {_md(', '.join(st.get('created') or []))}" if st.get('created') else '')
                 + '.', '',
                 f"- EVPN controller `{ctl['controller']}`: ASN {ctl['asn']}"
-                + (f", peers {ctl['peers']}" if ctl.get('peers') else ', no peers'),
+                + (f", peers {_md(ctl['peers'])}" if ctl.get('peers') else ', no peers'),
                 f"- EVPN zone `{zone['zone']}`: controller {zone['controller']}, VRF-VXLAN {zone['vrf-vxlan']}",
                 f"- vNet `{vnet['vnet']}`: zone {vnet['zone']}, tag {vnet['tag']}"
                 + (f", alias {_md(vnet['alias'])}" if vnet.get('alias') else '')]
         for s in subnets:
             out.append(f"- Subnet {_md(s.get('cidr'))}" + (f", gateway {_md(s['gateway'])}" if s.get('gateway') else '')
                        + (', SNAT' if s.get('snat') else ''))
-        out += ['', '```',
-                f"pvesh create /cluster/sdn/controllers --controller {ctl['controller']} {_args(ctl, 'controller')}",
-                f"pvesh create /cluster/sdn/zones --zone {zone['zone']} {_args(zone, 'zone')}",
-                f"pvesh create /cluster/sdn/vnets --vnet {vnet['vnet']} --zone {vnet['zone']} --tag {vnet['tag']}"
-                + (f" --alias {shlex.quote(alias)}" if alias and not alias_out else '')]
-        for s in subnets:
-            out.append(f"pvesh create /cluster/sdn/vnets/{vnet['vnet']}/subnets --subnet {s.get('cidr')} --type subnet"
-                       + (f" --gateway {s['gateway']}" if s.get('gateway') else '') + (' --snat 1' if s.get('snat') else ''))
-        out += ['pvesh set /cluster/sdn', '```', '']
+        out += ['', '```'] + block + ['```', '']
         if alias_out:
             out += ['The vnets line leaves the alias out: it holds a code fence or a line break, which this '
                     'block cannot carry. Set it by hand with --alias.', '']
+        if left_out:
+            out += [f'{left_out} line(s) left out of the block: a value of the span holds a line break or a code '
+                    'fence, which it cannot carry. Make that object by hand.', '']
 
     out += ['## Prerequisites found', '',
             'The last checks this instance ran on the member clusters, from the create form (Run checks). '
@@ -1687,7 +1989,10 @@ def runbook(rec, user):
 
     out += ['## Check after the apply', '']
     kept = _stored(rec.get('id'), 'verify')
-    if not kept:
+    if kept and not _readable(kept['result'], members):
+        out += ['The last check was read with a cluster that is no member any more, or with one outside your '
+                'reach, so it is not shown. Verify in the span\'s row reads the span again.', '']
+    elif not kept:
         out += ['Not checked yet. Verify in the span\'s row reads the BGP sessions and the VTEPs of every node.', '']
     else:
         res = kept['result'] or {}
@@ -1719,10 +2024,12 @@ def runbook(rec, user):
 @require_auth(perms=['sdn.manage', 'admin.settings'])
 def runbook_multi_vnet(vid):
     """The runbook of a cross-cluster EVPN vNet as a Markdown download (#1154): the values
-    chosen, the objects on each member with the pvesh lines that make them, the last
-    prerequisite and underlay checks this instance stored for each member, the check after
-    the apply and whether the span is watched. 404 for a span the caller cannot see on every
-    member unconfined. Needs sdn.manage and admin.settings."""
+    chosen, the objects on each member with the pvesh lines that make them (every value a
+    shell-quoted word), the last prerequisite and underlay checks this instance stored for
+    each member, the check after the apply and whether the span is watched. A kept check is
+    in it only where the caller reaches every cluster it was read from, unconfined. A
+    forwarding standby reads it on the active, which keeps the checks. 404 for a span the
+    caller cannot see on every member unconfined. Needs sdn.manage and admin.settings."""
     rec = _load_span(vid)
     if not rec or not _caller_can_access_all(rec.get('member_clusters', [])):
         return jsonify({'error': 'not found'}), 404

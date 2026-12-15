@@ -9,6 +9,8 @@ _api_get, so the tests see what a route makes of what a node or the API answers.
 MK Dec 2026
 """
 import json
+import shlex
+import threading
 import types
 from datetime import datetime
 
@@ -295,6 +297,9 @@ def test_udp_4789_silence_is_a_warning_not_a_pass(api, db, seed, monkeypatch):
     vx = _items(next(c for c in body['checks'] if c['node'] == 'pve1'))['vxlan_port']
     assert vx['status'] == 'warn'
     assert 'UDP 4789' in vx['detail'] and vx['fix_hint']
+    # silence does not tell the way out from the way back: neither is said to be the one
+    assert 'ICMP answer may not come back' in vx['detail']
+    assert 'ICMP back from them' in vx['fix_hint'] and 'answers nothing drops it' not in vx['fix_hint']
 
 
 def test_a_1500_underlay_cannot_carry_a_1500_vnet(api, db, seed, monkeypatch):
@@ -432,7 +437,7 @@ def test_two_hundred_nodes_share_the_pairs_and_every_pair_is_probed_once(api, db
             pairs[key] = pairs.get(key, 0) + 1
     assert len(pairs) == 200 * 199 // 2 and set(pairs.values()) == {1}
     assert body['coverage'] == {'shared': True, 'planned': 19900, 'probed': 19900, 'not_probed': 0,
-                                'no_address': []}
+                                'no_address': [], 'over_limit': []}
     reach = _items(body['checks'][0])['reach']
     assert reach['status'] == 'ok'
     assert 'the pairs are shared: this node probes 100 of the 199 other nodes' in reach['detail']
@@ -776,7 +781,7 @@ def test_a_session_that_is_not_established_fails(api, db, seed, monkeypatch):
     assert body['status'] == 'issues'
     assert pve1['bgp']['status'] == 'fail'
     assert 'CB/pve3 10.1.0.3 is Active' in pve1['bgp']['detail']
-    assert pve1['vni']['status'] == 'fail' and 'none of the peers' in pve1['vni']['detail']
+    assert pve1['vni']['status'] == 'fail' and 'none from the other nodes' in pve1['vni']['detail']
 
 
 def test_a_peer_not_configured_on_a_node_fails(api, db, seed, monkeypatch):
@@ -914,7 +919,7 @@ def test_a_session_that_goes_down_later_raises_one_alert(api, db, seed, monkeypa
     alert = alerts['hook'][0]
     assert alert['alert_name'] == 'Cross-cluster EVPN peer down'
     assert alert['cluster_id'] == 'ca' and alert['metric'] == 'multi_sdn_bgp_peer'
-    assert 'pve1 to CB/pve3 10.1.0.3 (Connect)' in alert['message']
+    assert '1 BGP session(s) that were established are not any more, on pve1 (1)' in alert['message']
 
     # still down: no second alert
     with api.app.app_context():
@@ -938,7 +943,7 @@ def test_a_node_that_could_not_be_read_raises_nothing_and_keeps_its_baseline(api
     nodes['pve1'] = (['10.0.0.1'], _summary({'10.1.0.3': ('Idle', 0)}), _vni('10.0.0.1', []))
     with api.app.app_context():
         chk._watch_once()
-    assert len(alerts['hook']) == 1 and 'Idle' in alerts['hook'][0]['message']
+    assert len(alerts['hook']) == 1 and 'on pve1 (1)' in alerts['hook'][0]['message']
 
 
 def test_a_span_that_is_gone_is_no_longer_watched(api, db, seed, monkeypatch, alerts):
@@ -981,7 +986,7 @@ def test_a_verify_of_a_watched_span_raises_the_alert_for_a_drop_it_finds(api, db
     assert body['status'] == 'issues'
     assert len(alerts['hook']) == 1 and alerts['channels'] == alerts['hook']
     assert alerts['hook'][0]['alert_name'] == 'Cross-cluster EVPN peer down'
-    assert 'pve1 to CB/pve3 10.1.0.3 (Connect)' in alerts['hook'][0]['message']
+    assert 'on pve1 (1)' in alerts['hook'][0]['message']
 
     # the pass after it has nothing new; up again and down again is a new edge
     with api.app.app_context():
@@ -993,7 +998,7 @@ def test_a_verify_of_a_watched_span_raises_the_alert_for_a_drop_it_finds(api, db
     nodes['pve1'] = (['10.0.0.1'], _summary({'10.1.0.3': ('Idle', 0)}), _vni('10.0.0.1', []))
     with api.app.app_context():
         chk._watch_once()
-    assert len(alerts['hook']) == 2 and 'Idle' in alerts['hook'][1]['message']
+    assert len(alerts['hook']) == 2 and 'on pve1 (1)' in alerts['hook'][1]['message']
 
 
 def test_a_verify_of_a_span_that_is_not_watched_raises_nothing(api, db, seed, monkeypatch, alerts):
@@ -1084,3 +1089,498 @@ def test_an_alias_that_could_end_the_code_block_stays_out_of_the_line(api, db, s
 
 def test_markdown_escaping_keeps_text_text():
     assert chk._md('a|b *c* <x>\n_y_') == 'a\\|b \\*c\\* \\<x\\> \\_y\\_'
+
+
+# --- MK Dec 2026 - what the review of the first version found (#1154) --------------------
+
+VERIFY = '/api/multi-sdn/vnets/sp1/verify'
+RUNBOOK = '/api/multi-sdn/vnets/sp1/runbook'
+DOWN = (['10.0.0.1'], _summary({'10.1.0.3': ('Connect', 0)}), _vni('10.0.0.1', []))
+
+
+def _tenant_ops(api, seed):
+    """An operator of tenant_o, which owns cluster ca only: unconfined there."""
+    seed.tenant('tenant_o', ['ca'])
+    return api.as_user(seed.user('ops', role='user', tenant_id='tenant_o',
+                                 permissions=['sdn.manage', 'admin.settings', 'cluster.view']))
+
+
+@pytest.mark.parametrize('peers', [['2001:db8::1%a\nPEERS\nid'], '2001:db8::1%x', ['10.0.0.2', '2001:db8::9%eth0']])
+def test_a_scoped_address_is_no_peer_and_nothing_of_it_reaches_a_node(api, db, seed, monkeypatch, peers):
+    # ipaddress keeps whatever follows the %, a line break and a line that ends the list of
+    # targets in the script included: the rest of it would run on every node
+    own = _two(api)
+    probe = _node_side(own)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', probe)
+    r = _admin(api, seed).post(ROUTE, json={'cluster_ids': ['ca'], 'peers': peers})
+    assert r.status_code == 400 and 'peer' in r.get_json()['error']
+    assert probe.calls == []
+    script = chk.underlay_script(['2001:db8::1%a\nPEERS\nid', '10.0.0.2'], 1500)
+    assert 'PEERS\nid' not in script and _targets_of(script) == [('10.0.0.2', 1522)]
+    assert chk._canon_ip('2001:db8::1') == '2001:db8::1' and chk._canon_ip('2001:db8::1%x') is None
+
+
+@pytest.mark.parametrize('raw', ['[1, 2]', '"cluster"', '5', '{"cluster_ids": [', 'null'])
+def test_a_body_that_is_no_json_object_is_a_400_on_both_posts(api, db, seed, monkeypatch, raw):
+    _members(api)
+    _span(db)
+    probe = _verify_side(_healthy())
+    monkeypatch.setattr(sshmod, '_pve_node_exec', probe)
+    c = _admin(api, seed)
+    for path in (ROUTE, VERIFY):
+        r = c.post(path, data=raw, content_type='application/json')
+        assert r.status_code == 400, (path, r.status_code, r.get_data(as_text=True))
+        assert r.get_json()['error'] == 'the body must be a JSON object'
+    assert probe.calls == [] and chk.watch_of('sp1') is None
+    # no body at all is still a Verify with the watch
+    assert c.post(VERIFY).status_code == 200 and chk.watch_of('sp1')
+
+
+@pytest.mark.parametrize('raw', ['Infinity', '-Infinity', 'NaN', '1500.5', 'true'])
+def test_a_vnet_mtu_that_is_no_whole_number_is_a_400(api, seed, raw):
+    r = _admin(api, seed).post(ROUTE, data='{"cluster_ids": ["ca"], "vnet_mtu": %s}' % raw,
+                               content_type='application/json')
+    assert r.status_code == 400 and 'vnet_mtu' in r.get_json()['error']
+
+
+def test_an_accept_rule_bound_to_a_source_port_is_no_pass(api, db, seed, monkeypatch):
+    item = _firewall(api, seed, monkeypatch, _fw_on([
+        _rule(0, 'ACCEPT', 'tcp', '179', sport='179'), _rule(1, 'ACCEPT', 'udp', '4789', sport='4789')]))
+    assert item['status'] == 'warn', item
+    assert 'may accept TCP 179' in item['detail'] and 'source port' in item['detail']
+
+
+def test_a_security_group_only_the_host_rules_use_is_read_once_per_cluster(api, db, seed, monkeypatch):
+    fw = _fw_on(host=[{'pos': 0, 'type': 'group', 'action': 'evpnhost', 'enable': 1}],
+                groups={'evpnhost': [_rule(0, 'ACCEPT', 'tcp', 'bgp'), _rule(1, 'ACCEPT', 'udp', '4789')]})
+    own = {'pve1': ['10.0.0.1'], 'pve2': ['10.0.0.2']}
+    m = _mgr(api, 'ca', ['pve1', 'pve2'], {'pve1': '10.0.0.1', 'pve2': '10.0.0.2'}, fw=fw)
+    plain, reads = m._api_get, []
+
+    def _get(url, timeout=10):
+        reads.append(url.split('/api2/json/', 1)[1])
+        return plain(url, timeout)
+    m._api_get = _get
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _node_side(own))
+    body = _admin(api, seed).post(ROUTE, json={'cluster_ids': ['ca']}).get_json()
+    for check in body['checks']:
+        item = _items(check)['firewall']
+        assert item['status'] == 'ok', item
+        assert 'group evpnhost rule 0 accepts TCP 179' in item['detail']
+    assert reads.count('cluster/firewall/groups/evpnhost') == 1
+
+
+def test_node_addresses_past_the_limit_of_targets_are_said_and_never_passed(api, db, seed, monkeypatch):
+    monkeypatch.setattr(sshmod, '_node_ip_cache', {})
+    addrs = _big(api, 260)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _node_side({n: [a] for n, a in addrs.items()}))
+    c = _admin(api, seed)
+    body = c.post(ROUTE, json={'cluster_ids': ['cbig']}).get_json()
+    assert body['targets_capped'] is True and len(body['targets']) == 256
+    left = ['CBIG/n256', 'CBIG/n257', 'CBIG/n258', 'CBIG/n259']
+    assert body['coverage']['over_limit'] == left and body['coverage']['no_address'] == []
+    checks = {x['node']: x for x in body['checks']}
+    addr = _items(checks['n257'])['address']
+    assert addr['status'] == 'warn' and 'over the limit of 256 targets' in addr['detail']
+    reach = _items(checks['n000'])['reach']
+    assert reach['status'] == 'warn', reach
+    assert '4 nodes not probed: over the limit of 256 targets (CBIG/n256' in reach['detail']
+    # the result kept for the runbook says so as well
+    _span(db, members=('cbig',), peers=[])
+    md = c.get(RUNBOOK).get_data(as_text=True)
+    assert 'came past the first 256 targets, so nobody probed it' in md
+
+
+def test_a_check_kept_under_one_cluster_names_no_other_to_who_cannot_reach_it(api, db, seed, monkeypatch):
+    own = _two(api)
+    ops = _tenant_ops(api, seed)
+    # pve1 hears nothing from CB/pve3, so its item names that node and its address
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _node_side(
+        own, lambda n, ip: {'ping': '0', 'df': '-'} if ip == '10.1.0.3' else {}))
+    admin = _admin(api, seed)
+    assert admin.post(ROUTE, json={'cluster_ids': ['ca', 'cb']}).status_code == 200
+    _span(db, members=('ca',), peers=['10.0.0.1'])
+    r = ops.get(RUNBOOK)
+    assert r.status_code == 200
+    md = r.get_data(as_text=True)
+    assert 'CB/pve3' not in md and '10.1.0.3' not in md
+    assert 'also covered a cluster outside your reach' in md
+    # counterproof: who reaches both reads it
+    assert 'CB/pve3 (10.1.0.3)' in admin.get(RUNBOOK).get_data(as_text=True)
+    # a check of the operator's own cluster alone is the operator's to read
+    assert ops.post(ROUTE, json={'cluster_ids': ['ca']}).status_code == 200
+    md = ops.get(RUNBOOK).get_data(as_text=True)
+    assert 'outside your reach' not in md and 'Probed toward the node addresses' in md
+
+
+def test_a_verify_from_before_a_member_left_is_not_handed_out(api, db, seed, monkeypatch):
+    _members(api)
+    _span(db)
+    ops = _tenant_ops(api, seed)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(_healthy()))
+    c = _admin(api, seed)
+    c.post(VERIFY, json={'watch': False})
+    assert c.get(VERIFY).get_json()['status'] == 'ok'
+    assert ops.get(VERIFY).status_code == 404     # the span reaches into cb, which ops does not
+    # cb leaves the span, as the member removal writes the record
+    db.execute('UPDATE multi_cluster_vnets SET member_clusters = ? WHERE id = ?', (json.dumps(['ca']), 'sp1'))
+    for who in (c, ops):
+        body = who.get(VERIFY).get_json()
+        assert body['status'] == 'not_checked' and body['clusters'] == [], body
+        assert 'pve3' not in json.dumps(body)
+        md = who.get(RUNBOOK).get_data(as_text=True)
+        assert 'pve3' not in md and 'with a cluster that is no member any more' in md
+    assert 'pve3' not in json.dumps(c.delete(VERIFY).get_json())
+    # a new Verify reads the span as it is now
+    body = c.post(VERIFY, json={'watch': False}).get_json()
+    assert body['status'] != 'not_checked' and [x['cluster_id'] for x in body['clusters']] == ['ca']
+
+
+def test_the_peer_alert_names_no_other_member_and_skips_who_may_not_see_nodes(api, db, seed, monkeypatch, alerts):
+    import pegaprox.api.push as push
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(nodes))
+    _admin(api, seed).post(VERIFY)
+    nodes['pve1'] = DOWN
+    with api.app.app_context():
+        chk._watch_once()
+    assert len(alerts['hook']) == 1
+    alert = alerts['hook'][0]
+    # the peer is a node of the other member: neither its name nor its address
+    assert 'pve3' not in alert['message'] and '10.1.0.3' not in alert['message'] and 'CB' not in alert['message']
+    assert alert['targets'] == [['node', 'pve1']] and alert['cluster_id'] == 'ca'
+
+    # the push inbox: an operator confined to a guest of the cluster gets none of it
+    _confined(api, seed)
+    push._ensure_inbox_table()
+    for name in ('evadmin', 'portalops'):
+        db.execute('INSERT INTO push_subscriptions (username, endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?)',
+                   (name, f'https://push.example/{name}', 'p256', 'secret', datetime.now().isoformat()))
+    got = []
+    monkeypatch.setattr(push, '_push_to_inbox', lambda user, *a, **k: got.append(user))
+    monkeypatch.setattr(push, '_wake_user', lambda user: None)
+    with api.app.app_context():
+        push._alert_handler(alert)
+    assert got == ['evadmin']
+
+
+def test_a_promoted_standby_compares_with_the_baseline_the_sync_brought(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(nodes))
+    _admin(api, seed).post(VERIFY)
+    # the baseline is in the synced watch record...
+    assert chk.watch_of('sp1')['baseline'] == {'ca': {'pve1': ['10.1.0.3']}, 'cb': {'pve3': ['10.0.0.1']}}
+    # ...and a standby has none of the results the old active kept for itself
+    chk._forget('sp1', 'verify')
+    nodes['pve1'] = DOWN
+    with api.app.app_context():
+        chk._watch_once()
+    assert len(alerts['hook']) == 1 and alerts['hook'][0]['cluster_id'] == 'ca'
+
+
+def test_a_member_out_of_reach_for_a_pass_keeps_its_baseline(api, db, seed, monkeypatch, alerts):
+    _mgr(api, 'ca', ['pve1'], {'pve1': '10.0.0.1'})
+    mb = _mgr(api, 'cb', ['pve3'], {'pve3': '10.1.0.3'})
+    _span(db)
+    nodes = _healthy()
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(nodes))
+    _admin(api, seed).post(VERIFY)
+    # the link between the sites goes: cb cannot be read, and its session is down by then
+    mb.is_connected = False
+    nodes['pve3'] = (['10.1.0.3'], _summary({'10.0.0.1': ('Active', 0)}), _vni('10.1.0.3', []))
+    with api.app.app_context():
+        chk._watch_once()
+    assert alerts['hook'] == []
+    assert chk.watch_of('sp1')['baseline']['cb'] == {'pve3': ['10.0.0.1']}
+    # back, still down: the drop is raised then
+    mb.is_connected = True
+    with api.app.app_context():
+        chk._watch_once()
+    assert [a['cluster_id'] for a in alerts['hook']] == ['cb']
+
+
+def test_stop_while_the_watch_reads_raises_nothing_after_it(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    side = _verify_side(nodes)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    c = _admin(api, seed)
+    c.post(VERIFY)
+    nodes['pve1'] = DOWN
+
+    def _exec(mgr, node, *a, **k):
+        if node == 'pve1':
+            # Stop lands while the pass still reads the nodes
+            assert c.delete(VERIFY).status_code == 200
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    with api.app.app_context():
+        chk._watch_once()
+    assert alerts['hook'] == [] and chk.watch_of('sp1') is None
+
+
+def test_stop_while_a_verify_reads_keeps_that_verify_from_alerting(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    side = _verify_side(nodes)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    c = _admin(api, seed)
+    c.post(VERIFY)
+    nodes['pve1'] = DOWN
+    once = []
+
+    def _exec(mgr, node, *a, **k):
+        if node == 'pve1' and not once:
+            once.append(1)
+            assert c.delete(VERIFY).status_code == 200
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    body = c.post(VERIFY).get_json()
+    assert body['status'] == 'issues'
+    # the Stop stands: no alert from the read it overtook, and no watch switched on again
+    assert alerts['hook'] == [] and body['watch'] is None and chk.watch_of('sp1') is None
+
+
+def test_a_read_that_began_first_and_ends_last_does_not_undo_a_later_one(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    side = _verify_side(nodes)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    c = _admin(api, seed)
+    c.post(VERIFY)
+    once = []
+
+    def _exec(mgr, node, *a, **k):
+        if node == 'pve1' and not once:
+            once.append(1)
+            up = side(mgr, node, *a, **k)            # the watch pass reads pve1 up...
+            nodes['pve1'] = DOWN
+            later = c.post(VERIFY).get_json()        # ...a Verify that began after it reads it down
+            assert later['status'] == 'issues'
+            return up
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    with api.app.app_context():
+        chk._watch_once()
+    assert len(alerts['hook']) == 1
+    # the later read stands, as the result and as the baseline
+    assert c.get(VERIFY).get_json()['status'] == 'issues'
+    assert chk.watch_of('sp1')['baseline']['ca'] == {'pve1': []}
+    with api.app.app_context():
+        chk._watch_once()
+    assert len(alerts['hook']) == 1
+
+
+def test_a_verify_whose_result_cannot_be_saved_says_so_and_switches_nothing(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(_healthy()))
+    real = chk._store
+    monkeypatch.setattr(chk, '_store', lambda scope, kind, result, by: kind != 'verify' and real(scope, kind, result, by))
+    r = _admin(api, seed).post(VERIFY)
+    assert r.status_code == 503 and 'could not save' in r.get_json()['error']
+    assert chk.watch_of('sp1') is None
+
+
+def test_a_watch_pass_that_cannot_save_alerts_with_the_next_one(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(nodes))
+    _admin(api, seed).post(VERIFY)
+    nodes['pve1'] = DOWN
+    real = chk._store
+    monkeypatch.setattr(chk, '_store', lambda *a: False)
+    with api.app.app_context():
+        chk._watch_once()
+    assert alerts['hook'] == []
+    monkeypatch.setattr(chk, '_store', real)
+    with api.app.app_context():
+        chk._watch_once()
+        chk._watch_once()
+    assert len(alerts['hook']) == 1
+
+
+def test_an_instance_that_loses_the_active_role_while_it_reads_alerts_nothing(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    side = _verify_side(nodes)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    _admin(api, seed).post(VERIFY)
+    nodes['pve1'] = DOWN
+    active = {'on': True}
+    monkeypatch.setattr(chk.ha, 'is_active', lambda: active['on'])
+
+    def _exec(mgr, node, *a, **k):
+        active['on'] = False          # the lease runs out while the nodes are read
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    with api.app.app_context():
+        chk._watch_once()
+    assert alerts['hook'] == []
+    # the baseline is as it was, for the instance that acts next
+    assert chk.watch_of('sp1')['baseline']['ca'] == {'pve1': ['10.1.0.3']}
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    active['on'] = True
+    with api.app.app_context():
+        chk._watch_once()
+    assert len(alerts['hook']) == 1
+
+
+def test_a_watch_thread_that_does_not_start_can_be_started_again(monkeypatch):
+    monkeypatch.setattr(chk, '_watch_running', False)
+    tried = []
+
+    class _NoThread:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            tried.append(1)
+            raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(chk, 'threading', types.SimpleNamespace(Thread=_NoThread, Lock=threading.Lock))
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            chk.start_watch()
+        assert chk._watch_running is False
+    assert len(tried) == 2
+
+
+def test_watched_spans_are_read_side_by_side(api, db, seed, monkeypatch, alerts):
+    from gevent.event import Event
+    _members(api)
+    _span(db, vid='sp1')
+    _span(db, vid='sp2')
+    side = _verify_side(_healthy())
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    c = _admin(api, seed)
+    c.post('/api/multi-sdn/vnets/sp1/verify')
+    c.post('/api/multi-sdn/vnets/sp2/verify')
+    both, seen, waited = Event(), [], []
+
+    def _exec(mgr, node, *a, **k):
+        if node == 'pve1':
+            # each span's read waits for the other's to have begun: one after the other, the
+            # first one waits in vain
+            seen.append(1)
+            if len(seen) == 2:
+                both.set()
+            waited.append(both.wait(2))
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    with api.app.app_context():
+        chk._watch_once()
+    assert waited == [True, True]
+
+
+def _three(api):
+    _mgr(api, 'ca', ['pve1', 'pve2'], {'pve1': '10.0.0.1', 'pve2': '10.0.0.2'})
+    _mgr(api, 'cb', ['pve3'], {'pve3': '10.1.0.3'})
+
+
+def test_route_reflectors_as_peers_are_no_vtep_a_node_misses(api, db, seed, monkeypatch):
+    _members(api)
+    _span(db, peers=['10.7.0.1'])     # the route reflector, no node of the span
+    nodes = {'pve1': (['10.0.0.1'], _summary({'10.7.0.1': ('Established', 9)}), _vni('10.0.0.1', ['10.1.0.3'])),
+             'pve3': (['10.1.0.3'], _summary({'10.7.0.1': ('Established', 9)}), _vni('10.1.0.3', ['10.0.0.1']))}
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(nodes))
+    body = _admin(api, seed).post(VERIFY, json={'watch': False}).get_json()
+    assert body['status'] == 'ok', body
+    for c in body['clusters']:
+        vni = _items(c['nodes'][0])['vni']
+        assert vni['status'] == 'ok' and vni['detail'].endswith('1 remote VTEPs learned'), vni
+
+
+def test_a_node_that_learned_only_its_own_clusters_vteps_is_not_passed(api, db, seed, monkeypatch):
+    _three(api)
+    _span(db, peers=[])
+    nodes = {'pve1': (['10.0.0.1'], _summary({'10.0.0.2': ('Established', 1)}), _vni('10.0.0.1', ['10.0.0.2'])),
+             'pve2': (['10.0.0.2'], _summary({'10.0.0.1': ('Established', 1)}), _vni('10.0.0.2', ['10.0.0.1'])),
+             'pve3': (['10.1.0.3'], _summary({}), _vni('10.1.0.3', []))}
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(nodes))
+    body = _admin(api, seed).post(VERIFY, json={'watch': False}).get_json()
+    pve1 = _items(next(n for n in body['clusters'][0]['nodes'] if n['node'] == 'pve1'))['vni']
+    assert pve1['status'] == 'fail' and 'none from CB' in pve1['detail'], pve1
+
+
+def test_a_member_that_could_not_be_read_leaves_the_vtep_item_unknown(api, db, seed, monkeypatch):
+    _mgr(api, 'ca', ['pve1'], {'pve1': '10.0.0.1'})
+    _mgr(api, 'cb', ['pve3'], {'pve3': '10.1.0.3'}, connected=False)
+    _span(db)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(_healthy()))
+    body = _admin(api, seed).post(VERIFY, json={'watch': False}).get_json()
+    vni = _items(body['clusters'][0]['nodes'][0])['vni']
+    assert vni['status'] == 'unknown', vni
+    assert 'nothing to compare with' in vni['detail']
+
+
+def test_the_runbook_quotes_every_value_of_the_span_in_its_pvesh_lines(api, db, seed):
+    # an older record can hold a scoped peer or gateway, which ipaddress keeps as it came
+    _members(api)
+    _span(db, peers=['10.0.0.1', '2001:db8::5%a;id'])
+    defn = {'name': 'evpn1', 'zone': 'z1', 'controller': 'ctl', 'alias': '', 'vni': 10010, 'asn': 65000,
+            'vrf_vxlan': 10010, 'peers': ['10.0.0.1', '2001:db8::5%a;id'],
+            'subnets': [{'cidr': '10.9.0.0/24', 'gateway': 'fe80::2%b$(id)'},
+                        {'cidr': '10.8.0.0/24', 'gateway': '10.8.0.1\nrm -rf /'}],
+            'member_clusters': ['ca', 'cb']}
+    db.execute('UPDATE multi_cluster_vnets SET desired_state = ?, alias = ? WHERE id = ?', (json.dumps(defn), '', 'sp1'))
+    md = _admin(api, seed).get(RUNBOOK).get_data(as_text=True)
+    lines = md.splitlines()
+    ctl = [x for x in lines if x.startswith('pvesh create /cluster/sdn/controllers')]
+    assert len(ctl) == 2 and all(shlex.split(x)[-2:] == ['--peers', '10.0.0.1,2001:db8::5%a;id'] for x in ctl)
+    assert all(x.endswith("--peers '10.0.0.1,2001:db8::5%a;id'") for x in ctl)
+    sub = [x for x in lines if x.startswith('pvesh create /cluster/sdn/vnets/evpn1/subnets')]
+    assert len(sub) == 2 and all("--gateway 'fe80::2%b$(id)'" in x for x in sub)
+    # a value with a line break leaves its line out, and every block still closes
+    assert not any(x.startswith('rm -rf') for x in lines) and '10.8.0.1' not in '\n'.join(sub)
+    assert md.count('1 line(s) left out of the block') == 2
+    assert sum(1 for x in lines if x == '```') % 2 == 0
+
+
+def test_every_check_run_and_verify_is_audited(api, db, seed, monkeypatch):
+    _members(api)
+    _span(db)
+    c = _admin(api, seed)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', lambda *a, **k: (0, GOOD_PREREQ, ''))
+    c.post('/api/multi-sdn/prerequisites', json={'cluster_ids': ['ca', 'cb']})
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _node_side({'pve1': ['10.0.0.1'], 'pve3': ['10.1.0.3']}))
+    c.post(ROUTE, json={'cluster_ids': ['ca', 'cb'], 'vnet_mtu': 1450})
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(_healthy()))
+    c.post(VERIFY, json={'watch': False})
+    pre = _audits(db, 'multi_sdn.prereq_checks')
+    under = _audits(db, 'multi_sdn.underlay_checks')
+    ver = _audits(db, 'multi_sdn.vnet_verified')
+    assert len(pre) == 1 and '2 node(s) read on ca, cb' in pre[0]
+    assert len(under) == 1 and 'from 2 node(s) of ca, cb' in under[0] and 'vNet MTU 1450' in under[0]
+    assert len(ver) == 1 and "'evpn1'" in ver[0] and '2 of 2 BGP sessions established' in ver[0]
+
+
+def test_a_forwarding_standby_reads_verify_and_the_runbook_on_the_active(api):
+    from pegaprox.core import ha
+    for rule in ('/api/multi-sdn/vnets/<vid>/verify', '/api/multi-sdn/vnets/<vid>/runbook'):
+        assert rule in ha.FORWARDED_READS and ha.forwards_read(rule, {'vid': 'sp1'})
+    served = {r.rule for r in api.app.url_map.iter_rules() if 'GET' in r.methods}
+    assert '/api/multi-sdn/vnets/<vid>/runbook' in served
+
+
+def test_a_watch_record_without_gen_or_baseline_still_watches(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(nodes))
+    _admin(api, seed).post(VERIFY)
+    chk._set_watch('sp1', {'by': 'evadmin', 'at': '2026-12-15T10:00:00'})
+    with api.app.app_context():
+        chk._watch_once()     # the first pass takes the baseline
+    nodes['pve1'] = DOWN
+    with api.app.app_context():
+        chk._watch_once()
+    assert len(alerts['hook']) == 1
