@@ -393,6 +393,8 @@ SYNC_TABLES = (
     'qnetd_hosts', 'qnetd_attachments',
     # the custom node hardening profiles, picks of the built-in controls
     'hardening_profiles',
+    # the compensating controls of the compliance dashboard, every version of each (#728)
+    'compliance_compensations',
     # VM blueprints: a library image or a PVE template plus hardware and Cloud-Init, and
     # the template each cluster deploys one from (#1220)
     'vm_blueprints', 'blueprint_templates',

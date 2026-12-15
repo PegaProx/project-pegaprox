@@ -1657,6 +1657,196 @@ def compliance_mapping_api():
 
 
 # ============================================
+# Compensating controls  -  MK Dec 2026 (#728)
+# A failed control the organisation covers in another way, marked per cluster with a
+# justification and kept as versions (core/compliance_compensations.py). Reading them takes
+# what the hardening check of that cluster takes; marking, changing and withdrawing what
+# the custom hardening profiles take (_hp_may_manage). Every stored version is audited.
+# ============================================
+
+def _cc_cluster(cluster_id):
+    """(manager, None) for a cluster whose hardening the caller may see, else (None, the
+    refusal): the gates of check_hardening."""
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return None, err
+    refused = require_unconfined(cluster_id)
+    if refused:
+        return None, refused
+    mgr = cluster_managers.get(cluster_id)
+    if mgr is None:
+        return None, (jsonify({'error': 'Cluster not found'}), 404)
+    return mgr, None
+
+
+def _cc_name(mgr, cluster_id):
+    name = getattr(getattr(mgr, 'config', None), 'name', None)
+    return name if isinstance(name, str) and name else cluster_id
+
+
+def _cc_refuse_confined():
+    if _hp_may_manage():
+        return None
+    return jsonify({'error': 'Compensating controls are marked by administrators who are not '
+                             'limited to a tenant or to specific clusters'}), 403
+
+
+def _cc_refusal(e):
+    out = {'error': str(e)}
+    if e.current is not None:
+        out['current'] = e.current
+    return jsonify(out), e.status
+
+
+def _cc_unreadable(e):
+    logging.warning(f"[compliance] could not read the compensating controls: {e}")
+    return jsonify({'error': 'The compensating controls cannot be read right now'}), 503
+
+
+def _cc_audit(user, action, details, name, cluster_id):
+    """The audit line of a version that is stored by now. A failure here must not turn
+    the answer into an error the stored version contradicts, so the line goes to the
+    error log instead, with what it would have said."""
+    try:
+        from pegaprox.utils.audit import log_audit
+        log_audit(user, action, details, cluster=name, cluster_id=cluster_id)
+    except Exception as e:
+        from pegaprox.utils.sanitization import sanitize_log_message
+        logging.error(sanitize_log_message(f"[compliance] no audit line for a stored compensating "
+                                           f"control ({e}): {user} - {action} [{name}] - {details}"))
+
+
+@bp.route('/api/clusters/<cluster_id>/compliance/compensations', methods=['GET'])
+@require_auth(perms=['node.maintenance'])
+def list_compensations(cluster_id):
+    """The compensating controls of a cluster (#728).
+
+    compensations: {control id: the version that holds now}, withdrawn ones included. Each
+    has version, state (compensated or withdrawn), active (it counts now), expired (its
+    review date has passed, so the control counts as failed again), justification,
+    evidence, review_by (YYYY-MM-DD, or '' for none), by and at (who stored that version,
+    and when in UTC). A mark counts only where the check of a control failed: it is never
+    a pass. today: the day review dates are held against (UTC). can_manage: whether the
+    caller may mark, change and withdraw them. 503 when they cannot be read, never an
+    empty list then. Takes what the hardening check of the cluster takes."""
+    mgr, refusal = _cc_cluster(cluster_id)
+    if refusal:
+        return refusal
+    from pegaprox.core import compliance_compensations as cc
+    now = cc.today()
+    try:
+        rows = cc.current(cluster_id)
+    except Exception as e:
+        return _cc_unreadable(e)
+    return jsonify({'cluster_id': cluster_id, 'today': now.isoformat(), 'can_manage': _hp_may_manage(),
+                    'compensations': {cid: cc.public(r, now) for cid, r in rows.items()}})
+
+
+@bp.route('/api/clusters/<cluster_id>/compliance/compensations/<control_id>/history', methods=['GET'])
+@require_auth(perms=['node.maintenance'])
+def compensation_history(cluster_id, control_id):
+    """Every stored version of the compensation of one control on a cluster, newest first
+    (#728): marks, changes and withdrawals, each with version, state, justification (for a
+    withdrawal its reason), evidence, review_by, by and at. At most 200; truncated says
+    there are more. 404 for an id no control can have."""
+    mgr, refusal = _cc_cluster(cluster_id)
+    if refusal:
+        return refusal
+    from pegaprox.core import compliance_compensations as cc
+    if not cc.CONTROL_RE.fullmatch(control_id or ''):
+        return jsonify({'error': 'Control not found'}), 404
+    now = cc.today()
+    try:
+        rows, truncated = cc.history(cluster_id, control_id)
+    except Exception as e:
+        return _cc_unreadable(e)
+    return jsonify({'cluster_id': cluster_id, 'control': control_id, 'today': now.isoformat(),
+                    'versions': [cc.public(r, now) for r in rows], 'truncated': truncated})
+
+
+@bp.route('/api/clusters/<cluster_id>/compliance/compensations/<control_id>', methods=['PUT'])
+@require_auth(perms=['node.maintenance', 'admin.settings'])
+def mark_compensation(cluster_id, control_id):
+    """Mark a control of a cluster compensated, or change the mark that holds (#728).
+
+    Body: justification (required, up to 2000 characters, line breaks allowed), evidence
+    (text or a link, up to 2000), review_by (YYYY-MM-DD from today up to ten years ahead,
+    or '' for none; from the day after it the mark has expired), version (the version the
+    form was filled from, 0 for none: when another one was stored meanwhile the answer is
+    409 with current). A change keeps the fields its body leaves out. Each change stores a
+    new version and is audited; a body that changes nothing stores nothing (changed is
+    empty). 404 for a control the hardening check of this cluster does not have. Takes
+    what the custom hardening profiles take: node.maintenance, admin.settings and no
+    tenant or cluster list limiting the caller."""
+    refusal = _cc_refuse_confined()
+    if refusal:
+        return refusal
+    mgr, refusal = _cc_cluster(cluster_id)
+    if refusal:
+        return refusal
+    from pegaprox.core import compliance_compensations as cc
+    if control_id not in cc.known_controls(getattr(mgr, 'cluster_type', 'proxmox')):
+        return jsonify({'error': 'The hardening check of this cluster has no such control'}), 404
+    user = _hp_user()
+    try:
+        row, changed = cc.record(cluster_id, control_id, _hp_body(), user)
+    except cc.Refused as e:
+        return _cc_refusal(e)
+    except Exception as e:
+        logging.error(f"[compliance] could not store the compensation of {control_id} on {cluster_id}: {e}")
+        return jsonify({'error': 'The compensating control could not be saved'}), 500
+    if changed:
+        name = _cc_name(mgr, cluster_id)
+        if 'state' in changed:
+            what = (f"Control {control_id} on {name} marked compensated (version {row['version']}"
+                    + (f", review by {row['review_by']}" if row['review_by'] else '') + ')')
+            _cc_audit(user, 'compliance.compensation_marked', f"{what}: {row['justification'][:300]}",
+                      name, cluster_id)
+        else:
+            _cc_audit(user, 'compliance.compensation_changed',
+                      f"Compensation of control {control_id} on {name} changed (version {row['version']}): "
+                      + ', '.join(changed)
+                      + (f"; review by {row['review_by'] or 'none'}" if 'review_by' in changed else ''),
+                      name, cluster_id)
+    return jsonify({'success': True, 'compensation': cc.public(row), 'changed': changed})
+
+
+@bp.route('/api/clusters/<cluster_id>/compliance/compensations/<control_id>', methods=['DELETE'])
+@require_auth(perms=['node.maintenance', 'admin.settings'])
+def withdraw_compensation(cluster_id, control_id):
+    """Withdraw the mark of a control on a cluster (#728): a new version says so, with the
+    reason the body may give (up to 500 characters), and the history stays. The control
+    counts as failed again where its check fails. version as for the PUT. 404 when no mark
+    holds. Audited; takes what the PUT takes."""
+    refusal = _cc_refuse_confined()
+    if refusal:
+        return refusal
+    mgr, refusal = _cc_cluster(cluster_id)
+    if refusal:
+        return refusal
+    from pegaprox.core import compliance_compensations as cc
+    # the shape only, not known_controls as the PUT: a withdrawal needs a mark that holds
+    # anyway, and a mark on a control the check here does not have (from a backup or the
+    # sync of another release) must still be withdrawable
+    if not cc.CONTROL_RE.fullmatch(control_id or ''):
+        return jsonify({'error': 'Control not found'}), 404
+    user = _hp_user()
+    try:
+        row, _ = cc.record(cluster_id, control_id, _hp_body(), user, withdraw=True)
+    except cc.Refused as e:
+        return _cc_refusal(e)
+    except Exception as e:
+        logging.error(f"[compliance] could not withdraw the compensation of {control_id} on {cluster_id}: {e}")
+        return jsonify({'error': 'The compensating control could not be withdrawn'}), 500
+    name = _cc_name(mgr, cluster_id)
+    _cc_audit(user, 'compliance.compensation_withdrawn',
+              f"Compensation of control {control_id} on {name} withdrawn (version {row['version']})"
+              + (f": {row['justification'][:300]}" if row['justification'] else ''),
+              name, cluster_id)
+    return jsonify({'success': True, 'compensation': cc.public(row)})
+
+
+# ============================================
 # Legacy Fallback Endpoints
 # old tags endpoints, kept for compat, these prevent 404s
 # ============================================
