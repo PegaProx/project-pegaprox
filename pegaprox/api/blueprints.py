@@ -1251,6 +1251,20 @@ def grant_refused(cluster_id, access, user, basis):
     return grant_refusal(caller, cluster_id, subjects=access['users'], permissions=_access_perms(access))
 
 
+def pool_refused(user, basis):
+    """Why the deploying account may no longer put the VM into its pool, or None.
+    MK Dec 2026 - a pool hands the VM to everyone its grants reach, so pool.assign is asked
+    again right before, like the grant (#1220)"""
+    from pegaprox.utils.auth import build_authz_user
+    if not isinstance(basis, dict):
+        return 'nothing to weigh the pool against'
+    if not isinstance(load_users().get(user), dict):
+        return f'{user} is no account any more'
+    if not _holds(build_authz_user(user, basis.get('session') or {}), 'pool.assign'):
+        return f'{user} no longer holds pool.assign'
+    return None
+
+
 def grant_access(cluster_id, vmid, access, user, cluster_name='', basis=None):
     """Writes the VM ACL row of a deploy for the VM it made, once grant_refused has nothing
     against it. Raises RuntimeError, and writes nothing, when it has."""
@@ -1372,6 +1386,9 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
         if pool or access:
             _update(dep_id, step='access')
         if pool:
+            why = pool_refused(user, extra.get('grant'))
+            if why:
+                raise RuntimeError(f"putting the VM into pool {pool} refused: {why}")
             pr = add_to_pool(mgr, pool, vmid)
             from pegaprox.utils.rbac import invalidate_pool_cache
             invalidate_pool_cache(cluster_id)
@@ -1414,7 +1431,7 @@ def _deploy_rights(caller, cluster_id, mgr, start, ha, pool, access):
     """(grant basis, None) or (None, the answer): what the create route asks of a start, HA
     and a pool, and the VM ACL route of a grant, which a deploy asks as well; then whether
     the cluster has the HA group and the pool. The basis is what the job weighs the grant
-    against again (grant_basis), None without one."""
+    and the pool against again (grant_basis), None without either."""
     for wanted, perm in ((start, 'vm.start'), (ha, 'ha.config'), (pool, 'pool.assign'), (access, 'admin.users')):
         perr = wanted and _missing(caller, perm)
         if perr:
@@ -1429,6 +1446,8 @@ def _deploy_rights(caller, cluster_id, mgr, start, ha, pool, access):
         if aerr:
             return None, aerr
         basis = grant_basis(accounts, request.session)
+    elif pool:
+        basis = grant_basis({}, request.session)
     from pegaprox.core.manager import CreateRefused
     try:
         if ha and ha['group']:
@@ -1463,8 +1482,8 @@ def deploy_blueprint(bp_id):
     pool? puts the VM into that resource pool (pool.assign), access? {users, permissions,
     inherit_role} writes its VM ACL row (admin.users, and never more than the caller may
     grant; an account that is not there and one of another tenant are the same 400). Both
-    once the VM is configured, and the job weighs the grant again right before it writes
-    it. start true needs vm.start and HA ha.config, as for a create (403 code
+    once the VM is configured, and the job weighs the grant and the pool again right before
+    it writes them. start true needs vm.start and HA ha.config, as for a create (403 code
     MISSING_PERMISSION with required); start left out takes the blueprint's, and an account
     without vm.start gets the VM stopped with a warning. A blueprint that locks HA on is a 403
     naming ha.config to an account without it.

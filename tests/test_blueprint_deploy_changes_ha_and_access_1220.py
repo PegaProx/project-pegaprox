@@ -338,10 +338,17 @@ def _pool_puts(m):
     return [c for c in m._api_put.call_args_list if '/api2/json/pools' in str(c.args[0])]
 
 
-def test_the_vm_goes_into_the_pool_once_it_is_configured(api, db):
+def _pooled(seed, db, pool, user='root', **who):
+    """The extra a route hands the job for a pool: the pool and what pool.assign is weighed
+    against again (the deploying account's session)"""
+    seed.user(user, **(who or {'role': 'admin'}))
+    return {'pool': pool, 'grant': bpmod.grant_basis({}, {})}
+
+
+def test_the_vm_goes_into_the_pool_once_it_is_configured(api, seed, db):
     m = _job_mgr()
     m._api_put.return_value = _Resp()
-    m, row = _job(api, db, extra={'pool': 'team'}, mgr=m)
+    m, row = _job(api, db, extra=_pooled(seed, db, 'team'), mgr=m)
     assert row['status'] == 'completed', row['log']
     # not with the clone: a member of the pool could start the VM as the template left it
     assert 'pool' not in m.clone_vm.call_args.kwargs
@@ -352,37 +359,73 @@ def test_the_vm_goes_into_the_pool_once_it_is_configured(api, db):
     assert 'in pool team' in row['log']
 
 
-def test_a_nested_pool_is_named_as_a_parameter(api, db):
+def test_a_nested_pool_is_named_as_a_parameter(api, seed, db):
     m = _job_mgr()
     m._api_put.return_value = _Resp()
-    m, row = _job(api, db, extra={'pool': 'dept/web'}, mgr=m)
+    m, row = _job(api, db, extra=_pooled(seed, db, 'dept/web'), mgr=m)
     puts = _pool_puts(m)
     assert puts[0].args[0].endswith('/api2/json/pools') and puts[0].kwargs['data'] == {'poolid': 'dept/web', 'vms': '150'}
 
 
-def test_a_vm_whose_configuration_fails_goes_into_no_pool(api, db):
+def test_a_vm_whose_configuration_fails_goes_into_no_pool(api, seed, db):
     m = _job_mgr()
     m._api_post.return_value = _Resp(400, text='bad net0')
-    m, row = _job(api, db, extra={'pool': 'team'}, mgr=m)
+    m, row = _job(api, db, extra=_pooled(seed, db, 'team'), mgr=m)
     assert row['status'] == 'failed' and _pool_puts(m) == []
 
 
-def test_a_pool_pve_refuses_fails_the_deploy_at_its_step(api, db):
+def test_a_pool_pve_refuses_fails_the_deploy_at_its_step(api, seed, db):
     m = _job_mgr()
     m._api_put.return_value = _Resp(403, text='Permission check failed')
-    m, row = _job(api, db, extra={'pool': 'team'}, mgr=m)
+    m, row = _job(api, db, extra=_pooled(seed, db, 'team'), mgr=m)
     assert row['status'] == 'failed' and row['step'] == 'access' and 'pool team' in row['error']
     assert not m.vm_action.called
 
 
-def test_the_pool_membership_cache_is_dropped_after_the_vm_is_in_the_pool(api, db, monkeypatch):
+def test_the_pool_membership_cache_is_dropped_after_the_vm_is_in_the_pool(api, seed, db, monkeypatch):
     import pegaprox.utils.rbac as rbac
     seen = []
     m = _job_mgr()
     m._api_put.side_effect = lambda *a, **kw: seen.append('put') or _Resp()
     monkeypatch.setattr(rbac, 'invalidate_pool_cache', lambda cid=None: seen.append(('drop', cid)))
-    _job(api, db, extra={'pool': 'team'}, mgr=m)
+    _job(api, db, extra=_pooled(seed, db, 'team'), mgr=m)
     assert seen == ['put', ('drop', 'c1')]
+
+
+def test_an_account_that_lost_pool_assign_while_the_vm_was_built_puts_it_into_no_pool(api, seed, db):
+    # MK Dec 2026 - the pool's grants would hand the VM to its members: asked again (#1220)
+    extra = _pooled(seed, db, 'team', user='tim', permissions=['vm.create', 'pool.assign'])
+    seed.user('tim', permissions=['vm.create'], denied=['pool.assign'])
+    m = _job_mgr()
+    m._api_put.return_value = _Resp()
+    m, row = _job(api, db, extra=extra, mgr=m, user='tim')
+    assert row['status'] == 'failed' and row['step'] == 'access' and 'pool.assign' in row['error'], row
+    assert _pool_puts(m) == [] and not m.vm_action.called
+
+
+def test_an_account_gone_while_the_vm_was_built_puts_it_into_no_pool(api, seed, db):
+    extra = _pooled(seed, db, 'team', user='tim', permissions=['vm.create', 'pool.assign'])
+    db.conn.execute("DELETE FROM users WHERE username = 'tim'")
+    db.conn.commit()
+    m = _job_mgr()
+    m._api_put.return_value = _Resp()
+    m, row = _job(api, db, extra=extra, mgr=m, user='tim')
+    assert row['status'] == 'failed' and 'tim' in row['error'] and _pool_puts(m) == []
+
+
+def test_a_job_with_nothing_to_weigh_the_pool_against_puts_it_into_no_pool(api, seed, db):
+    seed.user('root', role='admin')
+    m = _job_mgr()
+    m._api_put.return_value = _Resp()
+    m, row = _job(api, db, extra={'pool': 'team'}, mgr=m)
+    assert row['status'] == 'failed' and _pool_puts(m) == []
+
+
+def test_the_route_hands_the_job_what_the_pool_is_weighed_against(api, seed, lab, no_thread):
+    r = _deploy(lab.admin, lab.bid, start=False, pool='team')
+    assert r.status_code == 202, r.get_json()
+    extra = no_thread[0][13]
+    assert extra['pool'] == 'team' and extra['grant']['session']['api_token'] is False
 
 
 def test_a_vm_without_a_pool_goes_into_none(api, db):
