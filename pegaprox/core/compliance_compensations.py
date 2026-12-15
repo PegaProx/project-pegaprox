@@ -48,10 +48,14 @@ _DAY_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
 _AT_RE = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z')
 # C0 and C1 controls but the line break, and the bidi embeddings, overrides and isolates
 # that make a text read other than it is stored
-_CONTROL_CHARS = re.compile('[\x00-\x09\x0b-\x1f\x7f-\x9f‪-‮⁦-⁩]')
+_CONTROL_CHARS = re.compile('[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
 _COLUMNS = ('id', 'cluster_id', 'control_id', 'version', 'state', 'justification', 'evidence',
             'review_by', 'created_by', 'created_at')
 _FIELDS = ('justification', 'evidence', 'review_by')
+# written out, the columns of _COLUMNS in their order: no statement is put together from parts
+_INSERT = ('INSERT INTO compliance_compensations (id, cluster_id, control_id, version, state, '
+           'justification, evidence, review_by, created_by, created_at) VALUES (:id, :cluster_id, '
+           ':control_id, :version, :state, :justification, :evidence, :review_by, :created_by, :created_at)')
 
 _write_lock = threading.Lock()
 
@@ -237,8 +241,7 @@ def record(cluster_id, control_id, body, user, withdraw=False, now=None):
         row = dict(fields, id=secrets.token_hex(8), cluster_id=cluster_id, control_id=control_id,
                    version=version + 1, created_by=str(user or 'system')[:_BY_MAX], created_at=_now_iso())
         try:
-            db_conn.execute(f'INSERT INTO compliance_compensations ({", ".join(_COLUMNS)}) '
-                            f'VALUES ({", ".join(":" + c for c in _COLUMNS)})', row)
+            db_conn.execute(_INSERT, row)
             db_conn.commit()
         except IntegrityError:
             # that version number was taken in between, by a write this lock does not see
@@ -283,9 +286,13 @@ def _restorable(entry):
     else:
         justification = _text(entry.get('justification'), 'reason', REASON_MAX)
     evidence = _text(entry.get('evidence'), 'evidence', EVIDENCE_MAX)
-    review = entry.get('review_by') or ''
-    # a review date of then may have passed since: that is an expired mark, not a broken one
-    if review and _day(review) is None:
+    # none is None or '', anything else is a day: a false or a 0 read as none would be a mark
+    # that never expires. A review date of then may have passed since: that is an expired
+    # mark, not a broken one
+    review = entry.get('review_by')
+    if review is None or review == '':
+        review = ''
+    elif _day(review) is None:
         raise Refused(f'{rid}: no valid review date')
     by, at = entry.get('created_by') or '', entry.get('created_at')
     if not isinstance(by, str) or len(by) > _BY_MAX or _CONTROL_CHARS.search(by):
@@ -297,52 +304,91 @@ def _restorable(entry):
             'created_by': by, 'created_at': at}
 
 
+def _chain_of(entry):
+    """(cluster id, control id) an entry of a backup names, None when it names none."""
+    if not isinstance(entry, dict):
+        return None
+    cid, ctl = entry.get('cluster_id'), entry.get('control_id')
+    if not isinstance(cid, str) or not isinstance(ctl, str):
+        return None
+    return cid, ctl
+
+
+def _shown(value):
+    """A cluster or control id out of a backup, fit for a message."""
+    return re.sub(r'[^\w.-]', '?', value[:64])
+
+
 def restore_rows(entries, has_cluster, dry_run=False):
     """Bring back the versions of a config backup this instance does not hold.
 
     Only for clusters has_cluster(id) knows. The history of a control is taken over when
     what is here is the start of it (the same rows, by id), and then only the versions
     after those; a control whose history here went another way since is left as it is
-    and named. All rows are checked before the first is written, and a write that fails
-    takes the others back with it. Returns (rows restored, [why something was left out])."""
+    and named. A history with a version that does not read, or with a version twice, is
+    left out whole: without its last version (a withdrawal, say) the one before would
+    hold again. An entry that names no cluster and control could be that version of any
+    history, so then nothing is restored. All rows are checked before the first is
+    written, and a write that fails takes the others back with it.
+    Returns (rows restored, [why something was left out], [(cluster, control, version)
+    written]); a dry run counts and writes nothing."""
     if not isinstance(entries, list):
-        return 0, ['Compensating controls: not a list']
-    errors, chains = [], {}
+        return 0, ['Compensating controls: not a list'], []
+    errors, chains, broken = [], {}, set()
     for entry in entries:
+        key = _chain_of(entry)
+        if key is None:
+            return 0, ['Compensating controls: an entry of the backup names no cluster and control, '
+                       'none was restored'], []
         try:
             row = _restorable(entry)
         except Refused as e:
             errors.append(f'Compensating control left out: {e}')
+            broken.add(key)
             continue
-        chains.setdefault((row['cluster_id'], row['control_id']), {})[row['version']] = row
+        versions = chains.setdefault(key, {})
+        if row['version'] in versions:
+            errors.append(f"Compensating control {_shown(key[1])} on {_shown(key[0])}: "
+                          f"version {row['version']} twice in the backup")
+            broken.add(key)
+            continue
+        versions[row['version']] = row
     conn = _conn()
     todo = []
     with _write_lock:
-        for (cid, ctl), versions in sorted(chains.items()):
+        # what is here, in one read: version -> id per cluster and control
+        here = {}
+        for r in conn.execute('SELECT cluster_id, control_id, version, id FROM compliance_compensations').fetchall():
+            here.setdefault((r[0], r[1]), {})[r[2]] = r[3]
+        for cid, ctl in sorted(set(chains) | broken):
+            if (cid, ctl) in broken:
+                errors.append(f'Compensating control {_shown(ctl)} on {_shown(cid)}: a version of it '
+                              f'does not read, its history is left out whole')
+                continue
+            versions = chains[(cid, ctl)]
             if not has_cluster(cid):
                 errors.append(f'Compensating control {ctl}: cluster {cid} is not on this instance')
                 continue
             if sorted(versions) != list(range(1, len(versions) + 1)):
                 errors.append(f'Compensating control {ctl} on {cid}: versions missing in the backup')
                 continue
-            here = {r[1]: r[0] for r in conn.execute(
-                'SELECT id, version FROM compliance_compensations WHERE cluster_id = ? AND control_id = ?',
-                (cid, ctl)).fetchall()}
+            ours = here.get((cid, ctl), {})
             # a history here that is longer than the backup's is no clash, one that differs is
-            if any(v in versions and versions[v]['id'] != rid for v, rid in here.items()):
+            if any(v in versions and versions[v]['id'] != rid for v, rid in ours.items()):
                 errors.append(f'Compensating control {ctl} on {cid}: changed here since the backup, '
                               f'kept as it is here')
                 continue
-            todo += [versions[v] for v in sorted(versions) if v not in here]
+            todo += [versions[v] for v in sorted(versions) if v not in ours]
         if todo and not dry_run:
             try:
                 for row in todo:
-                    conn.execute(f'INSERT INTO compliance_compensations ({", ".join(_COLUMNS)}) '
-                                 f'VALUES ({", ".join(":" + c for c in _COLUMNS)})', row)
+                    conn.execute(_INSERT, row)
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
-    if todo and not dry_run:
+    if dry_run:
+        return len(todo), errors, []
+    if todo:
         logging.info(f"[compliance] {len(todo)} versions of compensating controls restored")
-    return len(todo), errors
+    return len(todo), errors, [(r['cluster_id'], r['control_id'], r['version']) for r in todo]

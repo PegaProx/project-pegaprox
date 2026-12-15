@@ -4142,12 +4142,26 @@ def restore_config():
                     _cc_brought = {c.get('id') for c in _cc_brought if isinstance(c, dict)}
                 else:
                     _cc_brought = set()
-                count, why = _cc_restore_rows(
+                count, why, done = _cc_restore_rows(
                     data['compliance_compensations'],
                     lambda cid: bool(database.get_cluster(cid)) or (dry_run and cid in _cc_brought),
                     dry_run=dry_run)
                 results['restored']['compliance_compensations'] = count
                 results['errors'].extend(why)
+                # the restored versions change which controls count as compensated: one audit
+                # line per cluster by the admin who restored, naming control and version. The
+                # rows keep who made them; the justification stays in the history
+                _cc_done = {}
+                for _cid, _ctl, _ver in done:
+                    _cc_done.setdefault(_cid, []).append(f'{_ctl} v{_ver}')
+                for _cid, _what in sorted(_cc_done.items()):
+                    _mgr = cluster_managers.get(_cid)
+                    _name = getattr(getattr(_mgr, 'config', None), 'name', None) or _cid
+                    log_audit(username, 'compliance.compensation_restored',
+                              f"{len(_what)} versions of compensating controls on {_name} restored from a "
+                              f"backup: {', '.join(_what[:40])}"
+                              + (f" and {len(_what) - 40} more" if len(_what) > 40 else ''),
+                              cluster=_name, cluster_id=_cid)
             except Exception as e:
                 logging.warning(f"[Restore] compensating controls not restored: {e}")
                 results['errors'].append('Compensating controls: could not be restored')

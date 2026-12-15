@@ -135,7 +135,27 @@ def test_the_audit_line_says_what_was_marked_where(api, seed):
     _mark(_root(api, seed))
     row = seed.db.query("SELECT * FROM audit_log WHERE action = 'compliance.compensation_marked'")[0]
     assert 'ssh_crypto' in row['details'] and 'review by 2027-06-30' in row['details']
-    assert 'bastion host' in row['details'] and row['cluster_id'] == CLUSTER
+    assert 'version 1' in row['details'] and row['cluster_id'] == CLUSTER
+
+
+def test_a_cluster_viewer_reads_neither_justification_nor_reason_in_the_audit_trail(api, seed):
+    """The cluster's audit trail takes cluster.view, the marks take what the hardening check
+    takes: the text of a mark or a withdrawal stays in the history, the audit line names the
+    control and the version."""
+    _fake(api)
+    admin = _root(api, seed)
+    _mark(admin)
+    assert admin.delete(f'{BASE}/ssh_crypto', json={'reason': 'Bastion retired in Q3', 'version': 1}).status_code == 200
+    viewer = api.as_user(seed.user('watcher', role='viewer'))
+    assert viewer.get(BASE).status_code == 403
+    r = viewer.get(f'/api/clusters/{CLUSTER}/audit')
+    assert r.status_code == 200, r.data
+    lines = [e['details'] for e in r.get_json() if e['action'].startswith('compliance.compensation')]
+    assert len(lines) == 2, lines
+    assert 'ssh_crypto' in lines[0] + lines[1]
+    text = ' '.join(lines)
+    assert 'bastion host' not in text and 'CISO' not in text and 'Bastion retired' not in text, lines
+    assert 'with a reason' in text
 
 
 def test_a_mark_made_on_an_older_version_is_refused(api, seed):
@@ -187,7 +207,7 @@ REJECTED = [
     ('a justification that is not text', {'justification': ['x']}),
     ('a justification over 2000', {'justification': 'j' * 2001}),
     ('a bell in the justification', {'justification': 'ok\x07'}),
-    ('a bidi override in the justification', {'justification': 'ok‮ko'}),
+    ('a bidi override in the justification', {'justification': 'ok\u202eko'}),
     ('a lone surrogate in the justification', {'justification': 'ok \ud83d'}),
     ('evidence over 2000', {'evidence': 'e' * 2001}),
     ('evidence that is not text', {'evidence': 5}),
@@ -209,6 +229,23 @@ def test_a_body_that_does_not_pass_stores_nothing(api, seed, why, change):
     assert r.status_code == 400, (why, r.data)
     assert r.get_json()['error']
     assert _rows(seed.db) == [] and _audit(seed.db) == []
+
+
+@pytest.mark.parametrize('raw', ['{"reason": "Bastion retired", "version": 0', '["version", 0]', 'null', '"x"'],
+                         ids=['cut off', 'a list', 'null', 'a string'])
+def test_a_body_that_is_no_json_object_withdraws_nothing_and_marks_nothing(api, seed, raw):
+    """Read as no body, a withdrawal would skip its version check and lose its reason."""
+    _fake(api)
+    admin = _root(api, seed)
+    _mark(admin)
+    r = admin.delete(f'{BASE}/ssh_crypto', data=raw, content_type='application/json')
+    assert r.status_code == 400 and 'JSON object' in r.get_json()['error'], r.data
+    r = admin.put(f'{BASE}/journald', data=raw, content_type='application/json')
+    assert r.status_code == 400, r.data
+    assert [(x['control_id'], x['version'], x['state']) for x in _rows(seed.db)] == [('ssh_crypto', 1, 'compensated')]
+    assert _audit(seed.db) == ['compliance.compensation_marked']
+    # no body at all is a withdrawal without version check and reason, as before
+    assert admin.delete(f'{BASE}/ssh_crypto').status_code == 200
 
 
 def test_the_edges_that_pass(api, seed):
@@ -317,7 +354,8 @@ def test_a_stored_version_whose_audit_line_fails_still_answers_with_what_was_sto
         (1, 'compensated'), (2, 'compensated'), (3, 'withdrawn')]
     lines = [rec.getMessage() for rec in caplog.records if 'no audit line' in rec.getMessage()]
     assert len(lines) == 3, lines
-    assert 'compliance.compensation_marked' in lines[0] and 'bastion host' in lines[0]
+    assert 'compliance.compensation_marked' in lines[0] and 'version 1' in lines[0]
+    assert 'bastion host' not in lines[0]
     assert 'compliance.compensation_changed' in lines[1] and 'version 2' in lines[1]
     # the reason is user text: one log line, not two
     assert 'compliance.compensation_withdrawn' in lines[2] and '\n' not in lines[2]
@@ -479,12 +517,23 @@ def test_a_config_backup_carries_every_version_and_a_restore_brings_back_what_is
     seed.db.conn.commit()
     _insert(seed.db, 'cccccccccccccccc', CLUSTER, 'journald', 1, justification='Rewritten here')
 
-    r = admin.post('/api/config/restore', content_type='multipart/form-data',
-                   data={'user_password': _ADMIN_PW, 'backup_password': _BACKUP_PW,
-                         'backup_file': (io.BytesIO(blob), 'x.pegabackup')})
-    assert r.status_code == 200, r.get_data(as_text=True)
-    body = r.get_json()
+    def restore(dry_run):
+        r = admin.post('/api/config/restore', content_type='multipart/form-data',
+                       data={'user_password': _ADMIN_PW, 'backup_password': _BACKUP_PW,
+                             'dry_run': 'true' if dry_run else 'false',
+                             'backup_file': (io.BytesIO(blob), 'x.pegabackup')})
+        assert r.status_code == 200, r.get_data(as_text=True)
+        return r.get_json()
+
+    # a dry run counts and writes nothing, not even an audit line
+    assert restore(True)['restored']['compliance_compensations'] == 2
+    assert len(_rows(seed.db)) == 1 and 'compliance.compensation_restored' not in _audit(seed.db)
+    body = restore(False)
     assert body['restored']['compliance_compensations'] == 2
+    # the audit names who restored which versions where, not the text of the marks
+    line = seed.db.query("SELECT * FROM audit_log WHERE action = 'compliance.compensation_restored'")
+    assert len(line) == 1 and line[0]['user'] == 'root' and line[0]['cluster_id'] == CLUSTER, line
+    assert 'ssh_crypto v1, ssh_crypto v2' in line[0]['details'] and 'Second thought' not in line[0]['details']
     assert any('journald' in e and 'changed here' in e for e in body['errors']), body['errors']
     rows = _rows(seed.db)
     assert [(x['control_id'], x['version'], x['justification']) for x in rows] == [
@@ -493,11 +542,14 @@ def test_a_config_backup_carries_every_version_and_a_restore_brings_back_what_is
     assert [x['id'] for x in rows[1:]] == [x['id'] for x in plain['compliance_compensations'][1:]]
 
 
+_OK = {'id': 'aaaaaaaaaaaaaaaa', 'cluster_id': 'c1', 'control_id': 'ssh_crypto', 'version': 1,
+       'state': 'compensated', 'justification': 'Covered', 'evidence': '', 'review_by': '2020-01-01',
+       'created_by': 'root', 'created_at': '2019-12-01T08:00:00Z'}
+
+
 def test_a_restore_checks_each_version_and_takes_a_history_whole_or_not_at_all(seed):
     db = seed.db
-    ok = {'id': 'aaaaaaaaaaaaaaaa', 'cluster_id': 'c1', 'control_id': 'ssh_crypto', 'version': 1,
-          'state': 'compensated', 'justification': 'Covered', 'evidence': '', 'review_by': '2020-01-01',
-          'created_by': 'root', 'created_at': '2019-12-01T08:00:00Z'}
+    ok = _OK
     entries = [
         ok,
         # an old review day is an expired mark, not a broken one; the withdrawal needs no reason
@@ -509,19 +561,71 @@ def test_a_restore_checks_each_version_and_takes_a_history_whole_or_not_at_all(s
         dict(ok, id='ffffffffffffffff', control_id='apparmor', version=2),
         dict(ok, id='1111111111111111', cluster_id='gone', control_id='fs_modules'),
         dict(ok, id='2222222222222222', control_id='journald\x07'),
-        'not an object',
     ]
     has = lambda cid: cid == 'c1'
-    count, why = cc.restore_rows(entries, has, dry_run=True)
-    assert count == 2 and _rows(db) == []
-    count, why = cc.restore_rows(entries, has)
-    assert count == 2 and len(why) == 8, why
+    count, why, done = cc.restore_rows(entries, has, dry_run=True)
+    assert (count, done) == (2, []) and _rows(db) == []
+    count, why, done = cc.restore_rows(entries, has)
+    assert count == 2 and done == [('c1', 'ssh_crypto', 1), ('c1', 'ssh_crypto', 2)]
+    left = ' | '.join(why)
+    for ctl in ('journald', 'pw_aging', 'core_dumps', 'journald?'):
+        assert f'{ctl} on c1: a version of it does not read' in left, why
+    assert 'apparmor on c1: versions missing' in left and 'cluster gone is not on this instance' in left
     assert [(r['control_id'], r['version'], r['state']) for r in _rows(db)] == [
         ('ssh_crypto', 1, 'compensated'), ('ssh_crypto', 2, 'withdrawn')]
     # again: nothing new, nothing doubled
-    assert cc.restore_rows(entries[:2], has) == (0, [])
+    assert cc.restore_rows(entries[:2], has) == (0, [], [])
     assert len(_rows(db)) == 2
     assert cc.restore_rows({'x': 1}, has)[0] == 0
+
+
+def test_a_history_whose_last_version_does_not_read_is_not_taken_without_it(seed):
+    """Taken without its withdrawal, version 1 would be the newest again: a mark that was
+    withdrawn would hold. The history goes whole or not at all, the others are taken."""
+    bad = dict(_OK, id='bbbbbbbbbbbbbbbb', version=2, state='withdrawn', justification='', review_by='',
+               created_at='yesterday')
+    other = dict(_OK, id='cccccccccccccccc', control_id='journald', review_by='')
+    for dry_run in (True, False):
+        count, why, _ = cc.restore_rows([_OK, bad, other], lambda cid: True, dry_run=dry_run)
+        assert count == 1, why
+        assert any('ssh_crypto on c1: a version of it does not read' in e for e in why), why
+    assert [(r['control_id'], r['version']) for r in _rows(seed.db)] == [('journald', 1)]
+
+
+def test_a_version_twice_in_a_backup_takes_neither(seed):
+    """Which of the two would hold must not depend on their order in the file."""
+    twin = dict(_OK, id='bbbbbbbbbbbbbbbb', justification='Covered otherwise')
+    for order in ([_OK, twin], [twin, _OK]):
+        count, why, done = cc.restore_rows(order, lambda cid: True)
+        assert (count, done) == (0, []), why
+        assert any('version 1 twice' in e for e in why), why
+    assert _rows(seed.db) == []
+
+
+@pytest.mark.parametrize('review', [False, 0, [], {}, '  ', '2027-02-30', 20270630])
+def test_a_review_date_out_of_a_backup_is_a_day_or_none(seed, review):
+    """A false or a 0 taken for no date would be a mark that never expires."""
+    count, why, _ = cc.restore_rows([dict(_OK, review_by=review)], lambda cid: True)
+    assert count == 0 and _rows(seed.db) == [], why
+    assert any('no valid review date' in e for e in why), why
+
+
+def test_a_backup_entry_without_a_review_date_has_none(seed):
+    for i, review in enumerate((None, '')):
+        entry = dict(_OK, id=f'{i}' * 16, control_id=f'c{i}', review_by=review)
+        assert cc.restore_rows([entry], lambda cid: True)[0] == 1
+    assert [r['review_by'] for r in _rows(seed.db)] == ['', '']
+
+
+@pytest.mark.parametrize('odd', ['not an object', None, dict(_OK, id='bbbbbbbbbbbbbbbb', cluster_id=None),
+                                 dict(_OK, id='bbbbbbbbbbbbbbbb', control_id=5)],
+                         ids=['a string', 'null', 'no cluster', 'a control that is no text'])
+def test_an_entry_that_names_no_cluster_and_control_restores_none(seed, odd):
+    """It could be the last version of any history: nothing is taken rather than a history
+    that ends a version too early."""
+    count, why, done = cc.restore_rows([_OK, odd], lambda cid: True)
+    assert (count, done) == (0, []) and 'names no cluster and control' in why[0], why
+    assert _rows(seed.db) == []
 
 
 def test_a_restore_that_fails_on_a_write_leaves_nothing_behind(seed):

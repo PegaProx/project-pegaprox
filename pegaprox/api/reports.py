@@ -1703,10 +1703,26 @@ def _cc_unreadable(e):
     return jsonify({'error': 'The compensating controls cannot be read right now'}), 503
 
 
+def _cc_body():
+    """The JSON object of a write's body, {} for no body. None for a body that does not
+    read as one: taken for an empty one, a withdrawal would go through without its
+    version check and its reason."""
+    if not request.get_data(cache=True).strip():
+        return {}
+    data = request.get_json(silent=True, force=True)
+    return data if isinstance(data, dict) else None
+
+
+def _cc_bad_body():
+    return jsonify({'error': 'The body is not a JSON object'}), 400
+
+
 def _cc_audit(user, action, details, name, cluster_id):
     """The audit line of a version that is stored by now. A failure here must not turn
     the answer into an error the stored version contradicts, so the line goes to the
-    error log instead, with what it would have said."""
+    error log instead, with what it would have said. The line names control, version and
+    review date, never the justification or the reason: the cluster's audit trail is read
+    with cluster.view, the marks themselves only with what the hardening check takes."""
     try:
         from pegaprox.utils.audit import log_audit
         log_audit(user, action, details, cluster=name, cluster_id=cluster_id)
@@ -1729,7 +1745,7 @@ def list_compensations(cluster_id):
     a pass. today: the day review dates are held against (UTC). can_manage: whether the
     caller may mark, change and withdraw them. 503 when they cannot be read, never an
     empty list then. Takes what the hardening check of the cluster takes."""
-    mgr, refusal = _cc_cluster(cluster_id)
+    _, refusal = _cc_cluster(cluster_id)
     if refusal:
         return refusal
     from pegaprox.core import compliance_compensations as cc
@@ -1749,7 +1765,7 @@ def compensation_history(cluster_id, control_id):
     (#728): marks, changes and withdrawals, each with version, state, justification (for a
     withdrawal its reason), evidence, review_by, by and at. At most 200; truncated says
     there are more. 404 for an id no control can have."""
-    mgr, refusal = _cc_cluster(cluster_id)
+    _, refusal = _cc_cluster(cluster_id)
     if refusal:
         return refusal
     from pegaprox.core import compliance_compensations as cc
@@ -1775,9 +1791,10 @@ def mark_compensation(cluster_id, control_id):
     form was filled from, 0 for none: when another one was stored meanwhile the answer is
     409 with current). A change keeps the fields its body leaves out. Each change stores a
     new version and is audited; a body that changes nothing stores nothing (changed is
-    empty). 404 for a control the hardening check of this cluster does not have. Takes
-    what the custom hardening profiles take: node.maintenance, admin.settings and no
-    tenant or cluster list limiting the caller."""
+    empty). The audit line names control, version and review date, not the text. 400 for
+    a body that is not a JSON object, 404 for a control the hardening check of this
+    cluster does not have. Takes what the custom hardening profiles take:
+    node.maintenance, admin.settings and no tenant or cluster list limiting the caller."""
     refusal = _cc_refuse_confined()
     if refusal:
         return refusal
@@ -1787,9 +1804,12 @@ def mark_compensation(cluster_id, control_id):
     from pegaprox.core import compliance_compensations as cc
     if control_id not in cc.known_controls(getattr(mgr, 'cluster_type', 'proxmox')):
         return jsonify({'error': 'The hardening check of this cluster has no such control'}), 404
+    body = _cc_body()
+    if body is None:
+        return _cc_bad_body()
     user = _hp_user()
     try:
-        row, changed = cc.record(cluster_id, control_id, _hp_body(), user)
+        row, changed = cc.record(cluster_id, control_id, body, user)
     except cc.Refused as e:
         return _cc_refusal(e)
     except Exception as e:
@@ -1800,8 +1820,7 @@ def mark_compensation(cluster_id, control_id):
         if 'state' in changed:
             what = (f"Control {control_id} on {name} marked compensated (version {row['version']}"
                     + (f", review by {row['review_by']}" if row['review_by'] else '') + ')')
-            _cc_audit(user, 'compliance.compensation_marked', f"{what}: {row['justification'][:300]}",
-                      name, cluster_id)
+            _cc_audit(user, 'compliance.compensation_marked', what, name, cluster_id)
         else:
             _cc_audit(user, 'compliance.compensation_changed',
                       f"Compensation of control {control_id} on {name} changed (version {row['version']}): "
@@ -1816,8 +1835,9 @@ def mark_compensation(cluster_id, control_id):
 def withdraw_compensation(cluster_id, control_id):
     """Withdraw the mark of a control on a cluster (#728): a new version says so, with the
     reason the body may give (up to 500 characters), and the history stays. The control
-    counts as failed again where its check fails. version as for the PUT. 404 when no mark
-    holds. Audited; takes what the PUT takes."""
+    counts as failed again where its check fails. version as for the PUT. No body is a
+    withdrawal without version check and reason; a body that is not a JSON object is a
+    400. 404 when no mark holds. Audited without the reason; takes what the PUT takes."""
     refusal = _cc_refuse_confined()
     if refusal:
         return refusal
@@ -1830,9 +1850,12 @@ def withdraw_compensation(cluster_id, control_id):
     # sync of another release) must still be withdrawable
     if not cc.CONTROL_RE.fullmatch(control_id or ''):
         return jsonify({'error': 'Control not found'}), 404
+    body = _cc_body()
+    if body is None:
+        return _cc_bad_body()
     user = _hp_user()
     try:
-        row, _ = cc.record(cluster_id, control_id, _hp_body(), user, withdraw=True)
+        row, _ = cc.record(cluster_id, control_id, body, user, withdraw=True)
     except cc.Refused as e:
         return _cc_refusal(e)
     except Exception as e:
@@ -1840,8 +1863,8 @@ def withdraw_compensation(cluster_id, control_id):
         return jsonify({'error': 'The compensating control could not be withdrawn'}), 500
     name = _cc_name(mgr, cluster_id)
     _cc_audit(user, 'compliance.compensation_withdrawn',
-              f"Compensation of control {control_id} on {name} withdrawn (version {row['version']})"
-              + (f": {row['justification'][:300]}" if row['justification'] else ''),
+              f"Compensation of control {control_id} on {name} withdrawn (version {row['version']}"
+              + (', with a reason)' if row['justification'] else ')'),
               name, cluster_id)
     return jsonify({'success': True, 'compensation': cc.public(row)})
 

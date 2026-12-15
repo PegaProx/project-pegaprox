@@ -54,6 +54,8 @@ class _CompServer(_CmpServer):
         self.comp_status = comp_status
         self.put_refusal = put_refusal
         self.sent = []
+        # a standby's list that the sync has not brought up to date yet: answered instead
+        self.stale_list = None
 
     def _version(self, control, state, fields):
         have = self.versions.get(control, [])
@@ -85,8 +87,8 @@ class _CompServer(_CmpServer):
         if req.method == 'GET' and control is None:
             if self.comp_status != 200:
                 return answer({'error': 'The compensating controls cannot be read right now'}, self.comp_status)
-            return answer({'cluster_id': 'c1', 'today': TODAY, 'can_manage': self.comp_manage,
-                           'compensations': {k: vs[-1] for k, vs in self.versions.items()}})
+            listed = self.stale_list if self.stale_list is not None else {k: vs[-1] for k, vs in self.versions.items()}
+            return answer({'cluster_id': 'c1', 'today': TODAY, 'can_manage': self.comp_manage, 'compensations': listed})
         if req.method == 'GET' and hist:
             return answer({'cluster_id': 'c1', 'control': control, 'today': TODAY,
                            'versions': list(reversed(have)), 'truncated': False})
@@ -304,6 +306,134 @@ def test_runtime_a_refused_save_says_why_and_keeps_the_dialog(open_app):
     assert app.errors == [] or all('400' in e for e in app.errors)
 
 
+def _open_dialog(page, control):
+    _comp_cell(page, control).click()
+    dlg = page.locator(f'[data-cr-cmp-comp-dialog="{control}"]')
+    dlg.locator('[data-cr-cmp-history]').wait_for(timeout=10000)
+    return dlg
+
+
+def test_runtime_a_form_filled_from_an_older_version_is_never_saved_on_a_newer_one(open_app):
+    """A read of the list that lands while the dialog is open brings another admin's version:
+    the form still holds what was filled from the older one, and is not sent as made on the
+    newer one. Loading the newer version fills form and version together."""
+    app = open_app(comps=[CORE])
+    page = app.page
+    _compliance(page)
+    _wait_stat(page, 'compensated', '1')
+    dlg = _open_dialog(page, 'core_dumps')
+    dlg.locator('[data-cr-cmp-field="justification"]').fill('Mine, made on version 1')
+    app.server.versions['core_dumps'].append(dict(CORE, version=2, justification='Theirs, version 2', by='other'))
+    page.evaluate('() => document.querySelector("[data-cr-cmp-refresh]").click()')
+    dlg.locator('[data-cr-cmp-comp-stale]').wait_for(timeout=10000)
+    assert page.locator('[data-cr-cmp-comp-save]').is_disabled()
+    assert dlg.locator('[data-cr-cmp-comp-now="1"]').count() == 1
+    assert app.server.sent == []
+
+    page.locator('[data-cr-cmp-comp-reload]').click()
+    dlg.locator('[data-cr-cmp-comp-now="2"]').wait_for(timeout=10000)
+    assert dlg.locator('[data-cr-cmp-field="justification"]').input_value() == 'Theirs, version 2'
+    assert page.locator('[data-cr-cmp-comp-stale]').count() == 0
+    dlg.locator('[data-cr-cmp-field="justification"]').fill('Mine, made on version 2')
+    page.locator('[data-cr-cmp-comp-save]').click()
+    page.locator('[data-cr-cmp-comp-dialog]').wait_for(state='detached', timeout=10000)
+    assert app.server.sent == [('PUT', 'core_dumps', {'justification': 'Mine, made on version 2', 'evidence': CORE['evidence'],
+                                                      'review_by': CORE['review_by'], 'version': 2})]
+    assert app.errors == []
+
+
+def test_runtime_a_save_refused_as_changed_meanwhile_offers_the_newer_version(open_app):
+    app = open_app(comps=[CORE])
+    page = app.page
+    _compliance(page)
+    _wait_stat(page, 'compensated', '1')
+    dlg = _open_dialog(page, 'core_dumps')
+    # stored by another admin, and no read of this page has seen it
+    app.server.versions['core_dumps'].append(dict(CORE, version=2, justification='Theirs', by='other'))
+    dlg.locator('[data-cr-cmp-field="justification"]').fill('Mine')
+    page.locator('[data-cr-cmp-comp-save]').click()
+    dlg.locator('[data-cr-cmp-comp-error]').wait_for(timeout=10000)
+    assert 'Changed meanwhile' in dlg.locator('[data-cr-cmp-comp-error]').inner_text()
+    assert app.server.sent[-1][2]['version'] == 1
+    dlg.locator('[data-cr-cmp-comp-stale]').wait_for(timeout=10000)
+    assert page.locator('[data-cr-cmp-comp-save]').is_disabled()
+
+    page.locator('[data-cr-cmp-comp-reload]').click()
+    dlg.locator('[data-cr-cmp-comp-now="2"]').wait_for(timeout=10000)
+    assert dlg.locator('[data-cr-cmp-field="justification"]').input_value() == 'Theirs'
+    assert dlg.locator('[data-cr-cmp-comp-error]').count() == 0
+    dlg.locator('[data-cr-cmp-history="2"]').wait_for(timeout=10000)
+    # the withdrawal is made on the newer version as well
+    page.locator('[data-cr-cmp-comp-withdraw]').click()
+    page.locator('[data-cr-cmp-comp-withdraw-confirm]').click()
+    page.locator('[data-cr-cmp-comp-dialog]').wait_for(state='detached', timeout=10000)
+    assert app.server.sent[-1] == ('DELETE', 'core_dumps', {'reason': '', 'version': 2})
+    _wait_stat(page, 'compensated', '0')
+    assert app.errors == [] or all('409' in e for e in app.errors)
+
+
+LIST = ('GET', '/api/clusters/c1/compliance/compensations')
+
+
+def _list_read_after(app, page, n):
+    """Waits until the page read the list more than n times, and a moment for the answer."""
+    for _ in range(100):
+        if app.server.calls.count(LIST) > n:
+            break
+        page.wait_for_timeout(100)
+    assert app.server.calls.count(LIST) > n
+    page.wait_for_timeout(500)
+
+
+def test_runtime_a_stored_change_counts_at_once_while_the_list_read_lags(open_app):
+    """On a standby the list is its own copy, which the sync updates a moment after the
+    active stored the write: the page keeps the version the write answered with."""
+    app = open_app(comps=[CORE])
+    page = app.page
+    _compliance(page)
+    _wait_stat(page, 'compensated', '1')
+    app.server.stale_list = {'core_dumps': dict(CORE)}
+    _open_dialog(page, 'core_dumps')
+    n = app.server.calls.count(LIST)
+    page.locator('[data-cr-cmp-comp-withdraw]').click()
+    page.locator('[data-cr-cmp-comp-withdraw-confirm]').click()
+    page.locator('[data-cr-cmp-comp-dialog]').wait_for(state='detached', timeout=10000)
+    # the read after the write still has the mark that holds
+    _list_read_after(app, page, n)
+    assert _stat(page, 'compensated')['value'] == '0'
+    assert _states(page)['core_dumps'] == 'failed' and _stat(page, 'failed')['value'] == '2'
+    # and so does the next one: the withdrawn mark does not come back
+    n = app.server.calls.count(LIST)
+    page.locator('[data-cr-cmp-refresh]').click()
+    _list_read_after(app, page, n)
+    assert _stat(page, 'compensated')['value'] == '0' and _states(page)['core_dumps'] == 'failed'
+    # caught up, the list is what holds
+    app.server.stale_list = None
+    n = app.server.calls.count(LIST)
+    page.locator('[data-cr-cmp-refresh]').click()
+    _list_read_after(app, page, n)
+    assert _stat(page, 'compensated')['value'] == '0'
+    assert app.errors == []
+
+
+def test_runtime_a_dialog_belongs_to_the_cluster_it_was_opened_on(open_app):
+    app = open_app(comps=[CORE])
+    page = app.page
+    _compliance(page)
+    _wait_stat(page, 'compensated', '1')
+    dlg = _open_dialog(page, 'core_dumps')
+    dlg.locator('[data-cr-cmp-field="justification"]').fill('Meant for Testi')
+    # another cluster picked while it is open (the tree sits behind the dialog)
+    page.evaluate('''() => Array.from(document.querySelectorAll('.corp-tree-item'))
+        .find(el => el.innerText.includes('Prod')).click()''')
+    page.locator('[data-cr-cmp-comp-dialog]').wait_for(state='detached', timeout=10000)
+    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.locator('[data-cr-compliance]').wait_for(timeout=20000)
+    _wait_stat(page, 'compensated', '1')
+    assert page.locator('[data-cr-cmp-comp-dialog]').count() == 0
+    assert app.server.sent == []
+
+
 _FAKE_PDF = '''() => {
     window.__pdf = [];
     const doc = new Proxy({}, { get(_, prop) {
@@ -387,6 +517,41 @@ def test_runtime_a_report_without_the_marks_says_none_was_applied(open_app):
     assert 'could not be read: none was applied in this report' in flat
     summary = dict(next(b for t, h, b in _pdf_tables(page) if t == 'Executive Summary'))
     assert summary['Failed'] == '2 (25%)' and summary['Compensated'].startswith('0 (0%)')
+
+
+def test_runtime_a_report_with_expired_marks_only_holds_none_and_lists_them(open_app):
+    app = open_app(comps=[SSH])
+    page = app.page
+    _compliance(page)
+    _wait_stat(page, 'compensated', '0')
+    page.evaluate(_FAKE_PDF)
+    page.locator('[data-cr-fw="bsi"] [data-cr-fw-report]').click()
+    page.wait_for_function('() => (window.__pdf || []).some(x => x.saved)', timeout=20000)
+    by_title = {t: b for t, h, b in _pdf_tables(page)}
+    assert by_title['Compensating controls (0)'][0][0] == ('No compensating control currently holds for the controls '
+                                                           'of this framework on this cluster')
+    assert by_title['Expired compensating controls, counted as failed again (1)'][0][1] == 'ssh_perms'
+
+
+def _modern_compliance(page):
+    page.get_by_text('Testi').first.click()
+    page.locator('button', has_text=re.compile(r'^\s*Compliance\s*$')).first.click()
+    page.get_by_text('Compliance Dashboard').first.wait_for(timeout=20000)
+
+
+def test_runtime_modern_says_when_the_marks_could_not_be_read(open_app):
+    app = open_app(layout='modern', comps=[CORE], comp_status=503)
+    page = app.page
+    _modern_compliance(page)
+    notice = page.locator('[data-cmp-comp-unread="503"]')
+    notice.wait_for(timeout=20000)
+    assert 'could not be read' in notice.inner_text() and 'every failed control shows as failed' in notice.inner_text()
+    assert page.locator('[data-cmp-compensated]').count() == 0
+    app.server.comp_status = 200
+    page.locator('[data-cmp-comp-retry]').click()
+    page.locator('[data-cmp-compensated]').first.wait_for(timeout=20000)
+    assert page.locator('[data-cmp-comp-unread]').count() == 0
+    assert app.errors == [] or all('503' in e for e in app.errors)
 
 
 def test_runtime_modern_cards_show_the_compensated_count(open_app):
