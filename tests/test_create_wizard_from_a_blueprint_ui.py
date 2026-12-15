@@ -212,3 +212,20 @@ def test_runtime_a_refusal_of_the_server_opens_the_step_of_its_field(wiz):
     hint = page.locator(f'{DIALOG} [data-cr-nc-field="bpov-memory"] [data-cr-nc-hint="error"]')
     hint.wait_for(timeout=4000)
     assert 'whole number' in hint.inner_text()
+
+
+def test_runtime_a_blueprint_of_the_picker_is_a_button_in_a_list(wiz):
+    app = wiz()
+    page = open_cr(app)
+    page.locator(f'{DIALOG} [data-cr-cw-blueprints]').click()
+    _need(page, '[data-cr-cw-bp-pick="b1"]', 'the picker lists the blueprints')
+    got = page.evaluate("""() => { const b = document.querySelector('[data-cr-cw-bp-pick="b1"]');
+        return [b.tagName, b.getAttribute('role'), b.parentElement.getAttribute('role'),
+                b.parentElement.parentElement.getAttribute('role')]; }""")
+    # a screen reader hears a button, inside an item of the list
+    assert got == ['BUTTON', None, 'listitem', 'list'], got
+    assert page.get_by_role('button', name=re.compile('web-small')).count() == 1
+    # the row still fills its cell
+    w = page.evaluate("""() => { const b = document.querySelector('[data-cr-cw-bp-pick="b1"]');
+        return [b.getBoundingClientRect().width, b.parentElement.getBoundingClientRect().width]; }""")
+    assert abs(w[0] - w[1]) < 1, w

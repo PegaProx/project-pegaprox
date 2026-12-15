@@ -638,6 +638,18 @@ def find_template(mgr, cluster_id, template_id, node, storage=None):
     return None
 
 
+def _listed_disk_gb(guests, vmid):
+    """The disk of guest `vmid` in GiB as a guest list has it (maxdisk), None where it does not say"""
+    for g in guests:
+        if str(g.get('vmid')) == str(vmid):
+            try:
+                size = int(g.get('maxdisk') or 0)
+            except (TypeError, ValueError):
+                return None
+            return size / 1073741824 if size > 0 else None
+    return None
+
+
 def _pve_cluster(cluster_id):
     """(manager, error answer) for a managed PVE cluster the caller may see."""
     ok, err = check_cluster_access(cluster_id)
@@ -1006,8 +1018,15 @@ def _update(dep_id, **fields):
         logging.warning(f"[blueprints] deployment update failed: {e}")
 
 
-def vm_config(bp_row, ipconfig0='', cipassword=''):
-    """The config the clone gets from the blueprint, in PVE's parameter names."""
+# the settings a clone keeps of its template where the blueprint gives none, by the PVE key
+_EMPTY_KEEPS = {'cpu': 'cpu', 'ciuser': 'ciuser', 'sshkeys': 'sshkeys', 'nameserver': 'nameserver',
+                'searchdomain': 'searchdomain', 'tags': 'tags'}
+
+
+def vm_config(bp_row, ipconfig0='', cipassword='', changed=()):
+    """The config the clone gets from the blueprint, in PVE's parameter names. changed: the
+    settings a deploy changed, where an upgrade switched on is written out (PVE's default
+    would leave the template's 0)."""
     nics = json.loads(bp_row['nics'] or '[]')
     windows = _os(bp_row) == 'windows'
     cfg = {'cores': int(bp_row['cores']), 'memory': int(bp_row['memory'])}
@@ -1040,9 +1059,23 @@ def vm_config(bp_row, ipconfig0='', cipassword=''):
     if not bp_row['ciupgrade'] and not windows:
         # PVE upgrades the packages on first boot unless told not to
         cfg['ciupgrade'] = 0
+    elif 'ciupgrade' in changed and not windows:
+        cfg['ciupgrade'] = 1
     if bp_row['tags']:
         cfg['tags'] = bp_row['tags']
     return cfg
+
+
+def cleared(bp_row, changed, raw):
+    """The keys of the clone a deploy that emptied a setting of the blueprint removes, so the
+    VM does not keep the template's instead: the CPU type, the Cloud-Init user, the keys, the
+    DNS settings and the tags it cleared, and every address of the template's NICs (ipconfigN
+    of `raw`, else ipconfig0) when it switched the IP mode to none. MK Dec 2026 (#1220)"""
+    out = [pve for key, pve in _EMPTY_KEEPS.items() if key in changed and not bp_row[key]]
+    if 'ip_mode' in changed and bp_row['ip_mode'] == 'none':
+        out += sorted((k for k in (raw or {}) if re.fullmatch(r'ipconfig\d+', k)),
+                      key=lambda k: int(k[8:])) if raw else ['ipconfig0']
+    return out
 
 
 def surplus_nics(bp_row, raw):
@@ -1141,12 +1174,29 @@ def _access_of(body):
         raise _Bad(f"no such permission: {', '.join(unknown)}", 'access')
     if not inherit and not perms:
         raise _Bad('pick what the accounts may do with the VM', 'access')
-    # an account that is not there, or a user table that does not answer, grants nobody
-    known = load_users()
-    gone = [u for u in users if u not in known]
-    if gone:
-        raise _Bad(f"no such account: {', '.join(gone)}", 'access')
     return {'users': users, 'permissions': list(dict.fromkeys(perms)), 'inherit_role': inherit}
+
+
+def _access_perms(access):
+    """What the VM ACL row hands out: inherit_role grants the fixed set, not the list"""
+    from pegaprox.utils.rbac import ACL_INHERITED_VM_PERMISSIONS
+    return list(ACL_INHERITED_VM_PERMISSIONS) if access['inherit_role'] else access['permissions']
+
+
+def _accounts_in_reach(caller, names):
+    """(the accounts, by name, or None and the 400): who a deploy hands the VM to, read once.
+    MK Dec 2026 - asked only of an account that may grant at all, and one that is not there
+    answers as one of another tenant does for a caller below a global admin: a deploy is no
+    way to learn which names other tenants have. A user table that does not answer grants
+    nobody (#1220)"""
+    from pegaprox.utils.rbac import DEFAULT_TENANT_ID
+    known = load_users()
+    home = None if _is_admin(caller) else (caller.get('tenant_id') or DEFAULT_TENANT_ID)
+    gone = [u for u in names if not isinstance(known.get(u), dict)
+            or (home is not None and (known[u].get('tenant_id') or DEFAULT_TENANT_ID) != home)]
+    if gone:
+        return None, (jsonify({'error': f"no such account: {', '.join(gone)}", 'field': 'access'}), 400)
+    return {u: known[u] for u in names}, None
 
 
 def _holds(caller, perm):
@@ -1170,10 +1220,44 @@ def _missing(caller, perm, ha_locked=False):
     return jsonify({'error': error, 'code': 'MISSING_PERMISSION', 'required': perm}), 403
 
 
-def grant_access(cluster_id, vmid, access, user, cluster_name=''):
-    """Writes the VM ACL row of a deploy for the VM it made. The deploy route weighed it
-    against what the account may grant before the job started."""
+def grant_basis(accounts, session):
+    """What the job asks again before it writes the VM ACL row: the identity of each account
+    (when it was made: one deleted and made again under its name is another) and how the
+    caller signed in (an API token acts under its own role)"""
+    return {'accounts': {u: (a.get('created_at') or '') for u, a in accounts.items()},
+            'session': {'api_token': bool(session.get('api_token')), 'role': session.get('role')}}
+
+
+def grant_refused(cluster_id, access, user, basis):
+    """Why the deploying account may no longer write the VM ACL row it asked for, or None.
+    MK Dec 2026 - the route weighed it, and a template build and the clone can take long
+    enough for a right to be taken away or an account to be replaced: the row is a grant,
+    so it is weighed again, as the VM ACL route would, right before it is written (#1220)"""
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.api.users import grant_refusal
+    if not isinstance(basis, dict):
+        return 'nothing to weigh the grant against'
+    known = load_users()
+    if not isinstance(known.get(user), dict):
+        return f'{user} is no account any more'
+    caller = build_authz_user(user, basis.get('session') or {})
+    if not _holds(caller, 'admin.users'):
+        return f'{user} no longer holds admin.users'
+    stamps = basis.get('accounts') or {}
+    for u in access['users']:
+        a = known.get(u)
+        if not isinstance(a, dict) or u not in stamps or (a.get('created_at') or '') != stamps[u]:
+            return f'the account {u} is not the one the deploy named'
+    return grant_refusal(caller, cluster_id, subjects=access['users'], permissions=_access_perms(access))
+
+
+def grant_access(cluster_id, vmid, access, user, cluster_name='', basis=None):
+    """Writes the VM ACL row of a deploy for the VM it made, once grant_refused has nothing
+    against it. Raises RuntimeError, and writes nothing, when it has."""
     from pegaprox.utils.rbac import invalidate_vm_acls_cache
+    why = grant_refused(cluster_id, access, user, basis)
+    if why:
+        raise RuntimeError(f"handing the VM to {', '.join(access['users'])} refused: {why}")
     get_db().save_vm_acl(cluster_id, str(int(vmid)), {'users': access['users'], 'permissions': access['permissions'],
                                                       'inherit_role': access['inherit_role']})
     invalidate_vm_acls_cache()
@@ -1182,13 +1266,32 @@ def grant_access(cluster_id, vmid, access, user, cluster_name=''):
               f"({what})", cluster=cluster_name or cluster_id, cluster_id=cluster_id)
 
 
+def add_to_pool(mgr, pool, vmid):
+    """Puts a VM into a resource pool: {success, error?}. A nested pool id (a/b) goes as a
+    parameter of PUT /pools, which PVE has since it nests pools; a flat one on the path, which
+    every version takes (get_pool_members reads them the same way)."""
+    base = f"https://{mgr.host}:{mgr.api_port}/api2/json/pools"
+    try:
+        if '/' in pool:
+            r = mgr._api_put(base, data={'poolid': pool, 'vms': str(int(vmid))})
+        else:
+            r = mgr._api_put(f"{base}/{quote(pool, safe='')}", data={'vms': str(int(vmid))})
+        if r.status_code == 200:
+            return {'success': True}
+        return {'success': False, 'error': f"PVE {r.status_code}: {(r.text or '')[:200]}"}
+    except Exception as e:
+        return {'success': False, 'error': str(e)}
+
+
 def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, build,
                ipconfig0, cipassword, start, user, extra=None):
-    """The deploy job: the template (built first where needed), the full clone (into the
-    pool asked for), the blueprint's settings, the disk size, the accounts the VM is handed
-    to, HA, the start. extra: {ha, pool, access, cluster_name}, what the route checked."""
+    """The deploy job: the template (built first where needed), the full clone, the
+    blueprint's settings, the disk size, the pool and the accounts the VM is handed to, HA,
+    the start. extra: {ha, pool, access, cluster_name, changed, grant}, what the route
+    checked (grant: what the account's grant is weighed against again, see grant_refused)."""
     extra = extra or {}
     ha, pool, access = extra.get('ha'), extra.get('pool') or '', extra.get('access')
+    changed = extra.get('changed') or ()
     mgr = cluster_managers.get(cluster_id)
     if mgr is None:
         _update(dep_id, status='failed', error='cluster not found', finished_at=_now_iso())
@@ -1199,7 +1302,8 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
             _update(dep_id, step='template', build_dep_id=build['dep_id'], template_vmid=build['vmid'],
                     log=f"no template of this image on {node} yet: building one as VMID {build['vmid']}")
             templates_lib._run_deploy(build['dep_id'], cluster_id, node, bp_row['template_id'], storage,
-                                      build['vmid'], build['name'])
+                                      build['vmid'], build['name'],
+                                      **({'tpl': build['image']} if build.get('image') else {}))
             done = get_db().conn.execute('SELECT status, error FROM cloud_init_deployments WHERE id = ?',
                                          (build['dep_id'],)).fetchone()
             if not done or done['status'] != 'completed':
@@ -1214,13 +1318,9 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
         res = mgr.clone_vm(node=template['node'], vmid=template['vmid'], vm_type='qemu', newid=vmid,
                            name=name, full=True,
                            target_node=node if template['node'] != node else None,
-                           target_storage=storage, description=f"From blueprint {bp_row['name']}",
-                           **({'pool': pool} if pool else {}))
+                           target_storage=storage, description=f"From blueprint {bp_row['name']}")
         if not res.get('success'):
             raise RuntimeError(f"clone refused: {str(res.get('error'))[:300]}")
-        if pool:
-            from pegaprox.utils.rbac import invalidate_pool_cache
-            invalidate_pool_cache(cluster_id)
         upid = res.get('data')
         if upid:
             from pegaprox.api.helpers import register_task_user
@@ -1232,21 +1332,25 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
         _update(dep_id, step='configure')
         want = int(bp_row['disk_gb'] or 0)
         raw = {}
-        if want or json.loads(bp_row['nics'] or '[]'):
+        if want or json.loads(bp_row['nics'] or '[]') or 'ip_mode' in changed:
             got = mgr.get_vm_config(node, vmid, 'qemu') or {}
             # get_vm_config parses the config and keeps PVE's own keys under 'raw'
             raw = ((got.get('config') or {}).get('raw') or {}) if got.get('success') else {}
         url = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/qemu/{vmid}/config"
-        cfg = vm_config(bp_row, ipconfig0, cipassword)
+        cfg = vm_config(bp_row, ipconfig0, cipassword, changed)
         surplus = surplus_nics(bp_row, raw)
-        if surplus:
-            cfg['delete'] = ','.join(surplus)
+        # MK Dec 2026 - a setting this deploy emptied is gone from the VM as well, not the
+        # template's left in its place (#1220)
+        gone = [k for k in cleared(bp_row, changed, raw) if k not in surplus and k not in cfg]
+        if surplus or gone:
+            cfg['delete'] = ','.join(surplus + gone)
         r = mgr._api_post(url, data=cfg)
         if r.status_code != 200:
             raise RuntimeError(f"applying the blueprint refused: {r.text[:300]}")
         _update(dep_id, progress=85, log='CPU, memory, network and Cloud-Init set: '
                 + ', '.join(k for k in cfg if k not in ('cipassword', 'delete'))
-                + (f"; the template's {', '.join(surplus)} removed" if surplus else ''))
+                + (f"; the template's {', '.join(surplus)} removed" if surplus else '')
+                + (f"; {', '.join(gone)} removed as this deploy emptied them" if gone else ''))
 
         if want:
             _update(dep_id, step='resize')
@@ -1263,9 +1367,19 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
                 _update(dep_id, log='the disk size could not be read, the disk stays as cloned')
         _update(dep_id, progress=92)
 
-        if access:
+        # MK Dec 2026 - the pool and the accounts get the VM once it is configured: a pool's
+        # members could start it before, as the template left it (#1220)
+        if pool or access:
             _update(dep_id, step='access')
-            grant_access(cluster_id, vmid, access, user, extra.get('cluster_name') or '')
+        if pool:
+            pr = add_to_pool(mgr, pool, vmid)
+            from pegaprox.utils.rbac import invalidate_pool_cache
+            invalidate_pool_cache(cluster_id)
+            if not pr.get('success'):
+                raise RuntimeError(f"putting the VM into pool {pool} refused: {str(pr.get('error'))[:300]}")
+            _update(dep_id, log=f"VM {vmid} in pool {pool}")
+        if access:
+            grant_access(cluster_id, vmid, access, user, extra.get('cluster_name') or '', extra.get('grant'))
             _update(dep_id, log=f"VM {vmid} handed to {', '.join(access['users'])}")
         if ha:
             # started or stopped as PVE's own create puts a new guest into HA: with started the
@@ -1296,6 +1410,38 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
         _update(dep_id, status='failed', error=str(e)[:500], log=f"FAILED: {e}", finished_at=_now_iso())
 
 
+def _deploy_rights(caller, cluster_id, mgr, start, ha, pool, access):
+    """(grant basis, None) or (None, the answer): what the create route asks of a start, HA
+    and a pool, and the VM ACL route of a grant, which a deploy asks as well; then whether
+    the cluster has the HA group and the pool. The basis is what the job weighs the grant
+    against again (grant_basis), None without one."""
+    for wanted, perm in ((start, 'vm.start'), (ha, 'ha.config'), (pool, 'pool.assign'), (access, 'admin.users')):
+        perr = wanted and _missing(caller, perm)
+        if perr:
+            return None, perr
+    basis = None
+    if access:
+        accounts, aerr = _accounts_in_reach(caller, access['users'])
+        if aerr:
+            return None, aerr
+        from pegaprox.api.users import _authz_object_write
+        aerr = _authz_object_write(cluster_id, subjects=access['users'], permissions=_access_perms(access))
+        if aerr:
+            return None, aerr
+        basis = grant_basis(accounts, request.session)
+    from pegaprox.core.manager import CreateRefused
+    try:
+        if ha and ha['group']:
+            from pegaprox.core.manager import _ha_group_check
+            _ha_group_check(mgr, ha['group'])
+        if pool:
+            from pegaprox.core.manager import create_pool_refused
+            create_pool_refused(mgr, {'pool': pool})
+    except CreateRefused as e:
+        return None, (jsonify({'error': str(e), 'field': e.field}), 400)
+    return basis, None
+
+
 @bp.route('/api/blueprints/<bp_id>/deploy', methods=['POST'])
 @require_auth(perms=['vm.create'])
 def deploy_blueprint(bp_id):
@@ -1313,9 +1459,12 @@ def deploy_blueprint(bp_id):
     has: cores, memory, cpu, disk_gb, nics, ciuser, sshkeys, ip_mode, nameserver,
     searchdomain, ciupgrade, tags, ha_enabled, ha_max_restart, ha_max_relocate, ha_group. A
     key left out keeps the blueprint's value; one the blueprint locks is a 400 when it
-    differs. pool? puts the VM into that resource pool (pool.assign), access? {users,
-    permissions, inherit_role} writes its VM ACL row (admin.users, and never more than the
-    caller may grant). start true needs vm.start and HA ha.config, as for a create (403 code
+    differs; one the deploy empties is removed from the VM, not left as the template has it.
+    pool? puts the VM into that resource pool (pool.assign), access? {users, permissions,
+    inherit_role} writes its VM ACL row (admin.users, and never more than the caller may
+    grant; an account that is not there and one of another tenant are the same 400). Both
+    once the VM is configured, and the job weighs the grant again right before it writes
+    it. start true needs vm.start and HA ha.config, as for a create (403 code
     MISSING_PERMISSION with required); start left out takes the blueprint's, and an account
     without vm.start gets the VM stopped with a warning. A blueprint that locks HA on is a 403
     naming ha.config to an account without it.
@@ -1398,29 +1547,9 @@ def deploy_blueprint(bp_id):
         cerr = require_unconfined(cluster_id)
         if cerr:
             return cerr
-    # and what the create route asks of a start, HA and a pool, and the VM ACL route of a grant
-    for wanted, perm in ((start, 'vm.start'), (ha, 'ha.config'), (pool, 'pool.assign'), (access, 'admin.users')):
-        perr = wanted and _missing(caller, perm)
-        if perr:
-            return perr
-    if access:
-        from pegaprox.api.users import _authz_object_write
-        from pegaprox.utils.rbac import ACL_INHERITED_VM_PERMISSIONS
-        # weighed by what the row hands out: inherit_role grants the fixed set, not the list
-        aerr = _authz_object_write(cluster_id, subjects=access['users'], permissions=list(
-            ACL_INHERITED_VM_PERMISSIONS) if access['inherit_role'] else access['permissions'])
-        if aerr:
-            return aerr
-    from pegaprox.core.manager import CreateRefused
-    try:
-        if ha and ha['group']:
-            from pegaprox.core.manager import _ha_group_check
-            _ha_group_check(mgr, ha['group'])
-        if pool:
-            from pegaprox.core.manager import create_pool_refused
-            create_pool_refused(mgr, {'pool': pool})
-    except CreateRefused as e:
-        return jsonify({'error': str(e), 'field': e.field}), 400
+    basis, perr = _deploy_rights(caller, cluster_id, mgr, start, ha, pool, access)
+    if perr:
+        return perr
     vmid = body.get('vmid')
     if vmid in (None, ''):
         try:
@@ -1438,7 +1567,8 @@ def deploy_blueprint(bp_id):
     verr = _check_vmid(caller, vmid)
     if verr:
         return verr
-    if any(str(g.get('vmid')) == str(vmid) for g in (mgr.get_vm_resources() or [])):
+    guests = mgr.get_vm_resources() or []
+    if any(str(g.get('vmid')) == str(vmid) for g in guests):
         return jsonify({'error': f'VMID {vmid} is taken on this cluster', 'field': 'vmid'}), 409
 
     build, facts = None, None
@@ -1462,8 +1592,10 @@ def deploy_blueprint(bp_id):
         verr = _check_vmid(caller, tvmid)
         if verr:
             return verr
+        # the image as read here goes to the build: the quota below counts its cores, memory and
+        # disk, and an edit of it in place before the job starts must not change what is built
         build = {'dep_id': uuid.uuid4().hex[:12], 'vmid': tvmid,
-                 'name': f"tpl-{tpl['distro']}-{tpl['version']}".replace('.', '')}
+                 'name': f"tpl-{tpl['distro']}-{tpl['version']}".replace('.', ''), 'image': dict(tpl)}
         if not _SAFE.match(build['name']):
             build['name'] = f"tpl-{tvmid}"
 
@@ -1495,7 +1627,10 @@ def deploy_blueprint(bp_id):
     from pegaprox.api.helpers import tenant_quota_gate
     cluster_name = getattr(getattr(mgr, 'config', None), 'name', '') or cluster_id
     if library:
-        disk = max(float(row['disk_gb'] or 0), float(tpl.get('disk_gb', 10) or 10))
+        # MK Dec 2026 - a template there already: the disk it has (the guest list read above),
+        # which an edit of the image in place does not change (#1220)
+        have = _listed_disk_gb(guests, template['vmid']) if template else None
+        disk = max(float(row['disk_gb'] or 0), have if have else float(tpl.get('disk_gb', 10) or 10))
     else:
         # every disk of the template is copied, the boot disk grown to the blueprint's size
         disk = facts['_disk_gb'] - facts['_boot_gb'] + max(float(row['disk_gb'] or 0), facts['_boot_gb'])
@@ -1559,7 +1694,8 @@ def deploy_blueprint(bp_id):
         target=ha_core.as_job(run_deploy, f'blueprint deploy {dep_id}'),
         args=(dep_id, cluster_id, row, node, storage, vmid, name, template, build,
               ipconfig0, cipassword, start, user,
-              {'ha': ha, 'pool': pool, 'access': access, 'cluster_name': cluster_name}),
+              {'ha': ha, 'pool': pool, 'access': access, 'cluster_name': cluster_name, 'changed': changed,
+               'grant': basis}),
         daemon=True, name=f"bp-deploy-{dep_id}",
     ).start()
 

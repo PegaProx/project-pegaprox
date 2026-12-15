@@ -2600,11 +2600,14 @@ class PegaProxDB:
             if 'os' not in cols:
                 cursor.execute("ALTER TABLE vm_blueprints ADD COLUMN os TEXT DEFAULT 'linux'")
             # MK Dec 2026 - HA for the VMs of a blueprint, and what a deploy may not change of it
-            for col, kind in (('ha_enabled', 'INTEGER DEFAULT 0'), ('ha_max_restart', 'INTEGER DEFAULT 1'),
-                              ('ha_max_relocate', 'INTEGER DEFAULT 1'), ('ha_group', "TEXT DEFAULT ''"),
-                              ('locked', "TEXT DEFAULT '[]'")):
+            for col, alter in (
+                    ('ha_enabled', "ALTER TABLE vm_blueprints ADD COLUMN ha_enabled INTEGER DEFAULT 0"),
+                    ('ha_max_restart', "ALTER TABLE vm_blueprints ADD COLUMN ha_max_restart INTEGER DEFAULT 1"),
+                    ('ha_max_relocate', "ALTER TABLE vm_blueprints ADD COLUMN ha_max_relocate INTEGER DEFAULT 1"),
+                    ('ha_group', "ALTER TABLE vm_blueprints ADD COLUMN ha_group TEXT DEFAULT ''"),
+                    ('locked', "ALTER TABLE vm_blueprints ADD COLUMN locked TEXT DEFAULT '[]'")):
                 if col not in cols:
-                    cursor.execute(f"ALTER TABLE vm_blueprints ADD COLUMN {col} {kind}")
+                    cursor.execute(alter)
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS blueprint_templates (
                     blueprint_id TEXT NOT NULL,

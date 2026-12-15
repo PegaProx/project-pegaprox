@@ -6,8 +6,10 @@ only be changed on the VM afterwards, HA was a second step, and so were the perm
 new VM. Now a deploy may send any of the blueprint's settings for its one VM; a setting the
 blueprint locks may come as the blueprint has it, never changed. A blueprint keeps HA on/off,
 max restart, max relocate and an HA group, which the job applies once the VM is configured.
-A deploy can name a resource pool (the clone goes into it, and the pool's grants, groups among
-them, reach the VM) and a VM ACL row for accounts, written when the VM is there.
+A deploy can name a resource pool (the pool's grants, groups among them, reach the VM) and a VM
+ACL row for accounts; both are written once the VM is configured, and the grant is weighed again
+right before it is written. A setting a deploy empties is removed from the VM rather than left as
+the template has it.
 
 What the create route asks of a start (vm.start), HA (ha.config) and a pool (pool.assign), and
 the VM ACL route of a grant (admin.users, never more than the caller holds, accounts of its own
@@ -288,18 +290,18 @@ def test_an_ha_group_the_cluster_does_not_have_is_refused(api, admin, lab, no_th
     assert _deploy(admin, bid, vmid=152, ha_group='').status_code == 202
 
 
-def _job(api, db, start=True, extra=None, mgr=None, ha_answer=None):
+def _job(api, db, start=True, extra=None, mgr=None, ha_answer=None, user='root', row=None):
     m = api.set_manager('c1', mgr or _job_mgr())
     m.add_vm_to_proxmox_ha.return_value = ha_answer or {'success': True}
     db.conn.execute("INSERT INTO blueprint_deployments (id, blueprint_id, cluster_id, node, status) "
                     "VALUES ('d1', 'b1', 'c1', 'pve1', 'queued')")
     db.conn.commit()
-    row = {'name': 'web', 'cores': 2, 'memory': 2048, 'cpu': '', 'nics': '[]', 'ip_mode': 'dhcp', 'ciuser': '',
-           'sshkeys': '', 'nameserver': '', 'searchdomain': '', 'ciupgrade': 1, 'tags': '', 'disk_gb': 0,
-           'template_id': 'debian-12', 'start': 1}
+    row = dict({'name': 'web', 'cores': 2, 'memory': 2048, 'cpu': '', 'nics': '[]', 'ip_mode': 'dhcp', 'ciuser': '',
+                'sshkeys': '', 'nameserver': '', 'searchdomain': '', 'ciupgrade': 1, 'tags': '', 'disk_gb': 0,
+                'template_id': 'debian-12', 'start': 1}, **(row or {}))
     bpmod.run_deploy('d1', 'c1', row, 'pve1', 'local-lvm', 150, 'web-01',
                      {'vmid': 9002, 'node': 'pve1', 'storage': 'local-lvm', 'shared': False}, None,
-                     '', '', start, 'root', extra)
+                     '', '', start, user, extra)
     return m, dict(db.conn.execute("SELECT * FROM blueprint_deployments WHERE id = 'd1'").fetchone())
 
 
@@ -332,14 +334,60 @@ def test_without_ha_the_job_starts_the_vm_itself(api, db):
 
 # --- pool and access --------------------------------------------------------------------
 
-def test_the_clone_goes_into_the_pool_asked_for(api, db):
-    m, row = _job(api, db, extra={'pool': 'team'})
-    assert m.clone_vm.call_args.kwargs['pool'] == 'team' and row['status'] == 'completed'
+def _pool_puts(m):
+    return [c for c in m._api_put.call_args_list if '/api2/json/pools' in str(c.args[0])]
 
 
-def test_a_clone_without_a_pool_names_none(api, db):
-    m, row = _job(api, db)
+def test_the_vm_goes_into_the_pool_once_it_is_configured(api, db):
+    m = _job_mgr()
+    m._api_put.return_value = _Resp()
+    m, row = _job(api, db, extra={'pool': 'team'}, mgr=m)
+    assert row['status'] == 'completed', row['log']
+    # not with the clone: a member of the pool could start the VM as the template left it
     assert 'pool' not in m.clone_vm.call_args.kwargs
+    puts = _pool_puts(m)
+    assert len(puts) == 1 and puts[0].args[0].endswith('/pools/team') and puts[0].kwargs['data'] == {'vms': '150'}
+    names = [c[0] for c in m.mock_calls]
+    assert names.index('_api_post') < names.index('_api_put'), names
+    assert 'in pool team' in row['log']
+
+
+def test_a_nested_pool_is_named_as_a_parameter(api, db):
+    m = _job_mgr()
+    m._api_put.return_value = _Resp()
+    m, row = _job(api, db, extra={'pool': 'dept/web'}, mgr=m)
+    puts = _pool_puts(m)
+    assert puts[0].args[0].endswith('/api2/json/pools') and puts[0].kwargs['data'] == {'poolid': 'dept/web', 'vms': '150'}
+
+
+def test_a_vm_whose_configuration_fails_goes_into_no_pool(api, db):
+    m = _job_mgr()
+    m._api_post.return_value = _Resp(400, text='bad net0')
+    m, row = _job(api, db, extra={'pool': 'team'}, mgr=m)
+    assert row['status'] == 'failed' and _pool_puts(m) == []
+
+
+def test_a_pool_pve_refuses_fails_the_deploy_at_its_step(api, db):
+    m = _job_mgr()
+    m._api_put.return_value = _Resp(403, text='Permission check failed')
+    m, row = _job(api, db, extra={'pool': 'team'}, mgr=m)
+    assert row['status'] == 'failed' and row['step'] == 'access' and 'pool team' in row['error']
+    assert not m.vm_action.called
+
+
+def test_the_pool_membership_cache_is_dropped_after_the_vm_is_in_the_pool(api, db, monkeypatch):
+    import pegaprox.utils.rbac as rbac
+    seen = []
+    m = _job_mgr()
+    m._api_put.side_effect = lambda *a, **kw: seen.append('put') or _Resp()
+    monkeypatch.setattr(rbac, 'invalidate_pool_cache', lambda cid=None: seen.append(('drop', cid)))
+    _job(api, db, extra={'pool': 'team'}, mgr=m)
+    assert seen == ['put', ('drop', 'c1')]
+
+
+def test_a_vm_without_a_pool_goes_into_none(api, db):
+    m, row = _job(api, db)
+    assert 'pool' not in m.clone_vm.call_args.kwargs and _pool_puts(m) == []
 
 
 def test_a_pool_needs_pool_assign_and_a_pool_of_the_cluster(api, seed, lab, no_thread):
@@ -361,10 +409,17 @@ def _acl(db, vmid=150):
     return dict(r) if r else None
 
 
+def _basis(db, *names):
+    """The grant basis the route hands the job for `names`"""
+    users = {n: db.get_user(n) for n in names}
+    return bpmod.grant_basis(users, {})
+
+
 def test_the_job_hands_the_vm_to_the_accounts_once_it_is_there(api, seed, db):
+    seed.user('root', role='admin')
     seed.user('ann')
     access = {'users': ['ann'], 'permissions': ['vm.view', 'vm.console'], 'inherit_role': False}
-    m, row = _job(api, db, extra={'access': access, 'cluster_name': 'lab'})
+    m, row = _job(api, db, extra={'access': access, 'cluster_name': 'lab', 'grant': _basis(db, 'ann')})
     assert row['status'] == 'completed', row['log']
     acl = _acl(db)
     assert json.loads(acl['users']) == ['ann'] and json.loads(acl['permissions']) == ['vm.view', 'vm.console']
@@ -445,7 +500,76 @@ def test_a_tenant_admin_hands_nothing_to_another_tenants_account(api, seed, lab,
     seed.user('uma', tenant_id='t_b')
     tim = api.as_user(seed.user('tim', tenant_id='t_a', permissions=['vm.create', 'admin.users']))
     r = _deploy(tim, lab.bid, access={'users': ['uma'], 'permissions': ['vm.view']})
-    assert r.status_code == 403 and 'tenant' in r.get_json()['error'] and no_thread == []
+    other = r.get_json()
+    assert r.status_code == 400 and other['field'] == 'access' and no_thread == []
+    # and answers as for a name no tenant has: the deploy tells nobody which names another tenant uses
+    r = _deploy(tim, lab.bid, access={'users': ['nobody-here'], 'permissions': ['vm.view']})
+    assert (r.status_code, r.get_json()) == (400, dict(other, error=other['error'].replace('uma', 'nobody-here')))
+
+
+def test_an_account_that_may_grant_nothing_learns_nothing_of_the_names(api, seed, lab, no_thread):
+    seed.user('bob')
+    ann = api.as_user(seed.user('ann', permissions=['vm.create']))
+    for name in ('bob', 'nobody-here'):
+        r = _deploy(ann, lab.bid, access={'users': [name], 'permissions': ['vm.view']})
+        assert r.status_code == 403 and r.get_json()['required'] == 'admin.users', (name, r.get_json())
+    assert no_thread == []
+
+
+def test_the_route_hands_the_job_what_the_grant_is_weighed_against(api, seed, db, lab, tenants, no_thread):
+    seed.user('tess', tenant_id='t_a')
+    tim = api.as_user(seed.user('tim', tenant_id='t_a', permissions=['vm.create', 'admin.users']))
+    r = _deploy(tim, lab.bid, access={'users': ['tess'], 'permissions': ['vm.view']})
+    assert r.status_code == 202, r.get_json()
+    grant = no_thread[0][13]['grant']
+    assert grant['accounts'] == {'tess': db.get_user('tess')['created_at']} and grant['session']['api_token'] is False
+
+
+# --- the grant, weighed again when the job writes it -------------------------------------
+
+def _granting_job(api, seed, db, tenants=False):
+    seed.user('tess', tenant_id='t_a' if tenants else 'default')
+    seed.user('tim', tenant_id='t_a' if tenants else 'default', permissions=['vm.create', 'admin.users'])
+    access = {'users': ['tess'], 'permissions': ['vm.view'], 'inherit_role': False}
+    return access, _basis(db, 'tess')
+
+
+def test_a_grant_still_allowed_when_the_job_writes_it_is_written(api, seed, db, tenants):
+    access, basis = _granting_job(api, seed, db, tenants=True)
+    _, row = _job(api, db, extra={'access': access, 'grant': basis}, user='tim')
+    assert row['status'] == 'completed', row['log']
+    assert json.loads(_acl(db)['users']) == ['tess']
+
+
+def test_an_account_that_lost_admin_users_while_the_vm_was_built_grants_nothing(api, seed, db, tenants):
+    access, basis = _granting_job(api, seed, db, tenants=True)
+    seed.user('tim', tenant_id='t_a', permissions=['vm.create'])
+    m, row = _job(api, db, extra={'access': access, 'grant': basis}, user='tim')
+    assert row['status'] == 'failed' and row['step'] == 'access' and 'admin.users' in row['error']
+    assert _acl(db) is None and not m.vm_action.called
+
+
+def test_an_account_made_again_under_the_name_while_the_vm_was_built_gets_nothing(api, seed, db, tenants):
+    access, basis = _granting_job(api, seed, db, tenants=True)
+    db.conn.execute("DELETE FROM users WHERE username = 'tess'")
+    db.conn.commit()
+    seed.user('tess', tenant_id='t_a')
+    _, row = _job(api, db, extra={'access': access, 'grant': basis}, user='tim')
+    assert row['status'] == 'failed' and 'tess' in row['error'] and _acl(db) is None
+
+
+def test_an_account_moved_to_another_tenant_while_the_vm_was_built_gets_nothing(api, seed, db, tenants):
+    access, basis = _granting_job(api, seed, db, tenants=True)
+    seed.user('tess', tenant_id='t_b')
+    _, row = _job(api, db, extra={'access': access, 'grant': basis}, user='tim')
+    assert row['status'] == 'failed' and 'tenant' in row['error'] and _acl(db) is None
+
+
+def test_a_job_with_nothing_to_weigh_the_grant_against_grants_nothing(api, seed, db):
+    seed.user('root', role='admin')
+    seed.user('ann')
+    _, row = _job(api, db, extra={'access': {'users': ['ann'], 'permissions': ['vm.view'], 'inherit_role': False}})
+    assert row['status'] == 'failed' and _acl(db) is None
 
 
 def test_a_confined_caller_hands_out_nothing(api, seed, lab, no_thread):
@@ -464,3 +588,76 @@ def test_the_deploy_says_what_it_changed_in_the_audit_and_the_log(lab, seed, db,
     assert 'changed: memory' in entry and 'into pool team' in entry and 'for ann' in entry
     log = db.conn.execute('SELECT log FROM blueprint_deployments').fetchone()['log']
     assert 'changed for this VM: memory' in log
+
+
+# --- a setting the deploy empties ---------------------------------------------------------
+
+def _config_post(m):
+    return next(c.kwargs['data'] for c in m._api_post.call_args_list if str(c.args[0]).endswith('/config'))
+
+
+def test_a_setting_the_deploy_emptied_is_removed_from_the_vm(api, db):
+    # the template brings keys, tags and an address of its own; the deploy emptied the blueprint's
+    m = _job_mgr()
+    m.get_vm_config.return_value = {'success': True, 'config': {'raw': {
+        'scsi0': 'local-lvm:vm-150-disk-0,size=3584M', 'sshkeys': 'ssh-ed25519%20AAAA', 'tags': 'tpl',
+        'ipconfig0': 'ip=dhcp', 'ipconfig1': 'ip=10.0.0.9/24', 'net0': 'virtio,bridge=vmbr0', 'net1': 'virtio,bridge=vmbr1'}}}
+    m, row = _job(api, db, mgr=m, row={'ip_mode': 'none', 'ciupgrade': 1},
+                  extra={'changed': ['sshkeys', 'tags', 'nameserver', 'ip_mode', 'ciupgrade']})
+    assert row['status'] == 'completed', row['log']
+    cfg = _config_post(m)
+    assert cfg['delete'].split(',') == ['sshkeys', 'nameserver', 'tags', 'ipconfig0', 'ipconfig1']
+    # an upgrade switched on is written out: left out, the template's 0 would stay
+    assert cfg['ciupgrade'] == 1 and 'removed as this deploy emptied them' in row['log']
+
+
+def test_a_setting_the_blueprint_leaves_empty_keeps_the_templates(api, db):
+    m, row = _job(api, db, row={'ip_mode': 'none'}, extra={'changed': ['memory']})
+    cfg = _config_post(m)
+    assert 'delete' not in cfg and 'ciupgrade' not in cfg
+
+
+def test_the_deploy_hands_the_job_what_it_changed(lab, no_thread):
+    assert _deploy(lab.admin, lab.bid, tags=[], ciupgrade=True).status_code == 202
+    assert sorted(no_thread[0][13]['changed']) == ['ciupgrade', 'tags']
+
+
+# --- the quota of a template there already, and the image a build takes --------------------
+
+def test_the_quota_counts_the_disk_of_the_template_the_deploy_clones(api, admin, db, no_thread, monkeypatch):
+    # the library's image says 8 GB; a template built from an image before an edit can have more
+    m = api.set_manager('c1', _ha_cluster())
+    m.get_vm_resources.return_value = [dict(_template(9002, 'pve1'), maxdisk=80 * 1073741824)]
+    _built(db, 9002, 'pve1', 'local-lvm')
+    bid = _create(admin, disk_gb=0).get_json()['blueprint']['id']
+    seen = []
+    import pegaprox.api.helpers as helpers
+    monkeypatch.setattr(helpers, 'tenant_quota_gate', lambda caller, what, adds, **kw: seen.append(adds) or (None, None))
+    assert _deploy(admin, bid).status_code == 202
+    assert seen[0]['disk_gb'] == 80
+    # a list that does not say keeps the image's own size
+    m.get_vm_resources.return_value = [_template(9002, 'pve1')]
+    assert _deploy(admin, bid, vmid=151).status_code == 202
+    assert seen[1]['disk_gb'] == 8
+
+
+def test_a_build_takes_the_image_as_the_deploy_read_it(api, admin, db, no_thread, monkeypatch):
+    api.set_manager('c1', _ha_cluster())
+    bid = _create(admin).get_json()['blueprint']['id']
+    r = _deploy(admin, bid)
+    assert r.status_code == 202 and r.get_json()['build_needed'] is True, r.get_json()
+    build = no_thread[0][8]
+    assert build['image']['id'] == 'debian-12' and build['image']['cores'] >= 1
+    # and the job hands it on, rather than read the image again after an edit in between
+    import pegaprox.api.templates_lib as tpl
+    got = []
+
+    def built(dep_id, cluster_id, node, template_id, storage, vmid, name, tpl=None):
+        got.append(tpl)
+        db.conn.execute("UPDATE cloud_init_deployments SET status = 'completed' WHERE id = ?", (dep_id,))
+    monkeypatch.setattr(tpl, '_run_deploy', built)
+    m = api.set_manager('c1', _job_mgr())
+    snap = dict(build['image'], image_url='https://mirror.example.org/as-read.img')
+    bpmod.run_deploy('d9', 'c1', dict(no_thread[0][2]), 'pve1', 'local-lvm', 150, 'web-01', None,
+                     dict(build, image=snap), '', '', False, 'root', {})
+    assert got == [snap]

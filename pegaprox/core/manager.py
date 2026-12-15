@@ -16673,8 +16673,8 @@ echo "AGENT_INSTALLED_OK"
 
     def clone_vm(self, node: str, vmid: int, vm_type: str, newid: int, name: str = None,
                  full: bool = True, target_node: str = None, target_storage: str = None,
-                 description: str = None, snapname: str = None, pool: str = None) -> Dict[str, Any]:
-        """clone a vm; pool: the resource pool PVE puts the copy into (MK Dec 2026, a blueprint deploy)"""
+                 description: str = None, snapname: str = None) -> Dict[str, Any]:
+        """clone a vm"""
         # MK: full clone = independent copy, linked clone = shares base with original
         # linked clones only work for qemu
         if not self.is_connected:
@@ -16745,8 +16745,6 @@ echo "AGENT_INSTALLED_OK"
             # passes the snapshot name to clone from (also valid for a stopped source).
             if snapname:
                 data['snapname'] = snapname
-            if pool:
-                data['pool'] = pool
 
             self._no_agent_vms.discard(newid)  # #237
             self.logger.info(f"Cloning {vm_type}/{vmid} to {newid} (full={full})")

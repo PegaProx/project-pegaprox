@@ -417,10 +417,12 @@ def _imported_volume(out, storage, vmid):
     return f"{storage}:vm-{vmid}-disk-0"
 
 
-def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name):
-    """Background worker: SSH into node, run the qm pipeline."""
+def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name, tpl=None):
+    """Background worker: SSH into node, run the qm pipeline. tpl: the image as the route
+    read it, whose cores, memory and disk the quota counted (MK Dec 2026: an image can be
+    edited in place now, so the job does not read it again)."""
     mgr = cluster_managers.get(cluster_id)
-    tpl = _lookup_template(template_id)
+    tpl = tpl or _lookup_template(template_id)
     if not mgr or not tpl:
         _update_dep(dep_id, status='failed', error='cluster or template missing',
                     finished_at=_now_iso())
@@ -615,13 +617,23 @@ def catalog():
 
 
 _SHA256 = re.compile(r'^[0-9A-Fa-f]{64}$')
+# the text fields of a custom image, with what an empty or missing one stands for
+_CUSTOM_TEXT = {'name': '', 'image_url': '', 'description': '', 'distro': 'custom', 'version': '',
+                'default_user': 'root', 'sha256': ''}
 
 
 def _custom_fields(body):
     """The fields of a custom image from a request body, checked as add and edit take them:
     (fields, None) or (None, the 400 to answer with)."""
-    name = (body.get('name') or '').strip()
-    image_url = (body.get('image_url') or '').strip()
+    # MK Dec 2026 - a number or a list where text goes was a 500 from .strip(), and a false or 0
+    # checksum read as none at all: the download went unchecked without a word (#1220)
+    text = {}
+    for key, empty in _CUSTOM_TEXT.items():
+        value = body.get(key)
+        if value is not None and not isinstance(value, str):
+            return None, (jsonify({'error': f'{key} is text', 'field': key}), 400)
+        text[key] = (value or empty).strip()
+    name, image_url = text['name'], text['image_url']
 
     if not name or not image_url:
         return None, (jsonify({'error': 'name and image_url required'}), 400)
@@ -659,8 +671,8 @@ def _custom_fields(body):
         return None, (jsonify({'error': 'cores, memory and disk_gb must be at least 1'}), 400)
 
     # MK Dec 2026 - the SHA-256 a download has to have, '' for none
-    sha256 = body.get('sha256') or ''
-    if not isinstance(sha256, str) or (sha256.strip() and not _SHA256.match(sha256.strip())):
+    sha256 = text['sha256']
+    if sha256 and not _SHA256.match(sha256):
         return None, (jsonify({'error': 'the checksum is the 64 hex digits of a SHA-256', 'field': 'sha256'}), 400)
 
     tags = body.get('tags', [])
@@ -670,13 +682,13 @@ def _custom_fields(body):
         tags = ''
     return {
         'name': name,
-        'description': (body.get('description') or '').strip(),
-        'distro': (body.get('distro') or 'custom').strip().lower(),
-        'version': (body.get('version') or '').strip(),
+        'description': text['description'],
+        'distro': text['distro'].lower(),
+        'version': text['version'],
         'image_url': image_url,
-        'default_user': (body.get('default_user') or 'root').strip(),
+        'default_user': text['default_user'],
         'cores': cores, 'memory': memory, 'disk_gb': disk_gb, 'tags': tags,
-        'sha256': sha256.strip().lower(),
+        'sha256': sha256.lower(),
     }, None
 
 
@@ -755,11 +767,23 @@ def _listed_templates(mgr):
     return out
 
 
+# the builds of an image whose VMID no later build of another image took on that cluster: a
+# deleted template's VMID can go to the next build, which is that image's template then
+_BUILT_FROM = '''
+    SELECT DISTINCT d.cluster_id, d.vmid FROM cloud_init_deployments d
+    WHERE d.template_id = ? AND d.status = 'completed' AND d.vmid IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM cloud_init_deployments n
+                      WHERE n.cluster_id = d.cluster_id AND n.vmid = d.vmid AND n.status = 'completed'
+                        AND n.template_id != d.template_id
+                        AND COALESCE(n.finished_at, n.started_at, '') > COALESCE(d.finished_at, d.started_at, ''))
+'''
+
+
 def _in_use(tpl_id):
     """{blueprints, templates, templates_unread}: the blueprints the caller sees that name the
-    image; the templates built from it on the clusters the caller reaches that the cluster's
-    last guest list still has, each cluster and VMID once however often it was built there;
-    and the built ones on clusters with no guest list read yet, which cannot be told apart."""
+    image; the templates built from it that the caller may see and that the cluster's last
+    guest list still has, each cluster and VMID once however often it was built there; and
+    the built ones on clusters with no guest list read yet, which cannot be told apart."""
     from pegaprox.api import blueprints
     seen = blueprints._seen_by(blueprints._caller())
     conn = get_db().conn
@@ -768,8 +792,7 @@ def _in_use(tpl_id):
     # MK Dec 2026 - a build row stays when its template is deleted, and a rebuild under the
     # same VMID is a row of its own: counting rows said more templates than there are (#1220)
     per_cluster = {}
-    for r in conn.execute("SELECT DISTINCT cluster_id, vmid FROM cloud_init_deployments WHERE template_id = ? "
-                          "AND status = 'completed' AND vmid IS NOT NULL", (tpl_id,)).fetchall():
+    for r in conn.execute(_BUILT_FROM, (tpl_id,)).fetchall():
         try:
             per_cluster.setdefault(r['cluster_id'], set()).add(int(r['vmid']))
         except (TypeError, ValueError):
@@ -778,6 +801,9 @@ def _in_use(tpl_id):
     for cluster_id, vmids in per_cluster.items():
         if not check_cluster_access(cluster_id)[0]:
             continue
+        # MK Dec 2026 - reaching the cluster is not seeing its templates: one VM or pool
+        # grant there lets an account in, the count takes the guests it may view (#1220)
+        vmids = {int(g['vmid']) for g in scope_vm_rows(cluster_id, [{'vmid': v, 'type': 'qemu'} for v in vmids])}
         listed = _listed_templates(cluster_managers.get(cluster_id))
         if listed is None:
             unread += len(vmids)
@@ -785,6 +811,45 @@ def _in_use(tpl_id):
             there += len(vmids & listed)
     return {'blueprints': bps, 'templates': there, 'templates_unread': unread}
 
+
+def _in_use_refusal(tpl_id, me):
+    """The 403 IMAGE_IN_USE when blueprints of accounts other than `me` name the image, else
+    None. Its number counts the ones the caller sees: how many another tenant keeps is not
+    the caller's to learn"""
+    from pegaprox.api import blueprints
+    rows = [r for r in get_db().conn.execute('SELECT id, created_by FROM vm_blueprints WHERE template_id = ?',
+                                             (tpl_id,)).fetchall() if (r['created_by'] or '') != me]
+    if not rows:
+        return None
+    seen = blueprints._seen_by(blueprints._caller())
+    shown = sum(1 for r in rows if seen(r))
+    return jsonify({'error': 'blueprints of other accounts deploy this image'
+                             + (f' ({shown} of them you can see)' if shown else '')
+                             + ': only an admin changes its image URL or checksum',
+                    'code': 'IMAGE_IN_USE', 'blueprints': shown}), 403
+
+
+def _masked_login(url):
+    """Whether `url` carries the login as the catalog hides it (****@)"""
+    try:
+        return urlsplit(url.strip()).netloc.rpartition('@')[0] == '****'
+    except ValueError:
+        return False
+
+
+# an image's edit, written only over the URL and checksum the request weighed; the second one
+# also only while no blueprint of another account names the image
+_UPDATE_IMAGE = '''
+    UPDATE custom_cloud_templates SET name = ?, description = ?, distro = ?, version = ?, image_url = ?,
+        default_user = ?, cores = ?, memory = ?, disk_gb = ?, tags = ?, sha256 = ?, updated_at = ?
+    WHERE id = ? AND image_url = ? AND COALESCE(sha256, '') = ?
+'''
+_UPDATE_IMAGE_UNSHARED = '''
+    UPDATE custom_cloud_templates SET name = ?, description = ?, distro = ?, version = ?, image_url = ?,
+        default_user = ?, cores = ?, memory = ?, disk_gb = ?, tags = ?, sha256 = ?, updated_at = ?
+    WHERE id = ? AND image_url = ? AND COALESCE(sha256, '') = ?
+      AND NOT EXISTS (SELECT 1 FROM vm_blueprints WHERE template_id = ? AND COALESCE(created_by, '') != ?)
+'''
 
 # the blueprints an audit entry names one by one
 _AUDIT_NAMES = 20
@@ -798,13 +863,16 @@ def update_custom_template(tpl_id):
 
     The id stays, so the blueprints that name the image keep it. A template a cluster built
     from it stays what it is: blueprint deploys there go on cloning it until it is deleted,
-    the next build takes the new URL. An image_url sent back as the catalog shows it (a
-    login in it as ****) keeps the stored one. Only its creator or an admin changes it, and
-    a new image_url or sha256 of an image that blueprints of other accounts name only an
-    admin (403 code IMAGE_IN_USE with blueprints, their number); the audit entry names
-    those blueprints. Answers {template, url_changed, in_use: {blueprints, templates,
-    templates_unread}}: templates counts those built from the image that the last guest
-    list of their cluster still has, templates_unread those on clusters not read yet."""
+    the next build takes the new URL. An image_url sent back as the catalog shows it now (a
+    login in it as ****) keeps the stored one; any other URL with the **** login is a 400
+    code IMAGE_URL_MASKED, the login is not the stars. Only its creator or an admin changes
+    it, and a new image_url or sha256 of an image that blueprints of other accounts name only
+    an admin (403 code IMAGE_IN_USE with blueprints, the number of them the caller sees); the
+    audit entry names those blueprints. A URL or checksum changed by someone else since this
+    request read the image is not written over (409 code IMAGE_CHANGED). Answers {template,
+    url_changed, in_use: {blueprints, templates, templates_unread}}: templates counts those
+    built from the image that the caller may see and the last guest list of their cluster
+    still has, templates_unread those on clusters not read yet."""
     row, admin, err = _custom_owned(tpl_id)
     if err:
         return err
@@ -812,35 +880,56 @@ def update_custom_template(tpl_id):
     if not isinstance(body, dict):
         return jsonify({'error': 'the body is a JSON object'}), 400
     body = dict(body)
-    if isinstance(body.get('image_url'), str) and body['image_url'].strip() == _shown_url(row['image_url']):
-        body['image_url'] = row['image_url']
+    had_url = row['image_url']
+    had_sum = (row['sha256'] if 'sha256' in row.keys() else '') or ''
+    sent = body.get('image_url')
+    if isinstance(sent, str) and sent.strip() == _shown_url(had_url):
+        body['image_url'] = had_url
+    elif isinstance(sent, str) and _masked_login(sent):
+        # MK Dec 2026 - the stars stood for a login only as long as the rest of the URL was
+        # the stored one: a path edited in the dialog, or a dialog opened before someone else
+        # changed the URL, would store **** as the login (#1220)
+        return jsonify({'error': 'the login of this image URL is hidden as ****: send the URL as the catalog '
+                                 'shows it now to keep the stored login, or the whole URL with its login',
+                        'code': 'IMAGE_URL_MASKED', 'field': 'image_url'}), 400
     f, bad = _custom_fields(body)
     if bad:
         return bad
-    url_changed = f['image_url'] != row['image_url'] or f['sha256'] != ((row['sha256'] if 'sha256' in row.keys() else '') or '')
+    url_changed = f['image_url'] != had_url or f['sha256'] != had_sum
     db = get_db()
-    named = []
-    if url_changed:
-        me = _current_user()
-        named = db.conn.execute('SELECT id, name, created_by FROM vm_blueprints WHERE template_id = ? ORDER BY name, id',
-                                (tpl_id,)).fetchall()
-        # MK Dec 2026 - the catalog is everyone's: once other accounts deploy an image, new
-        # content under its id reaches their VMs unseen, which is an admin's call (#1220)
-        others = sum(1 for r in named if (r['created_by'] or '') != me)
-        if others and not admin:
-            return jsonify({'error': f'{others} blueprint(s) of other accounts deploy this image: only an admin '
-                                     f'changes its image URL or checksum', 'code': 'IMAGE_IN_USE',
-                                     'blueprints': others}), 403
-    db.conn.execute('''
-        UPDATE custom_cloud_templates SET name = ?, description = ?, distro = ?, version = ?, image_url = ?,
-            default_user = ?, cores = ?, memory = ?, disk_gb = ?, tags = ?, sha256 = ?, updated_at = ?
-        WHERE id = ?
-    ''', (f['name'], f['description'], f['distro'], f['version'], f['image_url'], f['default_user'],
-          f['cores'], f['memory'], f['disk_gb'], f['tags'], f['sha256'], datetime.now().isoformat(), tpl_id))
+    me = _current_user()
+    # MK Dec 2026 - the catalog is everyone's: once other accounts deploy an image, new
+    # content under its id reaches their VMs unseen, which is an admin's call (#1220)
+    shared_guard = url_changed and not admin
+    if shared_guard:
+        refused = _in_use_refusal(tpl_id, me)
+        if refused:
+            return refused
+    values = (f['name'], f['description'], f['distro'], f['version'], f['image_url'], f['default_user'],
+              f['cores'], f['memory'], f['disk_gb'], f['tags'], f['sha256'], datetime.now().isoformat(),
+              tpl_id, had_url, had_sum)
+    # the URL and checksum weighed above, in the same statement that writes: an admin's change,
+    # or a blueprint of another account saved, since this request read them is not written over
+    if shared_guard:
+        cur = db.conn.execute(_UPDATE_IMAGE_UNSHARED, values + (tpl_id, me))
+    else:
+        cur = db.conn.execute(_UPDATE_IMAGE, values)
     db.conn.commit()
+    if cur.rowcount != 1:
+        now = db.conn.execute('SELECT image_url, sha256 FROM custom_cloud_templates WHERE id = ?', (tpl_id,)).fetchone()
+        if now is None:
+            return jsonify({'error': 'not found'}), 404
+        if (now['image_url'], now['sha256'] or '') == (had_url, had_sum):
+            refused = _in_use_refusal(tpl_id, me)
+            if refused:
+                return refused
+        return jsonify({'error': 'the image URL or checksum was changed meanwhile: open the image again',
+                        'code': 'IMAGE_CHANGED'}), 409
     what = ''
     if url_changed:
         what = '; new image URL or checksum'
+        named = db.conn.execute('SELECT id, name FROM vm_blueprints WHERE template_id = ? ORDER BY name, id',
+                                (tpl_id,)).fetchall()
         if named:
             shown = ', '.join(f"'{r['name']}' ({r['id']})" for r in named[:_AUDIT_NAMES])
             more = len(named) - _AUDIT_NAMES
@@ -1014,7 +1103,7 @@ def deploy(cluster_id):
     from pegaprox.core import ha
     t = threading.Thread(
         target=ha.as_job(_run_deploy, f'template deploy {dep_id}'),
-        args=(dep_id, cluster_id, node, template_id, storage, vmid, name),
+        args=(dep_id, cluster_id, node, template_id, storage, vmid, name, tpl),
         daemon=True, name=f"ci-deploy-{dep_id}"
     )
     t.start()

@@ -7,10 +7,11 @@ checksum and the rest under the same id, checked as an add is (clean http(s) URL
 guard, numbers of at least 1, a SHA-256 of 64 hex digits). Only the one who added it or an
 admin changes it, and a new URL or checksum of an image that blueprints of other accounts name
 only an admin: the catalog is everyone's, so that would swap what their VMs get unseen. The
-catalog shows a login in the URL as ****; sent back like that, the stored URL stays. A checksum
-is held against the download before PVE imports it. Add, edit and delete are audited, an edit of
-the URL or checksum with the blueprints on the image. The answer counts the templates built from
-the image that are still there, each once.
+catalog shows a login in the URL as ****; sent back like that, the stored URL stays, and any other
+URL with that login is refused. An edit is not written over a URL or checksum changed since it read
+the image. A checksum is held against the download before PVE imports it. Add, edit and delete are
+audited, an edit of the URL or checksum with the blueprints on the image. The answer counts the
+templates built from the image that are still there and the caller may see, each once.
 
 MK Dec 2026
 """
@@ -139,7 +140,7 @@ def test_a_new_url_or_checksum_of_an_image_others_build_on_needs_an_admin(api, s
         r = ann.put(url, json=dict(IMG, **dict({'image_url': first}, **over)))
         assert r.status_code == 403, (over, r.get_json())
         got = r.get_json()
-        assert got['code'] == 'IMAGE_IN_USE' and got['blueprints'] == 1 and '1 blueprint' in got['error']
+        assert got['code'] == 'IMAGE_IN_USE' and got['blueprints'] == 1 and '(1 of them you can see)' in got['error']
     shown = _catalog(admin, img['id'])
     assert (shown['image_url'], shown['sha256']) == (first, '')
     # what is not the content stays hers to change
@@ -213,6 +214,152 @@ def test_the_masked_login_of_an_image_url_keeps_the_stored_one(admin):
     assert r.status_code == 200 and r.get_json()['url_changed'] is False, r.get_json()
     assert tpl._lookup_template(img['id'])['image_url'] == secret
     assert 's3cret' not in str(r.get_json())
+
+
+def test_a_changed_url_that_keeps_the_hidden_login_is_refused(admin):
+    # the path edited in the dialog, the login left as the catalog shows it
+    secret = 'https://deploy:s3cret@mirror.example.org/ubuntu.qcow2'
+    img = _add(admin, image_url=secret)
+    shown = _catalog(admin, img['id'])['image_url']
+    r = admin.put(f"/api/templates/custom/{img['id']}", json=dict(IMG, image_url=shown.replace('ubuntu.qcow2', 'u26.qcow2')))
+    assert r.status_code == 400 and r.get_json()['code'] == 'IMAGE_URL_MASKED' and r.get_json()['field'] == 'image_url'
+    assert tpl._lookup_template(img['id'])['image_url'] == secret
+
+
+def test_a_dialog_opened_before_the_url_changed_does_not_store_the_hidden_login(admin):
+    first = 'https://deploy:s3cret@mirror.example.org/ubuntu.qcow2'
+    img = _add(admin, image_url=first)
+    stale = _catalog(admin, img['id'])['image_url']
+    url = f"/api/templates/custom/{img['id']}"
+    second = 'https://ops:n3w@new.example.org/ubuntu.qcow2'
+    assert admin.put(url, json=dict(IMG, image_url=second)).status_code == 200
+    # the first dialog saves a new description with the URL it showed
+    r = admin.put(url, json=dict(IMG, image_url=stale, description='docs'))
+    assert r.status_code == 400 and r.get_json()['code'] == 'IMAGE_URL_MASKED'
+    assert tpl._lookup_template(img['id'])['image_url'] == second
+
+
+def test_an_edit_does_not_write_over_a_url_changed_while_it_was_checked(api, seed, admin, db, monkeypatch):
+    ann = api.as_user(seed.user('ann', permissions=['vm.create']))
+    img = _add(ann)
+    real = tpl._custom_fields
+
+    def slow(body):
+        # an admin saves a new URL while this request resolves the host of its own
+        db.conn.execute("UPDATE custom_cloud_templates SET image_url = 'https://new.example.org/admin.img' "
+                        "WHERE id = ?", (img['id'],))
+        db.conn.commit()
+        return real(body)
+    monkeypatch.setattr(tpl, '_custom_fields', slow)
+    r = ann.put(f"/api/templates/custom/{img['id']}", json=dict(IMG, name='renamed'))
+    assert r.status_code == 409 and r.get_json()['code'] == 'IMAGE_CHANGED', r.get_json()
+    row = db.conn.execute('SELECT name, image_url FROM custom_cloud_templates WHERE id = ?', (img['id'],)).fetchone()
+    assert (row['name'], row['image_url']) == ('Company Ubuntu', 'https://new.example.org/admin.img')
+
+
+def test_a_blueprint_of_another_account_saved_while_the_edit_was_checked_keeps_the_url(api, seed, db, monkeypatch):
+    ann = api.as_user(seed.user('ann', permissions=['vm.create']))
+    seed.user('bob', permissions=['vm.create'])
+    img = _add(ann)
+    real = tpl._in_use_refusal
+
+    def late(tpl_id, me):
+        # the check finds none; bob saves his blueprint on the image before the write
+        out = real(tpl_id, me)
+        db.conn.execute("INSERT OR IGNORE INTO vm_blueprints (id, name, template_id, created_by, created_at, updated_at) "
+                        "VALUES ('bp-bob', 'bob web', ?, 'bob', '2026-12-15', '2026-12-15')", (img['id'],))
+        db.conn.commit()
+        return out
+    monkeypatch.setattr(tpl, '_in_use_refusal', late)
+    r = ann.put(f"/api/templates/custom/{img['id']}", json=dict(IMG, image_url='https://new.example.org/two.img'))
+    assert r.status_code == 403 and r.get_json()['code'] == 'IMAGE_IN_USE', r.get_json()
+    assert tpl._lookup_template(img['id'])['image_url'] == IMG['image_url']
+
+
+def test_the_refusal_counts_no_blueprint_of_another_tenant(api, seed, db):
+    import pegaprox.utils.rbac as rbac
+    seed.tenant('t_a', ['c1'])
+    seed.tenant('t_b', ['c1'])
+    rbac.invalidate_tenants_cache()
+    ann = api.as_user(seed.user('ann', tenant_id='t_a', permissions=['vm.create']))
+    uma = api.as_user(seed.user('uma', tenant_id='t_b', permissions=['vm.create']))
+    img = _add(ann)
+    _blueprint(uma, img, 'uma web')
+    r = ann.put(f"/api/templates/custom/{img['id']}", json=dict(IMG, image_url='https://new.example.org/two.img'))
+    got = r.get_json()
+    # still an admin's call, but how many blueprints another tenant keeps is not hers to learn
+    assert r.status_code == 403 and got['code'] == 'IMAGE_IN_USE' and got['blueprints'] == 0, got
+    assert not any(ch.isdigit() for ch in got['error'])
+    rbac.invalidate_tenants_cache()
+
+
+def test_the_in_use_count_takes_only_the_templates_the_caller_may_see(api, seed, db):
+    # ann reaches the cluster through one VM of hers; the templates there are not hers to count
+    seed.user('ann', permissions=['vm.create'])
+    seed.vm_acl('c1', 100, ['ann'], inherit_role=True)
+    ann = api.as_user(seed.user('ann', permissions=['vm.create']))
+    img = _add(ann)
+    _listed(api, 'c1', [{'vmid': 9001, 'type': 'qemu', 'template': 1, 'node': 'pve1'},
+                        {'vmid': 100, 'type': 'qemu', 'template': 0, 'node': 'pve1'}])
+    _builds(db, img['id'], ('c1', 9001, 'completed'))
+    r = ann.put(f"/api/templates/custom/{img['id']}", json=dict(IMG, name='renamed'))
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()['in_use']['templates'] == 0
+
+
+def test_a_vmid_a_later_build_of_another_image_took_counts_for_that_one(api, admin, db):
+    img = _add(admin)
+    other = _add(admin, name='Other')
+    _listed(api, 'c1', [{'vmid': 9001, 'type': 'qemu', 'template': 1, 'node': 'pve1'}])
+    db.conn.execute("INSERT INTO cloud_init_deployments (id, cluster_id, node, template_id, vmid, status, started_at, "
+                    "finished_at) VALUES ('old', 'c1', 'pve1', ?, 9001, 'completed', '2026-11-01', '2026-11-01T10:00')",
+                    (img['id'],))
+    db.conn.execute("INSERT INTO cloud_init_deployments (id, cluster_id, node, template_id, vmid, status, started_at, "
+                    "finished_at) VALUES ('new', 'c1', 'pve1', ?, 9001, 'completed', '2026-12-01', '2026-12-01T10:00')",
+                    (other['id'],))
+    db.conn.commit()
+    r = admin.put(f"/api/templates/custom/{img['id']}", json=dict(IMG, name='renamed'))
+    assert r.get_json()['in_use']['templates'] == 0
+    r = admin.put(f"/api/templates/custom/{other['id']}", json=dict(IMG, name='Other'))
+    assert r.get_json()['in_use']['templates'] == 1
+
+
+@pytest.mark.parametrize('over,field', [
+    ({'name': 42}, 'name'),
+    ({'image_url': ['https://mirror.example.org/x.img']}, 'image_url'),
+    ({'description': {'a': 1}}, 'description'),
+    ({'default_user': 7}, 'default_user'),
+    # a checksum that is no text does not read as none
+    ({'sha256': False}, 'sha256'),
+    ({'sha256': 0}, 'sha256'),
+])
+def test_a_field_that_is_no_text_is_refused_at_its_field(admin, over, field):
+    r = admin.post('/api/templates/custom', json=dict(IMG, **over))
+    assert r.status_code == 400 and r.get_json()['field'] == field, r.get_json()
+    img = _add(admin)
+    r = admin.put(f"/api/templates/custom/{img['id']}", json=dict(IMG, **over))
+    assert r.status_code == 400 and r.get_json()['field'] == field, r.get_json()
+
+
+def test_a_template_deploy_hands_its_worker_the_image_it_counted(api, admin, monkeypatch):
+    import threading
+    started = []
+
+    class _T:
+        def __init__(self, target=None, args=(), **kw):
+            self.args = args
+
+        def start(self):
+            started.append(self.args)
+    monkeypatch.setattr(threading, 'Thread', _T)
+    img = _add(admin)
+    api.set_manager('c1', make_fake_manager('c1'))
+    from pegaprox.core import ocfs2_fill
+    monkeypatch.setattr(ocfs2_fill, 'refusal', lambda *a, **kw: None)
+    r = admin.post('/api/clusters/c1/templates/deploy', json={'template_id': img['id'], 'node': 'pve1',
+                                                               'storage': 'local-lvm', 'vmid': 9400})
+    assert r.status_code == 200, r.get_json()
+    assert started[0][-1]['image_url'] == IMG['image_url'] and started[0][-1]['disk_gb'] == 20
 
 
 def test_add_edit_and_delete_of_an_image_are_audited(admin, db):

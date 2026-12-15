@@ -458,3 +458,184 @@ def test_runtime_modern_and_cloud_edit_a_custom_image_on_its_card(open_app, layo
     body = app.server.bodies['/api/templates/custom/c0ffee12'][-1]
     assert body['sha256'] == 'b' * 64 and body['name'] == 'Company Ubuntu' and body['tags'] == ['internal']
     assert _wait(page, lambda: page.locator('[data-tpl-add]').count() == 0)
+
+
+# --- what the review of the deploy dialogs found ----------------------------------------------------
+
+def test_runtime_without_ha_config_ha_cannot_be_switched_on(open_app):
+    app = open_app(admin=False, permissions=NO_HA)
+    page = _page(app)
+    _deploy(page, 'b1')
+    _fold(page, 'ha')
+    # the blueprint leaves HA off: switching it on would only end in the server's 403
+    assert page.locator('[data-cr-bp-ov="ha_enabled"]').is_disabled()
+    assert not page.locator('[data-cr-bp-ov="ha_enabled"]').is_checked()
+    _no_errors(app)
+
+
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
+def test_runtime_modern_and_cloud_offer_no_ha_switch_without_ha_config(open_app, layout):
+    server = _MdSrv(bundle=BUNDLE, layout=layout, blueprints=[copy.deepcopy(WEB), copy.deepcopy(HA_OPEN)],
+                    admin=False, permissions=NO_HA)
+    app = open_app(layout=layout, server=server)
+    page = _md_page(app)
+    for bid, off in (('b1', True), ('b8', False)):
+        page.locator(f'[data-bp-deploy="{bid}"]').click()
+        _need(page, f'[data-bp-deploy-form="{bid}"]', 'Deploy opens the dialog')
+        _fold(page, 'ha', 'data-bp-more')
+        # on where the blueprint has it on: switching it off is the way out
+        assert page.locator('[data-bp-ov="ha_enabled"]').is_disabled() is off, bid
+        page.locator('[data-bp-deploy-cancel]').click()
+        assert _wait(page, lambda: page.locator('[data-bp-deploy-form]').count() == 0)
+    _no_errors(app)
+
+
+def test_runtime_an_ha_group_typed_and_left_with_ha_off_is_not_sent(open_app):
+    app = open_app()
+    page = _page(app)
+    # the editor: HA on, a group the server would refuse, HA off again
+    _new(page)
+    page.locator('[data-cr-bp-input="name"]').fill('no-ha')
+    page.locator('[data-cr-bp-input="template_id"]').select_option('debian-13')
+    page.locator('[data-cr-bp-input="ha_enabled"]').check()
+    page.locator('[data-cr-bp-input="ha_group"]').fill('prod group')
+    page.locator('[data-cr-bp-input="ha_enabled"]').uncheck()
+    page.locator('[data-cr-bp-editor-save]').click()
+    assert _wait(page, lambda: ('POST', '/api/blueprints') in app.server.calls)
+    body = app.server.bodies['/api/blueprints'][-1]
+    assert (body['ha_enabled'], body['ha_group']) == (False, '')
+    assert _wait(page, lambda: page.locator('[data-cr-bp-editor]').count() == 0)
+    # the deploy dialog the same way
+    _deploy(page, 'b1')
+    _fold(page, 'ha')
+    page.locator('[data-cr-bp-ov="ha_enabled"]').check()
+    page.locator('[data-cr-bp-ov="ha_group"]').fill('prod group')
+    page.locator('[data-cr-bp-ov="ha_enabled"]').uncheck()
+    page.locator('[data-cr-bp-dep="password"]').fill('pw')
+    _go(page)
+    assert _wait(page, lambda: ('POST', DEP.format('b1')) in app.server.calls)
+    sent = _sent(app, 'b1')
+    assert 'ha_group' not in sent and 'ha_enabled' not in sent, sent
+    _no_errors(app)
+
+
+def test_runtime_the_access_level_starts_at_one_the_account_may_hand_out(open_app):
+    # admin.users and the view permissions, not start, stop or restart: Operate is beyond it
+    app = open_app(admin=False, permissions=['cluster.view', 'vm.view', 'vm.console', 'vm.create', 'admin.users'])
+    page = _page(app)
+    _deploy(page, 'b1')
+    _fold(page, 'access')
+    _need(page, '[data-cr-bp-acc-user="ann"]', 'the accounts are listed')
+    page.locator('[data-cr-bp-acc-user="ann"]').check()
+    level = page.locator('[data-cr-bp-dep="level"]')
+    assert level.input_value() == 'view'
+    off = page.evaluate("() => [...document.querySelectorAll('[data-cr-bp-dep=\"level\"] option')].filter(o => o.disabled).map(o => o.value)")
+    assert sorted(off) == ['full', 'operate'], off
+    page.locator('[data-cr-bp-dep="password"]').fill('pw')
+    _go(page)
+    assert _wait(page, lambda: ('POST', DEP.format('b1')) in app.server.calls)
+    assert _sent(app, 'b1')['access'] == {'users': ['ann'], 'permissions': ['vm.view', 'vm.console'], 'inherit_role': False}
+    _no_errors(app)
+
+
+def test_runtime_the_folds_of_the_deploy_dialog_show_whether_they_are_open(open_app):
+    app = open_app()
+    page = _page(app)
+    _deploy(page, 'b1')
+    mark = """(id) => { const s = document.querySelector(`[data-cr-bp-more="${id}"] > summary`);
+        const st = getComputedStyle(s, '::before'); return [st.content, st.transform]; }"""
+    closed = page.evaluate(mark, 'set')
+    assert closed[0] not in ('none', 'normal', ''), closed
+    _fold(page, 'set')
+    page.wait_for_timeout(250)
+    opened = page.evaluate(mark, 'set')
+    assert opened[1] != closed[1], (closed, opened)
+    _no_errors(app)
+
+
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
+def test_runtime_modern_and_cloud_folds_show_whether_they_are_open(open_app, layout):
+    server = _MdSrv(bundle=BUNDLE, layout=layout, blueprints=[copy.deepcopy(WEB)])
+    app = open_app(layout=layout, server=server)
+    page = _md_page(app)
+    page.locator('[data-bp-deploy="b1"]').click()
+    _need(page, '[data-bp-deploy-form="b1"]', 'Deploy opens the dialog')
+    mark = page.locator('[data-bp-more="set"] [data-bp-more-mark] svg')
+    assert mark.count() == 1 and 'rotate-90' not in (mark.get_attribute('class') or '')
+    _fold(page, 'set', 'data-bp-more')
+    assert _wait(page, lambda: 'rotate-90' in (mark.get_attribute('class') or ''))
+    _no_errors(app)
+
+
+MASKED = 'https://****@mirror.example/company.qcow2'
+
+
+def _masked_images():
+    from test_corp_redesigned_images_ui import IMAGES
+    out = copy.deepcopy(IMAGES)
+    out[3]['image_url'] = MASKED
+    return out
+
+
+def test_runtime_the_redesign_asks_for_the_whole_url_when_a_hidden_login_would_stay(open_app):
+    app = open_app(server=_ImgEdit(bundle=BUNDLE, layout='corporate-redesigned', images=_masked_images()))
+    page = _img_page(app)
+    page.locator('[data-cr-img-edit="c0ffee12"]').click()
+    _need(page, '[data-cr-img-add-form="c0ffee12"]', 'Edit opens the dialog filled with the image')
+    url = page.locator('[data-cr-img-a="image_url"]')
+    assert url.input_value() == MASKED
+    url.fill(MASKED.replace('company.qcow2', 'company-2.qcow2'))
+    page.locator('[data-cr-img-add-go]').click()
+    page.wait_for_timeout(300)
+    assert ('PUT', '/api/templates/custom/c0ffee12') not in app.server.calls
+    assert '****' in page.locator('[data-cr-nc-field="img-image_url"] [data-cr-nc-hint="error"]').inner_text()
+    # the URL as it was keeps the stored login: that save goes through
+    url.fill(MASKED)
+    page.locator('[data-cr-img-a="name"]').fill('Company Ubuntu LTS')
+    page.locator('[data-cr-img-add-go]').click()
+    assert _wait(page, lambda: ('PUT', '/api/templates/custom/c0ffee12') in app.server.calls)
+    assert app.server.bodies['/api/templates/custom/c0ffee12'][-1]['image_url'] == MASKED
+    _no_errors(app)
+
+
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
+def test_runtime_modern_and_cloud_ask_for_the_whole_url_when_a_hidden_login_would_stay(open_app, layout):
+    app = open_app(layout=layout, server=_ImgEdit(bundle=BUNDLE, layout=layout, images=_masked_images()))
+    page = _md_page(app)
+    edit = page.locator('[data-tpl-edit="c0ffee12"]')
+    edit.wait_for(timeout=8000)
+    edit.click()
+    _need(page, '[data-tpl-add="c0ffee12"]', 'Edit opens the add dialog with the image')
+    url = page.locator('[data-tpl-add="c0ffee12"] input[type="url"]')
+    assert url.input_value() == MASKED
+    url.fill(MASKED.replace('company.qcow2', 'company-2.qcow2'))
+    page.locator('[data-tpl-add-go]').click()
+    page.wait_for_timeout(300)
+    assert ('PUT', '/api/templates/custom/c0ffee12') not in app.server.calls
+    assert _wait(page, lambda: page.get_by_text('The login of this URL is hidden as ****').count() > 0)
+    assert page.locator('[data-tpl-add="c0ffee12"]').count() == 1
+    _no_errors(app)
+
+
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
+def test_runtime_the_image_dialog_of_modern_and_cloud_is_a_dialog(open_app, layout):
+    app = open_app(layout=layout, server=_ImgEdit(bundle=BUNDLE, layout=layout))
+    page = _md_page(app)
+    edit = page.locator('[data-tpl-edit="c0ffee12"]')
+    edit.wait_for(timeout=8000)
+    edit.focus()
+    edit.click()
+    _need(page, '[data-tpl-add="c0ffee12"]', 'Edit opens the add dialog with the image')
+    dialog = page.locator('[data-tpl-add="c0ffee12"]')
+    assert dialog.get_attribute('role') == 'dialog' and dialog.get_attribute('aria-modal') == 'true'
+    title = page.evaluate("() => document.getElementById(document.querySelector('[data-tpl-add]').getAttribute('aria-labelledby')).innerText")
+    assert 'Company Ubuntu' in title
+    # the checksum field has its label
+    assert page.evaluate("() => document.querySelector('[data-tpl-sha256]').labels.length") == 1
+    page.locator('[data-tpl-sha256]').click()
+    page.keyboard.press('Escape')
+    assert _wait(page, lambda: page.locator('[data-tpl-add]').count() == 0)
+    # and the focus is back on the button that opened it
+    assert _wait(page, lambda: page.evaluate("() => document.activeElement && document.activeElement.dataset.tplEdit") == 'c0ffee12')
+    assert ('PUT', '/api/templates/custom/c0ffee12') not in app.server.calls
+    _no_errors(app)
