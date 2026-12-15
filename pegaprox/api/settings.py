@@ -4687,8 +4687,17 @@ def get_cluster_audit_log_api(cluster_id):
     from pegaprox.api.helpers import caller_is_scoped
     if caller_is_scoped(_au, cluster_id):
         _acc = set(_gupv(_au, cluster_id) or [])
-        for _v, _a in (_gva().get(cluster_id, {}) or {}).items():
-            if _au.get('username') in (_a.get('users') or []) and str(_v).lstrip('-').isdigit():
+        # MK Dec 2026 - the rows naming one of their directory groups are theirs too;
+        # groups that cannot be read add none, so the log shows less, never more (#635)
+        from pegaprox.utils.rbac import acl_names_user, acl_group_keys_for
+        _rows = _gva().get(cluster_id, {}) or {}
+        try:
+            _gk = acl_group_keys_for(_rows.values(), _au.get('username', ''), _au.get('groups', []))
+        except Exception as _ge:
+            logging.error(f"[AUDIT] directory groups of '{_au.get('username', '')}' unread: {_ge}")
+            _gk = frozenset()
+        for _v, _a in _rows.items():
+            if acl_names_user(_a, _au.get('username', ''), _gk) and str(_v).lstrip('-').isdigit():
                 _acc.add(int(_v))
 
         def _mentions_accessible(_d):

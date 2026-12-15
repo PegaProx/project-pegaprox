@@ -64,11 +64,18 @@ def get_clusters():
     # #248: users without cluster.view can still see clusters where they have VM ACLs
     acl_cluster_ids = set()
     if not has_cluster_view:
-        from pegaprox.utils.rbac import load_vm_acls, acl_grants_user
+        from pegaprox.utils.rbac import load_vm_acls, acl_grants_user, acl_group_keys_for
         all_acls = load_vm_acls()
         for cid, vm_acls in all_acls.items():
+            # MK Dec 2026 - and the rows naming one of their directory groups; groups
+            # that cannot be read show no cluster through a group (#635)
+            try:
+                gkeys = acl_group_keys_for(vm_acls.values(), user['username'], user.get('groups', []))
+            except Exception as e:
+                logging.error(f"[VM-ACL] directory groups of '{user['username']}' unread: {e}")
+                gkeys = frozenset()
             for vmid, acl in vm_acls.items():
-                if acl_grants_user(acl, user['username']):
+                if acl_grants_user(acl, user['username'], gkeys):
                     acl_cluster_ids.add(cid)
                     break
         # #555: also surface clusters where the user holds pool perms
@@ -236,9 +243,15 @@ def _caller_lists(cluster_id):
     # VM ACLs or pool grants, so one of those on another tenant's cluster names nothing here
     if has_permission(user, 'cluster.view'):
         return allowed is None or cluster_id in allowed
-    from pegaprox.utils.rbac import load_vm_acls, acl_grants_user
+    from pegaprox.utils.rbac import load_vm_acls, acl_grants_user, acl_group_keys_for
     name = user.get('username', '')
-    if any(acl_grants_user(acl, name) for acl in (load_vm_acls().get(cluster_id) or {}).values()):
+    rows = load_vm_acls().get(cluster_id) or {}
+    try:
+        gkeys = acl_group_keys_for(rows.values(), name, user.get('groups', []))
+    except Exception as e:
+        logging.error(f"[VM-ACL] directory groups of '{name}' unread for {cluster_id}: {e}")
+        gkeys = frozenset()
+    if any(acl_grants_user(acl, name, gkeys) for acl in rows.values()):
         return True
     try:
         return cluster_id in get_db().get_user_pool_clusters(name, user.get('groups', []))

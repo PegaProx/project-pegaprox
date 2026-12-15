@@ -33,7 +33,7 @@ from pegaprox.utils.rbac import (
     load_vm_acls, save_vm_acls, get_vm_acls, invalidate_vm_acls_cache,
     user_can_access_vm, get_user_vms,
     get_pool_membership_cache, invalidate_pool_cache, get_vm_pool_cached,
-    DEFAULT_TENANT_ID, ROLE_TEMPLATES, acts_as_admin,
+    DEFAULT_TENANT_ID, ROLE_TEMPLATES, acts_as_admin, store_unavailable,
 )
 from pegaprox.api.helpers import load_server_settings, save_server_settings, get_login_settings, check_cluster_access, safe_error, caller_acts_as_admin, find_user_key, unambiguous_account, ui_lock, ui_lock_holds, UI_LOCKED
 
@@ -164,6 +164,64 @@ def _authz_object_write(cluster_id, subjects=(), permissions=(), groups=()):
     if _over:
         return jsonify({'error': 'Cannot grant permissions you do not hold: ' + ', '.join(_over)}), 403
     return None
+
+
+# MK Dec 2026 - what a VM ACL row may name as a directory group. A DN runs long, a
+# row with dozens of groups is a pool grant's job (#635)
+_ACL_GROUP_MAX_LEN = 1024
+_ACL_GROUPS_PER_ROW = 50
+
+
+def _acl_group_names(value):
+    """(groups, error) for the `groups` of a VM ACL write: names as the directory spells them,
+    stripped, each once (case does not count, as the match ignores it). Refused: no list, a
+    name that is no text, empty, longer than _ACL_GROUP_MAX_LEN or with a control character,
+    '*' (the wildcard is a user entry, a group of that name would read as one), more than
+    _ACL_GROUPS_PER_ROW."""
+    if value is None:
+        return [], None
+    if not isinstance(value, list):
+        return None, 'groups must be a list of group names'
+    out, seen = [], set()
+    for g in value:
+        if not isinstance(g, str):
+            return None, 'groups must be a list of group names'
+        name = g.strip()
+        if not name:
+            return None, 'A group name must not be empty'
+        if name == '*':
+            return None, "'*' is no group name - put it under users to grant everyone"
+        if len(name) > _ACL_GROUP_MAX_LEN:
+            return None, f'A group name has at most {_ACL_GROUP_MAX_LEN} characters'
+        if any(ord(c) < 32 or ord(c) == 127 for c in name):
+            return None, 'A group name must not contain control characters'
+        if name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        out.append(name)
+    if len(out) > _ACL_GROUPS_PER_ROW:
+        return None, f'At most {_ACL_GROUPS_PER_ROW} groups per VM - grant a pool to more'
+    return out, None
+
+
+# MK Dec 2026 - how many names of a row an audit line spells out; the rest go by count (#635)
+_AUDIT_NAMES_MAX = 20
+
+
+def _acl_audit_names(row) -> str:
+    """' (users: a, b; groups: X)' for the accounts and groups a VM ACL row names, '' for none."""
+    if not isinstance(row, dict):
+        return ''
+    parts = []
+    for label, names in (('users', row.get('users')), ('groups', row.get('groups'))):
+        names = [n for n in (names or []) if isinstance(n, str)]
+        if not names:
+            continue
+        text = ', '.join(names[:_AUDIT_NAMES_MAX])
+        if len(names) > _AUDIT_NAMES_MAX:
+            text += f' and {len(names) - _AUDIT_NAMES_MAX} more'
+        parts.append(f'{label}: {text}')
+    return f" ({'; '.join(parts)})" if parts else ''
 
 
 def _caller_can_manage_user(target_user):
@@ -2255,7 +2313,8 @@ def apply_role_template(template_id):
 @bp.route('/api/clusters/<cluster_id>/vm-acls', methods=['GET'])
 @require_auth(perms=['admin.users'])
 def get_cluster_vm_acls(cluster_id):
-    """Get VM ACLs for a cluster"""
+    """Get VM ACLs for a cluster: one row per VM with the users and the directory groups
+    (LDAP / OIDC, `groups`) it grants the VM to, and what it grants."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     
@@ -2268,6 +2327,7 @@ def get_cluster_vm_acls(cluster_id):
         result.append({
             'vmid': int(vmid),
             'users': acl.get('users', []),
+            'groups': acl.get('groups', []),
             'permissions': acl.get('permissions', []),
             'inherit_role': acl.get('inherit_role', True)
         })
@@ -2287,7 +2347,7 @@ def get_cluster_vm_acls(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/vm-acls/<int:vmid>', methods=['GET'])
 @require_auth(perms=['admin.users'])
 def get_vm_acl(cluster_id, vmid):
-    """Get ACL for a specific VM"""
+    """Get ACL for a specific VM: its users, its directory groups (`groups`), what it grants"""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     # same gap as the list route above, one object at a time
@@ -2304,6 +2364,7 @@ def get_vm_acl(cluster_id, vmid):
     return jsonify({
         'vmid': vmid,
         'users': vm_acl.get('users', []),
+        'groups': vm_acl.get('groups', []),
         'permissions': vm_acl.get('permissions', []),
         'inherit_role': vm_acl.get('inherit_role', True),
         'exists': bool(vm_acl)
@@ -2313,7 +2374,15 @@ def get_vm_acl(cluster_id, vmid):
 @bp.route('/api/clusters/<cluster_id>/vm-acls/<int:vmid>', methods=['PUT'])
 @require_auth(perms=['admin.users'])
 def set_vm_acl(cluster_id, vmid):
-    """Set ACL for a specific VM"""
+    """Set ACL for a specific VM.
+
+    Body: users (account names, '*' for everyone), groups (directory group names from LDAP
+    or OIDC: every member gets the VM with what the row grants, matched against the groups
+    of their last sign-in, a bare name matching the group's DN or path as well), inherit_role
+    and permissions. Without a `groups` key the row keeps the groups it has.
+
+    A group, and a change to a row that names one, needs a global admin: a group carries no
+    tenant. The same holds for a row that names an account of another tenant or '*'."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     
@@ -2336,13 +2405,34 @@ def set_vm_acl(cluster_id, vmid):
         if p not in PERMISSIONS:
             return jsonify({'error': f'Invalid permission: {p}'}), 400
 
+    # MK Dec 2026 - the row as it stands: a change to it revokes what it grants now,
+    # which is weighed below as the grant is (#635)
+    _acls_now = get_vm_acls()
+    if store_unavailable(_acls_now):
+        return jsonify({'error': 'The VM ACLs could not be read - try again',
+                        'code': 'ACL_READ_FAILED'}), 503
+    _existing = (_acls_now.get(cluster_id, {}) or {}).get(str(vmid), {}) or {}
+    _had_groups = list(_existing.get('groups') or []) if isinstance(_existing, dict) else []
+    if 'groups' in data:
+        groups, _gerr = _acl_group_names(data.get('groups'))
+        if _gerr:
+            return jsonify({'error': _gerr}), 400
+    else:
+        groups = list(_had_groups)
+
     # sec (Sep 2026): weigh what the row ACTUALLY hands out. inherit_role is the default
     # and grants a fixed ten-permission set (vm.config and vm.migrate among them) while
     # `permissions` goes unused - so the ceiling check was reading the wrong list, and a
     # delegate holding only vm.view could grant full VM control by leaving the default on.
     from pegaprox.utils.rbac import ACL_INHERITED_VM_PERMISSIONS
     _effective = list(ACL_INHERITED_VM_PERMISSIONS) if inherit_role else list(permissions)
-    _err = _authz_object_write(cluster_id, subjects=users, permissions=_effective)
+    # MK Dec 2026 - the members the row has now count as well: replacing the row takes the
+    # VM from them, the way the delete route already weighs them (#635)
+    _had_users = list(_existing.get('users') or []) if isinstance(_existing, dict) else []
+    _err = _authz_object_write(cluster_id,
+                               subjects=list(dict.fromkeys(list(users) + _had_users)),
+                               groups=list(dict.fromkeys(groups + _had_groups)),
+                               permissions=_effective)
     if _err:
         return _err
     # and the caller must actually control the VM they are writing a rule for
@@ -2358,6 +2448,7 @@ def set_vm_acl(cluster_id, vmid):
     
     acls[cluster_id][str(vmid)] = {
         'users': users,
+        'groups': groups,
         'permissions': permissions,
         'inherit_role': inherit_role,
         'modified': datetime.now().isoformat(),
@@ -2371,8 +2462,10 @@ def set_vm_acl(cluster_id, vmid):
                         'code': 'ACL_WRITE_FAILED'}), 500
     
     cluster_name = cluster_managers[cluster_id].config.name if cluster_id in cluster_managers else cluster_id
+    _gnote = f", groups: {', '.join(groups)}" if groups else ''
     log_audit(request.session['user'], 'vm.acl_updated', 
-              f"VM {vmid} ACL updated: {len(users)} users, {len(permissions)} perms", 
+              f"VM {vmid} ACL updated: {len(users)} users, {len(groups)} groups, "
+              f"{len(permissions)} perms{_gnote}",
               cluster=cluster_name)
     
     return jsonify({'success': True})
@@ -2381,14 +2474,21 @@ def set_vm_acl(cluster_id, vmid):
 @bp.route('/api/clusters/<cluster_id>/vm-acls/<int:vmid>', methods=['DELETE'])
 @require_auth(perms=['admin.users'])
 def delete_vm_acl(cluster_id, vmid):
-    """Remove VM-specific ACL (use default permissions)"""
+    """Remove VM-specific ACL (use default permissions). The audit line names the accounts and
+    groups the row granted the VM to. A row naming a group needs a global admin."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     # sec (Sep 2026): same gap as the pool-permission delete - the row's own members were
     # never weighed, so a tenant-scoped admin could drop an ACL granting access to another
     # tenant's user. Read the row first and hand its members to the gate.
-    _existing = (get_vm_acls().get(cluster_id, {}) or {}).get(str(vmid), {}) or {}
-    _err = _authz_object_write(cluster_id, subjects=list(_existing.get('users') or []))
+    _acls_now = get_vm_acls()
+    if store_unavailable(_acls_now):
+        return jsonify({'error': 'The VM ACLs could not be read - try again',
+                        'code': 'ACL_READ_FAILED'}), 503
+    _existing = (_acls_now.get(cluster_id, {}) or {}).get(str(vmid), {}) or {}
+    # and its groups: dropping a group's row revokes across every tenant its members are in
+    _err = _authz_object_write(cluster_id, subjects=list(_existing.get('users') or []),
+                               groups=list(_existing.get('groups') or []))
     if _err:
         return _err
     
@@ -2401,7 +2501,9 @@ def delete_vm_acl(cluster_id, vmid):
         if deleted:
             invalidate_vm_acls_cache()
             cluster_name = cluster_managers[cluster_id].config.name if cluster_id in cluster_managers else cluster_id
-            log_audit(request.session['user'], 'vm.acl_deleted', f"VM {vmid} ACL removed", cluster=cluster_name)
+            # MK Dec 2026 - whom the removal took the VM from, as the update line says it (#635)
+            log_audit(request.session['user'], 'vm.acl_deleted',
+                      f"VM {vmid} ACL removed{_acl_audit_names(_existing)}", cluster=cluster_name)
         
         return jsonify({'success': True, 'deleted': deleted})
     except Exception as e:

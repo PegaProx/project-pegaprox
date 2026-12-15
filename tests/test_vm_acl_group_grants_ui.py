@@ -1,0 +1,211 @@
+"""Settings > Permissions > VM Permissions takes directory groups (#635).
+
+The dialog of a VM's row had a list of accounts and nothing else. It has a field for group
+names now: Enter or Add puts a name in once (case does not count, as on the server), each
+one can be taken out again, and a name typed and not added yet is saved with the rest. A row
+with groups alone can be saved. The list of rows says how many groups a row names. A refused
+save says why (a group needs a global admin); it said nothing before.
+
+The routes are tested in test_vm_acl_group_grants_635.py. The runtime tests drive the built
+bundle in headless Chromium against the fake server of test_ha_ui.py, in Corporate Redesigned
+and Modern, which share the settings dialog. They skip where Playwright is not installed.
+MK Dec 2026
+"""
+import re
+
+import pytest
+
+from test_ha_ui import (  # noqa: F401  (browser and open_app are fixtures)
+    CLUSTER, _blocks, _classes, _read, _toasts, _wait_for_toast, browser, open_app)
+
+EM_DASH = chr(0x2014)
+KEYS = ('vmAclGroups', 'vmAclGroupAdd', 'vmAclGroupRemove', 'vmAclGroupsHint', 'vmAclRowGroups',
+        'vmAclSaveFailed', 'directoryGroupExample')
+ACLS = [{'vmid': 100, 'users': ['ann'], 'groups': ['Team-Web', 'CN=Ops,OU=Groups,DC=corp'],
+         'permissions': [], 'inherit_role': True},
+        {'vmid': 101, 'users': ['ann'], 'groups': [], 'permissions': ['vm.view'], 'inherit_role': False}]
+PUT_100 = ('PUT', '/api/clusters/c1/vm-acls/100')
+PUT_101 = ('PUT', '/api/clusters/c1/vm-acls/101')
+REFUSED = 'Access denied: group-based grants require a global admin'
+
+
+@pytest.fixture(scope='module')
+def editor():
+    modal = _read('web', 'src', 'settings_modal.js')
+    start = modal.index('// VM ACL state - NS: Dec 2025')
+    return modal[start:modal.index('// Pool Permissions functions - MK Jan 2026')] + \
+        modal[modal.index('{/* VM Permissions Sub-Tab */}'):modal.index('{/* Pool Permissions Sub-Tab - MK Jan 2026 */}')]
+
+
+# -- source ------------------------------------------------------------------------------------
+
+def test_every_key_is_in_every_language_once():
+    blocks = _blocks()
+    assert len(blocks) == 10, sorted(blocks)
+    for lang, block in blocks.items():
+        for key in KEYS:
+            assert len(re.findall(r'^ +%s: ' % key, block, re.M)) == 1, (lang, key)
+
+
+def test_placeholders_survive_and_no_em_dash(editor):
+    blocks = _blocks()
+    for key in KEYS:
+        en = re.search(r'^ +%s: (.*),$' % key, blocks['en'], re.M).group(1)
+        for lang, block in blocks.items():
+            value = re.search(r'^ +%s: (.*),$' % key, block, re.M).group(1)
+            assert sorted(re.findall(r'\{\w+\}', value)) == sorted(re.findall(r'\{\w+\}', en)), (lang, key)
+            assert EM_DASH not in value, (lang, key)
+    assert EM_DASH not in editor
+
+
+def test_every_key_is_used(editor):
+    for key in KEYS:
+        assert f"t('{key}')" in editor, key
+
+
+def test_the_group_fields_have_no_untranslated_example():
+    """The example in the group name fields (the VM row's and the pool grant's) was the English
+    word in every language."""
+    modal = _read('web', 'src', 'settings_modal.js')
+    assert 'placeholder="developers"' not in modal
+    assert modal.count("placeholder={t('directoryGroupExample')}") == 2
+
+
+def test_every_icon_exists(editor):
+    icons = _read('web', 'src', 'icons.js')
+    used = set(re.findall(r'<Icons\.(\w+)', editor))
+    missing = sorted(i for i in used if not re.search(r'^\s+%s: ' % i, icons, re.M))
+    assert not missing, missing
+
+
+def test_the_new_classes_are_in_the_static_tailwind_build(editor):
+    css = _read('static', 'css', 'tailwind.min.css') + _read('web', 'index.html.original')
+    have = {m.group(1).replace('\\', '') for m in re.finditer(r'\.((?:\\.|[A-Za-z0-9_-])+)', css)}
+    block = editor[editor.index('{/* LW Dec 2026 - directory groups with access'):]
+    block = block[:block.index('{/* Inherit role permissions */}')]
+    missing = sorted(n for n in _classes(block) if n not in have)
+    assert not missing, f'not in static/css/tailwind.min.css: {missing}'
+
+
+def test_the_bundle_was_rebuilt():
+    bundle = _read('web', 'index.html')
+    for needle in ('data-vm-acl-groups', 'data-vm-acl-group', 'data-vm-acl-row-groups', "t('vmAclGroupsHint')",
+                   'vm-acl-group-input'):
+        assert needle in bundle, needle
+
+
+# -- runtime -----------------------------------------------------------------------------------
+
+def _open(open_app, layout, put=(200, {'success': True})):
+    users = [{'username': 'ann', 'display_name': 'Ann', 'role': 'user'},
+             {'username': 'bob', 'display_name': 'Bob', 'role': 'viewer'}]
+    perms = [{'permission': p, 'description': p} for p in ('vm.view', 'vm.start', 'vm.console')]
+    vms = {'vms': [{'vmid': 100, 'name': 'web-1', 'status': 'running'},
+                   {'vmid': 101, 'name': 'db-1', 'status': 'stopped'}]}
+    app = open_app(role='standalone', layout=layout, clusters=[dict(CLUSTER)], extra={
+        ('GET', '/api/users'): (200, users),
+        ('GET', '/api/permissions'): (200, perms),
+        ('GET', '/api/clusters/c1/vm-acls'): (200, ACLS),
+        ('GET', '/api/clusters/c1/vms'): (200, vms),
+        PUT_100: put, PUT_101: put,
+    })
+    page = app.page
+    app.open_settings()
+    page.get_by_role('button', name='Permissions', exact=True).first.click()
+    page.get_by_role('button', name='VM Permissions').first.click()
+    page.locator('select').filter(has=page.locator('option', has_text='Testi')).first.select_option('c1')
+    page.locator('[data-vm-acl-row-groups="100"]').wait_for(timeout=5000)
+    return app, page
+
+
+def _edit(page, name, label='Edit'):
+    row = page.locator('div.flex.items-center.justify-between', has_text=name).last
+    row.get_by_role('button', name=label).click()
+    page.locator('[data-vm-acl-groups]').wait_for(timeout=3000)
+
+
+def _chips(page):
+    return [c.get_attribute('data-vm-acl-group') for c in page.locator('[data-vm-acl-group]').all()]
+
+
+@pytest.mark.parametrize('layout', ['corporate-redesigned', 'modern'])
+def test_runtime_a_rows_groups_are_listed_edited_and_saved(open_app, layout):
+    app, page = _open(open_app, layout)
+    summary = page.locator('[data-vm-acl-row-groups="100"]')
+    assert '2 groups' in summary.inner_text()
+    assert summary.get_attribute('title') == 'Team-Web, CN=Ops,OU=Groups,DC=corp'
+    assert page.locator('[data-vm-acl-row-groups="101"]').count() == 0
+
+    _edit(page, 'web-1')
+    assert _chips(page) == ['Team-Web', 'CN=Ops,OU=Groups,DC=corp']
+    box = page.locator('#vm-acl-group-input')
+    assert box.get_attribute('placeholder') == 'e.g. developers'
+    # Enter adds, a name in another case is the same group, Add adds as well
+    box.fill('  db-admins ')
+    box.press('Enter')
+    box.fill('TEAM-WEB')
+    box.press('Enter')
+    assert _chips(page) == ['Team-Web', 'CN=Ops,OU=Groups,DC=corp', 'db-admins']
+    assert box.input_value() == ''
+    page.get_by_role('button', name='Remove group CN=Ops,OU=Groups,DC=corp').click()
+    assert _chips(page) == ['Team-Web', 'db-admins']
+    # typed and not added: saved with the rest
+    box.fill('auditors')
+    page.get_by_role('button', name='Save', exact=True).last.click()
+    assert _wait_for_toast(page, 'VM permissions saved')
+    assert app.server.bodies['/api/clusters/c1/vm-acls/100'][-1] == {
+        'users': ['ann'], 'groups': ['Team-Web', 'db-admins', 'auditors'], 'permissions': [],
+        'inherit_role': True}
+    assert page.locator('[data-vm-acl-groups]').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_row_with_groups_alone_can_be_saved(open_app):
+    app, page = _open(open_app, 'corporate-redesigned')
+    _edit(page, 'db-1')
+    save = page.get_by_role('button', name='Save', exact=True).last
+    assert _chips(page) == []
+    page.locator('label', has_text='Ann').locator('input[type=checkbox]').uncheck()
+    assert save.is_disabled(), 'a row naming nobody'
+    page.locator('#vm-acl-group-input').fill('Team-Db')
+    assert save.is_enabled()
+    page.get_by_role('button', name='Add group').click()
+    assert save.is_enabled()
+    save.click()
+    assert _wait_for_toast(page, 'VM permissions saved')
+    body = app.server.bodies['/api/clusters/c1/vm-acls/101'][-1]
+    assert (body['users'], body['groups']) == ([], ['Team-Db'])
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_refused_save_says_why_and_keeps_the_dialog(open_app):
+    app, page = _open(open_app, 'corporate-redesigned', put=(403, {'error': REFUSED}))
+    _edit(page, 'web-1')
+    page.locator('#vm-acl-group-input').fill('Team-Db')
+    page.get_by_role('button', name='Save', exact=True).last.click()
+    assert _wait_for_toast(page, REFUSED)
+    assert not any('VM permissions saved' in t for t in _toasts(page))
+    assert page.locator('[data-vm-acl-groups]').count() == 1
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_dialog_speaks_german(open_app):
+    app = open_app(role='standalone', layout='corporate-redesigned', language='de', clusters=[dict(CLUSTER)],
+                   extra={('GET', '/api/clusters/c1/vm-acls'): (200, ACLS),
+                          ('GET', '/api/users'): (200, [{'username': 'ann', 'display_name': 'Ann', 'role': 'user'}])})
+    page = app.page
+    page.locator('body').click(position={'x': 5, 'y': 400})
+    page.keyboard.press('g')
+    page.keyboard.press(',')
+    page.get_by_role('button', name='Berechtigungen', exact=True).first.click()
+    page.get_by_role('button', name='VM-Berechtigungen').first.click()
+    page.locator('select').filter(has=page.locator('option', has_text='Testi')).first.select_option('c1')
+    page.locator('[data-vm-acl-row-groups="100"]').wait_for(timeout=5000)
+    assert '2 Gruppen' in page.locator('[data-vm-acl-row-groups="100"]').inner_text()
+    _edit(page, 'VM 100', 'Bearbeiten')
+    groups = page.locator('[data-vm-acl-groups]')
+    assert 'Gruppen mit Zugriff' in groups.inner_text()
+    assert 'Verzeichnisgruppen aus LDAP oder OIDC' in groups.inner_text()
+    assert page.locator('#vm-acl-group-input').get_attribute('placeholder') == 'z. B. Entwickler'
+    assert groups.get_by_role('button', name='Gruppe Team-Web entfernen').count() == 1
+    assert not app.errors, app.errors

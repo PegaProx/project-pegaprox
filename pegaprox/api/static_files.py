@@ -401,7 +401,9 @@ def check_pool_permission(cluster_id: str, vmid: int, vm_type: str, required_per
 @require_auth(perms=['admin.users'])
 @unambiguous_account
 def get_user_vm_access(username):
-    """Get all VMs a user has explicit access to"""
+    """Get all VMs a user has explicit access to: the VM ACL rows that name the account, a
+    group of it (as its last sign-in stored them) or '*'. Each entry says which by `via`:
+    'user', 'group' (with the row's `groups` that matched) or 'wildcard'."""
     users = load_users()
     username = find_user_key(users, username)  # exact key, then lower-cased (#1141)
     if username is None:
@@ -415,16 +417,33 @@ def get_user_vm_access(username):
 
     acls = get_vm_acls()
     access = []
-    
+    # MK Dec 2026 - the rows naming one of the account's directory groups as well. A list
+    # without them because the groups could not be read would say less than the account holds (#635)
+    from pegaprox.utils.rbac import acl_row_groups, acl_group_keys_for
+    try:
+        gkeys = acl_group_keys_for([a for rows in acls.values() for a in (rows or {}).values()],
+                                   username)
+    except Exception as e:
+        logging.error(f"[VM-ACL] directory groups of '{username}' unread: {e}")
+        return jsonify({'error': 'The directory groups of this account could not be read',
+                        'code': 'GROUPS_UNREAD'}), 503
+
     for cluster_id, cluster_acls in acls.items():
         for vmid, acl in cluster_acls.items():
-            if acl_grants_user(acl, username):
-                access.append({
+            if acl_grants_user(acl, username, gkeys):
+                entry = {
                     'cluster_id': cluster_id,
                     'vmid': int(vmid),
                     'permissions': acl.get('permissions', []),
-                    'inherit_role': acl.get('inherit_role', True)
-                })
+                    'inherit_role': acl.get('inherit_role', True),
+                    'via': 'user',
+                }
+                if username not in (acl.get('users') or []):
+                    matched = [g for g in acl_row_groups(acl) if g.strip().lower() in gkeys]
+                    entry['via'] = 'group' if matched else 'wildcard'
+                    if matched:
+                        entry['groups'] = matched
+                access.append(entry)
     
     return jsonify(access)
 

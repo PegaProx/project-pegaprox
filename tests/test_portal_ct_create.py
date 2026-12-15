@@ -347,6 +347,19 @@ def test_the_grant_writes_only_its_own_row(api, mgr, seed, monkeypatch):
     assert rows['200']['users'] == ['cust'] and '150' not in rows, rows
 
 
+def test_the_grant_names_no_group_an_old_row_on_the_id_named(api, mgr, seed):
+    """As for a VM: the grant says no group, or the groups of a row left on the id got the
+    customer's container. MK Dec 2026 (#635)"""
+    from pegaprox.core.db import get_db
+    seed.vm_acl('cluster_a', 200, ['old'], groups=['Team-Web'])
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    row = get_db().get_all_vm_acls()['cluster_a']['200']
+    assert (row['users'], row['groups']) == (['cust'], [])
+
+
 def test_a_failed_grant_is_said_and_audited_and_leaves_no_row(api, mgr, monkeypatch):
     """The customer would never see the container, and was told it was created. It cannot be
     removed while PVE's task runs, so the hoster learns of it from the audit log."""
