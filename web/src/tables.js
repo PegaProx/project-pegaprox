@@ -1307,7 +1307,227 @@
         // LW Oct 2026 - optional columns of the guest table, in this order. Both come from what
         // the list already carries, no call per guest: the agent from the server's agent sweep,
         // the throughput from PVE's read/write counters
-        const VM_LIST_EXTRA_COLS = ['agent', 'diskio'];
+        // LW Dec 2026 - every column of the two guest lists but ID, name, status and the actions can be
+        // switched off now (#1225); on: shown until the account picks. pegaprox/core/list_columns.py
+        // keeps the same ids, a test holds the two together
+        const GUEST_LIST_COLUMNS = {
+            all_guests: [
+                { id: 'cluster', on: true }, { id: 'node', on: true }, { id: 'cpu', on: true }, { id: 'mem', on: true },
+                { id: 'disk', on: true }, { id: 'uptime', on: true }, { id: 'ip', on: true }, { id: 'tags', on: true },
+                { id: 'pool', on: false }, { id: 'notes', on: false },
+            ],
+            resources: [
+                { id: 'type', on: true }, { id: 'node', on: true }, { id: 'ip', on: true }, { id: 'cpu', on: true },
+                { id: 'mem', on: true }, { id: 'disk', on: true }, { id: 'agent', on: false }, { id: 'diskio', on: false },
+                { id: 'pool', on: false }, { id: 'notes', on: false },
+            ],
+        };
+        const LIST_COLS_CACHE = 'pegaprox-listcols';
+        // the sort keys of the Resources list whose column can be switched off
+        const RESOURCE_SORT_PICK = { type: 'type', node: 'node', ip: 'ip', cpu_percent: 'cpu', mem: 'mem', disk: 'disk',
+            agent: 'agent', diskio: 'diskio', pool: 'pool' };
+
+        // LW Dec 2026 - which columns a guest list shows (#1225). The choice is the account's and lives on
+        // the server (/api/user/list-columns), per list and per view: every guest, VMs only, containers
+        // only. A view without a choice of its own shows what 'all' shows. The browser keeps a copy to
+        // draw the list before the server answers; once it answers, its choice wins. Where it holds none,
+        // the Resources list takes the agent and disk I/O pick it kept before (pegaprox-vmcols-<user>).
+        // A choice the server could not keep (a standby that does not forward) is marked _local and stays
+        // in this browser over what the server says, and the menu says so
+        function useGuestListColumns(list, view, authFetch, username) {
+            const cacheKey = `${LIST_COLS_CACHE}-${username || '_'}-${list}`;
+            const before = () => {
+                if (list !== 'resources') return {};
+                try {
+                    const old = JSON.parse(localStorage.getItem(`pegaprox-vmcols-${username || '_'}`) || 'null');
+                    if (Array.isArray(old) && old.length) return { all: { agent: old.includes('agent'), diskio: old.includes('diskio') } };
+                } catch (e) {}
+                return {};
+            };
+            const [saved, setSaved] = useState(() => {
+                try {
+                    const v = JSON.parse(localStorage.getItem(cacheKey) || 'null');
+                    if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+                } catch (e) {}
+                return before();
+            });
+            const store = (next) => {
+                try { localStorage.setItem(cacheKey, JSON.stringify(next)); } catch (e) {}
+                return next;
+            };
+            useEffect(() => {
+                if (!authFetch) return;
+                let gone = false;
+                (async () => {
+                    const res = await authFetch(`${API_URL}/user/list-columns`);
+                    const body = res && res.ok ? await res.json().catch(() => null) : null;
+                    if (gone || !body || !body.lists || typeof body.lists !== 'object') return;
+                    const mine = body.lists[list];
+                    setSaved(prev => (prev && prev._local) ? prev : store(mine && typeof mine === 'object' ? mine : before()));
+                })();
+                return () => { gone = true; };
+            }, [list, username]);
+            const shown = useMemo(() => {
+                const out = {};
+                (GUEST_LIST_COLUMNS[list] || []).forEach(c => { out[c.id] = c.on; });
+                const pick = (view !== 'all' && saved[view]) || saved.all || {};
+                Object.keys(out).forEach(k => { if (typeof pick[k] === 'boolean') out[k] = pick[k]; });
+                return out;
+            }, [list, view, saved]);
+            const send = async (body) => {
+                if (!authFetch) return;
+                const res = await authFetch(`${API_URL}/user/list-columns`, {
+                    method: 'PUT', quiet: true, headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ list, view, ...body }),
+                });
+                const kept = !!(res && res.ok);
+                setSaved(prev => {
+                    const next = { ...prev };
+                    if (kept) delete next._local; else next._local = true;
+                    return store(next);
+                });
+            };
+            const toggle = (id) => {
+                const next = { ...shown, [id]: !shown[id] };
+                setSaved(prev => store({ ...prev, [view]: next }));
+                send({ columns: next });
+            };
+            const reset = () => {
+                setSaved(prev => {
+                    const next = { ...prev };
+                    delete next[view];
+                    return store(next);
+                });
+                send({ reset: true });
+            };
+            return { shown, toggle, reset, own: !!saved[view], local: !!saved._local };
+        }
+
+        // the column picker of a guest list: what each column is, for the account's choice above
+        function GuestColumnPicker({ list, view, cols, corp }) {
+            const { t } = useTranslation();
+            const [open, setOpen] = useState(false);
+            const ref = useRef(null);
+            // a click anywhere else or Escape closes it
+            useEffect(() => {
+                if (!open) return;
+                const away = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+                const esc = (e) => { if (e.key === 'Escape') setOpen(false); };
+                document.addEventListener('mousedown', away);
+                document.addEventListener('keydown', esc);
+                return () => { document.removeEventListener('mousedown', away); document.removeEventListener('keydown', esc); };
+            }, [open]);
+            const text = {
+                cluster: [t('cluster')], node: [t('node')], type: [t('type')], cpu: ['CPU'], mem: ['RAM'], disk: [t('disk')],
+                uptime: [t('uptime')], ip: [t('ipAddress')], tags: [t('tags')],
+                agent: [t('listColAgent'), t('listColAgentHint')], diskio: [t('listColDiskIo'), t('listColDiskIoHint')],
+                pool: [t('pool'), t('colPickPoolHint')], notes: [t('notes'), t('colPickNotesHint')],
+            };
+            const heading = { all: t('colPickForAll'), qemu: t('colPickForVms'), lxc: t('colPickForCts') };
+            return (
+                <div className="relative" ref={ref}>
+                    <button type="button" onClick={() => setOpen(v => !v)} data-col-picker title={t('listColumns')} aria-expanded={open}
+                        className={corp ? `corp-toolbar-filter ${cols.own ? 'active' : ''}`
+                            : 'flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-proxmox-dark text-gray-400 hover:text-white border border-proxmox-border'}>
+                        {!corp && <Icons.Settings />}
+                        {t('listColumns')}
+                    </button>
+                    {open && (
+                        <div className="absolute right-0 top-full mt-1 w-64 bg-proxmox-card border border-proxmox-border rounded-lg shadow-xl z-50 py-1" data-col-menu data-col-view={view}>
+                            <div className="px-3 py-1.5 text-xs text-gray-500" data-col-heading>{heading[view]}</div>
+                            <div className="overflow-y-auto" style={{ maxHeight: 'min(420px, 60vh)' }}>
+                                {(GUEST_LIST_COLUMNS[list] || []).map(c => (
+                                    <label key={c.id} data-col-toggle={c.id} className="flex items-start gap-2 px-3 py-2 text-sm text-gray-300 hover:bg-proxmox-hover cursor-pointer">
+                                        <input type="checkbox" checked={!!cols.shown[c.id]} onChange={() => cols.toggle(c.id)} className="w-4 h-4 mt-0.5 rounded" />
+                                        <span className="flex-1 min-w-0">
+                                            <span className="block">{text[c.id][0]}</span>
+                                            {text[c.id][1] && <span className="block text-xs text-gray-500">{text[c.id][1]}</span>}
+                                        </span>
+                                    </label>
+                                ))}
+                            </div>
+                            {cols.own && (
+                                <button type="button" data-col-reset onClick={cols.reset}
+                                    className="block w-full text-left px-3 py-2 text-xs text-gray-400 hover:text-white hover:bg-proxmox-hover border-t border-proxmox-border">
+                                    {view === 'all' ? t('colPickDefaults') : t('colPickSameAsAll')}
+                                </button>
+                            )}
+                            {cols.local && <div data-col-local className="px-3 py-1.5 text-xs text-yellow-400">{t('colPickLocalOnly')}</div>}
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - the Notes column (#1225): one line cut with an ellipsis, never a taller row or a
+        // wider table. The whole text shows on hover, and on a click in a panel over the list. state as the
+        // server says it: ok (text '' for a guest without notes), pending (not read yet), unsupported;
+        // failed where the list could not ask, nothing while it asks
+        function GuestNotesCell({ state, text, cut }) {
+            const { t } = useTranslation();
+            const [at, setAt] = useState(null);
+            const btn = useRef(null);
+            const panel = useRef(null);
+            useEffect(() => {
+                if (!at) return;
+                const away = (e) => {
+                    if (panel.current && panel.current.contains(e.target)) return;
+                    if (btn.current && btn.current.contains(e.target)) return;
+                    setAt(null);
+                };
+                const esc = (e) => { if (e.key === 'Escape') setAt(null); };
+                const gone = (e) => { if (!(panel.current && panel.current.contains(e.target))) setAt(null); };
+                const resized = () => setAt(null);
+                document.addEventListener('mousedown', away);
+                document.addEventListener('keydown', esc);
+                window.addEventListener('scroll', gone, true);
+                window.addEventListener('resize', resized);
+                return () => {
+                    document.removeEventListener('mousedown', away);
+                    document.removeEventListener('keydown', esc);
+                    window.removeEventListener('scroll', gone, true);
+                    window.removeEventListener('resize', resized);
+                };
+            }, [at]);
+            if (state === 'pending') {
+                return <span data-notes="pending" className="text-xs italic text-gray-500 whitespace-nowrap" title={t('guestNotesPendingHint')}>{t('guestNotesPending')}</span>;
+            }
+            if (state === 'unsupported') return <span data-notes="unsupported" className="text-xs text-gray-500" title={t('guestNotesUnsupported')}>-</span>;
+            if (state === 'failed') return <span data-notes="failed" className="text-xs text-yellow-400" title={t('guestNotesFailed')}>?</span>;
+            if (state !== 'ok') return <span data-notes="loading" className="text-xs text-gray-500">...</span>;
+            if (!text) return <span data-notes="empty" className="text-xs text-gray-500" title={t('guestNotesEmpty')}>-</span>;
+            const line = text.replace(/\s+/g, ' ').trim();
+            const open = () => {
+                const r = btn.current.getBoundingClientRect();
+                const width = Math.min(448, window.innerWidth - 16);
+                const left = Math.max(8, Math.min(r.left, window.innerWidth - 8 - width));
+                // below the cell, or above it where the window ends
+                setAt(window.innerHeight - r.bottom > 240 ? { left, width, top: r.bottom + 4 } : { left, width, bottom: window.innerHeight - r.top + 4 });
+            };
+            // the hidden copy sizes the column: as wide as the line up to 320 pixels where the row has room,
+            // down to 6rem where it has not, so the notes give way before another column wraps. The line
+            // itself adds nothing to the width of the column (width 0, as wide as the cell)
+            return (<>
+                <div style={{ minWidth: '6rem' }}>
+                    <span aria-hidden="true" className="block text-xs"
+                        style={{ maxWidth: '320px', height: 0, overflow: 'hidden', visibility: 'hidden', whiteSpace: 'normal', wordBreak: 'break-all' }}>{line}</span>
+                    <button type="button" ref={btn} data-notes="ok" title={cut ? `${text}\n...` : text} aria-expanded={!!at}
+                        onClick={() => (at ? setAt(null) : open())}
+                        className="block truncate text-left text-xs text-gray-300 hover:text-white" style={{ width: 0, minWidth: '100%' }}>
+                        {line}
+                    </button>
+                </div>
+                {at && ReactDOM.createPortal(
+                    <div ref={panel} data-notes-panel role="dialog" aria-label={t('notes')}
+                        className="fixed z-50 bg-proxmox-card border border-proxmox-border rounded-lg shadow-xl p-3 text-xs text-gray-200 overflow-auto whitespace-pre-wrap break-words"
+                        style={{ left: at.left, width: at.width, top: at.top, bottom: at.bottom, maxHeight: 'min(320px, 60vh)' }}>
+                        {text}
+                        {cut && <div data-notes-cut className="mt-2 italic text-gray-500">{t('guestNotesCut')}</div>}
+                    </div>,
+                    document.body
+                )}
+            </>);
+        }
 
         // the counters are bytes since the guest started, and uptime comes from the same
         // pvestatd sample, so two samples give bytes per second whatever the refresh rhythm
@@ -1375,31 +1595,12 @@
             const [sortBy, setSortBy] = useState(_savedSort.by || 'vmid');
             const [sortDir, setSortDir] = useState(_savedSort.dir || 'asc');
             // the optional columns, kept per user next to the sort
-            const _colsKey = `pegaprox-vmcols-${user?.username || '_'}`;
-            const [extraCols, setExtraCols] = useState(() => {
-                try {
-                    const v = JSON.parse(localStorage.getItem(_colsKey) || '[]');
-                    return Array.isArray(v) ? VM_LIST_EXTRA_COLS.filter(k => v.includes(k)) : [];
-                } catch (e) { return []; }
-            });
-            const [showColMenu, setShowColMenu] = useState(false);
-            const colMenuRef = useRef(null);
-            // a click anywhere else or Escape closes the column menu
-            useEffect(() => {
-                if (!showColMenu) return;
-                const away = (e) => { if (colMenuRef.current && !colMenuRef.current.contains(e.target)) setShowColMenu(false); };
-                const esc = (e) => { if (e.key === 'Escape') setShowColMenu(false); };
-                document.addEventListener('mousedown', away);
-                document.addEventListener('keydown', esc);
-                return () => { document.removeEventListener('mousedown', away); document.removeEventListener('keydown', esc); };
-            }, [showColMenu]);
-            const toggleExtraCol = (key) => {
-                const next = VM_LIST_EXTRA_COLS.filter(k => (k === key) !== extraCols.includes(k));
-                setExtraCols(next);
-                try { localStorage.setItem(_colsKey, JSON.stringify(next)); } catch (e) {}
-            };
-            const showAgent = extraCols.includes('agent');
-            const showIo = extraCols.includes('diskio');
+            // LW Dec 2026 - on the server now, apart for VMs and containers (#1225): the filter says which
+            const colView = filter === 'vm' ? 'qemu' : filter === 'lxc' ? 'lxc' : 'all';
+            const cols = useGuestListColumns('resources', colView, authFetch, user?.username);
+            const on = (k) => !!cols.shown[k];
+            const showAgent = on('agent');
+            const showIo = on('diskio');
             const ioKey = (r) => `${r._clusterId || clusterId}:${r.vmid}`;
             const ioRef = useRef(new Map());
             const ioFedRef = useRef(null);
@@ -1540,6 +1741,33 @@
             // render of the list asked it again, many times a second for each open tab
             const ipRetryAt = useRef({});
 
+            // LW Dec 2026 - notes:<text> in the search field finds guests by their PVE notes (#1225). The
+            // browser holds the notes of one page at most, so the server looks in its guest index, once per
+            // cluster of the list, and says how many guests it has not read yet
+            const notesKey = (r) => `${r._clusterId || clusterId}:${r.vmid}`;
+            const notesQuery = (() => {
+                const m = /^notes:\s*(.+)$/i.exec(search.trim());
+                return m ? m[1].trim().toLowerCase().slice(0, 200) : '';
+            })();
+            const [notesHits, setNotesHits] = useState(null);
+            useEffect(() => {
+                if (!notesQuery || !authFetch) { setNotesHits(null); return; }
+                let gone = false;
+                const timer = setTimeout(async () => {
+                    const ids = new Set();
+                    let pending = 0, failed = false;
+                    for (const cid of [...new Set((resources || []).map(r => r._clusterId || clusterId))]) {
+                        const res = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/guest-notes?q=${encodeURIComponent(notesQuery)}`);
+                        const body = res && res.ok ? await res.json().catch(() => null) : null;
+                        if (!body || !Array.isArray(body.matches)) { failed = true; continue; }
+                        body.matches.forEach(v => ids.add(`${cid}:${v}`));
+                        pending += Number(body.pending) || 0;
+                    }
+                    if (!gone) setNotesHits({ q: notesQuery, ids, pending, failed });
+                }, 350);
+                return () => { gone = true; clearTimeout(timer); };
+            }, [notesQuery, clusterId]);
+
             const filterLabels = {
                 all: t('all'),
                 running: t('active'),
@@ -1566,7 +1794,9 @@
                 let filtered = resources.filter(r => {
                     // search by name, vmid, ip, node, or tags
                     const s = search.toLowerCase();
-                    const matchesSearch = !search ||
+                    const matchesSearch = notesQuery
+                        ? !!(notesHits && notesHits.q === notesQuery && notesHits.ids.has(notesKey(r)))
+                        : !search ||
                         r.name?.toLowerCase().includes(s) ||
                         r.vmid?.toString().includes(s) ||
                         (r.node || '').toLowerCase().includes(s) ||
@@ -1584,7 +1814,7 @@
                 });
                 
                 // sort; a saved sort on a column that is switched off falls back to the ID
-                const by = VM_LIST_EXTRA_COLS.includes(sortBy) && !extraCols.includes(sortBy) ? 'vmid' : sortBy;
+                const by = RESOURCE_SORT_PICK[sortBy] && !cols.shown[RESOURCE_SORT_PICK[sortBy]] ? 'vmid' : sortBy;
                 filtered.sort((a, b) => {
                     const dir = sortDir === 'asc' ? 1 : -1;
                     if (by === 'ip') {  // NS #431: per-octet numeric, not lexical
@@ -1592,6 +1822,8 @@
                     }
                     if (by === 'agent') return (agentRank(a) - agentRank(b)) * dir;
                     if (by === 'diskio') return (ioTotal(a) - ioTotal(b)) * dir;
+                    // guests in no pool first going up
+                    if (by === 'pool') return String(a.pool || '').localeCompare(String(b.pool || '')) * dir;
                     const aVal = a[by];
                     const bVal = b[by];
                     if (typeof aVal === 'number') return(aVal - bVal) * dir;
@@ -1599,7 +1831,7 @@
                 });
 
                 return filtered;
-            }, [resources, search, filter, nodeFilter, tagFilter, sortBy, sortDir, ipTick, extraCols, ioSortRates]);
+            }, [resources, search, filter, nodeFilter, tagFilter, sortBy, sortDir, ipTick, cols.shown, ioSortRates, notesQuery, notesHits]);
             
             // Reset page when filters change - MK Jan 2026
             // NS: Also reset when cluster changes (via clusterId) to avoid showing empty page
@@ -1827,33 +2059,46 @@
                 return groups;
             }, [filteredResources]);
 
-            const extraColText = {
-                agent: [t('listColAgent'), t('listColAgentHint')],
-                diskio: [t('listColDiskIo'), t('listColDiskIoHint')],
-            };
-            const colPicker = (corp) => (
-                <div className="relative" ref={colMenuRef}>
-                    <button onClick={() => setShowColMenu(v => !v)} data-col-picker title={t('listColumns')}
-                        className={corp ? `corp-toolbar-filter ${extraCols.length ? 'active' : ''}`
-                            : 'flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-proxmox-dark text-gray-400 hover:text-white border border-proxmox-border'}>
-                        {!corp && <Icons.Settings />}
-                        {t('listColumns')}
-                    </button>
-                    {showColMenu && (
-                        <div className="absolute right-0 top-full mt-1 w-64 bg-proxmox-card border border-proxmox-border rounded-lg shadow-xl z-50 py-1" data-col-menu>
-                            {VM_LIST_EXTRA_COLS.map(k => (
-                                <label key={k} data-col-toggle={k} className="flex items-start gap-2 px-3 py-2 text-sm text-gray-300 hover:bg-proxmox-hover cursor-pointer">
-                                    <input type="checkbox" checked={extraCols.includes(k)} onChange={() => toggleExtraCol(k)} className="w-4 h-4 mt-0.5 rounded" />
-                                    <span className="flex-1 min-w-0">
-                                        <span className="block">{extraColText[k][0]}</span>
-                                        <span className="block text-xs text-gray-500">{extraColText[k][1]}</span>
-                                    </span>
-                                </label>
-                            ))}
-                        </div>
-                    )}
-                </div>
-            );
+            const colPicker = (corp) => <GuestColumnPicker list="resources" view={colView} cols={cols} corp={corp} />;
+
+            // LW Dec 2026 - the notes of the guests of the page (#1225), from the server's guest index: one
+            // request per cluster of the page, again when the page shows other guests and every minute,
+            // since the index reads the configs in the background. Never a read of Proxmox VE per guest
+            const showNotes = viewMode === 'table' && on('notes');
+            const [notesOf, setNotesOf] = useState({});
+            const [notesTick, setNotesTick] = useState(0);
+            const notesPage = showNotes ? paginatedResources.map(notesKey).join(',') : '';
+            useEffect(() => {
+                if (!showNotes) return;
+                const id = setInterval(() => { if (!document.hidden) setNotesTick(n => n + 1); }, 60000);
+                return () => clearInterval(id);
+            }, [showNotes]);
+            useEffect(() => {
+                if (!notesPage || !authFetch) return;
+                let gone = false;
+                const byCluster = {};
+                paginatedResources.forEach(r => {
+                    const cid = r._clusterId || clusterId;
+                    (byCluster[cid] = byCluster[cid] || []).push(r.vmid);
+                });
+                Object.entries(byCluster).forEach(async ([cid, ids]) => {
+                    const res = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/guest-notes?vmids=${ids.join(',')}`);
+                    const body = res && res.ok ? await res.json().catch(() => null) : null;
+                    if (gone) return;
+                    setNotesOf(prev => {
+                        const next = { ...prev };
+                        ids.forEach(v => {
+                            const k = `${cid}:${v}`;
+                            // a read that failed leaves what an earlier one brought
+                            if (!body) { if (!next[k] || next[k].state !== 'ok') next[k] = { state: 'failed' }; }
+                            else if (body.supported === false) next[k] = { state: 'unsupported' };
+                            else next[k] = (body.notes || {})[String(v)] || { state: 'pending' };
+                        });
+                        return next;
+                    });
+                });
+                return () => { gone = true; };
+            }, [notesPage, notesTick]);
 
             const agentCell = (r) => {
                 if (r.type !== 'qemu' || r.status !== 'running' || typeof r.agent_running !== 'boolean') {
@@ -1887,17 +2132,19 @@
             const tableCols = [
                 { key: 'vmid', label: 'ID' },
                 { key: 'name', label: t('name') },
-                { key: 'type', label: t('type') },
-                { key: 'node', label: t('node') },
-                { key: 'ip', label: 'IP' },
-                { key: 'cpu_percent', label: 'CPU' },
-                { key: 'mem', label: 'RAM' },
-                { key: 'disk', label: t('disk') },
-                ...(showAgent ? [{ key: 'agent', label: t('listColAgent') }] : []),
-                ...(showIo ? [{ key: 'diskio', label: t('listColDiskIo') }] : []),
+                { key: 'type', pick: 'type', label: t('type') },
+                { key: 'node', pick: 'node', label: t('node') },
+                { key: 'ip', pick: 'ip', label: 'IP' },
+                { key: 'cpu_percent', pick: 'cpu', label: 'CPU' },
+                { key: 'mem', pick: 'mem', label: 'RAM' },
+                { key: 'disk', pick: 'disk', label: t('disk') },
+                { key: 'agent', pick: 'agent', label: t('listColAgent') },
+                { key: 'diskio', pick: 'diskio', label: t('listColDiskIo') },
+                { key: 'pool', pick: 'pool', label: t('pool') },
+                { key: 'notes', pick: 'notes', label: t('notes'), noSort: true },
                 { key: 'status', label: t('status') },
                 { key: 'actions', label: t('actions') },
-            ];
+            ].filter(c => !c.pick || on(c.pick));
 
             return(
                 <div className={isCorporate ? 'space-y-0' : 'space-y-4'}>
@@ -2089,6 +2336,15 @@
                             >
                                 {t('deselectAll')}
                             </button>
+                        </div>
+                    )}
+
+                    {notesQuery && (
+                        <div data-notes-search className={`text-xs text-gray-500 ${isCorporate ? 'px-2 py-1' : ''}`}>
+                            {!notesHits || notesHits.q !== notesQuery ? t('guestNotesSearching')
+                                : notesHits.failed ? t('guestNotesFailed')
+                                : notesHits.pending ? fillText(t('guestNotesSearchPending'), { n: notesHits.pending })
+                                : t('guestNotesSearchAll')}
                         </div>
                     )}
 
@@ -2512,8 +2768,10 @@
                                                                 count30d: backupStatus[resource.vmid].count_30d,
                                                             })}
                                                         </div>
+                                                        {/* LW Dec 2026 - in one line (#1225): a column picked on takes width from the
+                                                            notes, not a second line of tags; a list that does not fit scrolls */}
                                                         {resource.tags && (
-                                                            <div className="flex flex-wrap gap-1 mt-1">
+                                                            <div className="flex gap-1 mt-1">
                                                                 {(Array.isArray(resource.tags) ? resource.tags : resource.tags.split(';')).filter(t => t.trim()).slice(0, 3).map((tag, i) => (
                                                                     <span key={i} className="px-1.5 py-0.5 text-xs rounded bg-proxmox-orange/20 text-proxmox-orange">
                                                                         {tag.trim()}
@@ -2528,7 +2786,7 @@
                                                         )}
                                                     </div>
                                                 </td>
-                                                <td className="px-4 py-3">
+                                                {on('type') && <td className="px-4 py-3">
                                                     <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium ${
                                                         isGuestTemplate(resource)
                                                             ? 'bg-gray-200/60 text-gray-700 border border-gray-300/40'
@@ -2542,14 +2800,14 @@
                                                             <span className="text-amber-300">({getTemplateLabel(t)})</span>
                                                         )}
                                                     </span>
-                                                </td>
-                                                <td className="px-4 py-3">
+                                                </td>}
+                                                {on('node') && <td className="px-4 py-3">
                                                     <span className="text-sm text-gray-300 truncate block" style={{maxWidth:'min(140px, 12vw)'}} title={resource.node}>{resource.node}</span>
-                                                </td>
-                                                <td className="px-4 py-3">
+                                                </td>}
+                                                {on('ip') && <td className="px-4 py-3">
                                                     <span className="text-xs font-mono text-gray-400">{getIp(resource) || '-'}</span>
-                                                </td>
-                                                <td className="px-4 py-3">
+                                                </td>}
+                                                {on('cpu') && <td className="px-4 py-3">
                                                     <div className="flex items-center gap-2">
                                                         <div className="flex-1 max-w-[60px]">
                                                             <div className="h-1.5 rounded-full bg-proxmox-border overflow-hidden">
@@ -2570,8 +2828,8 @@
                                                             return <svg width="30" height="10" className="corp-vm-sparkline"><polyline fill="none" stroke="#49afd9" strokeWidth="1" points={pts} /></svg>;
                                                         })()}
                                                     </div>
-                                                </td>
-                                                <td className="px-4 py-3">
+                                                </td>}
+                                                {on('mem') && <td className="px-4 py-3">
                                                     <div className="flex items-center gap-2">
                                                         <div className="flex-1 max-w-[60px]">
                                                             <div className="h-1.5 rounded-full bg-proxmox-border overflow-hidden">
@@ -2595,8 +2853,8 @@
                                                             return <svg width="30" height="10" className="corp-vm-sparkline"><polyline fill="none" stroke="#9b59b6" strokeWidth="1" points={pts} /></svg>;
                                                         })()}
                                                     </div>
-                                                </td>
-                                                <td className="px-4 py-3">
+                                                </td>}
+                                                {on('disk') && <td className="px-4 py-3">
                                                     <div className="flex items-center gap-2">
                                                         {resource.disk > 0 && (
                                                         <div className="flex-1 max-w-[60px]">
@@ -2615,9 +2873,15 @@
                                                             {resource.disk > 0 ? `${formatBytes(resource.disk)} / ${formatBytes(resource.maxdisk || 0)}` : formatBytes(resource.maxdisk || 0)}
                                                         </span>
                                                     </div>
-                                                </td>
+                                                </td>}
                                                 {showAgent && <td className="px-4 py-3" data-col="agent">{agentCell(resource)}</td>}
                                                 {showIo && <td className="px-4 py-3" data-col="diskio">{ioCell(resource)}</td>}
+                                                {on('pool') && (
+                                                    <td className="px-4 py-3" data-col="pool">
+                                                        <span className="text-sm text-gray-300 truncate block" style={{maxWidth:'min(140px, 12vw)'}} title={resource.pool || undefined}>{resource.pool || '-'}</span>
+                                                    </td>
+                                                )}
+                                                {on('notes') && <td className="px-4 py-3" data-col="notes"><GuestNotesCell {...(notesOf[notesKey(resource)] || {})} /></td>}
                                                 <td className="px-4 py-3">
                                                     <span className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium ${
                                                         resource.status === 'running'
@@ -3141,7 +3405,7 @@
 
         function AllGuestsView({ clusters, remoteGuests, authFetch, addToast, onOpenGuest, onBulkMigrate }) {
             const { t, language } = useTranslation();
-            const { haReadOnly } = useAuth();
+            const { haReadOnly, user } = useAuth();
             const { isCorporate } = useLayout();
             const acts = !haReadOnly;
             const [query, setQuery] = useState('');
@@ -3160,6 +3424,10 @@
                         && (!view.status || (view.status === 'other' ? !['running', 'stopped'].includes(g.status) : g.status === view.status)))
                     .sort((x, y) => String(x.g.name || '').localeCompare(String(y.g.name || '')));
             }, [remoteGuests, view.q, view.status]);
+            // LW Dec 2026 - the columns of the table are the account's, apart for VMs and containers (#1225)
+            const colView = view.type === 'qemu' ? 'qemu' : view.type === 'lxc' ? 'lxc' : 'all';
+            const cols = useGuestListColumns('all_guests', colView, authFetch, user?.username);
+            const withNotes = !!cols.shown.notes;
             const [data, setData] = useState(null);
             const [loading, setLoading] = useState(false);
             // the text filter takes the expressions of the global search; one the server cannot read
@@ -3186,6 +3454,8 @@
                 setLoading(true);
                 const p = new URLSearchParams({ limit: String(view.size), offset: String(view.page * view.size), sort: view.by, dir: view.dir });
                 ['q', 'cluster', 'status', 'type', 'tag'].forEach(k => { if (view[k]) p.set(k, view[k]); });
+                // the notes come with the page only while their column shows
+                if (withNotes) p.set('notes', '1');
                 const res = await authFetch(`${API_URL}/inventory/guests/page?${p.toString()}`);
                 const body = res && res.ok ? await res.json().catch(() => null) : null;
                 const refused = res && res.status === 400 ? await res.json().catch(() => null) : null;
@@ -3209,7 +3479,11 @@
                     return changed ? next : prev;
                 });
             };
-            useEffect(() => { load(); }, [view, tick]);
+            useEffect(() => { load(); }, [view, tick, withNotes]);
+            // a column that is switched off sorts no more
+            useEffect(() => {
+                if (GUEST_LIST_COLUMNS.all_guests.some(c => c.id === view.by) && !cols.shown[view.by]) refine({ by: 'name', dir: 'asc' });
+            }, [cols.shown, view.by]);
             useEffect(() => {
                 const id = setInterval(() => { if (!document.hidden) setTick(n => n + 1); }, ALL_GUESTS_POLL_MS);
                 return () => clearInterval(id);
@@ -3286,11 +3560,14 @@
                 ? { ...v, dir: v.dir === 'asc' ? 'desc' : 'asc', page: 0 }
                 : { ...v, by, dir: ['name', 'vmid', 'cluster', 'node', 'status'].includes(by) ? 'asc' : 'desc', page: 0 });
             const columns = [
-                { by: 'vmid', label: 'ID' }, { by: 'name', label: t('name') }, { by: 'cluster', label: t('cluster') },
-                { by: 'node', label: t('node') }, { by: 'status', label: t('status') }, { by: 'cpu', label: 'CPU' },
-                { by: 'mem', label: 'RAM' }, { by: 'disk', label: t('disk') }, { by: 'uptime', label: t('uptime') },
-                { by: '', label: 'IP' }, { by: '', label: t('tags') },
-            ];
+                { key: 'vmid', by: 'vmid', label: 'ID' }, { key: 'name', by: 'name', label: t('name') },
+                { key: 'cluster', by: 'cluster', label: t('cluster'), pick: true }, { key: 'node', by: 'node', label: t('node'), pick: true },
+                { key: 'status', by: 'status', label: t('status') }, { key: 'cpu', by: 'cpu', label: 'CPU', pick: true },
+                { key: 'mem', by: 'mem', label: 'RAM', pick: true }, { key: 'disk', by: 'disk', label: t('disk'), pick: true },
+                { key: 'uptime', by: 'uptime', label: t('uptime'), pick: true },
+                { key: 'ip', by: '', label: 'IP', pick: true }, { key: 'tags', by: '', label: t('tags'), pick: true },
+                { key: 'pool', by: 'pool', label: t('pool'), pick: true }, { key: 'notes', by: '', label: t('notes'), pick: true },
+            ].filter(c => !c.pick || cols.shown[c.key]);
             const stateOf = (g) => g.status === 'running' ? 'running' : g.status === 'stopped' ? 'stopped' : 'other';
             const statusText = (g) => ({ running: t('running'), stopped: t('stopped'), paused: t('paused') })[g.status] || g.status;
             const cpuText = (g) => g.status === 'running' ? `${Math.round((g.cpu || 0) * 100)}%` : '-';
@@ -3353,6 +3630,7 @@
                         {((data && data.tags) || []).map(x => <option key={x} value={x}>{x}</option>)}
                     </select>
                 )}
+                <GuestColumnPicker list="all_guests" view={colView} cols={cols} corp={isCorporate} />
             </>);
             const pager = (
                 <div className="flex items-center justify-between gap-3 flex-wrap text-xs text-gray-500">
@@ -3413,8 +3691,49 @@
                     className="w-4 h-4 rounded border-proxmox-border bg-proxmox-dark" />
             );
 
+            // LW Dec 2026 - a guest's pool, cut to the width of its column (#1225)
+            const poolCell = (g, cls, style) => (
+                <td data-col="pool" className={cls} style={style}>
+                    <span className="truncate block" style={{ maxWidth: 'min(160px, 12vw)' }} title={g.pool || undefined}>{g.pool || '-'}</span>
+                </td>
+            );
+            const notesCell = (g, cls) => (
+                <td data-col="notes" className={cls}><GuestNotesCell state={g.notes_state} text={g.notes} cut={g.notes_cut} /></td>
+            );
+
             if (isCorporate) {
                 const dot = { running: '#60b515', stopped: '#728b9a', other: '#efc006' };
+                const corpCell = {
+                    vmid: g => <td style={{color: '#728b9a'}}>{g.vmid}</td>,
+                    name: g => (
+                        <td>
+                            <button type="button" data-all-guests-open={keyOf(g)} onClick={() => openGuest(g)} title={t('allGuestsOpen')}
+                                className="inline-flex items-center gap-1.5 hover:underline" style={{fontWeight: 500}}>
+                                <span className="flex" style={{color: g.type === 'qemu' ? '#49afd9' : '#a178d9'}}>{g.type === 'qemu' ? <Icons.Monitor /> : <Icons.Layers />}</span>
+                                {g.name || `${g.type === 'lxc' ? 'CT' : 'VM'} ${g.vmid}`}
+                            </button>
+                            {g.template && <span className="ml-2 text-[10px] uppercase" style={{color: '#728b9a'}}>{t('template')}</span>}
+                        </td>
+                    ),
+                    cluster: g => <td>{label(g.cluster_id, g.cluster_name)}</td>,
+                    node: g => <td style={{color: '#adbbc4'}}>{g.node || '-'}</td>,
+                    status: g => (
+                        <td>
+                            <span className="inline-flex items-center gap-1">
+                                <span className="w-1.5 h-1.5 rounded-full inline-block" style={{background: dot[stateOf(g)]}} />
+                                <span className="capitalize" style={{color: dot[stateOf(g)], fontSize: '12px'}}>{statusText(g)}</span>
+                            </span>
+                        </td>
+                    ),
+                    cpu: g => <td title={`${g.vcpus} vCPU`}>{cpuText(g)}</td>,
+                    mem: g => <td>{memText(g)}</td>,
+                    disk: g => <td>{diskText(g)}</td>,
+                    uptime: g => <td style={{color: '#adbbc4'}}>{g.status === 'running' ? allGuestsUptime(g.uptime) : '-'}</td>,
+                    ip: g => <td style={{color: '#adbbc4'}} title={(g.ip_addresses || []).join(', ')}>{ipText(g)}</td>,
+                    tags: g => <td style={{color: '#728b9a', fontSize: '12px'}}>{(g.tags || []).join(', ')}</td>,
+                    pool: g => poolCell(g, '', {color: '#adbbc4'}),
+                    notes: g => notesCell(g, ''),
+                };
                 return (
                     <div data-all-guests>
                         <div className="corp-content-header">
@@ -3446,13 +3765,15 @@
                             </>)}
                         </div>
                         {notes}
+                        {/* LW Dec 2026 - a row stays one line (#1225): a table wider than the pane scrolls */}
                         {rows.length > 0 && (
+                            <div className="overflow-x-auto">
                             <table className="corp-datagrid corp-datagrid-striped">
                                 <thead>
                                     <tr>
                                         {acts && <th style={{width: '28px'}}>{pageBox}</th>}
-                                        {columns.map((c, i) => (
-                                            <th key={i} data-all-guests-sort={c.by || undefined} className={c.by ? 'cursor-pointer' : ''} style={{textAlign: 'left'}}
+                                        {columns.map(c => (
+                                            <th key={c.key} data-col={c.key} data-all-guests-sort={c.by || undefined} className={c.by ? 'cursor-pointer' : ''} style={{textAlign: 'left'}}
                                                 onClick={c.by ? () => sortOn(c.by) : undefined}>
                                                 {c.label} {c.by && view.by === c.by && <span className="sort-indicator">{view.dir === 'asc' ? '▲' : '▼'}</span>}
                                             </th>
@@ -3461,35 +3782,14 @@
                                 </thead>
                                 <tbody>
                                     {rows.map(g => (
-                                        <tr key={keyOf(g)} data-all-guests-row={keyOf(g)} className={picked[keyOf(g)] ? 'corp-row-selected' : ''}>
+                                        <tr key={keyOf(g)} data-all-guests-row={keyOf(g)} className={`whitespace-nowrap ${picked[keyOf(g)] ? 'corp-row-selected' : ''}`}>
                                             {acts && <td>{pickBox(g)}</td>}
-                                            <td style={{color: '#728b9a'}}>{g.vmid}</td>
-                                            <td>
-                                                <button type="button" data-all-guests-open={keyOf(g)} onClick={() => openGuest(g)} title={t('allGuestsOpen')}
-                                                    className="inline-flex items-center gap-1.5 hover:underline" style={{fontWeight: 500}}>
-                                                    <span className="flex" style={{color: g.type === 'qemu' ? '#49afd9' : '#a178d9'}}>{g.type === 'qemu' ? <Icons.Monitor /> : <Icons.Layers />}</span>
-                                                    {g.name || `${g.type === 'lxc' ? 'CT' : 'VM'} ${g.vmid}`}
-                                                </button>
-                                                {g.template && <span className="ml-2 text-[10px] uppercase" style={{color: '#728b9a'}}>{t('template')}</span>}
-                                            </td>
-                                            <td>{label(g.cluster_id, g.cluster_name)}</td>
-                                            <td style={{color: '#adbbc4'}}>{g.node || '-'}</td>
-                                            <td>
-                                                <span className="inline-flex items-center gap-1">
-                                                    <span className="w-1.5 h-1.5 rounded-full inline-block" style={{background: dot[stateOf(g)]}} />
-                                                    <span className="capitalize" style={{color: dot[stateOf(g)], fontSize: '12px'}}>{statusText(g)}</span>
-                                                </span>
-                                            </td>
-                                            <td title={`${g.vcpus} vCPU`}>{cpuText(g)}</td>
-                                            <td>{memText(g)}</td>
-                                            <td>{diskText(g)}</td>
-                                            <td style={{color: '#adbbc4'}}>{g.status === 'running' ? allGuestsUptime(g.uptime) : '-'}</td>
-                                            <td style={{color: '#adbbc4'}} title={(g.ip_addresses || []).join(', ')}>{ipText(g)}</td>
-                                            <td style={{color: '#728b9a', fontSize: '12px'}}>{(g.tags || []).join(', ')}</td>
+                                            {columns.map(c => <React.Fragment key={c.key}>{corpCell[c.key](g)}</React.Fragment>)}
                                         </tr>
                                     ))}
                                 </tbody>
                             </table>
+                            </div>
                         )}
                         <div className="p-2">{pager}</div>
                         {modals}
@@ -3498,6 +3798,41 @@
             }
 
             const badge = { running: 'bg-green-500/20 text-green-400', stopped: 'bg-gray-500/20 text-gray-400', other: 'bg-yellow-500/20 text-yellow-400' };
+            const modernCell = {
+                vmid: g => <td className="px-3 py-2 text-xs text-gray-500">{g.vmid}</td>,
+                name: g => (
+                    <td className="px-3 py-2">
+                        <button type="button" data-all-guests-open={keyOf(g)} onClick={() => openGuest(g)} title={t('allGuestsOpen')}
+                            className="flex items-center gap-2 text-left text-sm font-medium text-white hover:text-proxmox-orange">
+                            <span className={`flex ${g.type === 'qemu' ? 'text-blue-400' : 'text-purple-400'}`}>{g.type === 'qemu' ? <Icons.Monitor /> : <Icons.Layers />}</span>
+                            <span className="truncate">{g.name || `${g.type === 'lxc' ? 'CT' : 'VM'} ${g.vmid}`}</span>
+                            {g.template && <span className="px-1.5 py-0.5 text-[10px] rounded bg-proxmox-dark text-gray-400 uppercase">{t('template')}</span>}
+                        </button>
+                    </td>
+                ),
+                cluster: g => <td className="px-3 py-2 text-sm text-gray-300">{label(g.cluster_id, g.cluster_name)}</td>,
+                node: g => <td className="px-3 py-2 text-sm text-gray-400">{g.node || '-'}</td>,
+                status: g => (
+                    <td className="px-3 py-2">
+                        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium capitalize ${badge[stateOf(g)]}`}>{statusText(g)}</span>
+                    </td>
+                ),
+                cpu: g => <td className="px-3 py-2 text-sm text-gray-300" title={`${g.vcpus} vCPU`}>{cpuText(g)}</td>,
+                mem: g => <td className="px-3 py-2 text-xs text-gray-300 whitespace-nowrap">{memText(g)}</td>,
+                disk: g => <td className="px-3 py-2 text-xs text-gray-300 whitespace-nowrap">{diskText(g)}</td>,
+                uptime: g => <td className="px-3 py-2 text-xs text-gray-400 whitespace-nowrap">{g.status === 'running' ? allGuestsUptime(g.uptime) : '-'}</td>,
+                ip: g => <td className="px-3 py-2 text-xs text-gray-400 font-mono" title={(g.ip_addresses || []).join(', ')}>{ipText(g)}</td>,
+                tags: g => (
+                    <td className="px-3 py-2">
+                        <div className="flex gap-1">
+                            {(g.tags || []).slice(0, 3).map(x => <span key={x} className="px-1.5 py-0.5 text-[10px] rounded bg-proxmox-dark text-gray-400">{x}</span>)}
+                            {(g.tags || []).length > 3 && <span className="text-[10px] text-gray-500">+{g.tags.length - 3}</span>}
+                        </div>
+                    </td>
+                ),
+                pool: g => poolCell(g, 'px-3 py-2 text-sm text-gray-400'),
+                notes: g => notesCell(g, 'px-3 py-2'),
+            };
             const pill = (s) => `px-2 py-1 rounded-lg text-xs font-medium capitalize border ${view.status === s ? 'border-proxmox-orange text-white' : 'border-proxmox-border text-gray-400 hover:text-white'}`;
             return (
                 <div data-all-guests className="space-y-4">
@@ -3544,8 +3879,8 @@
                                     <thead className="bg-proxmox-dark/50">
                                         <tr className="text-left text-xs text-gray-400">
                                             {acts && <th className="px-3 py-3 w-10">{pageBox}</th>}
-                                            {columns.map((c, i) => (
-                                                <th key={i} data-all-guests-sort={c.by || undefined} onClick={c.by ? () => sortOn(c.by) : undefined}
+                                            {columns.map(c => (
+                                                <th key={c.key} data-col={c.key} data-all-guests-sort={c.by || undefined} onClick={c.by ? () => sortOn(c.by) : undefined}
                                                     className={`px-3 py-3 font-medium whitespace-nowrap ${c.by ? 'cursor-pointer hover:text-white' : ''}`}>
                                                     {c.label}{c.by && view.by === c.by && <span className="ml-1">{view.dir === 'asc' ? '▲' : '▼'}</span>}
                                                 </th>
@@ -3555,33 +3890,9 @@
                                     <tbody className="divide-y divide-proxmox-border/50">
                                         {rows.map(g => (
                                             <tr key={keyOf(g)} data-all-guests-row={keyOf(g)}
-                                                className={`${picked[keyOf(g)] ? 'bg-proxmox-orange/10' : ''} hover:bg-proxmox-hover/50 transition-colors`}>
+                                                className={`whitespace-nowrap ${picked[keyOf(g)] ? 'bg-proxmox-orange/10' : ''} hover:bg-proxmox-hover/50 transition-colors`}>
                                                 {acts && <td className="px-3 py-2">{pickBox(g)}</td>}
-                                                <td className="px-3 py-2 text-xs text-gray-500">{g.vmid}</td>
-                                                <td className="px-3 py-2">
-                                                    <button type="button" data-all-guests-open={keyOf(g)} onClick={() => openGuest(g)} title={t('allGuestsOpen')}
-                                                        className="flex items-center gap-2 text-left text-sm font-medium text-white hover:text-proxmox-orange">
-                                                        <span className={`flex ${g.type === 'qemu' ? 'text-blue-400' : 'text-purple-400'}`}>{g.type === 'qemu' ? <Icons.Monitor /> : <Icons.Layers />}</span>
-                                                        <span className="truncate">{g.name || `${g.type === 'lxc' ? 'CT' : 'VM'} ${g.vmid}`}</span>
-                                                        {g.template && <span className="px-1.5 py-0.5 text-[10px] rounded bg-proxmox-dark text-gray-400 uppercase">{t('template')}</span>}
-                                                    </button>
-                                                </td>
-                                                <td className="px-3 py-2 text-sm text-gray-300">{label(g.cluster_id, g.cluster_name)}</td>
-                                                <td className="px-3 py-2 text-sm text-gray-400">{g.node || '-'}</td>
-                                                <td className="px-3 py-2">
-                                                    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium capitalize ${badge[stateOf(g)]}`}>{statusText(g)}</span>
-                                                </td>
-                                                <td className="px-3 py-2 text-sm text-gray-300" title={`${g.vcpus} vCPU`}>{cpuText(g)}</td>
-                                                <td className="px-3 py-2 text-xs text-gray-300 whitespace-nowrap">{memText(g)}</td>
-                                                <td className="px-3 py-2 text-xs text-gray-300 whitespace-nowrap">{diskText(g)}</td>
-                                                <td className="px-3 py-2 text-xs text-gray-400 whitespace-nowrap">{g.status === 'running' ? allGuestsUptime(g.uptime) : '-'}</td>
-                                                <td className="px-3 py-2 text-xs text-gray-400 font-mono" title={(g.ip_addresses || []).join(', ')}>{ipText(g)}</td>
-                                                <td className="px-3 py-2">
-                                                    <div className="flex flex-wrap gap-1">
-                                                        {(g.tags || []).slice(0, 3).map(x => <span key={x} className="px-1.5 py-0.5 text-[10px] rounded bg-proxmox-dark text-gray-400">{x}</span>)}
-                                                        {(g.tags || []).length > 3 && <span className="text-[10px] text-gray-500">+{g.tags.length - 3}</span>}
-                                                    </div>
-                                                </td>
+                                                {columns.map(c => <React.Fragment key={c.key}>{modernCell[c.key](g)}</React.Fragment>)}
                                             </tr>
                                         ))}
                                     </tbody>
