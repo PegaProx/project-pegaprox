@@ -105,13 +105,14 @@
             return <BpBadge tone={BP_STATE_TONE[state] || 'neutral'} data-bp-state={state}>{t(CR_BP_STATE_WORD[state] || 'crBpStQueued')}</BpBadge>;
         }
 
-        // one input with its label, and under it the error of the check or of the server, else its hint
-        function BpField({ id, label, hint, tone, error, wide, children }) {
+        // one input with its label, and under it the error of the check or of the server, else its hint. pre: the
+        // prefix of the input's id, bp (bp-f-<id>) or bpov for a setting a deploy changes (bpov-f-<id>)
+        function BpField({ id, pre, label, hint, tone, error, wide, children }) {
             const text = error || hint;
             const kind = error ? 'error' : tone || 'info';
             return (
                 <div className="min-w-0" style={wide ? BP_WIDE : undefined} data-bp-field={id}>
-                    <label htmlFor={`bp-f-${id}`} className="text-xs bp-muted block mb-1">{label}</label>
+                    <label htmlFor={`${pre || 'bp'}-f-${id}`} className="text-xs bp-muted block mb-1">{label}</label>
                     {children}
                     {text && <p className={`text-[11px] mt-1 ${BP_HINT[kind]}`} data-bp-hint={kind}>{text}</p>}
                 </div>
@@ -199,13 +200,221 @@
             );
         }
 
+        // --- the settings of a blueprint ---------------------------------------------------------------
+        // LW Dec 2026 - the groups of the editor, also where a deploy changes the settings for its one VM.
+        // v: as the redesign's groups take it (crBpEditorView, crBpUseDeploy's view); its mark is input or ov
+        // (data-bp-input, data-bp-ov) and its pre bp or bpov. The rules are the redesign's (#1220)
+
+        const bpMark = (v, k) => ({ [`data-bp-${v.mark}`]: k });
+        const bpPre = (v) => v.pre || 'bp';
+
+        function BpHwFields({ v }) {
+            const { t } = useTranslation();
+            const kit = useBpKit();
+            const { form, set, err } = v;
+            const pre = bpPre(v);
+            const input = (k, extra = {}) => (
+                <input id={`${pre}-f-${k}`} className={kit.input} value={form[k]} spellCheck={false} disabled={v.lock(k)}
+                    onChange={e => set(k, e.target.value)} {...bpMark(v, k)} {...extra} />
+            );
+            return (
+                <div style={bpGrid('9rem')}>
+                    <BpField pre={pre} id="cores" label={t('crBpFCores')} error={err('cores')} hint={crBpLockHint(v, 'cores', undefined, t)}>{input('cores', { inputMode: 'numeric' })}</BpField>
+                    <BpField pre={pre} id="memory" label={t('crBpFMemory')} error={err('memory')} hint={crBpLockHint(v, 'memory', undefined, t)}>
+                        <div className="flex gap-2">
+                            {input('memory', { inputMode: 'decimal' })}
+                            <select className={kit.input} style={{ width: 'auto' }} value={form.memUnit} onChange={e => set('memUnit', e.target.value)} disabled={v.lock('memory')}
+                                aria-label={t('crBpMemUnit')} {...bpMark(v, 'memUnit')}>
+                                <option value="GB">GB</option>
+                                <option value="MB">MB</option>
+                            </select>
+                        </div>
+                    </BpField>
+                    <BpField pre={pre} id="disk_gb" label={t('crBpFDisk')} error={err('disk_gb')} hint={crBpLockHint(v, 'disk_gb', t('crBpFDiskHint'), t)}>
+                        {input('disk_gb', { inputMode: 'numeric', placeholder: v.diskHolder })}
+                    </BpField>
+                    <BpField pre={pre} id="cpu" label={t('crBpFCpu')} error={err('cpu')}
+                        hint={crBpLockHint(v, 'cpu', v.tplSrc ? t('crBpFCpuHintTpl') : v.picked && v.picked.cpu ? crFill(t('crBpFCpuHintImage'), { cpu: v.picked.cpu }) : t('crBpFCpuHint'), t)}>
+                        {input('cpu', { placeholder: 'x86-64-v2-AES', className: `${kit.input} font-mono` })}
+                    </BpField>
+                </div>
+            );
+        }
+
+        function BpNetFields({ v }) {
+            const { t } = useTranslation();
+            const kit = useBpKit();
+            const { form, set, setNic, setForm, err } = v;
+            const pre = bpPre(v);
+            const off = v.lock('nics');
+            // data-bp-nic-bridge in the editor, data-bp-ov-nic-bridge where a deploy changes them
+            const nm = v.mark === 'input' ? 'nic' : 'ov-nic';
+            const bridges = v.bridges || [];
+            const list = `${pre}-bridges`;
+            return (
+                <>
+                    {err('nics') && <p className="text-[11px] text-red-400" data-bp-hint="error">{err('nics')}</p>}
+                    {off && <p className="text-xs text-gray-500" data-bp-locked="nics">{t('crBpLockedHint')}</p>}
+                    {v.tplSrc && <BpCheck checked={form.keepNet} onChange={x => set('keepNet', x)} label={t('crBpKeepNet')} disabled={off} {...bpMark(v, 'keepNet')} />}
+                    {v.tplSrc && form.keepNet ? <p className="text-xs text-gray-500" data-bp-keepnet="">{t('crBpKeepNetHint')}</p> : (
+                        <>
+                            {bridges.length > 0 && <datalist id={list}>{bridges.map(b => <option key={b} value={b} />)}</datalist>}
+                            <ul className="space-y-2" aria-label={t('crBpGroupNet')}>
+                                {form.nics.map((n, i) => (
+                                    <li key={i} className="grid gap-2 items-start bg-proxmox-dark border border-proxmox-border rounded-lg p-2" {...{ [`data-bp-${nm}`]: i }}
+                                        style={{ gridTemplateColumns: '2.75rem minmax(0, 1.3fr) minmax(0, 0.8fr) minmax(0, 1fr) auto 2rem' }}>
+                                        <span className="font-mono text-xs bp-muted" style={{ paddingTop: 28 }}>{`net${i}`}</span>
+                                        <BpField pre={pre} id={`nic${i}-bridge`} label={t('crBpFBridge')} error={err(`nic${i}-bridge`)}>
+                                            <input id={`${pre}-f-nic${i}-bridge`} className={`${kit.input} font-mono`} value={n.bridge} spellCheck={false} disabled={off}
+                                                list={bridges.length ? list : undefined} onChange={e => setNic(i, 'bridge', e.target.value)} {...{ [`data-bp-${nm}-bridge`]: i }} />
+                                        </BpField>
+                                        <BpField pre={pre} id={`nic${i}-vlan`} label={t('crBpFVlan')} error={err(`nic${i}-vlan`)}>
+                                            <input id={`${pre}-f-nic${i}-vlan`} className={kit.input} inputMode="numeric" value={n.vlan} placeholder={t('crBpVlanNone')} disabled={off}
+                                                onChange={e => setNic(i, 'vlan', e.target.value)} {...{ [`data-bp-${nm}-vlan`]: i }} />
+                                        </BpField>
+                                        <BpField pre={pre} id={`nic${i}-model`} label={t('crBpFModel')}>
+                                            <select id={`${pre}-f-nic${i}-model`} className={kit.input} value={n.model} disabled={off}
+                                                onChange={e => setNic(i, 'model', e.target.value)} {...{ [`data-bp-${nm}-model`]: i }}>
+                                                {CR_BP_MODELS.map(m => <option key={m} value={m}>{m}</option>)}
+                                            </select>
+                                        </BpField>
+                                        <div style={{ paddingTop: 26 }}><BpCheck checked={n.firewall} onChange={x => setNic(i, 'firewall', x)} label={t('crBpFFirewall')} disabled={off} {...{ [`data-bp-${nm}-fw`]: i }} /></div>
+                                        <div style={{ paddingTop: 22 }}>
+                                            {form.nics.length > 1 && !off && (
+                                                <button type="button" className={`${kit.icon} hover:text-red-400`} {...{ [`data-bp-${nm}-remove`]: i }}
+                                                    onClick={() => setForm(f => ({ ...f, nics: f.nics.filter((_, j) => j !== i) }))}
+                                                    title={crFill(t('crBpRemoveNic'), { n: `net${i}` })} aria-label={crFill(t('crBpRemoveNic'), { n: `net${i}` })}>
+                                                    <Icons.X className="w-4 h-4" />
+                                                </button>
+                                            )}
+                                        </div>
+                                    </li>
+                                ))}
+                            </ul>
+                            {form.nics.length < CR_BP_MAX_NICS && !off && (
+                                <button type="button" className={kit.small} onClick={() => setForm(f => ({ ...f, nics: [...f.nics, crBpNic()] }))} {...{ [`data-bp-${nm}-add`]: '' }}>
+                                    <Icons.Plus className="w-3 h-3" />{t('crBpAddNic')}
+                                </button>
+                            )}
+                        </>
+                    )}
+                </>
+            );
+        }
+
+        function BpCiFields({ v, upgrade }) {
+            const { t } = useTranslation();
+            const kit = useBpKit();
+            const { form, set, err, win } = v;
+            const pre = bpPre(v);
+            const input = (k, extra = {}) => (
+                <input id={`${pre}-f-${k}`} className={kit.input} value={form[k]} spellCheck={false} disabled={v.lock(k)}
+                    onChange={e => set(k, e.target.value)} {...bpMark(v, k)} {...extra} />
+            );
+            const keysHint = v.odd.length ? crFill(t('crBpKeysOdd'), { n: v.odd.join(', ') })
+                : v.deploy ? t('crBpFKeysHint') : `${t('crBpFKeysHint')} ${t('crBpNoPassword')}`;
+            return (
+                <>
+                    {win && <BpNote tone="info" id={`${pre}-win`}><span data-bp-win-note="">{t('crBpWinNote')}</span></BpNote>}
+                    {/* the keys under the grid: a field over the whole row would keep the empty track of
+                        auto-fit, and the four fields would stop short of the right edge */}
+                    <div style={bpGrid('10rem')}>
+                        {!win && (
+                            <BpField pre={pre} id="ciuser" label={t('crBpFUser')} error={err('ciuser')}
+                                hint={crBpLockHint(v, 'ciuser', v.tplSrc ? t('crBpFUserHintTpl') : v.picked && v.picked.default_user ? crFill(t('crBpFUserHintImage'), { user: v.picked.default_user }) : t('crBpFUserHint'), t)}>
+                                {input('ciuser', { autoComplete: 'off' })}
+                            </BpField>
+                        )}
+                        <BpField pre={pre} id="ip_mode" label={t('crBpFIpMode')} error={err('ip_mode')}
+                            hint={crBpLockHint(v, 'ip_mode', form.ip_mode === 'static' ? t(v.deploy ? 'crBpIpStaticDepHint' : 'crBpIpStaticHint') : '', t)}>
+                            <select id={`${pre}-f-ip_mode`} className={kit.input} value={form.ip_mode} disabled={v.lock('ip_mode')} onChange={e => set('ip_mode', e.target.value)} {...bpMark(v, 'ip_mode')}>
+                                {CR_BP_IP_MODES.map(m => <option key={m} value={m}>{t(CR_BP_IP_WORD[m])}</option>)}
+                            </select>
+                        </BpField>
+                        <BpField pre={pre} id="nameserver" label={t('crBpFDns')} error={err('nameserver')} hint={crBpLockHint(v, 'nameserver', t('crBpFDnsHint'), t)}>
+                            {input('nameserver', { className: `${kit.input} font-mono` })}
+                        </BpField>
+                        {!win && <BpField pre={pre} id="searchdomain" label={t('crBpFSearch')} error={err('searchdomain')} hint={crBpLockHint(v, 'searchdomain', undefined, t)}>{input('searchdomain')}</BpField>}
+                    </div>
+                    {!win && (
+                        <BpField pre={pre} id="sshkeys" label={t('crBpFKeys')} error={err('sshkeys')} hint={crBpLockHint(v, 'sshkeys', keysHint, t)}
+                            tone={v.odd.length ? 'warning' : undefined}>
+                            <textarea id={`${pre}-f-sshkeys`} className={`${kit.input} font-mono text-xs`} rows={3} value={form.sshkeys} spellCheck={false} disabled={v.lock('sshkeys')}
+                                placeholder="ssh-ed25519 AAAA... user@host" onChange={e => set('sshkeys', e.target.value)} {...bpMark(v, 'sshkeys')} />
+                        </BpField>
+                    )}
+                    {upgrade && !win && <BpCheck checked={form.ciupgrade} onChange={x => set('ciupgrade', x)} label={t('crBpFUpgrade')} disabled={v.lock('ciupgrade')} {...bpMark(v, 'ciupgrade')} />}
+                </>
+            );
+        }
+
+        // HA of the VMs; ha: the deploy's read of the cluster's HA groups, null in the editor; can: may configure HA
+        function BpHaFields({ v, ha, can }) {
+            const { t } = useTranslation();
+            const kit = useBpKit();
+            const { form, set, err } = v;
+            const pre = bpPre(v);
+            const off = v.lock('ha');
+            const list = `${pre}-ha-groups`;
+            const names = ha && ha.state === 'ok' && ha.mode === 'groups' ? ha.names : [];
+            let groupHint = t('crBpFHaGroupHint');
+            if (ha && ha.state === 'loading') groupHint = t('crNcReading');
+            else if (ha && ha.state === 'error') groupHint = t('crBpHaGroupsFailed');
+            else if (ha && ha.mode === 'rules') groupHint = t('crBpHaRules');
+            else if (ha && ha.state === 'ok') groupHint = names.length ? t('crBpFHaGroupPick') : t('crBpHaNoGroups');
+            const input = (k, extra = {}) => (
+                <input id={`${pre}-f-${k}`} className={kit.input} value={form[k]} spellCheck={false} disabled={off}
+                    onChange={e => set(k, e.target.value)} {...bpMark(v, k)} {...extra} />
+            );
+            return (
+                <>
+                    {off && <p className="text-xs text-gray-500" data-bp-locked="ha">{t('crBpLockedHint')}</p>}
+                    <BpCheck checked={!!form.ha_enabled} onChange={x => set('ha_enabled', x)} label={t('crBpFHa')} disabled={off} {...bpMark(v, 'ha_enabled')} />
+                    {/* LW Dec 2026 - a lock leaves no switching HA off: then the account cannot deploy at all (#1220) */}
+                    {form.ha_enabled && can === false && (
+                        <BpNote tone="warning" id={`${pre}-ha-perm`}>
+                            <span data-bp-ha-noperm={off ? 'locked' : ''}>{t(off ? 'crBpHaLockedNoPerm' : 'crBpHaNoPerm')}</span>
+                        </BpNote>
+                    )}
+                    {form.ha_enabled && (
+                        <div style={bpGrid('10rem')}>
+                            <BpField pre={pre} id="ha_max_restart" label={t('crBpFHaRestart')} error={err('ha_max_restart')}>{input('ha_max_restart', { inputMode: 'numeric' })}</BpField>
+                            <BpField pre={pre} id="ha_max_relocate" label={t('crBpFHaRelocate')} error={err('ha_max_relocate')}>{input('ha_max_relocate', { inputMode: 'numeric' })}</BpField>
+                            <BpField pre={pre} id="ha_group" label={t('crBpFHaGroup')} error={err('ha_group')} hint={groupHint}
+                                tone={ha && (ha.state === 'error' || (ha.mode === 'rules' && form.ha_group)) ? 'warning' : undefined}>
+                                {names.length > 0 && <datalist id={list}>{names.map(g => <option key={g} value={g} />)}</datalist>}
+                                {input('ha_group', { placeholder: t('crBpHaGroupNone'), list: names.length ? list : undefined, className: `${kit.input} font-mono` })}
+                            </BpField>
+                        </div>
+                    )}
+                </>
+            );
+        }
+
+        function BpLockFields({ form, setForm, win }) {
+            const { t } = useTranslation();
+            const on = (k) => (form.locked || []).includes(k);
+            const flip = (k, x) => setForm(f => ({ ...f, locked: x ? [...(f.locked || []).filter(l => l !== k), k] : (f.locked || []).filter(l => l !== k) }));
+            return (
+                <>
+                    <p className="text-xs text-gray-500">{t('crBpLocksHint')}</p>
+                    <div className="flex flex-wrap gap-x-6 gap-y-1" role="group" aria-label={t('crBpGroupLocks')}>
+                        {CR_BP_LOCKS.filter(([k]) => !(win && CR_BP_WIN_UNREAD.includes(k))).map(([k, word]) => (
+                            <BpCheck key={k} checked={on(k)} onChange={x => flip(k, x)} label={t(word)} data-bp-lock={k} />
+                        ))}
+                    </div>
+                </>
+            );
+        }
+
         // --- the editor ----------------------------------------------------------------------------
 
         // New and Edit. bridges: names the bridge fields suggest (the network of one node of this cluster)
         function BpEditor({ bp, templateId, authFetch, bridges, onCancel, onSaved }) {
             const { t } = useTranslation();
-            const { form, setForm, set, setNic, cat, busy, server, failed, tplSrc, win, err, odd, picked, save, general, diskHolder } =
-                crBpUseEditor({ bp, templateId, authFetch, t, onSaved });
+            const ed = crBpUseEditor({ bp, templateId, authFetch, t, onSaved });
+            const { form, setForm, set, cat, busy, server, failed, tplSrc, win, err, picked, save, general } = ed;
+            const v = crBpEditorView(ed, bridges);
             const kit = useBpKit();
             const box = useRef(null);
             // a save that did not go through: the first error it left, on top or at a field, into view
@@ -266,109 +475,30 @@
                         </div>
 
                         <BpGroup id="hw" title={t('crBpGroupHw')}>
-                            <div style={bpGrid('9rem')}>
-                                <BpField id="cores" label={t('crBpFCores')} error={err('cores')}>{input('cores', { inputMode: 'numeric' })}</BpField>
-                                <BpField id="memory" label={t('crBpFMemory')} error={err('memory')}>
-                                    <div className="flex gap-2">
-                                        {input('memory', { inputMode: 'decimal' })}
-                                        <select className={kit.input} style={{ width: 'auto' }} value={form.memUnit} onChange={e => set('memUnit', e.target.value)} aria-label={t('crBpMemUnit')} data-bp-input="memUnit">
-                                            <option value="GB">GB</option>
-                                            <option value="MB">MB</option>
-                                        </select>
-                                    </div>
-                                </BpField>
-                                <BpField id="disk_gb" label={t('crBpFDisk')} error={err('disk_gb')} hint={t('crBpFDiskHint')}>
-                                    {input('disk_gb', { inputMode: 'numeric', placeholder: diskHolder })}
-                                </BpField>
-                                <BpField id="cpu" label={t('crBpFCpu')} error={err('cpu')}
-                                    hint={tplSrc ? t('crBpFCpuHintTpl') : picked && picked.cpu ? crFill(t('crBpFCpuHintImage'), { cpu: picked.cpu }) : t('crBpFCpuHint')}>
-                                    {input('cpu', { placeholder: 'x86-64-v2-AES', className: `${kit.input} font-mono` })}
-                                </BpField>
-                            </div>
+                            <BpHwFields v={v} />
                         </BpGroup>
 
                         <BpGroup id="net" title={t('crBpGroupNet')}>
-                            {err('nics') && <p className="text-[11px] text-red-400" data-bp-hint="error">{err('nics')}</p>}
-                            {tplSrc && <BpCheck checked={form.keepNet} onChange={v => set('keepNet', v)} label={t('crBpKeepNet')} data-bp-input="keepNet" />}
-                            {tplSrc && form.keepNet ? <p className="text-xs text-gray-500" data-bp-keepnet="">{t('crBpKeepNetHint')}</p> : (
-                                <>
-                                    {bridges.length > 0 && <datalist id="bp-bridges">{bridges.map(b => <option key={b} value={b} />)}</datalist>}
-                                    <ul className="space-y-2" aria-label={t('crBpGroupNet')}>
-                                        {form.nics.map((n, i) => (
-                                            <li key={i} className="grid gap-2 items-start bg-proxmox-dark border border-proxmox-border rounded-lg p-2" data-bp-nic={i}
-                                                style={{ gridTemplateColumns: '2.75rem minmax(0, 1.3fr) minmax(0, 0.8fr) minmax(0, 1fr) auto 2rem' }}>
-                                                <span className="font-mono text-xs bp-muted" style={{ paddingTop: 28 }}>{`net${i}`}</span>
-                                                <BpField id={`nic${i}-bridge`} label={t('crBpFBridge')} error={err(`nic${i}-bridge`)}>
-                                                    <input id={`bp-f-nic${i}-bridge`} className={`${kit.input} font-mono`} value={n.bridge} spellCheck={false}
-                                                        list={bridges.length ? 'bp-bridges' : undefined} onChange={e => setNic(i, 'bridge', e.target.value)} data-bp-nic-bridge={i} />
-                                                </BpField>
-                                                <BpField id={`nic${i}-vlan`} label={t('crBpFVlan')} error={err(`nic${i}-vlan`)}>
-                                                    <input id={`bp-f-nic${i}-vlan`} className={kit.input} inputMode="numeric" value={n.vlan} placeholder={t('crBpVlanNone')}
-                                                        onChange={e => setNic(i, 'vlan', e.target.value)} data-bp-nic-vlan={i} />
-                                                </BpField>
-                                                <BpField id={`nic${i}-model`} label={t('crBpFModel')}>
-                                                    <select id={`bp-f-nic${i}-model`} className={kit.input} value={n.model} onChange={e => setNic(i, 'model', e.target.value)} data-bp-nic-model={i}>
-                                                        {CR_BP_MODELS.map(m => <option key={m} value={m}>{m}</option>)}
-                                                    </select>
-                                                </BpField>
-                                                <div style={{ paddingTop: 26 }}><BpCheck checked={n.firewall} onChange={v => setNic(i, 'firewall', v)} label={t('crBpFFirewall')} data-bp-nic-fw={i} /></div>
-                                                <div style={{ paddingTop: 22 }}>
-                                                    {form.nics.length > 1 && (
-                                                        <button type="button" className={`${kit.icon} hover:text-red-400`} data-bp-nic-remove={i}
-                                                            onClick={() => setForm(f => ({ ...f, nics: f.nics.filter((_, j) => j !== i) }))}
-                                                            title={crFill(t('crBpRemoveNic'), { n: `net${i}` })} aria-label={crFill(t('crBpRemoveNic'), { n: `net${i}` })}>
-                                                            <Icons.X className="w-4 h-4" />
-                                                        </button>
-                                                    )}
-                                                </div>
-                                            </li>
-                                        ))}
-                                    </ul>
-                                    {form.nics.length < CR_BP_MAX_NICS && (
-                                        <button type="button" className={kit.small} onClick={() => setForm(f => ({ ...f, nics: [...f.nics, crBpNic()] }))} data-bp-nic-add="">
-                                            <Icons.Plus className="w-3 h-3" />{t('crBpAddNic')}
-                                        </button>
-                                    )}
-                                </>
-                            )}
+                            <BpNetFields v={v} />
                         </BpGroup>
 
                         <BpGroup id="ci" title={t('crBpGroupCi')}>
-                            {win && <BpNote tone="info" id="win"><span data-bp-win-note="">{t('crBpWinNote')}</span></BpNote>}
-                            {/* the keys under the grid: a field over the whole row would keep the empty track of
-                                auto-fit, and the four fields would stop short of the right edge */}
-                            <div style={bpGrid('10rem')}>
-                                {!win && (
-                                    <BpField id="ciuser" label={t('crBpFUser')} error={err('ciuser')}
-                                        hint={tplSrc ? t('crBpFUserHintTpl') : picked && picked.default_user ? crFill(t('crBpFUserHintImage'), { user: picked.default_user }) : t('crBpFUserHint')}>
-                                        {input('ciuser', { autoComplete: 'off' })}
-                                    </BpField>
-                                )}
-                                <BpField id="ip_mode" label={t('crBpFIpMode')} error={err('ip_mode')} hint={form.ip_mode === 'static' ? t('crBpIpStaticHint') : ''}>
-                                    <select id="bp-f-ip_mode" className={kit.input} value={form.ip_mode} onChange={e => set('ip_mode', e.target.value)} data-bp-input="ip_mode">
-                                        {CR_BP_IP_MODES.map(m => <option key={m} value={m}>{t(CR_BP_IP_WORD[m])}</option>)}
-                                    </select>
-                                </BpField>
-                                <BpField id="nameserver" label={t('crBpFDns')} error={err('nameserver')} hint={t('crBpFDnsHint')}>
-                                    {input('nameserver', { className: `${kit.input} font-mono` })}
-                                </BpField>
-                                {!win && <BpField id="searchdomain" label={t('crBpFSearch')} error={err('searchdomain')}>{input('searchdomain')}</BpField>}
-                            </div>
-                            {!win && (
-                                <BpField id="sshkeys" label={t('crBpFKeys')} error={err('sshkeys')}
-                                    hint={odd.length ? crFill(t('crBpKeysOdd'), { n: odd.join(', ') }) : `${t('crBpFKeysHint')} ${t('crBpNoPassword')}`}
-                                    tone={odd.length ? 'warning' : undefined}>
-                                    <textarea id="bp-f-sshkeys" className={`${kit.input} font-mono text-xs`} rows={3} value={form.sshkeys} spellCheck={false}
-                                        placeholder="ssh-ed25519 AAAA... user@host" onChange={e => set('sshkeys', e.target.value)} data-bp-input="sshkeys" />
-                                </BpField>
-                            )}
+                            <BpCiFields v={v} />
+                        </BpGroup>
+
+                        <BpGroup id="ha" title={t('crBpGroupHa')}>
+                            <BpHaFields v={v} ha={null} />
                         </BpGroup>
 
                         <BpGroup id="opts" title={t('crBpGroupDeploy')}>
                             <div className="flex flex-wrap gap-x-6 gap-y-1">
-                                <BpCheck checked={form.start} onChange={v => set('start', v)} label={t('crBpFStart')} data-bp-input="start" />
-                                {!win && <BpCheck checked={form.ciupgrade} onChange={v => set('ciupgrade', v)} label={t('crBpFUpgrade')} data-bp-input="ciupgrade" />}
+                                <BpCheck checked={form.start} onChange={x => set('start', x)} label={t('crBpFStart')} data-bp-input="start" />
+                                {!win && <BpCheck checked={form.ciupgrade} onChange={x => set('ciupgrade', x)} label={t('crBpFUpgrade')} data-bp-input="ciupgrade" />}
                             </div>
+                        </BpGroup>
+
+                        <BpGroup id="locks" title={t('crBpGroupLocks')}>
+                            <BpLockFields form={form} setForm={setForm} win={win} />
                         </BpGroup>
                     </div>
                 </BpModal>
@@ -451,11 +581,125 @@
             );
         }
 
+        // LW Dec 2026 - who gets the new VM: a resource pool and accounts with a VM ACL row (CrBpAccessFields)
+        function BpAccessFields({ d }) {
+            const { t } = useTranslation();
+            const kit = useBpKit();
+            const { form, set } = d;
+            const [find, setFind] = useState('');
+            if (!d.canPool && !d.canGrant) return <p className="text-xs text-gray-500" data-bp-acc-noperm="">{t('crBpAccNoPerm')}</p>;
+            const flip = (u, x) => set('users', x ? [...form.users.filter(n => n !== u), u] : form.users.filter(n => n !== u));
+            const q = find.trim().toLowerCase();
+            const rows = d.users.rows.filter(u => !q || u.username.toLowerCase().includes(q) || String(u.display_name || '').toLowerCase().includes(q));
+            const poolHint = d.pools.state === 'error' ? t('crBpPoolsFailed') : d.pools.state === 'loading' ? t('crNcReading') : t('crBpFPoolHint');
+            return (
+                <div className="space-y-3" data-bp-acc="">
+                    {d.canPool && (
+                        <div style={bpGrid('15rem')}>
+                            <BpField id="pool" label={t('crBpFPool')} error={d.err('pool')} hint={poolHint} tone={d.pools.state === 'error' ? 'warning' : undefined}>
+                                <select id="bp-f-pool" className={kit.input} value={form.pool} onChange={e => set('pool', e.target.value)}
+                                    disabled={d.pools.state === 'loading'} data-bp-dep="pool">
+                                    <option value="">{t('crBpPoolNone')}</option>
+                                    {d.pools.rows.map(p => <option key={p} value={p}>{p}</option>)}
+                                </select>
+                            </BpField>
+                        </div>
+                    )}
+                    {d.canGrant && (
+                        <div className="space-y-1.5">
+                            <span className="text-xs bp-muted block" id="bp-acc-users">{t('crBpFAccUsers')}</span>
+                            <p className="text-xs text-gray-500">{t('crBpFAccUsersHint')}</p>
+                            {d.users.state === 'loading' && <p className="text-xs text-gray-500" data-bp-acc-users="loading">{t('crNcReading')}</p>}
+                            {d.users.state === 'error' && <BpNote tone="warning" id="acc-users">{t('crBpAccUsersFailed')}</BpNote>}
+                            {d.users.state === 'ok' && (
+                                <>
+                                    {d.users.rows.length > 6 && (
+                                        <input className={kit.input} value={find} onChange={e => setFind(e.target.value)} placeholder={t('crBpAccFind')}
+                                            aria-label={t('crBpAccFind')} data-bp-acc-find="" />
+                                    )}
+                                    <div className="max-h-40 overflow-y-auto space-y-1 bg-proxmox-dark border border-proxmox-border rounded-lg p-2" role="group" aria-labelledby="bp-acc-users">
+                                        {rows.map(u => (
+                                            <BpCheck key={u.username} checked={form.users.includes(u.username)} onChange={x => flip(u.username, x)}
+                                                label={u.display_name && u.display_name !== u.username ? `${u.username} (${u.display_name})` : u.username}
+                                                data-bp-acc-user={u.username} />
+                                        ))}
+                                        {!rows.length && <span className="text-xs text-gray-500">{t('crBpAccNoUsers')}</span>}
+                                    </div>
+                                </>
+                            )}
+                            {form.users.length > 0 && (
+                                <div style={bpGrid('15rem')}>
+                                    <BpField id="level" label={t('crBpFAccLevel')} error={d.err('access')} hint={t(CR_BP_ACCESS_HINT[form.level] || 'crBpAccOperateHint')}>
+                                        <select id="bp-f-level" className={kit.input} value={form.level} onChange={e => set('level', e.target.value)} data-bp-dep="level">
+                                            {Object.keys(CR_BP_ACCESS_WORD).map(l => (
+                                                <option key={l} value={l} disabled={!crBpHoldsAll(d, crBpAccList(l))}>
+                                                    {t(CR_BP_ACCESS_WORD[l])}{crBpHoldsAll(d, crBpAccList(l)) ? '' : ` (${t('crBpAccOverOwn')})`}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </BpField>
+                                </div>
+                            )}
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        // the settings this one VM gets, HA and who gets it, each folded until opened (CrBpDeployMore)
+        function BpDeployMore({ d }) {
+            const { t } = useTranslation();
+            const kit = useBpKit();
+            const [open, setOpen] = useState({ set: false, ha: false, access: false });
+            const bad = Object.keys(d.ovErrs).join(' ');
+            useEffect(() => { if (d.ovTried && bad) setOpen(o => ({ ...o, set: true, ha: o.ha || /^ha_| ha_/.test(bad) })); }, [d.ovTried, bad]);
+            useEffect(() => { if (d.server && d.server.field && CR_BP_DEP_KEYS[d.server.field]) setOpen(o => ({ ...o, [d.server.field.startsWith('ha_') ? 'ha' : 'set']: true })); }, [d.server]);
+            useEffect(() => { if (d.server && ['pool', 'access'].includes(d.server.field)) setOpen(o => ({ ...o, access: true })); }, [d.server]);
+            useEffect(() => { if (open.ha || open.access) d.setWant(w => ({ ha: w.ha || open.ha, access: w.access || open.access })); }, [open.ha, open.access]);
+            const n = d.changed.filter(k => CR_BP_DEP_KEYS[k] !== 'ha').length;
+            const who = (d.form.pool ? 1 : 0) + d.form.users.length;
+            const fold = (id, title, badge, children) => (
+                <details className={kit.cloud ? 'cloud-card' : 'bg-proxmox-dark border border-proxmox-border rounded-lg'} open={open[id]}
+                    onToggle={e => { const o = e.currentTarget.open; setOpen(x => (x[id] === o ? x : { ...x, [id]: o })); }} data-bp-more={id}
+                    style={kit.cloud ? { padding: 0 } : undefined}>
+                    <summary className="px-3 py-2 text-sm bp-fg cursor-pointer flex items-center gap-2 flex-wrap">
+                        <span className="font-medium">{title}</span>{badge}
+                    </summary>
+                    <div className="px-3 pb-3 space-y-4">{open[id] ? children : null}</div>
+                </details>
+            );
+            return (
+                <div className="space-y-2">
+                    {fold('set', t('crBpMoreSettings'), n ? <BpBadge tone="info" data-bp-changed={n}>{crFill(t('crBpChangedN'), { n })}</BpBadge> : null, (
+                        <>
+                            <p className="text-xs text-gray-500">{t('crBpMoreSettingsHint')}</p>
+                            <BpGroup id="ov-hw" title={t('crBpGroupHw')}><BpHwFields v={d.view} /></BpGroup>
+                            <BpGroup id="ov-net" title={t('crBpGroupNet')}><BpNetFields v={d.view} /></BpGroup>
+                            <BpGroup id="ov-ci" title={t('crBpGroupCi')}><BpCiFields v={d.view} upgrade /></BpGroup>
+                            <div style={bpGrid('15rem')}>
+                                <BpField pre="bpov" id="tags" label={t('crBpFTags')} error={d.view.err('tags')} hint={crBpLockHint(d.view, 'tags', t('crBpFTagsHint'), t)}>
+                                    <input id="bpov-f-tags" className={kit.input} value={d.ov.tags} spellCheck={false} disabled={d.view.lock('tags')}
+                                        onChange={e => d.view.set('tags', e.target.value)} data-bp-ov="tags" />
+                                </BpField>
+                            </div>
+                        </>
+                    ))}
+                    {fold('ha', t('crBpGroupHa'), <BpBadge tone={d.ha ? 'success' : 'neutral'}>{t(d.ha ? 'crBpHaOn' : 'crBpHaOff')}</BpBadge>, (
+                        <BpHaFields v={d.view} ha={d.canHa ? d.haRead : null} can={d.canHa} />
+                    ))}
+                    {fold('access', t('crBpGroupAccess'), who ? <BpBadge tone="info">{crFill(t('crBpAccessN'), { n: who })}</BpBadge> : null, (
+                        <BpAccessFields d={d} />
+                    ))}
+                </div>
+            );
+        }
+
         // where to, then the progress of the deploy it started
         function BpDeploy({ bp, clusters, clusterId, authFetch, canWrite, nav, onClose, onStarted }) {
             const { t } = useTranslation();
+            const d = crBpUseDeploy({ bp, clusters, clusterId, authFetch, t, onStarted });
             const { tplSrc, win, targets, form, set, setVmidTyped, nodes, stores, tpl, vnets, busy, server, dep, setRow, tplRows, away,
-                    storeRows, missing, err, longName, go, tplHint, access, cl, done, guest, general } = crBpUseDeploy({ bp, clusters, clusterId, authFetch, t, onStarted });
+                    storeRows, missing, err, longName, go, tplHint, access, cl, done, guest, general, folded, ipMode, eff, canStart } = d;
             const kit = useBpKit();
             const [showPw, setShowPw] = useState(false);
             const openGuest = () => {
@@ -490,7 +734,7 @@
                     sub={dep && cl ? `${cl.display_name || cl.name} · ${dep.node}` : undefined}>
                     {dep ? <BpProgress dep={dep} onRow={setRow} /> : (
                         <div className="space-y-4" data-bp-deploy-form={bp.id} data-bp-src={tplSrc ? 'template' : 'library'}>
-                            {general && <BpNote tone="error" id="deploy">{server.msg}</BpNote>}
+                            {(general || folded) && <BpNote tone="error" id="deploy">{server.msg}</BpNote>}
                             {!targets.length ? <BpNote tone="warning" id="noclusters">{t('crBpNoClusters')}</BpNote> : (
                                 <div style={bpGrid('15rem')}>
                                     <BpField id="cluster_id" label={t('crBpFCluster')} error={err('cluster_id')}>
@@ -540,7 +784,7 @@
                                         hint={longName ? crFill(t('crBpWinNameLong'), { n: CR_BP_WIN_NAME }) : ''} tone={longName ? 'warning' : undefined}>
                                         <input id="bp-f-vmname" className={kit.input} value={form.name} spellCheck={false} maxLength={63} onChange={e => set('name', e.target.value)} data-bp-dep="name" />
                                     </BpField>
-                                    {bp.ip_mode === 'static' && (
+                                    {ipMode === 'static' && (
                                         <>
                                             <BpField id="ip" label={t('crBpFIp')} error={err('ip')}>
                                                 <input id="bp-f-ip" className={`${kit.input} font-mono`} value={form.ip} spellCheck={false} placeholder="10.0.0.5/24" onChange={e => set('ip', e.target.value)} data-bp-dep="ip" />
@@ -563,10 +807,16 @@
                                     </BpField>
                                 </div>
                             )}
-                            {targets.length > 0 && <BpCheck checked={form.start} onChange={v => set('start', v)} label={t('crBpFStartNow')} data-bp-dep="start" />}
+                            {targets.length > 0 && (
+                                <>
+                                    <BpCheck checked={form.start && canStart} disabled={!canStart} onChange={x => set('start', x)} label={t('crBpFStartNow')} data-bp-dep="start" />
+                                    {!canStart && <p className="text-xs text-gray-500" data-bp-nostart="">{t('crBpNoStartPerm')}</p>}
+                                    <BpDeployMore d={d} />
+                                </>
+                            )}
                             {!tplSrc && <BpTemplateHint tpl={tpl} />}
                             <p className="text-xs text-gray-500 bg-proxmox-dark border border-proxmox-border rounded-lg px-3 py-2" data-bp-summary="">
-                                {crFill(t('crBpDeploySummary'), { hw: crBpHw(bp, t), net: crBpNet(bp, t), ip: t(CR_BP_IP_WORD[bp.ip_mode] || 'crBpIpDhcp') })}
+                                {crFill(t('crBpDeploySummary'), { hw: crBpHw(eff, t), net: crBpNet(eff, t), ip: t(CR_BP_IP_WORD[ipMode] || 'crBpIpDhcp') })}
                             </p>
                             {access && (
                                 <BpNote tone="info" id="access">
