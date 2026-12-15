@@ -11972,6 +11972,71 @@
                 if (customProfiles && profile.startsWith('custom:') && !customSel) setProfile('cis-l1');
             }, [customProfiles, profile]);
 
+            // LW Dec 2026 - the compensating controls of the selected cluster (#728), per cluster:
+            // {status: 'loading' | 'ok' | 'error', items: {control: version that holds}, canManage, today}.
+            // A mark counts only where the check failed and only while it holds; it is never a pass.
+            // Not read (yet), nothing is compensated and the page says so: a failed control stays failed
+            const [comps, setComps] = useState({});
+            const compRun = useRef({});
+            const compUrl = (cid, control) => `${API_URL}/clusters/${encodeURIComponent(cid)}/compliance/compensations`
+                + (control ? `/${encodeURIComponent(control)}` : '');
+            const fetchComps = async (cid) => {
+                if (!cid) return;
+                const run = (compRun.current[cid] || 0) + 1;
+                compRun.current[cid] = run;
+                setComps(prev => ({ ...prev, [cid]: prev[cid] && prev[cid].status === 'ok' ? prev[cid] : { status: 'loading' } }));
+                let next;
+                try {
+                    const r = await authFetch(compUrl(cid));
+                    const d = r && r.ok ? await r.json().catch(() => null) : null;
+                    next = d && d.compensations && typeof d.compensations === 'object'
+                        ? { status: 'ok', items: d.compensations, canManage: d.can_manage === true, today: d.today || '' }
+                        : { status: 'error', code: r ? r.status : 0 };
+                } catch (_) {
+                    next = { status: 'error', code: 0 };
+                }
+                if (compRun.current[cid] === run) setComps(prev => ({ ...prev, [cid]: next }));
+            };
+            useEffect(() => {
+                if (selectedCluster?.id) fetchComps(selectedCluster.id);
+            }, [refreshTick, selectedCluster?.id]);
+            const compSel = selectedCluster?.id ? comps[selectedCluster.id] || null : null;
+            const compItems = compSel && compSel.status === 'ok' ? compSel.items : {};
+            const compOf = (cid) => {
+                const c = compItems[cid];
+                return c && c.active === true ? c : null;
+            };
+            // passed, failed, compensated (failed under a mark that holds) or null (not checked)
+            const markOf = (cid, raw) => {
+                const v = verdictOf(raw);
+                return v === null ? null : v ? 'passed' : compOf(cid) ? 'compensated' : 'failed';
+            };
+            // the writes of the dialog: {ok, data} or {ok: false, error, current}
+            const compSend = async (cid, control, method, body) => {
+                try {
+                    const r = await authFetch(compUrl(cid, control), { method, headers: { 'Content-Type': 'application/json' },
+                                                                       body: JSON.stringify(body || {}) });
+                    const d = r ? await r.json().catch(() => null) : null;
+                    if (r && r.ok && d) {
+                        fetchComps(cid);
+                        return { ok: true, data: d };
+                    }
+                    return { ok: false, error: (d && d.error) || (r ? `HTTP ${r.status}` : t('crAlNoAnswer')), current: d && d.current };
+                } catch (e) {
+                    return { ok: false, error: String(e) };
+                }
+            };
+            const compHistory = async (cid, control) => {
+                try {
+                    const r = await authFetch(`${compUrl(cid, control)}/history`);
+                    const d = r && r.ok ? await r.json().catch(() => null) : null;
+                    return d && Array.isArray(d.versions) ? { ok: true, versions: d.versions, truncated: !!d.truncated }
+                        : { ok: false, error: (d && d.error) || (r ? `HTTP ${r.status}` : t('crAlNoAnswer')) };
+                } catch (e) {
+                    return { ok: false, error: String(e) };
+                }
+            };
+
             const totalClusters = selectedCluster ? 1 : 0;
             // Aggregate only over the selected cluster's nodes
             const scopedResults = selectedCluster?.id ? { [selectedCluster.id]: results[selectedCluster.id] || {} } : {};
@@ -11979,6 +12044,20 @@
                 const all = [];
                 Object.values(scopedResults).forEach(perNode => {
                     Object.values(perNode).forEach(n => { if (typeof n.score === 'number') all.push(n.score); });
+                });
+                if (!all.length) return null;
+                return Math.round(all.reduce((a, b) => a + b, 0) / all.length);
+            })();
+            // LW Dec 2026 - the same average with the compensated results beside the passed ones,
+            // shown apart from the score and never in its place (#728)
+            const overallWithComp = (() => {
+                const all = [];
+                Object.values(scopedResults).forEach(perNode => {
+                    Object.values(perNode).forEach(n => {
+                        if (!n || !n.controls || !n.total) return;
+                        const comp = Object.entries(n.controls).filter(([cid, raw]) => markOf(cid, raw) === 'compensated').length;
+                        all.push(Math.round((n.passed + comp) * 100 / n.total));
+                    });
                 });
                 if (!all.length) return null;
                 return Math.round(all.reduce((a, b) => a + b, 0) / all.length);
@@ -12014,21 +12093,24 @@
                 // Listed for transparency — score will always be low. Marked informational.
                 { id: 'fips', name: 'FIPS 140-3', region: 'US', controls: ['vsnfd_kernel_lockdown'], informational: true, note: 'Requires FIPS-validated crypto module (RHEL/Ubuntu Pro). Not satisfiable on stock Proxmox.' },
             ];
+            // LW Dec 2026 - compensated results are checked ones: in the total, never in passed (#728)
             const frameworkScore = (fw) => {
-                let total = 0, passed = 0, notChecked = 0;
+                let total = 0, passed = 0, compensated = 0, notChecked = 0;
                 Object.values(scopedResults).forEach(perNode => {
                     Object.values(perNode).forEach(n => {
                         if (!n.controls) return;
                         fw.controls.forEach(cid => {
                             if (!(cid in n.controls)) return;
-                            const v = verdictOf(n.controls[cid]);
-                            if (v === null) { notChecked++; return; }
+                            const m = markOf(cid, n.controls[cid]);
+                            if (m === null) { notChecked++; return; }
                             total++;
-                            if (v) passed++;
+                            if (m === 'passed') passed++;
+                            else if (m === 'compensated') compensated++;
                         });
                     });
                 });
-                return { total, passed, notChecked, score: total ? Math.round(passed * 100 / total) : null };
+                return { total, passed, compensated, notChecked, score: total ? Math.round(passed * 100 / total) : null,
+                         withComp: total ? Math.round((passed + compensated) * 100 / total) : null };
             };
 
             // MK Apr 2026 — per-framework PDF download. Restructured to use real framework
@@ -12150,36 +12232,43 @@
                 }
 
                 // ── Per-node coverage stats ──
+                // LW Dec 2026 - a failed check under a compensating control that holds is compensated:
+                // checked, apart from passed and failed, never counted as passed (#728)
                 const nodeStats = nodes.map(node => {
                     const info = perNode[node] || {};
-                    const checked = fw.controls.filter(cid => verdictOf(info?.controls?.[cid]) !== null);
-                    const passed = checked.filter(cid => verdictOf(info.controls[cid]) === true);
+                    const marks = fw.controls.map(cid => markOf(cid, info?.controls?.[cid])).filter(m => m !== null);
+                    const passed = marks.filter(m => m === 'passed').length;
+                    const compensated = marks.filter(m => m === 'compensated').length;
                     return {
                         node,
-                        checked: checked.length,
-                        passed:  passed.length,
-                        failed:  checked.length - passed.length,
-                        coverage: checked.length ? Math.round(passed.length * 100 / checked.length) : null,
+                        checked: marks.length,
+                        passed,
+                        compensated,
+                        failed:  marks.length - passed - compensated,
+                        coverage: marks.length ? Math.round(passed * 100 / marks.length) : null,
                     };
                 });
                 const overallChecked = nodeStats.reduce((s, n) => s + n.checked, 0);
                 const overallPassed  = nodeStats.reduce((s, n) => s + n.passed, 0);
-                const overallFailed  = overallChecked - overallPassed;
+                const overallCompensated = nodeStats.reduce((s, n) => s + n.compensated, 0);
+                const overallFailed  = overallChecked - overallPassed - overallCompensated;
                 const overallCoverage = overallChecked ? Math.round(overallPassed * 100 / overallChecked) : 0;
+                const pct = (n) => (overallChecked ? Math.round(n * 100 / overallChecked) : 0);
 
                 // ── Severity-rated stats ──
                 // For each (node × control) data point, group by severity to produce
                 // a Severity Breakdown table. High-severity coverage is also used for
                 // the posture rating.
-                const sevBuckets = { high: {checked:0, passed:0}, medium: {checked:0, passed:0},
-                                     low: {checked:0, passed:0}, informational: {checked:0, passed:0} };
+                const sevBuckets = { high: {checked:0, passed:0, compensated:0}, medium: {checked:0, passed:0, compensated:0},
+                                     low: {checked:0, passed:0, compensated:0}, informational: {checked:0, passed:0, compensated:0} };
                 fw.controls.forEach(cid => {
                     const sev = severityMap[cid] || 'medium';
                     nodes.forEach(node => {
-                        const v = verdictOf(perNode[node]?.controls?.[cid]);
-                        if (v === null) return;
+                        const m = markOf(cid, perNode[node]?.controls?.[cid]);
+                        if (m === null) return;
                         sevBuckets[sev].checked += 1;
-                        if (v) sevBuckets[sev].passed += 1;
+                        if (m === 'passed') sevBuckets[sev].passed += 1;
+                        else if (m === 'compensated') sevBuckets[sev].compensated += 1;
                     });
                 });
                 const highPct = sevBuckets.high.checked
@@ -12207,7 +12296,7 @@
                         if (v === null) {
                             ctrlResults[node] = '—';
                         } else {
-                            ctrlResults[node] = v ? 'PASS' : 'FAIL';
+                            ctrlResults[node] = v ? 'PASS' : compOf(cid) ? 'COMPENSATED' : 'FAIL';
                         }
                     });
                     const evaluated = Object.values(ctrlResults).filter(s => s !== '—');
@@ -12219,6 +12308,7 @@
                         title: allTitles[cid] || cid,
                         results: ctrlResults,
                         anyFail, allPass,
+                        anyComp: evaluated.some(s => s === 'COMPENSATED'),
                     });
                 });
 
@@ -12306,6 +12396,8 @@
                         [t('totalControlsEvaluated') || 'Total controls evaluated', String(overallChecked)],
                         [t('passed') || 'Passed', `${overallPassed} (${overallChecked ? Math.round(overallPassed*100/overallChecked) : 0}%)`],
                         [t('failed') || 'Failed', `${overallFailed} (${overallChecked ? Math.round(overallFailed*100/overallChecked) : 0}%)`],
+                        [t('crCmpCompensated'), crFill(t('pdfCompensatedRow'), { n: overallCompensated, pct: pct(overallCompensated) })],
+                        [t('pdfWithComp'), `${overallPassed + overallCompensated}/${overallChecked} (${pct(overallPassed + overallCompensated)}%)`],
                         [t('highSeverityCoverage') || 'High-severity coverage', `${sevBuckets.high.passed}/${sevBuckets.high.checked} (${highPct}%)`],
                         [t('mediumSeverityCoverage') || 'Medium-severity coverage', `${sevBuckets.medium.passed}/${sevBuckets.medium.checked}`],
                         [t('lowSeverityCoverage') || 'Low-severity coverage',    `${sevBuckets.low.passed}/${sevBuckets.low.checked}`],
@@ -12456,13 +12548,11 @@
                 blocks.push({
                     type: 'table',
                     title: t('findingsBySeverity') || 'Findings Summary — by Severity',
-                    columns: [t('severity') || 'Severity', t('checked') || 'Checked', t('passed') || 'Passed', t('failed') || 'Failed', t('coverage') || 'Coverage'],
-                    rows: [
-                        ['HIGH',          String(sevBuckets.high.checked),          String(sevBuckets.high.passed),          String(sevBuckets.high.checked - sevBuckets.high.passed),          sevBuckets.high.checked          ? `${Math.round(sevBuckets.high.passed*100/sevBuckets.high.checked)}%`                   : '—'],
-                        ['MEDIUM',        String(sevBuckets.medium.checked),        String(sevBuckets.medium.passed),        String(sevBuckets.medium.checked - sevBuckets.medium.passed),        sevBuckets.medium.checked        ? `${Math.round(sevBuckets.medium.passed*100/sevBuckets.medium.checked)}%`               : '—'],
-                        ['LOW',           String(sevBuckets.low.checked),           String(sevBuckets.low.passed),           String(sevBuckets.low.checked - sevBuckets.low.passed),           sevBuckets.low.checked           ? `${Math.round(sevBuckets.low.passed*100/sevBuckets.low.checked)}%`                     : '—'],
-                        ['INFORMATIONAL', String(sevBuckets.informational.checked), String(sevBuckets.informational.passed), String(sevBuckets.informational.checked - sevBuckets.informational.passed), sevBuckets.informational.checked ? `${Math.round(sevBuckets.informational.passed*100/sevBuckets.informational.checked)}%` : '—'],
-                    ],
+                    // LW Dec 2026 - compensated apart from passed and failed; the coverage counts passed only (#728)
+                    columns: [t('severity') || 'Severity', t('checked') || 'Checked', t('passed') || 'Passed', t('crCmpCompensated'), t('failed') || 'Failed', t('coverage') || 'Coverage'],
+                    rows: [['HIGH', sevBuckets.high], ['MEDIUM', sevBuckets.medium], ['LOW', sevBuckets.low], ['INFORMATIONAL', sevBuckets.informational]]
+                        .map(([label, b]) => [label, String(b.checked), String(b.passed), String(b.compensated), String(b.checked - b.passed - b.compensated),
+                                              b.checked ? `${Math.round(b.passed * 100 / b.checked)}%` : '-']),
                 });
                 blocks.push({ type: 'spacer', height: 4 });
 
@@ -12471,11 +12561,11 @@
                 // ──────────────────────────────────────────────────────────
                 blocks.push({
                     type: 'table', title: t('findingsPerNode') || 'Findings — Per-Node Coverage',
-                    columns: [t('node') || 'Node', t('passed') || 'Passed', t('failed') || 'Failed', t('total') || 'Total', t('coverage') || 'Coverage'],
+                    columns: [t('node') || 'Node', t('passed') || 'Passed', t('crCmpCompensated'), t('failed') || 'Failed', t('total') || 'Total', t('coverage') || 'Coverage'],
                     rows: nodeStats.length ? nodeStats.map(s => [
-                        s.node, String(s.passed), String(s.failed), String(s.checked),
-                        s.coverage == null ? '—' : `${s.coverage}%`
-                    ]) : [['(no data)', '—', '—', '—', '—']],
+                        s.node, String(s.passed), String(s.compensated), String(s.failed), String(s.checked),
+                        s.coverage == null ? '-' : `${s.coverage}%`
+                    ]) : [['(no data)', '-', '-', '-', '-', '-']],
                 });
                 blocks.push({ type: 'spacer', height: 4 });
 
@@ -12500,6 +12590,40 @@
                         }),
                     });
                 });
+
+                // LW Dec 2026 - 7b. the compensating controls among this framework's controls, with the
+                // justification, evidence, review date, who and when (#728): those that hold, and apart
+                // from them the expired ones, which the findings above count as failed again. Not read,
+                // the report says that none was applied rather than that there are none
+                if (compSel && compSel.status === 'ok') {
+                    const byCid = {};
+                    Object.values(byFamily).forEach(list => list.forEach(ctrl => { byCid[ctrl.cid] = ctrl; }));
+                    const marked = fw.controls.map(cid => [cid, compItems[cid]]).filter(([, c]) => c && c.state === 'compensated');
+                    const holding = marked.filter(([, c]) => c.active === true);
+                    const expired = marked.filter(([, c]) => c.active !== true);
+                    const compRows = (list, status) => list.map(([cid, c]) => {
+                        const ctrl = byCid[cid];
+                        const where = ctrl ? Object.entries(ctrl.results).filter(([, st]) => st === status).map(([n]) => n).join(', ') : '';
+                        const refs = mapping[cid] || [];
+                        const at = String(c.at || '').replace('T', ' ').replace('Z', ' UTC');
+                        return [refs.length ? refs.map(r => r.ref).join(', ') : cid, cid, where || '-', c.justification || '',
+                                c.evidence || '-', c.review_by || '-', `${crFill(t('rasrConfirmBy'), { who: c.by || '-', when: at })} (v${c.version})`];
+                    });
+                    const compCols = [t('ref') || 'Ref', t('pegaproxControl') || 'PegaProx control', t('affectedNodes') || 'Affected Nodes',
+                                      t('crCmpCompJustification'), t('crCmpEvidence'), t('crCmpCompReviewBy'), t('crCmpCompMarkedBy')];
+                    blocks.push({ type: 'spacer', height: 6 });
+                    blocks.push({ type: 'table', title: crFill(t('pdfCompTitle'), { n: holding.length }), columns: compCols,
+                                  rows: holding.length ? compRows(holding, 'COMPENSATED') : [[t('pdfCompNone'), '', '', '', '', '', '']] });
+                    if (expired.length) {
+                        blocks.push({ type: 'spacer', height: 4 });
+                        blocks.push({ type: 'table', title: crFill(t('pdfCompExpiredTitle'), { n: expired.length }), columns: compCols,
+                                      rows: compRows(expired, 'FAIL') });
+                    }
+                    blocks.push({ type: 'text', value: t('pdfCompNote') });
+                } else {
+                    blocks.push({ type: 'spacer', height: 6 });
+                    blocks.push({ type: 'text', value: t('pdfCompUnread') });
+                }
 
                 // ──────────────────────────────────────────────────────────
                 // 8. Appendix B — Remediation Plan (priority + timeline)
@@ -12621,7 +12745,11 @@
                         progress={cmpProgress && selectedCluster && cmpProgress.cid === selectedCluster.id ? cmpProgress : null}
                         frameworks={frameworks} frameworkScore={frameworkScore} verdictOf={verdictOf} sshReason={sshReason}
                         titles={allTitles} overallScore={overallScore} onRefresh={() => setRefreshTick(x => x + 1)}
-                        onReport={downloadFrameworkReport} auditCounts={auditCounts} />
+                        onReport={downloadFrameworkReport} auditCounts={auditCounts}
+                        markOf={markOf} comps={compSel} overallWithComp={overallWithComp} addToast={addToast}
+                        onCompRetry={() => selectedCluster && fetchComps(selectedCluster.id)}
+                        compSend={(control, method, body) => compSend(selectedCluster.id, control, method, body)}
+                        compHistory={(control) => compHistory(selectedCluster.id, control)} />
                 );
             }
 
@@ -12689,6 +12817,7 @@
                                     {s.notChecked > 0 && (
                                         <p className="text-[11px] text-gray-400" title={t('hardenNotCheckedHint')}>{s.notChecked} {t('hardenNotChecked') || 'not checked'}</p>
                                     )}
+                                    {s.compensated > 0 && <p className="text-[11px] text-sky-300" title={t('crCmpCompHint')} data-cmp-compensated={s.compensated}>{crFill(t('crCmpCompensatedN'), { n: s.compensated })}</p>}
                                 </div>
                             );
                         })()}
@@ -12720,6 +12849,8 @@
                                                     {s.notChecked} {t('hardenNotChecked') || 'not checked'}
                                                 </p>
                                             )}
+                                            {/* LW Dec 2026 - compensated results, never among the passed ones (#728) */}
+                                            {s.compensated > 0 && <p className="text-[11px] text-sky-300" title={t('crCmpCompHint')} data-cmp-compensated={s.compensated}>{crFill(t('crCmpCompensatedN'), { n: s.compensated })}</p>}
                                             {fw.note && (
                                                 <p className="text-[10px] text-yellow-400/80 leading-tight" title={fw.note}>⚠ {fw.note.slice(0, 80)}{fw.note.length > 80 ? '…' : ''}</p>
                                             )}

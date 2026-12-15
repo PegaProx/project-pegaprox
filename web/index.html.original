@@ -4776,6 +4776,23 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-fw-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: auto; padding-top: 2px; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-stat-row.cr-stat-row-flat { border: 0; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-controls { scroll-margin-top: calc(var(--cr-header-h) + 8px); }
+        /* LW Dec 2026 - compensating controls (#728): blue beside green and red, never one of them */
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-bar-comp { background: var(--cr-info); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-n-comp { color: var(--cr-info); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-stat-info .cr-stat-value { color: var(--cr-info); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-fw-withcomp { margin: 0; font-size: 11px; color: var(--cr-text-secondary); font-variant-numeric: tabular-nums; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-compcell { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-clamp { display: block; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-link { display: block; min-width: 0; overflow: hidden; color: var(--cr-accent); white-space: nowrap; text-overflow: ellipsis; text-decoration: underline; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-comps { margin-top: 0; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-comp { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-comp-note { margin: 0; font-size: 12px; color: var(--cr-text-secondary); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-comp-now { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; font-size: 12px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-hist { display: flex; flex-direction: column; gap: 6px; max-height: 260px; margin: 0; padding: 0; overflow: auto; list-style: none; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-hist > li { min-width: 0; padding: 6px 8px; font-size: 12px; background: var(--cr-bg-sunken); border: 1px solid var(--cr-border-secondary); border-radius: 3px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-hist-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cmp-hist-ev { margin: 2px 0 0; min-width: 0; }
 
         /* the classic modules: same panels, type scale, controls and accent as the views above */
         body[data-layout="corporate"][data-corp-variant="redesigned"] .corp-tab-strip { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
