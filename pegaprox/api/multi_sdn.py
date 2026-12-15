@@ -656,6 +656,18 @@ def _purge_vnet_only_on_cluster(cid, defn):
     return out
 
 
+def _purge_adopted_on_cluster(cid, defn):
+    """Remove an ADOPTED span from ONE cluster on a purge: the vnet with its subnets, and
+    not the zone or the controller. On a member of the adoption those were not built through
+    PegaProx and may carry vnets no record knows, so what the records say of sharing says
+    nothing of them. On a member added after the adoption they were built here and are left
+    all the same: the record does not say which member is which, and a zone and a controller
+    without a vnet are no harm. Never raises."""
+    out = _purge_vnet_only_on_cluster(cid, defn)
+    out['kept'] = ['zone (adopted)', 'controller (adopted)']
+    return out
+
+
 def _canon_net(cidr):
     """Canonical network string for equality compares; passthrough on unparseable."""
     try:
@@ -696,7 +708,15 @@ def _live_status_on_cluster(cid, defn):
         # MK Dec 2026 (#1194) - a span that was adopted is compared with its snapshot too:
         # the options of the zone, the peers and the subnets, each as that member holds them
         from pegaprox.api.multi_sdn_adopt import differences
-        diffs += differences(mgr, defn, cid)
+        lines, unreadable = differences(mgr, defn, cid, vnet=v)
+        diffs += lines
+        if unreadable:
+            # MK Dec 2026 (#1194) - not compared is not alike: said as an error, as a vnet
+            # that could not be read is, and not as in sync. What was found before the read
+            # failed is said with it
+            st['error'] = unreadable
+            st['detail'] = '; '.join(diffs)
+            return st
     st['status'] = 'drift' if diffs else 'in_sync'
     st['detail'] = '; '.join(diffs)
     return st
@@ -1318,7 +1338,9 @@ def reapply_multi_vnet(vid):
 def delete_multi_vnet(vid):
     """Remove the aggregate record. Default only forgets our bookkeeping and leaves
     the SDN objects on the clusters intact; ?purge=1 ALSO tears the vnet/zone/
-    controller down on every member (delete fan-out + apply)."""
+    controller down on every member (delete fan-out + apply). Of a span that was
+    adopted (api/multi_sdn_adopt.py) the vnet alone: its zone and its controller
+    were not built here, and vnets no record knows may be in the zone."""
     db = get_db()
     row = db.query_one('SELECT * FROM multi_cluster_vnets WHERE id = ?', (vid,))
     if not row:
@@ -1332,7 +1354,11 @@ def delete_multi_vnet(vid):
     purged = {}
     if purge:
         defn = rec.get('desired_state') or {}
-        if defn:
+        if defn.get('adopted'):
+            # MK Dec 2026 (#1194) - a zone and a controller that were adopted were not built
+            # here, and vnets no record knows may be in the zone: the purge takes the vnet
+            purged = {c: _purge_adopted_on_cluster(c, defn) for c in members}
+        elif defn:
             # SECURITY (pentest 2026-07-25): purge the vnet on every member, but only
             # tear down that member's zone/controller when no OTHER span on the same
             # cluster still shares them — otherwise a full-delete purge would collapse

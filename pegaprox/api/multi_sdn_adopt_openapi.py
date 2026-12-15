@@ -17,7 +17,7 @@ after a change here.
 DISCOVER = '/api/multi-sdn/discover'
 ADOPT = '/api/multi-sdn/adopt'
 
-_INVALID_400 = 'INVALID_FIELD: vnet or cluster_ids is not what the route takes; the field is named'
+_INVALID_400 = 'INVALID_FIELD: vnet, cluster_ids or dry_run is not what the route takes; the field is named'
 _REFUSED_403 = 'Insufficient permissions, or the caller may not change a member of the span'
 _REFUSED_409 = ('NO_SPAN, NOT_MEMBERS, SPAN_MISMATCH, SPAN_CONFLICT or DUPLICATE: the code says '
                 'which, with the mismatches, the members that are missing or where else the vnet id is')
@@ -52,7 +52,10 @@ def parts():
                 'dry_run': {'type': 'boolean', 'description': 'what would be written, and nothing is'},
             }, required=('vnet',)),
             'responses': {
-                '201': 'Adopted: the record of the vnet as it is stored, applied and in sync on every member',
+                '201': 'Adopted: the record of the vnet as it is stored, applied and in sync on every member. '
+                       'not_read says, per cluster, why a cluster the caller may read could not be read: '
+                       'it is no member, and the span may have more. left_out names the clusters past the '
+                       'cap, which were not read at all',
                 '400': _INVALID_400,
                 '403': _REFUSED_403,
                 '409': _REFUSED_409,
