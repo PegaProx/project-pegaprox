@@ -1,8 +1,8 @@
 """What the copy from Proxmox VE to XCP-ng runs in a root shell on the node takes each value as one word.
 
 The volume id of a disk, read from the guest config, went into `pvesm path` unquoted, and the
-path pvesm printed went into lvchange, dd and qemu-img dd inside single quotes, which a ' in it
-closes. A config with a crafted volume id ran commands of its own as root on the node. Each
+path pvesm printed went into lvchange and dd inside single quotes, which a ' in it closes. A
+config with a crafted volume id ran commands of its own as root on the node. Each
 line is run here through bash with the programs swapped for a function that prints its
 arguments and an empty PATH: the program gets the value as one argument, and nothing else runs.
 """
@@ -21,10 +21,10 @@ from test_xhm_xapi_calls_follow_the_pools_current_session import MIB, _TARGET, _
 RUNS = '${IFS}INJECTED'
 BLOCK_VOL = f'local-lvm:vm-100-disk-0;printf{RUNS}'
 BLOCK_PATH = f"/dev/pve/vm-100-disk-0';printf{RUNS};'x"
-RBD_VOL = f'ceph:vm-100-disk-1$(printf{RUNS})'
-RBD_PATH = f"rbd:pool/vm-100-disk-1';printf{RUNS};'x"
-PATHS = {BLOCK_VOL: BLOCK_PATH, RBD_VOL: RBD_PATH}
-_PROGRAMS = ('pvesm', 'dd', 'qemu-img', 'lvchange', 'rm')
+FILE_VOL = f'nas:100/vm-100-disk-1$(printf{RUNS}).raw'
+FILE_PATH = f"/mnt/pve/nas/images/100/vm-100-disk-1';printf{RUNS};'x.raw"
+PATHS = {BLOCK_VOL: BLOCK_PATH, FILE_VOL: FILE_PATH}
+_PROGRAMS = ('pvesm', 'dd', 'lvchange', 'rm')
 BASH = shutil.which('bash')
 pytestmark = pytest.mark.skipif(not BASH, reason='needs bash to run the lines as the node does')
 
@@ -53,7 +53,7 @@ def copied(db, monkeypatch):
     pool, _mgr = _pool_manager(monkeypatch, dict(_TARGET, **{'VDI.create': lambda rec: next(made)}))
     raw = {'name': 'db01', 'memory': '2048', 'cores': '2', 'sockets': '1', 'ostype': 'l26',
            'net0': 'virtio=AA:BB:CC:00:00:01,bridge=vmbr0',
-           'scsi0': f'{BLOCK_VOL},size=1G', 'scsi1': f'{RBD_VOL},size=1G'}
+           'scsi0': f'{BLOCK_VOL},size=1G', 'scsi1': f'{FILE_VOL},size=1G'}
     src = types.SimpleNamespace(
         is_connected=True, id='pve-c1',
         config=types.SimpleNamespace(ssh_user='root', ssh_key='', ssh_port=22, pass_='pw'),
@@ -94,12 +94,12 @@ def test_pvesm_path_gets_the_volume_id_as_one_argument(copied):
     assert sorted(asked) == sorted([[['pvesm', 'path', vol]] for vol in PATHS]), asked
 
 
-def test_the_path_pvesm_printed_is_one_argument_of_lvchange_dd_and_qemu_img(copied):
+def test_the_path_pvesm_printed_is_one_argument_of_lvchange_and_dd(copied):
     ran = [_argv(c) for c in copied if not c.startswith('pvesm path')]
     assert ran == [
         [['lvchange', '-ay', BLOCK_PATH]],
         [['dd', f'if={BLOCK_PATH}', 'bs=4M', 'status=none']],
-        [['qemu-img', 'dd', '-f', 'raw', '-O', 'raw', 'bs=4M', f'if={RBD_PATH}', 'of=/dev/stdout']],
+        [['dd', f'if={FILE_PATH}', 'bs=4M', 'status=none']],
     ], ran
 
 

@@ -499,6 +499,19 @@ def plan_pve_to_xcpng(source_cluster_id, source_node, source_vmid, target_cluste
     bus_order = {'scsi': 0, 'virtio': 1, 'sata': 2, 'ide': 3}
     disks.sort(key=lambda d: (bus_order.get(d['bus'], 9), d['index']))
 
+    # MK Dec 2026 - a disk the copy cannot stream is named here, before the dialog starts
+    # anything. The run asks again, the disk can be moved or converted in between
+    if disks:
+        rows = src.get_storage_list(source_node, strict=True)
+        if rows is None:
+            return {'error': f'The storages of node {source_node} could not be read to check the disk formats'}
+        rbd_stores = {r.get('storage') for r in rows if r.get('type') == 'rbd'}
+        refused = _xcp_export_refusal([
+            {'key': d['key'], 'volume': d['volume'], 'format': _pve_image_format(d['volume']),
+             'rbd': d['volume'].split(':', 1)[0] in rbd_stores} for d in disks])
+        if refused:
+            return {'error': refused}
+
     # parse networks
     nets = []
     for key, val in raw.items():
@@ -551,6 +564,39 @@ def plan_pve_to_xcpng(source_cluster_id, source_node, source_vmid, target_cluste
         'estimated_seconds': estimated_seconds,
         'direction': 'pve_to_xcpng',
     }
+
+
+def _pve_image_format(name):
+    """'qcow2' or 'vmdk' for a volume id or path with that suffix, 'raw' for anything else."""
+    fmt = re.search(r'\.(qcow2|vmdk)$', name or '')
+    return fmt.group(1) if fmt else 'raw'
+
+
+def _xcp_export_refusal(disks):
+    """Why these Proxmox VE disks cannot be copied to XCP-ng, None when every one can.
+
+    Each disk is a dict of key, volume, format ('raw', 'qcow2' or 'vmdk') and rbd (a Ceph RBD
+    image). MK Dec 2026 - the copy streams the disk off the node with dd. qemu-img does not
+    stream to the SSH channel there: `convert ... -` writes a file named "-" the size of the
+    disk into the session's working directory (root's home on the node, until its file system
+    is full), and `dd ... of=/dev/stdout` stops at "Could not resize file". Those disks are
+    turned away until the export streams them itself."""
+    why, rbd = [], False
+    for d in disks:
+        if d.get('format', 'raw') != 'raw':
+            why.append(f"disk {d['key']} ({d['volume']}) is a {d['format']} image")
+        elif d.get('rbd'):
+            why.append(f"disk {d['key']} ({d['volume']}) is an rbd image")
+            rbd = True
+    if not why:
+        return None
+    # Move Disk here sends no format, PVE picks raw on an LVM or ZFS storage
+    one = len(why) == 1
+    msg = (f"{', '.join(why)}, and the copy to XCP-ng streams raw images only"
+           f"{', none from Ceph RBD' if rbd else ''}: convert {'the disk' if one else 'the disks'} "
+           f"to raw{' on a storage other than RBD' if rbd else ''} first (qm disk move with --format raw, "
+           f"or Move Disk onto an LVM or ZFS storage), or move {'it' if one else 'them'} another way")
+    return msg[0].upper() + msg[1:]
 
 
 def _parse_pve_size(s):
@@ -1117,7 +1163,7 @@ def _run_pve_to_xcpng(task):
     """Proxmox -> XCP-ng: export raw disk via SSH, import via XAPI HTTP endpoint.
 
     MK: the harder direction - PVE doesn't have a clean HTTP export,
-    so we SSH in and dd/qemu-img convert the disk to raw, then stream
+    so we SSH in and dd the raw disk, then stream it
     to XCP-ng's import_raw_vdi endpoint.
     """
     import os
@@ -1217,13 +1263,22 @@ def _run_pve_to_xcpng(task):
                 # shape is irrelevant for format detection.
                 # A dir/NFS/CIFS storage holds .vmdk images as well; read as raw
                 # they went up as VMDK container bytes and the VDI did not boot.
-                fmt = re.search(r'\.(qcow2|vmdk)$', d['path'])
-                d['format'] = fmt.group(1) if fmt else 'raw'
+                d['format'] = _pve_image_format(d['path'])
+                # librbd gives an rbd: URI, krbd a /dev/rbd* device that is unmapped while
+                # the guest is stopped
+                d['rbd'] = d['path'].startswith(('rbd:', '/dev/rbd'))
             else:
                 # fallback: try to figure out path from volume id
                 d['path'] = None
                 d['format'] = 'raw'
             task.log(f"  {d['key']}: {d['volume']} -> {d.get('path', 'unknown')} ({d['format']})")
+
+        # MK Dec 2026 - asked again before the first VDI is made: the plan was read earlier,
+        # and nothing may be left on the pool or the node by a disk that cannot go
+        refused = _xcp_export_refusal([d for d in disks if d.get('path')])
+        if refused:
+            task.set_phase('failed', refused)
+            return
 
         task.progress = 5
 
@@ -1323,25 +1378,10 @@ def _run_pve_to_xcpng(task):
                     ssh.exec_command(f"lvchange -ay {shlex.quote(disk['path'])} 2>/dev/null", timeout=10)
                     time.sleep(0.5)  # give udev a moment
 
-                # build export command — #272: rbd URIs need qemu-img, dd can't read them
-                # MK May 2026 (#400 mihsu81): qemu-img convert opens its output via
-                # bdrv_open, which on a regular file path (`/dev/stdout` counts)
-                # calls ftruncate(fd, source_size) before streaming. ftruncate on
-                # a pipe returns EINVAL → qemu-img bails with "Could not resize
-                # file: Invalid argument" and the convert never starts. Using `-`
-                # as the output filename routes qemu through its stdout-aware
-                # path that skips the resize step. Same fix on the rbd branch for
-                # symmetry (rbd was working anyway because `qemu-img dd` doesn't
-                # call ftruncate, but `-` is the documented stdout sigil and
-                # keeps both branches consistent).
-                if disk['format'] != 'raw':
-                    # qcow2 and vmdk alike: XCP-ng takes the disk's own bytes, not its container
-                    export_cmd = f"qemu-img convert -f {disk['format']} -O raw {shlex.quote(disk['path'])} -"
-                elif disk['path'].startswith('rbd:'):
-                    export_cmd = f"qemu-img dd -f raw -O raw bs=4M {shlex.quote('if=' + disk['path'])} of=/dev/stdout"
-                else:
-                    # the path is what pvesm path printed: quoted whole, a ' in it closed the old quotes
-                    export_cmd = f"dd {shlex.quote('if=' + disk['path'])} bs=4M status=none"
+                # only raw images get here, qcow2, vmdk and rbd ones were turned away before the
+                # first VDI (_xcp_export_refusal says why). The path is what pvesm path printed:
+                # quoted whole, a ' in it closed the old quotes
+                export_cmd = f"dd {shlex.quote('if=' + disk['path'])} bs=4M status=none"
 
                 stdin_ch, stdout_ch, stderr_ch = ssh.exec_command(export_cmd, timeout=7200)
                 stdout_stream = stdout_ch
