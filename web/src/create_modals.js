@@ -2800,13 +2800,15 @@
             );
         }
 
-        function AddClusterModal({ isOpen, onClose, onSubmit, onAddPBS, onAddVMware, loading, error, initialType = 'proxmox', reconfigureConfig = null }) {
+        // onEsxi: Corporate Redesigned adds an ESXi host in its own connection dialog (cr_esxi_source.js), the ESXi tab opens it
+        function AddClusterModal({ isOpen, onClose, onSubmit, onAddPBS, onAddVMware, onEsxi, loading, error, initialType = 'proxmox', reconfigureConfig = null }) {
             const { t } = useTranslation();
             const { isCorporate } = useLayout();
             const [connectionType, setConnectionType] = useState(initialType);
             
             // Sync with initialType when modal opens with different type
             useEffect(() => {
+                if (isOpen && initialType === 'vmware' && onEsxi && !reconfigureConfig) { onEsxi(); return; }
                 if (isOpen) setConnectionType(initialType);
                 // #256: pre-fill config for re-configure
                 if (isOpen && reconfigureConfig) {
@@ -2883,7 +2885,7 @@
                                 ].map(tab => (
                                     <button
                                         key={tab.id}
-                                        onClick={() => setConnectionType(tab.id)}
+                                        onClick={() => (tab.id === 'vmware' && onEsxi ? onEsxi() : setConnectionType(tab.id))}
                                         className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all ${
                                             connectionType === tab.id ? tab.active : tab.inactive
                                         }`}

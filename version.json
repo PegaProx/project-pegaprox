@@ -437,6 +437,7 @@
     "web/src/cr_esxi_runs.js",
     "web/src/cr_esxi_migrate.js",
     "web/src/cr_esxi_bulk.js",
+    "web/src/cr_esxi_source.js",
     "web/src/blueprints.js",
     "web/src/cr_tasks.js",
     "web/src/cr_topology.js",

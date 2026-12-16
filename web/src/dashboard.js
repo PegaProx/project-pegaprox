@@ -15687,6 +15687,10 @@
             const [vmwareForm, setVmwareForm] = useState({ name: '', host: '', port: 443, username: 'root', password: '', ssl_verify: false, notes: '' });
             const [vmwareTestResult, setVmwareTestResult] = useState(null);
             const [vmwareTestLoading, setVmwareTestLoading] = useState(false);
+            // LW Dec 2026 - the connection dialog of Corporate Redesigned opens on showAddVMware as well: the test the
+            // page's menu asked for, and an address the import storage of a node hands over
+            const [esxiConnTest, setEsxiConnTest] = useState(false);
+            const [esxiConnPrefill, setEsxiConnPrefill] = useState(null);
             const [vmwareVmTab, setVmwareVmTab] = useState('overview');
             const [showVmwareClone, setShowVmwareClone] = useState(false);
             const [vmwareCloneName, setVmwareCloneName] = useState('');
@@ -20390,6 +20394,19 @@
                 } catch (e) { console.warn('VMware DS detail error:', e); }
             };
             
+            // LW Dec 2026 - a datastore with the guests stored on it, for the Source tab of Corporate Redesigned:
+            // {data} or {error}, so a read that failed is not a datastore without guests
+            const readVMwareDsDetail = async (dsId) => {
+                const sid = selectedVMware?.id;
+                if (!sid) return { error: t('connectionFailed') };
+                try {
+                    const resp = await authFetch(`${API_URL}/vmware/${sid}/datastores/${encodeURIComponent(dsId)}`);
+                    const body = resp ? await resp.json().catch(() => null) : null;
+                    if (resp && resp.ok && body && typeof body === 'object' && !Array.isArray(body)) return { data: body };
+                    return { error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) };
+                } catch (e) { return { error: e.message || t('connectionFailed') }; }
+            };
+
             const fetchVMwareNetworks = async (vmwId) => {
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/${vmwId}/networks`);
@@ -20412,13 +20429,14 @@
                         body: JSON.stringify({ enabled, automation: automation || 'FULLY_AUTOMATED' })
                     });
                     if (resp && resp.ok) {
-                        addToast(`DRS ${enabled ? 'enabled' : 'disabled'}`, 'success');
+                        addToast(enabled ? t('crEsxiDrsOn') : t('crEsxiDrsOff'), 'success');
                         fetchVMwareClusters(vmwId);
-                    } else {
-                        const err = await resp.json().catch(() => ({}));
-                        addToast(err.error || 'DRS toggle failed', 'error');
+                        return true;
                     }
-                } catch (e) { addToast('DRS toggle error: ' + e.message, 'error'); }
+                    const err = resp ? await resp.json().catch(() => ({})) : {};
+                    addToast(crFill(t('crEsxiClusterNotSet'), { why: err.error || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) }), 'error');
+                } catch (e) { addToast(crFill(t('crEsxiClusterNotSet'), { why: e.message }), 'error'); }
+                return false;
             };
             
             const toggleVMwareHA = async (vmwId, clusterId, enabled) => {
@@ -20429,13 +20447,14 @@
                         body: JSON.stringify({ enabled })
                     });
                     if (resp && resp.ok) {
-                        addToast(`HA ${enabled ? 'enabled' : 'disabled'}`, 'success');
+                        addToast(enabled ? t('crEsxiHaOn') : t('crEsxiHaOff'), 'success');
                         fetchVMwareClusters(vmwId);
-                    } else {
-                        const err = await resp.json().catch(() => ({}));
-                        addToast(err.error || 'HA toggle failed', 'error');
+                        return true;
                     }
-                } catch (e) { addToast('HA toggle error: ' + e.message, 'error'); }
+                    const err = resp ? await resp.json().catch(() => ({})) : {};
+                    addToast(crFill(t('crEsxiClusterNotSet'), { why: err.error || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) }), 'error');
+                } catch (e) { addToast(crFill(t('crEsxiClusterNotSet'), { why: e.message }), 'error'); }
+                return false;
             };
             
             const fetchVMwareVmDetail = async (vmwId, vmId) => {
@@ -20522,7 +20541,8 @@
                 } catch (e) { return { error: e.message || t('connectionFailed') }; }
             };
             
-            const handleAddVMware = async (config) => {
+            // inline: the connection dialog of Corporate Redesigned shows a refusal itself, no toast
+            const handleAddVMware = async (config, inline = false) => {
                 try {
                     const resp = await authFetch(`${API_URL}/vmware`, {
                         method: 'POST',
@@ -20530,20 +20550,24 @@
                         body: JSON.stringify(config),
                     });
                     if (resp && resp.ok) {
+                        const saved = await resp.json().catch(() => null);
                         addToast(t('esxiServerAdded'), 'success');
                         setShowAddVMware(false);
                         setVmwareForm({ name: '', host: '', port: 443, username: 'root', password: '', ssl_verify: false, notes: '' });
                         fetchVMwareServers();
-                        return { success: true };
+                        return { success: true, server: saved && saved.id ? saved : null };
                     } else {
                         const err = resp ? await resp.json().catch(() => ({})) : {};
-                        addToast(`${t('esxiServerAddFailed')}: ${err.error || t('unknown')}`, 'error');
-                        return { success: false, error: err.error || t('unknown') };
+                        if (!inline) addToast(`${t('esxiServerAddFailed')}: ${err.error || t('unknown')}`, 'error');
+                        return { success: false, error: err.error || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) };
                     }
-                } catch (e) { addToast(t('error') + ': ' + e.message, 'error'); return { success: false, error: e.message }; }
+                } catch (e) {
+                    if (!inline) addToast(t('error') + ': ' + e.message, 'error');
+                    return { success: false, error: e.message };
+                }
             };
             
-            const handleUpdateVMware = async (vmwId, config) => {
+            const handleUpdateVMware = async (vmwId, config, inline = false) => {
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/${vmwId}`, {
                         method: 'PUT',
@@ -20566,11 +20590,15 @@
                             fetchVMwareNetworks(vmwId);
                             fetchVMwareClusters(vmwId);
                         }
-                    } else {
-                        const err = resp ? await resp.json().catch(() => ({})) : {};
-                        addToast(`${t('updateFailed')}: ${err.error || t('unknown')}`, 'error');
+                        return { ok: true };
                     }
-                } catch (e) { addToast(t('error') + ': ' + e.message, 'error'); }
+                    const err = resp ? await resp.json().catch(() => ({})) : {};
+                    if (!inline) addToast(`${t('updateFailed')}: ${err.error || t('unknown')}`, 'error');
+                    return { error: err.error || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) };
+                } catch (e) {
+                    if (!inline) addToast(t('error') + ': ' + e.message, 'error');
+                    return { error: e.message };
+                }
             };
             
             // LW Dec 2026 - an ESXi host also stands in the cluster list (Hypervisor Migration reads it as a
@@ -20620,6 +20648,42 @@
                 setVmwareTestLoading(false);
             };
             
+            // LW Dec 2026 - the test of the connection dialog of Corporate Redesigned: the login typed into it, or
+            // (storedId: nothing of the address, user or certificate check changed, no password typed) the stored
+            // one of that host, which only the server has. {ok, info} or {error}; nothing of it is kept here
+            const testEsxiConnection = async (config, storedId) => {
+                try {
+                    const resp = storedId
+                        ? await authFetch(`${API_URL}/vmware/${encodeURIComponent(storedId)}/diagnose`)
+                        : await authFetch(`${API_URL}/vmware/test-connection`, {
+                            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(config),
+                        });
+                    const body = resp ? await resp.json().catch(() => null) : null;
+                    if (resp && resp.ok && body && storedId) {
+                        const said = String(body.fresh_soap_test || '');
+                        return said === 'SUCCESS' ? { ok: true } : { error: said.replace(/^FAILED:\s*/, '') || body.mgr_last_error || t('connectionFailed') };
+                    }
+                    if (resp && resp.ok && body && body.success) return { ok: true, info: body.server_info || null };
+                    return { error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) };
+                } catch (e) { return { error: e.message || t('connectionFailed') }; }
+            };
+            // the dialog closes; what was typed into it goes with it
+            const closeEsxiConnect = () => { setShowAddVMware(false); setEditingVMware(null); setVmwareTestResult(null); setEsxiConnTest(false); setEsxiConnPrefill(null); };
+            const saveEsxiConnection = async (config) => {
+                const editing = editingVMware;
+                const r = editing ? await handleUpdateVMware(editing.id, config, true) : await handleAddVMware(config, true);
+                if (r && (r.ok || r.success)) {
+                    closeEsxiConnect();
+                    // a host just connected opens on its page
+                    if (!editing && r.server) {
+                        setSelectedVMware(r.server); setSelectedCluster(null); setSelectedPBS(null);
+                        setVmwareActiveTab('vms'); setVmwareSelectedVm(null);
+                    }
+                    return { ok: true };
+                }
+                return { error: (r && r.error) || t('unknown') };
+            };
+
             // VMware initial load (SSE handles ongoing updates)
             useEffect(() => {
                 fetchVMwareServers();
@@ -21197,7 +21261,7 @@
             const esxiSeesEvents = holds('admin.audit');
             React.useEffect(() => {
                 if (selectedVMware && (vmwareActiveTab === 'tasks' || esxiRunsEverywhere)) {
-                    if (vmwareActiveTab === 'tasks' && esxiSeesEvents) fetchVmwareEvents();
+                    if (vmwareActiveTab === 'tasks' && esxiSeesEvents && !isCorpRedesigned) fetchVmwareEvents();
                     fetchVmwareMigrations();
                     // SSE handles real-time updates; polling is just a fallback.
                     // NS #594: used to drop to 5s when SSE was down — i.e. it polled FASTER
@@ -21208,6 +21272,12 @@
                 }
             }, [selectedVMware?.id, vmwareActiveTab, wsConnected, esxiRunsEverywhere]);
             
+            // LW Dec 2026 - Corporate Redesigned has the ESXi events in the Source tab of a host
+            const esxiSourceOpen = isCorpRedesigned && !!selectedVMware && CR_ESXI_SOURCE.includes(vmwareActiveTab);
+            React.useEffect(() => {
+                if (esxiSourceOpen && esxiSeesEvents) fetchVmwareEvents();
+            }, [esxiSourceOpen, selectedVMware?.id, esxiSeesEvents]);
+
             React.useEffect(() => {
                 if (vmwareSelectedMigration) {
                     fetchMigrationDetail(vmwareSelectedMigration);
@@ -23960,7 +24030,8 @@
                 server: selectedVMware, vms: vmwareVms, vmsLoading: vmwareLoading, connectionOk: vmwareConnectionOk, error: vmwareError,
                 hosts: vmwareHosts, datastores: vmwareDatastores, networks: vmwareNetworks, clusters: vmwareClusters, reads: vmwareReads,
                 runs: vmwareMigrations, runsRead: vmwareMigrationsRead, runsMore: vmwareMigrationsMore,
-                may: { migrate: can('vmware.vm.migrate'), manage: can('vmware.vm.manage'), power: can('vmware.vm.power'), snapshot: can('vmware.vm.snapshot'), config: can('vmware.config') },
+                may: { migrate: can('vmware.vm.migrate'), manage: can('vmware.vm.manage'), power: can('vmware.vm.power'), snapshot: can('vmware.vm.snapshot'), config: can('vmware.config'),
+                       cluster: can('vmware.cluster.manage') },
                 sees: { runs: holds('vmware.vm.migrate'), snapshots: holds('vmware.vm.snapshot'), events: esxiSeesEvents },
                 consolesElsewhere: haConsolesElsewhere,
                 tab: vmwareActiveTab,
@@ -23979,11 +24050,17 @@
                 },
                 readRuns: fetchVmwareMigrations, older: showOlderVmwareMigrations,
                 events: vmwareEvents, eventsRead: vmwareEventsRead, readEvents: fetchVmwareEvents,
+                // the Source tab (cr_esxi_source.js): a list read again, a datastore with its guests, DRS and HA
+                readList: (kind) => ({ hosts: fetchVMwareHosts, datastores: fetchVMwareDatastores, networks: fetchVMwareNetworks,
+                                       clusters: fetchVMwareClusters })[kind](selectedVMware.id),
+                dsDetail: readVMwareDsDetail,
+                drs: (cid, on, mode) => toggleVMwareDRS(selectedVMware.id, cid, on, mode), ha: (cid, on) => toggleVMwareHA(selectedVMware.id, cid, on),
                 // the run open in the panel of the Migrations tab, and what its own read said
                 run: vmwareSelectedMigration, pickRun: setVmwareSelectedMigration, closeRun: () => setVmwareSelectedMigration(null),
                 runDetail: vmwareMigrationDetail && vmwareMigrationDetail.id === vmwareSelectedMigration ? vmwareMigrationDetail : null,
                 runErr: vmwareMigrationDetailErr && vmwareMigrationDetailErr.id === vmwareSelectedMigration ? vmwareMigrationDetailErr.error : null,
                 edit: () => openVmwareEdit(selectedVMware), remove: () => handleDeleteVMware(selectedVMware.id, true),
+                testConn: () => { openVmwareEdit(selectedVMware); setEsxiConnTest(true); },
                 // the wizard of the page (cr_esxi_migrate.js): it reads the plan and asks the routes with authFetch
                 // through the form of esxi_migrate.js, and holds its choices and passwords itself
                 migrating: esxiMigrateVm, migrate: setEsxiMigrateVm, closeMigrate: () => setEsxiMigrateVm(null),
@@ -32551,8 +32628,8 @@
                                             </div>
                                         )}
                                         
-                                        {/* Hosts Tab */}
-                                        {vmwareActiveTab === 'hosts' && (
+                                        {/* Hosts Tab (Corporate Redesigned: the Source tab of cr_esxi_source.js) */}
+                                        {!isCorpRedesigned && vmwareActiveTab === 'hosts' && (
                                             <div className="bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden">
                                                 <table className="w-full">
                                                     <thead>
@@ -32599,12 +32676,12 @@
                                         )}
                                         
                                         {/* Datastores Tab */}
-                                        {vmwareActiveTab === 'datastores' && !vmwareSelectedDs && !vmwareReads.datastores?.ok && (
+                                        {!isCorpRedesigned && vmwareActiveTab === 'datastores' && !vmwareSelectedDs && !vmwareReads.datastores?.ok && (
                                             <div className="bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden">
                                                 <EsxiReadState read={vmwareReads.datastores} kind="datastores" cr={isCorpRedesigned} t={t} onRetry={() => fetchVMwareDatastores(selectedVMware.id)} />
                                             </div>
                                         )}
-                                        {vmwareActiveTab === 'datastores' && !vmwareSelectedDs && vmwareReads.datastores?.ok && (
+                                        {!isCorpRedesigned && vmwareActiveTab === 'datastores' && !vmwareSelectedDs && vmwareReads.datastores?.ok && (
                                             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                                                 {vmwareDatastores.map(ds => {
                                                     const capGB = ds.capacity ? (ds.capacity / (1024*1024*1024)).toFixed(1) : ds.capacity_gb || 0;
@@ -32643,7 +32720,7 @@
                                         )}
                                         
                                         {/* Datastore Detail */}
-                                        {vmwareActiveTab === 'datastores' && vmwareSelectedDs && (() => {
+                                        {!isCorpRedesigned && vmwareActiveTab === 'datastores' && vmwareSelectedDs && (() => {
                                             const ds = vmwareSelectedDs;
                                             const detail = vmwareDsDetail || {};
                                             const capGB = (ds.capacity || detail.capacity) ? ((ds.capacity || detail.capacity) / (1024*1024*1024)).toFixed(1) : ds.capacity_gb || 0;
@@ -32734,7 +32811,7 @@
                                         })()}
                                         
                                         {/* Networks Tab */}
-                                        {vmwareActiveTab === 'networks' && (
+                                        {!isCorpRedesigned && vmwareActiveTab === 'networks' && (
                                             <div className="bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden">
                                                 <table className="w-full">
                                                     <thead>
@@ -32761,7 +32838,7 @@
                                         )}
                                         
                                         {/* Clusters Tab -- DRS/HA Management */}
-                                        {vmwareActiveTab === 'clusters' && (
+                                        {!isCorpRedesigned && vmwareActiveTab === 'clusters' && (
                                             <div className="space-y-4">
                                                 {!vmwareReads.clusters?.ok ? (
                                                     <div className="bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden">
@@ -34136,8 +34213,14 @@
                         );
                     })()}
 
+                    {/* LW Dec 2026 - Corporate Redesigned: the one connection dialog of an ESXi host (cr_esxi_source.js) */}
+                    {showAddVMware && isCorpRedesigned && (
+                        <CrEsxiConnect key={editingVMware ? editingVMware.id : 'new'} server={editingVMware} prefill={esxiConnPrefill}
+                            testNow={esxiConnTest} onSave={saveEsxiConnection} onTest={testEsxiConnection} onClose={closeEsxiConnect} />
+                    )}
+
                     {/* Add/Edit VMware Server Modal */}
-                    {showAddVMware && (
+                    {showAddVMware && !isCorpRedesigned && (
                         <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
                             <div className="bg-proxmox-card border border-proxmox-border rounded-2xl w-full max-w-lg shadow-2xl">
                                 <div className="p-6 border-b border-proxmox-border flex items-center justify-between">
@@ -35673,6 +35756,10 @@
                             if (result?.success) { setShowAddModal(false); setError(null); }
                             else setError(result?.error || t('esxiServerAddFailed'));
                         }}
+                        onEsxi={isCorpRedesigned && isAdmin && !haReadOnly ? () => {
+                            setShowAddModal(false); setError(null);
+                            setEditingVMware(null); setEsxiConnPrefill(null); setShowAddVMware(true);
+                        } : undefined}
                         loading={loading}
                         error={error}
                     />

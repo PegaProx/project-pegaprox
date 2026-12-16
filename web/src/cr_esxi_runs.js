@@ -713,38 +713,13 @@
             const row = x.run ? (x.runs || []).find(m => m.id === x.run) || null : null;
             // the list and the run's own read, the newer phase times of the latter over the former
             const picked = row || x.runDetail ? { ...(row || {}), ...(x.runDetail || {}) } : null;
+            // the recent ESXi events are in the Source tab (cr_esxi_source.js)
             return (
-                <>
-                    <CrEsxiRunsView kit={x} id="esxi-runs" runs={x.runs} read={x.runsRead} more={x.runsMore} onOlder={x.older} onReload={x.readRuns}
-                        pick={x.run} picked={picked} pickErr={x.runErr} onPick={x.pickRun} onClose={x.closeRun}
-                        focus={x.focusGroup} onFocused={x.focusDone}
-                        onGuest={(m) => { x.setTab('vms'); x.openGuest(m.vm_id); }}
-                        emptyText={x.may.migrate ? t('crEsxiRunsNone') : t('crEsxiRunsNoneRead')} />
-                    {x.sees.events && <CrEsxiEvents esxi={x} />}
-                </>
-            );
-        }
-
-        // the ESXi entries of the audit log (of every host), until the Source tab has them
-        function CrEsxiEvents({ esxi }) {
-            const { t } = useTranslation();
-            const x = esxi;
-            const read = x.eventsRead;
-            // the server reads only the ESXi actions (?action=)
-            const list = (Array.isArray(x.events) ? x.events : []).filter(Boolean).slice(0, 50).map((e, i) => ({ ...e, _k: i }));
-            const cols = [
-                { key: 'when', label: t('crEsxiEvWhen'), width: 150, sortValue: e => crEsxiMs(e.timestamp), render: e => <span className="cr-muted">{e.timestamp ? crFmtDate(e.timestamp) : ''}</span> },
-                { key: 'user', label: t('user'), width: 120, render: e => e.user || 'system' },
-                { key: 'action', label: t('crEsxiEvAction'), width: 230, mono: true, render: e => e.action || '' },
-                { key: 'details', label: t('details'), flex: true, min: 200, render: e => <span title={e.details || ''}>{e.details || ''}</span> },
-            ];
-            return (
-                <CrPanel title={t('recentEsxiEvents')} className="cr-esxi-flushpanel" data-esxi-events={!read ? 'loading' : read.error ? 'error' : list.length}
-                    actions={<CrButton variant="ghost" className="cr-btn-xs" icon={<Icons.RotateCw />} onClick={x.readEvents} data-esxi-events-reload="">{t('refresh')}</CrButton>}>
-                    {read && read.error ? <CrNcState id="esxi-events" kind="error" onRetry={x.readEvents}>{crFill(t('crEsxiEventsFailed'), { why: read.error })}</CrNcState>
-                        : <CrTable id="esxi-events" columns={cols} rows={list} rowKey={e => e._k} ariaLabel={t('recentEsxiEvents')}
-                            loading={!read} emptyText={t('noEsxiEventsHint')} maxHeight={300} columnMenu={false} />}
-                </CrPanel>
+                <CrEsxiRunsView kit={x} id="esxi-runs" runs={x.runs} read={x.runsRead} more={x.runsMore} onOlder={x.older} onReload={x.readRuns}
+                    pick={x.run} picked={picked} pickErr={x.runErr} onPick={x.pickRun} onClose={x.closeRun}
+                    focus={x.focusGroup} onFocused={x.focusDone}
+                    onGuest={(m) => { x.setTab('vms'); x.openGuest(m.vm_id); }}
+                    emptyText={x.may.migrate ? t('crEsxiRunsNone') : t('crEsxiRunsNoneRead')} />
             );
         }
 

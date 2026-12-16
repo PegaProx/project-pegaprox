@@ -6,13 +6,12 @@
         // sight, what else changes a guest on the host sits folded away in its panel.
         // The dashboard keeps every read, poll and write of the ESXi view, for Modern and for this page,
         // and hands them in as one object (esxi); nothing here keeps a copy of them. The Migrations tab is
-        // cr_esxi_runs.js, the migration wizard of one guest cr_esxi_migrate.js and the bulk migration
-        // cr_esxi_bulk.js. Until the page has its own, the views of the Source tab are the ones Modern shows,
-        // drawn by the dashboard under this page.
+        // cr_esxi_runs.js, the migration wizard of one guest cr_esxi_migrate.js, the bulk migration
+        // cr_esxi_bulk.js, and the Source tab with the connection dialog cr_esxi_source.js.
         // ═══════════════════════════════════════════════════════════
 
         const crEsxiId = (vm) => (vm ? (vm.vm || vm.vm_id || vm.id || null) : null);
-        // the views of the Source tab, as the dashboard names them
+        // the views of Modern that are the Source tab here, as the dashboard names them (the tab keeps the first)
         const CR_ESXI_SOURCE = ['hosts', 'datastores', 'networks', 'clusters'];
         // the power of a guest in the words of the state badge the guest lists of the redesign have
         const crEsxiPower = (vm) => (!vm ? '' : vm.power_state === 'POWERED_ON' ? 'running' : vm.power_state === 'SUSPENDED' ? 'paused' : 'stopped');
@@ -196,8 +195,6 @@
             const [readAt, setReadAt] = useState(null);
             useEffect(() => { if (vmsRead && vmsRead.ok) setReadAt(Date.now()); }, [x.vms, vmsRead]);
             const tab = CR_ESXI_SOURCE.includes(x.tab) ? 'source' : x.tab === 'tasks' && x.sees.runs ? 'tasks' : 'vms';
-            const [sub, setSub] = useState(CR_ESXI_SOURCE.includes(x.tab) ? x.tab : 'hosts');
-            useEffect(() => { if (CR_ESXI_SOURCE.includes(x.tab)) setSub(x.tab); }, [x.tab]);
             const onPower = (a) => (a.action === 'start' ? x.power(a.id, 'start') : setAsk(a));
 
             const refused = !!(x.error && x.error.code === 'UPSTREAM_AUTH');
@@ -246,6 +243,7 @@
                                 </button>
                                 {x.may.config && (
                                     <CrEsxiMenu label={t('moreActions')} hook={{ 'data-esxi-host-menu': '' }} items={[
+                                        { k: 'test', label: t('crEsxiConnTest'), icon: <Icons.Plug />, onClick: x.testConn, hook: { 'data-esxi-test': '' } },
                                         { k: 'remove', label: t('crEsxiRemoveHost'), icon: <Icons.Trash />, danger: true, onClick: () => setRemoving({}),
                                           hook: { 'data-esxi-remove': '', title: t('crEsxiRemoveHost') } },
                                     ]} />
@@ -266,10 +264,10 @@
                             </div>
                         </div>
                     )}
-                    <CrTabs id="esxi" label={host} tabs={tabs} active={tab} onChange={(id) => x.setTab(id === 'source' ? sub : id)} />
+                    <CrTabs id="esxi" label={host} tabs={tabs} active={tab} onChange={(id) => x.setTab(id === 'source' ? CR_ESXI_SOURCE[0] : id)} />
                     {tab === 'vms' && <CrEsxiGuests esxi={x} onPower={onPower} />}
                     {tab === 'tasks' && x.sees.runs && <CrEsxiMigrations key={srv.id} esxi={x} />}
-                    {tab === 'source' && <CrEsxiSourceNav esxi={x} active={x.tab} />}
+                    {tab === 'source' && <CrEsxiSource key={srv.id} esxi={x} />}
                     {tab === 'vms' && x.guest != null && <CrEsxiGuestPanel esxi={x} onPower={onPower} />}
                     {x.migrating != null && x.may.migrate && <CrEsxiMigrate key={`${srv.id}:${x.migrating}`} esxi={x} vmId={x.migrating} />}
                     {x.bulkGuests && x.may.migrate && <CrEsxiBulk key={srv.id} esxi={x} picked={x.bulkGuests} />}
@@ -291,30 +289,6 @@
                             {removing.error && <CrNcState id="esxi-remove" kind="error">{removing.error}</CrNcState>}
                         </CrNcConfirm>
                     )}
-                </div>
-            );
-        }
-
-        // the views of the Source tab; the dashboard draws the one picked under it, as Modern has it
-        function CrEsxiSourceNav({ esxi, active }) {
-            const { t } = useTranslation();
-            const x = esxi;
-            const reads = x.reads || {};
-            const lists = { hosts: x.hosts, datastores: x.datastores, networks: x.networks, clusters: x.clusters };
-            const label = { hosts: t('esxiHostsTab'), datastores: t('datastores'), networks: t('esxiNetworksTab'), clusters: t('esxiClustersTab') };
-            return (
-                <div className="cr-esxi-subnav" data-esxi-source-nav="">
-                    <div className="cr-seg" role="tablist" aria-label={t('crEsxiTabSource')}>
-                        {CR_ESXI_SOURCE.map(k => (
-                            <button key={k} type="button" role="tab" aria-selected={active === k} className={active === k ? 'active' : undefined}
-                                onClick={() => x.setTab(k)} data-esxi-source={k}>
-                                {label[k]}
-                                {reads[k] && reads[k].ok && <span className="cr-seg-n">{(lists[k] || []).length}</span>}
-                                {reads[k] && reads[k].error && <span className="cr-esxi-seg-bad" title={reads[k].error}><Icons.AlertCircle className="w-3 h-3" /></span>}
-                            </button>
-                        ))}
-                    </div>
-                    <span className="cr-sb-fine">{t('crEsxiSourceHint')}</span>
                 </div>
             );
         }
