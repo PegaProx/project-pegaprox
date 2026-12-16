@@ -674,7 +674,9 @@ class VMwareManager:
                             elif hasattr(dev.backing, 'deviceName'):
                                 network_name = dev.backing.deviceName or ''
                         
+                        # MK Dec 2026 - the device key: a network change names the NIC by it, 0 is the first one
                         nics[dev.key] = {
+                            'key': dev.key,
                             'type': nic_type,
                             'pve_model': pve_model,
                             'mac_address': mac,
