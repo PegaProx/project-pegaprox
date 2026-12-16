@@ -583,10 +583,19 @@ def test_runtime_migrate_is_a_button_and_the_menu_opens_without_a_mouse(esxi, la
 def test_runtime_the_esxi_host_in_the_cluster_list_opens_its_esxi_view(esxi, layout):
     app = esxi(layout=layout, clusters=[CLUSTER, FACADE])
     page = app.page
-    item = page.locator('.corp-tree-item' if layout != 'modern' else 'div.card-hover', has_text='esx01').first
-    item.wait_for(timeout=8000)
-    # on its name: the Modern card has its rename and settings buttons in the middle
-    item.get_by_text('esx01', exact=True).first.click()
+    if layout == 'modern':
+        item = page.locator('div.card-hover', has_text='esx01').first
+        item.wait_for(timeout=8000)
+        # on its name: the Modern card has its rename and settings buttons in the middle
+        item.get_by_text('esx01', exact=True).first.click()
+    else:
+        # the cluster list of the redesign leaves the stand-in out: the host is in the ESXi section of the sidebar.
+        # The table of all clusters still lists it, and a click there opens the ESXi page as well
+        page.locator('.corp-tree-item', has_text=CLUSTER['name']).first.wait_for(timeout=8000)
+        assert page.locator('.corp-tree-item', has_text='esx01').count() == 0
+        row = page.locator('[data-cr-table="dash-clusters"] tbody tr.cr-row', has_text='esx01').first
+        row.wait_for(timeout=8000)
+        row.click()
     page.get_by_text('legacy01').first.wait_for(timeout=8000)
     page.locator('[data-esxi-count="hosts"]').wait_for(timeout=3000)
     assert page.get_by_text('10.0.0.9:443').first.is_visible()

@@ -137,7 +137,9 @@ def test_the_bundle_carries_it():
     for needle in ('function CrEsxiSource(', 'function CrEsxiConnect(', 'data-esxi-conn-test', "crEsxiConnAddTitle:'Connect ESXi host'"):
         assert needle in bundle, needle
     de = json.loads(_read('web', 'i18n', 'de.json'))
-    assert de['crEsxiConnAddTitle'] == 'ESXi-Host verbinden'
+    assert de['crEsxiConnAddTitle'] == 'ESXi-Host verbinden' and de['crEsxiImportMigrate'] == 'Mit PegaProx migrieren'
+    # the mode names of Modern lost their English leftovers and the long dash
+    assert de['transferModeSshfsBoot'] == 'Live Mirror, kürzeste Ausfallzeit'
 
 
 # --- runtime -----------------------------------------------------------------------------------
@@ -390,7 +392,7 @@ def test_runtime_connect_adds_a_host_and_opens_its_page(esxi):
         new[('GET', f'/api/vmware/v2/{what}')] = (200, [])
     app = esxi(extra=new)
     page = app.page
-    page.locator('button[title="Add ESXi Server"]').first.click()
+    page.locator('[data-esxi-add]').first.click()
     dialog = _connection(page)
     assert dialog.locator('.cr-sp-title').inner_text() == 'Connect ESXi host'
     # what is missing is said under its field, nothing is sent
@@ -426,4 +428,102 @@ def test_runtime_the_esxi_tab_of_add_cluster_opens_the_same_dialog(esxi):
     assert dialog.locator('.cr-sp-title').inner_text() == 'Connect ESXi host'
     # the add cluster dialog made room for it
     assert page.locator('h2', has_text='Add Cluster').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_sidebar_is_flat_and_offers_the_first_host(esxi):
+    app = esxi()
+    page = app.page
+    open_host(page)
+    side = page.locator('.cr-sidebar, aside').first
+    # no tree of hosts and guests under the ESXi host: the guests are the Guests tab
+    for word in ('UNASSIGNED', 'Unassigned'):
+        assert page.get_by_text(re.compile(rf'^{word}')).count() == 0, word
+    assert side.get_by_text('legacy01').count() == 0
+    # no host yet: the way to the first one, for who may add one
+    app = esxi(extra={('GET', '/api/vmware'): (200, [])})
+    page = app.page
+    first = page.locator('[data-esxi-connect-first]')
+    first.wait_for(timeout=8000)
+    assert first.inner_text().strip() == 'Connect ESXi host'
+    first.click()
+    _connection(page)
+    page.keyboard.press('Escape')
+    viewer = esxi(admin=False, permissions=['vmware.view'], extra={('GET', '/api/vmware'): (200, [])})
+    viewer.page.locator('.corp-tree-item', has_text='Testi').first.wait_for(timeout=8000)
+    assert viewer.page.locator('[data-esxi-connect-first]').count() == 0
+    assert not viewer.errors, viewer.errors
+
+
+FACADE = {'id': 'v1', 'name': 'esx01', 'display_name': 'esx01', 'host': '10.0.0.9', 'connected': True,
+          'status': 'running', 'cluster_type': 'esxi', 'enabled': True}
+POOL = {'id': 'x1', 'name': 'Pool1', 'display_name': 'Pool1', 'host': '10.0.0.30', 'connected': True,
+        'status': 'running', 'cluster_type': 'xcpng', 'type': 'xcpng', 'enabled': True}
+
+
+def test_runtime_hypervisor_migration_points_an_esxi_source_to_its_own_migration(esxi):
+    app = esxi(clusters=[CLUSTER, POOL, FACADE], extra={('GET', '/api/xhm/migrations'): (200, []),
+                                                         ('GET', '/api/clusters/v1/resources'): (200, [])})
+    page = app.page
+    # the stand-in of the ESXi host is no entry of the cluster list
+    page.locator('.corp-tree-item', has_text='Testi').first.wait_for(timeout=8000)
+    assert page.locator('.corp-tree-item', has_text='esx01').count() == 0
+    page.get_by_text('Hypervisor Migration').first.click()
+    page.get_by_text('Migrate VMs between Proxmox VE and XCP-ng, or offline from an ESXi host').wait_for(timeout=5000)
+    page.locator('select', has=page.locator('option[value="v1"]')).first.select_option('v1')
+    hint = page.locator('[data-xhm-esxi-hint]')
+    hint.wait_for(timeout=5000)
+    assert 'Its own migration copies it while it runs' in hint.inner_text()
+    hint.locator('[data-xhm-esxi-open]').click()
+    page.locator('[data-cr-esxi="v1"]').wait_for(timeout=8000)
+    assert not app.errors, app.errors
+
+
+@pytest.fixture
+def storage(browser):  # noqa: F811
+    from test_corp_redesigned_datastore_ui import _DsServer
+    apps = []
+
+    def _open(servers):
+        extra = {('GET', '/api/vmware'): (200, servers), ('GET', '/api/pbs'): (200, []), ('POST', '/api/sse/token'): (200, {})}
+        app = _GuardApp(browser, _DsServer(layout=LAYOUT, extra=extra))
+        apps.append(app)
+        return app
+    yield _open
+    for app in apps:
+        app.close()
+
+
+def _import_host(app):
+    from test_corp_redesigned_datastore_ui import _tab
+    page = _tab(app)
+    group = page.locator('[data-cr-ds-group="esxi"]')
+    # the group says what it is: the import storage of Proxmox VE, not the ESXi hosts of PegaProx
+    assert group.text_content().strip().startswith('ESXi import storage (Proxmox VE)')
+    group.click()
+    page.locator('[data-cr-ds-row="e:e1"]').click()
+    page.locator('[data-cr-ds-head="esxi"]').wait_for(timeout=5000)
+    return page
+
+
+def test_runtime_the_import_storage_leads_to_the_esxi_host_of_pegaprox(storage):
+    # the import storage of the node reads esx01.lab, and PegaProx has an ESXi host at that address
+    app = storage([dict(SERVER, host='esx01.lab')])
+    page = _import_host(app)
+    go = page.locator('[data-cr-ds-esxi-migrate="v1"]')
+    go.wait_for(timeout=5000)
+    assert go.inner_text().strip() == 'Migrate with PegaProx'
+    app.server.extra[('GET', '/api/vmware/v1/vms')] = (200, [])
+    go.click()
+    page.locator('[data-cr-esxi="v1"]').wait_for(timeout=8000)
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_import_storage_offers_to_connect_its_host(storage):
+    app = storage([])
+    page = _import_host(app)
+    page.locator('[data-cr-ds-esxi-connect]').click()
+    dialog = _connection(page)
+    assert dialog.locator('[data-esxi-conn="host"]').input_value() == 'esx01.lab'
+    assert dialog.locator('.cr-sp-title').inner_text() == 'Connect ESXi host'
     assert not app.errors, app.errors
