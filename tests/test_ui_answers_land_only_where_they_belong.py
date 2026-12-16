@@ -77,10 +77,41 @@ def test_the_esxi_refusal_and_hosts_belong_to_their_cluster():
     assert "setEsxiRefused('');" in reset
     fetch = _fn(src, 'const fetchEsxiHosts = async () => {', 'const connectEsxiHost = async')
     assert 'const cid = clusterId;' in fetch
-    assert fetch.count('if (activeClusterIdRef.current !== cid) return;') == 3
+    assert fetch.count('if (activeClusterIdRef.current !== cid) return;') == 4
     assert fetch.index('if (activeClusterIdRef.current !== cid) return;') < fetch.index('setEsxiHosts(hosts);')
     refused = fetch[fetch.index('} else if (r) {'):]
     assert refused.index('if (activeClusterIdRef.current !== cid) return;') < refused.index('setEsxiRefused(')
+
+
+def _esxi_hosts_run(answer, switch_at):
+    """fetchEsxiHosts of the Corporate Redesigned storage view in node, with a cluster switch at
+    one point of the read: 'never', 'while the why is read' or 'while the request is out'.
+    Returns the host errors it set."""
+    fetch = _fn(_read('web', 'src', 'storage.js'), 'const fetchEsxiHosts = async () => {', 'const connectEsxiHost = async')
+    return _node(f"""
+const out = [];
+const activeClusterIdRef = {{ current: 'c1' }};
+const clusterId = 'c1', API_URL = '/api', isCorpRedesigned = true;
+const t = (k) => k;
+const setEsxiHosts = () => out.push('hosts'), setEsxiRefused = () => {{}};
+const setCrEsxiErr = (f) => out.push(f({{ hosts: '', vms: '' }}).hosts);
+const crReadWhy = async () => {{ if ({json.dumps(switch_at)} === 'why') activeClusterIdRef.current = 'c2'; return 'refused by c1'; }};
+const authFetch = async () => {{
+    if ({json.dumps(switch_at)} === 'request') {{ activeClusterIdRef.current = 'c2'; throw new Error('gone'); }}
+    return {json.dumps(answer)} === 'ok' ? {{ ok: true, json: async () => [] }} : {{ ok: false, status: 403 }};
+}};
+console.error = () => {{}};
+{fetch}
+fetchEsxiHosts().then(() => process.stdout.write(JSON.stringify(out)));
+""")
+
+
+def test_an_esxi_host_error_of_the_cluster_before_is_not_shown_for_the_next():
+    # LW Dec 2026 - the refusal and a failed read of the hosts landed after a switch, on the next
+    # cluster: the hosts themselves were already dropped
+    assert _esxi_hosts_run('refused', 'never') == ['refused by c1']
+    assert _esxi_hosts_run('refused', 'why') == []
+    assert _esxi_hosts_run('ok', 'request') == []
 
 
 def test_a_delete_without_an_answer_is_reported_and_only_a_closed_prompt_is_quiet():
