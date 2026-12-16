@@ -21235,6 +21235,10 @@
                 const intv = setInterval(fetchEsxiLive, 30000);
                 return () => clearInterval(intv);
             }, [esxiLiveWanted, wsConnected]);
+            // the task center reads the live runs when it opens; this poll and the pushes keep its rows moving
+            React.useEffect(() => {
+                if (isCorpRedesigned && esxiLiveWanted && Array.isArray(esxiLive)) crTaskFeed.jobs('esxi', esxiLive);
+            }, [esxiLive, esxiLiveWanted, isCorpRedesigned]);
             const esxiBulkWanted = !esxiRunsEverywhere ? null
                 : sidebarEsxiRuns ? 'all' : (selectedVMware && vmwareActiveTab === 'tasks' ? selectedVMware.id : null);
             const esxiBulkBusy = esxiBulkRuns.scope === esxiBulkWanted && esxiBulkRuns.runs.some(r => r && r.state === 'running');
@@ -23910,6 +23914,12 @@
                 },
                 openCluster: (cid) => { if (crIntoCluster(cid)) { crClearPick(); setActiveTab('overview'); } },
                 openBulkRun: (id) => setBulkRunOpen(id),
+                // LW Dec 2026 - the ESXi migrations are rows too, for an account that reads them while there is a host:
+                // a run opens in its panel on the Migrations tab of its host, a bulk run as its row there
+                esxiRuns: esxiLiveWanted,
+                openEsxiRun: (m) => !!m && openEsxiHostAt(m.vmware_id, { tab: 'tasks', mid: m.id }),
+                openEsxiBulk: openEsxiBulkRun,
+                esxiHost: (vid) => { const v = vmwareServers.find(x => x.id === vid); return v ? (v.name || v.host) : ''; },
                 // a module page of a cluster: Reports > Insights / What-if, Compliance > Drift, a Datacenter section
                 openReports: (cid, sub) => { if (crIntoCluster(cid)) { crClearPick(); setActiveTab('reports'); setReportSubTab(sub || 'summary'); } },
                 openCompliance: (cid, sub) => { if (crIntoCluster(cid)) { crClearPick(); setActiveTab('compliance'); if (sub) setComplianceSubTab(sub); } },

@@ -13167,6 +13167,10 @@
                 crEsxiBulkStartFailed: 'Die Sammelmigration ist nicht gestartet:',
                 crEsxiBulkTargetsFailed: 'Die Ziele in Proxmox VE konnten nicht gelesen werden: {why}',
                 crEsxiBulkLeaveTitle: 'Diese Sammelmigration verwerfen?',
+                // LW Dec 2026 - the ESXi migrations in the task center (cr_tasks.js)
+                crTaskEsxiMigrate: 'ESXi-Migration',
+                crTaskQueuedEsxiBulk: 'ESXi-Sammelmigration',
+                crTcEsxiFailed: 'ESXi-Migrationen nicht gelesen',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Ziel maßgeblich, Kopien auf {cluster} abgeschottet ({n}/{total})",
                 srFenceWaiting: "Warten auf {cluster}: {n} abzuschotten",
@@ -26922,6 +26926,10 @@
                 crEsxiBulkStartFailed: 'The bulk migration did not start:',
                 crEsxiBulkTargetsFailed: 'The targets in Proxmox VE could not be read: {why}',
                 crEsxiBulkLeaveTitle: 'Discard this bulk migration?',
+                // LW Dec 2026 - the ESXi migrations in the task center (cr_tasks.js)
+                crTaskEsxiMigrate: 'ESXi migration',
+                crTaskQueuedEsxiBulk: 'ESXi bulk migration',
+                crTcEsxiFailed: 'ESXi migrations not read',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Target counts, copies at {cluster} fenced ({n}/{total})",
                 srFenceWaiting: "Waiting for {cluster}: {n} to fence",
