@@ -21035,7 +21035,7 @@
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/migrations/${mid}/confirm-cutover`, { method: 'POST' });
                     if (resp?.ok) {
-                        addToast(t('cutoverConfirmed') || 'Switchover confirmed', t('cutoverProceeding') || 'Proceeding with the cutover now', 'success');
+                        addToast(t('cutoverConfirmed'), t('cutoverProceeding'), 'success');
                         fetchVmwareMigrations();
                     } else {
                         const err = await resp?.json().catch(() => ({}));
@@ -21047,7 +21047,7 @@
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/migrations/${mid}/cancel-cutover`, { method: 'POST' });
                     if (resp?.ok) {
-                        addToast(t('cutoverCancelled') || 'Migration cancelled', t('sourceLeftRunning') || 'The source VM was left running', 'info');
+                        addToast(t('cutoverCancelled'), t('sourceLeftRunning'), 'info');
                         fetchVmwareMigrations();
                     } else {
                         const err = await resp?.json().catch(() => ({}));
@@ -31650,23 +31650,23 @@
                                                                             )}
                                                                             {!haReadOnly && (
                                                                             <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-4">
-                                                                                <h3 className="text-sm font-semibold text-gray-400 uppercase mb-4">{t('quickActions') || 'Quick Actions'}</h3>
+                                                                                <h3 className="text-sm font-semibold text-gray-400 uppercase mb-4">{t('quickActions')}</h3>
                                                                                 <div className="space-y-2">
                                                                                     <button onClick={() => { setVmwareRenameName(vm.name || ''); setShowVmwareRename(true); }} className="w-full flex items-center gap-3 p-3 bg-proxmox-dark rounded-lg hover:bg-proxmox-hover transition-colors text-left">
                                                                                         <Icons.Edit className="w-5 h-5 text-blue-400" />
-                                                                                        <div><div className="text-sm text-white">{t('renameVm') || 'Rename VM'}</div><div className="text-xs text-gray-500">{t('renameVmDesc') || 'Change the display name'}</div></div>
+                                                                                        <div><div className="text-sm text-white">{t('renameVm')}</div><div className="text-xs text-gray-500">{t('renameVmDesc')}</div></div>
                                                                                     </button>
                                                                                     <button onClick={() => { setVmwareCloneName(`${vm.name}-clone`); setShowVmwareClone(true); }} className="w-full flex items-center gap-3 p-3 bg-proxmox-dark rounded-lg hover:bg-proxmox-hover transition-colors text-left">
                                                                                         <Icons.Copy className="w-5 h-5 text-green-400" />
-                                                                                        <div><div className="text-sm text-white">{t('cloneVm') || 'Clone VM'}</div><div className="text-xs text-gray-500">{t('cloneVmDesc') || 'Create an identical copy'}</div></div>
+                                                                                        <div><div className="text-sm text-white">{t('cloneVm')}</div><div className="text-xs text-gray-500">{t('cloneVmDesc')}</div></div>
                                                                                     </button>
                                                                                     <button onClick={() => fetchMigrationPlan(vmwareSelectedVm)} disabled={vmwareMigrateLoading} className="w-full flex items-center gap-3 p-3 bg-proxmox-dark rounded-lg hover:bg-proxmox-hover transition-colors text-left">
                                                                                         <Icons.FolderInput className="w-5 h-5 text-emerald-400" />
-                                                                                        <div><div className="text-sm text-white">{t('migrateToProxmox') || 'Migrate to Proxmox'}</div><div className="text-xs text-gray-500">{t('v2pMigrationDesc') || 'Near-zero downtime V2P migration'}</div></div>
+                                                                                        <div><div className="text-sm text-white">{t('migrateToProxmox')}</div><div className="text-xs text-gray-500">{t('v2pMigrationDesc')}</div></div>
                                                                                     </button>
                                                                                     <button onClick={() => setShowVmwareDelete(true)} disabled={isOn} className="w-full flex items-center gap-3 p-3 bg-proxmox-dark rounded-lg hover:bg-red-500/5 transition-colors text-left disabled:opacity-40">
                                                                                         <Icons.Trash className="w-5 h-5 text-red-400" />
-                                                                                        <div><div className="text-sm text-red-400">{t('deleteVm') || 'Delete VM'}</div><div className="text-xs text-gray-500">{isOn ? (t('powerOffFirst') || 'Power off first to delete') : (t('permanentlyRemoveVm') || 'Permanently remove this VM')}</div></div>
+                                                                                        <div><div className="text-sm text-red-400">{t('deleteVm')}</div><div className="text-xs text-gray-500">{isOn ? t('powerOffFirst') : t('permanentlyRemoveVm')}</div></div>
                                                                                     </button>
                                                                                 </div>
                                                                             </div>
@@ -31760,11 +31760,11 @@
                                                                         })()}
                                                                         
                                                                         <div className="space-y-2 mb-4 text-xs text-gray-400">
-                                                                            <div className="font-semibold text-gray-300 mb-1">{t('howItWorks') || 'How it works:'}</div>
-                                                                            <div>1. {t('migStep1') || 'Snapshot or live-mirror the source VMDKs depending on transfer mode'}</div>
-                                                                            <div>2. {t('migStep2') || 'Stream disks to Proxmox storage (SSH dd / drive-mirror / SSHFS)'}</div>
-                                                                            <div>3. {t('migStep3') || 'Import VM config (CPU, RAM, network) — ESXi power-state handled automatically'}</div>
-                                                                            <div>4. {t('migStep4') || 'Atomic cutover and start VM on Proxmox'}</div>
+                                                                            <div className="font-semibold text-gray-300 mb-1">{t('howItWorks')}</div>
+                                                                            <div>1. {t('migStep1')}</div>
+                                                                            <div>2. {t('migStep2')}</div>
+                                                                            <div>3. {t('migStep3')}</div>
+                                                                            <div>4. {t('migStep4')}</div>
                                                                         </div>
                                                                         
                                                                         {!haReadOnly && <button onClick={() => fetchMigrationPlan(vmwareSelectedVm)} disabled={vmwareMigrateLoading} className="w-full py-2.5 rounded-lg bg-emerald-500 text-white font-medium hover:bg-emerald-600 disabled:opacity-50 text-sm">
@@ -31801,9 +31801,9 @@
                                                                                         {m.status !== 'running' && <V2pWinResult m={m} t={t} inline />}
                                                                                         {m.phase === 'awaiting_confirmation' && !haReadOnly && (
                                                                                             <div className="mt-2 flex items-center gap-2">
-                                                                                                <span className="text-xs text-amber-300 flex-1">{t('awaitingCutoverShort') || 'Ready to switch over — source still running.'}</span>
-                                                                                                <button onClick={() => confirmVmwareCutover(m.id)} className="px-2 py-1 rounded text-xs font-semibold bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 border border-emerald-500/40">{t('commitSwitchover') || 'Commit switchover now'}</button>
-                                                                                                <button onClick={() => cancelVmwareCutover(m.id)} className="px-2 py-1 rounded text-xs font-semibold bg-red-500/10 text-red-300 hover:bg-red-500/20 border border-red-500/30">{t('cancel') || 'Cancel'}</button>
+                                                                                                <span className="text-xs text-amber-300 flex-1">{t('awaitingCutoverShort')}</span>
+                                                                                                <button onClick={() => confirmVmwareCutover(m.id)} className="px-2 py-1 rounded text-xs font-semibold bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 border border-emerald-500/40">{t('commitSwitchover')}</button>
+                                                                                                <button onClick={() => cancelVmwareCutover(m.id)} className="px-2 py-1 rounded text-xs font-semibold bg-red-500/10 text-red-300 hover:bg-red-500/20 border border-red-500/30">{t('cancel')}</button>
                                                                                             </div>
                                                                                         )}
                                                                                     </div>
@@ -32052,20 +32052,20 @@
                                                                     (live drive-mirror, ~30s downtime). LW Nov 2026: 'snapshot_zero' is the
                                                                     live clone plus change tracking rounds now. */}
                                                                 <div>
-                                                                    <label className="text-xs text-gray-500 mb-1 block">{t('transferMode') || 'Transfer Mode'}</label>
+                                                                    <label className="text-xs text-gray-500 mb-1 block">{t('transferMode')}</label>
                                                                     <select value={vmwareMigrateForm.transfer_mode} onChange={e => setVmwareMigrateForm({...vmwareMigrateForm, transfer_mode: e.target.value})} className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm">
-                                                                        <option value="vmkfstools_clone">{t('transferModeVmkClone') || 'Live Clone (recommended)'}</option>
-                                                                        <option value="auto">{t('transferModeAuto') || 'Auto (Pre-Sync + Delta)'}</option>
-                                                                        <option value="sshfs_boot">{t('transferModeSshfsBoot') || 'Live Mirror — Near-Zero Downtime'}</option>
-                                                                        <option value="snapshot_zero">{t('transferModeSnapshotZero') || 'Snapshot-Iterative - short downtime (change tracking)'}</option>
-                                                                        <option value="offline">{t('transferModeOffline') || 'Offline Copy (Full Downtime)'}</option>
+                                                                        <option value="vmkfstools_clone">{t('transferModeVmkClone')}</option>
+                                                                        <option value="auto">{t('transferModeAuto')}</option>
+                                                                        <option value="sshfs_boot">{t('transferModeSshfsBoot')}</option>
+                                                                        <option value="snapshot_zero">{t('transferModeSnapshotZero')}</option>
+                                                                        <option value="offline">{t('transferModeOffline')}</option>
                                                                     </select>
                                                                     <p className="text-xs text-gray-300 mt-1 leading-relaxed">
-                                                                        {vmwareMigrateForm.transfer_mode === 'auto' && (t('transferModeAutoDesc') || 'Uses Live Clone. If the VM cannot be snapshotted or cloned, it copies the disks while the VM runs and carries over the changed blocks at the switchover (pre-sync + delta), and switches to Live Mirror if a disk is locked.')}
-                                                                        {vmwareMigrateForm.transfer_mode === 'sshfs_boot' && (t('transferModeSshfsBootDesc') || 'QEMU drive-mirror live-pivots disks from SSHFS-mounted source to local LVM. ~30s real downtime. Multi-disk capable. Recommended for most workloads — limit to 1-2 concurrent VMs to keep mirror throughput high.')}
-                                                                        {vmwareMigrateForm.transfer_mode === 'vmkfstools_clone' && (t('transferModeVmkCloneDesc') || 'Snapshots the running VM, clones the frozen base disk at the vmkernel level on the ESXi host and imports it to Proxmox while the VM keeps running. At the switchover the source VM is stopped and every block changed since the snapshot is copied over. That reads each disk once on the ESXi host, so the downtime grows with disk size - for the shortest downtime on large disks use Live Mirror. Works where Live-Mirror fails (no locked-base-disk problem). Supports all Proxmox storage types (Ceph/RBD, LVM, LVM-Thin, dir). Needs ESXi SSH enabled.')}
-                                                                        {vmwareMigrateForm.transfer_mode === 'snapshot_zero' && (t('transferModeSnapshotZeroDesc') || 'Starts like Live Clone, then copies only what the guest wrote, as ESXi\'s change tracking names it: in rounds while the VM keeps running, and the rest at the switchover. The downtime follows how much the guest writes, not the disk size.')}
-                                                                        {vmwareMigrateForm.transfer_mode === 'offline' && (t('transferModeOfflineDesc') || 'Stops ESXi VM, copies disks via SSH dd, then starts on Proxmox (full downtime ~ disk-size / network-speed)')}
+                                                                        {vmwareMigrateForm.transfer_mode === 'auto' && t('transferModeAutoDesc')}
+                                                                        {vmwareMigrateForm.transfer_mode === 'sshfs_boot' && t('transferModeSshfsBootDesc')}
+                                                                        {vmwareMigrateForm.transfer_mode === 'vmkfstools_clone' && t('transferModeVmkCloneDesc')}
+                                                                        {vmwareMigrateForm.transfer_mode === 'snapshot_zero' && t('transferModeSnapshotZeroDesc')}
+                                                                        {vmwareMigrateForm.transfer_mode === 'offline' && t('transferModeOfflineDesc')}
                                                                     </p>
                                                                 </div>
 
@@ -32101,8 +32101,8 @@
                                                                 <label className="flex items-start gap-2 text-sm text-gray-400 bg-proxmox-dark/40 border border-proxmox-border rounded-lg p-3 cursor-pointer">
                                                                     <input type="checkbox" checked={vmwareMigrateForm.wait_for_confirmation} onChange={e => setVmwareMigrateForm({...vmwareMigrateForm, wait_for_confirmation: e.target.checked})} className="rounded mt-0.5" />
                                                                     <span>
-                                                                        <span className="text-gray-200">{t('waitForConfirmation') || 'Wait for my confirmation before switchover'}</span>
-                                                                        <span className="block text-xs text-gray-500 mt-0.5">{t('waitForConfirmationDesc') || 'The migration pauses right before the final cutover — with the source VM still running — and waits for you to commit the switchover, so you schedule the seconds of downtime yourself (drain monitoring, flip DNS, then commit). Most effective on the near-zero-downtime modes (vmkfstools-clone / auto / snapshot-zero).'}</span>
+                                                                        <span className="text-gray-200">{t('waitForConfirmation')}</span>
+                                                                        <span className="block text-xs text-gray-500 mt-0.5">{t('waitForConfirmationDesc')}</span>
                                                                     </span>
                                                                 </label>
 
@@ -32591,14 +32591,14 @@
                                                                     </a>
                                                                     <div className="flex-1 min-w-0">
                                                                         <p className="text-xs text-gray-300 leading-snug">
-                                                                            {t('v2pSupportNote') || 'Nur mit eurer Unterstützung können wir diese Funktion kostenlos halten.'}
+                                                                            {t('v2pSupportNote')}
                                                                         </p>
                                                                         <label className="flex items-center gap-2 mt-2 text-xs text-gray-400 cursor-pointer">
                                                                             <input type="checkbox"
                                                                                 checked={!!vmwareMigrateForm.oc_acknowledge}
                                                                                 onChange={e => setVmwareMigrateForm(f => ({...f, oc_acknowledge: e.target.checked}))}
                                                                                 className="rounded" />
-                                                                            <span>{t('v2pSupportAck') || 'Verstanden — ich behalte das im Hinterkopf.'}</span>
+                                                                            <span>{t('v2pSupportAck')}</span>
                                                                         </label>
                                                                     </div>
                                                                 </div>
@@ -33071,14 +33071,14 @@
                                                                             <div className="mt-3 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30" onClick={e => e.stopPropagation()}>
                                                                                 <div className="flex items-start gap-2 text-xs text-amber-300 mb-2">
                                                                                     <Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
-                                                                                    <span>{t('awaitingCutoverBanner') || 'Disks are staged and the source VM is still running. Commit the switchover when you are ready to take the brief downtime.'}</span>
+                                                                                    <span>{t('awaitingCutoverBanner')}</span>
                                                                                 </div>
                                                                                 <div className="flex items-center gap-2">
                                                                                     <button onClick={() => confirmVmwareCutover(m.id)} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 border border-emerald-500/40">
-                                                                                        {t('commitSwitchover') || 'Commit switchover now'}
+                                                                                        {t('commitSwitchover')}
                                                                                     </button>
                                                                                     <button onClick={() => cancelVmwareCutover(m.id)} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-500/10 text-red-300 hover:bg-red-500/20 border border-red-500/30">
-                                                                                        {t('cancelMigration') || 'Cancel migration'}
+                                                                                        {t('cancelMigration')}
                                                                                     </button>
                                                                                 </div>
                                                                             </div>
@@ -34298,10 +34298,10 @@
                                     </div>
 
                                     <div className="bg-blue-500/5 border border-blue-500/20 rounded-lg p-3">
-                                        <div className="text-xs text-blue-300 font-semibold mb-1">{t('requirements') || 'Requirements'}</div>
-                                        <div className="text-xs text-blue-300/80">- {t('reqSshEnabled') || 'SSH must be enabled on the ESXi host'}</div>
-                                        <div className="text-xs text-blue-300/80">- {t('reqEsxiRoot') || 'ESXi root credentials are required for VM migration'}</div>
-                                        <div className="text-xs text-blue-300/80">- {t('reqVmwareTools') || 'VMware Tools recommended for clean shutdown during cutover (not strictly required)'}</div>
+                                        <div className="text-xs text-blue-300 font-semibold mb-1">{t('requirements')}</div>
+                                        <div className="text-xs text-blue-300/80">- {t('reqSshEnabled')}</div>
+                                        <div className="text-xs text-blue-300/80">- {t('reqEsxiRoot')}</div>
+                                        <div className="text-xs text-blue-300/80">- {t('reqVmwareTools')}</div>
                                     </div>
 
                                     {vmwareTestResult && (

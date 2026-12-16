@@ -3230,7 +3230,7 @@
                                 <Toggle checked={vmwConfig.ssl_verify} onChange={v => setVmwConfig({...vmwConfig, ssl_verify: v})} label={t('sslVerification')} />
                             </div>
                             <div>
-                                <label className="block text-sm font-medium text-gray-300 mb-2">{t('notes') || 'Notes'} ({t('optional') || 'Optional'})</label>
+                                <label className="block text-sm font-medium text-gray-300 mb-2">{t('notes')} ({t('optional')})</label>
                                 <input type="text" value={vmwConfig.notes} onChange={e => setVmwConfig({...vmwConfig, notes: e.target.value})}
                                     className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-emerald-400 transition-colors"
                                     placeholder={t('esxiServerNotesPlaceholder')} />
