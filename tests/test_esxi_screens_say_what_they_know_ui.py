@@ -247,16 +247,30 @@ def _cr(page):
 
 def _tasks(page, tab='Tasks & Events'):
     _server(page)
-    # the page of Corporate Redesigned has the runs in its Migrations tab, as Modern draws them for now
+    # the page of Corporate Redesigned has the runs as a table in its Migrations tab (cr_esxi_runs.js)
     if _cr(page):
         page.locator('[data-esxi-tab="migrations"]').click()
     else:
         page.locator('button', has_text=tab).first.click()
-    page.locator('div.cursor-pointer', has_text='hold01').first.wait_for(timeout=8000)
+    _card(page, 'hold01').wait_for(timeout=8000)
 
 
 def _card(page, name):
+    if _cr(page):
+        return page.locator('[data-esxi-mig]', has_text=name).first
     return page.locator('div.cursor-pointer', has_text=name).first
+
+
+def _phases(page, name):
+    """Where the phases of a run are: its card in Modern, the panel its row opens in Corporate Redesigned"""
+    card = _card(page, name)
+    if not _cr(page):
+        return card
+    mid = card.get_attribute('data-esxi-mig')
+    card.click()
+    panel = page.locator(f'[data-cr-esxi-run="{mid}"]')
+    panel.locator('[data-v2p-step]').first.wait_for(timeout=5000)
+    return panel
 
 
 def _steps(card):
@@ -337,20 +351,22 @@ def test_runtime_the_phase_bar_shows_the_hold_the_skipped_phases_and_where_a_run
     app = esxi(layout=layout)
     page = app.page
     _tasks(page)
-    assert _steps(_card(page, 'hold01')) == [
+    cr = _cr(page)
+    assert _steps(_phases(page, 'hold01')) == [
         ['planning', 'done'], ['pre_sync', 'done'], ['delta_sync', 'done'], ['awaiting_confirmation', 'hold'],
         ['cutover', 'open'], ['verify', 'open'], ['cleanup', 'open'], ['completed', 'open']]
-    assert _steps(_card(page, 'early01')) == [
+    assert _steps(_phases(page, 'early01')) == [
         ['planning', 'done'], ['pre_sync', 'done'], ['awaiting_confirmation', 'done'], ['delta_sync', 'current'],
         ['cutover', 'open'], ['verify', 'open'], ['cleanup', 'open'], ['completed', 'open']]
-    mirror = _card(page, 'mirror01')
+    mirror = _phases(page, 'mirror01')
     assert _steps(mirror) == [
         ['planning', 'done'], ['pre_sync', 'skipped'], ['delta_sync', 'skipped'], ['cutover', 'done'],
         ['verify', 'skipped'], ['cleanup', 'skipped'], ['completed', 'done']]
-    assert mirror.locator('[data-v2p-step="pre_sync"]').get_attribute('title') == 'Pre-Sync: skipped'
-    assert mirror.locator('[data-v2p-step="cutover"]').get_attribute('title') == 'Cutover (54 min 50 s)'
-    assert _steps(_card(page, 'failed01'))[:3] == [['planning', 'done'], ['pre_sync', 'stopped'], ['delta_sync', 'open']]
-    assert _steps(_card(page, 'cutoff01'))[:3] == [['planning', 'done'], ['pre_sync', 'stopped'], ['delta_sync', 'open']]
+    # the redesign names the phases in its own words (Pre-copy, Switchover)
+    assert mirror.locator('[data-v2p-step="pre_sync"]').get_attribute('title') == ('Pre-copy' if cr else 'Pre-Sync') + ': skipped'
+    assert mirror.locator('[data-v2p-step="cutover"]').get_attribute('title') == ('Switchover' if cr else 'Cutover') + ' (54 min 50 s)'
+    assert _steps(_phases(page, 'failed01'))[:3] == [['planning', 'done'], ['pre_sync', 'stopped'], ['delta_sync', 'open']]
+    assert _steps(_phases(page, 'cutoff01'))[:3] == [['planning', 'done'], ['pre_sync', 'stopped'], ['delta_sync', 'open']]
     _shot(page, f'{layout}-tasks.png')
     assert not app.errors, app.errors
 
@@ -360,18 +376,30 @@ def test_runtime_statuses_phases_and_downtimes_are_words(esxi, layout):
     app = esxi(layout=layout)
     page = app.page
     _tasks(page)
+    cr = _cr(page)
     status = {name: _card(page, name).locator('[data-v2p-status]').inner_text().strip()
               for name in ('hold01', 'mirror01', 'failed01', 'cutoff01')}
-    assert status == {'hold01': 'Running', 'mirror01': 'Completed', 'failed01': 'Failed', 'cutoff01': 'Interrupted'}
-    # the phase while it runs, and where an interrupted run stopped; not next to Completed or Failed
-    assert _card(page, 'hold01').locator('[data-v2p-phase-chip]').inner_text().strip() == 'Awaiting Confirmation'
-    assert _card(page, 'cutoff01').locator('[data-v2p-phase-chip]').inner_text().strip() == 'Pre-Sync'
-    for name in ('mirror01', 'failed01'):
-        assert _card(page, name).locator('[data-v2p-phase-chip]').count() == 0, name
-    assert _card(page, 'mirror01').locator('[data-v2p-downtime]').inner_text().strip() == 'Downtime: 54 min 14 s'
-    assert _card(page, 'quick01').locator('[data-v2p-downtime]').inner_text().strip() == 'Downtime: 1 min 20 s'
+    # the redesign says the hold in the status itself
+    assert status == {'hold01': 'Waiting for switchover' if cr else 'Running', 'mirror01': 'Completed', 'failed01': 'Failed',
+                      'cutoff01': 'Interrupted'}
+    if cr:
+        # the phase of a run that copies is beside its status; where an interrupted one stopped is a note on its target
+        assert _card(page, 'early01').locator('[data-v2p-phase-chip]').inner_text().strip() == 'Catch-up'
+        assert 'Stopped in Pre-copy' in _card(page, 'cutoff01').locator('[data-v2p-route]').inner_text()
+        for name in ('hold01', 'mirror01', 'failed01', 'cutoff01'):
+            assert _card(page, name).locator('[data-v2p-phase-chip]').count() == 0, name
+    else:
+        # the phase while it runs, and where an interrupted run stopped; not next to Completed or Failed
+        assert _card(page, 'hold01').locator('[data-v2p-phase-chip]').inner_text().strip() == 'Awaiting Confirmation'
+        assert _card(page, 'cutoff01').locator('[data-v2p-phase-chip]').inner_text().strip() == 'Pre-Sync'
+        for name in ('mirror01', 'failed01'):
+            assert _card(page, name).locator('[data-v2p-phase-chip]').count() == 0, name
+    # a column named Downtime in the redesign, a word before the value in the cards
+    lead = '' if cr else 'Downtime: '
+    assert _card(page, 'mirror01').locator('[data-v2p-downtime]').inner_text().strip() == lead + '54 min 14 s'
+    assert _card(page, 'quick01').locator('[data-v2p-downtime]').inner_text().strip() == lead + '1 min 20 s'
     _card(page, 'mirror01').click()
-    page.get_by_text('Completed! VMID: 100 - Downtime: 54 min 14 s').first.wait_for(timeout=5000)
+    page.get_by_text('VM 100 on Testi / pve1, Downtime 54 min 14 s' if cr else 'Completed! VMID: 100 - Downtime: 54 min 14 s').first.wait_for(timeout=5000)
     assert page.get_by_text('3254.37').count() == 0
     assert not app.errors, app.errors
 
@@ -382,7 +410,8 @@ def test_runtime_the_words_speak_german(esxi):
     _tasks(page, 'Aufgaben & Ereignisse')
     assert _card(page, 'mirror01').locator('[data-v2p-status]').inner_text().strip() == 'Abgeschlossen'
     assert _card(page, 'cutoff01').locator('[data-v2p-status]').inner_text().strip() == 'Unterbrochen'
-    assert _card(page, 'mirror01').locator('[data-v2p-downtime]').inner_text().strip() == 'Ausfallzeit: 54 min 14 s'
+    assert page.locator('[data-cr-table="esxi-runs"] th[data-cr-col="downtime"]').inner_text().strip() == 'Ausfallzeit'
+    assert _card(page, 'mirror01').locator('[data-v2p-downtime]').inner_text().strip() == '54 min 14 s'
     _shot(page, 'corporate-redesigned-tasks-de.png')
     page.locator('[data-esxi-tab="guests"]', has_text='Gäste').click()
     page.locator('[data-esxi-guest="vm-1"]').click()

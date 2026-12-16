@@ -170,14 +170,14 @@ def test_runtime_the_warning_is_in_the_result_of_the_run(open_app, layout):
     assert text.startswith('Warnings'), text
     assert WARNING in text, text
     _looks_like_a_warning(block)
-    done = page.get_by_text('Completed! VMID: 100').first
+    done = page.get_by_text('VM 100 on ' if cr else 'Completed! VMID: 100').first
     assert done.is_visible()
     assert done.bounding_box()['y'] < block.bounding_box()['y']
     _shot(page, f'{layout}-tasks.png')
 
     # the clean run opens without a warning block
     page.get_by_text('quiet01').first.click()
-    page.get_by_text('(m2)').first.wait_for(timeout=8000)
+    (page.locator('[data-cr-esxi-run="m2"]') if cr else page.get_by_text('(m2)')).first.wait_for(timeout=8000)
     page.wait_for_timeout(300)
     assert _visible(page, 'div[data-v2p-warnings]') == []
 

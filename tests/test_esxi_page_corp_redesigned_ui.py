@@ -314,8 +314,9 @@ def test_runtime_each_guest_says_what_its_last_migration_did(esxi):
     page.locator('[data-esxi-filter="all"]').click()
     page.locator('[data-esxi-search]').fill('windows')
     assert page.locator('[data-esxi-guest]').evaluate_all('rs => rs.map(r => r.dataset.esxiGuest)') == ['vm-2']
-    # the runs asked for are those of this host
-    asked = [u for u in app.server.urls if '/api/vmware/migrations?' in u]
+    # the runs asked for are those of this host (the live runs of every host, limit=0, are the count
+    # beside All migrations in the sidebar)
+    asked = [u for u in app.server.urls if '/api/vmware/migrations?' in u and not u.endswith('?limit=0')]
     assert asked and all(u.endswith('?limit=50&vmware_id=v1') for u in asked), asked
     assert not app.errors, app.errors
 

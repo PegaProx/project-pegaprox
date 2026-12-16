@@ -552,7 +552,8 @@ def test_runtime_the_result_says_where_the_boot_disk_ended_up(tasks_app, layout)
     warn.wait_for(timeout=3000)
     assert SATA_WARNING in warn.inner_text()
     page.get_by_text('winscsi01').first.click()
-    page.get_by_text('(m8)').first.wait_for(timeout=8000)
+    # the log card of Modern names the run in brackets, the redesign opens it in its panel
+    (page.get_by_text('(m8)') if layout == 'modern' else page.locator('[data-cr-esxi-run="m8"]')).first.wait_for(timeout=8000)
     page.locator('[data-v2p-twostage-result]', has_text='Boot disk: scsi0 (VirtIO SCSI)').first.wait_for(timeout=3000)
     page.locator('[data-v2p-winprep-result]', has_text='partly done, tried again at the next boot').first.wait_for(timeout=3000)
     assert not app.errors, app.errors

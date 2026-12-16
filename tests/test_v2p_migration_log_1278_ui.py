@@ -146,7 +146,8 @@ def _tasks_tab(page, tab='Tasks & Events'):
 
 
 def _open_run(page, name):
-    page.locator('div.cursor-pointer', has_text=name).first.click()
+    # a card in Modern, a row of the Migrations table in Corporate Redesigned
+    page.locator('div.cursor-pointer, [data-esxi-mig]', has=page.get_by_text(name, exact=True)).first.click()
 
 
 def _shot(page, name):
@@ -156,7 +157,7 @@ def _shot(page, name):
 
 
 def _log_lines(page):
-    return page.evaluate("() => Array.from(document.querySelectorAll('[data-v2p-log] .font-mono > div'))"
+    return page.evaluate("() => Array.from(document.querySelectorAll('[data-v2p-log] .font-mono > div, [data-v2p-log] .cr-esxi-log > div'))"
                          ".map(e => e.innerText)")
 
 

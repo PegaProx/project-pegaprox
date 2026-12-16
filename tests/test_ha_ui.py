@@ -2132,8 +2132,9 @@ def test_compliance_stays_a_reading_tab_on_a_standby(dash):
     # whether a standby offers a console on the active, the console entries of a member
     # that opens them itself, whether the Corporate Redesigned dashboard reads the audit trail,
     # and whether its template sub tab reads the blueprints, the one of Modern too (#1220; writing them asks can()),
-    # and what its ESXi page reads: the runs of the host (for every tab) and the snapshots of a guest
-    assert len(re.findall(r'\bholds\(', dash)) == 15
+    # and what its ESXi page reads: the runs of the host (for every tab, and of every host for All migrations),
+    # the snapshots of a guest and the ESXi events of the audit log
+    assert len(re.findall(r'\bholds\(', dash)) == 16
     assert 'const onActiveItems = (permission, search, disabled = false) => !holds(permission) ? [] : [{' in dash
     assert 'const menuAllows = (i) => !i.perm || (i.console ? holds(i.perm) : can(i.perm));' in dash
     drift = _function(dash, 'DriftTab')
