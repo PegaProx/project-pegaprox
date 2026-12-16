@@ -33169,7 +33169,7 @@
                                             setActiveTab('resources');
                                             setResourcesSubTab('management');
                                         }}
-                                        onOpenClusterTab={(cluster, tab, section) => {
+                                        onOpenClusterTab={(cluster, tab, section, focus) => {
                                             // LW Nov 2026 - Corporate Redesigned has its update manager in a tab of its own
                                             const crUpd = isCorpRedesigned && section === 'updates';
                                             if (crUpd) tab = 'updates';
@@ -33186,6 +33186,9 @@
                                             if (section === 'updates' && !crUpd) setTimeout(() => {
                                                 const el = document.querySelector('[data-update-manager]');
                                                 if (el) el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+                                                // LW Dec 2026 (#1444) - opened at the host of the overview's row (UpdateManagerSection)
+                                                if (focus && focus.name) window.dispatchEvent(new CustomEvent('pegaprox-update-focus',
+                                                    { detail: { clusterId: cluster.id, kind: focus.kind, name: String(focus.name) } }));
                                             }, 300);
                                         }}
                                         onAutoInstall={user?.autoinstall_access === 'manage' ? () => openAutoInstall({ wizard: true }) : undefined}
