@@ -15660,6 +15660,9 @@
             const [vmwareActiveTab, setVmwareActiveTab] = useState('vms');
             const [vmwareSelectedVm, setVmwareSelectedVm] = useState(null);
             const [vmwareVmDetail, setVmwareVmDetail] = useState(null);
+            // LW Dec 2026 - why the detail of the guest shown could not be read (the guest panel of
+            // Corporate Redesigned says so instead of loading for ever)
+            const [vmwareVmDetailErr, setVmwareVmDetailErr] = useState('');
             const [vmwareActionLoading, setVmwareActionLoading] = useState({});
             const [showAddVMware, setShowAddVMware] = useState(false);
             const [vmwareForm, setVmwareForm] = useState({ name: '', host: '', port: 443, username: 'root', password: '', ssl_verify: false, notes: '' });
@@ -15741,6 +15744,9 @@
             // LW Nov 2026 (#1278) - how many stored migrations the list asks for, and whether older ones follow
             const vmwareHistoryLimit = useRef(50);
             const [vmwareMigrationsMore, setVmwareMigrationsMore] = useState(false);
+            // how the last read of that list went: none yet, {ok} or {error}, so a guest is not called
+            // never migrated when the list could not be read
+            const [vmwareMigrationsRead, setVmwareMigrationsRead] = useState(undefined);
             const [showVmwareRename, setShowVmwareRename] = useState(false);
             const [vmwareSearch, setVmwareSearch] = useState('');
             const [vmwareFilter, setVmwareFilter] = useState('all'); // all, running, stopped
@@ -20290,14 +20296,21 @@
                         setVmwareVms(Array.isArray(data) ? data : data.data || []);
                         setVmwareConnectionOk(true);
                         setVmwareError(null);
+                        setVmwareReads(r => ({ ...r, vms: { ok: true } }));
                     } else if (current) {
                         // the server's own words, so a refused password is told apart from a
                         // server that is down (#1142)
                         const body = resp ? await resp.json().catch(() => ({})) : {};
                         setVmwareError(resp ? { code: body.code || '', message: body.error || `HTTP ${resp.status}` } : null);
                         setVmwareConnectionOk(false);
+                        setVmwareReads(r => ({ ...r, vms: { error: body.error || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) } }));
                     }
-                } catch (e) { console.warn('VMware VMs error:', e); setVmwareConnectionOk(false); }
+                } catch (e) {
+                    console.warn('ESXi guest list read failed:', e); setVmwareConnectionOk(false);
+                    if (!selectedVMwareRef.current || selectedVMwareRef.current.id === vmwId) {
+                        setVmwareReads(r => ({ ...r, vms: { error: e.message || t('connectionFailed') } }));
+                    }
+                }
                 setVmwareLoading(false);
             };
             
@@ -20397,20 +20410,32 @@
             };
             
             const fetchVMwareVmDetail = async (vmwId, vmId) => {
+                // LW Dec 2026 - an answer for the guest shown before says nothing about this one, and one
+                // that failed is said (the panel of Corporate Redesigned shows it)
+                const current = () => vmwareSelectedVmRef.current == null || String(vmwareSelectedVmRef.current) === String(vmId);
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/${vmwId}/vms/${vmId}`);
                     if (resp && resp.ok) {
                         const data = await resp.json();
+                        if (!current()) return;
                         setVmwareVmDetail(data.data || data);
+                        setVmwareVmDetailErr('');
+                    } else if (current()) {
+                        const body = resp ? await resp.json().catch(() => ({})) : {};
+                        setVmwareVmDetailErr(body.error || (resp ? `HTTP ${resp.status}` : t('connectionFailed')));
                     }
-                } catch (e) { console.warn('VMware VM detail error:', e); }
+                } catch (e) {
+                    console.warn('ESXi guest detail read failed:', e);
+                    if (current()) setVmwareVmDetailErr(e.message || t('connectionFailed'));
+                }
             };
-            
-            const vmwarePowerAction = async (vmId, action) => {
+
+            // asked: the page asked first in a dialog of its own (Corporate Redesigned)
+            const vmwarePowerAction = async (vmId, action, asked = false) => {
                 if (!selectedVMware) return;
                 if (haReadOnly) { haRefusedRef.current?.(); return; }  // the active acts (#625)
                 // #147: confirm disruptive ESXi actions
-                if (['stop', 'reset', 'suspend'].includes(action)) {
+                if (!asked && ['stop', 'reset', 'suspend'].includes(action)) {
                     if (!confirm(`${action.charAt(0).toUpperCase() + action.slice(1)} VM?`)) return;
                 }
                 setVmwareActionLoading(prev => ({...prev, [vmId]: action}));
@@ -20419,13 +20444,15 @@
                         method: 'POST'
                     });
                     if (resp && resp.ok) {
-                        addToast(`VM ${action} initiated`, 'success');
+                        // LW Dec 2026 - in the UI language, the word of the button that sent it
+                        const word = {start: t('crEsxiPowerOn'), stop: t('crEsxiPowerOff'), reset: t('resetVm'), suspend: t('suspend')}[action] || action;
+                        addToast(t('crEsxiPowerSent').replace('{action}', word), 'success');
                         setTimeout(() => fetchVMwareVms(selectedVMware.id), 2000);
                     } else {
                         const err = resp ? await resp.json().catch(() => ({})) : {};
-                        addToast(`Power action failed: ${err.error || 'unknown'}`, 'error');
+                        addToast(`${t('actionFailed')}: ${err.error || t('unknown')}`, 'error');
                     }
-                } catch (e) { addToast('Power action error: ' + e.message, 'error'); }
+                } catch (e) { addToast(`${t('actionFailed')}: ${e.message}`, 'error'); }
                 setVmwareActionLoading(prev => ({...prev, [vmId]: null}));
             };
             
@@ -20443,13 +20470,27 @@
                         body: action !== 'delete' ? JSON.stringify(data) : undefined,
                     });
                     if (resp && resp.ok) {
-                        addToast(`Snapshot ${action} successful`, 'success');
+                        addToast(action === 'delete' ? t('snapshotDeleted') : t('snapshotCreated'), 'success');
                         if (vmwareSelectedVm) fetchVMwareVmDetail(selectedVMware.id, vmId);
-                    } else {
-                        const err = resp ? await resp.json().catch(() => ({})) : {};
-                        addToast(`Snapshot ${action} failed: ${err.error || 'unknown'}`, 'error');
+                        return true;
                     }
-                } catch (e) { addToast('Snapshot error: ' + e.message, 'error'); }
+                    const err = resp ? await resp.json().catch(() => ({})) : {};
+                    addToast(`${t('actionFailed')}: ${err.error || t('unknown')}`, 'error');
+                } catch (e) { addToast(`${t('actionFailed')}: ${e.message}`, 'error'); }
+                // LW Dec 2026 - the snapshot dialog of Corporate Redesigned stays open when it did not go through
+                return false;
+            };
+            // LW Dec 2026 - the snapshots of an ESXi guest as its host lists them (the guest detail carries
+            // none): {list} or {error}, so a list that could not be read is not shown as empty
+            const readVMwareSnapshots = async (vmId) => {
+                const sid = selectedVMware?.id;
+                if (!sid) return { error: t('connectionFailed') };
+                try {
+                    const resp = await authFetch(`${API_URL}/vmware/${sid}/vms/${encodeURIComponent(vmId)}/snapshots`);
+                    const body = resp ? await resp.json().catch(() => null) : null;
+                    if (resp && resp.ok && Array.isArray(body)) return { list: body };
+                    return { error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) };
+                } catch (e) { return { error: e.message || t('connectionFailed') }; }
             };
             
             const handleAddVMware = async (config) => {
@@ -20518,17 +20559,21 @@
                 setShowAddVMware(true);
             };
 
-            const handleDeleteVMware = async (vmwId) => {
+            // asked: Corporate Redesigned asked in its own dialog, which shows the answer ({ok} or {error})
+            const handleDeleteVMware = async (vmwId, asked = false) => {
                 if (haReadOnly) { haRefusedRef.current?.(); return; }  // the active acts (#625)
-                if (!confirm(t('deleteEsxiServerConfirm'))) return;
+                if (!asked && !confirm(t('deleteEsxiServerConfirm'))) return;
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/${vmwId}`, { method: 'DELETE' });
                     if (resp && resp.ok) {
                         addToast(t('esxiServerDeleted'), 'success');
                         if (selectedVMware?.id === vmwId) setSelectedVMware(null);
                         fetchVMwareServers();
+                        return { ok: true };
                     }
-                } catch (e) { addToast(t('deleteError') + ': ' + e.message, 'error'); }
+                    const err = resp ? await resp.json().catch(() => ({})) : {};
+                    return { error: err.error || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) };
+                } catch (e) { addToast(t('deleteError') + ': ' + e.message, 'error'); return { error: e.message }; }
             };
             
             const handleTestVMware = async (config) => {
@@ -20562,7 +20607,7 @@
                     setVmwareVms([]); setVmwareHosts([]); setVmwareDatastores([]); setVmwareNetworks([]); setVmwareClusters([]);
                     setVmwareError(null); setVmwareConnectionOk(true); setVmwareReads({});
                     // and the migrations listed are those of this server
-                    setVmwareMigrations([]); setVmwareMigrationsMore(false); setVmwareSelectedMigration(null);
+                    setVmwareMigrations([]); setVmwareMigrationsMore(false); setVmwareSelectedMigration(null); setVmwareMigrationsRead(undefined);
                     vmwareHistoryLimit.current = 50;
                     fetchVMwareVms(selectedVMware.id);
                     fetchVMwareHosts(selectedVMware.id);
@@ -20594,6 +20639,7 @@
                 // what was typed for one guest is not saved on the next, and its menu does not stay open
                 setVmwareConfigEdit({});
                 setVmwareMoreOpen(false);
+                setVmwareVmDetailErr('');
                 if (selectedVMware?.id && vmwareSelectedVm) {
                     // Initial fetch
                     fetchVMwareVmDetail(selectedVMware.id, vmwareSelectedVm);
@@ -20642,14 +20688,16 @@
                         body: JSON.stringify({ name: cloneName })
                     });
                     if (resp?.ok) {
-                        addToast(t('success') || 'Success', `VM cloned as '${cloneName}'`, 'success');
+                        addToast(t('vmCloned'), cloneName, 'success');
                         setShowVmwareClone(false);
                         fetchVMwareVms(selectedVMware.id);
-                    } else {
-                        const err = await resp?.json().catch(() => ({}));
-                        addToast(t('error') || 'Error', err.error || 'Clone failed', 'error');
+                        return true;
                     }
-                } catch(e) { addToast('Error', e.message, 'error'); }
+                    const err = await resp?.json().catch(() => ({}));
+                    addToast(t('error'), (err && err.error) || t('cloneFailed'), 'error');
+                } catch(e) { addToast(t('error'), e.message, 'error'); }
+                // LW Dec 2026 - whether it went through: the dialogs of Corporate Redesigned close only then
+                return false;
             };
             
             // VMware Delete VM
@@ -20657,15 +20705,16 @@
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/${selectedVMware.id}/vms/${vmId}`, { method: 'DELETE' });
                     if (resp?.ok) {
-                        addToast(t('success') || 'Success', 'VM deleted', 'success');
+                        addToast(t('vmDeleted'), 'success');
                         setShowVmwareDelete(false);
                         setVmwareSelectedVm(null);
                         fetchVMwareVms(selectedVMware.id);
-                    } else {
-                        const err = await resp?.json().catch(() => ({}));
-                        addToast(t('error') || 'Error', err.error || 'Delete failed', 'error');
+                        return true;
                     }
-                } catch(e) { addToast('Error', e.message, 'error'); }
+                    const err = await resp?.json().catch(() => ({}));
+                    addToast(t('error'), (err && err.error) || t('deleteFailed'), 'error');
+                } catch(e) { addToast(t('error'), e.message, 'error'); }
+                return false;
             };
             
             // VMware Rename VM
@@ -20676,15 +20725,16 @@
                         body: JSON.stringify({ name: newName })
                     });
                     if (resp?.ok) {
-                        addToast(t('success') || 'Success', `VM renamed to '${newName}'`, 'success');
+                        addToast(t('crEsxiRenamed'), newName, 'success');
                         setShowVmwareRename(false);
                         fetchVMwareVms(selectedVMware.id);
                         fetchVMwareVmDetail(selectedVMware.id, vmId);
-                    } else {
-                        const err = await resp?.json().catch(() => ({}));
-                        addToast(t('error') || 'Error', err.error || 'Rename failed', 'error');
+                        return true;
                     }
-                } catch(e) { addToast('Error', e.message, 'error'); }
+                    const err = await resp?.json().catch(() => ({}));
+                    addToast(t('error'), (err && err.error) || t('actionFailed'), 'error');
+                } catch(e) { addToast(t('error'), e.message, 'error'); }
+                return false;
             };
             
             // LW Nov 2026 - what the guest has now: the settings tab shows it under the user's
@@ -20714,7 +20764,7 @@
                     if (edit.memory_hot_add !== undefined && edit.memory_hot_add !== now.memory_hot_add) payload.memory_hot_add = edit.memory_hot_add;
                     
                     if (Object.keys(payload).length === 0) {
-                        addToast('No changes', 'warning');
+                        addToast(t('crEsxiNoChanges'), 'warning');
                         setVmwareConfigSaving(false);
                         return;
                     }
@@ -20724,15 +20774,15 @@
                         body: JSON.stringify(payload)
                     });
                     if (resp?.ok) {
-                        addToast('VM configuration updated', 'success');
+                        addToast(t('crEsxiConfigSaved'), 'success');
                         setVmwareConfigEdit({});
                         fetchVMwareVmDetail(selectedVMware.id, vmId);
                         fetchVMwareVms(selectedVMware.id);
                     } else {
                         const err = await resp?.json().catch(() => ({}));
-                        addToast(err.error || 'Config update failed', 'error');
+                        addToast(`${t('actionFailed')}: ${(err && err.error) || t('unknown')}`, 'error');
                     }
-                } catch(e) { addToast('Error: ' + e.message, 'error'); }
+                } catch(e) { addToast(`${t('actionFailed')}: ${e.message}`, 'error'); }
                 setVmwareConfigSaving(false);
             };
             
@@ -20743,13 +20793,14 @@
                         body: JSON.stringify({ nic_key: nicKey, network: networkName })
                     });
                     if (resp?.ok) {
-                        addToast(`Network changed to '${networkName}'`, 'success');
+                        addToast(t('crEsxiNetSaved').replace('{net}', networkName), 'success');
                         fetchVMwareVmDetail(selectedVMware.id, vmId);
-                    } else {
-                        const err = await resp?.json().catch(() => ({}));
-                        addToast(err.error || 'Network change failed', 'error');
+                        return true;
                     }
-                } catch(e) { addToast('Error: ' + e.message, 'error'); }
+                    const err = await resp?.json().catch(() => ({}));
+                    addToast(`${t('actionFailed')}: ${(err && err.error) || t('unknown')}`, 'error');
+                } catch(e) { addToast(`${t('actionFailed')}: ${e.message}`, 'error'); }
+                return false;
             };
             
             const handleVmwareBootOrderSave = async (vmId, bootOrder) => {
@@ -20759,13 +20810,14 @@
                         body: JSON.stringify({ boot_order: bootOrder })
                     });
                     if (resp?.ok) {
-                        addToast('Boot order updated', 'success');
+                        addToast(t('crEsxiBootSaved'), 'success');
                         fetchVMwareVmDetail(selectedVMware.id, vmId);
-                    } else {
-                        const err = await resp?.json().catch(() => ({}));
-                        addToast(err.error || 'Boot order change failed', 'error');
+                        return true;
                     }
-                } catch(e) { addToast('Error: ' + e.message, 'error'); }
+                    const err = await resp?.json().catch(() => ({}));
+                    addToast(`${t('actionFailed')}: ${(err && err.error) || t('unknown')}`, 'error');
+                } catch(e) { addToast(`${t('actionFailed')}: ${e.message}`, 'error'); }
+                return false;
             };
             
             // VMware Migration Plan
@@ -20991,8 +21043,14 @@
                         if (stale()) return;
                         setVmwareMigrations(Array.isArray(data) ? data : []);
                         setVmwareMigrationsMore(resp.headers.get('X-History-More') === '1');
+                        setVmwareMigrationsRead({ ok: true });
+                    } else {
+                        const body = resp ? await resp.json().catch(() => ({})) : {};
+                        if (!stale()) setVmwareMigrationsRead({ error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) });
                     }
-                } catch(e) {}
+                } catch(e) {
+                    if (!stale()) setVmwareMigrationsRead({ error: e.message || t('connectionFailed') });
+                }
             };
             const showOlderVmwareMigrations = () => {
                 vmwareHistoryLimit.current = Math.min(vmwareHistoryLimit.current + 50, 500);
@@ -21023,9 +21081,12 @@
                 } catch(e) {}
             };
             
+            // LW Dec 2026 - the guest list of Corporate Redesigned shows the last migration of each guest and
+            // the tabs how many run: there the list is read on every tab, by whoever may read it
+            const esxiRunsEverywhere = isCorpRedesigned && holds('vmware.vm.migrate');
             React.useEffect(() => {
-                if (selectedVMware && vmwareActiveTab === 'tasks') {
-                    fetchVmwareEvents();
+                if (selectedVMware && (vmwareActiveTab === 'tasks' || esxiRunsEverywhere)) {
+                    if (vmwareActiveTab === 'tasks') fetchVmwareEvents();
                     fetchVmwareMigrations();
                     // SSE handles real-time updates; polling is just a fallback.
                     // NS #594: used to drop to 5s when SSE was down — i.e. it polled FASTER
@@ -21034,7 +21095,7 @@
                     const intv = setInterval(() => fetchVmwareMigrations(), pollInterval);
                     return () => clearInterval(intv);
                 }
-            }, [selectedVMware?.id, vmwareActiveTab, wsConnected]);
+            }, [selectedVMware?.id, vmwareActiveTab, wsConnected, esxiRunsEverywhere]);
             
             React.useEffect(() => {
                 if (vmwareSelectedMigration) {
@@ -23726,6 +23787,39 @@
                     setCrTimelinePick(p => ({ cid, kind: (pick && pick.kind) || '', severity: (pick && pick.severity) || '', seq: ((p && p.seq) || 0) + 1 }));
                     setActiveTab('timeline');
                 },
+            } : undefined;
+            // LW Dec 2026 - the ESXi page of Corporate Redesigned (cr_esxi.js): the state of the ESXi view and its
+            // handlers as they are, so Modern and the page never hold two copies. What it may do is what the
+            // routes ask for (the server checks each guest again); a read-only standby may do none of it
+            const crEsxi = isCorpRedesigned && selectedVMware ? {
+                server: selectedVMware, vms: vmwareVms, vmsLoading: vmwareLoading, connectionOk: vmwareConnectionOk, error: vmwareError,
+                hosts: vmwareHosts, datastores: vmwareDatastores, networks: vmwareNetworks, clusters: vmwareClusters, reads: vmwareReads,
+                runs: vmwareMigrations, runsRead: vmwareMigrationsRead, runsMore: vmwareMigrationsMore,
+                may: { migrate: can('vmware.vm.migrate'), manage: can('vmware.vm.manage'), power: can('vmware.vm.power'), snapshot: can('vmware.vm.snapshot'), config: can('vmware.config') },
+                sees: { runs: holds('vmware.vm.migrate'), snapshots: holds('vmware.vm.snapshot') },
+                consolesElsewhere: haConsolesElsewhere,
+                tab: vmwareActiveTab,
+                setTab: (tab) => { setVmwareActiveTab(tab); setVmwareSelectedVm(null); setVmwareSelectedDs(null); },
+                guest: vmwareSelectedVm, openGuest: setVmwareSelectedVm, closeGuest: () => setVmwareSelectedVm(null),
+                detail: vmwareVmDetail, detailErr: vmwareVmDetailErr, readGuest: (id) => fetchVMwareVmDetail(selectedVMware.id, id),
+                sel: esxiBulkSel, setSel: setEsxiBulkSel, bulk: openEsxiBulk,
+                busy: vmwareActionLoading, planBusy: vmwareMigrateLoading,
+                reload: () => {
+                    const id = selectedVMware.id;
+                    fetchVMwareVms(id); fetchVMwareHosts(id); fetchVMwareDatastores(id); fetchVMwareNetworks(id); fetchVMwareClusters(id);
+                    if (esxiRunsEverywhere) fetchVmwareMigrations();
+                },
+                readRuns: fetchVmwareMigrations,
+                edit: () => openVmwareEdit(selectedVMware), remove: () => handleDeleteVMware(selectedVMware.id, true),
+                // the wizard of today until the page has its own; it migrates the guest shown, so that one opens too
+                migrate: (id) => { setVmwareSelectedVm(id); fetchMigrationPlan(id); },
+                openRun: (mid) => { setVmwareActiveTab('tasks'); setVmwareSelectedVm(null); setVmwareSelectedMigration(mid); },
+                power: (id, action) => vmwarePowerAction(id, action, true),
+                snapshots: readVMwareSnapshots, snapshot: vmwareSnapshotAction,
+                cfgEdit: vmwareConfigEdit, setCfgEdit: setVmwareConfigEdit, cfgSaving: vmwareConfigSaving, cfgNow: vmwareConfigNow,
+                saveCfg: handleVmwareConfigSave, setNet: handleVmwareNetworkChange, setBoot: handleVmwareBootOrderSave,
+                rename: handleVmwareRename, clone: handleVmwareClone, del: handleVmwareDeleteVm, console: openVmwareConsole,
+                clusterName: (cid) => { const c = allClusters.find(x => x.id === cid); return c ? clusterLabel(c) : (cid || ''); },
             } : undefined;
             // LW Nov 2026 (#1220) - where the blueprints of Modern lead (blueprints.js): Automation > Blueprints &
             // Templates of a cluster, and the guest list of its cluster for a guest a deploy made
@@ -30467,7 +30561,12 @@
                                     </div>
                                 ) : selectedVMware ? (
                                     /* VMware Server Management View */
-                                    <div className={isCorporate ? 'space-y-4' : 'space-y-6'}>
+                                    <div className={isCorpRedesigned ? 'cr-esxi' : isCorporate ? 'space-y-4' : 'space-y-6'}>
+                                        {/* LW Dec 2026 - Corporate Redesigned draws the head, the tabs and the guests itself
+                                            (cr_esxi.js); the wizard, the bulk dialog and the tabs not redrawn yet follow below */}
+                                        {isCorpRedesigned ? (
+                                            <CrBoundary id="esxi"><CrEsxiPage esxi={crEsxi} /></CrBoundary>
+                                        ) : (<>
                                         {/* LW: Feb 2026 - VMware header */}
                                         <div className={`flex items-center justify-between ${isCorporate ? 'px-4 py-3 border-b' : ''}`} style={isCorporate ? {borderColor: 'var(--corp-border-medium)', background: 'var(--corp-header-bg)'} : {}}>
                                             <div className="flex items-center gap-4">
@@ -30572,6 +30671,7 @@
                                                 </button>
                                             </div>
                                         )}
+                                        </>)}
                                         
                                         {esxiBulk && (
                                             <EsxiBulkMigrate key={esxiBulk.runId || 'new'} server={selectedVMware} vms={esxiBulk.vms || []} runId={esxiBulk.runId || null}
@@ -30579,6 +30679,7 @@
                                                 authFetch={authFetch} addToast={addToast} t={t} haReadOnly={haReadOnly} />
                                         )}
 
+                                        {!isCorpRedesigned && (<>
                                         {vmwareActiveTab === 'vms' && !vmwareSelectedVm && (
                                             <div className="space-y-4">
                                                 {/* LW: search + filter */}
@@ -30722,15 +30823,19 @@
                                                 )}
                                             </div>
                                         )}
+                                        </>)}
                                         
-                                        {/* VM Detail View */}
+                                        {/* VM Detail View; in Corporate Redesigned the guest is a panel of the page and
+                                            only the dialogs at the end of this block are drawn here */}
                                         {vmwareActiveTab === 'vms' && vmwareSelectedVm && (
                                             <div className="space-y-4">
+                                                {!isCorpRedesigned && (
                                                 <button onClick={() => { setVmwareSelectedVm(null); setVmwareVmTab('overview'); }} className="flex items-center gap-2 text-gray-400 hover:text-white text-sm">
                                                     <span style={{display:"inline-block",transform:"rotate(180deg)"}}><Icons.ChevronRight className="w-4 h-4" /></span> {t('backToVmList')}
                                                 </button>
+                                                )}
                                                 
-                                                {vmwareVmDetail ? (() => {
+                                                {isCorpRedesigned ? null : vmwareVmDetail ? (() => {
                                                     const vm = vmwareVmDetail;
                                                     const isOn = vm.power_state === 'POWERED_ON';
                                                     const isSuspended = vm.power_state === 'SUSPENDED';
