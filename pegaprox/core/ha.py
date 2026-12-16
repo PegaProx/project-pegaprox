@@ -258,6 +258,11 @@ LEADER_ONLY_READS = frozenset((
     # MK Dec 2026 (#1132) - only the active collects the SMART samples, and the table is
     # one of this host's: a standby's own is empty and would read as a disk without history
     '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history',
+    # MK Dec 2026 - the EVPN checks a standby forwards run on the active and are kept there,
+    # with the watch's reads: the check after the apply and the runbook that lists them. A
+    # standby's own copy is from when it acted, if at all, and would read as the last check (#1154)
+    '/api/multi-sdn/vnets/<vid>/verify',
+    '/api/multi-sdn/vnets/<vid>/runbook',
 ))
 # The task lists of an XCP-ng pool. PegaProx follows the XAPI tasks it started itself, in
 # the process that started them (core/xcpng.py _active_tasks), so a member lists none of
@@ -330,10 +335,6 @@ FORWARDED_READS = LEADER_ONLY_READS | XCPNG_TASK_READS | frozenset((
     '/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/locks',
     # the guest disk timeouts: read through the guest agents, kept for the status of the active
     '/api/clusters/<cluster_id>/ocfs2/guest-timeouts',
-    # MK Dec 2026 - the EVPN checks a standby forwards run on the active and are kept there,
-    # with the watch's reads: the check after the apply and the runbook that lists them (#1154)
-    '/api/multi-sdn/vnets/<vid>/verify',
-    '/api/multi-sdn/vnets/<vid>/runbook',
 ))
 # The one rule every plugin route is served behind (api/plugins.py plugin_proxy). A
 # plugin handler serves every method from one function and most never look at which

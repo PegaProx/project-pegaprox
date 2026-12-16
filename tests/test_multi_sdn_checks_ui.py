@@ -314,9 +314,9 @@ def test_a_node_is_ready_only_with_both_lists_in_and_all_its_probes_made(open_ev
     dialog = _form(page)
     app.server.hold.add(('POST', '/api/multi-sdn/underlay-checks'))
     page.get_by_role('button', name='Run checks').click()
-    # the list per node is in, the one between the nodes not yet: no count until both are
+    # the list per node is in, the one between the nodes not yet: no count until both are.
+    # The row comes with the render that took the list, the count would come with it too
     page.locator('[data-evpn-check-node="c1:pve1"]').first.wait_for(state='attached', timeout=5000)
-    page.wait_for_timeout(300)
     assert page.locator('[data-evpn-ready]').count() == 0
     app.server.let_go()
     page.locator('[data-evpn-ready]').wait_for(timeout=5000)
@@ -330,8 +330,8 @@ def test_repeated_peers_are_not_other_peers_and_another_mtu_is_stale(open_evpn):
     page = app.page
     dialog = _form(page, '10.0.0.1, 10.0.0.1, 10.1.0.3')
     page.get_by_role('button', name='Run checks').click()
+    # the targets line and the stale note come with the same render
     page.locator('[data-evpn-underlay-targets]').wait_for(timeout=5000)
-    page.wait_for_timeout(200)
     # the server took the same peer twice as one: the check probed the peers as typed
     assert page.locator('[data-evpn-underlay-stale]').count() == 0
     # another vNet MTU after the check is not what it probed with
@@ -362,8 +362,13 @@ def test_a_read_of_the_span_answered_after_a_verify_does_not_put_the_old_check_b
     app.server.hold.clear()
     panel.get_by_role('button', name='Verify').click()
     panel.locator('[data-evpn-watch="on"]').wait_for(timeout=5000)
-    app.server.let_go()
-    page.wait_for_timeout(500)
+    # the old read comes in now: wait until the page has it whole, and a frame after that,
+    # by when the handler that took it has run
+    with page.expect_response(lambda r: r.request.method == 'GET'
+                              and r.url.endswith('/api/multi-sdn/vnets/n1/verify')) as got:
+        app.server.let_go()
+    got.value.finished()
+    page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
     assert panel.locator('[data-evpn-verify-status="issues"]').count() == 1
     assert panel.locator('[data-evpn-watch="on"]').count() == 1
     assert 'Not checked yet.' not in panel.inner_text()
@@ -391,6 +396,97 @@ def test_a_span_opened_again_reads_its_check_again(open_evpn):
     bar = page.locator('button', has_text='Create EVPN vNet').first.locator('xpath=..')
     bar.locator('button', has_text='Refresh').click()
     panel.locator('[data-evpn-watch="on"]').wait_for(timeout=5000)
+    assert not app.errors, app.errors
+
+
+# --- LW Dec 2026 - the ready count and the buttons of a span (#1154) ---------------------
+
+UNDERLAY_BOTH_OK = dict(UNDERLAY, checks=[_ok_row('c1', 'Testi', 'pve1', '10.0.0.1'),
+                                          _ok_row('c2', 'Remote', 'pve3', '10.1.0.3')])
+# pve1 made every probe it had, but a node without an address was no target of it: its
+# items are warnings for that, the number says it
+UNDERLAY_LEFT_OUT = dict(UNDERLAY, checks=[
+    _ok_row('c1', 'Testi', 'pve1', '10.0.0.1', left_out=1,
+            items=[_i(k, k, 'warn', '1 of 1 peers answer; 1 node not probed: no address (Remote/pve4)')
+                   for k in ('reach', 'bgp_port', 'vxlan_port', 'mtu')] + [_i('firewall', 'fw', 'ok')]),
+    _ok_row('c2', 'Remote', 'pve3', '10.1.0.3')])
+PREREQ_ROUTE = ('POST', '/api/multi-sdn/prerequisites')
+UNDERLAY_ROUTE = ('POST', '/api/multi-sdn/underlay-checks')
+
+
+def test_a_node_that_left_a_node_unprobed_is_not_ready(open_evpn):
+    app = open_evpn('corporate-redesigned', extra={PREREQ_ROUTE: (200, PREREQ_BOTH),
+                                                   UNDERLAY_ROUTE: (200, UNDERLAY_LEFT_OUT)})
+    page = app.page
+    _form(page)
+    page.get_by_role('button', name='Run checks').click()
+    page.locator('[data-evpn-ready]').wait_for(timeout=5000)
+    assert page.locator('[data-evpn-ready]').inner_text() == '(1/2 nodes ready)'
+    assert not app.errors, app.errors
+
+
+def test_the_ready_count_is_not_shown_over_a_stale_check(open_evpn):
+    app = open_evpn('corporate-redesigned', extra={PREREQ_ROUTE: (200, PREREQ_BOTH),
+                                                   UNDERLAY_ROUTE: (200, UNDERLAY_BOTH_OK)})
+    page = app.page
+    dialog = _form(page)
+    page.get_by_role('button', name='Run checks').click()
+    page.locator('[data-evpn-ready]').wait_for(timeout=5000)
+    assert page.locator('[data-evpn-ready]').inner_text() == '(2/2 nodes ready)'
+    # another vNet MTU: the count was for the old one; the rows stay to read
+    dialog.locator('input[type="number"]').fill('9000')
+    page.locator('[data-evpn-underlay-stale]').wait_for(timeout=3000)
+    assert page.locator('[data-evpn-ready]').count() == 0
+    assert page.locator('[data-evpn-check-node]').count() == 2
+    # the MTU it was checked with again: the count is back
+    dialog.locator('input[type="number"]').fill('1500')
+    page.locator('[data-evpn-ready]').wait_for(timeout=3000)
+    assert not app.errors, app.errors
+
+
+def test_a_new_run_whose_list_per_node_fails_counts_nothing_from_the_last_one(open_evpn):
+    app = open_evpn('corporate-redesigned', extra={PREREQ_ROUTE: (200, PREREQ_BOTH),
+                                                   UNDERLAY_ROUTE: (200, UNDERLAY_BOTH_OK)})
+    page = app.page
+    _form(page)
+    page.get_by_role('button', name='Run checks').click()
+    page.locator('[data-evpn-ready]').wait_for(timeout=5000)
+    app.server.extra[PREREQ_ROUTE] = (500, {'error': 'internal error'})
+    page.get_by_role('button', name='Run checks').click()
+    # both answers are in: the error of the one, the targets of the other
+    page.get_by_text('Prerequisites check failed').wait_for(timeout=5000)
+    page.locator('[data-evpn-underlay-targets]').wait_for(timeout=5000)
+    page.get_by_role('button', name='Run checks').wait_for(timeout=5000)
+    assert page.locator('[data-evpn-ready]').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_verify_cannot_start_while_a_stop_of_the_span_is_on_its_way(open_evpn):
+    app = open_evpn('corporate-redesigned')
+    page = app.page
+    page.get_by_text('evpn10').first.click()
+    panel = page.locator('[data-evpn-verify="n1"]')
+    panel.wait_for(timeout=5000)
+    panel.get_by_role('button', name='Verify').click()
+    panel.locator('[data-evpn-watch="on"]').wait_for(timeout=5000)
+    posts = app.server.calls.count(('POST', '/api/multi-sdn/vnets/n1/verify'))
+    # the Stop goes out and its answer is held back; the server has the alerts off by then
+    app.server.kept = dict(app.server.kept, watch=None)
+    app.server.hold.add(('DELETE', '/api/multi-sdn/vnets/n1/verify'))
+    page.once('dialog', lambda d: d.accept())
+    panel.get_by_role('button', name='Stop').click()
+    deadline = 50
+    while not app.server.held_back and deadline:
+        page.wait_for_timeout(100)
+        deadline -= 1
+    assert len(app.server.held_back) == 1
+    verify = panel.get_by_role('button', name='Verify')
+    assert verify.is_disabled()
+    app.server.hold.clear()
+    app.server.let_go()
+    panel.locator('[data-evpn-watch="off"]').wait_for(timeout=5000)
+    assert not verify.is_disabled()
+    assert app.server.calls.count(('POST', '/api/multi-sdn/vnets/n1/verify')) == posts
     assert not app.errors, app.errors
 
 

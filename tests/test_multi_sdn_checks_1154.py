@@ -19,6 +19,8 @@ import pytest
 import pegaprox.utils.rbac as rbac
 import pegaprox.utils.ssh as sshmod
 from pegaprox.api import multi_sdn_checks as chk
+from pegaprox.core import ha
+from test_ha_core import env, _wire, A, B, C  # noqa: F401  (env is a fixture)
 
 ROUTE = '/api/multi-sdn/underlay-checks'
 
@@ -708,7 +710,7 @@ def _verify_side(per_node):
             code, err = got or (1, 'no fake')
             return code, '', err
         own, bgp, vni = got
-        return 0, '\n'.join(['@@addr'] + own + ['@@bgp', bgp, '@@vni', vni, '@@end']) + '\n', ''
+        return 0, '\n'.join(['@@ addr'] + own + ['@@ bgp', bgp, '@@ vni', vni, '@@ end']) + '\n', ''
     _exec.calls = calls
     return _exec
 
@@ -1282,6 +1284,37 @@ def test_a_promoted_standby_compares_with_the_baseline_the_sync_brought(api, db,
     assert len(alerts['hook']) == 1 and alerts['hook'][0]['cluster_id'] == 'ca'
 
 
+def test_the_sync_brings_a_standby_the_watch_and_not_the_kept_checks(api, db, seed, env, monkeypatch, alerts):
+    from test_ha_orphans import _leader, _member
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(nodes))
+    _admin(api, seed).post(VERIFY)
+    base = {'ca': {'pve1': ['10.1.0.3']}, 'cb': {'pve3': ['10.0.0.1']}}
+    _leader(env)                      # A, the active, hands out its snapshot
+    snap = _wire(ha.build_snapshot())
+    assert 'multi_sdn_check_results' not in snap['tables']
+    kv = snap['tables']['pegaprox_kv']
+    rows = {r[kv['columns'].index('k')]: r[kv['columns'].index('v')] for r in kv['rows']}
+    assert json.loads(rows[chk.WATCH_KV + 'sp1'])['baseline'] == base
+
+    # B joined just now and holds none of it; the sync brings the watch, not the check
+    _member(env, B)
+    chk._set_watch('sp1', None)
+    chk._forget('sp1', 'verify')
+    ha.apply_snapshot(snap)
+    assert chk.watch_of('sp1')['baseline'] == base
+    assert chk._stored('sp1', 'verify') is None
+
+    # B takes over, and its first pass finds the session down that A saw up
+    _leader(env, me=B, epoch=4, others=(A, C))
+    nodes['pve1'] = DOWN
+    with api.app.app_context():
+        chk._watch_once()
+    assert [a['cluster_id'] for a in alerts['hook']] == ['ca']
+
+
 def test_a_member_out_of_reach_for_a_pass_keeps_its_baseline(api, db, seed, monkeypatch, alerts):
     _mgr(api, 'ca', ['pve1'], {'pve1': '10.0.0.1'})
     mb = _mgr(api, 'cb', ['pve3'], {'pve3': '10.1.0.3'})
@@ -1567,6 +1600,9 @@ def test_a_forwarding_standby_reads_verify_and_the_runbook_on_the_active(api):
     from pegaprox.core import ha
     for rule in ('/api/multi-sdn/vnets/<vid>/verify', '/api/multi-sdn/vnets/<vid>/runbook'):
         assert rule in ha.FORWARDED_READS and ha.forwards_read(rule, {'vid': 'sp1'})
+        # its own copy is from when it acted, if at all: without the active it says so
+        # (tests/test_ha_serving.py LEADER_VIEWS)
+        assert rule in ha.LEADER_ONLY_READS
     served = {r.rule for r in api.app.url_map.iter_rules() if 'GET' in r.methods}
     assert '/api/multi-sdn/vnets/<vid>/runbook' in served
 
@@ -1584,3 +1620,250 @@ def test_a_watch_record_without_gen_or_baseline_still_watches(api, db, seed, mon
     with api.app.app_context():
         chk._watch_once()
     assert len(alerts['hook']) == 1
+
+
+# --- MK Dec 2026 - the members, the role and the order of the watch changes (#1154) -------
+
+def _members_now(db, members):
+    """The span's members as the member add and removal write the record."""
+    db.execute('UPDATE multi_cluster_vnets SET member_clusters = ? WHERE id = ?', (json.dumps(list(members)), 'sp1'))
+
+
+def test_a_verify_from_before_a_member_came_is_not_handed_out(api, db, seed, monkeypatch):
+    _members(api)
+    _mgr(api, 'cc', ['pve5'], {'pve5': '10.2.0.5'})
+    _span(db)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(_healthy()))
+    c = _admin(api, seed)
+    assert c.post(VERIFY, json={'watch': False}).get_json()['status'] == 'ok'
+    # cc joins: none of its nodes was read, so the check would pass a member it never saw
+    _members_now(db, ['ca', 'cb', 'cc'])
+    body = c.get(VERIFY).get_json()
+    assert body['status'] == 'not_checked' and body['clusters'] == [], body
+    md = c.get(RUNBOOK).get_data(as_text=True)
+    assert 'without one that is a member now' in md and 'nodes without findings' not in md
+
+
+def test_a_member_whose_node_list_could_not_be_read_keeps_its_baseline(api, db, seed, monkeypatch, alerts):
+    ma = _mgr(api, 'ca', ['pve1'], {'pve1': '10.0.0.1'})
+    _mgr(api, 'cb', ['pve3'], {'pve3': '10.1.0.3'})
+    _span(db)
+    nodes = _healthy()
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(nodes))
+    _admin(api, seed).post(VERIFY)
+    # connected, but its node list did not come back: the cluster lists no node at all
+    ma.nodes = {}
+    nodes['pve1'] = DOWN
+    with api.app.app_context():
+        chk._watch_once()
+    assert alerts['hook'] == []
+    assert chk.watch_of('sp1')['baseline']['ca'] == {'pve1': ['10.1.0.3']}
+    # listed again, the session still down: the drop is raised then
+    ma.nodes = {'pve1': {'status': 'online'}}
+    with api.app.app_context():
+        chk._watch_once()
+    assert [a['cluster_id'] for a in alerts['hook']] == ['ca']
+
+
+def test_a_member_that_leaves_while_the_watch_reads_gets_no_alert_from_that_read(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    side = _verify_side(nodes)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    _admin(api, seed).post(VERIFY)
+    # cb is taken out of the span while the pass reads it, its session already down
+    nodes['pve3'] = (['10.1.0.3'], _summary({'10.0.0.1': ('Active', 0)}), _vni('10.1.0.3', []))
+
+    def _exec(mgr, node, *a, **k):
+        if node == 'pve3':
+            _members_now(db, ['ca'])
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    with api.app.app_context():
+        chk._watch_once()
+    assert alerts['hook'] == []
+
+
+def test_a_verify_while_a_member_joins_keeps_nothing_and_says_so(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _mgr(api, 'cc', ['pve5'], {'pve5': '10.2.0.5'})
+    _span(db)
+    side = _verify_side(_healthy())
+    once = []
+
+    def _exec(mgr, node, *a, **k):
+        if node == 'pve1' and not once:
+            once.append(1)
+            _members_now(db, ['ca', 'cb', 'cc'])
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    c = _admin(api, seed)
+    r = c.post(VERIFY)
+    assert r.status_code == 409 and 'changed while it was read' in r.get_json()['error']
+    assert chk._stored('sp1', 'verify') is None and chk.watch_of('sp1') is None
+    # read again with the member that came, it stands
+    body = c.post(VERIFY).get_json()
+    assert [x['cluster_id'] for x in body['clusters']] == ['ca', 'cb', 'cc'] and body['watch']
+
+
+def test_a_watch_that_cannot_be_read_is_neither_stopped_in_word_nor_replaced(api, db, seed, monkeypatch, alerts):
+    import sqlite3
+    _members(api)
+    _span(db)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(_healthy()))
+    c = _admin(api, seed)
+    c.post(VERIFY)
+    gen = chk.watch_of('sp1')['gen']
+    real = chk._kv_conn
+
+    class _Locked:
+        """The connection while every read of pegaprox_kv fails (the database is locked)."""
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, sql, *a):
+            if sql.lstrip().upper().startswith('SELECT'):
+                raise sqlite3.OperationalError('database is locked')
+            return self.conn.execute(sql, *a)
+
+        def commit(self):
+            return self.conn.commit()
+    monkeypatch.setattr(chk, '_kv_conn', lambda: _Locked(real()))
+    assert c.delete(VERIFY).status_code == 503
+    # a Verify does not take the watch it could not read for none and switch on another
+    assert c.post(VERIFY).status_code == 503
+    monkeypatch.setattr(chk, '_kv_conn', real)
+    w = chk.watch_of('sp1')
+    assert w is not None and w['gen'] == gen
+
+
+def test_a_verify_on_an_instance_that_loses_the_active_role_while_it_reads_keeps_nothing(
+        api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    side = _verify_side(nodes)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    c = _admin(api, seed)
+    c.post(VERIFY)
+    kept, base = chk._stored('sp1', 'verify'), chk.watch_of('sp1')['baseline']
+    nodes['pve1'] = DOWN
+    active = {'on': True}
+    monkeypatch.setattr(chk.ha, 'is_active', lambda: active['on'])
+
+    def _exec(mgr, node, *a, **k):
+        active['on'] = False          # the lease runs out while the nodes are read
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    r = c.post(VERIFY)
+    assert r.status_code == 503 and r.get_json()['code'] == 'HA_NO_LEASE'
+    # nothing alerted, kept or moved on: the instance that acts next compares as before
+    assert alerts['hook'] == []
+    assert chk._stored('sp1', 'verify')['result']['read'] == kept['result']['read']
+    assert chk.watch_of('sp1')['baseline'] == base
+
+
+def test_a_stop_while_a_verify_reads_stands_even_when_the_alerts_were_off(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    side = _verify_side(_healthy())
+    c = _admin(api, seed)
+    once = []
+
+    def _exec(mgr, node, *a, **k):
+        if node == 'pve1' and not once:
+            once.append(1)
+            assert c.delete(VERIFY).status_code == 200    # nothing on yet: a Stop all the same
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    body = c.post(VERIFY).get_json()
+    assert body['status'] == 'ok' and body['watch'] is None and chk.watch_of('sp1') is None
+    # a Verify that begins after the Stop switches the alerts on
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    assert c.post(VERIFY).get_json()['watch']['by'] == 'evadmin'
+
+
+def test_a_verify_without_watch_that_ends_after_a_later_one_leaves_the_alerts_on(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    side = _verify_side(_healthy())
+    c = _admin(api, seed)
+    once = []
+
+    def _exec(mgr, node, *a, **k):
+        if node == 'pve1' and not once:
+            once.append(1)
+            # a Verify that began after this one switches the alerts on and ends first
+            assert c.post(VERIFY).get_json()['watch']['by'] == 'evadmin'
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    first = c.post(VERIFY, json={'watch': False})
+    assert first.status_code == 200
+    assert first.get_json()['watch'] is not None and chk.watch_of('sp1') is not None
+
+
+def test_a_drop_the_watch_settled_is_alerted_when_the_role_goes_right_after(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(nodes))
+    _admin(api, seed).post(VERIFY)
+    nodes['pve1'] = DOWN
+    active = {'on': True}
+    monkeypatch.setattr(chk.ha, 'is_active', lambda: active['on'])
+    real = chk._settle
+
+    def _settle(*a, **k):
+        got = real(*a, **k)
+        active['on'] = False          # the lease runs out once the baseline moved on
+        return got
+    monkeypatch.setattr(chk, '_settle', _settle)
+    with api.app.app_context():
+        chk._watch_once()
+    # the baseline went past the drop, for whoever acts next too: the alert goes with it
+    assert chk.watch_of('sp1')['baseline']['ca'] == {'pve1': []}
+    assert [a['cluster_id'] for a in alerts['hook']] == ['ca']
+
+
+def test_a_node_that_could_not_probe_a_node_without_an_address_counts_it_left_out(api, db, seed, monkeypatch):
+    monkeypatch.setattr(sshmod, '_node_ip_cache', {})
+    _mgr(api, 'ca', ['pve1', 'pve2'], {'pve1': '10.0.0.1'})
+    _mgr(api, 'cb', ['pve3'], {'pve3': '10.1.0.3'})
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _node_side(
+        {'pve1': ['10.0.0.1'], 'pve2': ['10.0.0.2'], 'pve3': ['10.1.0.3']}))
+    c = _admin(api, seed)
+    body = c.post(ROUTE, json={'cluster_ids': ['ca', 'cb']}).get_json()
+    # pve1 and pve3 probed every target they had, and never pve2: not ready for the count
+    assert {x['node']: (x['planned'], x['probed'], x.get('left_out')) for x in body['checks']} == {
+        'pve1': (1, 1, 1), 'pve2': (2, 2, 0), 'pve3': (1, 1, 1)}
+    body = c.post(ROUTE, json={'cluster_ids': ['ca', 'cb'], 'peers': '10.0.0.1,10.0.0.2,10.1.0.3'}).get_json()
+    assert {x['node']: x.get('left_out') for x in body['checks']} == {'pve1': 0, 'pve2': 0, 'pve3': 0}
+
+
+class _Stop(Exception):
+    pass
+
+
+def test_the_watch_reads_every_15_minutes_from_a_pass_start_and_at_once_when_promoted(monkeypatch):
+    clock = {'now': 1000.0}
+    starts, active = [], {'on': False}
+
+    def _once():
+        starts.append(clock['now'])
+        clock['now'] += 90            # a pass that reads for a minute and a half
+
+    def _sleep(seconds):
+        clock['now'] += seconds
+        if clock['now'] >= 1300:
+            active['on'] = True       # a standby for five minutes, then promoted
+        if clock['now'] > 3400:
+            raise _Stop()
+    monkeypatch.setattr(chk, 'time', types.SimpleNamespace(sleep=_sleep, monotonic=lambda: clock['now'],
+                                                           time=lambda: clock['now']))
+    monkeypatch.setattr(chk, '_watch_once', _once)
+    monkeypatch.setattr(chk.ha, 'is_active', lambda: active['on'])
+    monkeypatch.setattr(chk, '_watch_running', True)
+    with pytest.raises(_Stop):
+        chk._watch_loop()
+    assert starts == [1300, 1300 + chk.WATCH_INTERVAL, 1300 + 2 * chk.WATCH_INTERVAL]
