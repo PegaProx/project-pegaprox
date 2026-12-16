@@ -12,6 +12,7 @@ MK Dec 2026
 """
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -271,6 +272,81 @@ def test_runtime_a_reader_sees_the_marks_and_their_history_but_sets_none(open_ap
     assert 'Core dumps go to the encrypted crash volume only' in dlg.inner_text()
     assert [m for m, *_ in app.server.sent] == []
     assert app.errors == []
+
+
+IID = 'b' * 32
+RID = f'pve-b~{IID}'
+# an admin at the other site: its own list there says can_manage
+SITE = {'iid': IID, 'site': 'hamburg', 'url': 'https://b.example:5000', 'state': 'ok', 'admin': True,
+        'perms': ['cluster.view', 'node.maintenance', 'admin.settings'], 'release': '1.6.0',
+        'clusters': [{'id': RID, 'name': 'Testi Hamburg', 'cluster_type': 'proxmox', 'connected': True,
+                      'nodes': 3, 'vms': 0}]}
+
+
+class _Via:
+    """A route as the fakes take it, under another url or with its answer edited on the way out."""
+
+    def __init__(self, route, url=None, edit=None):
+        self._route, self._edit = route, edit
+        req = route.request
+        self.request = SimpleNamespace(url=url or req.url, method=req.method, post_data=req.post_data)
+
+    def fulfill(self, status=200, body='', headers=None):
+        return self._route.fulfill(status=status, body=self._edit(body) if self._edit else body, headers=headers)
+
+    def abort(self, *a, **kw):
+        return self._route.abort(*a, **kw)
+
+
+class _LinkedCompServer(_CompServer):
+    """Linked mode: the federation runs and the cluster of another site answers through the
+    relay what c1 answers here, its list of the marks with can_manage included."""
+
+    def __init__(self, **kw):
+        super().__init__(extra={('GET', '/api/federation/linked'): (200, {'home': None, 'sites': [SITE]})}, **kw)
+        self.relayed = []
+
+    def handle(self, route):
+        url = route.request.url
+        remote = f'{BASE}/api/clusters/{RID}/'
+        if url.startswith(remote):
+            self.relayed.append((route.request.method, url[len(remote):].split('?')[0]))
+            return super().handle(_Via(route, url='{}/api/clusters/c1/{}'.format(BASE, url[len(remote):])))
+        if url.split('?')[0] == BASE + '/api/auth/check':
+            def flagged(body):
+                data = json.loads(body)
+                if data.get('authenticated'):
+                    data['federation_enabled'] = True
+                return json.dumps(data)
+            return super().handle(_Via(route, edit=flagged))
+        return super().handle(route)
+
+
+def test_runtime_the_marks_of_another_sites_cluster_are_read_here_and_made_there(browser):  # noqa: F811
+    """The relay carries the reads of the marks, not the writes: on a cluster of another site
+    nothing is offered to mark, change or withdraw, even to an account that may there."""
+    app = _GuardApp(browser, _LinkedCompServer(layout='corporate-redesigned', comps=[CORE]))
+    try:
+        page = app.page
+        page.locator(f'[data-fed-cluster="{RID}"]').first.click()
+        page.locator('[data-cr-tab="compliance"]').click()
+        page.locator('[data-cr-compliance]').wait_for(timeout=20000)
+        _wait_stat(page, 'compensated', '1')
+        assert ('GET', 'compliance/compensations') in app.server.relayed
+        # the failed control has nothing to mark, the marked one opens read-only
+        assert _comp_cell(page, 'ssh_perms').count() == 0
+        assert _comp_cell(page, 'core_dumps').inner_text() == 'Details'
+        page.locator('[data-cr-table="cmp-comps"]').wait_for(timeout=10000)
+        assert page.locator('[data-cr-cmp-comp-open="core_dumps"]').inner_text() == 'Details'
+        dlg = _open_dialog(page, 'core_dumps')
+        dlg.locator('[data-cr-cmp-history="1"]').wait_for(timeout=10000)
+        assert dlg.locator('textarea, input').count() == 0
+        assert page.locator('[data-cr-cmp-comp-save], [data-cr-cmp-comp-withdraw]').count() == 0
+        assert 'Core dumps go to the encrypted crash volume only' in dlg.inner_text()
+        assert app.server.sent == []
+        assert app.errors == []
+    finally:
+        app.close()
 
 
 def test_runtime_unread_marks_leave_every_failed_control_failed_and_say_so(open_app):
