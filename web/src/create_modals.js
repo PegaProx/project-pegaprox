@@ -2598,7 +2598,7 @@
             uploads: 'connCheckFeatUploads', nodeConfig: 'connCheckFeatNodeConfig', nodePower: 'connCheckFeatNodePower',
             syslog: 'connCheckFeatSyslog', sdn: 'connCheckFeatSdn', mappings: 'connCheckFeatMappings',
             replication: 'connCheckFeatReplication', haConfig: 'connCheckFeatHaConfig',
-            remoteMigration: 'connCheckFeatRemoteMigration',
+            remoteMigration: 'connCheckFeatRemoteMigration', esxiWindows: 'connCheckFeatEsxiWindows',
         };
         const PVE_ROLE_NEEDS = { ssh: 'pveRoleNeedSsh', root_pam: 'pveRoleNeedRoot', password_login: 'pveRoleNeedPassword' };
         // the features of GET /api/clusters/<id>/capabilities, and why one is not there
@@ -2610,6 +2610,7 @@
             replication: 'capabFeatReplication', crossCluster: 'capabFeatCrossCluster', siteRecovery: 'capabFeatSiteRecovery',
             nodeCredentials: 'capabFeatNodeCredentials', transferCheck: 'capabFeatTransferCheck',
             fileRestoreVm: 'capabFeatFileRestoreVm', fileRestoreCt: 'capabFeatFileRestoreCt', esxiMigration: 'capabFeatEsxiMigration',
+            esxiWindows: 'capabFeatEsxiWindows',
         };
         const CAPAB_NEEDS = {
             not_checked: 'capabNeedNotChecked', not_connected: 'capabNeedNotConnected', priv_unread: 'capabNeedPrivUnread', ssh_disabled: 'capabNeedSshDisabled',
