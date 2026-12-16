@@ -3067,15 +3067,18 @@ def list_vmware_bulk_migrations():
     """ESXi bulk migrations of the last hours
 
     The runs the caller started (an admin: every run), newest first, with their counts and
-    without the guests; ?vmware_id= narrows it to one ESXi server. A run lives in the
+    without the guests; ?vmware_id= narrows it to one ESXi server, ?items=1 adds the guests
+    of each run as GET /api/vmware/bulk-migrate/<run_id> lists them. A run lives in the
     process of the instance that started it: a restart ends it."""
     from pegaprox.core import esxi_bulk as ebulk
     only = request.args.get('vmware_id') or None
+    # MK Dec 2026 - the migration list of the redesign groups a run's guests under it: one read, not one per run
+    items = request.args.get('items') in ('1', 'true')
     out = []
     for run in ebulk.runs():
         if only is not None and run.vmware_id != only:
             continue
-        view = _bulk_view(run, with_items=False)
+        view = _bulk_view(run, with_items=items)
         if view:
             out.append(view)
     return jsonify({'runs': out})
