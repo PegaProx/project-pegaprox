@@ -2468,8 +2468,10 @@
             );
         }
 
-        // the Windows outcome of a migration (windows_prep, two_stage, guest_prep of the task)
-        function V2pWinResult({ m, t, inline }) {
+        // the Windows outcome of a migration (windows_prep, two_stage, guest_prep of the task), as lines:
+        // what each names, its value, and whether it is something to look at. LW Dec 2026 - the migration
+        // panel of Corporate Redesigned draws the same lines (cr_esxi_runs.js)
+        function v2pWinOutcome(m, t) {
             const wp = (m && m.windows_prep) || {};
             const ts = (m && m.two_stage) || {};
             const gp = (m && m.guest_prep) || {};
@@ -2477,23 +2479,32 @@
             const lines = [];
             if (ts.boot_disk && (ts.state === 'switched' || ts.state === 'kept_sata')) {
                 const kept = ts.state === 'kept_sata';
-                lines.push(<div key="ts" data-v2p-twostage-result className={kept ? 'text-yellow-300' : 'text-green-400'}>
-                    {t('v2pResultBootDisk')}: <span className="font-mono">{ts.boot_disk}</span> ({kept ? t('v2pResultKeptSata') : (String(ts.boot_disk).startsWith('virtio') ? 'VirtIO Block' : 'VirtIO SCSI')})
-                </div>);
+                lines.push({k: 'ts', hook: 'data-v2p-twostage-result', bad: kept, good: !kept, label: t('v2pResultBootDisk'), disk: ts.boot_disk,
+                            value: kept ? t('v2pResultKeptSata') : (String(ts.boot_disk).startsWith('virtio') ? 'VirtIO Block' : 'VirtIO SCSI')});
             }
             if (wp.windows && (fb || wp.state === 'staged' || wp.state === 'failed' || wp.state === 'dropped')) {
                 const bad = wp.first_boot === 'failed' || wp.first_boot === 'partial' || wp.state === 'failed' || wp.state === 'dropped';
-                lines.push(<div key="wp" data-v2p-winprep-result className={bad ? 'text-yellow-300' : 'text-gray-300'}>
-                    {t('v2pResultWinFirstBoot')}: {fb ? t(fb) : wp.state === 'staged' ? t('v2pFirstBootStaged') : t('v2pFirstBootNotStaged')}
-                </div>);
+                lines.push({k: 'wp', hook: 'data-v2p-winprep-result', bad, label: t('v2pResultWinFirstBoot'),
+                            value: fb ? t(fb) : wp.state === 'staged' ? t('v2pFirstBootStaged') : t('v2pFirstBootNotStaged')});
             }
             if (gp.state === 'shut_down' || gp.state === 'fallback') {
-                lines.push(<div key="gp" data-v2p-guestprep-result className={gp.state === 'fallback' ? 'text-yellow-300' : 'text-gray-300'}>
-                    {t('v2pReviewGuestPrep')}: {gp.state === 'fallback' ? `${t('v2pGuestPrepFellBack')}${gp.why ? ` (${gp.why})` : ''}` : t('v2pGuestPrepDone')}
-                </div>);
+                lines.push({k: 'gp', hook: 'data-v2p-guestprep-result', bad: gp.state === 'fallback', label: t('v2pReviewGuestPrep'),
+                            value: gp.state === 'fallback' ? `${t('v2pGuestPrepFellBack')}${gp.why ? ` (${gp.why})` : ''}` : t('v2pGuestPrepDone')});
             }
+            return lines;
+        }
+        function V2pWinResult({ m, t, inline }) {
+            const lines = v2pWinOutcome(m, t);
             if (!lines.length) return null;
-            return <div className={inline ? 'mt-1 text-xs space-y-0.5' : 'p-3 border-t border-proxmox-border/50 text-xs space-y-1'} data-v2p-win-result>{lines}</div>;
+            return (
+                <div className={inline ? 'mt-1 text-xs space-y-0.5' : 'p-3 border-t border-proxmox-border/50 text-xs space-y-1'} data-v2p-win-result>
+                    {lines.map(l => (
+                        <div key={l.k} {...{[l.hook]: true}} className={l.bad ? 'text-yellow-300' : l.good ? 'text-green-400' : 'text-gray-300'}>
+                            {l.label}: {l.disk ? <><span className="font-mono">{l.disk}</span> ({l.value})</> : l.value}
+                        </div>
+                    ))}
+                </div>
+            );
         }
 
         function EsxiBulkMigrate({ server, vms, runId, onClose, onStarted, authFetch, addToast, t, haReadOnly }) {
@@ -3262,7 +3273,9 @@
 
         // a log of an ended migration that stopped before its end is read again this often
         const ESXI_LOG_RETRIES = 5;
-        function EsxiMigrationLog({ mid, running, fallback, authFetch, t }) {
+        // LW Dec 2026 - the reading of it is a hook of its own: the migration panel of Corporate Redesigned
+        // (cr_esxi_runs.js) shows the same log in its own dress
+        function useEsxiMigrationLog(mid, running, authFetch) {
             const [blocks, setBlocks] = React.useState(null);
             const [total, setTotal] = React.useState(0);
             const [busy, setBusy] = React.useState(false);
@@ -3336,6 +3349,12 @@
                     setBusy(false);
                 }
             };
+            // the view follows the end of the log until it is scrolled up
+            const onScroll = (e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; };
+            return { blocks, total, busy, failed, tried, cut, box, onScroll, download };
+        }
+        function EsxiMigrationLog({ mid, running, fallback, authFetch, t }) {
+            const { blocks, total, busy, failed, tried, cut, box, onScroll, download } = useEsxiMigrationLog(mid, running, authFetch);
             return (
                 <div data-v2p-log>
                     <div className="px-3 py-2 border-b border-proxmox-border/50 flex items-center gap-3 text-xs text-gray-500">
@@ -3346,7 +3365,7 @@
                             <Icons.Download /> {t('v2pLogDownload')}
                         </button>
                     </div>
-                    <div ref={box} onScroll={e => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }}
+                    <div ref={box} onScroll={onScroll}
                          className="p-3 bg-black/30 max-h-96 overflow-y-auto font-mono text-xs leading-relaxed">
                         {blocks ? blocks.map((b, i) => <EsxiLogBlock key={i} lines={b} />)
                             : (fallback || []).map((line, i) => <div key={i} className={esxiLogLineClass(line)}>{line}</div>)}
@@ -15728,6 +15747,7 @@
             const [vmwareRenameName, setVmwareRenameName] = useState('');
             const [vmwareEvents, setVmwareEvents] = useState([]);
             const [vmwareEventsLoading, setVmwareEventsLoading] = useState(false);
+            const [vmwareEventsRead, setVmwareEventsRead] = useState(undefined);
             const [vmwareSelectedDs, setVmwareSelectedDs] = useState(null);
             const [vmwareDsDetail, setVmwareDsDetail] = useState(null);
             const [vmwareClusters, setVmwareClusters] = useState([]);
@@ -15747,6 +15767,22 @@
             // how the last read of that list went: none yet, {ok} or {error}, so a guest is not called
             // never migrated when the list could not be read
             const [vmwareMigrationsRead, setVmwareMigrationsRead] = useState(undefined);
+            // a read of the migration shown in the panel that failed ({error}), so the panel does not wait for ever
+            const [vmwareMigrationDetailErr, setVmwareMigrationDetailErr] = useState(null);
+            // LW Dec 2026 - Corporate Redesigned: the runs of every ESXi host for All migrations (with its page
+            // size and whether older ones follow), the live runs of every host for the count beside its sidebar
+            // entry, and the bulk runs with their guests for the group rows (scope: 'all' or the host's id).
+            // A read is undefined while out, {ok} or {error}
+            const [esxiAllRuns, setEsxiAllRuns] = useState([]);
+            const [esxiAllRead, setEsxiAllRead] = useState(undefined);
+            const [esxiAllMore, setEsxiAllMore] = useState(false);
+            const esxiAllLimit = useRef(50);
+            const [esxiLive, setEsxiLive] = useState(null);
+            const esxiLiveAt = useRef(0);
+            const [esxiBulkRuns, setEsxiBulkRuns] = useState({ scope: null, runs: [], read: undefined });
+            const esxiBulkScope = useRef(null);
+            // where All migrations leads on the page of a host: {tab, vm, mid}, taken once that host is read
+            const esxiPickNext = useRef(null);
             const [showVmwareRename, setShowVmwareRename] = useState(false);
             const [vmwareSearch, setVmwareSearch] = useState('');
             const [vmwareFilter, setVmwareFilter] = useState('all'); // all, running, stopped
@@ -15758,6 +15794,8 @@
             const [sidebarMultiSdn, setSidebarMultiSdn] = useState(false); // #612 — Multi-Cluster EVPN view
             const [sidebarAutoInstall, setSidebarAutoInstall] = useState(false);
             const [sidebarGuests, setSidebarGuests] = useState(false);  // All Guests, every guest in one table
+            // LW Dec 2026 - All migrations of Corporate Redesigned: the ESXi migrations of every host in one list
+            const [sidebarEsxiRuns, setSidebarEsxiRuns] = useState(false);
             const [autoInstallIntent, setAutoInstallIntent] = useState(null); // {wizard, target_cluster_id} handed to the panel once
             const [xhmMigrations, setXhmMigrations] = useState([]);
             const [xhmSelectedMigration, setXhmSelectedMigration] = useState(null);
@@ -15825,23 +15863,25 @@
             };
 
             // NS: auto-clear topology/xhm sidebar when navigating to something else
-            useEffect(() => { if (selectedCluster || selectedPBS || selectedVMware || selectedGroup) { setSidebarTopology(false); setSidebarXHM(false); setSidebarWorldmap(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); } }, [selectedCluster, selectedPBS, selectedVMware, selectedGroup]);
+            useEffect(() => { if (selectedCluster || selectedPBS || selectedVMware || selectedGroup) { setSidebarTopology(false); setSidebarXHM(false); setSidebarWorldmap(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); setSidebarEsxiRuns(false); } }, [selectedCluster, selectedPBS, selectedVMware, selectedGroup]);
 
             // All Clusters used to check only XHM, so it stayed lit next to World Map / EVPN
-            const onGlobalView = sidebarTopology || sidebarWorldmap || sidebarXHM || sidebarMultiSdn || sidebarAutoInstall || sidebarGuests;
+            const onGlobalView = sidebarTopology || sidebarWorldmap || sidebarXHM || sidebarMultiSdn || sidebarAutoInstall || sidebarGuests || sidebarEsxiRuns;
             // one way in for every auto-install shortcut, intent opens the wizard on arrival
             const openAutoInstall = (intent = null) => {
-                setSidebarAutoInstall(true); setSidebarTopology(false); setSidebarWorldmap(false); setSidebarXHM(false); setSidebarMultiSdn(false); setSidebarGuests(false);
+                setSidebarAutoInstall(true); setSidebarTopology(false); setSidebarWorldmap(false); setSidebarXHM(false); setSidebarMultiSdn(false); setSidebarGuests(false); setSidebarEsxiRuns(false);
                 setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null);
                 setAutoInstallIntent(intent);
             };
             // the other global views, one place for the Modern rows and the corporate Tools section
-            const openTopology = () => { setSidebarTopology(true); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); setSidebarWorldmap(false); setSidebarXHM(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); };
-            const openWorldmap = () => { setSidebarWorldmap(true); setSidebarTopology(false); setSidebarXHM(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
-            const openXhm = () => { setSidebarXHM(true); setSidebarTopology(false); setSidebarWorldmap(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
-            const openMultiSdn = () => { setSidebarMultiSdn(true); setSidebarXHM(false); setSidebarTopology(false); setSidebarWorldmap(false); setSidebarAutoInstall(false); setSidebarGuests(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
+            const openTopology = () => { setSidebarTopology(true); setSidebarEsxiRuns(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); setSidebarWorldmap(false); setSidebarXHM(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); };
+            const openWorldmap = () => { setSidebarWorldmap(true); setSidebarTopology(false); setSidebarXHM(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); setSidebarEsxiRuns(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
+            const openXhm = () => { setSidebarXHM(true); setSidebarTopology(false); setSidebarWorldmap(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); setSidebarEsxiRuns(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
+            const openMultiSdn = () => { setSidebarMultiSdn(true); setSidebarXHM(false); setSidebarTopology(false); setSidebarWorldmap(false); setSidebarAutoInstall(false); setSidebarGuests(false); setSidebarEsxiRuns(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
             // LW Oct 2026 - All Guests, the guest table of every cluster
-            const openGuests = () => { setSidebarGuests(true); setSidebarTopology(false); setSidebarWorldmap(false); setSidebarXHM(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
+            const openGuests = () => { setSidebarGuests(true); setSidebarTopology(false); setSidebarWorldmap(false); setSidebarXHM(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarEsxiRuns(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
+            // LW Dec 2026 - All migrations, the ESXi migrations of every host (Corporate Redesigned)
+            const openEsxiRuns = () => { setSidebarEsxiRuns(true); setSidebarGuests(false); setSidebarTopology(false); setSidebarWorldmap(false); setSidebarXHM(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
             // XHM needs a cluster on each side
             const hasXhmPair = clusters.some(c => c.type === 'xcpng' || c.cluster_type === 'xcpng') && clusters.some(c => c.type !== 'xcpng' && c.cluster_type !== 'xcpng');
 
@@ -16015,7 +16055,7 @@
                 selectedGroup, selectedCluster, selectedPBS, selectedVMware,
                 selectedSidebarVm, selectedSidebarNode, selectedSidebarDatastore, selectedSidebarQdevice, activeTab,
                 // the global views set no selection, so they never closed the drawer
-                sidebarTopology, sidebarWorldmap, sidebarXHM, sidebarMultiSdn, sidebarAutoInstall, sidebarGuests,
+                sidebarTopology, sidebarWorldmap, sidebarXHM, sidebarMultiSdn, sidebarAutoInstall, sidebarGuests, sidebarEsxiRuns,
             ]);
             // JB Nov 2026 - a dialog opened from the drawer opens under it, z-index 50 against 1200, so nothing in it
             // can be reached. Same reasoning as above: watch for the dialog, not the dozens of buttons that open one.
@@ -19610,6 +19650,11 @@
                                     // holds; one of the host shown comes with the next read of its list
                                     setVmwareMigrations(prev => prev.some(x => x.id === m.id)
                                         ? prev.map(x => (x.id === m.id ? { ...x, ...m } : x)) : prev);
+                                    // the same for All migrations and the live runs of every host (Corporate Redesigned)
+                                    const merge = (prev) => (Array.isArray(prev) && prev.some(x => x.id === m.id)
+                                        ? prev.map(x => (x.id === m.id ? { ...x, ...m } : x)) : prev);
+                                    setEsxiAllRuns(merge);
+                                    setEsxiLive(merge);
                                     // Update selected migration detail if viewing it
                                     if (vmwareSelectedMigrationRef.current === m.id) {
                                         setVmwareMigrationDetail(prev => prev ? { ...prev, ...m } : m);
@@ -20609,6 +20654,11 @@
                     // and the migrations listed are those of this server
                     setVmwareMigrations([]); setVmwareMigrationsMore(false); setVmwareSelectedMigration(null); setVmwareMigrationsRead(undefined);
                     vmwareHistoryLimit.current = 50;
+                    // LW Dec 2026 - a run All migrations opened this host for is the one shown; the next host opens without one
+                    const pick = esxiPickNext.current;
+                    esxiPickNext.current = null;
+                    setVmwareMigrationDetailErr(null);
+                    if (pick && pick.id === selectedVMware.id && pick.mid) setVmwareSelectedMigration(pick.mid);
                     fetchVMwareVms(selectedVMware.id);
                     fetchVMwareHosts(selectedVMware.id);
                     fetchVMwareDatastores(selectedVMware.id);
@@ -20992,6 +21042,11 @@
                         addToast('Migration Started', `Migration ID: ${data.migration_id}`, 'success');
                         setShowVmwareMigrate(false);
                         fetchVmwareMigrations();
+                        // LW Dec 2026 - Corporate Redesigned shows where it runs: its panel on the Migrations tab
+                        if (isCorpRedesigned && data.migration_id) {
+                            setVmwareSelectedVm(null); setVmwareActiveTab('tasks'); setVmwareSelectedMigration(data.migration_id);
+                            fetchEsxiLive();
+                        }
                     } else {
                         const err = await resp?.json().catch(() => ({}));
                         addToast('Migration Error', err.error || 'Failed to start migration', 'error');
@@ -21067,8 +21122,15 @@
                     if (resp?.ok) {
                         const data = await resp.json();
                         setVmwareEvents(Array.isArray(data) ? data : []);
+                        setVmwareEventsRead({ ok: true });
+                    } else {
+                        // LW Dec 2026 - the events of the redesign say a read that failed instead of none
+                        const body = resp ? await resp.json().catch(() => ({})) : {};
+                        setVmwareEventsRead({ error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) });
                     }
-                } catch(e) {} finally { setVmwareEventsLoading(false); }
+                } catch(e) {
+                    setVmwareEventsRead({ error: e.message || t('connectionFailed') });
+                } finally { setVmwareEventsLoading(false); }
             };
             
             const fetchMigrationDetail = async (mid) => {
@@ -21077,16 +21139,122 @@
                     if (resp?.ok) {
                         const data = await resp.json();
                         setVmwareMigrationDetail(data);
+                        setVmwareMigrationDetailErr(null);
+                    } else if (vmwareSelectedMigrationRef.current === mid) {
+                        // LW Dec 2026 - the panel of the redesign says why instead of reading for ever
+                        const body = resp ? await resp.json().catch(() => ({})) : {};
+                        setVmwareMigrationDetailErr({ id: mid, error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) });
                     }
-                } catch(e) {}
+                } catch(e) {
+                    if (vmwareSelectedMigrationRef.current === mid) setVmwareMigrationDetailErr({ id: mid, error: e.message || t('connectionFailed') });
+                }
+            };
+
+            // LW Dec 2026 - Corporate Redesigned: one page of the migration list (query: its limit, the host)
+            // as {list, more} or {error} with the server's words
+            const readEsxiRuns = async (query) => {
+                try {
+                    const resp = await authFetch(`${API_URL}/vmware/migrations?${query}`);
+                    if (!resp?.ok) {
+                        const body = resp ? await resp.json().catch(() => ({})) : {};
+                        return { error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) };
+                    }
+                    const data = await resp.json();
+                    return { list: Array.isArray(data) ? data : [], more: resp.headers.get('X-History-More') === '1' };
+                } catch (e) {
+                    return { error: e.message || t('connectionFailed') };
+                }
+            };
+            // All migrations: the runs of every host; an answer for a page size no longer asked for says nothing
+            const fetchEsxiAllRuns = async () => {
+                const limit = esxiAllLimit.current;
+                const r = await readEsxiRuns(`limit=${limit}`);
+                if (limit !== esxiAllLimit.current) return;
+                if (r.error) { setEsxiAllRead({ error: r.error }); return; }
+                setEsxiAllRuns(r.list);
+                setEsxiAllMore(r.more);
+                setEsxiAllRead({ ok: true });
+            };
+            const showOlderEsxiAllRuns = () => {
+                esxiAllLimit.current = Math.min(esxiAllLimit.current + 50, 500);
+                fetchEsxiAllRuns();
+            };
+            // the runs this instance holds (limit 0: none of the stored ones), for the count beside All migrations;
+            // a read that failed keeps the count it had
+            const fetchEsxiLive = async () => {
+                esxiLiveAt.current = Date.now();
+                const r = await readEsxiRuns('limit=0');
+                if (!r.error) setEsxiLive(r.list);
+            };
+            // the bulk runs of the list shown, with their guests, for its group rows
+            const fetchEsxiBulkRuns = async () => {
+                const scope = esxiBulkScope.current;
+                if (!scope) return;
+                let read, runs = null;
+                try {
+                    const resp = await authFetch(`${API_URL}/vmware/bulk-migrate?items=1${scope === 'all' ? '' : `&vmware_id=${encodeURIComponent(scope)}`}`);
+                    const body = resp ? await resp.json().catch(() => null) : null;
+                    if (resp?.ok && body && Array.isArray(body.runs)) { runs = body.runs; read = { ok: true }; }
+                    else read = { error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) };
+                } catch (e) {
+                    read = { error: e.message || t('connectionFailed') };
+                }
+                if (esxiBulkScope.current !== scope) return;
+                setEsxiBulkRuns(prev => ({ scope, read, runs: runs || (prev.scope === scope ? prev.runs : []) }));
+            };
+            // the switchover of a run that holds for it, or its cancel ('cancel'), from a dialog of the redesign:
+            // {ok} or {error} with the server's words. The lists that show the run are read again
+            const esxiCutover = async (mid, what) => {
+                let out;
+                try {
+                    const resp = await authFetch(`${API_URL}/vmware/migrations/${encodeURIComponent(mid)}/${what === 'cancel' ? 'cancel' : 'confirm'}-cutover`, { method: 'POST' });
+                    const body = resp ? await resp.json().catch(() => ({})) : {};
+                    out = resp?.ok ? { ok: true } : { error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) };
+                } catch (e) {
+                    out = { error: e.message || t('connectionFailed') };
+                }
+                if (out.ok) {
+                    if (what === 'cancel') addToast(t('cutoverCancelled'), t('sourceLeftRunning'), 'info');
+                    else addToast(t('cutoverConfirmed'), t('cutoverProceeding'), 'success');
+                }
+                fetchVmwareMigrations();
+                fetchEsxiLive();
+                if (sidebarEsxiRuns) fetchEsxiAllRuns();
+                if (vmwareSelectedMigrationRef.current === mid) fetchMigrationDetail(mid);
+                return out;
+            };
+            // the rest of a bulk run: no further guest starts, the ones that run go on
+            const esxiCancelBulk = async (id) => {
+                let out;
+                try {
+                    const resp = await authFetch(`${API_URL}/vmware/bulk-migrate/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+                    const body = resp ? await resp.json().catch(() => ({})) : {};
+                    out = resp?.ok ? { ok: true } : { error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) };
+                } catch (e) {
+                    out = { error: e.message || t('connectionFailed') };
+                }
+                if (out.ok) addToast(t('esxiBulkCancelled'), t('esxiBulkCancelHint'), 'info');
+                fetchEsxiBulkRuns();
+                return out;
+            };
+            // from All migrations to the page of a host: its Guests tab with a guest open, or its Migrations tab
+            // with a run open. Opening a host resets its run, so that one is taken once the host is on screen
+            const openEsxiHostAt = (vmwareId, pick) => {
+                const srv = vmwareServers.find(v => v.id === vmwareId);
+                if (!srv) return;
+                esxiPickNext.current = { id: vmwareId, mid: pick.mid || null };
+                setSelectedVMware(srv); setSelectedCluster(null); setSelectedPBS(null);
+                setVmwareActiveTab(pick.tab || 'vms'); setVmwareSelectedVm(pick.vm || null);
             };
             
             // LW Dec 2026 - the guest list of Corporate Redesigned shows the last migration of each guest and
             // the tabs how many run: there the list is read on every tab, by whoever may read it
             const esxiRunsEverywhere = isCorpRedesigned && holds('vmware.vm.migrate');
+            // the ESXi events are entries of the audit log: read by who may read it
+            const esxiSeesEvents = holds('admin.audit');
             React.useEffect(() => {
                 if (selectedVMware && (vmwareActiveTab === 'tasks' || esxiRunsEverywhere)) {
-                    if (vmwareActiveTab === 'tasks') fetchVmwareEvents();
+                    if (vmwareActiveTab === 'tasks' && esxiSeesEvents) fetchVmwareEvents();
                     fetchVmwareMigrations();
                     // SSE handles real-time updates; polling is just a fallback.
                     // NS #594: used to drop to 5s when SSE was down — i.e. it polled FASTER
@@ -21107,6 +21275,34 @@
                     return () => clearInterval(intv);
                 }
             }, [vmwareSelectedMigration, wsConnected]);
+
+            // LW Dec 2026 - Corporate Redesigned: All migrations reads the runs of every host while it is open, the
+            // count beside its sidebar entry the live runs of every host, and a migration list the bulk runs with
+            // their guests (every 10 s while one runs). SSE moves the runs in between; the polls are the fallback
+            React.useEffect(() => {
+                if (!(isCorpRedesigned && sidebarEsxiRuns)) return undefined;
+                fetchEsxiAllRuns();
+                const intv = setInterval(fetchEsxiAllRuns, 30000);
+                return () => clearInterval(intv);
+            }, [isCorpRedesigned, sidebarEsxiRuns, wsConnected]);
+            const esxiLiveWanted = esxiRunsEverywhere && vmwareServers.length > 0;
+            React.useEffect(() => {
+                if (!esxiLiveWanted) { setEsxiLive(null); return undefined; }
+                fetchEsxiLive();
+                const intv = setInterval(fetchEsxiLive, 30000);
+                return () => clearInterval(intv);
+            }, [esxiLiveWanted, wsConnected]);
+            const esxiBulkWanted = !esxiRunsEverywhere ? null
+                : sidebarEsxiRuns ? 'all' : (selectedVMware && vmwareActiveTab === 'tasks' ? selectedVMware.id : null);
+            const esxiBulkBusy = esxiBulkRuns.scope === esxiBulkWanted && esxiBulkRuns.runs.some(r => r && r.state === 'running');
+            React.useEffect(() => {
+                esxiBulkScope.current = esxiBulkWanted;
+                if (!esxiBulkWanted) return undefined;
+                setEsxiBulkRuns(prev => (prev.scope === esxiBulkWanted ? prev : { scope: esxiBulkWanted, runs: [], read: undefined }));
+                fetchEsxiBulkRuns();
+                const intv = setInterval(fetchEsxiBulkRuns, esxiBulkBusy ? 10000 : 30000);
+                return () => clearInterval(intv);
+            }, [esxiBulkWanted, esxiBulkBusy, wsConnected]);
             
             // XHM migration handlers
             const fetchXhmMigrations = async () => {
@@ -23722,7 +23918,7 @@
             const crGoAll = () => {
                 crLeaveServers(); setSelectedCluster(null);
                 setSidebarTopology(false); setSidebarWorldmap(false); setSidebarXHM(false);
-                setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false);
+                setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); setSidebarEsxiRuns(false);
             };
             const crClearPick = () => {
                 setSelectedSidebarVm(null); setSelectedSidebarNode(null);
@@ -23735,7 +23931,7 @@
                 if (!cl) return null;
                 crLeaveServers();
                 setSidebarTopology(false); setSidebarWorldmap(false); setSidebarXHM(false);
-                setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false);
+                setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); setSidebarEsxiRuns(false);
                 setSelectedCluster(cl);
                 setExpandedSidebarClusters(prev => ({...prev, [cl.id]: true}));
                 return cl;
@@ -23791,12 +23987,28 @@
             // LW Dec 2026 - the ESXi page of Corporate Redesigned (cr_esxi.js): the state of the ESXi view and its
             // handlers as they are, so Modern and the page never hold two copies. What it may do is what the
             // routes ask for (the server checks each guest again); a read-only standby may do none of it
+            // LW Dec 2026 - what the migration lists of the redesign share (cr_esxi_runs.js), the Migrations tab of a
+            // host and All migrations: the bulk runs with their guests, the switchover, the log, and where a run leads
+            const crEsxiRunKit = isCorpRedesigned ? {
+                servers: vmwareServers, mayMigrate: can('vmware.vm.migrate'), seesRuns: esxiRunsEverywhere, consolesElsewhere: haConsolesElsewhere,
+                bulkRuns: esxiBulkRuns.runs, bulkRead: esxiBulkRuns.read, readBulk: fetchEsxiBulkRuns,
+                cutover: esxiCutover, cancelBulk: esxiCancelBulk, logReader: authFetch,
+                clusterName: (cid) => { const c = allClusters.find(x => x.id === cid); return c ? clusterLabel(c) : (cid || ''); },
+                // the VM a run left on Proxmox VE, opened as the task center opens a guest
+                vmOpenable: (m) => !!m && m.status === 'completed' && m.proxmox_vmid != null && allClusters.some(c => c.id === m.target_cluster),
+                openVm: (m) => {
+                    const known = crTaskNav ? crTaskNav.guestsOf(m.target_cluster) : null;
+                    const g = Array.isArray(known) ? known.find(x => x && String(x.vmid) === String(m.proxmox_vmid) && x.type !== 'lxc') : null;
+                    if (crTaskNav) crTaskNav.openGuest(m.target_cluster, g || { vmid: m.proxmox_vmid, name: m.vm_name, node: m.target_node, type: 'qemu', id: `qemu/${m.proxmox_vmid}` });
+                },
+            } : undefined;
             const crEsxi = isCorpRedesigned && selectedVMware ? {
+                ...crEsxiRunKit,
                 server: selectedVMware, vms: vmwareVms, vmsLoading: vmwareLoading, connectionOk: vmwareConnectionOk, error: vmwareError,
                 hosts: vmwareHosts, datastores: vmwareDatastores, networks: vmwareNetworks, clusters: vmwareClusters, reads: vmwareReads,
                 runs: vmwareMigrations, runsRead: vmwareMigrationsRead, runsMore: vmwareMigrationsMore,
                 may: { migrate: can('vmware.vm.migrate'), manage: can('vmware.vm.manage'), power: can('vmware.vm.power'), snapshot: can('vmware.vm.snapshot'), config: can('vmware.config') },
-                sees: { runs: holds('vmware.vm.migrate'), snapshots: holds('vmware.vm.snapshot') },
+                sees: { runs: holds('vmware.vm.migrate'), snapshots: holds('vmware.vm.snapshot'), events: esxiSeesEvents },
                 consolesElsewhere: haConsolesElsewhere,
                 tab: vmwareActiveTab,
                 setTab: (tab) => { setVmwareActiveTab(tab); setVmwareSelectedVm(null); setVmwareSelectedDs(null); },
@@ -23809,7 +24021,12 @@
                     fetchVMwareVms(id); fetchVMwareHosts(id); fetchVMwareDatastores(id); fetchVMwareNetworks(id); fetchVMwareClusters(id);
                     if (esxiRunsEverywhere) fetchVmwareMigrations();
                 },
-                readRuns: fetchVmwareMigrations,
+                readRuns: fetchVmwareMigrations, older: showOlderVmwareMigrations,
+                events: vmwareEvents, eventsRead: vmwareEventsRead, readEvents: fetchVmwareEvents,
+                // the run open in the panel of the Migrations tab, and what its own read said
+                run: vmwareSelectedMigration, pickRun: setVmwareSelectedMigration, closeRun: () => setVmwareSelectedMigration(null),
+                runDetail: vmwareMigrationDetail && vmwareMigrationDetail.id === vmwareSelectedMigration ? vmwareMigrationDetail : null,
+                runErr: vmwareMigrationDetailErr && vmwareMigrationDetailErr.id === vmwareSelectedMigration ? vmwareMigrationDetailErr.error : null,
                 edit: () => openVmwareEdit(selectedVMware), remove: () => handleDeleteVMware(selectedVMware.id, true),
                 // the wizard of today until the page has its own; it migrates the guest shown, so that one opens too
                 migrate: (id) => { setVmwareSelectedVm(id); fetchMigrationPlan(id); },
@@ -23819,7 +24036,14 @@
                 cfgEdit: vmwareConfigEdit, setCfgEdit: setVmwareConfigEdit, cfgSaving: vmwareConfigSaving, cfgNow: vmwareConfigNow,
                 saveCfg: handleVmwareConfigSave, setNet: handleVmwareNetworkChange, setBoot: handleVmwareBootOrderSave,
                 rename: handleVmwareRename, clone: handleVmwareClone, del: handleVmwareDeleteVm, console: openVmwareConsole,
-                clusterName: (cid) => { const c = allClusters.find(x => x.id === cid); return c ? clusterLabel(c) : (cid || ''); },
+            } : undefined;
+            // All migrations: the runs of every host; a guest or a run opens on the page of its host
+            const crEsxiAll = isCorpRedesigned && sidebarEsxiRuns ? {
+                ...crEsxiRunKit,
+                runs: esxiAllRuns, runsRead: esxiAllRead, runsMore: esxiAllMore, older: showOlderEsxiAllRuns,
+                reload: () => { fetchEsxiAllRuns(); fetchEsxiBulkRuns(); },
+                openGuest: (vid, vm) => openEsxiHostAt(vid, { tab: 'vms', vm }),
+                openOnHost: (vid, mid) => openEsxiHostAt(vid, { tab: 'tasks', mid }),
             } : undefined;
             // LW Nov 2026 (#1220) - where the blueprints of Modern lead (blueprints.js): Automation > Blueprints &
             // Templates of a cluster, and the guest list of its cluster for a guest a deploy made
@@ -23839,6 +24063,7 @@
             const crGlobalView = sidebarTopology ? (t('topologyView') || 'Topology')
                 : sidebarWorldmap ? (t('worldMap') || 'World Map')
                 : sidebarGuests ? t('allGuestsTitle')
+                : sidebarEsxiRuns ? t('crEsxiAllRuns')
                 : sidebarXHM ? (t('xhmTitle') || 'Hypervisor Migration')
                 : sidebarMultiSdn ? (t('mcevpnTitle') || 'Multi-Cluster EVPN')
                 : sidebarAutoInstall ? t('autoInstall') : '';
@@ -24315,7 +24540,7 @@
                                         <div className={isCorporate ? 'space-y-0' : 'space-y-3'}>
                                             {/* MK: overview button, LW: compact for corporate */}
                                             <button
-                                                onClick={() => { setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); setSidebarTopology(false); setSidebarXHM(false); setSidebarWorldmap(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); }}
+                                                onClick={() => { setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); setSidebarTopology(false); setSidebarXHM(false); setSidebarWorldmap(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarGuests(false); setSidebarEsxiRuns(false); }}
                                                 className={`w-full flex items-center ${
                                                     isCorporate
                                                         ? 'gap-1.5 pl-1 pr-2 py-0.5 text-[13px] leading-5'
@@ -24732,6 +24957,10 @@
                                             )}
                                         </div>
                                         <div className="space-y-1.5">
+                                            {/* LW Dec 2026 - Corporate Redesigned: All migrations first, with how many run or wait */}
+                                            {esxiRunsEverywhere && (
+                                                <CrEsxiAllRunsEntry active={sidebarEsxiRuns} live={esxiLive} onOpen={openEsxiRuns} />
+                                            )}
                                             {vmwareServers.map(vmw => {
                                                 const vmwSelected = selectedVMware?.id === vmw.id && !selectedCluster && !selectedPBS;
                                                 return (
@@ -32722,8 +32951,8 @@
                                             </div>
                                         )}
                                         
-                                        {/* Tasks & Events Tab */}
-                                        {vmwareActiveTab === 'tasks' && (
+                                        {/* Tasks & Events Tab (Corporate Redesigned draws its Migrations tab in cr_esxi_runs.js) */}
+                                        {vmwareActiveTab === 'tasks' && !isCorpRedesigned && (
                                             <div className="space-y-4">
                                                 <EsxiBulkRuns serverId={selectedVMware.id} authFetch={authFetch} t={t} onOpen={id => setEsxiBulk({runId: id})} />
                                                 {/* Active Migrations */}
@@ -32893,6 +33122,9 @@
                                             </div>
                                         )}
                                     </div>
+                                ) : crEsxiAll ? (
+                                    // LW Dec 2026 - All migrations of Corporate Redesigned (cr_esxi_runs.js)
+                                    <div className="cr-esxi"><CrBoundary id="esxi-runs"><CrEsxiAllRuns esxi={crEsxiAll} /></CrBoundary></div>
                                 ) : selectedGroup ? (
                                     // LW: Feb 2026 - folder overlay for group
                                     <GroupOverview

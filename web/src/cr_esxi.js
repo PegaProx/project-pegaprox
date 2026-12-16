@@ -5,9 +5,9 @@
         // guests over, it does not run the ESXi host: power and snapshots prepare a migration and stay in
         // sight, what else changes a guest on the host sits folded away in its panel.
         // The dashboard keeps every read, poll and write of the ESXi view, for Modern and for this page,
-        // and hands them in as one object (esxi); nothing here keeps a copy of them. Until the page has
-        // its own, the wizard, the bulk dialog and the views of the Migrations and Source tabs are the
-        // ones Modern shows, drawn by the dashboard under this page.
+        // and hands them in as one object (esxi); nothing here keeps a copy of them. The Migrations tab is
+        // cr_esxi_runs.js. Until the page has its own, the wizard, the bulk dialog and the views of the
+        // Source tab are the ones Modern shows, drawn by the dashboard under this page.
         // ═══════════════════════════════════════════════════════════
 
         const crEsxiId = (vm) => (vm ? (vm.vm || vm.vm_id || vm.id || null) : null);
@@ -15,7 +15,14 @@
         const CR_ESXI_SOURCE = ['hosts', 'datastores', 'networks', 'clusters'];
         // the power of a guest in the words of the state badge the guest lists of the redesign have
         const crEsxiPower = (vm) => (!vm ? '' : vm.power_state === 'POWERED_ON' ? 'running' : vm.power_state === 'SUSPENDED' ? 'paused' : 'stopped');
-        const crEsxiHolds = (m) => m.status === 'running' && (m.awaiting_confirmation === true || m.phase === 'awaiting_confirmation');
+        // a run held for its switchover, by its phase: a push of a later phase carries no awaiting_confirmation
+        // flag, so a flag merged in from the push before would still say it holds
+        const crEsxiHolds = (m) => !!m && m.status === 'running' && m.phase === 'awaiting_confirmation';
+        // the phases in the words of the redesign; the hold is the switchover the run waits for
+        const CR_ESXI_PHASE = { planning: 'crEsxiPhPlanning', pre_sync: 'crEsxiPhPreSync', delta_sync: 'crEsxiPhDeltaSync',
+                                awaiting_confirmation: 'crEsxiRunAwaiting', cutover: 'crEsxiPhCutover', verify: 'crEsxiPhVerify',
+                                cleanup: 'crEsxiPhCleanup', completed: 'crTaskCompleted', failed: 'failed', cancelled: 'phaseCancelled' };
+        const crEsxiPhase = (t, ph) => (CR_ESXI_PHASE[ph] ? t(CR_ESXI_PHASE[ph]) : (ph || ''));
         // what a power action asks before it goes: the title, the text, the word of the button
         const CR_ESXI_ASK = {
             stop: ['crEsxiAskOffTitle', 'crEsxiAskOffText', 'crEsxiPowerOff'],
@@ -62,27 +69,28 @@
         }
 
         // a run as a badge: the hold for the switchover and a run that left something undone have words of their own
-        function crEsxiRunTone(t, m) {
+        // (plain: the warnings have a badge of their own beside it)
+        function crEsxiRunTone(t, m, plain) {
             if (crEsxiHolds(m)) return ['warning', t('crEsxiRunAwaiting')];
             if (m.status === 'running') return ['info', v2pStatusLabel(t, 'running')];
-            if (m.status === 'completed') return (m.warnings || []).length ? ['warning', t('crEsxiRunDoneWarn')] : ['success', v2pStatusLabel(t, 'completed')];
+            if (m.status === 'completed') return (m.warnings || []).length && !plain ? ['warning', t('crEsxiRunDoneWarn')] : ['success', v2pStatusLabel(t, 'completed')];
             if (m.status === 'failed') return ['error', v2pStatusLabel(t, 'failed')];
             if (m.status === 'interrupted') return ['warning', v2pStatusLabel(t, 'interrupted')];
             return ['neutral', v2pStatusLabel(t, m.status) || '-'];
         }
-        function CrEsxiRunBadge({ m }) {
+        function CrEsxiRunBadge({ m, plain }) {
             const { t } = useTranslation();
-            const [tone, label] = crEsxiRunTone(t, m);
+            const [tone, label] = crEsxiRunTone(t, m, plain);
             return <span className="cr-esxi-badge" data-v2p-status={m.status}><CrBadge tone={tone}>{label}</CrBadge></span>;
         }
         // what a run did, short: how far one that runs got, where one that ended landed or where it stopped
         function crEsxiRunWhat(t, m, clusterName) {
             const pct = Number(m.progress);
             if (crEsxiHolds(m)) return Number.isFinite(pct) ? crPct(pct) : '';
-            if (m.status === 'running') return [v2pPhaseLabel(t, m.phase), Number.isFinite(pct) ? crPct(pct) : ''].filter(Boolean).join(', ');
+            if (m.status === 'running') return [crEsxiPhase(t, m.phase), Number.isFinite(pct) ? crPct(pct) : ''].filter(Boolean).join(', ');
             if (m.status === 'completed') return crFill(t('crEsxiRunLanded'), { vmid: m.proxmox_vmid != null ? m.proxmox_vmid : '-', cluster: clusterName(m.target_cluster) || '-' });
             if (m.status === 'failed') return m.error || '';
-            if (m.status === 'interrupted') return crFill(t('crEsxiRunStopped'), { phase: v2pPhaseLabel(t, m.phase) || '-' });
+            if (m.status === 'interrupted') return crFill(t('crEsxiRunStopped'), { phase: crEsxiPhase(t, m.phase) || '-' });
             return '';
         }
 
@@ -186,7 +194,7 @@
             const [removing, setRemoving] = useState(null);
             const [readAt, setReadAt] = useState(null);
             useEffect(() => { if (vmsRead && vmsRead.ok) setReadAt(Date.now()); }, [x.vms, vmsRead]);
-            const tab = CR_ESXI_SOURCE.includes(x.tab) ? 'source' : x.tab === 'tasks' ? 'tasks' : 'vms';
+            const tab = CR_ESXI_SOURCE.includes(x.tab) ? 'source' : x.tab === 'tasks' && x.sees.runs ? 'tasks' : 'vms';
             const [sub, setSub] = useState(CR_ESXI_SOURCE.includes(x.tab) ? x.tab : 'hosts');
             useEffect(() => { if (CR_ESXI_SOURCE.includes(x.tab)) setSub(x.tab); }, [x.tab]);
             const onPower = (a) => (a.action === 'start' ? x.power(a.id, 'start') : setAsk(a));
@@ -204,7 +212,7 @@
             const tabs = [
                 { id: 'vms', hook: { 'data-esxi-tab': 'guests' },
                   label: <>{t('crEsxiTabGuests')}{guests != null && <span className="cr-esxi-tabn">{guests}</span>}</> },
-                { id: 'tasks', hook: { 'data-esxi-tab': 'migrations' },
+                x.sees.runs && { id: 'tasks', hook: { 'data-esxi-tab': 'migrations' },
                   label: <>{t('crEsxiTabMigrations')}{live.length > 0 && (
                       <span className={`cr-esxi-tabn ${holding ? 'cr-esxi-tabn-hold' : 'cr-esxi-tabn-live'}`} data-esxi-tab-live={live.length}>
                           {holding ? crFill(t('crEsxiTabWaiting'), { n: holding }) : crFill(t('crEsxiTabRunning'), { n: live.length })}
@@ -212,8 +220,10 @@
                   )}</> },
                 { id: 'source', hook: { 'data-esxi-tab': 'source' }, label: t('crEsxiTabSource') },
             ];
+            // a panel on the right takes its width off the page, so the list stays in sight beside it
+            const paneled = (tab === 'vms' && x.guest != null) || (tab === 'tasks' && x.run != null);
             return (
-                <div className="cr-esxi-page" data-cr-esxi={srv.id}>
+                <div className={`cr-esxi-page${paneled ? ' cr-esxi-with-panel' : ''}`} data-cr-esxi={srv.id}>
                     <CrObjectHeader kind="esxi" icon={<Icons.Cloud />} name={host}
                         status={<span data-esxi-state={tone}><CrBadge tone={tone}>{word}</CrBadge></span>}
                         meta={[
@@ -257,6 +267,7 @@
                     )}
                     <CrTabs id="esxi" label={host} tabs={tabs} active={tab} onChange={(id) => x.setTab(id === 'source' ? sub : id)} />
                     {tab === 'vms' && <CrEsxiGuests esxi={x} onPower={onPower} />}
+                    {tab === 'tasks' && x.sees.runs && <CrEsxiMigrations key={srv.id} esxi={x} />}
                     {tab === 'source' && <CrEsxiSourceNav esxi={x} active={x.tab} />}
                     {tab === 'vms' && x.guest != null && <CrEsxiGuestPanel esxi={x} onPower={onPower} />}
                     {ask && (
@@ -512,7 +523,7 @@
                     const what = [crEsxiWhen(m.started_at),
                         m.status === 'completed' && m.proxmox_vmid != null ? crFill(t('crEsxiVmid'), { vmid: m.proxmox_vmid }) : '',
                         m.total_downtime_seconds != null ? `${t('downtime')} ${v2pDuration(t, m.total_downtime_seconds)}` : '',
-                        m.status === 'running' && !crEsxiHolds(m) ? v2pPhaseLabel(t, m.phase) : '',
+                        m.status === 'running' && !crEsxiHolds(m) ? crEsxiPhase(t, m.phase) : '',
                         m.status === 'running' && Number.isFinite(Number(m.progress)) ? crPct(Number(m.progress)) : ''].filter(Boolean).join(', ');
                     return (
                         <div key={m.id} className="cr-esxi-run" data-esxi-run={m.id}>
