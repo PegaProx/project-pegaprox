@@ -661,6 +661,12 @@
                 if (planned && wp && w.steps.includes('windows')) {
                     const ts = data.two_stage || {};
                     const gp = data.guest_prep;
+                    // the guest agent privileges of the target's API user (#1445), as Modern's review says them
+                    const ap = data.agent_privileges;
+                    const apMissing = ap && ap.checked ? (ap.missing || []) : [];
+                    const apNames = [...new Set(apMissing.map(m => (m.privs || []).find(p => p !== 'VM.Monitor') || (m.privs || [])[0]).filter(Boolean))];
+                    const apPaths = [...new Set(apMissing.map(m => m.path || '/'))];
+                    const apState = !ap ? null : !ap.checked ? 'unread' : apMissing.length ? 'missing' : 'ok';
                     const iso = wp.iso === 'present' ? t('v2pReviewIsoPresent')
                         : wp.iso === 'missing' ? ((data.node_packages || {}).allow_install ? t('v2pReviewIsoDownload') : t('v2pReviewIsoMissing')) : '';
                     what.push(['windows', t('crEsxiWizStepWindows'), (
@@ -671,6 +677,13 @@
                             <span data-v2p-review-twostage="">{t('v2pReviewTwoStage')}: {ts.on
                                 ? `${t('v2pReviewTwoStageOn').replace('{first}', `${ts.first_bus || 'sata'}0`).replace('{final}', `${ts.final_bus || 'scsi'}0`)}${ts.temp_disk ? `, ${t('v2pReviewTwoStageTemp')}` : ''}`
                                 : <span className="cr-esxi-wiz-warn">{t('v2pReviewWinOff')}{ts.why ? ` (${ts.why})` : ''}</span>}</span>
+                            {apState && (
+                                <span data-v2p-review-agent-privs={apState}>{t('v2pReviewAgentPrivs')}: {apState === 'ok'
+                                    ? t('v2pReviewAgentPrivsOk')
+                                    : <span className="cr-esxi-wiz-warn">{apState === 'unread'
+                                        ? `${t('v2pReviewAgentPrivsUnread')}${ap.error ? ` (${ap.error})` : ''}`
+                                        : t('v2pReviewAgentPrivsMissing').replace('{privs}', apNames.join(', ')).replace('{path}', apPaths.join(', '))}</span>}</span>
+                            )}
                             {gp && gp.on && (
                                 <span data-v2p-review-guestprep="">{t('v2pReviewGuestPrep')}: {gp.os || '-'}{' - '}
                                     <span className={gp.tools_running ? undefined : 'cr-esxi-wiz-warn'}>{gp.tools_running ? t('v2pReviewGuestToolsOn') : t('v2pReviewGuestToolsOff')}</span>

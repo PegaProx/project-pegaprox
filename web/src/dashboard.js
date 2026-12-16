@@ -20632,7 +20632,8 @@
 
             // asked: Corporate Redesigned asked in its own dialog, which shows the answer ({ok} or {error})
             const handleDeleteVMware = async (vmwId, asked = false) => {
-                if (haReadOnly) { haRefusedRef.current?.(); return; }  // the active acts (#625)
+                // the active acts (#625); the dialog of the redesign (asked) shows the words itself
+                if (haReadOnly) { const error = haRefusedRef.current?.(asked); return asked ? { error } : undefined; }
                 if (!asked && !confirm(t('deleteEsxiServerConfirm'))) return;
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/${vmwId}`, { method: 'DELETE' });
@@ -21194,6 +21195,8 @@
             // the switchover of a run that holds for it, or its cancel ('cancel'), from a dialog of the redesign:
             // {ok} or {error} with the server's words. The lists that show the run are read again
             const esxiCutover = async (mid, what) => {
+                // a standby that turned read-only while the dialog was open: its words, not the server's refusal (#625)
+                if (haReadOnly) return { error: haRefusedRef.current?.(true) || t('connectionFailed') };
                 let out;
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/migrations/${encodeURIComponent(mid)}/${what === 'cancel' ? 'cancel' : 'confirm'}-cutover`, { method: 'POST' });
@@ -21223,6 +21226,7 @@
             };
             // the rest of a bulk run: no further guest starts, the ones that run go on
             const esxiCancelBulk = async (id) => {
+                if (haReadOnly) return { error: haRefusedRef.current?.(true) || t('connectionFailed') };  // the active acts (#625)
                 let out;
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/bulk-migrate/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
@@ -24031,7 +24035,9 @@
             // host and All migrations: the bulk runs with their guests, the switchover, the log, and where a run leads
             const crEsxiRunKit = isCorpRedesigned ? {
                 servers: vmwareServers, mayMigrate: can('vmware.vm.migrate'), seesRuns: esxiRunsEverywhere, consolesElsewhere: haConsolesElsewhere,
-                bulkRuns: esxiBulkRuns.runs, bulkRead: esxiBulkRuns.read, readBulk: fetchEsxiBulkRuns,
+                // until the effect has moved the scope, the runs held are another host's (or of All migrations)
+                bulkRuns: esxiBulkRuns.scope === esxiBulkWanted ? esxiBulkRuns.runs : [],
+                bulkRead: esxiBulkRuns.scope === esxiBulkWanted ? esxiBulkRuns.read : undefined, readBulk: fetchEsxiBulkRuns,
                 cutover: esxiCutover, cancelBulk: esxiCancelBulk, logReader: authFetch,
                 clusterName: (cid) => { const c = allClusters.find(x => x.id === cid); return c ? clusterLabel(c) : (cid || ''); },
                 // the VM a run left on Proxmox VE, opened as the task center opens a guest
@@ -24052,7 +24058,10 @@
                 sees: { runs: holds('vmware.vm.migrate'), snapshots: holds('vmware.vm.snapshot'), events: esxiSeesEvents },
                 consolesElsewhere: haConsolesElsewhere,
                 tab: vmwareActiveTab,
-                setTab: (tab) => { setVmwareActiveTab(tab); setVmwareSelectedVm(null); setVmwareSelectedDs(null); },
+                setTab: (tab) => {
+                    setVmwareActiveTab(tab); setVmwareSelectedVm(null); setVmwareSelectedDs(null);
+                    if (tab !== 'tasks') setVmwareSelectedMigration(null);
+                },
                 guest: vmwareSelectedVm, openGuest: setVmwareSelectedVm, closeGuest: () => setVmwareSelectedVm(null),
                 detail: vmwareVmDetail, detailErr: vmwareVmDetailErr, readGuest: (id) => fetchVMwareVmDetail(selectedVMware.id, id),
                 sel: esxiBulkSel, setSel: setEsxiBulkSel, bulk: openEsxiBulk,
@@ -30860,7 +30869,7 @@
                                         {/* LW Dec 2026 - Corporate Redesigned draws the head, the tabs and the guests itself
                                             (cr_esxi.js); the wizard, the bulk dialog and the tabs not redrawn yet follow below */}
                                         {isCorpRedesigned ? (
-                                            <CrBoundary id="esxi"><CrEsxiPage esxi={crEsxi} /></CrBoundary>
+                                            <CrBoundary id="esxi"><CrEsxiPage key={crEsxi.server.id} esxi={crEsxi} /></CrBoundary>
                                         ) : (<>
                                         {/* LW: Feb 2026 - VMware header */}
                                         <div className={`flex items-center justify-between ${isCorporate ? 'px-4 py-3 border-b' : ''}`} style={isCorporate ? {borderColor: 'var(--corp-border-medium)', background: 'var(--corp-header-bg)'} : {}}>

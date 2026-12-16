@@ -336,6 +336,13 @@
             const allOn = shownIds.length > 0 && shownIds.every(id => sel.includes(id));
             const someOn = shownIds.some(id => sel.includes(id));
             const flipAll = (on) => x.setSel(s => (on ? [...s, ...shownIds.filter(id => !s.includes(id))] : s.filter(id => !shownIds.includes(id))));
+            // a filter or a search that hides a ticked guest unticks it: the bar counts and migrates only what is in sight
+            const filterWas = useRef(null);
+            useEffect(() => {
+                const now = `${show}\n${q}`;
+                if (filterWas.current !== null && filterWas.current !== now) x.setSel(s => s.filter(id => shownIds.includes(id)));
+                filterWas.current = now;
+            }, [show, q]);
             const flip = (id, on) => x.setSel(s => (on ? (s.includes(id) ? s : [...s, id]) : s.filter(v => v !== id)));
             const os = (vm) => vm.guest_OS || vm.guest_os || '';
             const cols = [
