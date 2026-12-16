@@ -361,9 +361,10 @@ def test_runtime_the_selection_goes_to_the_bulk_dialog(esxi):
     page.locator('[data-esxi-bulk-all]').check()
     assert bar.locator('[data-esxi-bulk-count]').inner_text().strip() == '2 guests selected'
     bar.locator('[data-esxi-bulk-open]').click()
-    dlg = page.locator('[data-esxi-bulk]')
-    dlg.wait_for(timeout=5000)
-    assert 'win2025' in dlg.inner_text() and 'churn01' in dlg.inner_text() and 'legacy01' not in dlg.inner_text()
+    # the bulk wizard of the page (cr_esxi_bulk.js) names the guests it migrates
+    page.locator('[data-esxi-bulk="2"]').wait_for(timeout=5000)
+    sub = page.locator('[data-cr-upd-dialog="esxi-bulk"] .cr-sp-sub').inner_text()
+    assert 'win2025' in sub and 'churn01' in sub and 'legacy01' not in sub
     assert not app.errors, app.errors
 
 
