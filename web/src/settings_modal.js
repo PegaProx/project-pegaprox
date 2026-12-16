@@ -3677,6 +3677,10 @@
             const [vmAclGroupDraft, setVmAclGroupDraft] = useState('');
             const [availableVms, setAvailableVms] = useState([]);
             const [selectedClusterForAcl, setSelectedClusterForAcl] = useState('');
+            // LW Dec 2026 - the cluster picked right now. An answer that comes back after a switch
+            // is of the cluster it was asked for: it put that cluster's rows (and a saved row)
+            // into the list of the next one, and Edit and Save took them there (#635)
+            const aclClusterRef = useRef('');
             
             // fetch VMs for ACL management - LW: Dec 2025
             const fetchVmsForAcl = async (clusterId) => {
@@ -3685,7 +3689,7 @@
                     const r = await fetch(`${API_URL}/clusters/${clusterId}/vms`, { credentials: 'include', headers: getAuthHeaders() });
                     if(r.ok) {
                         const data = await r.json();
-                        setAvailableVms(data.vms || []);
+                        if (aclClusterRef.current === clusterId) setAvailableVms(data.vms || []);
                     }
                 } catch(e) { /* silently fail, user will see empty list */ }
             };
@@ -3695,7 +3699,10 @@
                 if(!clusterId) return;
                 try {
                     const r = await fetch(`${API_URL}/clusters/${clusterId}/vm-acls`, { credentials: 'include', headers: getAuthHeaders() });
-                    if(r.ok) setVmAcls(await r.json());
+                    if(r.ok) {
+                        const rows = await r.json();
+                        if (aclClusterRef.current === clusterId) setVmAcls(rows);
+                    }
                 } catch(e) {}
             };
             
@@ -3709,12 +3716,13 @@
 
             // save VM ACL
             const saveVmAcl = async () => {
-                if(!selectedClusterForAcl || !selectedVmForAcl) return;
+                const clusterId = selectedClusterForAcl;
+                if(!clusterId || !selectedVmForAcl) return;
                 // a name typed and not added yet still counts
                 const draft = vmAclGroupDraft.trim();
                 const groups = draft && !vmAclGroups.some(g => g.toLowerCase() === draft.toLowerCase()) ? [...vmAclGroups, draft] : vmAclGroups;
                 try {
-                    const r = await fetch(`${API_URL}/clusters/${selectedClusterForAcl}/vm-acls/${selectedVmForAcl}`, {
+                    const r = await fetch(`${API_URL}/clusters/${clusterId}/vm-acls/${selectedVmForAcl}`, {
                         method: 'PUT',
                         credentials: 'include',
                         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
@@ -3730,43 +3738,49 @@
                         // reload below came back opened the old one, and its save took the new
                         // groups away again (#635)
                         const saved = { vmid: selectedVmForAcl, users: vmAclUsers, groups, permissions: vmAclPerms, inherit_role: vmAclInherit };
-                        setVmAcls(list => list.some(a => a.vmid === saved.vmid) ? list.map(a => a.vmid === saved.vmid ? saved : a) : [...list, saved]);
+                        if (aclClusterRef.current === clusterId) setVmAcls(list => list.some(a => a.vmid === saved.vmid) ? list.map(a => a.vmid === saved.vmid ? saved : a) : [...list, saved]);
                         setShowVmAclModal(false);
                         setVmAclGroupDraft('');
-                        fetchVmAcls(selectedClusterForAcl);
+                        fetchVmAcls(clusterId);
                         addToast(t('vmAclSaved') || 'VM permissions saved', 'success');
                     } else {
                         // LW Dec 2026 - a refused save said nothing (a group needs a global admin)
                         const err = await r.json().catch(() => ({}));
                         addToast(err.error || t('vmAclSaveFailed'), 'error');
-                        // another admin changed the row meanwhile: the list shows it as it is now
-                        if (r.status === 409) fetchVmAcls(selectedClusterForAcl);
+                        // another admin changed the row meanwhile: the list shows it as it is now, and
+                        // the editor closes - a second Save sent its old fields and wrote them back
+                        if (r.status === 409) {
+                            setShowVmAclModal(false);
+                            setVmAclGroupDraft('');
+                            fetchVmAcls(clusterId);
+                        }
                     }
-                } catch(e) { addToast('Error', 'error'); }
+                } catch(e) { addToast(t('vmAclSaveFailed'), 'error'); }
             };
             
             // delete VM ACL
             const deleteVmAcl = async (vmid) => {
-                if(!selectedClusterForAcl) return;
+                const clusterId = selectedClusterForAcl;
+                if(!clusterId) return;
                 if(!confirm(t('confirmDeleteVmAcl') || 'Remove custom permissions for this VM?')) return;
                 try {
-                    const r = await fetch(`${API_URL}/clusters/${selectedClusterForAcl}/vm-acls/${vmid}`, {
+                    const r = await fetch(`${API_URL}/clusters/${clusterId}/vm-acls/${vmid}`, {
                         method: 'DELETE',
                         credentials: 'include',
                         headers: getAuthHeaders()
                     });
                     if(r.ok) {
-                        setVmAcls(list => list.filter(a => a.vmid !== vmid));
-                        fetchVmAcls(selectedClusterForAcl);
+                        if (aclClusterRef.current === clusterId) setVmAcls(list => list.filter(a => a.vmid !== vmid));
+                        fetchVmAcls(clusterId);
                         addToast(t('vmAclDeleted') || 'VM permissions removed', 'success');
                     } else {
                         // LW Dec 2026 - a refused delete (a row naming a group needs a global admin)
                         // left the row with no word why (#635)
                         const err = await r.json().catch(() => ({}));
                         addToast(err.error || t('vmAclDeleteFailed'), 'error');
-                        if (r.status === 409) fetchVmAcls(selectedClusterForAcl);
+                        if (r.status === 409) fetchVmAcls(clusterId);
                     }
-                } catch(e) { addToast('Error', 'error'); }
+                } catch(e) { addToast(t('vmAclDeleteFailed'), 'error'); }
             };
             
             // Pool Permissions functions - MK Jan 2026
@@ -6724,6 +6738,12 @@
                                                 <select
                                                     value={selectedClusterForAcl}
                                                     onChange={e => {
+                                                        // LW Dec 2026 - the rows and VMs of the cluster before go at once:
+                                                        // until the new ones came, Add opened a row of the old cluster
+                                                        // for a VM with the same id (#635)
+                                                        aclClusterRef.current = e.target.value;
+                                                        setVmAcls([]);
+                                                        setAvailableVms([]);
                                                         setSelectedClusterForAcl(e.target.value);
                                                         fetchVmAcls(e.target.value);
                                                         fetchVmsForAcl(e.target.value);
