@@ -68,8 +68,11 @@ the first 256 targets. When the peers or the vNet MTU change after a check, the 
 the check probed with other ones.
 
 The header counts a node as ready only once both lists are in and both have it, with no
-item failed or unknown, all of its own probes made and none of the warnings *not probed*.
-While a list is still running there is no count.
+item failed or unknown, all of its own probes made and none of the warnings *not probed*:
+neither its own nor one for a node it could not probe for want of an address (the answer
+counts those as `left_out`). While a list is still running, and while the peers or the vNet
+MTU differ from the ones the check probed with, there is no count; a new Run checks drops
+the last lists first.
 
 Scale: one SSH command per node, 8 clusters at a time and 8 nodes per cluster, more for a
 big cluster so it goes through in about five rounds (40 at the most: 200 nodes in five
@@ -104,14 +107,16 @@ The row of a span has **Verify**. It reads on every online node of every member,
 A node that could not be read, or without FRR, is unknown. The row keeps the last check and
 reads it again each time it opens and on Refresh. Each Verify is in the audit log as
 `multi_sdn.vnet_verified`. A check read while a cluster was still a member is not shown once
-that cluster has left the span; Verify reads it again.
+that cluster has left the span, nor one read before a cluster joined it; Verify reads it
+again. A Verify during which a member joins or leaves keeps nothing and says so (409).
 
 ### Peer alerts
 
 The first Verify switches on the peer alerts of the span (the row says since when and by
 whom, and **Stop** switches them off; both are in the audit log as
-`multi_sdn.vnet_watch_on` and `multi_sdn.vnet_watch_off`). Every 15 minutes the active
-instance reads the span again and raises the alert *Cross-cluster EVPN peer down*
+`multi_sdn.vnet_watch_on` and `multi_sdn.vnet_watch_off`). Every 15 minutes, from the start
+of one pass to the start of the next, the active instance reads the span again and raises
+the alert *Cross-cluster EVPN peer down*
 (metric `multi_sdn_bgp_peer`, severity warning) once for every member cluster on which a
 session that was established is not any more. It goes out like every other alert: push,
 plugins and the configured webhook channels. A node that cannot be read raises nothing and
@@ -120,15 +125,19 @@ the same way and raises the same alert for a session that went down since the la
 a click between two watch passes does not hide the drop from the alert. Of two reads that
 end out of order the later one stands. A node or a whole member cluster that cannot be read
 for a while keeps what it had up, so a session still down when it can be read again raises
-the alert then. **Stop** also holds back a read already under way.
+the alert then; so does a member whose node list PegaProx could not read. **Stop** also
+holds back a read already under way, and a Verify that began before the Stop does not
+switch the alerts on again when it ends. Verify and Stop of one span do not run side by
+side in the page.
 
 The alert names the nodes of its cluster and how many sessions each lost, and nothing of the
 other members; which peers went down is in Verify. It reaches a push subscriber only who may
 see that cluster's nodes.
 
 A standby watches nothing; the spans watched, with the sessions each node had up, go over
-with the sync, so a promoted standby goes on comparing. An instance that loses the active
-role while it reads raises nothing from that read.
+with the sync, so a promoted standby goes on comparing, and it reads them at once instead of
+waiting for the next 15 minutes. An instance that loses the active role while it reads
+raises nothing from that read, and a Verify it ran answers 503 `HA_NO_LEASE`.
 
 ## The runbook
 
@@ -149,17 +158,19 @@ for reading it again later:
 
 The checks are kept on the instance that ran them (not synced to a standby), the latest per
 cluster and per span. A standby that hands its changes on to the active reads Verify and the
-runbook there too, since the checks it forwards are kept there.
+runbook there too, since the checks it forwards are kept there. When the active does not
+answer, the standby says so (503 `HA_ACTIVE_UNREACHABLE`) instead of showing its own older
+copy.
 
 ## API
 
 | Route | What it does |
 |---|---|
 | `POST /api/multi-sdn/prerequisites` | Each node on its own (since 1.5.0); now also kept for the runbook |
-| `POST /api/multi-sdn/underlay-checks` | Between the nodes. Body, a JSON object: `cluster_ids`, `peers` (list or comma-separated), `vnet_mtu` (a whole number from 1280 to 9216, default 1500). Answer per node with `planned` and `probed`, and `coverage` for the whole check |
-| `POST /api/multi-sdn/vnets/<id>/verify` | Verify after the apply; switches the peer alerts on unless the body (a JSON object, or none) says `{"watch": false}`, and raises the peer alert itself when the span was watched and a session went down. 503 when the result could not be saved |
+| `POST /api/multi-sdn/underlay-checks` | Between the nodes. Body, a JSON object: `cluster_ids`, `peers` (list or comma-separated), `vnet_mtu` (a whole number from 1280 to 9216, default 1500). Answer per node with `planned`, `probed` and `left_out`, and `coverage` for the whole check |
+| `POST /api/multi-sdn/vnets/<id>/verify` | Verify after the apply; switches the peer alerts on unless the body (a JSON object, or none) says `{"watch": false}`, and raises the peer alert itself when the span was watched and a session went down. 503 when the result could not be saved or the instance lost the active role while it read, 409 when the members changed meanwhile |
 | `GET /api/multi-sdn/vnets/<id>/verify` | The last Verify kept, with `checked_at`, `checked_by` and `watch` |
-| `DELETE /api/multi-sdn/vnets/<id>/verify` | Switches the peer alerts off; the last check stays. 503 when it could not be saved |
+| `DELETE /api/multi-sdn/vnets/<id>/verify` | Switches the peer alerts off; the last check stays. 503 when the watch could not be read or saved |
 | `GET /api/multi-sdn/vnets/<id>/runbook` | The runbook as `text/markdown` |
 
 All of them need `sdn.manage` and `admin.settings`, as an API token does too. A caller confined
