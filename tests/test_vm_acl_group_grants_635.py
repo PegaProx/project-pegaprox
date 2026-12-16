@@ -23,6 +23,7 @@ Pinned here, through the real sign-in and the real routes where it matters:
 MK Dec 2026
 """
 import json
+import os
 import time
 
 import pytest
@@ -919,15 +920,17 @@ def test_the_audit_limit_counts_the_entries_the_caller_may_read(api, seed, lab):
     assert len(details) == 1 and 'VM 101' in details[0], details
 
 
-def test_the_legacy_acl_file_fills_missing_rows_and_leaves_the_others(db, seed, tmp_path, monkeypatch):
+def test_the_legacy_acl_file_fills_missing_rows_and_leaves_the_others(db, seed):
     """The import of vm_acls.json runs again on a start without clusters. It wrote the file's
     row over the stored one, and the groups of that row (no column of the file) went with it."""
     import pegaprox.core.db as dbmod
     seed.vm_acl(CID, 100, users=['ann'], groups=['Team-Web'])
-    (tmp_path / 'vm_acls.json').write_text(json.dumps({CID: {
-        '100': {'users': ['old'], 'permissions': [], 'inherit_role': True},
-        '101': {'users': ['bob'], 'permissions': [], 'inherit_role': True}}}))
-    monkeypatch.setattr(dbmod, 'CONFIG_DIR', str(tmp_path))
+    # the db fixture's own throwaway config dir: a monkeypatch of CONFIG_DIR is undone after
+    # the fixture put it back, and left the next tests on this worker in a removed dir
+    with open(os.path.join(dbmod.CONFIG_DIR, 'vm_acls.json'), 'w', encoding='utf-8') as fh:
+        json.dump({CID: {
+            '100': {'users': ['old'], 'permissions': [], 'inherit_role': True},
+            '101': {'users': ['bob'], 'permissions': [], 'inherit_role': True}}}, fh)
 
     assert db._migrate_vm_acls() is True
 
