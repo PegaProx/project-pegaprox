@@ -1340,6 +1340,10 @@
         // the saves of one list go out one after the other, in the order of the clicks: two at once could
         // land the other way round, and the older choice would be the one kept
         const LIST_COLS_SAVES = {};
+        // per list, what was changed in this tab and which saves are still out, past the table: a list opened
+        // again while its save is under way keeps the change over an older answer of the server, and the
+        // answer to the save reaches the table that is open by then
+        const LIST_COLS_EDITS = {};
         function useGuestListColumns(list, view, authFetch, username) {
             const cacheKey = `${LIST_COLS_CACHE}-${username || '_'}-${list}`;
             const legacyKey = `pegaprox-vmcols-${username || '_'}`;
@@ -1363,12 +1367,19 @@
                 try { localStorage.setItem(cacheKey, JSON.stringify(next)); } catch (e) {}
                 return next;
             };
-            // how many changes this list has seen here, and per view the number of its last one
-            const edits = useRef({ n: 0, at: {} });
+            // how many changes this list has seen here, per view the number of its last one, the saves of
+            // each view not answered yet, and the tables of the list that are open
+            const edits = LIST_COLS_EDITS[cacheKey] || (LIST_COLS_EDITS[cacheKey] = { n: 0, at: {}, out: {}, open: new Set() });
+            useEffect(() => {
+                edits.open.add(setSaved);
+                return () => { edits.open.delete(setSaved); };
+            }, [cacheKey]);
             useEffect(() => {
                 if (!authFetch) return;
                 let gone = false;
-                const began = edits.current.n;
+                const began = edits.n;
+                // a view with a save still out: the server may answer from before that save
+                const busy = GUEST_LIST_VIEWS.filter(v => edits.out[v] > 0);
                 (async () => {
                     const res = await authFetch(`${API_URL}/user/list-columns`);
                     const body = res && res.ok ? await res.json().catch(() => null) : null;
@@ -1379,8 +1390,9 @@
                         const local = localOf(prev);
                         const next = {};
                         GUEST_LIST_VIEWS.forEach(v => {
-                            // changed here since the read began, or not kept on the server: this browser's
-                            const mineHere = local[v] || (edits.current.at[v] || 0) > began;
+                            // changed here since the read began or saved while it ran, or not kept on the
+                            // server: this browser's
+                            const mineHere = local[v] || (edits.at[v] || 0) > began || busy.includes(v) || edits.out[v] > 0;
                             const pick = mineHere ? prev[v] : server[v];
                             if (pick && typeof pick === 'object') next[v] = pick;
                         });
@@ -1399,26 +1411,35 @@
             }, [list, view, saved]);
             const change = (body, apply) => {
                 const v = view;
-                const n = ++edits.current.n;
-                edits.current.at[v] = n;
+                const n = ++edits.n;
+                edits.at[v] = n;
                 setSaved(prev => store(apply(prev)));
                 if (!authFetch) return;
+                edits.out[v] = (edits.out[v] || 0) + 1;
                 const last = LIST_COLS_SAVES[cacheKey] || Promise.resolve();
                 LIST_COLS_SAVES[cacheKey] = last.then(async () => {
-                    const res = await authFetch(`${API_URL}/user/list-columns`, {
-                        method: 'PUT', quiet: true, headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ list, view: v, ...body }),
-                    });
+                    let res;
+                    try {
+                        res = await authFetch(`${API_URL}/user/list-columns`, {
+                            method: 'PUT', quiet: true, headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ list, view: v, ...body }),
+                        });
+                    } finally { edits.out[v]--; }
                     // a later change of the view says whether its choice is kept, not this one
-                    if (edits.current.at[v] !== n) return;
+                    if (edits.at[v] !== n) return;
                     const kept = !!(res && res.ok);
-                    setSaved(prev => {
+                    const mark = (prev) => {
                         const local = { ...localOf(prev) };
                         if (kept) delete local[v]; else local[v] = true;
                         const next = { ...prev };
                         if (Object.keys(local).length) next._local = local; else delete next._local;
                         return store(next);
-                    });
+                    };
+                    // the table open now, which need not be the one the change was made in
+                    if (edits.open.size) { edits.open.forEach(set => set(mark)); return; }
+                    let cached = null;
+                    try { cached = JSON.parse(localStorage.getItem(cacheKey) || 'null'); } catch (e) {}
+                    mark(cached && typeof cached === 'object' && !Array.isArray(cached) ? cached : {});
                 }).catch(() => {});
             };
             const toggle = (id) => {
@@ -1788,13 +1809,18 @@
                 const m = /^notes:\s*(.+)$/i.exec(search.trim());
                 return m ? m[1].trim().toLowerCase().slice(0, 200) : '';
             })();
-            // the clusters the list shows and how many guests: the search asks again when they change (the
-            // rows come after the field was typed in, a guest was added), not at every update of the figures
+            // the clusters the list shows and its guests: the search asks again when they change (the rows
+            // come after the field was typed in, a guest was added, another one took the place of one at the
+            // same count), not at every update of the figures. Which guests only counts while notes: is typed
+            const searchingNotes = !!notesQuery;
             const notesScope = useMemo(() => {
                 const cids = [...new Set((resources || []).map(r => r._clusterId || clusterId))].filter(Boolean).sort();
                 if (!cids.length && clusterId) cids.push(clusterId);
-                return `${cids.join(',')}|${(resources || []).length}`;
-            }, [resources, clusterId]);
+                const guests = searchingNotes
+                    ? (resources || []).map(r => `${notesKey(r)}:${r.type}:${r.name || ''}`).sort().join(',')
+                    : (resources || []).length;
+                return `${cids.join(',')}|${guests}`;
+            }, [resources, clusterId, searchingNotes]);
             const [notesHits, setNotesHits] = useState(null);
             const [notesSearchTick, setNotesSearchTick] = useState(0);
             useEffect(() => {
@@ -2126,8 +2152,9 @@
             const [notesOf, setNotesOf] = useState({});
             const [notesTick, setNotesTick] = useState(0);
             // a guest as its notes go by: another guest on the same id (another name or kind) is asked anew
-            // and never shows what was read for the one before
-            const noteId = (r) => `${r._clusterId || clusterId}:${r.vmid}:${r.type}:${r.name || ''}`;
+            // and never shows what was read for the one before. So is one on another node or in another
+            // state, as the server tells a guest by those too and may not hand out the old read for it
+            const noteId = (r) => `${r._clusterId || clusterId}:${r.vmid}:${r.type}:${r.name || ''}:${r.node || ''}:${r.status || ''}`;
             const notesPage = showNotes ? paginatedResources.map(noteId).join(',') : '';
             useEffect(() => {
                 if (!showNotes) return;
