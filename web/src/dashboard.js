@@ -2000,7 +2000,7 @@
             nodeConfig: 'connCheckFeatNodeConfig', syslog: 'connCheckFeatSyslog', sdn: 'connCheckFeatSdn',
             networks: 'connCheckFeatNetworks', pools: 'connCheckFeatPools', mappings: 'connCheckFeatMappings',
             replication: 'connCheckFeatReplication', haConfig: 'connCheckFeatHaConfig',
-            remoteMigration: 'connCheckFeatRemoteMigration',
+            remoteMigration: 'connCheckFeatRemoteMigration', esxiWindows: 'connCheckFeatEsxiWindows',
         };
         const CONN_CHECK_SECTIONS = [
             ['credentials', 'connCheckSecCredentials', ['credentials']],
@@ -2450,6 +2450,13 @@
             const gp = rv.guest_prep;
             const iso = wp.iso === 'present' ? t('v2pReviewIsoPresent')
                 : wp.iso === 'missing' ? ((rv.node_packages || {}).allow_install ? t('v2pReviewIsoDownload') : t('v2pReviewIsoMissing')) : '';
+            // LW Dec 2026 (#1445) - the guest agent privileges of the target's API user (agent_privileges);
+            // each entry is "any of", PVE 9's name first and VM.Monitor (PVE 8) last
+            const ap = rv.agent_privileges;
+            const apMissing = ap && ap.checked ? (ap.missing || []) : [];
+            const apNames = [...new Set(apMissing.map(m => (m.privs || []).find(p => p !== 'VM.Monitor') || (m.privs || [])[0]).filter(Boolean))];
+            const apPaths = [...new Set(apMissing.map(m => m.path || '/'))];
+            const apState = !ap ? null : !ap.checked ? 'unread' : apMissing.length ? 'missing' : 'ok';
             return (
                 <div className="text-xs text-gray-400 space-y-0.5" data-v2p-review-winprep>
                     <div className="font-semibold">{t('v2pWinTitle')}</div>
@@ -2459,6 +2466,13 @@
                     <div data-v2p-review-twostage>{t('v2pReviewTwoStage')}: {ts.on
                         ? <span className="text-gray-200">{t('v2pReviewTwoStageOn').replace('{first}', `${ts.first_bus || 'sata'}0`).replace('{final}', `${ts.final_bus || 'scsi'}0`)}{ts.temp_disk ? `, ${t('v2pReviewTwoStageTemp')}` : ''}</span>
                         : <span className="text-yellow-300">{t('v2pReviewWinOff')}{ts.why ? ` (${ts.why})` : ''}</span>}</div>
+                    {apState && (
+                        <div data-v2p-review-agent-privs={apState}>{t('v2pReviewAgentPrivs')}: {apState === 'ok'
+                            ? <span className="text-gray-200">{t('v2pReviewAgentPrivsOk')}</span>
+                            : apState === 'unread'
+                                ? <span className="text-yellow-300">{t('v2pReviewAgentPrivsUnread')}{ap.error ? ` (${ap.error})` : ''}</span>
+                                : <span className="text-yellow-300">{t('v2pReviewAgentPrivsMissing').replace('{privs}', apNames.join(', ')).replace('{path}', apPaths.join(', '))}</span>}</div>
+                    )}
                     {gp && gp.on && (
                         <div data-v2p-review-guestprep>{t('v2pReviewGuestPrep')}: <span className="text-gray-200">{gp.os || '-'}</span>
                             {' - '}<span className={gp.tools_running ? 'text-gray-200' : 'text-yellow-300'}>{gp.tools_running ? t('v2pReviewGuestToolsOn') : t('v2pReviewGuestToolsOff')}</span>
@@ -33727,7 +33741,7 @@
                                             setActiveTab('resources');
                                             setResourcesSubTab('management');
                                         }}
-                                        onOpenClusterTab={(cluster, tab, section) => {
+                                        onOpenClusterTab={(cluster, tab, section, focus) => {
                                             // LW Dec 2026 - the stand-in of an ESXi host has no tab of a cluster: its ESXi page
                                             if (cluster && cluster.cluster_type === 'esxi') { openSidebarCluster(cluster); return; }
                                             // LW Nov 2026 - Corporate Redesigned has its update manager in a tab of its own
@@ -33746,6 +33760,9 @@
                                             if (section === 'updates' && !crUpd) setTimeout(() => {
                                                 const el = document.querySelector('[data-update-manager]');
                                                 if (el) el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+                                                // LW Dec 2026 (#1444) - opened at the host of the overview's row (UpdateManagerSection)
+                                                if (focus && focus.name) window.dispatchEvent(new CustomEvent('pegaprox-update-focus',
+                                                    { detail: { clusterId: cluster.id, kind: focus.kind, name: String(focus.name) } }));
                                             }, 300);
                                         }}
                                         onAutoInstall={user?.autoinstall_access === 'manage' ? () => openAutoInstall({ wizard: true }) : undefined}

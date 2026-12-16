@@ -474,9 +474,14 @@ def live_switch(pve_mgr, task):
     vmid = _vmid(task)
     task.log('  Checking the guest before the boot disk moves to VirtIO SCSI for the next start...')
     if not agent_ping(pve_mgr, task, AGENT_FIRST_SECONDS):
-        v2p._result_warning(task, f'The guest agent of VM {vmid} did not answer within {AGENT_FIRST_SECONDS // 60} '
-                                  f'min of its start on Proxmox VE: open its console. The boot disk stays on '
-                                  f'SATA (sata0); move it to VirtIO SCSI once Windows runs.')
+        refused = agent_refusal(task, ('ping',))
+        if refused:
+            v2p._result_warning(task, f'Live Mirror: {refused}. The boot disk stays on SATA (sata0); move it to '
+                                      f'VirtIO SCSI once Windows runs.')
+        else:
+            v2p._result_warning(task, f'The guest agent of VM {vmid} did not answer within '
+                                      f'{AGENT_FIRST_SECONDS // 60} min of its start on Proxmox VE: open its console. '
+                                      f'The boot disk stays on SATA (sata0); move it to VirtIO SCSI once Windows runs.')
         return 'sata'
     fb = None
     try:
@@ -492,7 +497,10 @@ def live_switch(pve_mgr, task):
         agent_exec(pve_mgr, task, ['sc.exe', 'config', svc, 'start=', 'boot'])
         bound, start = _bind_state(pve_mgr, task, svc, 30)
     if not bound or start != 0:
-        seen = f'{svc} is not bound to any device' if not bound else f'{svc} does not start at boot (Start {start})'
+        if agent_refusal(task, ('exec', 'exec-status')):
+            seen = f'{agent_refusal(task)}, so whether {svc} is bound could not be checked'
+        else:
+            seen = f'{svc} is not bound to any device' if not bound else f'{svc} does not start at boot (Start {start})'
         v2p._result_warning(task, f'Live Mirror: {seen}. The boot disk stays on SATA (sata0).')
         return 'sata'
     task.log(f'  {svc} is bound and starts at boot: the boot disk is on VirtIO SCSI from the next start on')
@@ -565,8 +573,10 @@ def live_started(pve_mgr, task, key, since, what, report=True):
         answered = time.time()
         fb = v2p_winprep.read_first_boot(pve_mgr, task, FIRSTBOOT_SECONDS) if report else None
         if report and not fb:
-            found(answered, f'  Windows answered {answered - since:.0f}s after {what}, its first boot task did not '
-                            f'report: the downtime is that or more')
+            said = 'its first boot report could not be read (missing permission)' \
+                if agent_refusal(task, ('file-read',)) else 'its first boot task did not report'
+            found(answered, f'  Windows answered {answered - since:.0f}s after {what}, {said}: the downtime is that '
+                            f'or more')
             return
         up = time.time()
         if report and fb.get('state') not in ('applied', 'restored'):
@@ -656,6 +666,62 @@ def _base(pve_mgr, task):
             f"/qemu/{_vmid(task)}")
 
 
+# MK Dec 2026 (#1445) - what Proxmox VE checks for the agent calls made here (qemu-server,
+# API2/Qemu/Agent.pm), any one of them on the VM: PVE 9 has a privilege per kind of call, PVE 8
+# checks VM.Monitor for all of them. A role with VM.GuestAgent.Audit only gets its ping
+# answered and file-read / exec refused with 403, which read like a guest that had not answered
+# yet: the report was waited for 20 min and the driver check said "not bound".
+AGENT_PRIVILEGES = {
+    'ping': ('VM.GuestAgent.Audit', 'VM.GuestAgent.Unrestricted'),
+    'file-read': ('VM.GuestAgent.FileRead', 'VM.GuestAgent.Unrestricted'),
+    'exec': ('VM.GuestAgent.Unrestricted',),
+    'exec-status': ('VM.GuestAgent.Unrestricted',),
+}
+AGENT_PRIVILEGE_PVE8 = 'VM.Monitor'
+
+
+def _refusal(r):
+    """What Proxmox VE said when it refused an agent call to the API user, '' for any other
+    answer (a guest whose agent is not up yet gets a 500)"""
+    try:
+        said = (r.json() or {}).get('message') or ''
+    except Exception:
+        said = ''
+    said = ' '.join(str(said or getattr(r, 'reason', '') or getattr(r, 'text', '') or '').split())
+    if r.status_code == 403 or 'permission check failed' in said.lower():
+        return said[:200] or f'HTTP {r.status_code}'
+    return ''
+
+
+def _refused(task, call, r):
+    """True when Proxmox VE refused `call`; the first refusal of each call goes into the log"""
+    said = _refusal(r)
+    if not said:
+        return False
+    seen = task.__dict__.setdefault('_agent_refused', {})
+    if call not in seen:
+        seen[call] = said
+        task.log(f"  Missing permission: Proxmox VE refused the guest agent's {call} to the API user of the "
+                 f"cluster ({said}). It needs {' or '.join(AGENT_PRIVILEGES[call])} on the VM "
+                 f"({AGENT_PRIVILEGE_PVE8} on Proxmox VE 8).")
+    return True
+
+
+def agent_refusal(task, calls=None):
+    """'' while none of `calls` (all of them by default) was refused, else what a warning says:
+    which calls and the privileges they need, PVE 9's and PVE 8's"""
+    seen = getattr(task, '_agent_refused', None) or {}
+    hit = [c for c in AGENT_PRIVILEGES if c in seen and (calls is None or c in calls)]
+    if not hit:
+        return ''
+    privs = []
+    for c in hit:
+        if AGENT_PRIVILEGES[c][0] not in privs:
+            privs.append(AGENT_PRIVILEGES[c][0])
+    return (f"Proxmox VE refused the guest agent's {' and '.join(hit)} to the API user of the cluster, "
+            f"which lacks {' and '.join(privs)} on the VM ({AGENT_PRIVILEGE_PVE8} on Proxmox VE 8)")
+
+
 def agent_ping(pve_mgr, task, wait, poll=5):
     deadline = time.monotonic() + wait
     while True:
@@ -663,6 +729,9 @@ def agent_ping(pve_mgr, task, wait, poll=5):
             r = pve_mgr._api_post(f'{_base(pve_mgr, task)}/agent/ping', timeout=15)
             if r.status_code == 200:
                 return True
+            # logged, and waited out all the same: this wait is the first boot's time too, and
+            # nothing that comes after it works without the ping
+            _refused(task, 'ping', r)
         except Exception:
             pass
         if time.monotonic() >= deadline:
@@ -677,6 +746,7 @@ def agent_exec(pve_mgr, task, argv, wait=60):
         # an array parameter: one 'command' per argument
         r = pve_mgr._api_post(f'{base}/agent/exec', data={'command': list(argv)}, timeout=15)
         if r.status_code != 200:
+            _refused(task, 'exec', r)
             return None
         pid = (r.json().get('data') or {}).get('pid')
     except Exception:
@@ -691,6 +761,8 @@ def agent_exec(pve_mgr, task, argv, wait=60):
                 d = r.json().get('data') or {}
                 if d.get('exited'):
                     return int(d.get('exitcode') or 0), str(d.get('out-data') or '')
+            elif _refused(task, 'exec-status', r):
+                return None
         except Exception:
             pass
         if time.monotonic() >= deadline:
@@ -703,6 +775,7 @@ def agent_file_read(pve_mgr, task, path):
     try:
         r = pve_mgr._api_get(f'{_base(pve_mgr, task)}/agent/file-read', params={'file': path}, timeout=30)
         if r.status_code != 200:
+            _refused(task, 'file-read', r)
             return None
         d = r.json().get('data') or {}
         content = d.get('content')
@@ -729,6 +802,9 @@ def _bind_state(pve_mgr, task, svc, wait):
     while True:
         start = _reg_dword(agent_exec(pve_mgr, task, ['reg.exe', 'query', key, '/v', 'Start']), 'Start')
         count = _reg_dword(agent_exec(pve_mgr, task, ['reg.exe', 'query', key + '\\Enum', '/v', 'Count']), 'Count')
+        # MK Dec 2026 (#1445) - a refusal does not go away by asking again
+        if agent_refusal(task, ('exec', 'exec-status')):
+            return False, None
         if count and count >= 1:
             # MK Nov 2026 - a read the agent did not answer is no start type: seen on a real
             # Server 2025, whose first read came back empty right after the agent came up
@@ -865,12 +941,19 @@ def _kept(task, msg):
     _result_warning(task, msg)
 
 
+def _awaits_report(task):
+    """True when the guest has a first boot task whose report is still to come"""
+    from pegaprox.core import v2p_winprep
+    st = v2p_winprep.state(task)
+    return st.get('state') == 'staged' and st.get('first_boot') not in v2p_winprep.FIRSTBOOT_DONE
+
+
 def _firstboot(pve_mgr, task, wait):
     """The outcome of the first boot task (firstboot.cmd), within `wait`: the network and the
     tools uninstall run in that boot, the guest is not shut down under them"""
     from pegaprox.core import v2p_winprep
     st = v2p_winprep.state(task)
-    if st.get('state') != 'staged' or st.get('first_boot') in v2p_winprep.FIRSTBOOT_DONE:
+    if not _awaits_report(task):
         return
     # a partial report is read again: the task tries once more at each boot (a newer boots count)
     fb = v2p_winprep.read_first_boot(pve_mgr, task, wait, after_boots=st.get('first_boot_boots') or 0)
@@ -909,17 +992,29 @@ def boot(pve_mgr, task):
                 return 'stopped', ''
         return outcome, why
 
-    task.log(f'  Waiting for the guest agent (up to {AGENT_FIRST_SECONDS // 60} min, the first boot installs the drivers)')
+    # MK Dec 2026 (#1445) - the report is waited for after the agent: both waits are said, a run
+    # that said 15 min and went on for 22 looked stuck
+    then = f', then up to {FIRSTBOOT_SECONDS // 60} min for the report of the first boot task' \
+        if _awaits_report(task) else ''
+    task.log(f'  Waiting for the guest agent (up to {AGENT_FIRST_SECONDS // 60} min, the first boot installs the '
+             f'drivers){then}')
     if not agent_ping(pve_mgr, task, AGENT_FIRST_SECONDS):
         if not _stop(pve_mgr, task):
             return _unsettled(task, f'{first}0', 'after its guest agent did not answer')
         _drop_temp(pve_mgr, task)
         _others_to_first(pve_mgr, task)
         _sector_args(pve_mgr, task)
-        _kept(task, f'The guest agent did not answer within {AGENT_FIRST_SECONDS // 60} min of the first boot on '
-                    f'{first.upper()}. The boot disk stays on {first}0 and {label} was not switched on. Open the '
-                    f'console: if Windows runs, install the guest agent and move the disk to {final.upper()} by hand; '
-                    f'if it stopped with INACCESSIBLE_BOOT_DEVICE, attach the boot disk on IDE.')
+        refused = agent_refusal(task, ('ping',))
+        if refused:
+            _kept(task, f'Two-stage boot: {refused}, so the guest could not be checked in the first boot on '
+                        f'{first.upper()}. The boot disk stays on {first}0 and {label} was not switched on. Add the '
+                        f'privilege to the role of the API user (docs/proxmox-permissions.md), then move the disk to '
+                        f'{final.upper()} by hand ("{RUNBOOK}" in docs/esxi-windows-prep.md).')
+        else:
+            _kept(task, f'The guest agent did not answer within {AGENT_FIRST_SECONDS // 60} min of the first boot '
+                        f'on {first.upper()}. The boot disk stays on {first}0 and {label} was not switched on. Open '
+                        f'the console: if Windows runs, install the guest agent and move the disk to {final.upper()} '
+                        f'by hand; if it stopped with INACCESSIBLE_BOOT_DEVICE, attach the boot disk on IDE.')
         return _end(pve_mgr, task)
 
     _firstboot(pve_mgr, task, FIRSTBOOT_SECONDS)
@@ -932,13 +1027,20 @@ def boot(pve_mgr, task):
         agent_exec(pve_mgr, task, ['sc.exe', 'config', svc, 'start=', 'boot'])
         bound, start = _bind_state(pve_mgr, task, svc, 30)
     if not bound or start != 0:
-        seen = f'{svc} is not bound to any device' if not bound else f'{svc} does not start at boot (Start {start})'
+        # MK Dec 2026 (#1445) - a refused exec is no driver that did not bind: the check never ran
+        refused = agent_refusal(task, ('exec', 'exec-status'))
+        if refused:
+            seen = f'{agent_refusal(task)}, so whether {svc} is bound could not be checked'
+        else:
+            seen = f'{svc} is not bound to any device' if not bound else f'{svc} does not start at boot (Start {start})'
         if not _down(pve_mgr, task):
             return _unsettled(task, f'{first}0', f'after the driver check ({seen})')
         _drop_temp(pve_mgr, task)
         _others_to_first(pve_mgr, task)
         _sector_args(pve_mgr, task)
-        _kept(task, f'Two-stage boot: {seen}. The boot disk stays on {first}0 and {label} was not switched on.')
+        fix = (f' Add the privileges to the role of the API user (docs/proxmox-permissions.md), then move the disk '
+               f'to {final.upper()} by hand ("{RUNBOOK}" in docs/esxi-windows-prep.md).') if refused else ''
+        _kept(task, f'Two-stage boot: {seen}. The boot disk stays on {first}0 and {label} was not switched on.{fix}')
         return _end(pve_mgr, task)
     task.log(f'  {svc} is bound and starts at boot, shutting the guest down for the switch')
 

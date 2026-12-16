@@ -2621,6 +2621,12 @@
             const [showPbsUpdateConfirm, setShowPbsUpdateConfirm] = useState(null);
             const [pbsUpdateReboot, setPbsUpdateReboot] = useState(false);
             const [pbsUpdateStatus, setPbsUpdateStatus] = useState({});  // {pbs_id: {status, phase, output_lines, ...}}
+            // LW Dec 2026 (#1444) - the backup servers the server's stored check has for this cluster
+            // (/updates-overview, it asks no host). This browser's copy of a check keeps the nodes only,
+            // so a PBS opened from the pending updates overview was not listed here until a check ran in
+            // this session; Corporate Redesigned lists the overview's rows the same way
+            const [storedPbs, setStoredPbs] = useState(null);
+            const [pbsPkgs, setPbsPkgs] = useState({});  // {pbs_id: {busy} | {list} | {error}}
             
             // NS: Auto-Update Scheduling
             const [showScheduleModal, setShowScheduleModal] = useState(false);
@@ -2940,10 +2946,68 @@
                 loadUpdateSchedule();
             }, [clusterId]);
 
-            // NS Apr 2026: poll PBS update status for any PBS visible in updateStatus
             useEffect(() => {
-                if (!updateStatus?.pbs) return;
-                const pbsIds = Object.values(updateStatus.pbs).map(p => p.pbs_id).filter(Boolean);
+                let gone = false;
+                setStoredPbs(null);
+                setPbsPkgs({});
+                (async () => {
+                    try {
+                        const r = await fetch(`${API_URL}/updates-overview`, { credentials: 'include', headers: getAuthHeaders() });
+                        if (!r.ok) return;
+                        const d = await r.json();
+                        const rows = (Array.isArray(d?.hosts) ? d.hosts : [])
+                            .filter(h => h && h.kind === 'pbs' && h.cluster_id === clusterId && h.pbs_id && h.name);
+                        if (!gone) setStoredPbs(rows);
+                    } catch (e) { /* no stored check: the next check lists them */ }
+                })();
+                return () => { gone = true; };
+            }, [clusterId]);
+
+            // what the check of this session says of a PBS wins, a stored row carries no package list
+            const pbsRows = {};
+            Object.entries(updateStatus?.pbs || {}).forEach(([name, d]) => { pbsRows[name] = d; });
+            (storedPbs || []).forEach(h => {
+                if (pbsRows[h.name] || Object.values(pbsRows).some(d => d && d.pbs_id === h.pbs_id)) return;
+                pbsRows[h.name] = { pbs_id: h.pbs_id, success: !!h.ok, count: h.ok ? h.count : -1, stored: true, storedAt: h.checked_at };
+            });
+            const pbsIdsKey = Object.values(pbsRows).map(p => p && p.pbs_id).filter(Boolean).join('|');
+
+            // the packages of a stored row, read from that PBS when its row opens
+            const openPbs = selectedNode && selectedNode.startsWith('pbs_') ? pbsRows[selectedNode.slice(4)] : null;
+            const readPbsId = openPbs && openPbs.stored && openPbs.success && openPbs.count > 0 ? openPbs.pbs_id : '';
+            useEffect(() => {
+                if (!readPbsId || pbsPkgs[readPbsId]) return;
+                setPbsPkgs(p => ({ ...p, [readPbsId]: { busy: true } }));
+                (async () => {
+                    let got;
+                    try {
+                        const r = await fetch(`${API_URL}/pbs/${encodeURIComponent(readPbsId)}/apt/updates`, { credentials: 'include', headers: getAuthHeaders() });
+                        const d = await r.json().catch(() => ({}));
+                        got = r.ok && Array.isArray(d.updates) ? { list: d.updates } : { error: d.error || `HTTP ${r.status}` };
+                    } catch (e) {
+                        got = { error: t('connectionError') };
+                    }
+                    setPbsPkgs(p => ({ ...p, [readPbsId]: got }));
+                })();
+            }, [readPbsId]);
+
+            // LW Dec 2026 (#1444) - a row of the pending updates overview opens its host here
+            useEffect(() => {
+                const onFocus = (e) => {
+                    const d = (e && e.detail) || {};
+                    if (d.clusterId !== clusterId) return;
+                    setExpanded(true);
+                    if (d.kind === 'pbs' && d.name) setSelectedNode(`pbs_${d.name}`);
+                    else if (d.kind === 'node' && d.name) setSelectedNode(d.name);
+                };
+                window.addEventListener('pegaprox-update-focus', onFocus);
+                return () => window.removeEventListener('pegaprox-update-focus', onFocus);
+            }, [clusterId]);
+
+            // NS Apr 2026: poll PBS update status for any PBS visible in updateStatus
+            // (LW Dec 2026: and in the stored check)
+            useEffect(() => {
+                const pbsIds = pbsIdsKey ? pbsIdsKey.split('|') : [];
                 if (pbsIds.length === 0) return;
                 let cancelled = false;
                 const poll = async () => {
@@ -2961,7 +3025,7 @@
                 poll();
                 const iv = setInterval(poll, 5000);
                 return () => { cancelled = true; clearInterval(iv); };
-            }, [updateStatus?.pbs ? Object.keys(updateStatus.pbs).length : 0]);
+            }, [pbsIdsKey]);
 
             // Get rolling update status
             const getRollingStatus = async () => {
@@ -3482,18 +3546,22 @@
                             )}
 
                             {/* PBS Server Updates - MK Apr 2026 (#240), upgrade execution NS Apr 2026 */}
-                            {updateStatus?.pbs && Object.keys(updateStatus.pbs).length > 0 && (
+                            {Object.keys(pbsRows).length > 0 && (
                                 <div className="space-y-2 mt-4">
                                     <h4 className="text-sm font-medium text-gray-400 flex items-center gap-2">
                                         <Icons.Shield className="w-4 h-4" />
                                         Proxmox Backup Server
                                     </h4>
-                                    {Object.entries(updateStatus.pbs).map(([pbsName, pbsData]) => {
+                                    {Object.entries(pbsRows).map(([pbsName, pbsData]) => {
                                         const pbsKey = `pbs_${pbsName}`;
                                         const pbsJob = pbsUpdateStatus[pbsData.pbs_id];
                                         const isUpdating = pbsJob && ['starting','updating','rebooting','waiting_online'].includes(pbsJob.status);
+                                        const stored = pbsData.stored === true;
+                                        const read = stored ? pbsPkgs[pbsData.pbs_id] : null;
+                                        const pkgList = stored ? (read && read.list) || null : (pbsData.updates || []);
                                         return (
-                                        <div key={pbsName} className="bg-proxmox-dark rounded-lg border border-proxmox-border overflow-hidden">
+                                        <div key={pbsName} data-update-manager-pbs={pbsName} data-update-manager-pbs-source={stored ? 'stored' : 'check'}
+                                            className="bg-proxmox-dark rounded-lg border border-proxmox-border overflow-hidden">
                                             <div className="p-3 flex items-center justify-between cursor-pointer hover:bg-proxmox-hover/30"
                                                 onClick={() => setSelectedNode(selectedNode === pbsKey ? null : pbsKey)}>
                                                 <div className="flex items-center gap-3">
@@ -3542,15 +3610,22 @@
                                                             {pbsJob.error && <div className="text-red-400 mt-2">⚠ {pbsJob.error}</div>}
                                                         </div>
                                                     )}
-                                                    {pbsData.count > 0 && (
+                                                    {stored && (
+                                                        <div className="px-3 pt-2 text-xs text-gray-500" data-update-manager-pbs-stored>
+                                                            {t('lastChecked')}: {pbsData.storedAt ? new Date(pbsData.storedAt * 1000).toLocaleString() : '-'}
+                                                            {read && read.busy && <span> - {t('loading')}</span>}
+                                                            {read && read.error && <span className="text-red-400"> - {read.error}</span>}
+                                                        </div>
+                                                    )}
+                                                    {pbsData.count > 0 && pkgList && (
                                                         <div className="max-h-48 overflow-y-auto">
                                                             <table className="w-full text-xs">
                                                                 <thead><tr className="text-gray-500 border-b border-proxmox-border">
                                                                     <th className="text-left p-2">Package</th><th className="text-left p-2">Version</th>
                                                                 </tr></thead>
                                                                 <tbody>
-                                                                    {(pbsData.updates || []).map((pkg, i) => (
-                                                                        <tr key={i} className="border-b border-proxmox-border/50">
+                                                                    {pkgList.map((pkg, i) => (
+                                                                        <tr key={i} className="border-b border-proxmox-border/50" data-update-manager-pbs-pkg={pkg.Package || pkg.package || ''}>
                                                                             <td className="p-2 text-white">{pkg.Package || pkg.package || '-'}</td>
                                                                             <td className="p-2 text-gray-400">{pkg.Version || pkg.version || '-'}</td>
                                                                         </tr>

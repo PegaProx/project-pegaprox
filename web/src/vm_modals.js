@@ -6945,7 +6945,8 @@
             ].filter(Boolean).join('\n');
             const checkedText = (h) => h.checked_at ? new Date(h.checked_at * 1000).toLocaleString() : '-';
             const rowKey = (h) => `${h.cluster_id}:${h.kind}:${h.kind === 'pbs' ? h.pbs_id : h.name}`;
-            const go = (cid) => { if (onOpen) onOpen(cid); };
+            // LW Dec 2026 (#1444) - a host row hands its host along, the update manager opens at it
+            const go = (cid, h) => { if (onOpen) onOpen(cid, h); };
             const columns = [
                 { by: 'cluster', label: t('cluster') }, { by: 'host', label: t('allUpdatesHost') },
                 { by: 'count', label: t('allUpdatesPending') }, { by: 'security', label: t('allUpdatesSecurity') },
@@ -7063,7 +7064,7 @@
                                                 const note = repoNote(h);
                                                 return (
                                                     <tr key={rowKey(h)} data-updates-overview-row={rowKey(h)} className={onOpen ? 'table-row-hover cursor-pointer' : ''}
-                                                        title={onOpen ? t('allUpdatesOpen') : undefined} onClick={() => go(h.cluster_id)}>
+                                                        title={onOpen ? t('allUpdatesOpen') : undefined} onClick={() => go(h.cluster_id, h)}>
                                                         <td style={{fontWeight: 500}}>
                                                             {where(h)}
                                                             {rolling[h.cluster_id] && !anyCluster(h) && <>{' '}<span data-updates-overview-rolling className="ml-1 text-[11px]" style={{color: '#49afd9'}}>{rollingText(h.cluster_id)}</span></>}
@@ -7144,7 +7145,7 @@
                                             {shown.map(h => {
                                                 const note = repoNote(h);
                                                 return (
-                                                    <tr key={rowKey(h)} data-updates-overview-row={rowKey(h)} onClick={() => go(h.cluster_id)}
+                                                    <tr key={rowKey(h)} data-updates-overview-row={rowKey(h)} onClick={() => go(h.cluster_id, h)}
                                                         title={onOpen ? t('allUpdatesOpen') : undefined}
                                                         className={`hover:bg-proxmox-hover/50 transition-colors ${onOpen ? 'cursor-pointer' : ''}`}>
                                                         <td className="px-4 py-2 text-sm text-gray-300">
@@ -8021,9 +8022,9 @@
             const [cpuHistory, setCpuHistory] = useState({});
             const [ramHistory, setRamHistory] = useState({});
             // LW Oct 2026 - a row of the update and Ceph panels opens that place in its cluster
-            const openIn = (tab, section) => onOpenClusterTab ? (cid) => {
+            const openIn = (tab, section) => onOpenClusterTab ? (cid, focus) => {
                 const cluster = clusters.find(c => c.id === cid);
-                if (cluster) onOpenClusterTab(cluster, tab, section);
+                if (cluster) onOpenClusterTab(cluster, tab, section, focus);
             } : null;
 
             // sparkline history
