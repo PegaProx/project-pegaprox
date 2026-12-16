@@ -12,6 +12,8 @@ in the snapshot modes, instead of 30 seconds before a hard stop.
 MK Nov 2026
 """
 import inspect
+import re
+import shlex
 
 import pytest
 
@@ -88,6 +90,46 @@ def test_a_switch_proxmox_refuses_is_not_started_or_called_done(monkeypatch, ref
     assert r.task.status == 'failed' and 'was not started on its local disks' in r.task.error, r.task.error
     assert 'unable to parse drive options' in r.task.error and 'stay in place' in r.task.error
     assert not any('RESTARTED on local storage' in ln for ln in r.task.log_lines)
+
+
+def test_a_rescue_attach_whose_answer_says_error_is_no_disk_on_a_drive(monkeypatch):
+    # MK Dec 2026 - with every attach refused, the run takes the unused lines of the config onto
+    # drives. That rescue went by the exit code alone, where the attach before it also reads the
+    # answer: a disk Proxmox said no to counted as on a drive and the VM was started without it
+    r, synced = _no_mirror(monkeypatch)
+    real = v2p._pve_node_exec
+    refused, rescued, seen = [], [], []
+
+    def node(mgr, n, cmd, *a, **kw):
+        m = re.match(rf'qm set {farm.VMID} --(scsi\d+) (\S+)', cmd)
+        if cmd.startswith(f'qm config {farm.VMID}') and refused:
+            r.log.append(('node', n, cmd))
+            seen.append(cmd)
+            lines = [f'unused{i}: {vol}' for i, vol in enumerate(refused)]
+            # a name no shell must see unquoted
+            lines.append(f'unused{len(refused)}: local-lvm:vm-{farm.VMID}-disk-9;touch')
+            return 0, '\n'.join(lines) + '\n', ''
+        if m and not seen:
+            r.log.append(('node', n, cmd))
+            refused.append(m.group(2).split(',')[0].strip("'"))
+            return 255, 'unable to parse drive options', ''
+        if m:
+            r.log.append(('node', n, cmd))
+            rescued.append(cmd)
+            return 0, "error: storage 'local-lvm' is not online", ''
+        return real(mgr, n, cmd, *a, **kw)
+    monkeypatch.setattr(v2p, '_pve_node_exec', node)
+    r.go()
+    assert refused and seen and len(rescued) == len(refused) + 1, (refused, rescued)
+    assert r.task.status == 'failed' and 'was not started on its local disks' in r.task.error, r.task.error
+    for vol in refused:
+        assert f'{vol} is on no drive' in r.task.error, r.task.error
+    assert not any('RESTARTED on local storage' in ln for ln in r.task.log_lines)
+    assert not any('Rescued unused' in ln for ln in r.task.log_lines)
+    # read as the shell reads it: an unquoted ; ends the command there
+    odd = [c for c in rescued if ';touch' in c]
+    words = list(shlex.shlex(odd[0], posix=True, punctuation_chars=True)) if odd else []
+    assert ';' not in words and any(w.startswith(f'local-lvm:vm-{farm.VMID}-disk-9;touch') for w in words), words
 
 
 def test_a_copy_that_cannot_be_brought_up_to_date_is_not_attached(monkeypatch):

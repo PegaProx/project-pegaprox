@@ -9010,8 +9010,10 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 unused_vol = um.group(2)
                 di = unused_idx  # map unused0 → disk0, etc.
                 rc_rescue, out_rescue, _ = _pve_node_exec(pve_mgr, task.target_node,
-                    f"qm set {task.proxmox_vmid} --{disk_bus}{di} {unused_vol}{task._disk_attach_opts(vol=unused_vol)} 2>&1", timeout=15)
-                if rc_rescue == 0:
+                    f"qm set {task.proxmox_vmid} --{disk_bus}{di} {shlex.quote(unused_vol)}{task._disk_attach_opts(vol=unused_vol)} 2>&1", timeout=15)
+                # MK Dec 2026 - taken as the attach above takes it: an answer that says error is no
+                # disk on a drive, or the VM was started without it all the same
+                if rc_rescue == 0 and 'error' not in str(out_rescue or '').lower():
                     task.log(f"  Rescued unused{unused_idx} → {disk_bus}{di}: {unused_vol} ✓")
                     attached_count += 1
                     _on_drive.add(unused_vol)
