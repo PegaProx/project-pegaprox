@@ -54,6 +54,8 @@
         const CR_BP_ACCESS_HINT = { full: 'crBpAccFullHint', operate: 'crBpAccOperateHint', view: 'crBpAccViewHint' };
         // the fixed set a VM ACL row with inherit_role hands out (ACL_INHERITED_VM_PERMISSIONS of the server)
         const CR_BP_ACL_FULL = ['vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.snapshot', 'vm.migrate', 'vm.clone', 'vm.config', 'vm.backup'];
+        // the accounts one deploy hands the VM to at most (MAX_ACCESS_USERS of the server)
+        const CR_BP_ACC_MAX = 50;
         // the fields of the deploy dialog a refusal of the server can name, by the name the server gives them
         const CR_BP_DEP_FIELDS = { cluster_id: 'cluster_id', node: 'node', storage: 'storage', name: 'name', vmid: 'vmid',
                                    ipconfig0: 'ip', cipassword: 'password', template_vmid: 'template_vmid', pool: 'pool', access: 'access',
@@ -750,10 +752,11 @@
             const status = row ? row.status : 'queued';
             const step = row && CR_BP_STEPS.includes(row.step) ? row.step : (row && row.status === 'completed' ? 'done' : 'template');
             const at = CR_BP_STEPS.indexOf(step);
-            // a step the deploy takes: a template build, the accounts, HA where asked; HA starts a VM itself
+            // a step the deploy takes: a template build, the pool and the accounts, HA, the start where asked; HA starts
+            // a VM itself
             const steps = CR_BP_STEPS.filter(s => (s !== 'template' || dep.build_needed || step === 'template')
-                && (s !== 'access' || dep.access || step === 'access') && (s !== 'ha' || dep.ha || step === 'ha')
-                && (s !== 'start' || !dep.ha));
+                && (s !== 'access' || dep.access || dep.pool || step === 'access') && (s !== 'ha' || dep.ha || step === 'ha')
+                && (s !== 'start' || (dep.start && !dep.ha) || step === 'start'));
             const pct = row && Number.isFinite(Number(row.progress)) ? Math.max(0, Math.min(100, Number(row.progress))) : 0;
             const log = row && typeof row.log === 'string' ? row.log.split('\n').filter(Boolean).slice(-30) : [];
             return { row, fail, status, step, at, steps, pct, log };
@@ -998,7 +1001,7 @@
                     const warnings = Array.isArray(res.body.warnings) ? res.body.warnings.filter(w => typeof w === 'string' && w) : [];
                     const started = { id: res.body.deployment_id, vmid: res.body.vmid, name: res.body.name || sent.name, cid: form.cluster_id,
                                       node: form.node, build_needed: !!res.body.build_needed, quota_warning: res.body.quota_warning || '', warnings, authFetch,
-                                      ha: !!res.body.ha, access: !!res.body.access, start: !!sent.start };
+                                      ha: !!res.body.ha, access: !!res.body.access, pool: res.body.pool || '', start: !!sent.start };
                     setDep(started);
                     setForm(f => ({ ...f, password: '' }));
                     onStarted(started);
@@ -1068,6 +1071,8 @@
             const q = find.trim().toLowerCase();
             const rows = d.users.rows.filter(u => !q || u.username.toLowerCase().includes(q) || String(u.display_name || '').toLowerCase().includes(q));
             const poolHint = d.pools.state === 'error' ? t('crBpPoolsFailed') : d.pools.state === 'loading' ? t('crNcReading') : t('crBpFPoolHint');
+            // the server takes CR_BP_ACC_MAX accounts per deploy: then only a ticked one can be changed
+            const full = form.users.length >= CR_BP_ACC_MAX;
             return (
                 <div className="cr-bp-acc" data-cr-bp-acc="">
                     {d.canPool && (
@@ -1097,10 +1102,11 @@
                                         {rows.map(u => (
                                             <CrBpToggle key={u.username} checked={form.users.includes(u.username)} onChange={x => flip(u.username, x)}
                                                 label={u.display_name && u.display_name !== u.username ? `${u.username} (${u.display_name})` : u.username}
-                                                data-cr-bp-acc-user={u.username} />
+                                                disabled={full && !form.users.includes(u.username)} data-cr-bp-acc-user={u.username} />
                                         ))}
                                         {!rows.length && <span className="cr-bp-fine">{t('crBpAccNoUsers')}</span>}
                                     </div>
+                                    {full && <p className="cr-bp-fine" data-cr-bp-acc-max="">{crFill(t('crBpAccMax'), { n: CR_BP_ACC_MAX })}</p>}
                                 </>
                             )}
                             {form.users.length > 0 && (

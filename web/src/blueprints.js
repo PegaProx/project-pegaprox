@@ -594,6 +594,7 @@
             const q = find.trim().toLowerCase();
             const rows = d.users.rows.filter(u => !q || u.username.toLowerCase().includes(q) || String(u.display_name || '').toLowerCase().includes(q));
             const poolHint = d.pools.state === 'error' ? t('crBpPoolsFailed') : d.pools.state === 'loading' ? t('crNcReading') : t('crBpFPoolHint');
+            const full = form.users.length >= CR_BP_ACC_MAX;
             return (
                 <div className="space-y-3" data-bp-acc="">
                     {d.canPool && (
@@ -623,10 +624,11 @@
                                         {rows.map(u => (
                                             <BpCheck key={u.username} checked={form.users.includes(u.username)} onChange={x => flip(u.username, x)}
                                                 label={u.display_name && u.display_name !== u.username ? `${u.username} (${u.display_name})` : u.username}
-                                                data-bp-acc-user={u.username} />
+                                                disabled={full && !form.users.includes(u.username)} data-bp-acc-user={u.username} />
                                         ))}
                                         {!rows.length && <span className="text-xs text-gray-500">{t('crBpAccNoUsers')}</span>}
                                     </div>
+                                    {full && <p className="text-xs text-gray-500" data-bp-acc-max="">{crFill(t('crBpAccMax'), { n: CR_BP_ACC_MAX })}</p>}
                                 </>
                             )}
                             {form.users.length > 0 && (
