@@ -426,20 +426,25 @@ def test_runtime_the_picker_in_german(app_for):
 # --- the choice when reads and saves cross, or a save fails ----------------------------------------
 
 # holds the answers to the requests whose URL holds `part` (and, given, whose method is `method`) in the
-# page for `ms`, and counts those it held and let go
-HOLD = '''({part, method, ms}) => { const real = window.fetch; window.__held = 0; window.__released = 0;
+# page until the test calls window.__open(), and counts those it held and let go
+HOLD = '''({part, method}) => { const real = window.fetch; window.__held = 0; window.__released = 0;
+    const gate = new Promise(ok => { window.__open = ok; });
     window.fetch = async (...a) => { const r = await real(...a);
         const m = ((a[1] && a[1].method) || 'GET').toUpperCase();
         if (String(a[0]).includes(part) && (!method || m === method)) {
-            window.__held++; await new Promise(ok => setTimeout(ok, ms)); window.__released++; }
+            window.__held++; await gate; window.__released++; }
         return r; }; }'''
-# sends the first PUT of the column choice `ms` late: the next one would reach the server first
-DELAY_FIRST_PUT = '''ms => { const real = window.fetch; window.__late = false;
+# holds the PUTs of the column choice in the page before they go out (all of them, or the first only)
+# until the test calls window.__open(); counts them, and the reads of the choice that came back
+GATE_PUT = '''first => { const real = window.fetch; window.__waiting = 0; window.__reads = 0;
+    const gate = new Promise(ok => { window.__open = ok; });
     window.fetch = async (...a) => {
         const m = ((a[1] && a[1].method) || 'GET').toUpperCase();
-        if (String(a[0]).includes('/user/list-columns') && m === 'PUT' && !window.__late) {
-            window.__late = true; await new Promise(ok => setTimeout(ok, ms)); }
-        return real(...a); }; }'''
+        const cols = String(a[0]).includes('/user/list-columns');
+        if (cols && m === 'PUT' && !(first && window.__waiting)) { window.__waiting++; await gate; }
+        const r = await real(...a);
+        if (cols && m === 'GET') window.__reads++;
+        return r; }; }'''
 HAS_COL = '''c => [...document.querySelectorAll("table thead th[data-col]")].some(t => t.dataset.col === c)'''
 
 
@@ -452,12 +457,19 @@ def test_runtime_a_late_first_read_does_not_undo_a_change(app_for):
     # answers stays: the answer was read before the change was saved
     app = app_for(layout='modern')
     page = app.page
-    page.evaluate(HOLD, {'part': '/user/list-columns', 'method': 'GET', 'ms': 2500})
+    page.evaluate(HOLD, {'part': '/user/list-columns', 'method': 'GET'})
     _open_table(app, 'modern')
-    assert page.evaluate('window.__held') >= 1 and page.evaluate('window.__released') == 0
+    page.wait_for_function('() => window.__held >= 1', timeout=5000)
     _pick(app, 'notes')
     page.locator('[data-all-guests-row="c1:100"] [data-notes="ok"]').wait_for(timeout=5000)
+    for _ in range(50):
+        if 'all_guests' in list_columns.load(app.user):
+            break
+        page.wait_for_timeout(100)
     assert list_columns.load(app.user)['all_guests']['all']['notes'] is True
+    # the read is still held until here: it answers now, with what the server had before the change
+    assert page.evaluate('window.__released') == 0
+    page.evaluate('window.__open()')
     page.wait_for_function('() => window.__released >= window.__held', timeout=8000)
     page.wait_for_timeout(300)
     assert page.locator('th[data-col="notes"]').count() == 1
@@ -471,9 +483,14 @@ def test_runtime_quick_changes_are_kept_in_the_order_they_were_made(app_for):
     app = app_for(layout='modern')
     page = app.page
     _open_table(app, 'modern')
-    page.evaluate(DELAY_FIRST_PUT, 1500)
+    page.evaluate(GATE_PUT, True)
     _pick(app, 'notes', 'pool')
     page.locator('[data-all-guests-row="c1:100"] [data-notes="ok"]').wait_for(timeout=5000)
+    # both changes are made and the first save is still held: the second waits behind it and has not
+    # reached the server either
+    page.wait_for_timeout(300)
+    assert page.evaluate('window.__waiting') == 1 and _puts(app) == []
+    page.evaluate('window.__open()')
     for _ in range(50):
         if len(_puts(app)) == 2:
             break
@@ -483,6 +500,49 @@ def test_runtime_quick_changes_are_kept_in_the_order_they_were_made(app_for):
     assert [(b['columns']['notes'], b['columns']['pool']) for b in puts] == [(True, False), (True, True)], puts
     stored = list_columns.load(app.user)['all_guests']['all']
     assert stored['notes'] is True and stored['pool'] is True
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('fails', [False, True])
+def test_runtime_a_list_opened_again_while_its_save_is_out_keeps_the_change(app_for, fails):
+    # MK Dec 2026 - Pool picked, the list left for the syslog and opened again before the save went
+    # out: the new list reads the choice from before that save and keeps the change all the same, and
+    # what the save then says (kept, or not kept on the server) shows in the list open by then
+    app = app_for(layout='modern')
+    if fails:
+        app.server.fail_views = ('all',)
+    page = app.page
+    _resources(app, 'modern')
+    page.evaluate(GATE_PUT, False)
+    _pick(app, 'pool')
+    page.wait_for_function('() => window.__waiting === 1', timeout=5000)
+    page.locator('button', has_text='Syslog').first.click()
+    page.locator('table th[data-col="vmid"]').first.wait_for(state='detached', timeout=5000)
+    page.locator('button', has_text='Resource Management').first.click()
+    page.get_by_text('web01').first.wait_for(timeout=8000)
+    if page.locator('button[title="List View"]').count():
+        page.locator('button[title="List View"]').first.click()
+    page.locator('table th[data-col="vmid"]').first.wait_for(timeout=5000)
+    page.wait_for_function('() => window.__reads >= 1', timeout=5000)
+    page.wait_for_timeout(300)
+    assert list_columns.load(app.user) == {}
+    assert 'pool' in _headers(page)
+    page.evaluate('window.__open()')
+    for _ in range(50):
+        if _puts(app):
+            break
+        page.wait_for_timeout(100)
+    page.wait_for_timeout(300)
+    assert 'pool' in _headers(page)
+    page.locator('[data-col-picker]').first.click()
+    page.locator('[data-col-menu]').wait_for(timeout=3000)
+    if fails:
+        page.locator('[data-col-local]').wait_for(timeout=3000)
+        assert list_columns.load(app.user) == {}
+    else:
+        assert page.locator('[data-col-local]').count() == 0
+        assert list_columns.load(app.user)['resources']['all']['pool'] is True
+    page.keyboard.press('Escape')
     assert not app.errors, app.errors
 
 
@@ -573,6 +633,76 @@ def test_runtime_another_guest_on_the_id_never_shows_the_notes_read_for_the_one_
     assert cell.get_attribute('data-notes') == 'pending'
     assert len([u for u in app.server.urls if '/guest-notes?vmids=' in u]) > asked
     assert 'Owner: team A' not in page.locator('table tbody').inner_text()
+    assert not app.errors, app.errors
+
+
+def _relist(app, change):
+    """The guests of Testi as the next update of the list brings them, to the page and to the
+    server's routes alike."""
+    from pegaprox.globals import cluster_managers
+    app.server.resources = change(app.server.resources)
+    cluster_managers['c1'].get_vm_resources.return_value = change(GUESTS_C1)
+
+
+def test_runtime_a_guest_on_another_node_has_its_notes_asked_again_at_once(app_for):
+    # MK Dec 2026 - the server does not hand out a read for a guest that is on another node since (a
+    # guest made anew on its id there looks the same): the list asks again as the row shows the move,
+    # not at its next minute, and does not keep showing what it had
+    app = app_for(layout='modern', clock=True)
+    page = app.page
+    _resources(app, 'modern')
+    _pick(app, 'notes')
+    _row(page, 'web01').locator('[data-notes="ok"]').wait_for(timeout=5000)
+    asked = len([u for u in app.server.urls if '/guest-notes?vmids=' in u])
+    _relist(app, lambda rows: [dict(g, node='pve2') if g['vmid'] == 100 else dict(g) for g in rows])
+    page.clock.run_for(16000)
+    cell = _row(page, 'web01').locator('td[data-col="notes"] [data-notes]')
+    for _ in range(50):
+        if cell.count() and cell.get_attribute('data-notes') == 'pending':
+            break
+        page.wait_for_timeout(100)
+    assert cell.get_attribute('data-notes') == 'pending'
+    assert len([u for u in app.server.urls if '/guest-notes?vmids=' in u]) > asked
+    assert not app.errors, app.errors
+
+
+def test_runtime_notes_search_looks_again_when_another_guest_takes_the_place_of_one(app_for):
+    # MK Dec 2026 - a notes: search that saw every guest, then web01 goes and web03 comes in the same
+    # update, so the list has as many guests as before: the search asks again and finds web03
+    app = app_for(layout='modern', clock=True)
+    guest_index.ingest('c1', 'qemu', 102, {'name': 'tpl01', 'description': ''}, 'stopped', 'pve1')
+    guest_index.ingest('c1', 'lxc', 200, {'hostname': 'ct01', 'description': ''}, 'running', 'pve2')
+    guest_index.ingest('c1', 'qemu', 103, {'name': 'web03', 'description': 'restore on sundays only'}, 'running', 'pve1')
+    page = app.page
+    _resources(app, 'modern')
+    page.locator('input[placeholder="Search by name or ID..."]').first.fill('notes:sundays')
+    page.wait_for_function(ONLY_WEB01, timeout=6000)
+    page.wait_for_function('() => document.querySelector("[data-notes-search]").innerText === '
+                           '"Searched the notes of every guest"', timeout=6000)
+    asked = len([u for u in app.server.urls if '/guest-notes?q=' in u])
+    _relist(app, lambda rows: [dict(g, vmid=103, name='web03') if g['vmid'] == 100 else dict(g) for g in rows])
+    page.clock.run_for(16000)
+    page.wait_for_function('''() => { const rs = document.querySelectorAll("table tbody tr");
+        return rs.length === 1 && rs[0].innerText.includes("web03"); }''', timeout=8000)
+    assert len([u for u in app.server.urls if '/guest-notes?q=' in u]) > asked
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_guest_put_in_another_pool_shows_it_in_the_list(app_for):
+    # MK Dec 2026 - the list skips an update that changes nothing it shows; the pool is shown now
+    app = app_for(layout='modern', clock=True)
+    page = app.page
+    _resources(app, 'modern')
+    _pick(app, 'pool')
+    pool = _row(page, 'web01').locator('td[data-col="pool"]')
+    assert pool.inner_text() == 'prod'
+    _relist(app, lambda rows: [dict(g, pool='dev') if g['vmid'] == 100 else dict(g) for g in rows])
+    page.clock.run_for(16000)
+    for _ in range(50):
+        if pool.inner_text() == 'dev':
+            break
+        page.wait_for_timeout(100)
+    assert pool.inner_text() == 'dev'
     assert not app.errors, app.errors
 
 
