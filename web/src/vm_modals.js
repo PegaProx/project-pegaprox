@@ -5617,7 +5617,9 @@
             const runPrereqs = async () => {
                 if (!form.cluster_ids.length) { setPrereqError(t('mcevpnPrereqPickFirst') || 'Select at least one cluster first.'); return; }
                 const mine = ++prereqSeq.current;
-                setPrereqLoading(true); setPrereqError(null);
+                // LW Dec 2026 - the last list goes with a new run: one that fails must not
+                // count with the new list between the nodes (#1154)
+                setPrereqLoading(true); setPrereqError(null); setPrereqData(null);
                 runUnderlay(mine);
                 try {
                     const r = await authFetch(`${API_URL}/multi-sdn/prerequisites`, {
@@ -5648,8 +5650,9 @@
                 return rows;
             })();
             // LW Dec 2026 - a node is ready only once both lists are in and both have it: nothing
-            // failed or unknown, its own probes all made (planned = probed), and not a node the
-            // others could not probe (item address). Until both are in there is no count (#1154)
+            // failed or unknown, its own probes all made (planned = probed), no node it could not
+            // probe for want of an address (left_out), and not a node the others could not probe
+            // (item address). Until both are in, and while they are stale, there is no count (#1154)
             const checksDone = !prereqLoading && !underlayLoading && !!prereqData && !!underlayData;
             const checkRowsReady = (() => {
                 const own = new Set((prereqData?.checks || []).map(nc => `${nc.cluster_id}:${nc.node}`));
@@ -5657,7 +5660,7 @@
                 (underlayData?.checks || []).forEach(uc => { between[`${uc.cluster_id}:${uc.node}`] = uc; });
                 return checkRows.filter(r => {
                     const k = `${r.cluster_id}:${r.node}`, u = between[k];
-                    return own.has(k) && !!u && (u.planned || 0) === (u.probed || 0)
+                    return own.has(k) && !!u && (u.planned || 0) === (u.probed || 0) && !(u.left_out > 0)
                         && !u.items.some(i => i.id === 'address')
                         && r.items.every(i => i.status === 'ok' || i.status === 'warn');
                 }).length;
@@ -5849,7 +5852,8 @@
             // LW Dec 2026 - per span, only the answer of the last request counts: a read sent
             // before a Verify or a Stop and answered after it would put the old check back
             // (and hide Stop while the alerts are on). While one of those runs, no read starts
-            // for that span at all; it brings the fresh state itself (#1154)
+            // for that span at all; it brings the fresh state itself. Verify and Stop never run
+            // side by side either: the answer of the one sent first would be dropped (#1154)
             const verifySeq = useRef({});
             const verifyWriting = useRef({});
             const nextVerify = (vid) => (verifySeq.current[vid] = (verifySeq.current[vid] || 0) + 1);
@@ -5866,6 +5870,7 @@
                 } catch (e) { if (lastVerify(vid, n)) setVerify(vid, { error: String(e?.message || e) }); }
             };
             const runVerify = async (vid) => {
+                if (verifyWriting.current[vid]) return;
                 const n = nextVerify(vid);
                 verifyWriting.current[vid] = true;
                 setVerify(vid, { busy: true, error: null });
@@ -5879,16 +5884,18 @@
                 finally { verifyWriting.current[vid] = false; setVerify(vid, { busy: false }); }
             };
             const stopWatch = async (vid) => {
+                if (verifyWriting.current[vid]) return;
                 if (!window.confirm(t('mcevpnWatchStopConfirm'))) return;
                 const n = nextVerify(vid);
                 verifyWriting.current[vid] = true;
+                setVerify(vid, { stopping: true });
                 try {
                     const r = await authFetch(`${API_URL}/multi-sdn/vnets/${vid}/verify`, { method: 'DELETE' });
                     const j = r ? await r.json().catch(() => null) : null;
                     if (r?.ok && j) { if (lastVerify(vid, n)) setVerify(vid, { data: j, error: null }); }
                     else addToast(t('error'), (j && j.error) || t('mcevpnVerifyFailed'), 'error');
                 } catch (e) { addToast(t('error'), e.message, 'error'); }
-                finally { verifyWriting.current[vid] = false; }
+                finally { verifyWriting.current[vid] = false; setVerify(vid, { stopping: false }); }
             };
             const downloadRunbook = async (v) => {
                 try {
@@ -6004,7 +6011,7 @@
                                                                 {done && <span data-evpn-verify-status={d.status} className={`px-1.5 py-0.5 rounded text-[11px] font-semibold ${verifyChip(d.status)}`}>{verifyWord(d.status)}</span>}
                                                             </span>
                                                             <div className="flex items-center gap-2">
-                                                                <button disabled={vs.busy} onClick={() => runVerify(v.id)} className="px-2.5 py-1.5 rounded-lg text-xs bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25 border border-cyan-500/30 disabled:opacity-50">{vs.busy ? t('mcevpnVerifyChecking') : t('mcevpnVerify')}</button>
+                                                                <button disabled={vs.busy || vs.stopping} onClick={() => runVerify(v.id)} className="px-2.5 py-1.5 rounded-lg text-xs bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25 border border-cyan-500/30 disabled:opacity-50">{vs.busy ? t('mcevpnVerifyChecking') : t('mcevpnVerify')}</button>
                                                                 <button onClick={() => downloadRunbook(v)} className="px-2.5 py-1.5 rounded-lg text-xs bg-proxmox-dark text-gray-300 hover:text-white border border-proxmox-border flex items-center gap-1.5"><Icons.Download />{t('mcevpnRunbook')}</button>
                                                             </div>
                                                         </div>
@@ -6040,7 +6047,7 @@
                                                         {d && (
                                                             <div data-evpn-watch={d.watch ? 'on' : 'off'} className="text-[11px] text-gray-500 flex items-center gap-2 flex-wrap">
                                                                 <span>{d.watch ? t('mcevpnWatchOn').replace('{at}', when(d.watch.at)).replace('{by}', d.watch.by || '') : t('mcevpnWatchOff')}</span>
-                                                                {d.watch && <button disabled={vs.busy} onClick={() => stopWatch(v.id)} className="text-cyan-300 hover:text-white underline disabled:opacity-50">{t('mcevpnWatchStop')}</button>}
+                                                                {d.watch && <button disabled={vs.busy || vs.stopping} onClick={() => stopWatch(v.id)} className="text-cyan-300 hover:text-white underline disabled:opacity-50">{t('mcevpnWatchStop')}</button>}
                                                             </div>
                                                         )}
                                                     </div>
@@ -6123,7 +6130,7 @@
                                             <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
                                                 <span className="text-sm font-medium text-gray-300 flex items-center gap-2">
                                                     <svg className="w-4 h-4 text-blue-400" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="10"/></svg>
-                                                    {t('mcevpnPrereqTitle') || 'EVPN Prerequisites'} {checksDone && checkRows.length > 0 && <span data-evpn-ready="" className="text-xs text-green-400">({checkRowsReady}/{checkRows.length} {t('mcevpnPrereqReady') || 'nodes ready'})</span>}
+                                                    {t('mcevpnPrereqTitle') || 'EVPN Prerequisites'} {checksDone && !underlayStale && checkRows.length > 0 && <span data-evpn-ready="" className="text-xs text-green-400">({checkRowsReady}/{checkRows.length} {t('mcevpnPrereqReady') || 'nodes ready'})</span>}
                                                 </span>
                                                 <div className="flex items-center gap-2">
                                                     {/* LW Dec 2026 - what the guests send; the underlay has to carry it plus VXLAN (#1154) */}
