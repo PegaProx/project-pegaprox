@@ -69,11 +69,12 @@ A deploy asks what the routes that do each part on their own ask:
 A name that is no account, and one of another tenant for an account below a global admin, get the
 same answer (400, `field: access`), and only an account that may hand out VMs at all is told: a
 deploy is no way to find out which names exist. A template build and the clone can take a while, so
-the job weighs the rule again right before it writes it: when the deploying account lost
-`admin.users` or a permission of the rule in the meantime, or an account it names was deleted, made
-again under the same name or moved to another tenant, the deploy fails at Access and writes no rule.
-The pool is weighed the same way: an account that lost `pool.assign`, or is gone, puts the VM into
-no pool, and the deploy fails at Access.
+the job weighs the rule again right before it writes it: when the deploying account was disabled,
+deleted or made again under its name, lost `admin.users` or a permission of the rule in the
+meantime, or an account it names was deleted, made again under the same name or moved to another
+tenant, the deploy fails at Access and writes no rule. The pool is weighed the same way: an account
+that was disabled, is gone or made again, lost `pool.assign`, or is now confined on the cluster puts
+the VM into no pool, and the deploy fails at Access.
 
 The tenant quota counts a VM cloned from a library template that is already on the cluster with the
 disk that template has, which an edit of the image does not change.
