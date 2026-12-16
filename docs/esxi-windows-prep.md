@@ -65,7 +65,11 @@ the guest gets both back.
 
 PegaProx reads `firstboot.json` and the log through the guest agent and puts the outcome
 into the migration log; anything that did not work is a warning of the migration, never a
-failed migration.
+failed migration. The account PegaProx uses on the cluster needs the guest agent privileges
+for that: on Proxmox VE 9 `VM.GuestAgent.FileRead` and `VM.GuestAgent.Unrestricted` besides
+`VM.GuestAgent.Audit`, on Proxmox VE 8 `VM.Monitor` (`esxiWindows` in
+[Proxmox VE permissions](proxmox-permissions.md)). The review of the migration warns when they
+are missing.
 
 ## When it does not run, and what then
 
@@ -77,6 +81,7 @@ failed migration.
 | the injection failed after the copy | the NICs go back to the model of the source, the disks to the controller and bus of the source |
 | the driver package was not on the ISO, or the first boot could not be staged | the NICs go back to the model of the source (nothing would install the VirtIO network driver), the disks to the controller of the source |
 | the guest agent does not answer in the first boot, or `vioscsi` is not bound | the disks stay on (or go back to) SATA, warning |
+| Proxmox VE refuses the guest agent calls to the account (privileges missing) | no wait for the report, the disks stay on (or go back to) SATA, warning naming the privileges |
 | the second boot from VirtIO SCSI does not come up | the boot disk goes back to SATA and the guest starts from there, warning |
 
 A boot disk left on SATA or on the controller of the source can be moved to VirtIO SCSI later
