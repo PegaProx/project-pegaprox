@@ -374,10 +374,12 @@ def test_runtime_migrate_in_a_row_opens_the_wizard_for_that_guest(esxi):
     page = app.page
     open_host(page)
     page.locator('[data-esxi-row-migrate="vm-2"]').click()
-    page.locator('[data-v2p-wizard]').wait_for(timeout=8000)
+    page.locator('[data-v2p-wizard="vm-2"]').wait_for(timeout=8000)
     assert ('GET', '/api/vmware/v1/vms/vm-2/migration-plan') in app.server.calls
-    # the guest it migrates is the one open behind it
-    assert page.locator('[data-cr-esxi-guest="vm-2"]').count() == 1
+    # the wizard of the page (cr_esxi_migrate.js) names the guest it migrates; the plan names no target
+    # cluster, and it says so
+    assert page.locator('[data-cr-upd-dialog="esxi-migrate"] .cr-sp-title').inner_text().strip() == 'Migrate win2025 to Proxmox VE'
+    page.locator('[data-v2p-no-targets]').wait_for(timeout=3000)
     assert not app.errors, app.errors
 
 

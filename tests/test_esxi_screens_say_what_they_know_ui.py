@@ -277,7 +277,12 @@ def _steps(card):
     return card.locator('[data-v2p-step]').evaluate_all('els => els.map(e => [e.dataset.v2pStep, e.dataset.v2pStepState])')
 
 
-@pytest.mark.parametrize('layout', LAYOUTS)
+# Corporate Redesigned lists what is missing in the Review step of a wizard of its own
+# (tests/test_esxi_wizard_corp_redesigned_ui.py)
+OWN_WIZARD = 'Corporate Redesigned migrates in a wizard of its own, tested in test_esxi_wizard_corp_redesigned_ui.py'
+
+
+@pytest.mark.parametrize('layout', ['modern', pytest.param('corporate-redesigned', marks=pytest.mark.skip(reason=OWN_WIZARD))])
 def test_runtime_start_says_why_it_stays_off(esxi, layout):
     app = esxi(layout=layout)
     page = app.page
@@ -416,12 +421,15 @@ def test_runtime_the_words_speak_german(esxi):
     page.locator('[data-esxi-tab="guests"]', has_text='Gäste').click()
     page.locator('[data-esxi-guest="vm-1"]').click()
     page.locator('[data-esxi-vm-migrate]').click()
-    page.locator('option', has_text='Select cluster...').first.wait_for(state='attached', timeout=5000)
-    _pick_target(page)
-    page.locator('button', has_text='Prüfen und starten').click()
-    page.locator('[data-v2p-start-why]').wait_for(timeout=5000)
-    assert page.locator('[data-v2p-start-why]').inner_text().strip() == \
-        'Zum Starten das ESXi-Passwort im Schritt Ziel eingeben. Die Prüfung läuft ohne es.'
+    # the wizard of the redesign: what the start still needs is listed on its Review step
+    page.locator('[data-v2p-target-storage]').select_option('local-lvm')
+    while page.locator('[data-v2p-next]').count():
+        page.locator('[data-v2p-next]').click()
+        page.wait_for_timeout(100)
+    page.locator('[data-v2p-check="password"]').wait_for(timeout=5000)
+    assert page.locator('[data-v2p-check="password"]').inner_text().strip().startswith('Das ESXi-Passwort fehlt.')
+    page.locator('[data-v2p-support-ack]').check()
+    assert page.locator('[data-v2p-start-why]').inner_text().strip() == 'Das ESXi-Passwort fehlt.'
     _shot(page, 'corporate-redesigned-start-why-de.png')
     assert not app.errors, app.errors
 

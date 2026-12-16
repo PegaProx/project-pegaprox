@@ -545,7 +545,7 @@ def test_runtime_an_account_that_may_not_migrate_sees_no_runs(runs):
 
 
 def test_runtime_a_started_migration_opens_in_its_panel(runs):
-    from test_esxi_mapping_verify import WIZ_DRY, WIZ_PLAN, _pick_target
+    from test_esxi_mapping_verify import WIZ_DRY, WIZ_PLAN
     started = _run('m1', 'vm-1', 'legacy01', 'running', 'planning', 0, _t('13:00:00'),
                    phase_times=_times(('planning', '13:00:00', None)))
     app = runs(extra={('GET', '/api/vmware/v1/vms/vm-1/migration-plan'): (200, WIZ_PLAN),
@@ -555,12 +555,15 @@ def test_runtime_a_started_migration_opens_in_its_panel(runs):
     P.open_host(page)
     page.locator('[data-esxi-row-migrate="vm-1"]').click()
     page.locator('[data-v2p-wizard]').wait_for(timeout=8000)
-    page.locator('option', has_text='Select cluster...').first.wait_for(state='attached', timeout=5000)
-    _pick_target(page)
-    page.locator('input[placeholder="ESXi password"]').fill('pw')
-    page.locator('button', has_text='Review and start').click()
-    page.get_by_text('The plan fits the target node.').first.wait_for(timeout=5000)
-    page.locator('label', has_text='keep this in mind').locator('input').check()
+    # the wizard of the page (cr_esxi_migrate.js, its own tests in test_esxi_wizard_corp_redesigned_ui.py)
+    page.locator('[data-v2p-target-storage]').select_option('local-lvm')
+    page.locator('[data-v2p-next]').click()
+    page.locator('[data-v2p-esxi-password]').fill('pw')
+    while page.locator('[data-v2p-next]').count():
+        page.locator('[data-v2p-next]').click()
+        page.wait_for_timeout(100)
+    page.locator('[data-v2p-check="check"][data-v2p-check-state="ok"]').wait_for(timeout=5000)
+    page.locator('[data-v2p-support-ack]').check()
     page.locator('[data-v2p-start]').click()
     # the wizard is gone, the new run is open beside the Migrations tab
     page.locator('[data-v2p-wizard]').wait_for(state='detached', timeout=5000)
