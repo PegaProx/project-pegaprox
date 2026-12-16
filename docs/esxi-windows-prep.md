@@ -168,9 +168,10 @@ volume as `unusedN` after it was attached again, delete only that line from
 
 ## With a Windows login (optional)
 
-With `guest_prep: true`, `guest_user` and `guest_password` (in the wizard: "Prepare Windows
-in the running guest"), PegaProx prepares the guest before the copy as well, over the
-guest operations of the ESXi host. This needs the ESXi server connected over SOAP, the
+With `guest_prep: true`, `guest_user` and `guest_password` (in the migration wizard: the
+Windows step, "Optional: prepare inside the guest before the copy", switch "Prepare Windows in
+the guest before the copy"), PegaProx prepares the guest before the copy as well, over the
+guest operations of the ESXi host. This needs the ESXi host connected over SOAP, the
 ESXi guest tools running in the guest and an account with a full administrator token: with
 UAC on, that is the built-in Administrator (or a domain admin where UAC remote restrictions
 are off). The login is used for this and nothing else; it is never stored, logged or
