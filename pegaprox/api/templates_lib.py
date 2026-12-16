@@ -699,6 +699,9 @@ def add_custom_template():
     built-in catalog entries: name, image_url required; the rest gets sane
     defaults if omitted. sha256: the checksum a download is held against."""
     body = request.get_json(silent=True) or {}
+    # an array or a bare value has no fields to read: a 400 as for the edit, not a 500
+    if not isinstance(body, dict):
+        return jsonify({'error': 'the body is a JSON object'}), 400
     f, bad = _custom_fields(body)
     if bad:
         return bad

@@ -341,6 +341,15 @@ def test_a_field_that_is_no_text_is_refused_at_its_field(admin, over, field):
     assert r.status_code == 400 and r.get_json()['field'] == field, r.get_json()
 
 
+@pytest.mark.parametrize('body', [[IMG], ['x'], 'https://mirror.example.org/x.img', 42, True])
+def test_a_body_that_is_no_object_is_refused_by_add_and_edit(admin, body):
+    r = admin.post('/api/templates/custom', json=body)
+    assert r.status_code == 400 and 'JSON object' in r.get_json()['error'], (r.status_code, r.get_data(as_text=True)[:200])
+    img = _add(admin)
+    r = admin.put(f"/api/templates/custom/{img['id']}", json=body)
+    assert r.status_code == 400 and 'JSON object' in r.get_json()['error']
+
+
 def test_a_template_deploy_hands_its_worker_the_image_it_counted(api, admin, monkeypatch):
     import threading
     started = []

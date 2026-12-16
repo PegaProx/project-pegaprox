@@ -567,7 +567,7 @@ def test_runtime_modern_and_cloud_folds_show_whether_they_are_open(open_app, lay
     _no_errors(app)
 
 
-MASKED = 'https://****@mirror.example/company.qcow2'
+MASKED = 'https://****@192.0.2.10/company.qcow2'
 
 
 def _masked_images():
@@ -638,4 +638,74 @@ def test_runtime_the_image_dialog_of_modern_and_cloud_is_a_dialog(open_app, layo
     # and the focus is back on the button that opened it
     assert _wait(page, lambda: page.evaluate("() => document.activeElement && document.activeElement.dataset.tplEdit") == 'c0ffee12')
     assert ('PUT', '/api/templates/custom/c0ffee12') not in app.server.calls
+    _no_errors(app)
+
+
+def test_runtime_the_progress_lists_the_steps_the_deploy_takes(open_app):
+    # LW Dec 2026 - a VM that stays stopped has no start step, and a pool without accounts is the
+    # access step from the start, as the job puts the VM into it there (#1220)
+    app = open_app(progress=[RUNNING])
+    page = _page(app)
+    _deploy(page, 'b1')
+    start = page.locator('[data-cr-bp-dep="start"]')
+    if start.is_checked():
+        start.uncheck()
+    _fold(page, 'access')
+    pool = page.locator('[data-cr-bp-dep="pool"]')
+    assert _wait(page, lambda: pool.locator('option').count() == 3)
+    pool.select_option('team')
+    page.locator('[data-cr-bp-dep="password"]').fill('pw')
+    _go(page)
+    assert _wait(page, lambda: ('POST', DEP.format('b1')) in app.server.calls)
+    body = _sent(app, 'b1')
+    assert body['start'] is False and body['pool'] == 'team' and 'access' not in body, body
+    _need(page, '[data-cr-bp-progress="d1"]', 'the progress view opens')
+    steps = page.evaluate("() => [...document.querySelectorAll('[data-cr-bp-step]')].map(s => s.dataset.crBpStep)")
+    assert 'start' not in steps and 'access' in steps, steps
+    _no_errors(app)
+
+
+MANY = [{'username': f'u{i:02d}', 'display_name': f'u{i:02d}', 'enabled': True} for i in range(52)]
+
+
+def _pick_many(page, attr):
+    for i in range(50):
+        page.locator(f'[{attr}="u{i:02d}"]').check()
+
+
+def test_runtime_a_deploy_hands_the_vm_to_no_more_accounts_than_the_server_takes(open_app):
+    app = open_app(progress=[RUNNING])
+    app.server.extra[('GET', '/api/users')] = (200, MANY)
+    page = _page(app)
+    _deploy(page, 'b1')
+    _fold(page, 'access')
+    _need(page, '[data-cr-bp-acc-user="u51"]', 'the accounts are listed')
+    _pick_many(page, 'data-cr-bp-acc-user')
+    # 50 picked: the server would refuse the 51st, so it cannot be ticked
+    assert page.locator('[data-cr-bp-acc-user="u50"]').is_disabled() and page.locator('[data-cr-bp-acc-user="u51"]').is_disabled()
+    assert not page.locator('[data-cr-bp-acc-user="u00"]').is_disabled()
+    assert '50' in page.locator('[data-cr-bp-acc-max]').inner_text()
+    page.locator('[data-cr-bp-acc-user="u00"]').uncheck()
+    assert page.locator('[data-cr-bp-acc-max]').count() == 0 and not page.locator('[data-cr-bp-acc-user="u50"]').is_disabled()
+    page.locator('[data-cr-bp-acc-user="u50"]').check()
+    page.locator('[data-cr-bp-dep="password"]').fill('pw')
+    _go(page)
+    assert _wait(page, lambda: ('POST', DEP.format('b1')) in app.server.calls)
+    users = _sent(app, 'b1')['access']['users']
+    assert len(users) == 50 and 'u00' not in users and 'u50' in users
+    _no_errors(app)
+
+
+def test_runtime_modern_picks_no_more_accounts_than_the_server_takes(open_app):
+    server = _MdSrv(bundle=BUNDLE, layout='modern', blueprints=[copy.deepcopy(WEB)])
+    server.extra[('GET', '/api/users')] = (200, MANY)
+    app = open_app(layout='modern', server=server)
+    page = _md_page(app)
+    page.locator('[data-bp-deploy="b1"]').click()
+    _need(page, '[data-bp-deploy-form="b1"]', 'Deploy opens the dialog')
+    _fold(page, 'access', 'data-bp-more')
+    _need(page, '[data-bp-acc-user="u51"]', 'the accounts are listed')
+    _pick_many(page, 'data-bp-acc-user')
+    assert page.locator('[data-bp-acc-user="u51"]').is_disabled() and not page.locator('[data-bp-acc-user="u00"]').is_disabled()
+    assert '50' in page.locator('[data-bp-acc-max]').inner_text()
     _no_errors(app)

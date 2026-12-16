@@ -1220,12 +1220,29 @@ def _missing(caller, perm, ha_locked=False):
     return jsonify({'error': error, 'code': 'MISSING_PERMISSION', 'required': perm}), 403
 
 
-def grant_basis(accounts, session):
-    """What the job asks again before it writes the VM ACL row: the identity of each account
-    (when it was made: one deleted and made again under its name is another) and how the
-    caller signed in (an API token acts under its own role)"""
+def grant_basis(accounts, session, by):
+    """What the job asks again before it writes the VM ACL row or the pool: the identity of
+    each account (when it was made: one deleted and made again under its name is another),
+    the same of the deploying account (by, its record) and how it signed in (an API token
+    acts under its own role)"""
     return {'accounts': {u: (a.get('created_at') or '') for u, a in accounts.items()},
+            'by': (by or {}).get('created_at') or '',
             'session': {'api_token': bool(session.get('api_token')), 'role': session.get('role')}}
+
+
+def _deployer(user, basis, known):
+    """(the deploying account as the routes weigh it, None) or (None, why it acts no more).
+    MK Dec 2026 - what require_auth asks of every request: the account is there, is the one
+    that started the deploy, and is not disabled (#1220)"""
+    from pegaprox.utils.auth import build_authz_user, mirror_switched_off
+    acct = known.get(user)
+    if not isinstance(acct, dict):
+        return None, f'{user} is no account any more'
+    if (acct.get('created_at') or '') != basis.get('by'):
+        return None, f'{user} is not the account that started the deploy'
+    if not acct.get('enabled', True) or mirror_switched_off(acct):
+        return None, f'{user} is disabled'
+    return build_authz_user(user, basis.get('session') or {}), None
 
 
 def grant_refused(cluster_id, access, user, basis):
@@ -1233,14 +1250,13 @@ def grant_refused(cluster_id, access, user, basis):
     MK Dec 2026 - the route weighed it, and a template build and the clone can take long
     enough for a right to be taken away or an account to be replaced: the row is a grant,
     so it is weighed again, as the VM ACL route would, right before it is written (#1220)"""
-    from pegaprox.utils.auth import build_authz_user
     from pegaprox.api.users import grant_refusal
     if not isinstance(basis, dict):
         return 'nothing to weigh the grant against'
     known = load_users()
-    if not isinstance(known.get(user), dict):
-        return f'{user} is no account any more'
-    caller = build_authz_user(user, basis.get('session') or {})
+    caller, why = _deployer(user, basis, known)
+    if why:
+        return why
     if not _holds(caller, 'admin.users'):
         return f'{user} no longer holds admin.users'
     stamps = basis.get('accounts') or {}
@@ -1251,17 +1267,21 @@ def grant_refused(cluster_id, access, user, basis):
     return grant_refusal(caller, cluster_id, subjects=access['users'], permissions=_access_perms(access))
 
 
-def pool_refused(user, basis):
+def pool_refused(cluster_id, user, basis):
     """Why the deploying account may no longer put the VM into its pool, or None.
     MK Dec 2026 - a pool hands the VM to everyone its grants reach, so pool.assign is asked
-    again right before, like the grant (#1220)"""
-    from pegaprox.utils.auth import build_authz_user
+    again right before, like the grant, and so is the route's refusal of a caller confined
+    to some guests of the cluster (#1220)"""
+    from pegaprox.api.helpers import caller_is_scoped
     if not isinstance(basis, dict):
         return 'nothing to weigh the pool against'
-    if not isinstance(load_users().get(user), dict):
-        return f'{user} is no account any more'
-    if not _holds(build_authz_user(user, basis.get('session') or {}), 'pool.assign'):
+    caller, why = _deployer(user, basis, load_users())
+    if why:
+        return why
+    if not _holds(caller, 'pool.assign'):
         return f'{user} no longer holds pool.assign'
+    if caller_is_scoped(caller, cluster_id):
+        return f'{user} is confined to some guests of this cluster'
     return None
 
 
@@ -1386,7 +1406,7 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
         if pool or access:
             _update(dep_id, step='access')
         if pool:
-            why = pool_refused(user, extra.get('grant'))
+            why = pool_refused(cluster_id, user, extra.get('grant'))
             if why:
                 raise RuntimeError(f"putting the VM into pool {pool} refused: {why}")
             pr = add_to_pool(mgr, pool, vmid)
@@ -1445,9 +1465,9 @@ def _deploy_rights(caller, cluster_id, mgr, start, ha, pool, access):
         aerr = _authz_object_write(cluster_id, subjects=access['users'], permissions=_access_perms(access))
         if aerr:
             return None, aerr
-        basis = grant_basis(accounts, request.session)
+        basis = grant_basis(accounts, request.session, caller)
     elif pool:
-        basis = grant_basis({}, request.session)
+        basis = grant_basis({}, request.session, caller)
     from pegaprox.core.manager import CreateRefused
     try:
         if ha and ha['group']:

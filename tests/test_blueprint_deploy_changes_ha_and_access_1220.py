@@ -342,7 +342,7 @@ def _pooled(seed, db, pool, user='root', **who):
     """The extra a route hands the job for a pool: the pool and what pool.assign is weighed
     against again (the deploying account's session)"""
     seed.user(user, **(who or {'role': 'admin'}))
-    return {'pool': pool, 'grant': bpmod.grant_basis({}, {})}
+    return {'pool': pool, 'grant': bpmod.grant_basis({}, {}, db.get_user(user))}
 
 
 def test_the_vm_goes_into_the_pool_once_it_is_configured(api, seed, db):
@@ -413,6 +413,46 @@ def test_an_account_gone_while_the_vm_was_built_puts_it_into_no_pool(api, seed, 
     assert row['status'] == 'failed' and 'tim' in row['error'] and _pool_puts(m) == []
 
 
+def _tim_pools(api, seed, db, change):
+    """A deploy of tim, who may put a VM into a pool when he asks; `change` is what happens
+    to his account while the VM is built"""
+    extra = _pooled(seed, db, 'team', user='tim', permissions=['vm.create', 'pool.assign'])
+    change()
+    m = _job_mgr()
+    m._api_put.return_value = _Resp()
+    return _job(api, db, extra=extra, mgr=m, user='tim')
+
+
+def test_an_account_that_still_may_put_the_vm_into_the_pool_does(api, seed, db):
+    m, row = _tim_pools(api, seed, db, lambda: None)
+    assert row['status'] == 'completed', row['log']
+    assert len(_pool_puts(m)) == 1
+
+
+def test_an_account_made_again_under_the_deployers_name_puts_the_vm_into_no_pool(api, seed, db):
+    # MK Dec 2026 - the new tim holds pool.assign as well, but he did not ask for the deploy (#1220)
+    def again():
+        db.conn.execute("DELETE FROM users WHERE username = 'tim'")
+        db.conn.commit()
+        seed.user('tim', permissions=['vm.create', 'pool.assign'])
+    m, row = _tim_pools(api, seed, db, again)
+    assert row['status'] == 'failed' and row['step'] == 'access' and 'started the deploy' in row['error'], row
+    assert _pool_puts(m) == [] and not m.vm_action.called
+
+
+def test_an_account_disabled_while_the_vm_was_built_puts_it_into_no_pool(api, seed, db):
+    m, row = _tim_pools(api, seed, db, lambda: seed.user('tim', enabled=False, permissions=['vm.create', 'pool.assign']))
+    assert row['status'] == 'failed' and row['step'] == 'access' and 'disabled' in row['error'], row
+    assert _pool_puts(m) == [] and not m.vm_action.called
+
+
+def test_an_account_confined_on_the_cluster_while_the_vm_was_built_puts_it_into_no_pool(api, seed, db):
+    # the route refuses a caller with a VM ACL row on the cluster: the job asks it again
+    m, row = _tim_pools(api, seed, db, lambda: seed.vm_acl('c1', 100, ['tim'], permissions=['vm.view']))
+    assert row['status'] == 'failed' and row['step'] == 'access' and 'confined' in row['error'], row
+    assert _pool_puts(m) == [] and not m.vm_action.called
+
+
 def test_a_job_with_nothing_to_weigh_the_pool_against_puts_it_into_no_pool(api, seed, db):
     seed.user('root', role='admin')
     m = _job_mgr()
@@ -421,11 +461,13 @@ def test_a_job_with_nothing_to_weigh_the_pool_against_puts_it_into_no_pool(api, 
     assert row['status'] == 'failed' and _pool_puts(m) == []
 
 
-def test_the_route_hands_the_job_what_the_pool_is_weighed_against(api, seed, lab, no_thread):
+def test_the_route_hands_the_job_what_the_pool_is_weighed_against(api, seed, db, lab, no_thread):
     r = _deploy(lab.admin, lab.bid, start=False, pool='team')
     assert r.status_code == 202, r.get_json()
     extra = no_thread[0][13]
     assert extra['pool'] == 'team' and extra['grant']['session']['api_token'] is False
+    # who deployed: the job asks whether it is still that account
+    assert extra['grant']['by'] == db.get_user('root')['created_at'] != ''
 
 
 def test_a_vm_without_a_pool_goes_into_none(api, db):
@@ -452,10 +494,10 @@ def _acl(db, vmid=150):
     return dict(r) if r else None
 
 
-def _basis(db, *names):
-    """The grant basis the route hands the job for `names`"""
+def _basis(db, *names, by='root'):
+    """The grant basis the route hands the job of `by` for `names`"""
     users = {n: db.get_user(n) for n in names}
-    return bpmod.grant_basis(users, {})
+    return bpmod.grant_basis(users, {}, db.get_user(by))
 
 
 def test_the_job_hands_the_vm_to_the_accounts_once_it_is_there(api, seed, db):
@@ -566,6 +608,7 @@ def test_the_route_hands_the_job_what_the_grant_is_weighed_against(api, seed, db
     assert r.status_code == 202, r.get_json()
     grant = no_thread[0][13]['grant']
     assert grant['accounts'] == {'tess': db.get_user('tess')['created_at']} and grant['session']['api_token'] is False
+    assert grant['by'] == db.get_user('tim')['created_at'] != ''
 
 
 # --- the grant, weighed again when the job writes it -------------------------------------
@@ -574,7 +617,7 @@ def _granting_job(api, seed, db, tenants=False):
     seed.user('tess', tenant_id='t_a' if tenants else 'default')
     seed.user('tim', tenant_id='t_a' if tenants else 'default', permissions=['vm.create', 'admin.users'])
     access = {'users': ['tess'], 'permissions': ['vm.view'], 'inherit_role': False}
-    return access, _basis(db, 'tess')
+    return access, _basis(db, 'tess', by='tim')
 
 
 def test_a_grant_still_allowed_when_the_job_writes_it_is_written(api, seed, db, tenants):
@@ -606,6 +649,23 @@ def test_an_account_moved_to_another_tenant_while_the_vm_was_built_gets_nothing(
     seed.user('tess', tenant_id='t_b')
     _, row = _job(api, db, extra={'access': access, 'grant': basis}, user='tim')
     assert row['status'] == 'failed' and 'tenant' in row['error'] and _acl(db) is None
+
+
+def test_an_account_disabled_while_the_vm_was_built_grants_nothing(api, seed, db, tenants):
+    access, basis = _granting_job(api, seed, db, tenants=True)
+    seed.user('tim', tenant_id='t_a', enabled=False, permissions=['vm.create', 'admin.users'])
+    m, row = _job(api, db, extra={'access': access, 'grant': basis}, user='tim')
+    assert row['status'] == 'failed' and row['step'] == 'access' and 'disabled' in row['error'], row
+    assert _acl(db) is None and not m.vm_action.called
+
+
+def test_a_deployer_made_again_under_the_name_while_the_vm_was_built_grants_nothing(api, seed, db, tenants):
+    access, basis = _granting_job(api, seed, db, tenants=True)
+    db.conn.execute("DELETE FROM users WHERE username = 'tim'")
+    db.conn.commit()
+    seed.user('tim', tenant_id='t_a', permissions=['vm.create', 'admin.users'])
+    _, row = _job(api, db, extra={'access': access, 'grant': basis}, user='tim')
+    assert row['status'] == 'failed' and 'started the deploy' in row['error'] and _acl(db) is None, row
 
 
 def test_a_job_with_nothing_to_weigh_the_grant_against_grants_nothing(api, seed, db):
