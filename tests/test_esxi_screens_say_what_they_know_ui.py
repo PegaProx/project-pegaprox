@@ -456,13 +456,11 @@ def test_runtime_a_failed_read_is_not_an_empty_list(esxi, layout):
     _server(page)
     cr = _cr(page)
     if cr:
-        # the four views sit in the Source tab of the page
+        # the four lists are panels of the Source tab of the page
         page.locator('[data-esxi-tab="source"]').click()
 
     def view(tab, kind):
-        if cr:
-            page.locator(f'[data-esxi-source="{kind}"]').click()
-        else:
+        if not cr:
             page.locator('button', has_text=re.compile(rf'^\s*{tab}\s*$')).first.click()
     for tab, kind in (('Hosts', 'hosts'), ('Datastores', 'datastores'), ('Networks', 'networks'), ('Clusters', 'clusters')):
         view(tab, kind)

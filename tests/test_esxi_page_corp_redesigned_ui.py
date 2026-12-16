@@ -259,13 +259,11 @@ def test_runtime_the_head_says_how_the_host_answers_and_what_was_read(esxi):
     tabs = page.locator('[data-cr-tabs="esxi"] [role="tab"]').all_inner_texts()
     assert [re.sub(r'\s+', ' ', x).strip() for x in tabs] == ['Guests3', 'Migrations1 waiting', 'Source'], tabs
     assert page.locator('[data-esxi-tab-live]').get_attribute('class').endswith('cr-esxi-tabn-hold')
-    # the Source tab names what could not be read and shows the view Modern has for now
+    # the Source tab has a panel for each list: the one that could not be read says so, the others show theirs
     page.locator('[data-esxi-tab="source"]').click()
-    page.locator('[data-esxi-source="hosts"] .cr-esxi-seg-bad').wait_for(timeout=3000)
-    assert page.locator('[data-esxi-read="hosts"][data-esxi-read-state="error"]').count() == 1
-    page.locator('[data-esxi-source="networks"]').click()
-    page.get_by_text('DMZ').first.wait_for(timeout=3000)
-    assert page.locator('[data-esxi-source="networks"]').get_attribute('aria-selected') == 'true'
+    page.locator('[data-esxi-read="hosts"][data-esxi-read-state="error"]').wait_for(timeout=3000)
+    page.locator('[data-esxi-read="networks"][data-esxi-read-state="ok"]').get_by_text('DMZ').wait_for(timeout=3000)
+    assert page.locator('[data-esxi-read="datastores"][data-esxi-read-state="ok"]').count() == 1
     assert not app.errors, app.errors
 
 
