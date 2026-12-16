@@ -1705,9 +1705,9 @@ def _cc_unreadable(e):
 
 def _cc_body():
     """The JSON object of a write's body, {} for no body. None for a body that does not
-    read as one: taken for an empty one, a withdrawal would go through without its
-    version check and its reason."""
-    if not request.get_data(cache=True).strip():
+    read as one, blanks alone included: taken for an empty one, a withdrawal would go
+    through without its version check and its reason."""
+    if not request.get_data(cache=True):
         return {}
     data = request.get_json(silent=True, force=True)
     return data if isinstance(data, dict) else None

@@ -231,8 +231,8 @@ def test_a_body_that_does_not_pass_stores_nothing(api, seed, why, change):
     assert _rows(seed.db) == [] and _audit(seed.db) == []
 
 
-@pytest.mark.parametrize('raw', ['{"reason": "Bastion retired", "version": 0', '["version", 0]', 'null', '"x"'],
-                         ids=['cut off', 'a list', 'null', 'a string'])
+@pytest.mark.parametrize('raw', ['{"reason": "Bastion retired", "version": 0', '["version", 0]', 'null', '"x"', ' \r\n '],
+                         ids=['cut off', 'a list', 'null', 'a string', 'blanks only'])
 def test_a_body_that_is_no_json_object_withdraws_nothing_and_marks_nothing(api, seed, raw):
     """Read as no body, a withdrawal would skip its version check and lose its reason."""
     _fake(api)
