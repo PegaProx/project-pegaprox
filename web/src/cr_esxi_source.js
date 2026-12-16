@@ -349,6 +349,17 @@
 
         // --- the connection dialog ---------------------------------------------------------------------
 
+        // the sidebar of an account that may add an ESXi host and has none yet: the way to the first one
+        function CrEsxiConnectEntry({ onOpen }) {
+            const { t } = useTranslation();
+            return (
+                <button type="button" className="cr-esxi-sb-entry" onClick={onOpen} data-esxi-connect-first="">
+                    <span className="cr-ico" aria-hidden="true"><Icons.Plus /></span>
+                    <span className="cr-esxi-sb-name">{t('crEsxiConnAddTitle')}</span>
+                </button>
+            );
+        }
+
         const crEsConnStart = (srv) => ({
             name: (srv && srv.name) || '', host: (srv && srv.host) || '', port: String((srv && srv.port) || 443),
             username: (srv && srv.username) || 'root', password: '', ssl_verify: !!(srv && srv.ssl_verify), notes: (srv && srv.notes) || '',

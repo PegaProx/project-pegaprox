@@ -23932,6 +23932,9 @@
             const crLeaveServers = () => { setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
             // the inventory as an ARIA tree (only the node/guest view is a tree)
             const crSideTree = isCorpRedesigned && sidebarViewMode === 'tree';
+            // LW Dec 2026 - the cluster list of the redesign leaves out the stand-in Hypervisor Migration makes of an
+            // ESXi host (core/esxi_cluster.py): the host has its place in the ESXi section, its page is the ESXi page
+            const sideClusters = isCorpRedesigned ? clusters.filter(c => c.cluster_type !== 'esxi') : clusters;
             const crGoAll = () => {
                 crLeaveServers(); setSelectedCluster(null);
                 setSidebarTopology(false); setSidebarWorldmap(false); setSidebarXHM(false);
@@ -24071,6 +24074,13 @@
                 cfgEdit: vmwareConfigEdit, setCfgEdit: setVmwareConfigEdit, cfgSaving: vmwareConfigSaving, cfgNow: vmwareConfigNow,
                 saveCfg: handleVmwareConfigSave, setNet: handleVmwareNetworkChange, setBoot: handleVmwareBootOrderSave,
                 rename: handleVmwareRename, clone: handleVmwareClone, del: handleVmwareDeleteVm, console: openVmwareConsole,
+            } : undefined;
+            // LW Dec 2026 - the ESXi import storage of a node (Proxmox VE, offline) and the ESXi host of PegaProx at the
+            // same address lead to each other: Migrate with PegaProx, or Connect as ESXi host with the address filled in
+            const crEsxiImport = isCorpRedesigned ? {
+                hostAt: (address) => vmwareServers.find(v => String(v.host || '').toLowerCase() === String(address || '').toLowerCase()) || null,
+                open: (vmw) => { setSelectedVMware(vmw); setSelectedCluster(null); setSelectedPBS(null); setVmwareActiveTab('vms'); setVmwareSelectedVm(null); },
+                connect: isAdmin && !haReadOnly ? (address) => { setEditingVMware(null); setEsxiConnPrefill({ host: address || '' }); setShowAddVMware(true); } : null,
             } : undefined;
             // All migrations: the runs of every host; a guest or a run opens on the page of its host
             const crEsxiAll = isCorpRedesigned && sidebarEsxiRuns ? {
@@ -24713,7 +24723,7 @@
 
                                             {/* Grouped Clusters */}
                                             {clusterGroups.map(group => {
-                                                const groupClusters = clusters.filter(c => c.group_id === group.id);
+                                                const groupClusters = sideClusters.filter(c => c.group_id === group.id);
                                                 if (groupClusters.length === 0) return null;
 
                                                 const isCollapsed = collapsedGroups[group.id];
@@ -24789,7 +24799,7 @@
                                             
                                             {/* Ungrouped Clusters */}
                                             {(() => {
-                                                const ungroupedClusters = clusters.filter(c => !c.group_id || !clusterGroups.find(g => g.id === c.group_id));
+                                                const ungroupedClusters = sideClusters.filter(c => !c.group_id || !clusterGroups.find(g => g.id === c.group_id));
                                                 if (ungroupedClusters.length === 0) return null;
                                                 
                                                 return (
@@ -24981,12 +24991,14 @@
                                 )}
                                 
                                 {/* VMware Servers */}
-                                {vmwareServers.length > 0 && (
+                                {/* LW Dec 2026 - the redesign shows the section before the first host as well, to who may add one */}
+                                {(vmwareServers.length > 0 || (isCorpRedesigned && isAdmin && !haReadOnly)) && (
                                     <div className="mt-4 pt-4 border-t border-proxmox-border">
                                         <div className="flex items-center justify-between px-1 mb-2">
                                             <h2 className="text-sm font-semibold text-gray-400 uppercase tracking-wider">ESXi</h2>
                                             {isAdmin && !haReadOnly && (
-                                                <button onClick={() => { setEditingVMware(null); setVmwareForm({ name: '', host: '', port: 443, username: 'root', password: '', ssl_verify: false, notes: '' }); setShowAddVMware(true); }} className="p-1 text-gray-500 hover:text-proxmox-orange rounded transition-colors" title={t('addEsxiServer')}>
+                                                <button onClick={() => { setEditingVMware(null); setVmwareForm({ name: '', host: '', port: 443, username: 'root', password: '', ssl_verify: false, notes: '' }); setShowAddVMware(true); }} className="p-1 text-gray-500 hover:text-proxmox-orange rounded transition-colors" title={isCorpRedesigned ? t('crEsxiConnAddTitle') : t('addEsxiServer')}
+                                                    aria-label={isCorpRedesigned ? t('crEsxiConnAddTitle') : undefined} data-esxi-add="">
                                                     <Icons.Plus className="w-4 h-4" />
                                                 </button>
                                             )}
@@ -24995,6 +25007,9 @@
                                             {/* LW Dec 2026 - Corporate Redesigned: All migrations first, with how many run or wait */}
                                             {esxiRunsEverywhere && (
                                                 <CrEsxiAllRunsEntry active={sidebarEsxiRuns} live={esxiLive} onOpen={openEsxiRuns} />
+                                            )}
+                                            {isCorpRedesigned && vmwareServers.length === 0 && (
+                                                <CrEsxiConnectEntry onOpen={() => { setEditingVMware(null); setEsxiConnPrefill(null); setShowAddVMware(true); }} />
                                             )}
                                             {vmwareServers.map(vmw => {
                                                 const vmwSelected = selectedVMware?.id === vmw.id && !selectedCluster && !selectedPBS;
@@ -25034,7 +25049,8 @@
                                 )}
 
                                 {/* LW: Feb 2026 - corporate VMware inventory tree */}
-                                {isCorporate && selectedVMware && (vmwareHosts.length > 0 || vmwareVms.length > 0) && (
+                                {/* LW Dec 2026 - not in the redesign: its sidebar stays flat, the guests are the Guests tab of the ESXi page */}
+                                {isCorporate && !isCorpRedesigned && selectedVMware && (vmwareHosts.length > 0 || vmwareVms.length > 0) && (
                                     <div className="mt-2 pt-2 border-t border-proxmox-border">
                                         <div className="flex items-center justify-between px-1 mb-1">
                                             <h2 className="text-[11px] font-semibold uppercase tracking-wider" style={{color: '#728b9a'}}>Hosts</h2>
@@ -26547,7 +26563,8 @@
                                                 crTasks={isCorpRedesigned ? tasks : undefined}
                                                 sharedDatastoreRead={isCorpRedesigned ? crDsReadsRef.current[selectedCluster.id] : undefined}
                                                 crSub={isCorpRedesigned ? crDsSub : undefined} onCrSubShown={isCorpRedesigned ? () => setCrDsSub(null) : undefined}
-                                                onOpenGuest={isCorpRedesigned ? (g) => crTaskNav.openGuest(selectedCluster.id, g) : undefined} />
+                                                onOpenGuest={isCorpRedesigned ? (g) => crTaskNav.openGuest(selectedCluster.id, g) : undefined}
+                                                esxiPage={crEsxiImport} />
                                         )}
 
                                         {/* Automation Tab - NS Jan 2026 - Combines Schedules, Tags, Alerts, Affinity, Scripts */}
@@ -33318,7 +33335,7 @@
                                                     </div>
                                                     <div>
                                                         <h3 className="text-white font-semibold">{t('xhmTitle') || 'Hypervisor Migration'}</h3>
-                                                        <p className="text-xs text-gray-500">{t('xhmDesc') || 'Migrate VMs between Proxmox and XCP-ng'}</p>
+                                                        <p className="text-xs text-gray-500">{vmwareServers.length ? t('crEsxiXhmDesc') : t('xhmDesc')}</p>
                                                     </div>
                                                 </div>
 
@@ -33364,6 +33381,23 @@
                                                         </select>
                                                     </div>
                                                 </div>
+
+                                                {/* LW Dec 2026 - an ESXi host as the source: offline only here, its own migration does it live */}
+                                                {(() => {
+                                                    const sc = allClusters.find(c => c.id === xhmForm.source_cluster);
+                                                    const vmw = sc && sc.cluster_type === 'esxi' ? vmwareServers.find(v => v.id === sc.id) : null;
+                                                    if (!vmw) return null;
+                                                    return (
+                                                        <div className="bg-blue-500/5 border border-blue-500/20 rounded-lg p-3 mb-4 flex items-start gap-3" data-xhm-esxi-hint="">
+                                                            <Icons.Info className="w-4 h-4 text-blue-400 flex-shrink-0 mt-0.5" />
+                                                            <div className="flex-1 min-w-0 text-xs text-blue-300/90">{t('crEsxiXhmHint')}</div>
+                                                            <button type="button" onClick={() => openSidebarCluster(sc)} data-xhm-esxi-open=""
+                                                                className="flex-shrink-0 px-2.5 py-1 rounded-md text-xs font-medium bg-blue-500/15 text-blue-300 hover:bg-blue-500/25 border border-blue-500/30">
+                                                                {t('crEsxiXhmOpen')}
+                                                            </button>
+                                                        </div>
+                                                    );
+                                                })()}
 
                                                 {/* Source Node (only for PVE sources) */}
                                                 {xhmForm.source_cluster && (() => { const sc = allClusters.find(c => c.id === xhmForm.source_cluster); return sc && sc.type !== 'xcpng' && sc.cluster_type !== 'xcpng' && sc.type !== 'esxi' && sc.cluster_type !== 'esxi'; })() && (
@@ -33684,7 +33718,7 @@
                                         allClusterGuests={allClusterGuests}
                                         pbsServers={pbsServers}
                                         addToast={addToast}
-                                        onSelectCluster={setSelectedCluster}
+                                        onSelectCluster={openSidebarCluster}
                                         onSelectVm={(cluster, vmid, node, guest) => {
                                             askGuestDetail(cluster, guest || { vmid });
                                             setSelectedCluster(cluster);
@@ -33694,6 +33728,8 @@
                                             setResourcesSubTab('management');
                                         }}
                                         onOpenClusterTab={(cluster, tab, section) => {
+                                            // LW Dec 2026 - the stand-in of an ESXi host has no tab of a cluster: its ESXi page
+                                            if (cluster && cluster.cluster_type === 'esxi') { openSidebarCluster(cluster); return; }
                                             // LW Nov 2026 - Corporate Redesigned has its update manager in a tab of its own
                                             const crUpd = isCorpRedesigned && section === 'updates';
                                             if (crUpd) tab = 'updates';

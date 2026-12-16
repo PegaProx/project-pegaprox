@@ -13240,6 +13240,14 @@
                 crEsxiConnGo: 'Verbinden',
                 crEsxiConnFailed: 'Der ESXi-Host wurde nicht verbunden: {why}',
                 crEsxiConnNotSaved: 'Die Verbindung wurde nicht geändert: {why}',
+                // LW Dec 2026 - where the ESXi area meets the rest: Hypervisor Migration, the ESXi import storage of a node
+                crEsxiXhmDesc: 'VMs zwischen Proxmox VE und XCP-ng migrieren, oder offline von einem ESXi-Host',
+                crEsxiXhmHint: 'Hier zieht ein ESXi-Gast offline um. Seine eigene Migration kopiert ihn im laufenden Betrieb, schaltet erst nach Ihrer Bestätigung um und bereitet Windows dabei vor.',
+                crEsxiXhmOpen: 'ESXi-Host öffnen',
+                crEsxiImportGroup: 'ESXi-Importspeicher (Proxmox VE)',
+                crEsxiImportMigrate: 'Mit PegaProx migrieren',
+                crEsxiImportConnect: 'Als ESXi-Host verbinden',
+                crEsxiImportMigrateHint: 'Proxmox VE importiert von diesem Speicher bei gestopptem Gast. PegaProx migriert dieselben Gäste im laufenden Betrieb und schaltet erst nach Ihrer Bestätigung um.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Ziel maßgeblich, Kopien auf {cluster} abgeschottet ({n}/{total})",
                 srFenceWaiting: "Warten auf {cluster}: {n} abzuschotten",
@@ -27068,6 +27076,14 @@
                 crEsxiConnGo: 'Connect',
                 crEsxiConnFailed: 'The ESXi host was not connected: {why}',
                 crEsxiConnNotSaved: 'The connection was not changed: {why}',
+                // LW Dec 2026 - where the ESXi area meets the rest: Hypervisor Migration, the ESXi import storage of a node
+                crEsxiXhmDesc: 'Migrate VMs between Proxmox VE and XCP-ng, or offline from an ESXi host',
+                crEsxiXhmHint: 'Here an ESXi guest moves offline. Its own migration copies it while it runs, switches over when you say so and prepares Windows on the way.',
+                crEsxiXhmOpen: 'Open the ESXi host',
+                crEsxiImportGroup: 'ESXi import storage (Proxmox VE)',
+                crEsxiImportMigrate: 'Migrate with PegaProx',
+                crEsxiImportConnect: 'Connect as ESXi host',
+                crEsxiImportMigrateHint: 'Proxmox VE imports from this storage with the guest stopped. PegaProx migrates the same guests while they run, with the switchover when you say so.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Target counts, copies at {cluster} fenced ({n}/{total})",
                 srFenceWaiting: "Waiting for {cluster}: {n} to fence",
