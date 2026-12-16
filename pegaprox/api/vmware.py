@@ -1437,6 +1437,10 @@ def start_vmware_migration(vmware_id, vm_id):
       may install on the target node and which of it is missing (one SSH call to that node;
       checked false when it could not be asked). check_packages: false leaves that call out
       (node_packages null), for a dry run that only wants the node's bridges and storages.
+      agent_privileges (#1445), for a Windows guest the preparation or the two-stage boot
+      runs for (null otherwise, left out with check_packages false): {checked, missing:
+      [{privs, path, partial}], error}, the guest agent privileges the API user of the target
+      cluster lacks for them (one GET /access/permissions), with a warning when any is missing.
     """
     if vmware_id not in vmware_managers:
         return jsonify({'error': 'VMware server not found'}), 404
@@ -1579,6 +1583,12 @@ def start_vmware_migration(vmware_id, vm_id):
             _plan['ok'] = False
         if _pwarn:
             _plan['warnings'].append(_pwarn)
+        # MK Dec 2026 (#1445) - and whether Proxmox VE lets the API user make the guest agent calls of
+        # the Windows preparation, said here rather than after a run that waited for a refused read
+        if data.get('check_packages') is not False:
+            _plan['agent_privileges'], _awarn = _v2p_agent_privileges(data['target_cluster'], _plan)
+            if _awarn:
+                _plan['warnings'].append(_awarn)
         # MK Nov 2026 - the in-guest preparation uploads from the node to ESXi's API port.
         # MK Dec 2026 - the port of the server, 443 or not, in the warning too; reaches_esxi_443
         # stays for its readers, reaches_esxi and esxi_port say what was checked
@@ -2015,6 +2025,23 @@ def _v2p_node_packages(data, plan=None):
         if plan is not None and isinstance(plan.get('warnings'), list):
             plan['warnings'] += [w for w in wp['warnings'] if w not in plan['warnings']]
     return report, err, warn
+
+
+def _v2p_agent_privileges(cluster_id, *plans):
+    """(report, warning) - MK Dec 2026 (#1445): the guest agent privileges the Windows preparation
+    and the two-stage boot need of the target cluster's API user, asked like the node packages
+    and only when one of the plans (a dry run's, the guests of a bulk check) has a Windows guest
+    to prepare. (None, '') when none has."""
+    def prepared(plan):
+        wp, ts = plan.get('windows_prep') or {}, plan.get('two_stage') or {}
+        return bool(wp.get('windows')) and bool(wp.get('on') or ts.get('on'))
+    if not any(prepared(p) for p in plans if isinstance(p, dict)):
+        return None, ''
+    from pegaprox.core import v2p_winprep
+    mgr = cluster_managers.get(cluster_id)
+    name = getattr(getattr(mgr, 'config', None), 'name', None) or cluster_id
+    report = v2p_winprep.agent_privileges(mgr)
+    return report, v2p_winprep.agent_privileges_warning(report, name)
 
 
 def _v2p_footprint(vm_detail, data, skipped):
@@ -2756,12 +2783,16 @@ def _bulk_check(vmware_id, settings, vms, user):
         errors.append(perr)
     if pwarn:
         warnings.append(pwarn)
+    # MK Dec 2026 (#1445) - one target cluster for every guest: its agent privileges are asked once
+    agent_privs, awarn = _v2p_agent_privileges(settings['target_cluster'], *items)
+    if awarn:
+        warnings.append(awarn)
 
     for it in items:
         it.pop('_footprint', None)
         it['ok'] = not it['errors']
     return {'ok': not errors and all(it['ok'] for it in items), 'errors': errors, 'warnings': warnings,
-            'items': items, 'storages': storages, 'node_packages': packages,
+            'items': items, 'storages': storages, 'node_packages': packages, 'agent_privileges': agent_privs,
             'target': {'cluster': settings['target_cluster'], 'node': node, 'storage': settings['target_storage']},
             'available': {
                 'bridges': [{'name': n, 'kind': k} for n, k in sorted(inv['bridges'].items())],

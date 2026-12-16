@@ -381,11 +381,14 @@ def work_path(pve_mgr, task):
 def read_first_boot(pve_mgr, task, wait, after_boots=0):
     """firstboot.json of this run once it has a state, None when it did not come within wait.
     after_boots: only a report of a later boot than that counts (a partial one is retried)."""
-    from pegaprox.core.v2p_twostage import agent_file_read
+    from pegaprox.core.v2p_twostage import agent_file_read, agent_refusal
     path = work_path(pve_mgr, task) + '\\firstboot.json'
     deadline = time.monotonic() + wait
     while True:
         raw = agent_file_read(pve_mgr, task, path)
+        # MK Dec 2026 (#1445) - a read Proxmox VE refuses is not a report still to come
+        if raw is None and agent_refusal(task, ('file-read',)):
+            return None
         fb = None
         if raw:
             try:
@@ -468,6 +471,11 @@ def no_report(task, why):
     """MK Nov 2026 - the first boot task's report did not come: a warning of the run, not a log
     line under COMPLETED. A lab run ended without a warning while the guest had no network."""
     from pegaprox.core.v2p import _result_warning
+    from pegaprox.core.v2p_twostage import agent_refusal
+    refused = agent_refusal(task, ('ping', 'file-read'))
+    if refused:
+        # MK Dec 2026 (#1445) - not a guest that stayed silent: its report was not ours to read
+        why = f'the report of the first boot task could not be read: {refused}'
     task.log(f"{LOG_PREFIX}{why}")
     _result_warning(task, f"Windows: {why}, so whether the static IPv4 is on the new adapters is not known. "
                           f"Check the guest's network; its log is C:\\ProgramData\\{WORK_DIR}\\migrate.log.")
@@ -490,6 +498,49 @@ def first_boot_report(pve_mgr, task, agent_wait=300, wait=600):
                  f"{st.get('first_boot')}")
     else:
         no_report(task, f'the first boot task did not report within {wait // 60} min')
+
+
+def agent_privileges(pve_mgr):
+    """MK Dec 2026 (#1445) - whether the API user of the target cluster may make the guest agent
+    calls of this preparation and of the two-stage boot (the ping, file-read of the report,
+    exec of the driver check), for the review: {checked, missing: [{privs, path, partial}],
+    error}. One GET /access/permissions, the connection check's own read."""
+    from pegaprox.core import conncheck
+    try:
+        item = conncheck.check_privileges(pve_mgr)
+    except Exception as e:
+        item = {'status': 'fail', 'detail': str(e)}
+    if item.get('status') not in ('ok', 'warn'):
+        return {'checked': False, 'missing': [], 'error': str(item.get('detail') or 'not readable')[:200]}
+    missing = [{'privs': list(m.get('privs') or ()), 'path': m.get('path'), 'partial': bool(m.get('partial'))}
+               for m in item.get('missing') or ()
+               if {'agent', 'esxiWindows'} & set(m.get('features') or ())]
+    return {'checked': True, 'missing': missing, 'error': ''}
+
+
+def agent_privileges_warning(report, cluster):
+    """The review's warning for agent_privileges(), '' when nothing is missing"""
+    if not isinstance(report, dict):
+        return ''
+    if not report.get('checked'):
+        return (f"The privileges of the API user of cluster {cluster} could not be read ({report.get('error')}): "
+                f"whether it may read the first boot report and check the VirtIO driver through the guest agent "
+                f"is not known")
+    missing = report.get('missing') or []
+    if not missing:
+        return ''
+    # PVE 9's name comes first in each entry, PVE 8 checks VM.Monitor for every agent call
+    names = []
+    for m in missing:
+        name = next((p for p in m['privs'] if p != 'VM.Monitor'), m['privs'][0] if m['privs'] else '')
+        if name and name not in names:
+            names.append(name)
+    paths = sorted({m['path'] for m in missing})
+    some = ' (it has them only on some guests or pools below it)' if all(m['partial'] for m in missing) else ''
+    return (f"The API user of cluster {cluster} lacks {', '.join(names)} on {', '.join(paths)}{some} (VM.Monitor on "
+            f"Proxmox VE 8): Proxmox VE refuses the guest agent calls of the Windows preparation, so the first "
+            f"boot report cannot be read and the two-stage boot cannot check the VirtIO driver, the boot disk would "
+            f"stay on SATA. Add them to its role (docs/proxmox-permissions.md, esxiWindows)")
 
 
 def view(task):
