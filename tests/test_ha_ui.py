@@ -2291,7 +2291,7 @@ def test_runtime_esxi_and_the_add_buttons_on_a_standby(open_app, role):
     page.wait_for_timeout(300)
     detail = _labels(page)
     assert bool(detail & ESXI_POWER) != standby, sorted(detail & ESXI_POWER)
-    # the more-actions menu (rename, clone, migrate, delete) is in the page, shown on hover
+    # Migrate to Proxmox is a button of the guest's header, rename, clone and delete open from its gear
     assert (page.get_by_text('Migrate to Proxmox').count() == 0) == standby
     page.locator('button', has_text='Snapshots').first.click()
     page.wait_for_timeout(200)

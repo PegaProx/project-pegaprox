@@ -53,7 +53,7 @@ def test_runtime_a_read_for_the_shorter_list_that_answers_late_keeps_show_older(
         rows = [DONE, CUT] + ([ANCIENT] if limit > 50 else [])
         route.fulfill(status=200, body=json.dumps(rows), headers={
             'Content-Type': 'application/json', 'X-History-More': '1' if limit == 50 else '0'})
-    page.route(re.compile(r'.*/api/vmware/migrations\?limit=\d+$'), _list)
+    page.route(re.compile(r'.*/api/vmware/migrations\?limit=\d+&vmware_id=v1$'), _list)
     _tasks_tab(page)
     older = page.locator('button[data-v2p-older]')
     older.wait_for(timeout=8000)

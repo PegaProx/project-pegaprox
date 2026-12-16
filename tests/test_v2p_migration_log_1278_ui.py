@@ -84,7 +84,8 @@ def test_the_log_panel_reads_the_log_route_and_polls_only_while_the_job_runs():
     src = _read('web', 'src', 'dashboard.js')
     assert '<EsxiMigrationLog key={vmwareSelectedMigration} mid={vmwareSelectedMigration}' in src
     assert 'const limit = vmwareHistoryLimit.current;' in src
-    assert '`${API_URL}/vmware/migrations?limit=${limit}`' in src
+    # the list of the ESXi host shown, not of every host
+    assert '?limit=${limit}&vmware_id=${encodeURIComponent(sid)}`' in src
 
 
 def test_the_bundle_carries_it():
@@ -263,9 +264,9 @@ def test_runtime_older_runs_come_on_request_and_a_cut_off_one_says_interrupted(o
         rows = [DONE, CUT] + ([_task('m9', 'ancient01')] if limit > 50 else [])
         route.fulfill(status=200, body=json.dumps(rows), headers={
             'Content-Type': 'application/json', 'X-History-More': '1' if limit == 50 else '0'})
-    page.route(re.compile(r'.*/api/vmware/migrations\?limit=\d+$'), _list)
+    page.route(re.compile(r'.*/api/vmware/migrations\?limit=\d+&vmware_id=v1$'), _list)
     _tasks_tab(page)
-    chip = page.locator('span', has_text=re.compile(r'^interrupted$')).first
+    chip = page.locator('span', has_text=re.compile(r'^Interrupted$')).first
     chip.wait_for(timeout=8000)
     color = chip.evaluate('(e) => getComputedStyle(e).color')
     rgb = [float(x) for x in re.findall(r'[\d.]+', color)[:3]]
@@ -289,8 +290,8 @@ def test_runtime_the_migration_tab_of_a_vm_lists_its_own_runs(open_app):
     page.locator('button', has_text='Virtual Machines').first.click()
     page.get_by_text('legacy01').first.click()
     page.locator('button', has_text=re.compile(r'^\s*Migration\s*$')).first.click()
-    page.get_by_text('Active Migrations').first.wait_for(timeout=8000)
-    card = page.locator('h3', has_text='Active Migrations').locator('xpath=..')
+    page.get_by_text('Migrations of this guest').first.wait_for(timeout=8000)
+    card = page.locator('h3', has_text='Migrations of this guest').locator('xpath=..')
     text = card.inner_text()
     assert 'cutoff01' in text and 'elsewhere01' not in text, text
     assert not app.errors, app.errors

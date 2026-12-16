@@ -180,7 +180,7 @@ def test_runtime_the_warning_is_in_the_result_of_the_run(open_app, layout):
     page.locator('button', has_text='Virtual Machines').first.click()
     page.get_by_text('legacy01').first.click()
     page.locator('button', has_text=re.compile(r'^\s*Migration\s*$')).first.click()
-    page.get_by_text('Active Migrations').first.wait_for(timeout=8000)
+    page.get_by_text('Migrations of this guest').first.wait_for(timeout=8000)
     lines = _visible(page, 'div[data-v2p-warnings]')
     assert lines == [WARNING], lines
     _looks_like_a_warning(page.locator('div[data-v2p-warnings]').first, background=False)
