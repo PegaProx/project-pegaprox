@@ -465,6 +465,7 @@
         .text-amber-300 { --tw-text-opacity: 1; color: rgb(252 211 77 / var(--tw-text-opacity, 1)); }
         .text-amber-400\/80 { color: rgb(251 191 36 / 0.8); }
         .text-blue-300\/80 { color: rgb(147 197 253 / 0.8); }
+        .text-blue-300\/90 { color: rgb(147 197 253 / 0.9); }
         .text-cyan-200 { --tw-text-opacity: 1; color: rgb(165 243 252 / var(--tw-text-opacity, 1)); }
         .text-cyan-300 { --tw-text-opacity: 1; color: rgb(103 232 249 / var(--tw-text-opacity, 1)); }
         .text-cyan-300\/70 { color: rgb(103 232 249 / 0.7); }
@@ -511,6 +512,7 @@
         .hover\:bg-amber-500\/25:hover { background-color: rgb(245 158 11 / 0.25); }
         .hover\:bg-amber-700:hover { --tw-bg-opacity: 1; background-color: rgb(180 83 9 / var(--tw-bg-opacity, 1)); }
         .hover\:bg-blue-500:hover { --tw-bg-opacity: 1; background-color: rgb(59 130 246 / var(--tw-bg-opacity, 1)); }
+        .hover\:bg-blue-500\/25:hover { background-color: rgb(59 130 246 / 0.25); }
         .hover\:bg-cyan-500\/25:hover { background-color: rgb(6 182 212 / 0.25); }
         .hover\:bg-cyan-500\/30:hover { background-color: rgb(6 182 212 / 0.3); }
         .hover\:bg-cyan-600:hover { --tw-bg-opacity: 1; background-color: rgb(8 145 178 / var(--tw-bg-opacity, 1)); }

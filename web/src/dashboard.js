@@ -20632,8 +20632,9 @@
 
             // asked: Corporate Redesigned asked in its own dialog, which shows the answer ({ok} or {error})
             const handleDeleteVMware = async (vmwId, asked = false) => {
-                // the active acts (#625); the dialog of the redesign (asked) shows the words itself
-                if (haReadOnly) { const error = haRefusedRef.current?.(asked); return asked ? { error } : undefined; }
+                // the dialog of the redesign (asked) shows the standby's words itself
+                if (haReadOnly && asked) return { error: haRefusedRef.current?.(true) };
+                if (haReadOnly) { haRefusedRef.current?.(); return; }  // the active acts (#625)
                 if (!asked && !confirm(t('deleteEsxiServerConfirm'))) return;
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/${vmwId}`, { method: 'DELETE' });
