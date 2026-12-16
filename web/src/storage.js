@@ -242,7 +242,8 @@
             // site, which refuses to list them here; its sentence replaces "no hosts"
             const [esxiRefused, setEsxiRefused] = useState('');
             const [showAddEsxi, setShowAddEsxi] = useState(false);
-            const [esxiForm, setEsxiForm] = useState({ host: '', username: 'root', password: '' });
+            // LW Dec 2026 - skip_cert_verification is off until ticked: Proxmox VE checks the certificate
+            const [esxiForm, setEsxiForm] = useState({ host: '', username: 'root', password: '', skip_cert_verification: false });
             const [esxiLoading, setEsxiLoading] = useState(false);
             const [selectedEsxi, setSelectedEsxi] = useState(null);
             const [esxiVms, setEsxiVms] = useState([]);
@@ -1074,7 +1075,7 @@
                     });
                     if (r?.ok) {
                         setShowAddEsxi(false);
-                        setEsxiForm({ host: '', username: 'root', password: '' });
+                        setEsxiForm({ host: '', username: 'root', password: '', skip_cert_verification: false });
                         fetchEsxiHosts();
                     } else {
                         const err = await r.json();
@@ -2892,7 +2893,7 @@
                                             type="text"
                                             value={esxiForm.host}
                                             onChange={e => setEsxiForm({...esxiForm, host: e.target.value})}
-                                            placeholder="192.168.1.100 oder esxi.local"
+                                            placeholder={t('crEsxiImportHostPlaceholder')}
                                             className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white"
                                         />
                                     </div>
@@ -2915,6 +2916,20 @@
                                             className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white"
                                         />
                                     </div>
+                                    {/* LW Dec 2026 - the switch the backend reads; unticked, Proxmox VE checks the certificate */}
+                                    <label className="flex items-start gap-2 cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={!!esxiForm.skip_cert_verification}
+                                            onChange={e => setEsxiForm({...esxiForm, skip_cert_verification: e.target.checked})}
+                                            className="rounded mt-1"
+                                            data-esxi-import-skip-cert
+                                        />
+                                        <span>
+                                            <span className="block text-sm text-gray-300">{t('skipCertVerification')}</span>
+                                            <span className="block text-xs text-gray-500 mt-0.5">{t('crEsxiImportCertHint')}</span>
+                                        </span>
+                                    </label>
                                     
                                     <div className="flex gap-2 justify-end pt-2">
                                         <button
