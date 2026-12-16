@@ -6,9 +6,9 @@
         // sight, what else changes a guest on the host sits folded away in its panel.
         // The dashboard keeps every read, poll and write of the ESXi view, for Modern and for this page,
         // and hands them in as one object (esxi); nothing here keeps a copy of them. The Migrations tab is
-        // cr_esxi_runs.js, the migration wizard of one guest cr_esxi_migrate.js. Until the page has its own,
-        // the bulk dialog and the views of the Source tab are the ones Modern shows, drawn by the dashboard
-        // under this page.
+        // cr_esxi_runs.js, the migration wizard of one guest cr_esxi_migrate.js and the bulk migration
+        // cr_esxi_bulk.js. Until the page has its own, the views of the Source tab are the ones Modern shows,
+        // drawn by the dashboard under this page.
         // ═══════════════════════════════════════════════════════════
 
         const crEsxiId = (vm) => (vm ? (vm.vm || vm.vm_id || vm.id || null) : null);
@@ -272,6 +272,7 @@
                     {tab === 'source' && <CrEsxiSourceNav esxi={x} active={x.tab} />}
                     {tab === 'vms' && x.guest != null && <CrEsxiGuestPanel esxi={x} onPower={onPower} />}
                     {x.migrating != null && x.may.migrate && <CrEsxiMigrate key={`${srv.id}:${x.migrating}`} esxi={x} vmId={x.migrating} />}
+                    {x.bulkGuests && x.may.migrate && <CrEsxiBulk key={srv.id} esxi={x} picked={x.bulkGuests} />}
                     {ask && (
                         <CrNcConfirm id="esxi-power" title={crFill(t(CR_ESXI_ASK[ask.action][0]), { name: ask.name })} goLabel={t(CR_ESXI_ASK[ask.action][2])}
                             onCancel={() => setAsk(null)} onConfirm={() => { x.power(ask.id, ask.action); setAsk(null); }}>

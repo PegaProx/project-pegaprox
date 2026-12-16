@@ -15764,6 +15764,9 @@
             const esxiBulkScope = useRef(null);
             // where All migrations leads on the page of a host: {tab, vm, mid}, taken once that host is read
             const esxiPickNext = useRef(null);
+            // LW Dec 2026 - the bulk run the Migrations tab opens and scrolls to once its row is there ({id, seq}):
+            // the run the bulk wizard just started, or the one the task center opened
+            const [esxiGroupFocus, setEsxiGroupFocus] = useState(null);
             const [showVmwareRename, setShowVmwareRename] = useState(false);
             const [vmwareSearch, setVmwareSearch] = useState('');
             const [vmwareFilter, setVmwareFilter] = useState('all'); // all, running, stopped
@@ -21155,13 +21158,36 @@
                 return out;
             };
             // from All migrations to the page of a host: its Guests tab with a guest open, or its Migrations tab
-            // with a run open. Opening a host resets its run, so that one is taken once the host is on screen
+            // with a run open. Opening a host resets its run, so that one is taken once the host is on screen;
+            // the host already on screen (the task center opens a run from anywhere) takes it at once
             const openEsxiHostAt = (vmwareId, pick) => {
                 const srv = vmwareServers.find(v => v.id === vmwareId);
-                if (!srv) return;
+                if (!srv) return false;
+                if (selectedVMware && selectedVMware.id === vmwareId) {
+                    setSelectedCluster(null); setSelectedPBS(null);
+                    setVmwareActiveTab(pick.tab || 'vms'); setVmwareSelectedVm(pick.vm || null);
+                    setVmwareSelectedMigration(pick.mid || null);
+                    return true;
+                }
                 esxiPickNext.current = { id: vmwareId, mid: pick.mid || null };
                 setSelectedVMware(srv); setSelectedCluster(null); setSelectedPBS(null);
                 setVmwareActiveTab(pick.tab || 'vms'); setVmwareSelectedVm(pick.vm || null);
+                return true;
+            };
+            // LW Dec 2026 - a bulk run the wizard of Corporate Redesigned started: its group row on the Migrations tab, opened
+            const esxiBulkStarted = (run) => {
+                setEsxiBulk(null); setEsxiBulkSel([]);
+                addToast(t('esxiBulkStartedToast'), 'success');
+                setVmwareSelectedVm(null); setVmwareSelectedMigration(null); setVmwareActiveTab('tasks');
+                if (run && run.id) setEsxiGroupFocus(g => ({ id: run.id, seq: ((g && g.seq) || 0) + 1 }));
+                fetchVmwareMigrations();
+                fetchEsxiLive();
+            };
+            // a bulk run on the Migrations tab of its host (the task center), its row opened
+            const openEsxiBulkRun = (run) => {
+                if (!run || !openEsxiHostAt(run.vmware_id, { tab: 'tasks' })) return false;
+                setEsxiGroupFocus(g => ({ id: run.id, seq: ((g && g.seq) || 0) + 1 }));
+                return true;
             };
             
             // LW Dec 2026 - the guest list of Corporate Redesigned shows the last migration of each guest and
@@ -23932,6 +23958,9 @@
                 guest: vmwareSelectedVm, openGuest: setVmwareSelectedVm, closeGuest: () => setVmwareSelectedVm(null),
                 detail: vmwareVmDetail, detailErr: vmwareVmDetailErr, readGuest: (id) => fetchVMwareVmDetail(selectedVMware.id, id),
                 sel: esxiBulkSel, setSel: setEsxiBulkSel, bulk: openEsxiBulk,
+                // the bulk wizard of the page (cr_esxi_bulk.js) for the guests that were ticked, and the run to open
+                bulkGuests: esxiBulk && !esxiBulk.runId ? (esxiBulk.vms || []) : null, closeBulk: () => setEsxiBulk(null),
+                bulkStarted: esxiBulkStarted, focusGroup: esxiGroupFocus, focusDone: () => setEsxiGroupFocus(null),
                 busy: vmwareActionLoading,
                 reload: () => {
                     const id = selectedVMware.id;
@@ -30821,7 +30850,7 @@
                                         )}
                                         </>)}
                                         
-                                        {esxiBulk && (
+                                        {esxiBulk && !isCorpRedesigned && (
                                             <EsxiBulkMigrate key={esxiBulk.runId || 'new'} server={selectedVMware} vms={esxiBulk.vms || []} runId={esxiBulk.runId || null}
                                                 onClose={() => setEsxiBulk(null)} onStarted={() => { setEsxiBulkSel([]); fetchVmwareMigrations(); }}
                                                 authFetch={authFetch} addToast={addToast} t={t} haReadOnly={haReadOnly} />

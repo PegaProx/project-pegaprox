@@ -91,7 +91,8 @@
 
         // kit: what crEsxiRunKit hands in. all: the page of every host (a Source column and a host filter).
         // pick / picked: the run open in the panel and what is known of it; onGuest / onHost lead away
-        function CrEsxiRunsView({ kit, id, all, runs, read, more, onOlder, onReload, pick, picked, pickErr, onPick, onClose, onGuest, onHost, emptyText }) {
+        function CrEsxiRunsView({ kit, id, all, runs, read, more, onOlder, onReload, pick, picked, pickErr, onPick, onClose, onGuest, onHost, emptyText,
+                                  focus, onFocused }) {
             const { t } = useTranslation();
             const [query, setQuery] = useState('');
             const [show, setShow] = useState('all');
@@ -120,6 +121,19 @@
                 expanded[`bulk:${k}`] = open[k] !== undefined ? open[k] : (r._bulk.state === 'running' || pickGroup === k);
             });
             const toggle = (bid) => setOpen(o => ({ ...o, [bid]: !(o[bid] !== undefined ? o[bid] : expanded[`bulk:${bid}`]) }));
+            // a bulk run handed over (just started, or opened from the task center): opened and in sight once its row is
+            // there; the filters step aside for it
+            const focusId = focus && focus.id;
+            const focusRow = !!(focusId && byBulk[focusId]);
+            useEffect(() => {
+                if (!focusRow) return;
+                setOpen(o => ({ ...o, [focusId]: true }));
+                setShow('all');
+                setQuery('');
+                setHost('');
+                crEsxiScrollTo(`[data-esxi-group-row="${focusId}"]`);
+                if (onFocused) onFocused();
+            }, [focus && focus.seq, focusRow]);
             // the run of a guest of a bulk run: in the panel when this list has it, else on its host's page
             const openRun = (mid, vid) => {
                 if (list.some(m => m.id === mid) || !all || !onHost) onPick(mid);
@@ -703,6 +717,7 @@
                 <>
                     <CrEsxiRunsView kit={x} id="esxi-runs" runs={x.runs} read={x.runsRead} more={x.runsMore} onOlder={x.older} onReload={x.readRuns}
                         pick={x.run} picked={picked} pickErr={x.runErr} onPick={x.pickRun} onClose={x.closeRun}
+                        focus={x.focusGroup} onFocused={x.focusDone}
                         onGuest={(m) => { x.setTab('vms'); x.openGuest(m.vm_id); }}
                         emptyText={x.may.migrate ? t('crEsxiRunsNone') : t('crEsxiRunsNoneRead')} />
                     {x.sees.events && <CrEsxiEvents esxi={x} />}
