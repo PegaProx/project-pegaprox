@@ -138,7 +138,11 @@ def open_app(browser):
 def _tasks_tab(page, tab='Tasks & Events'):
     page.get_by_text('esx01').first.click()
     page.get_by_text('legacy01').first.wait_for(timeout=8000)
-    page.locator('button', has_text=tab).first.click()
+    # the page of Corporate Redesigned has the runs in its Migrations tab (tests/test_esxi_page_corp_redesigned_ui.py)
+    if page.locator('[data-esxi-tab="migrations"]').count():
+        page.locator('[data-esxi-tab="migrations"]').click()
+    else:
+        page.locator('button', has_text=tab).first.click()
 
 
 def _open_run(page, name):

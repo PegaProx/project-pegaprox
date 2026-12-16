@@ -148,7 +148,12 @@ def test_runtime_the_warning_is_in_the_result_of_the_run(open_app, layout):
     page = app.page
     page.get_by_text('esx01').first.click()
     page.get_by_text('legacy01').first.wait_for(timeout=8000)
-    page.locator('button', has_text='Tasks & Events').first.click()
+    # the page of Corporate Redesigned (which 'corporate' opens since 1.6) has the runs in its Migrations tab
+    cr = page.locator('[data-esxi-tab="migrations"]').count() > 0
+    if cr:
+        page.locator('[data-esxi-tab="migrations"]').click()
+    else:
+        page.locator('button', has_text='Tasks & Events').first.click()
 
     # the row of the run that left something undone says so, the clean one does not
     page.get_by_text('Warnings: 1').first.wait_for(timeout=8000)
@@ -176,10 +181,15 @@ def test_runtime_the_warning_is_in_the_result_of_the_run(open_app, layout):
     page.wait_for_timeout(300)
     assert _visible(page, 'div[data-v2p-warnings]') == []
 
-    # the card on the VM's Migration tab, where a run is started, shows it as well
-    page.locator('button', has_text='Virtual Machines').first.click()
-    page.get_by_text('legacy01').first.click()
-    page.locator('button', has_text=re.compile(r'^\s*Migration\s*$')).first.click()
+    # the card on the VM's Migration tab, where a run is started, shows it as well; on the page of
+    # Corporate Redesigned the panel of the guest has its runs
+    if cr:
+        page.locator('[data-esxi-tab="guests"]').click()
+        page.locator('[data-esxi-guest="vm-1"]').click()
+    else:
+        page.locator('button', has_text='Virtual Machines').first.click()
+        page.get_by_text('legacy01').first.click()
+        page.locator('button', has_text=re.compile(r'^\s*Migration\s*$')).first.click()
     page.get_by_text('Migrations of this guest').first.wait_for(timeout=8000)
     lines = _visible(page, 'div[data-v2p-warnings]')
     assert lines == [WARNING], lines

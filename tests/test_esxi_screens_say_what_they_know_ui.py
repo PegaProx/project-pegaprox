@@ -12,7 +12,8 @@
 - the Tasks & Events tab lists the migrations of the ESXi host shown, with source and target
 - the firmware is on the Hardware step only; the downtime estimate is the server's
 - the Migration tab of a guest lists the runs of that guest only
-- Migrate is a button of its own; the gear menu opens on a click or Enter, not on hover
+- Migrate is a button of its own; the gear menu opens on a click or Enter, not on hover (Modern;
+  Corporate Redesigned has the guest in a panel of its ESXi page, tests/test_esxi_page_corp_redesigned_ui.py)
 - the ESXi host in the cluster list opens its ESXi view
 - the ESXi import storage dialog: a certificate switch the backend reads (off = verify) and a
   placeholder in the UI language
@@ -240,9 +241,17 @@ def _wizard(page):
     page.locator('option', has_text='Select cluster...').first.wait_for(state='attached', timeout=5000)
 
 
+def _cr(page):
+    return page.evaluate("() => document.body.getAttribute('data-corp-variant') === 'redesigned'")
+
+
 def _tasks(page, tab='Tasks & Events'):
     _server(page)
-    page.locator('button', has_text=tab).first.click()
+    # the page of Corporate Redesigned has the runs in its Migrations tab, as Modern draws them for now
+    if _cr(page):
+        page.locator('[data-esxi-tab="migrations"]').click()
+    else:
+        page.locator('button', has_text=tab).first.click()
     page.locator('div.cursor-pointer', has_text='hold01').first.wait_for(timeout=8000)
 
 
@@ -375,8 +384,8 @@ def test_runtime_the_words_speak_german(esxi):
     assert _card(page, 'cutoff01').locator('[data-v2p-status]').inner_text().strip() == 'Unterbrochen'
     assert _card(page, 'mirror01').locator('[data-v2p-downtime]').inner_text().strip() == 'Ausfallzeit: 54 min 14 s'
     _shot(page, 'corporate-redesigned-tasks-de.png')
-    page.locator('button', has_text='Virtuelle Maschinen').first.click()
-    page.get_by_text('legacy01').first.click()
+    page.locator('[data-esxi-tab="guests"]', has_text='Gäste').click()
+    page.locator('[data-esxi-guest="vm-1"]').click()
     page.locator('[data-esxi-vm-migrate]').click()
     page.locator('option', has_text='Select cluster...').first.wait_for(state='attached', timeout=5000)
     _pick_target(page)
@@ -408,24 +417,34 @@ def test_runtime_a_failed_read_is_not_an_empty_list(esxi, layout):
     app = esxi(layout=layout, extra=failing)
     page = app.page
     _server(page)
+    cr = _cr(page)
+    if cr:
+        # the four views sit in the Source tab of the page
+        page.locator('[data-esxi-tab="source"]').click()
+
+    def view(tab, kind):
+        if cr:
+            page.locator(f'[data-esxi-source="{kind}"]').click()
+        else:
+            page.locator('button', has_text=re.compile(rf'^\s*{tab}\s*$')).first.click()
     for tab, kind in (('Hosts', 'hosts'), ('Datastores', 'datastores'), ('Networks', 'networks'), ('Clusters', 'clusters')):
-        page.locator('button', has_text=re.compile(rf'^\s*{tab}\s*$')).first.click()
+        view(tab, kind)
         box = page.locator(f'[data-esxi-read="{kind}"][data-esxi-read-state="error"]')
         box.wait_for(timeout=5000)
         assert box.locator('[data-esxi-read-message]').inner_text().strip() == REFUSED, kind
         assert 'The list could not be loaded' in box.inner_text(), kind
     for empty in ('No hosts found', 'No datastores', 'No networks', 'No compute clusters found'):
         assert page.get_by_text(empty).count() == 0, empty
-    # a count that was not read is not a 0
-    assert page.locator('[data-esxi-count="hosts"]').inner_text().strip() == 'Hosts: -'
-    assert page.locator('[data-esxi-count="datastores"]').inner_text().strip() == 'Datastores: -'
+    # a count that was not read is not a 0 (the head of Corporate Redesigned has the word beside it)
+    assert page.locator('[data-esxi-count="hosts"]').inner_text().strip() == ('-' if cr else 'Hosts: -')
+    assert page.locator('[data-esxi-count="datastores"]').inner_text().strip() == ('-' if cr else 'Datastores: -')
     _shot(page, f'{layout}-read-failed.png')
     # read again: the hosts answer now
     app.server.extra[('GET', '/api/vmware/v1/hosts')] = (200, [HOST])
-    page.locator('button', has_text=re.compile(r'^\s*Hosts\s*$')).first.click()
+    view('Hosts', 'hosts')
     page.locator('[data-esxi-read="hosts"]').locator('button', has_text='Retry').click()
     page.get_by_text('esx1.lab').first.wait_for(timeout=5000)
-    assert page.locator('[data-esxi-count="hosts"]').inner_text().strip() == 'Hosts: 1'
+    assert page.locator('[data-esxi-count="hosts"]').inner_text().strip() == ('1' if cr else 'Hosts: 1')
     assert not app.errors, app.errors
 
 
@@ -493,7 +512,9 @@ def test_runtime_the_firmware_is_asked_once_on_the_hardware_step(esxi):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', LAYOUTS)
+# Modern only: on the page of Corporate Redesigned rename, clone and delete are folded in the guest
+# panel, opened by a button (test_esxi_page_corp_redesigned_ui.py checks it opens by key there)
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_migrate_is_a_button_and_the_menu_opens_without_a_mouse(esxi, layout):
     app = esxi(layout=layout)
     page = app.page

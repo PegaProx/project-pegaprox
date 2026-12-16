@@ -1881,11 +1881,12 @@ def test_esxi_pbs_and_the_add_buttons_stay_on_the_active(dash):
     # the way to the settings of an ESXi server that refuses its password, too (#1142)
     at = dash.index('<button onClick={() => openVmwareEdit(selectedVMware)} data-esxi-error-edit')
     assert "{vmwareError?.code === 'UPSTREAM_AUTH' && isAdmin && !haReadOnly && (" in dash[at - 160:at]
-    for head in ('const vmwarePowerAction = async (vmId, action) => {',
+    # asked: the ESXi page of Corporate Redesigned asked in a dialog of its own, the guard comes first all the same
+    for head in ('const vmwarePowerAction = async (vmId, action, asked = false) => {',
                  'const vmwareSnapshotAction = async (vmId, action, data = {}) => {',
                  'const toggleVMwareDRS = async (vmwId, clusterId, enabled, automation) => {',
                  'const toggleVMwareHA = async (vmwId, clusterId, enabled) => {',
-                 'const handleDeleteVMware = async (vmwId) => {'):
+                 'const handleDeleteVMware = async (vmwId, asked = false) => {'):
         _guarded_before(_block(dash, head, '\n            };'), 'confirm(', 'authFetch(', 'setVmwareActionLoading(')
     # every power button, list and detail, and the HA/DRS switches sit behind the flag
     for call in ("onClick={() => vmwarePowerAction(vm.vm || vm.vm_id || vm.id, 'start')}",
@@ -2130,8 +2131,9 @@ def test_compliance_stays_a_reading_tab_on_a_standby(dash):
     # holds() decides this tab (and the sub tabs of it, with the change plans' request button),
     # whether a standby offers a console on the active, the console entries of a member
     # that opens them itself, whether the Corporate Redesigned dashboard reads the audit trail,
-    # and whether its template sub tab reads the blueprints, the one of Modern too (#1220; writing them asks can())
-    assert len(re.findall(r'\bholds\(', dash)) == 12
+    # and whether its template sub tab reads the blueprints, the one of Modern too (#1220; writing them asks can()),
+    # and what its ESXi page reads: the runs of the host (for every tab) and the snapshots of a guest
+    assert len(re.findall(r'\bholds\(', dash)) == 15
     assert 'const onActiveItems = (permission, search, disabled = false) => !holds(permission) ? [] : [{' in dash
     assert 'const menuAllows = (i) => !i.perm || (i.console ? holds(i.perm) : can(i.perm));' in dash
     drift = _function(dash, 'DriftTab')

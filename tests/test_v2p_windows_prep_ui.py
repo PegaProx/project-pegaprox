@@ -241,13 +241,20 @@ def wizard_win(browser):
 
 
 def _open_wizard(page, first=True):
+    # Corporate Redesigned opens the guest in a panel of its ESXi page, with Migrate on top
+    # (tests/test_esxi_page_corp_redesigned_ui.py); Modern has it on the guest's Migration tab
+    cr = page.evaluate("() => document.body.getAttribute('data-corp-variant') === 'redesigned'")
     if first:
         page.get_by_text('esx01').first.click()
         page.get_by_text('legacy01').first.wait_for(timeout=8000)
         page.get_by_text('legacy01').first.click()
-        page.locator('button:visible', has_text='Migration').first.wait_for(timeout=8000)
-        page.locator('button:visible', has_text='Migration').first.click()
-    page.locator('button:visible', has_text='Start Migration Wizard').first.click()
+        if not cr:
+            page.locator('button:visible', has_text='Migration').first.wait_for(timeout=8000)
+            page.locator('button:visible', has_text='Migration').first.click()
+    if cr:
+        page.locator('[data-esxi-vm-migrate]').click()
+    else:
+        page.locator('button:visible', has_text='Start Migration Wizard').first.click()
     page.locator('option', has_text='Select cluster...').first.wait_for(state='attached', timeout=5000)
 
 
@@ -529,7 +536,10 @@ def test_runtime_the_result_says_where_the_boot_disk_ended_up(tasks_app, layout)
     page = app.page
     page.get_by_text('esx01').first.click()
     page.get_by_text('legacy01').first.wait_for(timeout=8000)
-    page.locator('button', has_text='Tasks & Events').first.click()
+    if layout == 'modern':
+        page.locator('button', has_text='Tasks & Events').first.click()
+    else:
+        page.locator('[data-esxi-tab="migrations"]').click()
     badge = page.locator('span[data-v2p-kept-sata]')
     badge.first.wait_for(timeout=8000)
     assert badge.count() == 1 and badge.first.inner_text().strip() == 'stayed on SATA'
