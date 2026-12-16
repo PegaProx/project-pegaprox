@@ -4334,11 +4334,14 @@ class PegaProxDB:
         
         cursor = self.conn.cursor()
         
+        # MK Dec 2026 - into missing rows only, as the users import: this runs again on a start
+        # without clusters, and REPLACE put the file's old row back over the live one, taking
+        # the groups the row names (a column the file never had) away with it (#635)
         for cluster_id, vms in data.items():
             for vmid, acl in vms.items():
                 try:
                     cursor.execute('''
-                        INSERT OR REPLACE INTO vm_acls (cluster_id, vmid, users, permissions, inherit_role)
+                        INSERT OR IGNORE INTO vm_acls (cluster_id, vmid, users, permissions, inherit_role)
                         VALUES (?, ?, ?, ?, ?)
                     ''', (
                         cluster_id,
@@ -7391,8 +7394,23 @@ class PegaProxDB:
     def directory_group_keys(self, username: str, groups=None) -> set:
         """The lowercased spellings a group grant of `username` is matched against: the
         groups its last sign-in stored plus `groups`, each as stored and by its bare name.
-        Raises when the account row cannot be read. MK Dec 2026 (#635)"""
-        return self._group_keys_of(username, groups)
+        Raises when the account row cannot be read, and when a directory account's stored
+        groups are no JSON list. MK Dec 2026 (#635)
+
+        A broken value read as "no groups" here, and a VM row naming one of them then no
+        longer confined its member: the role-wide grant came back for every other guest.
+        The pool lookups keep reading it as none, where none grants less."""
+        cursor = self.conn.cursor()
+        cursor.execute('SELECT auth_source, directory_groups FROM users WHERE username = ?',
+                       (username,))
+        row = cursor.fetchone()
+        stored = []
+        if row and (row[0] or 'local') in DIRECTORY_AUTH_SOURCES and row[1] is not None:
+            value = json.loads(row[1] or '[]') if isinstance(row[1], str) else row[1]
+            if not isinstance(value, (list, tuple)):
+                raise ValueError(f"the directory groups stored for '{username}' are no list")
+            stored = _directory_groups(row[0], value)
+        return _group_grant_keys(list(groups or []) + stored)
 
     def group_grants_lost(self, held: List[str], kept: List[str]) -> bool:
         """Whether going from groups `held` to `kept` drops a spelling that a pool grant

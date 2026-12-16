@@ -791,11 +791,14 @@ def test_a_failed_read_of_the_groups_is_tried_once_per_request(api, seed, db, mo
 
     with api.app.test_request_context('/'):
         assert [rbac.vm_grant_carries(u, CID, v, 'vm.backup') for v in (100, 101, 102)] == [False] * 3
-        with pytest.raises(Exception):
+        # the kept failure answers, not another read
+        with pytest.raises(LookupError):
             rbac.acl_group_keys('jdoe')
     assert len(calls) == 1
-    # the next request reads again
+    # the next request reads again, and its first read raises what the read raised
     with api.app.test_request_context('/'):
+        with pytest.raises(RuntimeError):
+            rbac.acl_group_keys('jdoe')
         assert rbac.vm_grant_carries(u, CID, 100, 'vm.backup') is False
     assert len(calls) == 2
 
@@ -855,3 +858,79 @@ def test_a_group_list_over_the_cap_is_refused_at_the_first_name_over_it():
     groups, err = _acl_group_names(names)
     assert groups is None and 'At most' in err
     assert names.read == _ACL_GROUPS_PER_ROW + 1
+
+
+# --- the review of the second version ---------------------------------------------------------
+
+def test_a_broken_stored_group_list_confines_as_an_unread_one(db, seed):
+    """A directory account whose stored groups are no JSON read as one with no groups at all.
+    The row naming its group then no longer confined it, and its role gave it every other
+    guest of the cluster. It counts as unread now, as a read that raised does."""
+    seed.vm_acl(CID, 100, users=[], groups=['Team-Web'])
+    rbac.invalidate_vm_acls_cache()
+    jdoe = seed.user('jdoe', role='viewer', directory_groups=[DN])
+    vic = seed.user('vic', role='viewer', directory_groups=[])
+    db.conn.execute("UPDATE users SET directory_groups = '{broken' WHERE username = 'jdoe'")
+    db.conn.commit()
+
+    assert rbac.user_can_access_vm(jdoe, CID, 101, 'vm.view') is False
+    assert rbac.user_vm_access(jdoe, CID, 'vm.view')(101) is False
+    # a stored empty list is a read: no group, and the group's row confines nobody
+    assert rbac.user_can_access_vm(vic, CID, 101, 'vm.view') is True
+    assert rbac.user_vm_access(vic, CID, 'vm.view')(101) is True
+
+
+def test_groups_null_is_refused_and_the_row_keeps_its_groups(api, seed, lab, db):
+    """users: null and permissions: null are refused; groups: null cleared the row's groups."""
+    _grant(api, seed, vmid=100)
+    r = _admin(api, seed).put(f'{ACL}/100', json={'users': [], 'groups': None, 'inherit_role': True})
+    assert r.status_code == 400, r.data
+    assert db.get_all_vm_acls()[CID]['100']['groups'] == ['Team-Web']
+
+
+def test_an_acl_line_counts_for_its_own_guest_and_not_for_a_group_named_in_it(api, seed, lab):
+    """The lines of a VM's row name its groups, and a group may be spelt like a guest. A member
+    who may view guest 101 read the row changes of guest 100, actor and address included."""
+    _grant(api, seed, vmid=101)
+    _grant(api, seed, vmid=100, groups=('VM 101 admins',))
+    _grant(api, seed, vmid=100, groups=('/projects/101',))
+    assert _admin(api, seed).delete(f'{ACL}/100').status_code == 200
+    jdoe = api.as_user(seed.user('jdoe', role='grp_base', directory_groups=[DN]))
+
+    r = jdoe.get(f'/api/clusters/{CID}/audit')
+    assert r.status_code == 200, r.data
+    details = [e.get('details', '') for e in r.get_json()]
+    assert any(d.startswith('VM 101 ACL updated') for d in details), details
+    assert not [d for d in details if d.startswith('VM 100 ')], details
+
+
+def test_the_audit_limit_counts_the_entries_the_caller_may_read(api, seed, lab):
+    """The limit was taken before the guest scope: the newest entry, of a guest the caller may
+    not view, filled limit=1 and was dropped, and the answer was empty."""
+    from pegaprox.utils.audit import log_audit
+    _grant(api, seed, vmid=101)
+    jdoe = api.as_user(seed.user('jdoe', role='grp_base', directory_groups=[DN]))
+    log_audit('op', 'vm.start', 'Started VM 101', cluster=CID)
+    log_audit('op', 'vm.start', 'Started VM 100', cluster=CID)
+
+    r = jdoe.get(f'/api/clusters/{CID}/audit?limit=1')
+    assert r.status_code == 200, r.data
+    details = [e.get('details', '') for e in r.get_json()]
+    assert len(details) == 1 and 'VM 101' in details[0], details
+
+
+def test_the_legacy_acl_file_fills_missing_rows_and_leaves_the_others(db, seed, tmp_path, monkeypatch):
+    """The import of vm_acls.json runs again on a start without clusters. It wrote the file's
+    row over the stored one, and the groups of that row (no column of the file) went with it."""
+    import pegaprox.core.db as dbmod
+    seed.vm_acl(CID, 100, users=['ann'], groups=['Team-Web'])
+    (tmp_path / 'vm_acls.json').write_text(json.dumps({CID: {
+        '100': {'users': ['old'], 'permissions': [], 'inherit_role': True},
+        '101': {'users': ['bob'], 'permissions': [], 'inherit_role': True}}}))
+    monkeypatch.setattr(dbmod, 'CONFIG_DIR', str(tmp_path))
+
+    assert db._migrate_vm_acls() is True
+
+    rows = db.get_all_vm_acls()[CID]
+    assert (rows['100']['users'], rows['100']['groups']) == (['ann'], ['Team-Web'])
+    assert (rows['101']['users'], rows['101']['groups']) == (['bob'], [])

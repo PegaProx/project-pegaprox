@@ -177,9 +177,8 @@ def _acl_group_names(value):
     stripped, each once (case does not count, as the match ignores it). Refused: no list, a
     name that is no text, empty, longer than _ACL_GROUP_MAX_LEN or with a control character,
     '*' (the wildcard is a user entry, a group of that name would read as one), more than
-    _ACL_GROUPS_PER_ROW."""
-    if value is None:
-        return [], None
+    _ACL_GROUPS_PER_ROW. `groups: null` is no list either: it cleared the row's groups, where
+    users and permissions refuse it."""
     if not isinstance(value, list):
         return None, 'groups must be a list of group names'
     out, seen = [], set()

@@ -96,19 +96,21 @@ def test_the_bundle_was_rebuilt():
 
 # -- runtime -----------------------------------------------------------------------------------
 
-def _open(open_app, layout, put=(200, {'success': True}), acls=None, delete=(200, {'success': True, 'deleted': True})):
+def _open(open_app, layout, put=(200, {'success': True}), acls=None, delete=(200, {'success': True, 'deleted': True}),
+          clusters=None, more=None):
     users = [{'username': 'ann', 'display_name': 'Ann', 'role': 'user'},
              {'username': 'bob', 'display_name': 'Bob', 'role': 'viewer'}]
     perms = [{'permission': p, 'description': p} for p in ('vm.view', 'vm.start', 'vm.console')]
     vms = {'vms': [{'vmid': 100, 'name': 'web-1', 'status': 'running'},
                    {'vmid': 101, 'name': 'db-1', 'status': 'stopped'}]}
-    app = open_app(role='standalone', layout=layout, clusters=[dict(CLUSTER)], extra={
+    app = open_app(role='standalone', layout=layout, clusters=clusters or [dict(CLUSTER)], extra={
         ('GET', '/api/users'): (200, users),
         ('GET', '/api/permissions'): (200, perms),
         ('GET', '/api/clusters/c1/vm-acls'): (200, ACLS if acls is None else acls),
         ('GET', '/api/clusters/c1/vms'): (200, vms),
         PUT_100: put, PUT_101: put,
         ('DELETE', '/api/clusters/c1/vm-acls/100'): delete,
+        **(more or {}),
     })
     page = app.page
     app.open_settings()
@@ -317,4 +319,85 @@ def test_runtime_the_group_hint_reads_at_the_contrast_text_needs(open_app, layou
     _edit(page, 'web-1')
     ratio = page.locator('[data-vm-acl-groups-hint]').evaluate(_CONTRAST)
     assert ratio >= 4.5, ratio
+    assert not app.errors, app.errors
+
+
+# -- the review of the second version (MK Dec 2026) --------------------------------------------
+
+OTHER = dict(CLUSTER, id='c2', name='Other', display_name='Other')
+OTHER_VMS = {'vms': [{'vmid': 100, 'name': 'app-1', 'status': 'running'}]}
+CHANGED = 'The permissions of this VM changed meanwhile - reload them and try again'
+
+
+def _pick_cluster(page, cid):
+    page.locator('select').filter(has=page.locator('option', has_text='Testi')).first.select_option(cid)
+    page.wait_for_timeout(300)
+
+
+def test_runtime_a_switch_of_cluster_drops_the_rows_of_the_one_before(open_app):
+    """The rows of the cluster before stayed until the next cluster's came. Add opened a VM of
+    the same id with that cluster's accounts and groups, and Save wrote them to this one."""
+    app, page = _open(open_app, 'corporate-redesigned', clusters=[dict(CLUSTER), OTHER],
+                      more={('GET', '/api/clusters/c2/vms'): (200, OTHER_VMS)})
+    held = []
+    page.route('**/api/clusters/c2/vm-acls', lambda route: held.append(route))
+    _pick_cluster(page, 'c2')
+    assert held, 'the rows of c2 are on their way'
+    assert page.locator('[data-vm-acl-row-groups="100"]').count() == 0
+    page.get_by_role('button', name='Add VM Permission').first.click()
+    page.locator('[data-vm-acl-groups]').wait_for(timeout=3000)
+    page.locator('[data-vm-acl-dialog] select').select_option('100')
+    assert _chips(page) == []
+    assert not page.locator('label', has_text='Ann').locator('input[type=checkbox]').is_checked()
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_save_that_ends_after_a_switch_leaves_the_other_cluster_alone(open_app):
+    """Cancel closes the editor and the save goes on. Done after a switch, it put the saved row
+    into the list of the cluster now on screen and reloaded the list of the one before there."""
+    app, page = _open(open_app, 'corporate-redesigned', clusters=[dict(CLUSTER), OTHER],
+                      more={('GET', '/api/clusters/c2/vm-acls'): (200, []),
+                            ('GET', '/api/clusters/c2/vms'): (200, OTHER_VMS)})
+    _edit(page, 'web-1')
+    held = []
+    page.route('**/api/clusters/c1/vm-acls/100', lambda route: held.append(route))
+    page.get_by_role('button', name='Save', exact=True).last.click()
+    page.wait_for_timeout(300)
+    assert held, 'the save is on its way'
+    page.get_by_role('button', name='Cancel', exact=True).last.click()
+    _pick_cluster(page, 'c2')
+    assert ('GET', '/api/clusters/c2/vm-acls') in app.server.calls
+    held[0].fallback()
+    assert _wait_for_toast(page, 'VM permissions saved')
+    page.wait_for_timeout(500)
+    assert page.locator('[data-vm-acl-row-groups="100"]').count() == 0
+    assert page.get_by_role('button', name='Edit').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_save_refused_as_changed_meanwhile_closes_the_editor(open_app):
+    """The editor stayed open with the fields it had read, and a second Save wrote them over
+    what the other admin had changed."""
+    app, page = _open(open_app, 'corporate-redesigned', put=(409, {'error': CHANGED, 'code': 'ACL_CHANGED'}))
+    _edit(page, 'web-1')
+    reads = app.server.calls.count(('GET', '/api/clusters/c1/vm-acls'))
+    page.get_by_role('button', name='Save', exact=True).last.click()
+    assert _wait_for_toast(page, CHANGED)
+    page.wait_for_timeout(300)
+    assert page.locator('[data-vm-acl-groups]').count() == 0
+    assert app.server.calls.count(('GET', '/api/clusters/c1/vm-acls')) > reads
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_save_or_delete_that_reaches_no_server_says_so_in_words(open_app):
+    app, page = _open(open_app, 'corporate-redesigned')
+    page.route('**/api/clusters/c1/vm-acls/100', lambda route: route.abort())
+    page.on('dialog', lambda d: d.accept())
+    row = page.locator('div.flex.items-center.justify-between', has_text='web-1').last
+    row.get_by_role('button', name='Delete').click()
+    assert _wait_for_toast(page, 'Could not remove the VM permission')
+    _edit(page, 'web-1')
+    page.get_by_role('button', name='Save', exact=True).last.click()
+    assert _wait_for_toast(page, 'Could not save the VM permission')
+    assert not any(t.strip() == 'Error' for t in _toasts(page))
     assert not app.errors, app.errors

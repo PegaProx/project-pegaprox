@@ -2446,7 +2446,7 @@ def get_user_vms(user: dict, cluster_id: str) -> list:
 # Security fix: Prevent unauthorized VM operations
 # =============================================================================
 
-# what a VMware ACL row that inherits hands out
+# what an ESXi ACL row that inherits hands out
 ACL_INHERITED_VMWARE_PERMISSIONS = ('vmware.vm.view', 'vmware.vm.power', 'vmware.vm.manage',
                                     'vmware.vm.snapshot', 'vmware.vm.migrate', 'vmware.vm.console')
 
@@ -2480,7 +2480,7 @@ def user_can_access_vmware_vm(user: dict, vmware_id: str, vm_id: str, permission
 
 
 def vmware_vm_access(user: dict, vmware_id: str, permission: str = 'vmware.vm.view'):
-    """user_can_access_vmware_vm for many guests of one VMware server: returns allowed(vm_id).
+    """user_can_access_vmware_vm for many guests of one ESXi server: returns allowed(vm_id).
     What does not depend on the guest (the tenant gate, the rows naming the account, its
     groups, its role) is worked out once here.
 
