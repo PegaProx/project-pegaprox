@@ -15696,30 +15696,9 @@
             const [showVmwareMigrate, setShowVmwareMigrate] = useState(false);
             const [vmwareMigrationPlan, setVmwareMigrationPlan] = useState(null);
             const [vmwareMigrations, setVmwareMigrations] = useState([]);
-            const [vmwareMigrateForm, setVmwareMigrateForm] = useState({
-                target_cluster:'',target_node:'',target_storage:'',esxi_user:'root',esxi_password:'',network_bridge:'vmbr0',net_vlan_tag:'',
-                start_after:true,remove_source:false,transfer_mode:'vmkfstools_clone',bios:'auto',preserve_mac:true,
-                wait_for_confirmation:false, // #562 — hold before the final switchover until the operator confirms
-                // hardware overrides (#222)
-                ostype:'auto',scsihw:'auto',disk_bus:'auto',vga:'std',net_driver:'auto',
-                sockets:0,cores_per_socket:0,memory:0,cpu_type:'host',
-                // advanced
-                disk_format:'raw',disk_cache:'none',disk_iothread:true,disk_discard:'on',disk_ssd:false,aio_mode:'',
-                secure_boot:null,tpm_enabled:null,tpm_version:'v2.0',numa:false,
-                hotplug:'disk,network',agent:true,balloon:0,onboot:false,protection:false,tags:'',description:'',
-                // NS Apr 2026 — OC awareness gate. Kein Hard-Sell, aber pflicht-Acknowledge, damit
-                // Migrations-User wenigstens einmal sehen, wer das ganze sshfs-boot/4K/EFI-Gefrickel
-                // bezahlt. Reset auf false bei jedem neuen Wizard-Run.
-                oc_acknowledge:false,
-                // LW Nov 2026 - VirtIO drivers: null leaves it to the server: a Windows guest is prepared
-                // automatically after the copy, false turns that off
-                install_virtio_drivers:null, virtio_iso_path:'',
-                // LW Nov 2026 (#1252) - off: nothing is installed on the target node
-                allow_package_install:true,
-                // LW Nov 2026 - two-stage boot: null = on for Windows guests, false = off. The
-                // Windows login of the optional preparation in the guest lives for one wizard only
-                two_stage_boot:null, guest_prep:false, guest_user:'', guest_password:'',
-            });
+            // LW Dec 2026 - the form of the wizard, the request built from it and the routes it asks are
+            // esxi_migrate.js
+            const [vmwareMigrateForm, setVmwareMigrateForm] = useState(v2pFormStart);
             const [migrateWizardStep, setMigrateWizardStep] = useState('target'); // target, hardware, advanced, review
             const [vmwareMigrateLoading, setVmwareMigrateLoading] = useState(false);
             // LW Oct 2026 - per NIC / per disk rows of the ESXi wizard and its review step. The
@@ -20874,12 +20853,12 @@
             const fetchMigrationPlan = async (vmId) => {
                 try {
                     setVmwareMigrateLoading(true);
-                    const resp = await authFetch(`${API_URL}/vmware/${selectedVMware.id}/vms/${vmId}/migration-plan`);
-                    if (resp?.ok) {
-                        const data = await resp.json();
-                        const src = data.source || {};
-                        setV2pNicRows((src.nics || []).map((n, i) => ({index: i, bridge: '', vlan: '', skip: false})));
-                        setV2pDiskRows((src.disks || []).map((d, i) => ({index: i, storage: '', skip: false})));
+                    const r = await v2pReadPlan(authFetch, selectedVMware.id, vmId);
+                    if (r.ok) {
+                        const data = r.data;
+                        const rows = v2pPlanRows(data);
+                        setV2pNicRows(rows.nics);
+                        setV2pDiskRows(rows.disks);
                         setV2pReview(null);
                         setV2pReviewKey('');
                         setV2pInventory(null);
@@ -20888,8 +20867,7 @@
                         setVmwareMigrationPlan(data);
                         setShowVmwareMigrate(true);
                     } else {
-                        const err = await resp?.json().catch(() => ({}));
-                        addToast('Error', err.error || 'Failed to get migration plan', 'error');
+                        addToast('Error', r.error || 'Failed to get migration plan', 'error');
                     }
                 } catch(e) { addToast('Error', e.message, 'error'); }
                 finally { setVmwareMigrateLoading(false); }
@@ -20910,66 +20888,17 @@
                 return {id, name: vm.name || id};
             })});
 
-            // verify: full by default for a cold migration (offline copy, or a VM
-            // that is off) where the mode can do it, the spot check otherwise; a pick wins
-            const v2pVerifyFor = (form, plan) => {
-                const fullOk = form.transfer_mode !== 'sshfs_boot';
-                const cold = form.transfer_mode === 'offline' || plan?.source?.power_state === 'POWERED_OFF';
-                return form.verify || (cold && fullOk ? 'full' : 'sample');
-            };
-            const buildVmwareMigrateBody = (dryRun) => {
-                const body = {...vmwareMigrateForm, verify: v2pVerifyFor(vmwareMigrateForm, vmwareMigrationPlan)};
-                // the support note is the page's business; ticking it must not make a review stale
-                delete body.oc_acknowledge;
-                if (v2pNicRows.length) body.nic_map = v2pNicRows.map(r => {
-                    const row = {index: r.index, skip: !!r.skip};
-                    if (r.bridge) row.bridge = r.bridge;
-                    // no vlan key = the default tag above; the server checks the value
-                    if (String(r.vlan ?? '').trim() !== '') row.vlan = String(r.vlan).trim();
-                    return row;
-                });
-                if (v2pDiskRows.length) body.disk_map = v2pDiskRows.map(r => {
-                    const row = {index: r.index, skip: r.index === 0 ? false : !!r.skip};
-                    if (r.storage) row.storage = r.storage;
-                    return row;
-                });
-                // LW Nov 2026 - the Windows login goes along only with the preparation in the guest,
-                // and its password only with the real start (as the ESXi password)
-                if (!body.guest_prep) {
-                    delete body.guest_user;
-                    delete body.guest_password;
-                }
-                if (dryRun) {
-                    body.dry_run = true;
-                    delete body.esxi_password;
-                    delete body.guest_password;
-                }
-                return body;
-            };
+            const buildVmwareMigrateBody = (dryRun) => v2pMigrateBody(vmwareMigrateForm, vmwareMigrationPlan, v2pNicRows, v2pDiskRows, dryRun);
             const v2pReviewIsCurrent = () => !!v2pReview && v2pReviewKey === JSON.stringify(buildVmwareMigrateBody(true));
             const reviewVmwareMigration = async (vmId) => {
                 const key = JSON.stringify(buildVmwareMigrateBody(true));
                 setV2pReviewLoading(true);
-                try {
-                    const resp = await authFetch(`${API_URL}/vmware/${selectedVMware.id}/vms/${vmId}/migrate`, {
-                        method: 'POST', headers: {'Content-Type':'application/json'}, body: key
-                    });
-                    const data = await resp?.json().catch(() => ({})) || {};
-                    if (resp?.ok) {
-                        setV2pReview(data);
-                        if (data.available) setV2pInventory(data.available);
-                        if (data.windows_prep) setV2pWinSrv(data.windows_prep);
-                    } else {
-                        setV2pReview({ok: false, errors: [data.error || t('v2pReviewError')], warnings: [],
-                                      nics: [], disks: [], storages: []});
-                    }
-                } catch(e) {
-                    setV2pReview({ok: false, errors: [`${t('v2pReviewError')}: ${e.message}`], warnings: [],
-                                  nics: [], disks: [], storages: []});
-                } finally {
-                    setV2pReviewKey(key);
-                    setV2pReviewLoading(false);
-                }
+                const data = await v2pCheck(authFetch, selectedVMware.id, vmId, key, t);
+                setV2pReview(data);
+                if (data.available) setV2pInventory(data.available);
+                if (data.windows_prep) setV2pWinSrv(data.windows_prep);
+                setV2pReviewKey(key);
+                setV2pReviewLoading(false);
             };
             // the bridges and storages the target node offers, for the NIC and disk rows: a dry
             // run without maps answers with them (the same list the server checks against)
@@ -20980,23 +20909,11 @@
                     return;
                 }
                 let gone = false;
-                (async () => {
-                    try {
-                        const resp = await authFetch(`${API_URL}/vmware/${selectedVMware.id}/vms/${vmwareSelectedVm}/migrate`, {
-                            method: 'POST', headers: {'Content-Type':'application/json'},
-                            // LW Nov 2026 - the package check belongs to the review, not to every target change
-                            body: JSON.stringify({target_cluster: f.target_cluster, target_node: f.target_node,
-                                                  target_storage: f.target_storage, dry_run: true, check_packages: false})
-                        });
-                        const data = resp?.ok ? await resp.json().catch(() => null) : null;
-                        if (!gone) {
-                            setV2pInventory(data?.available || null);
-                            if (data?.windows_prep) setV2pWinSrv(data.windows_prep);
-                        }
-                    } catch(e) {
-                        if (!gone) setV2pInventory(null);
-                    }
-                })();
+                v2pReadInventory(authFetch, selectedVMware.id, vmwareSelectedVm, f).then(data => {
+                    if (gone) return;
+                    setV2pInventory(data?.available || null);
+                    if (data?.windows_prep) setV2pWinSrv(data.windows_prep);
+                });
                 return () => { gone = true; };
             }, [showVmwareMigrate, vmwareSelectedVm, vmwareMigrateForm.target_cluster, vmwareMigrateForm.target_node, vmwareMigrateForm.target_storage]);
             // a VMID typed for one guest never carries over to the next run of the wizard
@@ -21031,28 +20948,21 @@
 
             // Start the ESXi migration - only from the review step, with the body it checked
             const startVmwareMigration = async (vmId) => {
-                try {
-                    setVmwareMigrateLoading(true);
-                    const resp = await authFetch(`${API_URL}/vmware/${selectedVMware.id}/vms/${vmId}/migrate`, {
-                        method: 'POST', headers: {'Content-Type':'application/json'},
-                        body: JSON.stringify(buildVmwareMigrateBody(false))
-                    });
-                    if (resp?.ok) {
-                        const data = await resp.json();
-                        addToast('Migration Started', `Migration ID: ${data.migration_id}`, 'success');
-                        setShowVmwareMigrate(false);
-                        fetchVmwareMigrations();
-                        // LW Dec 2026 - Corporate Redesigned shows where it runs: its panel on the Migrations tab
-                        if (isCorpRedesigned && data.migration_id) {
-                            setVmwareSelectedVm(null); setVmwareActiveTab('tasks'); setVmwareSelectedMigration(data.migration_id);
-                            fetchEsxiLive();
-                        }
-                    } else {
-                        const err = await resp?.json().catch(() => ({}));
-                        addToast('Migration Error', err.error || 'Failed to start migration', 'error');
+                setVmwareMigrateLoading(true);
+                const r = await v2pStart(authFetch, selectedVMware.id, vmId, buildVmwareMigrateBody(false));
+                if (r.ok) {
+                    addToast('Migration Started', `Migration ID: ${r.data.migration_id}`, 'success');
+                    setShowVmwareMigrate(false);
+                    fetchVmwareMigrations();
+                    // LW Dec 2026 - Corporate Redesigned shows where it runs: its panel on the Migrations tab
+                    if (isCorpRedesigned && r.data.migration_id) {
+                        setVmwareSelectedVm(null); setVmwareActiveTab('tasks'); setVmwareSelectedMigration(r.data.migration_id);
+                        fetchEsxiLive();
                     }
-                } catch(e) { addToast('Error', e.message, 'error'); }
-                finally { setVmwareMigrateLoading(false); }
+                } else {
+                    addToast(r.status ? 'Migration Error' : 'Error', r.error || 'Failed to start migration', 'error');
+                }
+                setVmwareMigrateLoading(false);
             };
 
             // #562 — commit / abort the switchover when a migration is holding at the cutover gate
@@ -32477,10 +32387,7 @@
                                                                         <div className="mt-2 ml-4 space-y-2">
                                                                             <label className={`flex items-start gap-2 ${running || f.guest_prep ? 'cursor-pointer' : 'opacity-60'}`}>
                                                                                 <input type="checkbox" checked={!!f.guest_prep} disabled={!running && !f.guest_prep}
-                                                                                    onChange={e => { const on = e.target.checked; resetV2pGuestLogin(); setVmwareMigrateForm(x => ({...x, guest_prep: on, ...(on ? {} : {guest_user: '', guest_password: ''}),
-                                                                                        // LW Nov 2026 - Live Clone copies what the preparation writes in the downtime;
-                                                                                        // Auto takes Snapshot-Iterative for it, and Live Clone where that cannot run
-                                                                                        ...(on && x.transfer_mode === 'vmkfstools_clone' ? {transfer_mode: 'auto'} : {})})); }}
+                                                                                    onChange={e => { const on = e.target.checked; resetV2pGuestLogin(); setVmwareMigrateForm(x => ({...x, ...v2pGuestPrepPatch(x, on)})); }}
                                                                                     className="rounded mt-0.5" data-v2p-guest-prep />
                                                                                 <span className="flex-1 min-w-0">
                                                                                     <span className="text-sm text-gray-200">{t('v2pGuestPrep')}</span>
