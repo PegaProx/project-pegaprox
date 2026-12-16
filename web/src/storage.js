@@ -1046,6 +1046,7 @@
                         if (isCorpRedesigned) setCrEsxiErr(x => ({ ...x, hosts: '' }));
                     } else if (isCorpRedesigned) {
                         const why = await crReadWhy(r);
+                        if (activeClusterIdRef.current !== cid) return;
                         setCrEsxiErr(x => ({ ...x, hosts: why }));
                     } else if (r) {
                         const body = await r.json().catch(() => null);
@@ -1054,7 +1055,8 @@
                     }
                 } catch (e) {
                     console.error('fetching esxi hosts:', e);
-                    if (isCorpRedesigned) setCrEsxiErr(x => ({ ...x, hosts: t('crLoadFailed') }));
+                    // LW Dec 2026 - the refusal and a failed read too: the error of the cluster before stayed
+                    if (isCorpRedesigned && activeClusterIdRef.current === cid) setCrEsxiErr(x => ({ ...x, hosts: t('crLoadFailed') }));
                 }
             };
             
