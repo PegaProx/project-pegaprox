@@ -185,7 +185,29 @@ def test_the_page_draws_and_reads_nothing_of_its_own():
                  'power: (id, action) => vmwarePowerAction(id, action, true)',
                  'remove: () => handleDeleteVMware(selectedVMware.id, true)'):
         assert part in obj, part
-    assert '<CrBoundary id="esxi"><CrEsxiPage esxi={crEsxi} /></CrBoundary>' in dash
+    # a page per host: the filter, the search and "Last read" of the host before do not carry over
+    assert '<CrBoundary id="esxi"><CrEsxiPage key={crEsxi.server.id} esxi={crEsxi} /></CrBoundary>' in dash
+
+
+def test_the_page_gets_what_belongs_to_the_host_shown_and_a_standby_refuses_in_its_own_words():
+    dash = _read('web', 'src', 'dashboard.js')
+    kit = dash[dash.index('const crEsxiRunKit = isCorpRedesigned ? {'):]
+    kit = kit[:kit.index('} : undefined;')]
+    # the effect moves the scope after the render: until then the held runs are another host's
+    assert 'bulkRuns: esxiBulkRuns.scope === esxiBulkWanted ? esxiBulkRuns.runs : []' in kit
+    assert 'bulkRead: esxiBulkRuns.scope === esxiBulkWanted ? esxiBulkRuns.read : undefined' in kit
+    obj = dash[dash.index('const crEsxi = isCorpRedesigned && selectedVMware ? {'):]
+    obj = obj[:obj.index('} : undefined;')]
+    # a run's panel and its detail poll stay with the Migrations tab
+    assert "if (tab !== 'tasks') setVmwareSelectedMigration(null);" in obj
+    # the switchover and the rest-cancel of a dialog that was open when the standby turned read-only
+    for name in ('esxiCutover', 'esxiCancelBulk'):
+        head = dash[dash.index(f'const {name} = async'):]
+        head = head[:head.index('let out;')]
+        assert "if (haReadOnly) return { error: haRefusedRef.current?.(true) || t('connectionFailed') };" in head, name
+    head = dash[dash.index('const handleDeleteVMware = async'):]
+    head = head[:head.index('if (!asked')]
+    assert 'return asked ? { error } : undefined;' in head
 
 
 def test_the_markup_uses_classes_the_redesign_has():
@@ -363,6 +385,27 @@ def test_runtime_the_selection_goes_to_the_bulk_dialog(esxi):
     page.locator('[data-esxi-bulk="2"]').wait_for(timeout=5000)
     sub = page.locator('[data-cr-upd-dialog="esxi-bulk"] .cr-sp-sub').inner_text()
     assert 'win2025' in sub and 'churn01' in sub and 'legacy01' not in sub
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_search_or_a_filter_unticks_the_guests_it_hides(esxi):
+    app = esxi()
+    page = app.page
+    open_host(page)
+    page.locator('[data-esxi-bulk-pick="vm-2"]').check()
+    page.locator('[data-esxi-bulk-pick="vm-3"]').check()
+    bar = page.locator('[data-esxi-bulk-bar]')
+    assert bar.locator('[data-esxi-bulk-count]').inner_text().strip() == '2 guests selected'
+    # the search leaves win2025 in sight: churn01 goes out of the selection, not only out of view
+    page.locator('[data-esxi-search]').fill('win2025')
+    bar.locator('[data-esxi-bulk-count]', has_text='1 guest selected').wait_for(timeout=3000)
+    page.locator('[data-esxi-search]').fill('')
+    page.locator('[data-esxi-bulk-pick="vm-3"]').wait_for(timeout=3000)
+    assert not page.locator('[data-esxi-bulk-pick="vm-3"]').is_checked()
+    assert page.locator('[data-esxi-bulk-pick="vm-2"]').is_checked()
+    # the guests that run hide win2025 as well: nothing is left to migrate
+    page.locator('[data-esxi-filter="on"]').click()
+    page.locator('[data-esxi-bulk-bar]').wait_for(state='detached', timeout=3000)
     assert not app.errors, app.errors
 
 

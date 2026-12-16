@@ -670,6 +670,43 @@ def test_runtime_the_vioscsi_warning_sits_under_the_controller(wiz):
     assert not app.errors, app.errors
 
 
+AGENT_MISSING = {'checked': True, 'error': '', 'missing': [
+    {'privs': ['VM.GuestAgent.FileRead', 'VM.GuestAgent.Unrestricted', 'VM.Monitor'], 'path': '/vms', 'partial': False},
+    {'privs': ['VM.GuestAgent.Unrestricted', 'VM.Monitor'], 'path': '/vms', 'partial': False}]}
+
+
+@pytest.mark.parametrize('report, state, text, warn', [
+    (AGENT_MISSING, 'missing', 'missing VM.GuestAgent.FileRead, VM.GuestAgent.Unrestricted on /vms (Proxmox VE 8: '
+                               'VM.Monitor), the boot disk would stay on SATA', True),
+    ({'checked': True, 'missing': [], 'error': ''}, 'ok', 'present', False),
+    ({'checked': False, 'missing': [], 'error': 'HTTP 500'}, 'unread', 'could not be read (HTTP 500)', True),
+])
+def test_runtime_the_review_names_the_guest_agent_privileges_of_the_api_user(wiz, report, state, text, warn):
+    # PVE 9 refuses agent/file-read and agent/exec without them, the two-stage boot then ends on SATA
+    app = wiz(extra={('POST', MIGRATE): (200, dict(DRY, agent_privileges=report))})
+    page = app.page
+    pick_target(page)
+    to_review(page)
+    line = page.locator('[data-v2p-review-agent-privs]')
+    assert line.get_attribute('data-v2p-review-agent-privs') == state
+    assert line.inner_text() == f'Guest agent privileges of the API user: {text}', line.inner_text()
+    assert line.locator('.cr-esxi-wiz-warn').count() == (1 if warn else 0)
+    if state == 'missing':
+        line.scroll_into_view_if_needed()
+        _shot(page, 'wizard-review-agent-privileges.png')
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_server_without_the_agent_privileges_shows_no_line_for_them(wiz):
+    app = wiz()
+    page = app.page
+    pick_target(page)
+    to_review(page)
+    page.locator('[data-v2p-review-winprep]').wait_for(timeout=3000)
+    assert page.locator('[data-v2p-review-agent-privs]').count() == 0
+    assert not app.errors, app.errors
+
+
 def test_runtime_a_linux_guest_has_no_windows_step(wiz):
     app = wiz(vm='')
     page = app.page

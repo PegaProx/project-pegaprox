@@ -14,7 +14,7 @@ import pytest
 
 from test_ha_ui import CLUSTER, _read, browser, open_app  # noqa: F401 (fixtures)
 from test_connection_check_ui import PATH, REPORT
-from test_v2p_windows_prep_ui import WIN_DRY, _review, _dry, wizard_win  # noqa: F401 (fixture)
+from test_v2p_windows_prep_ui import OWN_WIZARD, WIN_DRY, _review, _dry, wizard_win  # noqa: F401 (fixture)
 from test_esxi_mapping_verify import _pick_target
 
 SHOTS = os.environ.get('PEGAPROX_SHOTS', '')
@@ -78,7 +78,7 @@ def _to_review(app, page):
     page.locator('[data-v2p-review-winprep]').wait_for(timeout=5000)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+@pytest.mark.parametrize('layout', ['modern', pytest.param('corporate-redesigned', marks=pytest.mark.skip(reason=OWN_WIZARD))])
 def test_runtime_the_review_says_what_the_api_user_lacks(wizard_win, layout):
     dry = dict(WIN_DRY, agent_privileges={'checked': True, 'error': '', 'missing': [
         {'privs': m['privs'], 'path': m['path'], 'partial': False} for m in WIN_NEEDS]})
