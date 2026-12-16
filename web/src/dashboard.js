@@ -15697,7 +15697,7 @@
             const [vmwareMigrationPlan, setVmwareMigrationPlan] = useState(null);
             const [vmwareMigrations, setVmwareMigrations] = useState([]);
             // LW Dec 2026 - the form of the wizard, the request built from it and the routes it asks are
-            // esxi_migrate.js
+            // esxi_migrate.js, which the wizard of Corporate Redesigned fills as well
             const [vmwareMigrateForm, setVmwareMigrateForm] = useState(v2pFormStart);
             const [migrateWizardStep, setMigrateWizardStep] = useState('target'); // target, hardware, advanced, review
             const [vmwareMigrateLoading, setVmwareMigrateLoading] = useState(false);
@@ -15720,6 +15720,8 @@
             // set one up, {runId} to follow one
             const [esxiBulkSel, setEsxiBulkSel] = useState([]);
             const [esxiBulk, setEsxiBulk] = useState(null);
+            // LW Dec 2026 - the guest the wizard of Corporate Redesigned migrates (cr_esxi_migrate.js); its form is its own
+            const [esxiMigrateVm, setEsxiMigrateVm] = useState(null);
             const [vmwareConsoleUrl, setVmwareConsoleUrl] = useState(null);
             const [showVmwareConsole, setShowVmwareConsole] = useState(false);
             const [vmwareHealthData, setVmwareHealthData] = useState(null);
@@ -20875,6 +20877,7 @@
             
             // another server, another set of guests
             useEffect(() => { setEsxiBulkSel([]); setEsxiBulk(null); }, [selectedVMware?.id]);
+            useEffect(() => { setEsxiMigrateVm(null); }, [selectedVMware?.id]);
             const esxiVmId = (vm) => vm.vm || vm.vm_id || vm.id;
             // what the VM list shows right now (filter and search), for "select all"
             const esxiShownVmIds = () => vmwareVms
@@ -20954,11 +20957,6 @@
                     addToast('Migration Started', `Migration ID: ${r.data.migration_id}`, 'success');
                     setShowVmwareMigrate(false);
                     fetchVmwareMigrations();
-                    // LW Dec 2026 - Corporate Redesigned shows where it runs: its panel on the Migrations tab
-                    if (isCorpRedesigned && r.data.migration_id) {
-                        setVmwareSelectedVm(null); setVmwareActiveTab('tasks'); setVmwareSelectedMigration(r.data.migration_id);
-                        fetchEsxiLive();
-                    }
                 } else {
                     addToast(r.status ? 'Migration Error' : 'Error', r.error || 'Failed to start migration', 'error');
                 }
@@ -21132,6 +21130,15 @@
                 if (sidebarEsxiRuns) fetchEsxiAllRuns();
                 if (vmwareSelectedMigrationRef.current === mid) fetchMigrationDetail(mid);
                 return out;
+            };
+            // LW Dec 2026 - a migration the wizard of Corporate Redesigned started: its panel on the Migrations tab
+            const esxiMigrationStarted = (mid, name) => {
+                setEsxiMigrateVm(null);
+                addToast(t('crEsxiWizStarted').replace('{name}', name || mid || ''), 'success');
+                fetchVmwareMigrations();
+                if (!mid) return;
+                setVmwareSelectedVm(null); setVmwareActiveTab('tasks'); setVmwareSelectedMigration(mid);
+                fetchEsxiLive();
             };
             // the rest of a bulk run: no further guest starts, the ones that run go on
             const esxiCancelBulk = async (id) => {
@@ -23925,7 +23932,7 @@
                 guest: vmwareSelectedVm, openGuest: setVmwareSelectedVm, closeGuest: () => setVmwareSelectedVm(null),
                 detail: vmwareVmDetail, detailErr: vmwareVmDetailErr, readGuest: (id) => fetchVMwareVmDetail(selectedVMware.id, id),
                 sel: esxiBulkSel, setSel: setEsxiBulkSel, bulk: openEsxiBulk,
-                busy: vmwareActionLoading, planBusy: vmwareMigrateLoading,
+                busy: vmwareActionLoading,
                 reload: () => {
                     const id = selectedVMware.id;
                     fetchVMwareVms(id); fetchVMwareHosts(id); fetchVMwareDatastores(id); fetchVMwareNetworks(id); fetchVMwareClusters(id);
@@ -23938,8 +23945,10 @@
                 runDetail: vmwareMigrationDetail && vmwareMigrationDetail.id === vmwareSelectedMigration ? vmwareMigrationDetail : null,
                 runErr: vmwareMigrationDetailErr && vmwareMigrationDetailErr.id === vmwareSelectedMigration ? vmwareMigrationDetailErr.error : null,
                 edit: () => openVmwareEdit(selectedVMware), remove: () => handleDeleteVMware(selectedVMware.id, true),
-                // the wizard of today until the page has its own; it migrates the guest shown, so that one opens too
-                migrate: (id) => { setVmwareSelectedVm(id); fetchMigrationPlan(id); },
+                // the wizard of the page (cr_esxi_migrate.js): it reads the plan and asks the routes with authFetch
+                // through the form of esxi_migrate.js, and holds its choices and passwords itself
+                migrating: esxiMigrateVm, migrate: setEsxiMigrateVm, closeMigrate: () => setEsxiMigrateVm(null),
+                started: esxiMigrationStarted, authFetch,
                 openRun: (mid) => { setVmwareActiveTab('tasks'); setVmwareSelectedVm(null); setVmwareSelectedMigration(mid); },
                 power: (id, action) => vmwarePowerAction(id, action, true),
                 snapshots: readVMwareSnapshots, snapshot: vmwareSnapshotAction,

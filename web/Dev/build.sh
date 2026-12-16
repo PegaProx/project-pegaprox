@@ -99,6 +99,7 @@ SRC_FILES=(
     cr_create.js
     cr_esxi.js
     cr_esxi_runs.js
+    cr_esxi_migrate.js
     blueprints.js
     dashboard.js
 )

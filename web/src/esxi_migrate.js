@@ -1,10 +1,10 @@
         // ═══════════════════════════════════════════════════════════
         // The migration of one ESXi guest to Proxmox VE: the form - LW Dec 2026
-        // What the migration wizard fills, the request built from it and the routes it asks: the plan of
-        // the guest, a dry run of the request (the review, and without the maps the bridges and storages
-        // of the target node) and the start. A wizard of another layout takes the same form, so a choice
-        // added here reaches it as well. The ESXi password and the Windows login stay in the form of the
-        // wizard that holds it and go with the start only.
+        // Modern's wizard (dashboard.js) and the one of Corporate Redesigned (cr_esxi_migrate.js) fill the
+        // same form, build the same request from it and ask the same routes: the plan of the guest, a dry
+        // run of the request (the review, and without the maps the bridges and storages of the target
+        // node) and the start. A choice added here reaches both wizards. The ESXi password and the
+        // Windows login stay in the form of the wizard that holds it and go with the start only.
         // ═══════════════════════════════════════════════════════════
 
         // a new form; the review and the inventory are dry runs of it

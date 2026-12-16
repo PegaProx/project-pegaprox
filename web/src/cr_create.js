@@ -775,14 +775,14 @@
             );
         }
 
-        // an on/off switch of the kit with the wizard's field hook
-        function CrCwToggle({ field, checked, onChange, label, tip, disabled }) {
+        // an on/off switch of the kit with the wizard's field hook (hook: more data-* for the input)
+        function CrCwToggle({ field, checked, onChange, label, tip, disabled, hook }) {
             const id = `cr-cw-${field.replace(/[^A-Za-z0-9_-]/g, '-')}`;
             return (
                 <div className="cr-vc-toggle">
                     <label className="cr-vc-switch" htmlFor={id}>
                         <input id={id} data-cr-cw-field={field} type="checkbox" role="switch" checked={!!checked} disabled={disabled}
-                            onChange={(e) => onChange(e.target.checked)} />
+                            onChange={(e) => onChange(e.target.checked)} {...(hook || {})} />
                         <span className="cr-vc-switch-track" aria-hidden="true"><span className="cr-vc-switch-thumb"></span></span>
                         <span className="cr-vc-switch-label">{label}</span>
                     </label>

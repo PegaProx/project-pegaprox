@@ -6,8 +6,9 @@
         // sight, what else changes a guest on the host sits folded away in its panel.
         // The dashboard keeps every read, poll and write of the ESXi view, for Modern and for this page,
         // and hands them in as one object (esxi); nothing here keeps a copy of them. The Migrations tab is
-        // cr_esxi_runs.js. Until the page has its own, the wizard, the bulk dialog and the views of the
-        // Source tab are the ones Modern shows, drawn by the dashboard under this page.
+        // cr_esxi_runs.js, the migration wizard of one guest cr_esxi_migrate.js. Until the page has its own,
+        // the bulk dialog and the views of the Source tab are the ones Modern shows, drawn by the dashboard
+        // under this page.
         // ═══════════════════════════════════════════════════════════
 
         const crEsxiId = (vm) => (vm ? (vm.vm || vm.vm_id || vm.id || null) : null);
@@ -270,6 +271,7 @@
                     {tab === 'tasks' && x.sees.runs && <CrEsxiMigrations key={srv.id} esxi={x} />}
                     {tab === 'source' && <CrEsxiSourceNav esxi={x} active={x.tab} />}
                     {tab === 'vms' && x.guest != null && <CrEsxiGuestPanel esxi={x} onPower={onPower} />}
+                    {x.migrating != null && x.may.migrate && <CrEsxiMigrate key={`${srv.id}:${x.migrating}`} esxi={x} vmId={x.migrating} />}
                     {ask && (
                         <CrNcConfirm id="esxi-power" title={crFill(t(CR_ESXI_ASK[ask.action][0]), { name: ask.name })} goLabel={t(CR_ESXI_ASK[ask.action][2])}
                             onCancel={() => setAsk(null)} onConfirm={() => { x.power(ask.id, ask.action); setAsk(null); }}>
@@ -396,7 +398,7 @@
                           <span className="cr-esxi-acts" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
                               {busy && <span className="cr-spinner" role="status" aria-label={t('loading')} />}
                               {x.may.migrate && (
-                                  <button type="button" className="cr-btn cr-btn-ghost cr-btn-xs" onClick={() => x.migrate(id)} disabled={x.planBusy}
+                                  <button type="button" className="cr-btn cr-btn-ghost cr-btn-xs" onClick={() => x.migrate(id)}
                                       title={crFill(t('crEsxiMigrateNamed'), { name: vm.name || id })} data-esxi-row-migrate={id}>
                                       <span className="cr-ico" aria-hidden="true"><Icons.FolderInput /></span>{t('crEsxiMigrate')}
                                   </button>
@@ -418,7 +420,7 @@
                             <span className="cr-ico" aria-hidden="true"><Icons.Layers /></span>
                             <span className="cr-strong" data-esxi-bulk-count={sel.length}>{sel.length === 1 ? t('crEsxiSelectedOne') : crFill(t('crEsxiSelected'), { n: sel.length })}</span>
                             <CrButton variant="primary" icon={<Icons.FolderInput />} onClick={x.bulk} disabled={tooMany} data-esxi-bulk-open="">{t('crEsxiBulkGo')}</CrButton>
-                            {one != null && <CrButton onClick={() => x.migrate(one)} disabled={x.planBusy} data-esxi-bulk-one="">{t('crEsxiMigrateOne')}</CrButton>}
+                            {one != null && <CrButton onClick={() => x.migrate(one)} data-esxi-bulk-one="">{t('crEsxiMigrateOne')}</CrButton>}
                             <CrButton variant="ghost" onClick={() => x.setSel([])} data-esxi-bulk-clear="">{t('esxiBulkClear')}</CrButton>
                             <span className={`cr-esxi-push${tooMany ? ' cr-tone-text cr-tone-warning' : ' cr-muted'}`}>{tooMany ? t('esxiBulkTooMany') : t('crEsxiBulkHint')}</span>
                         </div>
@@ -483,8 +485,8 @@
                         {(x.may.migrate || x.may.power || x.may.snapshot) && (
                             <div className="cr-esxi-sp-acts">
                                 {x.may.migrate && (
-                                    <CrButton variant="primary" icon={<Icons.FolderInput />} onClick={() => x.migrate(id)} disabled={x.planBusy} data-esxi-vm-migrate="">
-                                        {x.planBusy ? t('crNcReading') : t('crEsxiMigrate')}
+                                    <CrButton variant="primary" icon={<Icons.FolderInput />} onClick={() => x.migrate(id)} data-esxi-vm-migrate="">
+                                        {t('crEsxiMigrate')}
                                     </CrButton>
                                 )}
                                 {x.may.power && (on
