@@ -356,7 +356,9 @@
             const tableRef = useRef(null);
             const compOk = !!comps && comps.status === 'ok';
             const items = compOk ? comps.items : {};
-            const canManage = compOk && comps.canManage === true;
+            // a cluster of another site of the federation: the relay carries the reads of its marks but
+            // not the writes, so they are made at that site, whatever its account may do there
+            const canManage = compOk && comps.canManage === true && !(selectedCluster && selectedCluster.fed);
             const data = useMemo(() => crComplianceRows(perNode, markOf, titles, frameworks),
                 // the framework list is a fixed table rebuilt on every render; the titles change
                 // only with the language, and t changes with it; the marks with what came back
