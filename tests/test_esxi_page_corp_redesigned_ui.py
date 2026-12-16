@@ -207,7 +207,7 @@ def test_the_page_gets_what_belongs_to_the_host_shown_and_a_standby_refuses_in_i
         assert "if (haReadOnly) return { error: haRefusedRef.current?.(true) || t('connectionFailed') };" in head, name
     head = dash[dash.index('const handleDeleteVMware = async'):]
     head = head[:head.index('if (!asked')]
-    assert 'return asked ? { error } : undefined;' in head
+    assert 'if (haReadOnly && asked) return { error: haRefusedRef.current?.(true) };' in head
 
 
 def test_the_markup_uses_classes_the_redesign_has():

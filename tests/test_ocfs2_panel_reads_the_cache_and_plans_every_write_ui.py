@@ -740,7 +740,8 @@ def test_the_module_is_built_shipped_and_plain(mod):
 
 def test_the_css_of_the_panel_is_scoped_to_the_redesign():
     html = _read('web', 'index.html.original')
-    block = _between(html, '/* LW Nov 2026 - the OCFS2 datastores of Datacenter > Storage (cr_ocfs2.js) */', '/* -- 14. phones')
+    # up to the next section of the redesign's block
+    block = _between(html, '/* LW Nov 2026 - the OCFS2 datastores of Datacenter > Storage (cr_ocfs2.js) */', '\n        /* -- ')
     rules = [ln.strip() for ln in block.split('\n')[1:] if ln.strip()]
     assert len(rules) >= 10
     for r in rules:
