@@ -94,6 +94,8 @@ PDF reports of PegaProx.
 - **Mark, change and withdraw**: whoever may manage the custom hardening profiles today,
   that is `node.maintenance` and `admin.settings`, on an account that no tenant or cluster
   list limits. An API token never gets more than its role allows.
+- A cluster of another site of the federation (linked mode) shows its marks and their
+  history here; they are marked, changed and withdrawn at that site.
 
 ## Standby instances, backups and deleted clusters
 
@@ -117,4 +119,4 @@ PDF reports of PegaProx.
 | GET | `/api/clusters/{cluster_id}/compliance/compensations` | The marks of a cluster (the version that holds per control), whether each is active or expired, `today` and `can_manage`. |
 | GET | `/api/clusters/{cluster_id}/compliance/compensations/{control_id}/history` | Every version of one control, newest first. |
 | PUT | `/api/clusters/{cluster_id}/compliance/compensations/{control_id}` | Mark or change: `justification`, `evidence`, `review_by` (`YYYY-MM-DD` or empty), `version` (the version the change was made on, 0 for none; 409 when another one was stored meanwhile). |
-| DELETE | `/api/clusters/{cluster_id}/compliance/compensations/{control_id}` | Withdraw, with an optional `reason` and `version`. No body withdraws without the version check; a body that is not a JSON object is refused (400), as for the PUT. |
+| DELETE | `/api/clusters/{cluster_id}/compliance/compensations/{control_id}` | Withdraw, with an optional `reason` and `version`. No body withdraws without the version check; a body that is not a JSON object, blanks alone included, is refused (400), as for the PUT. |
