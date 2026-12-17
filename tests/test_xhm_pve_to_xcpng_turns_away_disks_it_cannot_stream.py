@@ -114,9 +114,11 @@ class _Export:
         return self._left.pop() if self._left else b''
 
 
-def _run(monkeypatch, paths):
+def _run(monkeypatch, paths, codes=()):
     """The guest with these {volume: path} disks copied to XCP-ng: the task, the pool, what the
-    node got through pvesm and over SSH, and the upload urls"""
+    node got through pvesm and over SSH, and the upload urls. codes: what the uploads answer, in
+    turn, 200 after them"""
+    codes = list(codes)
     made = iter(f'OpaqueRef:vdi-{n}' for n in range(len(paths)))
     pool, _mgr = _pool_manager(monkeypatch, dict(_TARGET, **{'VDI.create': lambda rec: next(made)}))
     raw = _guest(paths)
@@ -145,7 +147,7 @@ def _run(monkeypatch, paths):
         while data.read(MIB):
             pass
         urls.append(url)
-        return types.SimpleNamespace(status_code=200)
+        return types.SimpleNamespace(status_code=codes.pop(0) if codes else 200)
     monkeypatch.setattr(xhm.ha_transport, 'http', put)
     task = xhm.XHMigrationTask('f0e1d2c3', 'pve_to_xcpng', PVE, 'pve-a', '100', XCP, '', 'sr1',
                                config={'network_map': {'vmbr0': 'net-uuid-0'}})

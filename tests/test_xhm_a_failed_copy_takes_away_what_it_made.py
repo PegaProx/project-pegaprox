@@ -18,9 +18,10 @@ import pegaprox.core.xhm as xhm_core
 import pegaprox.globals as ppglobals
 from test_xhm_esxi_to_xcpng_attaches_disks import _Xapi, DISKS, ESXI, TGT
 from test_xhm_partial_volume_named import _Node, esxi_to_pve  # noqa: F401 (fixture)
+from test_xhm_pve_to_xcpng_turns_away_disks_it_cannot_stream import RAW, _run as _pve_run
 
 
-def _run(monkeypatch, tmp_path, fail_on, destroy_fails=()):
+def _run(monkeypatch, tmp_path, fail_on, destroy_fails=(), uuid_fails=()):
     calls = []
 
     def _proc(argv, **kw):
@@ -40,6 +41,12 @@ def _run(monkeypatch, tmp_path, fail_on, destroy_fails=()):
             raise RuntimeError('VDI_IN_USE')
         destroyed.append(ref)
     xapi.VDI.destroy = destroy
+    if uuid_fails:
+        def get_uuid(ref):
+            if ref in uuid_fails:
+                raise RuntimeError('SESSION_INVALID')
+            return f'uuid-{ref}'
+        xapi.VDI.get_uuid = get_uuid
     monkeypatch.setitem(ppglobals.cluster_managers, ESXI, types.SimpleNamespace(
         is_connected=True, host='10.0.0.5', config=types.SimpleNamespace(ssh_user='root', pass_='pw'),
         get_vm_disks_for_export=lambda vmid: DISKS))
@@ -59,6 +66,23 @@ def test_a_non_zero_exit_of_the_second_disk_destroys_both_vdis_and_the_scratch(m
     assert task.phase == 'failed' and 'no route to host' in task.error
     assert sorted(destroyed) == ['vdi-a', 'vdi-b'], destroyed
     assert not os.path.exists(tmp_path / 'scratch'), os.listdir(tmp_path / 'scratch')
+
+
+def test_a_vdi_whose_uuid_could_not_be_read_goes_with_the_others(monkeypatch, tmp_path):
+    # create answered, so the VDI is on the SR: a failed read of its UUID right after left it there
+    task, destroyed = _run(monkeypatch, tmp_path, None, uuid_fails=('vdi-b',))
+    assert task.phase == 'failed' and 'SESSION_INVALID' in task.error, task.error
+    assert sorted(destroyed) == ['vdi-a', 'vdi-b'], destroyed
+
+
+def test_pve_to_xcpng_a_failed_upload_takes_the_vdis_of_the_disks_before_it(db, monkeypatch):
+    # the copy from Proxmox VE destroyed the failed disk's VDI only, the first disk's stayed on the SR
+    two = dict(list(RAW.items())[:2])
+    run = _pve_run(monkeypatch, two, codes=(200, 500))
+    assert run.task.phase == 'failed' and 'VDI import failed: HTTP 500' in run.task.error, run.task.error
+    destroyed = [params[1] for _phase, name, params in run.pool.sent if name == 'VDI.destroy']
+    assert sorted(destroyed) == ['OpaqueRef:vdi-0', 'OpaqueRef:vdi-1'], destroyed
+    assert 'stay on the target SR' not in run.task.error
 
 
 def test_a_vdi_that_cannot_be_destroyed_is_named(monkeypatch, tmp_path):

@@ -1352,10 +1352,19 @@ def _run_pve_to_xcpng(task):
             }
             try:
                 new_vdi_ref = xapi.VDI.create(vdi_rec)
+            except Exception as e:
+                task.set_phase('failed', f'VDI creation failed: {e}' + _drop_vdis(task, xapi, created_vdis))
+                return
+            try:
                 new_vdi_uuid = xapi.VDI.get_uuid(new_vdi_ref)
             except Exception as e:
-                task.set_phase('failed', f'VDI creation failed: {e}')
+                # MK Dec 2026 - the VDI is on the SR once create answered: it goes with the others
+                task.set_phase('failed', f'VDI creation failed: {e}'
+                               + _drop_vdis(task, xapi, [{'ref': new_vdi_ref}] + created_vdis))
                 return
+            # MK Dec 2026 - a disk that fails takes this VDI and those of the disks before it
+            # along, as the copy from ESXi does; it left them on the SR
+            mine = [{'ref': new_vdi_ref, 'uuid': new_vdi_uuid}] + created_vdis
 
             task.log(f"  Created VDI {new_vdi_uuid}")
 
@@ -1393,11 +1402,8 @@ def _run_pve_to_xcpng(task):
                     err_out = stderr_ch.read().decode('utf-8', errors='replace')[:500]
                     ssh.close()
                     task.log(f"  Export command failed (exit {exit_code}): {err_out}")
-                    try:
-                        xapi.VDI.destroy(new_vdi_ref)
-                    except:
-                        pass
-                    task.set_phase('failed', f'Disk export failed: {err_out[:200] or "no output"}')
+                    task.set_phase('failed', f'Disk export failed: {err_out[:200] or "no output"}'
+                                   + _drop_vdis(task, xapi, mine))
                     return
 
                 # upload to XCP-ng via import_raw_vdi
@@ -1429,21 +1435,13 @@ def _run_pve_to_xcpng(task):
 
                 if resp.status_code not in (200, 204):
                     task.log(f"  import_raw_vdi failed: HTTP {resp.status_code}")
-                    try:
-                        xapi.VDI.destroy(new_vdi_ref)
-                    except:
-                        pass
-                    task.set_phase('failed', f'VDI import failed: HTTP {resp.status_code}')
+                    task.set_phase('failed', f'VDI import failed: HTTP {resp.status_code}' + _drop_vdis(task, xapi, mine))
                     return
 
                 # catch empty transfers - dd might have failed silently
                 if copied == 0:
                     task.log(f"  Transfer produced 0 bytes - disk may not exist or be inaccessible")
-                    try:
-                        xapi.VDI.destroy(new_vdi_ref)
-                    except:
-                        pass
-                    task.set_phase('failed', 'Disk transfer produced 0 bytes')
+                    task.set_phase('failed', 'Disk transfer produced 0 bytes' + _drop_vdis(task, xapi, mine))
                     return
 
                 task.log(f"  Imported {copied/(1024**3):.1f} GB to VDI {new_vdi_uuid}")
@@ -1456,11 +1454,7 @@ def _run_pve_to_xcpng(task):
 
             except Exception as e:
                 logger.error(f"[XHM:{task.id}] disk transfer error: {e}")
-                try:
-                    xapi.VDI.destroy(new_vdi_ref)
-                except:
-                    pass
-                task.set_phase('failed', f'Disk transfer error: {e}')
+                task.set_phase('failed', f'Disk transfer error: {e}' + _drop_vdis(task, xapi, mine))
                 return
 
         if not created_vdis:
@@ -2958,9 +2952,15 @@ def _run_esxi_to_xcpng(task):
             }
             try:
                 new_vdi_ref = xapi.VDI.create(vdi_rec)
-                new_vdi_uuid = xapi.VDI.get_uuid(new_vdi_ref)
             except Exception as e:
                 task.set_phase('failed', f'VDI creation failed: {e}' + _drop_vdis(task, xapi, created_vdis))
+                return
+            try:
+                new_vdi_uuid = xapi.VDI.get_uuid(new_vdi_ref)
+            except Exception as e:
+                # MK Dec 2026 - the VDI is on the SR once create answered: it goes with the others
+                task.set_phase('failed', f'VDI creation failed: {e}'
+                               + _drop_vdis(task, xapi, [{'ref': new_vdi_ref}] + created_vdis))
                 return
             task.log(f"  Created VDI {new_vdi_uuid}")
 
