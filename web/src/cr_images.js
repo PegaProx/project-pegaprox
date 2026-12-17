@@ -294,6 +294,9 @@
                     version: form.version.trim(), image_url: form.image_url.trim(), default_user: form.default_user.trim() || 'root',
                     cores: crImgInt(form.cores), memory: crImgInt(form.memory), disk_gb: crImgInt(form.disk_gb),
                     tags: form.tags.split(',').map(s => s.trim()).filter(Boolean), sha256: form.sha256.trim(),
+                    // LW Dec 2026 - the URL and checksum as this dialog read them: one saved by someone else since is
+                    // not put back by an old form, the server answers IMAGE_CHANGED (#1220)
+                    ...(img ? { was: { image_url: img.image_url || '', sha256: img.sha256 || '' } } : {}),
                 };
                 setBusy(true);
                 const res = img ? await crImgSend(authFetch, `${API_URL}/templates/custom/${encodeURIComponent(img.id)}`, 'PUT', body)

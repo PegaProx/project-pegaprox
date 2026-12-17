@@ -9279,6 +9279,8 @@
                         disk_gb: parseInt(addForm.disk_gb, 10) || 10,
                         tags: addForm.tags.split(',').map(s => s.trim()).filter(Boolean),
                         sha256: addForm.sha256.trim(),
+                        // the URL and checksum the dialog opened with, so an old form puts back none saved since
+                        ...(editing ? { was: { image_url: editing.image_url || '', sha256: editing.sha256 || '' } } : {}),
                     };
                     const r = await authFetch(editing ? `${API_URL}/templates/custom/${encodeURIComponent(editing.id)}` : `${API_URL}/templates/custom`, {
                         method: editing ? 'PUT' : 'POST',
