@@ -1224,17 +1224,20 @@ def grant_basis(accounts, session, by):
     """What the job asks again before it writes the VM ACL row or the pool: the identity of
     each account (when it was made: one deleted and made again under its name is another),
     the same of the deploying account (by, its record) and how it signed in (an API token
-    acts under its own role)"""
+    acts under its own role, and only while it is not revoked or expired: its id)"""
     return {'accounts': {u: (a.get('created_at') or '') for u, a in accounts.items()},
             'by': (by or {}).get('created_at') or '',
-            'session': {'api_token': bool(session.get('api_token')), 'role': session.get('role')}}
+            'session': {'api_token': bool(session.get('api_token')), 'role': session.get('role'),
+                        'token_id': session.get('token_id') if session.get('api_token') else None}}
 
 
 def _deployer(user, basis, known):
     """(the deploying account as the routes weigh it, None) or (None, why it acts no more).
     MK Dec 2026 - what require_auth asks of every request: the account is there, is the one
-    that started the deploy, and is not disabled (#1220)"""
-    from pegaprox.utils.auth import build_authz_user, mirror_switched_off
+    that started the deploy, is not disabled or held to the Client Portal, and the API token
+    it deployed with still stands (a token table that does not answer is no yes) (#1220)"""
+    from pegaprox.utils.auth import build_authz_user, mirror_switched_off, api_token_alive
+    from pegaprox.utils.rbac import portal_only_holds
     acct = known.get(user)
     if not isinstance(acct, dict):
         return None, f'{user} is no account any more'
@@ -1242,7 +1245,12 @@ def _deployer(user, basis, known):
         return None, f'{user} is not the account that started the deploy'
     if not acct.get('enabled', True) or mirror_switched_off(acct):
         return None, f'{user} is disabled'
-    return build_authz_user(user, basis.get('session') or {}), None
+    if portal_only_holds(acct):
+        return None, f'{user} may only use the Client Portal'
+    session = basis.get('session') or {}
+    if session.get('api_token') and api_token_alive(session.get('token_id')) is not True:
+        return None, f'the API token {user} deployed with is revoked or expired'
+    return build_authz_user(user, session), None
 
 
 def grant_refused(cluster_id, access, user, basis):
@@ -1332,6 +1340,14 @@ def run_deploy(dep_id, cluster_id, bp_row, node, storage, vmid, name, template, 
         return
     try:
         _update(dep_id, status='running', progress=2)
+        if ha and ha['group']:
+            # MK Dec 2026 - from PVE 9.2 on add_vm_to_proxmox_ha drops a group without a word, and
+            # the route's group check lets an unread group list through: refused before anything
+            # is made, not a VM in HA somewhere else than the blueprint says (#1220)
+            ver = mgr.get_pve_version_tuple()
+            if isinstance(ver, tuple) and ver >= (9, 2):
+                raise RuntimeError(f"HA group {ha['group']} refused: this cluster keeps HA placement in rules, "
+                                   f"not groups; deploy without an HA group and add the VM to a node affinity rule")
         if build:
             _update(dep_id, step='template', build_dep_id=build['dep_id'], template_vmid=build['vmid'],
                     log=f"no template of this image on {node} yet: building one as VMID {build['vmid']}")

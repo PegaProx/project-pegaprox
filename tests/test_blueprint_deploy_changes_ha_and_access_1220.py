@@ -332,6 +332,27 @@ def test_without_ha_the_job_starts_the_vm_itself(api, db):
     m.vm_action.assert_called_once_with('pve1', 150, 'qemu', 'start')
 
 
+def _versioned(ver):
+    m = _job_mgr()
+    m.get_pve_version_tuple.return_value = ver
+    return m
+
+
+def test_an_ha_group_on_a_cluster_that_keeps_placement_in_rules_fails_the_job_before_the_clone(api, db):
+    # MK Dec 2026 - add_vm_to_proxmox_ha drops the group there: the VM would be in HA, the log
+    # would name the group, and the placement would be nobody's (#1220)
+    m, row = _job(api, db, extra={'ha': {'group': 'prod', 'max_restart': 1, 'max_relocate': 1}}, mgr=_versioned((9, 2)))
+    assert row['status'] == 'failed' and 'prod' in row['error'] and 'rules' in row['error'], row
+    assert not m.clone_vm.called and not m.add_vm_to_proxmox_ha.called and not m.vm_action.called
+
+
+@pytest.mark.parametrize('ver,group', [((9, 1), 'prod'), ((9, 2), ''), (None, 'prod')])
+def test_an_ha_group_pve_still_takes_and_ha_without_a_group_go_through(api, db, ver, group):
+    m, row = _job(api, db, extra={'ha': {'group': group, 'max_restart': 1, 'max_relocate': 1}}, mgr=_versioned(ver))
+    assert row['status'] == 'completed', row['log']
+    m.add_vm_to_proxmox_ha.assert_called_once_with(150, 'vm', group or None, 1, 1, 'started')
+
+
 # --- pool and access --------------------------------------------------------------------
 
 def _pool_puts(m):
@@ -444,6 +465,40 @@ def test_an_account_disabled_while_the_vm_was_built_puts_it_into_no_pool(api, se
     m, row = _tim_pools(api, seed, db, lambda: seed.user('tim', enabled=False, permissions=['vm.create', 'pool.assign']))
     assert row['status'] == 'failed' and row['step'] == 'access' and 'disabled' in row['error'], row
     assert _pool_puts(m) == [] and not m.vm_action.called
+
+
+def test_an_account_held_to_the_client_portal_while_the_vm_was_built_puts_it_into_no_pool(api, seed, db):
+    # require_auth turns such an account away from every route but the portal's
+    m, row = _tim_pools(api, seed, db,
+                        lambda: seed.user('tim', portal_only=True, permissions=['vm.create', 'pool.assign']))
+    assert row['status'] == 'failed' and row['step'] == 'access' and 'Client Portal' in row['error'], row
+    assert _pool_puts(m) == [] and not m.vm_action.called
+
+
+def _token_basis(db, *names, token_id=7):
+    """The basis of a deploy root asked for with API token `token_id`"""
+    return bpmod.grant_basis({n: db.get_user(n) for n in names},
+                             {'api_token': True, 'role': 'admin', 'token_id': token_id}, db.get_user('root'))
+
+
+@pytest.mark.parametrize('alive,done', [(True, True), (False, False), (None, False)])
+def test_a_pool_asked_for_with_an_api_token_is_written_only_while_the_token_stands(api, seed, db, monkeypatch,
+                                                                                    alive, done):
+    # a token revoked or expired during the build acts no more; a token table that does not
+    # answer is no yes either
+    import pegaprox.utils.auth as auth
+    seed.user('root', role='admin')
+    asked = []
+    monkeypatch.setattr(auth, 'api_token_alive', lambda tid: asked.append(tid) or alive)
+    m = _job_mgr()
+    m._api_put.return_value = _Resp()
+    m, row = _job(api, db, extra={'pool': 'team', 'grant': _token_basis(db)}, mgr=m)
+    assert asked == [7]
+    if done:
+        assert row['status'] == 'completed' and len(_pool_puts(m)) == 1, row['log']
+    else:
+        assert row['status'] == 'failed' and row['step'] == 'access' and 'revoked or expired' in row['error'], row
+        assert _pool_puts(m) == [] and not m.vm_action.called
 
 
 def test_an_account_confined_on_the_cluster_while_the_vm_was_built_puts_it_into_no_pool(api, seed, db):
@@ -657,6 +712,46 @@ def test_an_account_disabled_while_the_vm_was_built_grants_nothing(api, seed, db
     m, row = _job(api, db, extra={'access': access, 'grant': basis}, user='tim')
     assert row['status'] == 'failed' and row['step'] == 'access' and 'disabled' in row['error'], row
     assert _acl(db) is None and not m.vm_action.called
+
+
+def test_an_account_held_to_the_client_portal_while_the_vm_was_built_grants_nothing(api, seed, db, tenants):
+    access, basis = _granting_job(api, seed, db, tenants=True)
+    seed.user('tim', tenant_id='t_a', portal_only=True, permissions=['vm.create', 'admin.users'])
+    m, row = _job(api, db, extra={'access': access, 'grant': basis}, user='tim')
+    assert row['status'] == 'failed' and row['step'] == 'access' and 'Client Portal' in row['error'], row
+    assert _acl(db) is None and not m.vm_action.called
+
+
+def test_a_token_revoked_while_the_vm_was_built_grants_nothing(api, seed, db, lab, no_thread):
+    # MK Dec 2026 - the route weighed the grant with the token; the job asks whether that token
+    # still stands, as require_auth asks on every request (#1220)
+    from pegaprox.utils.auth import create_api_token, revoke_api_token
+    seed.user('ann')
+    res = create_api_token('root', 'ci', role='admin')
+    hdr = {'Authorization': f"Bearer {res['token']}"}
+    body = {'cluster_id': 'c1', 'node': 'pve1', 'storage': 'local-lvm', 'name': 'web-01', 'vmid': 150, 'start': False,
+            'access': {'users': ['ann'], 'permissions': ['vm.view']}}
+    r = api.anon().post(f'/api/blueprints/{lab.bid}/deploy', json=body, headers=hdr)
+    assert r.status_code == 202, r.get_json()
+    extra = no_thread[0][13]
+    assert extra['grant']['session']['api_token'] is True and extra['grant']['session']['token_id'] == res['token_id']
+    assert revoke_api_token(res['token_id'], 'root')
+    m, row = _job(api, db, start=False, extra=extra)
+    assert row['status'] == 'failed' and row['step'] == 'access' and 'revoked or expired' in row['error'], row
+    assert _acl(db) is None
+
+
+def test_a_token_that_still_stands_when_the_job_writes_the_grant_gets_it_written(api, seed, db, monkeypatch):
+    import pegaprox.utils.auth as auth
+    seed.user('root', role='admin')
+    seed.user('ann')
+    monkeypatch.setattr(auth, 'api_token_alive', lambda tid: tid == 7)
+    access = {'users': ['ann'], 'permissions': ['vm.view'], 'inherit_role': False}
+    _, row = _job(api, db, extra={'access': access, 'grant': _token_basis(db, 'ann')})
+    assert row['status'] == 'completed', row['log']
+    assert json.loads(_acl(db)['users']) == ['ann']
+    # a session sign-in carries no token to ask about
+    assert bpmod.grant_basis({}, {'role': 'admin', 'token_id': 9}, db.get_user('root'))['session']['token_id'] is None
 
 
 def test_a_deployer_made_again_under_the_name_while_the_vm_was_built_grants_nothing(api, seed, db, tenants):
