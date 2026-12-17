@@ -850,6 +850,24 @@
                 window.addEventListener('resize', fit);
                 return () => window.removeEventListener('resize', fit);
             }, []);
+            // LW Dec 2026 (#1448) - the open drawer as tall as it is, for the dialogs to end above it
+            // (--cr-layer-bottom): only the bar was counted, so the open list lay over the lower end
+            // of a dialog and its buttons. A resize of the drawer moves it along
+            React.useLayoutEffect(() => {
+                const el = rootRef.current;
+                if (!expanded || !el) return undefined;
+                const body = document.body;
+                const put = () => body.style.setProperty('--cr-tc-h', `${Math.ceil(el.getBoundingClientRect().height)}px`);
+                put();
+                body.dataset.crTcOpen = '1';
+                const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(put) : null;
+                if (ro) ro.observe(el);
+                return () => {
+                    if (ro) ro.disconnect();
+                    delete body.dataset.crTcOpen;
+                    body.style.removeProperty('--cr-tc-h');
+                };
+            }, [expanded]);
 
             // Escape: the dialog first, then the cluster list, the log pane, then the drawer.
             // The dialog is modal, so Tab stays in it

@@ -4257,6 +4257,10 @@
         /* what the bottom bars take: the status bar, plus the task bar while it is shown */
         body[data-corp-variant="redesigned"] { --cr-header-h: 40px; --cr-status-h: 26px; --cr-tc-bar-h: 32px; --cr-bottom-h: var(--cr-status-h); }
         body[data-corp-variant="redesigned"][data-cr-tasks="1"] { --cr-bottom-h: calc(var(--cr-status-h) + var(--cr-tc-bar-h)); }
+        /* LW Dec 2026 (#1448) - where a dialog's layer ends: above the bar, and above the whole drawer while it is open
+           (cr_tasks.js measures it into --cr-tc-h). The page and the side panels keep --cr-bottom-h */
+        body[data-corp-variant="redesigned"] { --cr-layer-bottom: var(--cr-bottom-h); }
+        body[data-corp-variant="redesigned"][data-cr-tasks="1"][data-cr-tc-open="1"] { --cr-layer-bottom: calc(var(--cr-status-h) + var(--cr-tc-h, var(--cr-tc-bar-h))); }
 
         /* -- 3. type -- */
         body[data-layout="corporate"][data-corp-variant="redesigned"] {
@@ -4936,7 +4940,7 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-tc-dialog-progress { padding: 10px 16px 0; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-tc-dialog-progress .cr-tc-progress { max-width: 360px; }
         /* the bar is in front of the dialogs, and they end above it, so nothing of a dialog lies under it */
-        body[data-layout="corporate"][data-corp-variant="redesigned"][data-cr-tasks="1"] .corp-vm-modal-overlay, body[data-layout="corporate"][data-corp-variant="redesigned"][data-cr-tasks="1"] .fixed.inset-0.flex.items-center.justify-center { bottom: var(--cr-bottom-h); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"][data-cr-tasks="1"] .corp-vm-modal-overlay, body[data-layout="corporate"][data-corp-variant="redesigned"][data-cr-tasks="1"] .fixed.inset-0.flex.items-center.justify-center { bottom: var(--cr-layer-bottom); }
         body[data-layout="corporate"][data-corp-variant="redesigned"][data-cr-tasks="1"] .cr-tc-layer .fixed.inset-0.flex.items-center.justify-center { bottom: 0; }
         /* the tabs of two or more open consoles sit on the bar, not under it (their bottom: 0 is inline) */
         body[data-layout="corporate"][data-corp-variant="redesigned"][data-cr-tasks="1"] .cr-console-tabs { bottom: var(--cr-bottom-h) !important; }
@@ -5253,7 +5257,7 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-kv dt { color: var(--cr-text-secondary); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-kv dd { margin: 0; color: var(--cr-text-primary); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-recs, body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-recent { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-layer { position: fixed; top: 0; left: 0; right: 0; bottom: var(--cr-bottom-h); z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(4, 10, 14, 0.55); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-layer { position: fixed; top: 0; left: 0; right: 0; bottom: var(--cr-layer-bottom); z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(4, 10, 14, 0.55); }
         /* a dialog opened from a panel that covers a phone (.cr-sidepanel, z-index 55) goes on top of it */
         @media (max-width: 820px) { body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-layer { z-index: 56; } }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-dialog { display: flex; flex-direction: column; width: min(660px, 100%); max-height: 100%; color: var(--cr-text-primary); background: var(--cr-bg-panel); border: 1px solid var(--cr-border-strong); border-radius: 4px; box-shadow: var(--cr-shadow-pop); }
