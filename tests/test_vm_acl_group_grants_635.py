@@ -937,3 +937,45 @@ def test_the_legacy_acl_file_fills_missing_rows_and_leaves_the_others(db, seed):
     rows = db.get_all_vm_acls()[CID]
     assert (rows['100']['users'], rows['100']['groups']) == (['ann'], ['Team-Web'])
     assert (rows['101']['users'], rows['101']['groups']) == (['bob'], [])
+
+
+# --- the review of the third version ----------------------------------------------------------
+# MK Dec 2026 - each red without its fix.
+
+def test_a_save_from_an_editor_opened_before_a_revocation_is_refused(api, seed, lab, db):
+    """An admin opened the row with Team-Web on it, another took the group off, and the first
+    saved an unrelated change: the route weighed the save against the row as it found it, the
+    stored one went through, and Team-Web was back. `expected` is the row the editor opened
+    with; a save whose row is no longer that one writes nothing."""
+    _grant(api, seed, vmid=100, users=['ann'])
+    opened = {'users': ['ann'], 'groups': ['Team-Web'], 'permissions': [], 'inherit_role': True}
+    _grant(api, seed, vmid=100, users=['ann'], groups=())
+
+    r = _admin(api, seed).put(f'{ACL}/100', json=dict(opened, users=['ann', 'bob'], expected=opened))
+
+    assert r.status_code == 409, r.data
+    assert r.get_json()['code'] == 'ACL_CHANGED'
+    row = db.get_all_vm_acls()[CID]['100']
+    assert (row['users'], row['groups']) == (['ann'], [])
+
+
+def test_a_save_from_an_editor_that_saw_the_row_as_it_is_goes_through(api, seed, lab, db):
+    """The counterproof: the row as the editor read it, names in another order, is the row."""
+    _grant(api, seed, vmid=100, users=['ann', 'bob'], groups=('Team-Web', 'Ops'))
+    seen = api.as_user(seed.user('root', role='admin')).get(f'{ACL}/100').get_json()
+    seen = {'users': seen['users'][::-1], 'groups': seen['groups'][::-1],
+            'permissions': seen['permissions'], 'inherit_role': seen['inherit_role']}
+
+    r = _admin(api, seed).put(f'{ACL}/100', json={'users': ['ann'], 'groups': ['Ops'], 'inherit_role': True,
+                                                  'permissions': [], 'expected': seen})
+
+    assert r.status_code == 200, r.data
+    assert db.get_all_vm_acls()[CID]['100']['groups'] == ['Ops']
+    # no row seen: one there now is another admin's
+    r = _admin(api, seed).put(f'{ACL}/100', json={'users': ['ann'], 'inherit_role': True,
+                                                  'permissions': [], 'expected': None})
+    assert r.status_code == 409, r.data
+    r = _admin(api, seed).put(f'{ACL}/101', json={'users': ['ann'], 'inherit_role': True,
+                                                  'permissions': [], 'expected': None})
+    assert r.status_code == 200, r.data
+    assert _admin(api, seed).put(f'{ACL}/101', json={'users': ['ann'], 'expected': 'yes'}).status_code == 400

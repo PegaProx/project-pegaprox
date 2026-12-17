@@ -224,6 +224,20 @@ def _acl_audit_names(row) -> str:
     return f" ({'; '.join(parts)})" if parts else ''
 
 
+def _acl_row_is(seen, stored) -> bool:
+    """Whether `seen`, a VM ACL row as an editor showed it (None: no row), is the row
+    `stored` as get_vm_acl reads it. The order of the names does not count."""
+    if seen is None or stored is None:
+        return seen is None and stored is None
+    for key in ('users', 'groups', 'permissions'):
+        names = seen.get(key, [])
+        if not isinstance(names, list) or not all(isinstance(x, str) for x in names):
+            return False
+        if set(names) != set(stored.get(key) or []):
+            return False
+    return seen.get('inherit_role', True) == bool(stored.get('inherit_role', True))
+
+
 def _caller_can_manage_user(target_user):
     # NS Aug 2026 (audit re-verify) — for account-takeover-capable ops (password reset, 2FA clear) the
     # guard must weigh the target's EFFECTIVE permissions (role + direct permissions +
@@ -2385,7 +2399,8 @@ def set_vm_acl(cluster_id, vmid):
     tenant. The same holds for a row that names an account of another tenant or '*'.
 
     The row is written only while it is the one these checks read: 409 with code ACL_CHANGED,
-    and nothing written, when another write changed it meanwhile."""
+    and nothing written, when another write changed it meanwhile. `expected`, the row as the
+    caller read it (null for none), makes it the one the caller saw as well."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     
@@ -2407,6 +2422,9 @@ def set_vm_acl(cluster_id, vmid):
     for p in permissions:
         if p not in PERMISSIONS:
             return jsonify({'error': f'Invalid permission: {p}'}), 400
+    _seen = data.get('expected')
+    if _seen is not None and not isinstance(_seen, dict):
+        return jsonify({'error': 'expected must be the row as it was read, or null'}), 400
 
     # MK Dec 2026 - the row as it stands: a change to it revokes what it grants now,
     # which is weighed below as the grant is. Read from the database, and the write further
@@ -2447,6 +2465,13 @@ def set_vm_acl(cluster_id, vmid):
     _caller = _bau(request.session.get('user', ''), request.session)
     if not _ucav(_caller, cluster_id, vmid, 'vm.config'):
         return jsonify({'error': 'Access denied to this VM'}), 403
+    # MK Dec 2026 - and the row the caller's editor showed, when it says which: weighed only
+    # against the row as it stood here, an editor opened before another admin took a group
+    # off wrote that group back with an unrelated change (#635)
+    if 'expected' in data and not _acl_row_is(_seen, _stored):
+        invalidate_vm_acls_cache()
+        return jsonify({'error': 'The permissions of this VM changed meanwhile - reload them and '
+                                 'try again', 'code': 'ACL_CHANGED'}), 409
 
     # MK Dec 2026 - this row and no other, and only while it is the one weighed above. The
     # whole cached table was written back here, so a row another admin had just changed came
