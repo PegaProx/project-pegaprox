@@ -872,10 +872,12 @@ def update_custom_template(tpl_id):
     it, and a new image_url or sha256 of an image that blueprints of other accounts name only
     an admin (403 code IMAGE_IN_USE with blueprints, the number of them the caller sees); the
     audit entry names those blueprints. A URL or checksum changed by someone else since this
-    request read the image is not written over (409 code IMAGE_CHANGED). Answers {template,
-    url_changed, in_use: {blueprints, templates, templates_unread}}: templates counts those
-    built from the image that the caller may see and the last guest list of their cluster
-    still has, templates_unread those on clusters not read yet."""
+    request read the image is not written over (409 code IMAGE_CHANGED), nor, with was:
+    {image_url, sha256} as the catalog showed them to the editor, one changed since the
+    editor read them. Answers {template, url_changed, in_use: {blueprints, templates,
+    templates_unread}}: templates counts those built from the image that the caller may see
+    and the last guest list of their cluster still has, templates_unread those on clusters
+    not read yet."""
     row, admin, err = _custom_owned(tpl_id)
     if err:
         return err
@@ -885,6 +887,15 @@ def update_custom_template(tpl_id):
     body = dict(body)
     had_url = row['image_url']
     had_sum = (row['sha256'] if 'sha256' in row.keys() else '') or ''
+    # MK Dec 2026 - a dialog opened before someone else saved a new URL or checksum would put
+    # its old ones back, a checksum added meanwhile among them: was is what the editor read (#1220)
+    was = body.get('was')
+    if was is not None:
+        if not isinstance(was, dict) or not all(isinstance(was.get(k, ''), str) for k in ('image_url', 'sha256')):
+            return jsonify({'error': 'was is {image_url, sha256} as the image was read', 'field': 'was'}), 400
+        if (was.get('image_url', '').strip(), was.get('sha256', '').strip().lower()) != (_shown_url(had_url), had_sum):
+            return jsonify({'error': 'the image URL or checksum was changed meanwhile: open the image again',
+                            'code': 'IMAGE_CHANGED'}), 409
     sent = body.get('image_url')
     if isinstance(sent, str) and sent.strip() == _shown_url(had_url):
         body['image_url'] = had_url

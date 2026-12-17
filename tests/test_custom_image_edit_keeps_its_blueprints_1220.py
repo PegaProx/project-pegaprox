@@ -257,6 +257,44 @@ def test_an_edit_does_not_write_over_a_url_changed_while_it_was_checked(api, see
     assert (row['name'], row['image_url']) == ('Company Ubuntu', 'https://new.example.org/admin.img')
 
 
+def test_a_dialog_opened_before_a_checksum_was_added_does_not_take_it_away(admin, db):
+    # the old form still has no checksum: saved as it is, the downloads of the image would go
+    # unchecked again. was is what that dialog read
+    img = _add(admin)
+    stale = _catalog(admin, img['id'])
+    url = f"/api/templates/custom/{img['id']}"
+    assert admin.put(url, json=dict(IMG, sha256=SUM)).status_code == 200
+    was = {'image_url': stale['image_url'], 'sha256': stale['sha256']}
+    r = admin.put(url, json=dict(IMG, name='renamed', was=was))
+    assert r.status_code == 409 and r.get_json()['code'] == 'IMAGE_CHANGED', r.get_json()
+    row = db.conn.execute('SELECT name, sha256 FROM custom_cloud_templates WHERE id = ?', (img['id'],)).fetchone()
+    assert (row['name'], row['sha256']) == ('Company Ubuntu', SUM)
+    # read again, the same edit goes through and keeps the checksum
+    now = _catalog(admin, img['id'])
+    r = admin.put(url, json=dict(IMG, name='renamed', sha256=now['sha256'],
+                                 was={'image_url': now['image_url'], 'sha256': now['sha256'].upper()}))
+    assert r.status_code == 200, r.get_json()
+    assert tpl._lookup_template(img['id'])['sha256'] == SUM
+
+
+def test_was_takes_the_url_as_the_catalog_shows_it(admin):
+    secret = 'https://deploy:s3cret@mirror.example.org/ubuntu.qcow2'
+    img = _add(admin, image_url=secret)
+    shown = _catalog(admin, img['id'])['image_url']
+    r = admin.put(f"/api/templates/custom/{img['id']}",
+                  json=dict(IMG, image_url=shown, name='renamed', was={'image_url': shown, 'sha256': ''}))
+    assert r.status_code == 200 and r.get_json()['url_changed'] is False, r.get_json()
+    assert tpl._lookup_template(img['id'])['image_url'] == secret
+
+
+@pytest.mark.parametrize('was', ['https://mirror.example.org/ubuntu.qcow2', {'image_url': 1}, {'sha256': None}])
+def test_a_was_that_is_not_what_the_editor_read_is_refused_at_its_field(admin, was):
+    img = _add(admin)
+    r = admin.put(f"/api/templates/custom/{img['id']}", json=dict(IMG, name='renamed', was=was))
+    assert r.status_code == 400 and r.get_json()['field'] == 'was', r.get_json()
+    assert tpl._lookup_template(img['id'])['name'] == 'Company Ubuntu'
+
+
 def test_a_blueprint_of_another_account_saved_while_the_edit_was_checked_keeps_the_url(api, seed, db, monkeypatch):
     ann = api.as_user(seed.user('ann', permissions=['vm.create']))
     seed.user('bob', permissions=['vm.create'])
