@@ -40,7 +40,11 @@
         function crEsxiGroupTone(t, run, members) {
             const c = run.counts || {};
             if (run.state === 'running') return members.some(crEsxiHolds) ? ['warning', t('crEsxiRunAwaiting')] : ['info', esxiBulkRunLabel(t, 'running')];
-            if (run.state === 'done') return (c.failed || c.unknown || c.skipped) ? ['warning', t('crEsxiBulkDoneSome')] : ['success', esxiBulkRunLabel(t, 'done')];
+            if (run.state === 'done') {
+                if (c.failed || c.unknown || c.skipped) return ['warning', t('crEsxiBulkDoneSome')];
+                // a guest that landed with warnings is no plain success of the run either
+                return members.some(m => m.status === 'completed' && (m.warnings || []).length) ? ['warning', t('crEsxiRunDoneWarn')] : ['success', esxiBulkRunLabel(t, 'done')];
+            }
             if (run.state === 'stopped') return ['error', esxiBulkRunLabel(t, 'stopped')];
             return ['neutral', esxiBulkRunLabel(t, run.state) || '-'];
         }
@@ -328,6 +332,7 @@
                     {items.map(it => {
                         const m = it.migration_id ? byId[it.migration_id] : null;
                         const hold = !!(m && crEsxiHolds(m));
+                        const warned = it.state === 'done' && !!(m && (m.warnings || []).length);
                         const on = !!it.migration_id && it.migration_id === pick;
                         const text = what(it, m);
                         return (
@@ -335,6 +340,8 @@
                                 data-esxi-bulk-item={it.vm_id} data-esxi-bulk-state={hold ? 'hold' : it.state}>
                                 <span className="cr-esxi-badge">
                                     {hold ? <CrBadge tone="warning">{t('crEsxiRunAwaiting')}</CrBadge>
+                                        : warned ? <span data-esxi-bulk-warned={m.warnings.length} title={`${t('migrationWarnings')}: ${m.warnings.length}\n${m.warnings.join('\n')}`}>
+                                            <CrBadge tone="warning">{t('crEsxiRunDoneWarn')}</CrBadge></span>
                                         : <CrBadge tone={CR_ESXI_ITEM_TONE[it.state] || 'neutral'}>{crEsxiCap(esxiBulkStateLabel(t, it.state))}</CrBadge>}
                                 </span>
                                 <span className="cr-strong cr-esxi-cut">{it.name || it.vm_id}</span>
@@ -443,6 +450,8 @@
             else {
                 body = (
                     <>
+                        {/* the run's own read failed: the list's row stands in, the reason is said */}
+                        {err && <CrNcState id="esxi-run-read" kind="warning">{crFill(t('crEsxiRunFailed'), { why: err })}</CrNcState>}
                         <CrEsxiRunTop kit={kit} m={m} onAsk={onAsk} />
                         <CrPanel title={t('crEsxiPhases')} data-esxi-run-phases="">
                             <CrEsxiPhases m={m} />
@@ -681,7 +690,7 @@
         function CrEsxiLog({ kit, m }) {
             const { t } = useTranslation();
             const live = m.status === 'running';
-            const { blocks, total, busy, failed, tried, cut, box, onScroll, download } = useEsxiMigrationLog(m.id, live, kit.logReader);
+            const { blocks, total, busy, failed, tried, cut, box, onScroll, download, retry } = useEsxiMigrationLog(m.id, live, kit.logReader);
             const fallback = Array.isArray(m.log) ? m.log : [];
             const count = !blocks ? '' : total === 1 ? t(live ? 'crEsxiLogOneLive' : 'crEsxiLogOne') : crFill(t(live ? 'crEsxiLogLinesLive' : 'v2pLogLines'), { n: total });
             return (
@@ -695,11 +704,12 @@
                         </>
                     )}>
                     {cut && <p className="cr-esxi-log-note cr-tone-text cr-tone-warning" data-v2p-log-cut="">{t('v2pLogCut')}</p>}
+                    {tried && !blocks && !live && <CrNcState id="esxi-log-read" kind="error" onRetry={retry}>{t('crEsxiLogNotRead')}</CrNcState>}
                     {failed && <p className="cr-esxi-log-note cr-tone-text cr-tone-error" data-esxi-log-failed="">{t('v2pLogDownloadFailed')}</p>}
                     <div ref={box} onScroll={onScroll} className="cr-esxi-log" role="log" tabIndex={0} aria-label={t('crEsxiLogTitle')}>
                         {blocks ? (blocks.length ? blocks.map((b, i) => <CrEsxiLogLines key={i} lines={b} />) : <span className="cr-muted">{t('crEsxiLogEmpty')}</span>)
                             : fallback.length ? <CrEsxiLogLines lines={fallback} />
-                            : <span className="cr-muted">{tried ? t('crEsxiLogEmpty') : t('v2pLogLoading')}</span>}
+                            : <span className="cr-muted">{tried ? (live ? t('crEsxiLogEmpty') : '') : t('v2pLogLoading')}</span>}
                     </div>
                 </CrPanel>
             );

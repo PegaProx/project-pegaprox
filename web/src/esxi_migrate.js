@@ -71,6 +71,8 @@
             delete body.oc_acknowledge;
             if (nicRows.length) body.nic_map = nicRows.map(r => {
                 const row = { index: r.index, skip: !!r.skip };
+                // a NIC left behind takes nothing along: the server checks a VLAN typed before it was skipped
+                if (row.skip) return row;
                 if (r.bridge) row.bridge = r.bridge;
                 // no vlan key = the default tag above; the server checks the value
                 if (String(r.vlan ?? '').trim() !== '') row.vlan = String(r.vlan).trim();
@@ -81,6 +83,8 @@
                 if (r.storage) row.storage = r.storage;
                 return row;
             });
+            // the ISO as its field shows it: trimmed, and empty while no preparation mounts it
+            body.virtio_iso_path = v2pIsoOn(form) ? String(form.virtio_iso_path ?? '').trim() : '';
             // the Windows login goes along only with the preparation in the guest,
             // and its password only with the real start (as the ESXi password)
             if (!body.guest_prep) {
@@ -102,6 +106,10 @@
             return { guest_prep: on, ...(on ? {} : { guest_user: '', guest_password: '' }),
                      ...(on && form.transfer_mode === 'vmkfstools_clone' ? { transfer_mode: 'auto' } : {}) };
         }
+
+        // the VirtIO ISO is mounted by the automatic preparation (not with Live Mirror) or by the one in
+        // the guest; otherwise its field is hidden and a path typed before goes nowhere
+        const v2pIsoOn = (form) => (form.install_virtio_drivers !== false && form.transfer_mode !== 'sshfs_boot') || !!form.guest_prep;
 
         // the preparation in the guest is asked for and its login is not complete
         const v2pLoginMissing = (form) => !!form.guest_prep && (!form.guest_user || !form.guest_password);

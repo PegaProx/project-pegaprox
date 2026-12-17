@@ -3296,6 +3296,8 @@
             const [failed, setFailed] = React.useState(false);
             const [tried, setTried] = React.useState(false);
             const [cut, setCut] = React.useState(false);
+            // a read asked for again (Retry of a log that could not be read)
+            const [round, setRound] = React.useState(0);
             const box = React.useRef(null);
             const stick = React.useRef(true);
             const runningRef = React.useRef(running);
@@ -3339,7 +3341,8 @@
                 };
                 load();
                 return () => { live = false; clearTimeout(timer); };
-            }, [mid]);
+            }, [mid, round]);
+            const retry = () => { setTried(false); setCut(false); setRound(n => n + 1); };
             React.useEffect(() => {
                 if (stick.current && box.current) box.current.scrollTop = box.current.scrollHeight;
             }, [blocks]);
@@ -3365,7 +3368,7 @@
             };
             // the view follows the end of the log until it is scrolled up
             const onScroll = (e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; };
-            return { blocks, total, busy, failed, tried, cut, box, onScroll, download };
+            return { blocks, total, busy, failed, tried, cut, box, onScroll, download, retry };
         }
         function EsxiMigrationLog({ mid, running, fallback, authFetch, t }) {
             const { blocks, total, busy, failed, tried, cut, box, onScroll, download } = useEsxiMigrationLog(mid, running, authFetch);
@@ -20474,7 +20477,8 @@
             const fetchVMwareVmDetail = async (vmwId, vmId) => {
                 // LW Dec 2026 - an answer for the guest shown before says nothing about this one, and one
                 // that failed is said (the panel of Corporate Redesigned shows it)
-                const current = () => vmwareSelectedVmRef.current == null || String(vmwareSelectedVmRef.current) === String(vmId);
+                const current = () => (!selectedVMwareRef.current || selectedVMwareRef.current.id === vmwId)
+                    && (vmwareSelectedVmRef.current == null || String(vmwareSelectedVmRef.current) === String(vmId));
                 try {
                     const resp = await authFetch(`${API_URL}/vmware/${vmwId}/vms/${vmId}`);
                     if (resp && resp.ok) {
@@ -20482,9 +20486,10 @@
                         if (!current()) return;
                         setVmwareVmDetail(data.data || data);
                         setVmwareVmDetailErr('');
-                    } else if (current()) {
+                    } else {
+                        // asked once the body is in: another guest may have opened while it came
                         const body = resp ? await resp.json().catch(() => ({})) : {};
-                        setVmwareVmDetailErr(body.error || (resp ? `HTTP ${resp.status}` : t('connectionFailed')));
+                        if (current()) setVmwareVmDetailErr(body.error || (resp ? `HTTP ${resp.status}` : t('connectionFailed')));
                     }
                 } catch (e) {
                     console.warn('ESXi guest detail read failed:', e);
@@ -21130,11 +21135,14 @@
                     if (resp?.ok) {
                         const data = await resp.json();
                         setVmwareMigrationDetail(data);
-                        setVmwareMigrationDetailErr(null);
-                    } else if (vmwareSelectedMigrationRef.current === mid) {
+                        // the error of the run open now stays until its own read comes back
+                        setVmwareMigrationDetailErr(e => (e && e.id !== mid ? e : null));
+                    } else {
                         // LW Dec 2026 - the panel of the redesign says why instead of reading for ever
                         const body = resp ? await resp.json().catch(() => ({})) : {};
-                        setVmwareMigrationDetailErr({ id: mid, error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) });
+                        if (vmwareSelectedMigrationRef.current === mid) {
+                            setVmwareMigrationDetailErr({ id: mid, error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) });
+                        }
                     }
                 } catch(e) {
                     if (vmwareSelectedMigrationRef.current === mid) setVmwareMigrationDetailErr({ id: mid, error: e.message || t('connectionFailed') });
@@ -21148,7 +21156,7 @@
                     const resp = await authFetch(`${API_URL}/vmware/migrations?${query}`);
                     if (!resp?.ok) {
                         const body = resp ? await resp.json().catch(() => ({})) : {};
-                        return { error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')) };
+                        return { error: (body && body.error) || (resp ? `HTTP ${resp.status}` : t('connectionFailed')), status: resp ? resp.status : 0 };
                     }
                     const data = await resp.json();
                     return { list: Array.isArray(data) ? data : [], more: resp.headers.get('X-History-More') === '1' };
@@ -21176,6 +21184,8 @@
                 esxiLiveAt.current = Date.now();
                 const r = await readEsxiRuns('limit=0');
                 if (!r.error) setEsxiLive(r.list);
+                // the task center keeps its rows and says the read failed; the next poll that works clears it
+                else crTaskFeed.jobs('esxi', null, r.status);
             };
             // the bulk runs of the list shown, with their guests, for its group rows
             const fetchEsxiBulkRuns = async () => {

@@ -374,9 +374,11 @@
             const [tried, setTried] = useState(false);
             const [busy, setBusy] = useState(false);
             const [failed, setFailed] = useState('');
-            // the last test: {busy}, {ok, info, stored} or {error}
+            // the last test: {busy}, {ok, info, stored} or {error}. An edit drops it, and the answer of a test
+            // that was out then says nothing about the fields as they are now
             const [test, setTest] = useState(null);
-            const set = (k, v) => { setF(p => ({ ...p, [k]: v })); setFailed(''); setTest(null); };
+            const testSeq = useRef(0);
+            const set = (k, v) => { setF(p => ({ ...p, [k]: v })); setFailed(''); testSeq.current++; setTest(null); };
             const trim = (v) => String(v == null ? '' : v).trim();
             const start = crEsConnStart(server);
             // the server refuses a stored password for a new address (it would go to the new host)
@@ -397,8 +399,10 @@
                     if (!f.password && !errs.password) setTest({ error: t('crEsxiConnTestNeedsPw') });
                     return;
                 }
+                const my = ++testSeq.current;
                 setTest({ busy: true });
                 const r = await onTest(body(), asStored ? server.id : null);
+                if (my !== testSeq.current) return;
                 setTest(r && r.ok ? { ok: true, info: r.info || null, stored: asStored } : { error: (r && r.error) || t('connectionFailed') });
             };
             useEffect(() => { if (testNow && editing) runTest(); }, []);

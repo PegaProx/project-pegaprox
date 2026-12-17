@@ -58,8 +58,17 @@
                 if (crEwTrim(f.balloon) !== '' && !crEwWhole(f.balloon, 0, 16 * 1024 * 1024)) bad('balloon', 'crCwWholeRange', { min: 0, max: 16 * 1024 * 1024 });
                 if (f.aio_mode === 'native' && !['none', 'directsync'].includes(f.disk_cache)) bad('aio_mode', 'crEsxiWizAioNative');
             }
-            if (step === 'windows' && crEwTrim(f.virtio_iso_path) && !CR_EW_ISO.test(crEwTrim(f.virtio_iso_path))) bad('virtio_iso_path', 'crEsxiWizIsoBad');
+            if (step === 'windows' && v2pIsoOn(f) && crEwTrim(f.virtio_iso_path) && !CR_EW_ISO.test(crEwTrim(f.virtio_iso_path))) bad('virtio_iso_path', 'crEsxiWizIsoBad');
             return out;
+        }
+
+        // what Automatic becomes for the controller and the NICs of a Windows guest: VirtIO where the two-stage
+        // boot or the preparation in the guest brings the drivers, the source's otherwise (as the dry run says it)
+        function crEwVirtioHw(f, win) {
+            if (!win) return false;
+            if (f.guest_prep) return true;
+            const drivers = f.install_virtio_drivers !== false && f.transfer_mode !== 'sshfs_boot';
+            return f.two_stage_boot !== false && !v2pTwoStageBlock(f, drivers);
         }
 
         // a switch of the kit with its hint under it
@@ -318,8 +327,9 @@
             const auto = (v) => (v ? crFill(t('crEsxiWizAutoIs'), { v }) : t('crEsxiWizAuto'));
             const fw = hw.firmware === 'efi' ? 'OVMF (UEFI)' : hw.firmware ? 'SeaBIOS' : '';
             const os = src.guest_OS || src.guest_os || '';
-            const scsiNow = autoWin ? 'virtio-scsi-single' : hw.scsi_controller_pve;
-            const nicNow = autoWin ? 'virtio' : hw.nic_type_pve;
+            // the option Automatic names what it becomes with Automatic picked
+            const scsiNow = crEwVirtioHw({ ...f, scsihw: 'auto' }, win) ? 'virtio-scsi-single' : hw.scsi_controller_pve;
+            const nicNow = crEwVirtioHw(f, win) ? 'virtio' : hw.nic_type_pve;
             const cpu = src.cpu || {};
             const memNow = (src.memory && src.memory.size_MiB) || src.memory_mb || null;
             const fromSrc = (v) => (v ? crFill(t('crEsxiWizFromSource'), { v }) : t('crEsxiWizAuto'));
@@ -835,19 +845,23 @@
             const name = src.name || listed.name || vmId;
 
             // the node's bridges and storages once a target is picked, and what the server says of the guest
+            // what was read belongs to its node (at): another node's bridges never stand in for the one picked
             const [inv, setInv] = useState(null);
             const [winSrv, setWinSrv] = useState(null);
+            const invAt = `${f.target_cluster}/${f.target_node}`;
             useEffect(() => {
                 if (!plan || !f.target_cluster || !f.target_node || !f.target_storage) { setInv(null); return undefined; }
                 let gone = false;
-                setInv(p => (p && p.state === 'ok' ? p : { state: 'loading' }));
+                const at = invAt;
+                setInv(p => (p && p.state === 'ok' && p.at === at ? p : { state: 'loading', at }));
                 v2pReadInventory(x.authFetch, sid, vmId, f).then(data => {
                     if (gone) return;
-                    setInv(data && data.available ? { state: 'ok', available: data.available } : { state: 'error' });
+                    setInv(data && data.available ? { state: 'ok', available: data.available, at } : { state: 'error', at });
                     if (data && data.windows_prep) setWinSrv(data.windows_prep);
                 });
                 return () => { gone = true; };
             }, [!!plan, f.target_cluster, f.target_node, f.target_storage]);
+            const invNow = inv && inv.at === invAt ? inv : null;
 
             const win = !!plan && v2pIsWindows(f, src, winSrv);
             const steps = ['target', 'transfer', 'hardware', ...(win ? ['windows'] : []), 'review'];
@@ -901,19 +915,24 @@
             const [scriptErr, setScriptErr] = useState(false);
             const downloadScript = async () => { setScriptErr(false); if (!(await v2pDownloadPrepScript(x.authFetch)) && alive.current) setScriptErr(true); };
 
+            // an OS type that is no Windows (Hardware) takes the Windows step away: what was chosen there stays
+            // in the form for the way back, the request and the start go without it
+            const fSent = win ? f : { ...f, ...v2pGuestPrepPatch(f, false), virtio_iso_path: '' };
             // the review: a dry run of the request; what it answers for a request that changed meanwhile lands nowhere
-            const key = plan ? JSON.stringify(v2pMigrateBody(f, plan, nics, disks, true)) : '';
+            const key = plan ? JSON.stringify(v2pMigrateBody(fSent, plan, nics, disks, true)) : '';
             const [review, setReview] = useState({ state: 'idle' });
             const checkTok = useRef(0);
             const runCheck = () => {
                 if (!plan) return;
                 const my = ++checkTok.current;
                 const sent = key;
+                const at = invAt;
                 setReview({ state: 'loading', key: sent });
                 v2pCheck(x.authFetch, sid, vmId, sent, t).then(data => {
                     if (!alive.current || checkTok.current !== my) return;
                     setReview({ state: 'ok', key: sent, data, at: new Date() });
-                    if (data.available) setInv({ state: 'ok', available: data.available });
+                    // the node of the review, unless another one was picked meanwhile
+                    if (data.available) setInv(p => (p && p.at === at ? { state: 'ok', available: data.available, at } : p));
                     if (data.windows_prep) setWinSrv(data.windows_prep);
                 });
             };
@@ -927,7 +946,7 @@
             const points = [];
             if (plan && !f.target_storage) points.push({ k: 'target', step: 'target', text: t('crEsxiWizNoTarget'), short: t('crEsxiWizOpenTarget') });
             if (plan && !f.esxi_password) points.push({ k: 'password', step: 'transfer', text: t('crEsxiWizNoPassword'), short: t('crEsxiWizOpenPassword') });
-            if (plan && v2pLoginMissing(f)) {
+            if (plan && v2pLoginMissing(fSent)) {
                 points.push({ k: 'login', step: steps.includes('windows') ? 'windows' : null, text: t('crEsxiWizNoLogin'), short: t('crEsxiWizOpenLogin'),
                               hook: { 'data-v2p-guest-prep-needs-login': '' } });
             }
@@ -983,7 +1002,7 @@
                 if (!canStart) return;
                 setBusy(true);
                 setStartErr('');
-                const r = await v2pStart(x.authFetch, sid, vmId, v2pMigrateBody(f, plan, nics, disks, false));
+                const r = await v2pStart(x.authFetch, sid, vmId, v2pMigrateBody(fSent, plan, nics, disks, false));
                 if (!alive.current) return;
                 setBusy(false);
                 if (r.ok) { x.started(r.data && r.data.migration_id, name); return; }
@@ -1007,9 +1026,9 @@
 
             // the hardware of the review in Proxmox VE's words, the automatic values as they will be
             const hw = src.hardware || {};
-            const autoWin = win && f.install_virtio_drivers !== false && f.transfer_mode !== 'sshfs_boot';
-            const scsi = f.scsihw === 'auto' ? (autoWin ? 'virtio-scsi-single' : hw.scsi_controller_pve) : f.scsihw;
-            const nicModel = f.net_driver === 'auto' ? (autoWin ? 'virtio' : hw.nic_type_pve) : f.net_driver;
+            const virtioHw = crEwVirtioHw(f, win);
+            const scsi = f.scsihw === 'auto' ? (virtioHw ? 'virtio-scsi-single' : hw.scsi_controller_pve) : f.scsihw;
+            const nicModel = f.net_driver === 'auto' ? (virtioHw ? 'virtio' : hw.nic_type_pve) : f.net_driver;
             const bios = f.bios === 'auto' ? (hw.firmware === 'efi' ? 'ovmf' : hw.firmware ? 'seabios' : '') : f.bios;
             const memMib = Number(f.memory) || (src.memory && src.memory.size_MiB) || src.memory_mb || 0;
             const hwSum = [
@@ -1039,7 +1058,7 @@
                 .filter(Boolean).join(' · ');
 
             const w = {
-                t, f, plan, src, steps, inv, winSrv, nics, disks, review, current, points, hwSum, startErr, modeNote, login, prepOpen,
+                t, f, plan, src, steps, inv: invNow, winSrv, nics, disks, review, current, points, hwSum, startErr, modeNote, login, prepOpen,
                 mayManage: !!x.may.manage, clusterName: x.clusterName || ((c) => c),
                 set, setMany, setNic, setDisk, setMode, setGuestPrep, dropLogin, checkLogin, setPrepOpen, runCheck, goTo,
                 downloadScript, fold,

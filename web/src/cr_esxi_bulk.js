@@ -40,6 +40,8 @@
             if (row && row.nics.some(n => n.bridge || crEwTrim(n.vlan) !== '' || n.skip)) {
                 out.nic_map = row.nics.map(n => {
                     const r = { index: n.index, skip: !!n.skip };
+                    // a skipped adapter goes without what was typed for it before (the server checks its VLAN)
+                    if (r.skip) return r;
                     if (n.bridge) r.bridge = n.bridge;
                     if (crEwTrim(n.vlan) !== '') r.vlan = crEwTrim(n.vlan);
                     return r;
@@ -79,7 +81,8 @@
             if (body.install_virtio_drivers === null) delete body.install_virtio_drivers;
             if (body.two_stage_boot === null) delete body.two_stage_boot;
             if (!body.guest_prep) delete body.guest_prep;
-            if (crEwTrim(body.virtio_iso_path)) body.virtio_iso_path = crEwTrim(body.virtio_iso_path);
+            // the ISO only while its field shows (a preparation mounts it)
+            if (crEwTrim(body.virtio_iso_path) && v2pIsoOn(f)) body.virtio_iso_path = crEwTrim(body.virtio_iso_path);
             else delete body.virtio_iso_path;
             if (dryRun) {
                 body.dry_run = true;
@@ -815,13 +818,16 @@
             const toggle = (id) => setOpen(o => ({ ...o, [id]: !o[id] }));
 
             // the node's bridges and storages once a target is picked: a dry run of the first guest without maps
+            // what was read belongs to its node (at), the check's answer too: another node's never stands in
             const [inv, setInv] = useState(null);
+            const invAt = `${f.target_cluster}/${f.target_node}`;
             useEffect(() => {
                 if (!targets || first == null || !f.target_cluster || !f.target_node || !f.target_storage) { setInv(null); return undefined; }
                 let gone = false;
-                setInv(p => (p && p.state === 'ok' ? p : { state: 'loading' }));
+                const at = invAt;
+                setInv(p => (p && p.state === 'ok' && p.at === at ? p : { state: 'loading', at }));
                 v2pReadInventory(x.authFetch, sid, first, f).then(data => {
-                    if (!gone) setInv(data && data.available ? { state: 'ok', available: data.available } : { state: 'error' });
+                    if (!gone) setInv(data && data.available ? { state: 'ok', available: data.available, at } : { state: 'error', at });
                 });
                 return () => { gone = true; };
             }, [!!targets, f.target_cluster, f.target_node, f.target_storage]);
@@ -843,15 +849,18 @@
                 if (!canCheck) return;
                 const my = ++checkTok.current;
                 const sent = key;
+                const where = invAt;
                 setReview(p => ({ ...p, state: 'loading', key: sent }));
                 crEbCheck(x.authFetch, sid, sent, t).then(data => {
                     if (!alive.current || checkTok.current !== my) return;
-                    setReview({ state: 'ok', key: sent, data, at: new Date() });
-                    // a row per adapter and disk of each guest, seeded once from what the check found
+                    setReview({ state: 'ok', key: sent, data, at: new Date(), where });
+                    // a row per adapter and disk of each guest, seeded from what the check found; a guest the
+                    // check could not read (no adapters, no disks) gets its rows from a later check that could
                     setRows(prev => {
                         const out = { ...prev };
                         (data.items || []).forEach(it => {
-                            if (!it || out[it.vm_id]) return;
+                            const had = it && out[it.vm_id];
+                            if (!it || (had && (had.nics.length || had.disks.length))) return;
                             out[it.vm_id] = { nics: (it.nics || []).map(n => ({ index: n.index, bridge: '', vlan: '', skip: false })),
                                               disks: (it.disks || []).map(d => ({ index: d.index, storage: '', skip: false })) };
                         });
@@ -860,7 +869,8 @@
                 });
             };
             const current = review.state === 'ok' && review.key === key;
-            const avail = (review.data && review.data.available) || (inv && inv.state === 'ok' ? inv.available : null);
+            const avail = (review.data && review.where === invAt && review.data.available)
+                || (inv && inv.state === 'ok' && inv.at === invAt ? inv.available : null);
             const bridges = avail && Array.isArray(avail.bridges) ? avail.bridges : null;
             const stores = avail && Array.isArray(avail.storages) ? avail.storages : null;
 
@@ -950,7 +960,7 @@
                 if (r.status === 202 && r.data && r.data.run) { x.bulkStarted(r.data.run); return; }
                 // a refusal with the guests: the check of what was sent, so each says why
                 if (r.data && Array.isArray(r.data.items)) {
-                    setReview({ state: 'ok', key, at: new Date(), data: { ...r.data, ok: false, errors: [r.data.error, ...(r.data.errors || [])].filter(Boolean) } });
+                    setReview({ state: 'ok', key, at: new Date(), where: invAt, data: { ...r.data, ok: false, errors: [r.data.error, ...(r.data.errors || [])].filter(Boolean) } });
                 }
                 setStartErr(r.data.error || r.why || (r.status ? `HTTP ${r.status}` : t('connectionFailed')));
                 if (headRef.current) headRef.current.focus({ preventScroll: true });
@@ -986,7 +996,7 @@
                 `${names.join(', ')}${guests.length > 3 ? ` ${crFill(t('crEsxiBulkMore'), { n: guests.length - 3 })}` : ''}`].filter(Boolean).join(' · ');
 
             const w = {
-                t, f, steps, targets: targets || [], inv, bridges, stores, guests, rows, vmids, vmidFrom, logins, open, review, current,
+                t, f, steps, targets: targets || [], inv: inv && inv.at === invAt ? inv : null, bridges, stores, guests, rows, vmids, vmidFrom, logins, open, review, current,
                 itemsById, points, startErr, modeNote, prepOpen, win, winIds, mayManage, osOf,
                 clusterName: x.clusterName || ((c) => c),
                 set, setMany, setMode, setGuestPrep, setPrepOpen, setNic, setDisk, setVmid, setVmidFrom, setLogin, fillVmids, toggle,

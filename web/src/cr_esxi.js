@@ -318,6 +318,8 @@
             const vmsRead = x.reads && x.reads.vms;
             const last = useMemo(() => crEsxiLastRuns(x.runs), [x.runs]);
             const runsOk = !!(x.runsRead && x.runsRead.ok);
+            // "not migrated" needs every run of the host: with older ones left unread it is not known
+            const neverKnown = runsOk && !x.runsMore;
             const lastOf = (vm) => last[String(crEsxiId(vm))] || null;
             const pick = x.may.migrate;
             const sel = Array.isArray(x.sel) ? x.sel : [];
@@ -326,7 +328,7 @@
                 all: () => true,
                 on: (vm) => vm.power_state === 'POWERED_ON',
                 off: (vm) => vm.power_state !== 'POWERED_ON',
-                never: (vm) => runsOk && !lastOf(vm),
+                never: (vm) => neverKnown && !lastOf(vm),
             };
             const counts = Object.keys(test).reduce((o, k) => ({ ...o, [k]: vms.filter(test[k]).length }), {});
             const q = query.trim().toLowerCase();
@@ -343,6 +345,11 @@
                 if (filterWas.current !== null && filterWas.current !== now) x.setSel(s => s.filter(id => shownIds.includes(id)));
                 filterWas.current = now;
             }, [show, q]);
+            // and so does a read that moves a ticked guest out of the filter (powered off under "Powered on")
+            const hiddenIds = vms.map(crEsxiId).filter(id => !shownIds.includes(id));
+            useEffect(() => {
+                if (hiddenIds.length) x.setSel(s => (s.some(id => hiddenIds.includes(id)) ? s.filter(id => !hiddenIds.includes(id)) : s));
+            }, [hiddenIds.join('\n')]);
             const flip = (id, on) => x.setSel(s => (on ? (s.includes(id) ? s : [...s, id]) : s.filter(v => v !== id)));
             const os = (vm) => vm.guest_OS || vm.guest_os || '';
             const cols = [
@@ -391,7 +398,7 @@
                       );
                   } },
             ].filter(Boolean);
-            const filters = [['all', t('all')], ['on', t('crEsxiShowOn')], ['off', t('crEsxiShowOff')], x.sees.runs && runsOk && ['never', t('crEsxiShowNever')]].filter(Boolean);
+            const filters = [['all', t('all')], ['on', t('crEsxiShowOn')], ['off', t('crEsxiShowOff')], x.sees.runs && neverKnown && ['never', t('crEsxiShowNever')]].filter(Boolean);
             const one = sel.length === 1 ? sel[0] : null;
             const tooMany = sel.length > 200;
             const failed = vmsRead && vmsRead.error && !vms.length;
@@ -625,6 +632,9 @@
             const seq = useRef(0);
             const fetcher = useRef(x.snapshots);
             fetcher.current = x.snapshots;
+            // the guest open now: a change that ends after another guest opened does not read the old one's list
+            const idNow = useRef(id);
+            idNow.current = id;
             const load = () => {
                 const n = ++seq.current;
                 Promise.resolve(fetcher.current(id)).then(r => { if (n === seq.current) setRead(r || { error: t('unknown') }); });
@@ -634,6 +644,7 @@
                 setBusy(true);
                 const ok = await x.snapshot(id, 'create', { name: snap, description: desc });
                 setBusy(false);
+                if (idNow.current !== id) return;
                 if (ok) { setMaking(false); load(); }
             };
             const remove = async () => {
@@ -641,7 +652,7 @@
                 await x.snapshot(id, 'delete', { snapshot_id: asking.snapshot });
                 setBusy(false);
                 setAsking(null);
-                load();
+                if (idNow.current === id) load();
             };
             const list = read && Array.isArray(read.list) ? read.list : [];
             return (
@@ -774,15 +785,19 @@
             const nics = crEsxiNics(vm);
             const [pick, setPick] = useState({});
             const [saving, setSaving] = useState(false);
+            const idNow = useRef(id);
+            idNow.current = id;
             useEffect(() => setPick({}), [id]);
             const names = (x.networks || []).map(n => n && n.name).filter(Boolean);
             const netsRead = x.reads && x.reads.networks;
             const changes = nics.filter(n => n.key != null && pick[n.key] && pick[n.key] !== n.network);
             const save = async () => {
                 setSaving(true);
-                for (const n of changes) await x.setNet(id, n.key, pick[n.key]);
+                // what the host refused stays picked for another try, what it took goes
+                const refused = {};
+                for (const n of changes) { if (!(await x.setNet(id, n.key, pick[n.key]))) refused[n.key] = pick[n.key]; }
                 setSaving(false);
-                setPick({});
+                setPick(idNow.current === id ? refused : {});
             };
             if (!nics.length) return null;
             return (
@@ -847,10 +862,12 @@
         }
 
         // a new name for the guest or its clone
-        function CrEsxiNameDialog({ id, title, sub, initial, goLabel, onCancel, onGo }) {
+        // fresh: the name offered is a proposal (a clone's) that may go as it is; a rename needs another one
+        function CrEsxiNameDialog({ id, title, sub, initial, fresh, goLabel, onCancel, onGo }) {
             const { t } = useTranslation();
             const [name, setName] = useState(initial || '');
             const [busy, setBusy] = useState(false);
+            const can = !!name.trim() && (fresh || name.trim() !== initial);
             const go = async () => {
                 setBusy(true);
                 const ok = await onGo(name.trim());
@@ -861,7 +878,7 @@
                     footer={(
                         <>
                             <CrButton onClick={onCancel} disabled={busy}>{t('cancel')}</CrButton>
-                            <CrButton variant="primary" onClick={go} disabled={busy || !name.trim() || name.trim() === initial} data-esxi-name-go={id}>
+                            <CrButton variant="primary" onClick={go} disabled={busy || !can} data-esxi-name-go={id}>
                                 {busy ? t('crNcSaving') : goLabel}
                             </CrButton>
                         </>
@@ -869,7 +886,7 @@
                     <div className="cr-nc-form">
                         <CrNcField id={`esxi-${id}-name`} label={t('name')} wide>
                             <input id={`cr-nc-esxi-${id}-name`} className="cr-input" value={name} maxLength={80} onChange={e => setName(e.target.value)}
-                                onKeyDown={e => { if (e.key === 'Enter' && name.trim() && name.trim() !== initial && !busy) go(); }} data-esxi-name={id} />
+                                onKeyDown={e => { if (e.key === 'Enter' && can && !busy) go(); }} data-esxi-name={id} />
                         </CrNcField>
                     </div>
                 </CrUpdDialog>
@@ -912,7 +929,7 @@
                             onGo={async (v) => { const ok = await x.rename(id, v); if (ok) setDlg(null); return ok; }} />
                     )}
                     {dlg === 'clone' && (
-                        <CrEsxiNameDialog id="clone" title={crFill(t('crEsxiCloneTitle'), { name })} sub={t('crEsxiCloneSub')} initial={`${name}-clone`}
+                        <CrEsxiNameDialog id="clone" title={crFill(t('crEsxiCloneTitle'), { name })} sub={t('crEsxiCloneSub')} initial={`${name}-clone`} fresh
                             goLabel={t('clone')} onCancel={() => setDlg(null)}
                             onGo={async (v) => { const ok = await x.clone(id, v); if (ok) setDlg(null); return ok; }} />
                     )}
