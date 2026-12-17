@@ -2310,14 +2310,20 @@ def list_vmware_migrations():
         return jsonify({'error': 'limit and offset are whole numbers'}), 400
     if not 0 <= limit <= v2p_history.PAGE_MAX or offset < 0:
         return jsonify({'error': f'limit is 0 to {v2p_history.PAGE_MAX}, offset 0 or more'}), 400
+    # MK Dec 2026 - vmware_id: the runs of one ESXi host only. Filtered before the page is cut, so
+    # a host with few runs is not pushed off the page by another one's
+    source = (request.args.get('vmware_id') or '').strip()
     _v2p_history_ready()
     with _migration_lock_v2p:
         live = list(_vmware_migrations.items())
-    out = [t.to_dict() for _, t in reversed(live) if _migration_reachable(t)]
+    out = [t.to_dict() for _, t in reversed(live)
+           if (not source or getattr(t, 'vmware_id', None) == source) and _migration_reachable(t)]
     more = False
     if limit:
+        reach = _reach_checker()
+        visible = (lambda c, v, g: v == source and reach(c, v, g)) if source else reach
         try:
-            rows, more = v2p_history.page({mid for mid, _ in live}, _reach_checker(), offset, limit)
+            rows, more = v2p_history.page({mid for mid, _ in live}, visible, offset, limit)
             out += [v2p_history.as_dict(r, with_log=False) for r in rows]
         except Exception as e:
             logging.warning(f"[V2P] the stored migrations could not be read: {e}")
@@ -3093,15 +3099,18 @@ def list_vmware_bulk_migrations():
     """ESXi bulk migrations of the last hours
 
     The runs the caller started (an admin: every run), newest first, with their counts and
-    without the guests; ?vmware_id= narrows it to one ESXi server. A run lives in the
+    without the guests; ?vmware_id= narrows it to one ESXi server, ?items=1 adds the guests
+    of each run as GET /api/vmware/bulk-migrate/<run_id> lists them. A run lives in the
     process of the instance that started it: a restart ends it."""
     from pegaprox.core import esxi_bulk as ebulk
     only = request.args.get('vmware_id') or None
+    # MK Dec 2026 - the migration list of the redesign groups a run's guests under it: one read, not one per run
+    items = request.args.get('items') in ('1', 'true')
     out = []
     for run in ebulk.runs():
         if only is not None and run.vmware_id != only:
             continue
-        view = _bulk_view(run, with_items=False)
+        view = _bulk_view(run, with_items=items)
         if view:
             out.append(view)
     return jsonify({'runs': out})

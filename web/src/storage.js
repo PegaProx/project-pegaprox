@@ -6,7 +6,8 @@
         const CR_DS_AUTOSYNC_WAIT = 15 * 60 * 1000;
 
         // Datastore Tab Component - with Storage Clusters for balancing
-        function DatastoreTab({ clusterId, addToast, initialStorage, initialNode, initialPick, sharedDatastoreData, sharedDatastoreRead, guests, onOpenGuest, crTasks, crSub, onCrSubShown }) {
+        // esxiPage (Corporate Redesigned): the ESXi host of PegaProx at the address of an ESXi import storage, and the way to connect one
+        function DatastoreTab({ clusterId, addToast, initialStorage, initialNode, initialPick, sharedDatastoreData, sharedDatastoreRead, guests, onOpenGuest, crTasks, crSub, onCrSubShown, esxiPage }) {
             const { t } = useTranslation();
             const { getAuthHeaders, isAdmin, user, haReadOnly } = useAuth();
             // #644: gate the storage action bar on the same fine-grained perms the API
@@ -242,7 +243,8 @@
             // site, which refuses to list them here; its sentence replaces "no hosts"
             const [esxiRefused, setEsxiRefused] = useState('');
             const [showAddEsxi, setShowAddEsxi] = useState(false);
-            const [esxiForm, setEsxiForm] = useState({ host: '', username: 'root', password: '' });
+            // LW Dec 2026 - skip_cert_verification is off until ticked: Proxmox VE checks the certificate
+            const [esxiForm, setEsxiForm] = useState({ host: '', username: 'root', password: '', skip_cert_verification: false });
             const [esxiLoading, setEsxiLoading] = useState(false);
             const [selectedEsxi, setSelectedEsxi] = useState(null);
             const [esxiVms, setEsxiVms] = useState([]);
@@ -1062,7 +1064,7 @@
             
             const connectEsxiHost = async () => {
                 if (!esxiForm.host || !esxiForm.password) {
-                    alert(t('fillAllFields') || 'Please fill all fields');
+                    alert(t('fillAllFields'));
                     return;
                 }
                 setEsxiLoading(true);
@@ -1074,7 +1076,7 @@
                     });
                     if (r?.ok) {
                         setShowAddEsxi(false);
-                        setEsxiForm({ host: '', username: 'root', password: '' });
+                        setEsxiForm({ host: '', username: 'root', password: '', skip_cert_verification: false });
                         fetchEsxiHosts();
                     } else {
                         const err = await r.json();
@@ -1088,7 +1090,7 @@
             };
             
             const disconnectEsxiHost = async (hostId) => {
-                if (!confirm(t('confirmDisconnect') || 'Disconnect this ESXi host?')) return;
+                if (!confirm(t('confirmDisconnect'))) return;
                 try {
                     const r = await authFetch(`${API_URL}/clusters/${clusterId}/esxi-hosts/${hostId}`, {
                         method: 'DELETE'
@@ -1103,7 +1105,7 @@
                     } else {
                         // LW Nov 2026 - a refused removal keeps the host in the list and says why
                         const err = r ? await r.json().catch(() => null) : null;
-                        alert(err?.error || (r ? `${t('deleteFailed') || 'Delete failed'} (HTTP ${r.status})` : t('connectionFailed')));
+                        alert(err?.error || (r ? `${t('deleteFailed')} (HTTP ${r.status})` : t('connectionFailed')));
                     }
                 } catch (e) {
                     console.error('disconnecting esxi:', e);
@@ -1650,7 +1652,7 @@
                             esxi={{
                                 hosts: esxiHosts, selected: selectedEsxi, vms: esxiVms, loading: esxiVmsLoading,
                                 hostsErr: crEsxiErr.hosts, vmsErr: crEsxiErr.vms, retryHosts: fetchEsxiHosts,
-                                pick: fetchEsxiVms, disconnect: disconnectEsxiHost, connect: () => setShowAddEsxi(true),
+                                pick: fetchEsxiVms, disconnect: disconnectEsxiHost, connect: () => setShowAddEsxi(true), page: esxiPage,
                                 close: () => { esxiVmsSeq.current++; setSelectedEsxi(null); setEsxiVms([]); setEsxiVmsLoading(false); setCrEsxiErr(x => ({ ...x, vms: '' })); },
                             }} />
                     ) : activeTab === 'browse' ? (
@@ -1717,14 +1719,14 @@
                                             >
                                                 <span className={`transform transition-transform ${expandedNodes.esxi ? 'rotate-90' : ''}`}>▶</span>
                                                 <span className="text-lg">🖥️</span>
-                                                <span className="font-medium text-cyan-400">{t('esxiHosts') || 'ESXi Hosts'}</span>
+                                                <span className="font-medium text-cyan-400">{t('esxiHosts')}</span>
                                                 <span className="text-xs text-gray-500 ml-auto">{esxiHosts.length}</span>
                                             </button>
                                             {isAdmin && (
                                                 <button
                                                     onClick={() => setShowAddEsxi(true)}
                                                     className="p-1.5 hover:bg-proxmox-hover rounded-lg text-gray-400 hover:text-cyan-400"
-                                                    title={t('connectEsxi') || 'Connect ESXi'}
+                                                    title={t('connectEsxi')}
                                                 >
                                                     <Icons.Plus />
                                                 </button>
@@ -1733,7 +1735,7 @@
                                         {expandedNodes.esxi && (
                                             <div className="ml-6 space-y-2">
                                                 {esxiHosts.length === 0 ? (
-                                                    <p className="text-xs text-gray-500 py-2" data-esxi-refused={esxiRefused ? '' : undefined}>{esxiRefused || t('noEsxiHosts') || 'No ESXi hosts connected'}</p>
+                                                    <p className="text-xs text-gray-500 py-2" data-esxi-refused={esxiRefused ? '' : undefined}>{esxiRefused || t('noEsxiHosts')}</p>
                                                 ) : (
                                                     esxiHosts.map(host => (
                                                         <div 
@@ -1771,7 +1773,7 @@
                                         <div className="p-4 border-b border-proxmox-border bg-proxmox-dark flex justify-between items-center">
                                             <h3 className="font-semibold flex items-center gap-2">
                                                 <span className="text-lg">🖥️</span>
-                                                {t('esxiVms') || 'ESXi VMs'}
+                                                {t('esxiVms')}
                                                 <span className="text-xs text-gray-500">({esxiHosts.find(h => h.id === selectedEsxi)?.host})</span>
                                             </h3>
                                             <button
@@ -1785,7 +1787,7 @@
                                             {/* Experimental hint */}
                                             <div className="p-2 bg-cyan-500/10 border border-cyan-500/30 rounded-lg mb-4 flex items-center gap-2">
                                                 <span>🧪</span>
-                                                <span className="text-xs text-cyan-400">{t('esxiExperimental') || 'ESXi integration is experimental'}</span>
+                                                <span className="text-xs text-cyan-400">{t('esxiExperimental')}</span>
                                             </div>
                                             
                                             {esxiVmsLoading ? (
@@ -1794,7 +1796,7 @@
                                                 </div>
                                             ) : esxiVms.length === 0 ? (
                                                 <div className="text-center py-12 text-gray-500">
-                                                    <p>{t('esxiNoVms') || 'No VMs on this ESXi host'}</p>
+                                                    <p>{t('esxiNoVms')}</p>
                                                 </div>
                                             ) : (
                                                 <div className="space-y-2">
@@ -1816,7 +1818,7 @@
                                                                 </div>
                                                                 <div className="flex items-center gap-2">
                                                                     <span className="text-xs text-gray-500 italic">
-                                                                        {t('useVMwareMigration') || 'Use ESXi → Migration Wizard'}
+                                                                        {t('useVMwareMigration')}
                                                                     </span>
                                                                 </div>
                                                             </div>
@@ -2876,28 +2878,28 @@
                             <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-6 w-full max-w-md" onClick={e => e.stopPropagation()}>
                                 <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">
                                     <span className="text-xl">🖥️</span>
-                                    {t('connectEsxi') || 'Connect ESXi Host'}
+                                    {t('connectEsxi')}
                                 </h3>
                                 
                                 {/* Experimental warning */}
                                 <div className="p-2 bg-yellow-500/10 border border-yellow-500/30 rounded-lg mb-4 flex items-center gap-2">
                                     <span>🧪</span>
-                                    <span className="text-xs text-yellow-400">{t('esxiExperimental') || 'ESXi integration is experimental'}</span>
+                                    <span className="text-xs text-yellow-400">{t('esxiExperimental')}</span>
                                 </div>
                                 
                                 <div className="space-y-4">
                                     <div>
-                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiHostname') || 'ESXi Hostname/IP'}</label>
+                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiHostname')}</label>
                                         <input
                                             type="text"
                                             value={esxiForm.host}
                                             onChange={e => setEsxiForm({...esxiForm, host: e.target.value})}
-                                            placeholder="192.168.1.100 oder esxi.local"
+                                            placeholder={t('crEsxiImportHostPlaceholder')}
                                             className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white"
                                         />
                                     </div>
                                     <div>
-                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiUsername') || 'Username'}</label>
+                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiUsername')}</label>
                                         <input
                                             type="text"
                                             value={esxiForm.username}
@@ -2907,7 +2909,7 @@
                                         />
                                     </div>
                                     <div>
-                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiPassword') || 'Password'}</label>
+                                        <label className="block text-sm text-gray-400 mb-2">{t('esxiPassword')}</label>
                                         <input
                                             type="password"
                                             value={esxiForm.password}
@@ -2915,13 +2917,27 @@
                                             className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white"
                                         />
                                     </div>
+                                    {/* LW Dec 2026 - the switch the backend reads; unticked, Proxmox VE checks the certificate */}
+                                    <label className="flex items-start gap-2 cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={!!esxiForm.skip_cert_verification}
+                                            onChange={e => setEsxiForm({...esxiForm, skip_cert_verification: e.target.checked})}
+                                            className="rounded mt-1"
+                                            data-esxi-import-skip-cert
+                                        />
+                                        <span>
+                                            <span className="block text-sm text-gray-300">{t('skipCertVerification')}</span>
+                                            <span className="block text-xs text-gray-500 mt-0.5">{t('crEsxiImportCertHint')}</span>
+                                        </span>
+                                    </label>
                                     
                                     <div className="flex gap-2 justify-end pt-2">
                                         <button
                                             onClick={() => setShowAddEsxi(false)}
                                             className="px-4 py-2 bg-proxmox-dark hover:bg-proxmox-hover rounded-lg"
                                         >
-                                            {t('cancel') || 'Cancel'}
+                                            {t('cancel')}
                                         </button>
                                         <button
                                             onClick={connectEsxiHost}
@@ -2929,7 +2945,7 @@
                                             className="px-4 py-2 bg-cyan-600 hover:bg-cyan-700 rounded-lg disabled:opacity-50 flex items-center gap-2"
                                         >
                                             {esxiLoading && <Icons.RotateCw className="animate-spin w-4 h-4" />}
-                                            {t('connect') || 'Connect'}
+                                            {t('connect')}
                                         </button>
                                     </div>
                                 </div>

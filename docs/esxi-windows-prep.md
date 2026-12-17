@@ -173,14 +173,15 @@ volume as `unusedN` after it was attached again, delete only that line from
 
 ## With a Windows login (optional)
 
-With `guest_prep: true`, `guest_user` and `guest_password` (in the wizard: "Prepare Windows
-in the running guest"), PegaProx prepares the guest before the copy as well, over the
-guest operations of the ESXi host. This needs the ESXi server connected over SOAP, the
-ESXi guest tools running in the guest and an account with a full administrator token: with
-UAC on, that is the built-in Administrator (or a domain admin where UAC remote restrictions
-are off). The login is used for this and nothing else; it is never stored, logged or
-returned. `POST /api/vmware/<id>/vms/<vm_id>/guest-login` checks it with one login attempt
-(at most 5 checks per guest and 15 over all guests in 5 minutes).
+With `guest_prep: true`, `guest_user` and `guest_password` (in the migration wizard: the fold
+"Optional: prepare inside the guest before the copy", switch "Prepare Windows in the guest before
+the copy"; Corporate Redesigned has the fold on the Windows step), PegaProx prepares the guest
+before the copy as well, over the guest operations of the ESXi host. This needs the ESXi host
+connected over SOAP, the ESXi guest tools running in the guest and an account with a full
+administrator token: with UAC on, that is the built-in Administrator (or a domain admin where
+UAC remote restrictions are off). The login is used for this and nothing else; it is never
+stored, logged or returned. `POST /api/vmware/<id>/vms/<vm_id>/guest-login` checks it with one
+login attempt (at most 5 checks per guest and 15 over all guests in 5 minutes).
 
 The preparation runs the script of `GET /api/vmware/guest-prep-script` in the guest: drivers
 into the Driver Store, the virtio-win guest tools and the guest agent installed, `vioscsi`

@@ -36712,7 +36712,7 @@
           }
         },
         "summary": "ESXi bulk migrations of the last hours",
-        "description": "The runs the caller started (an admin: every run), newest first, with their counts and\nwithout the guests; ?vmware_id= narrows it to one ESXi server. A run lives in the\nprocess of the instance that started it: a restart ends it.",
+        "description": "The runs the caller started (an admin: every run), newest first, with their counts and\nwithout the guests; ?vmware_id= narrows it to one ESXi server, ?items=1 adds the guests\nof each run as GET /api/vmware/bulk-migrate/<run_id> lists them. A run lives in the\nprocess of the instance that started it: a restart ends it.",
         "x-pegaprox-auth": "decorator",
         "security": [
           {

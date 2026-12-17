@@ -1015,6 +1015,8 @@ class V2PMigrationTask:
                 'remove_source': self.remove_source,
                 'esxi_host': self.esxi_host,
                 'esxi_datastore': self.esxi_datastore,
+                # the phases a run goes through depend on it (Live Mirror has no pre-sync)
+                'transfer_mode': self.transfer_mode,
                 'verify': getattr(self, 'verify_mode', 'sample'),
                 'guest_prep': bool(getattr(self, 'guest_prep', False)),
                 'two_stage_boot': bool(ts.get('on')) or ts.get('state') in ('switched', 'kept_sata',
