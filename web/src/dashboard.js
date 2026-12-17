@@ -14573,10 +14573,13 @@
         // re-rendering every second.
         // LW Oct 2026 - the agent column of the list redraws when the agent comes or goes; the
         // disk rates are fed from every frame through pegaprox-resources-frame instead
+        // LW Dec 2026 - and the Pool column when a guest goes to another pool (#1225), and the
+        // notes: search when a container takes the id of a VM (or the other way round)
         function _resSig(r) {
-            return r.vmid + '|' + (r.status || '') + '|' + (r.node || '') + '|' + (r.name || '') +
+            return r.vmid + '|' + (r.type || '') + '|' + (r.status || '') + '|' + (r.node || '') + '|' + (r.name || '') +
                    '|' + Math.floor((r.cpu_percent || 0) / 5) + '|' + Math.floor((r.mem_percent || 0) / 2) +
-                   '|' + (r.ip || '') + '|' + (r.tags || '') + '|' + (r.agent_running === undefined ? '' : r.agent_running);
+                   '|' + (r.ip || '') + '|' + (r.tags || '') + '|' + (r.agent_running === undefined ? '' : r.agent_running) +
+                   '|' + (r.pool || '');
         }
         function announceResourcesFrame(clusterId, rows) {
             try { window.dispatchEvent(new CustomEvent('pegaprox-resources-frame', { detail: { cluster_id: clusterId, rows } })); } catch (e) {}

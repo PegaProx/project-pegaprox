@@ -359,6 +359,8 @@ CONSOLE_WRITES = frozenset((
 # neither list is not synced; tests/test_ha_core.py fails until it is placed.
 SYNC_TABLES = (
     'server_settings', 'users', 'user_folders', 'user_favorites', 'api_tokens',
+    # the columns each account shows in the guest lists (#1225)
+    'user_list_columns',
     'webauthn_credentials', 'custom_roles', 'tenants', 'vm_acls', 'pool_permissions',
     'clusters', 'cluster_groups', 'node_maintenance', 'balancing_excluded_vms',
     'balancing_excluded_pools', 'affinity_rules', 'vm_tags', 'alerts', 'cluster_alerts',

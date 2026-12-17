@@ -4417,6 +4417,8 @@ _GUEST_SORTS = {
     'mem': lambda g: g['mem'],
     'disk': lambda g: (g['disk_size'], g['disk']),
     'uptime': lambda g: g['uptime'],
+    # MK Dec 2026 (#1225) - the Pool column sorts; guests in no pool come first going up
+    'pool': lambda g: g['pool'].lower(),
 }
 _PAGE_NUMBER_RE = re.compile(r'[0-9]{1,9}')
 
@@ -4456,6 +4458,7 @@ def _guest_page_query(args):
             'type': choice('type', _GUEST_KINDS),
             'sort': choice('sort', tuple(_GUEST_SORTS), 'name'),
             'dir': choice('dir', ('asc', 'desc'), 'asc'),
+            'notes': choice('notes', ('0', '1', 'true', 'false')) in ('1', 'true'),
         }, None
     except ValueError as e:
         return None, (jsonify({'error': str(e)}), 400)
@@ -4573,7 +4576,8 @@ def get_guest_page():
     - limit (1-500, default 100), offset (default 0)
     - q: text in the name, VMID, node, cluster, pool, IP addresses or tags
     - status: running, stopped or other; type: qemu, lxc or template; tag: one tag
-    - sort: name, vmid, cluster, node, status, type, cpu, mem, disk or uptime; dir: asc or desc
+    - sort: name, vmid, cluster, node, status, type, cpu, mem, disk, uptime or pool; dir: asc or desc
+    - notes: 1 (or true) adds the PVE notes of the guests of the page
 
     The answer has the rows of the page (guests, each with lock and ha_state as Proxmox VE
     reports them, '' for none, and `can`: which of start, stop, reboot, snapshot and
@@ -4583,7 +4587,17 @@ def get_guest_page():
     The figures are those of the cluster's guest list, a few seconds old at most.
     q also takes the expressions of the global search (tag:web OR node:pve2, -status:running,
     lock:any, ha:error); one that cannot be read answers 400 with code SEARCH_SYNTAX.
+
+    With notes=1 each row of the page carries notes, notes_state and notes_cut. The notes
+    come from the guest search index, which reads the guest configs in the background, not
+    from Proxmox VE per request: notes_state 'ok' with the notes as last read ('' for a guest
+    without any, notes_cut true where only the first 2048 characters were kept), 'pending'
+    with notes null where the config was not read yet, or was read before the guest last
+    started, in another state, on another node or from a guest of another name (the guest
+    on the id may be a new one; it is read again first), 'unsupported' for a guest of an
+    XCP-ng pool. notes:<text> in q finds guests by their notes.
     """
+    import time
     from pegaprox.background import alert_events
     from pegaprox.utils.concurrent import run_concurrent
     from pegaprox.utils.search_query import SearchSyntaxError
@@ -4611,15 +4625,17 @@ def get_guest_page():
         rows = mgr.get_vm_resources(max_age=60 if xen else _GUEST_PAGE_AGE)
         if rows is None or getattr(rows, 'unavailable', False):
             return None
+        # the moment the list came, which the Notes column judges the index against (#1225)
         return [g for g in rows if isinstance(g, dict) and g.get('type') in ('qemu', 'lxc')
-                and str(g.get('vmid', '')).isdigit()]
+                and str(g.get('vmid', '')).isdigit()], time.monotonic()
 
     results = run_concurrent([lambda m=mgr: _read(m) for _, mgr, _ in reach], timeout=20)
-    seen, managers = [], {}
-    for (cid, mgr, entry), rows in zip(reach, results):
-        if rows is None:
+    seen, managers, listed = [], {}, {}
+    for (cid, mgr, entry), got in zip(reach, results):
+        if got is None:
             entry['state'] = 'unreadable'
             continue
+        rows, listed[cid] = got
         rows = scope_vm_rows(cid, rows)
         ips, tags = _agent_cache(mgr, '_ip_cache'), alert_events.guest_tags(cid, rows)
         seen += [_guest_page_row(cid, entry['cluster_name'], g, ips, tags) for g in rows]
@@ -4650,9 +4666,123 @@ def get_guest_page():
         for g in page:
             xen = getattr(managers[g['cluster_id']], 'cluster_type', 'proxmox') == 'xcpng'
             g['can'] = _guest_page_can(user, g['cluster_id'], xen, g, may)
+        if want['notes']:
+            _page_notes(page, managers, listed)
     return jsonify({'guests': page, 'total': len(left), 'count': len(seen), 'offset': want['offset'],
                     'limit': want['limit'], 'status_counts': status_counts, 'tags': all_tags,
                     'clusters': out_clusters})
+
+
+def _page_notes(rows, managers, listed):
+    """MK Dec 2026 (#1225) - the Notes column of All Guests: the notes of the rows of one page,
+    from the guest search index (guest_index.notes_of, each row judged against `listed`, the
+    moment the list of its cluster came). One copy of the index per cluster and a lookup per
+    row of the page, nothing asked of Proxmox VE. A guest of an XCP-ng pool is 'unsupported':
+    the index reads Proxmox configs only."""
+    from pegaprox.background import guest_index
+    indexes = {}
+    for g in rows:
+        cid = g['cluster_id']
+        if getattr(managers.get(cid), 'cluster_type', 'proxmox') != 'proxmox':
+            g['notes'], g['notes_state'], g['notes_cut'] = None, 'unsupported', False
+            continue
+        if cid not in indexes:
+            indexes[cid] = guest_index.snapshot(cid)
+        state, text, cut = guest_index.notes_of(indexes[cid].get((g['type'], g['vmid'])), g, listed.get(cid))
+        g['notes'], g['notes_state'], g['notes_cut'] = text, state, cut
+
+
+# the Notes column of a cluster's guest list asks for the guests of the page it shows
+_NOTES_IDS_MAX = 500
+_NOTES_IDS_RE = re.compile(r'[0-9]{1,9}(?:,[0-9]{1,9}){0,499}')
+
+
+@bp.route('/api/clusters/<cluster_id>/guest-notes', methods=['GET'])
+@require_auth()
+def get_guest_notes(cluster_id):
+    """The PVE notes of guests of one cluster, for the Notes column of its guest list
+
+    Query (one of the two at least):
+    - vmids: the guests to answer for, comma separated, at most 500
+    - q: text to look for in the notes of every guest, at most 200 characters, case
+      ignored (what notes:<text> finds in the search field of the list)
+
+    The notes come from the guest search index, which reads the guest configs in the
+    background; nothing is asked of Proxmox VE per guest. The answer has supported (false
+    for an XCP-ng pool, whose guests have no notes here) and, with vmids, notes: per VMID
+    {state, text, cut}. state 'ok' with text as last read ('' for a guest without notes,
+    cut true where only the first 2048 characters were kept), 'pending' with text null
+    where the config was not read yet, or was read before the guest last started, in
+    another state, on another node or from a guest of another name (the guest on the id
+    may be a new one; it is read again first). A guest the caller may not see, or one the
+    guest list of the cluster does not show, is left out. With q, matches (the VMIDs whose
+    notes hold the text, ascending), pending (how many guests the caller sees whose notes
+    are not read yet, so may hold it unseen) and cut (how many of the others do not hold it
+    in the first 2048 characters, the part kept of notes that are longer, so may hold it
+    further on). 503 where the cluster is not connected or its guest list cannot be read.
+    """
+    import time
+    from pegaprox.background import guest_index
+    from pegaprox.utils.concurrent import HubTurns
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return err
+    raw_ids = (request.args.get('vmids') or '').strip()
+    q = (request.args.get('q') or '').strip().lower()
+    if not raw_ids and not q:
+        return jsonify({'error': 'vmids or q is required'}), 400
+    if raw_ids and not _NOTES_IDS_RE.fullmatch(raw_ids):
+        return jsonify({'error': f'vmids is a comma separated list of at most {_NOTES_IDS_MAX} VMIDs'}), 400
+    if len(q) > _GUEST_PAGE_TEXT:
+        return jsonify({'error': f'q is at most {_GUEST_PAGE_TEXT} characters'}), 400
+    vmids = [int(v) for v in raw_ids.split(',')] if raw_ids else []
+
+    mgr, err = get_connected_manager(cluster_id)
+    if err:
+        return err
+    if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
+        out = {'supported': False}
+        if raw_ids:
+            out['notes'] = {}
+        if q:
+            out['matches'], out['pending'], out['cut'] = [], 0, 0
+        return jsonify(out)
+    listed = mgr.get_vm_resources(max_age=_GUEST_PAGE_AGE)
+    # the moment the list came: a guest is judged against the uptime it shows (stands_for)
+    listed_at = time.monotonic()
+    if listed is None or getattr(listed, 'unavailable', False):
+        # which guests the caller may see is not known: nothing is handed out
+        return jsonify({'error': 'The guest list of the cluster cannot be read', 'offline': True}), 503
+    rows = scope_vm_rows(cluster_id, [g for g in listed if isinstance(g, dict) and g.get('type') in ('qemu', 'lxc')
+                                      and str(g.get('vmid', '')).isdigit()])
+    index = guest_index.snapshot(cluster_id)
+    out = {'supported': True}
+    if raw_ids:
+        by_id = {int(g['vmid']): g for g in rows}
+        notes = {}
+        for vmid in vmids:
+            g = by_id.get(vmid)
+            if g is None:
+                continue
+            state, text, cut = guest_index.notes_of(index.get((g['type'], vmid)), g, listed_at)
+            notes[str(vmid)] = {'state': state, 'text': text, 'cut': cut}
+        out['notes'] = notes
+    if q:
+        turns = HubTurns()     # a substring per guest, 10k of them on a large cluster
+        matches, pending, cut_off = [], 0, 0
+        for g in rows:
+            turns.take()
+            vmid = int(g['vmid'])
+            entry = index.get((g['type'], vmid))
+            if guest_index.notes_of(entry, g, listed_at)[0] != 'ok':
+                pending += 1
+            elif q in (entry.get('notes_lc') or ''):
+                matches.append(vmid)
+            elif entry.get('notes_cut'):
+                # only the start of these notes is known: the text may stand further on
+                cut_off += 1
+        out['matches'], out['pending'], out['cut'] = sorted(matches), pending, cut_off
+    return jsonify(out)
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/tasks/<path:upid>', methods=['DELETE'])

@@ -270,6 +270,55 @@ def get_user_preferences():
     })
 
 
+@bp.route('/api/user/list-columns', methods=['GET'])
+@require_auth()
+def get_list_columns():
+    """The columns the current account picked for the guest lists
+
+    lists: {list: {view: {column: shown}}} for every list and view the account chose
+    for. The lists are all_guests (the All Guests page) and resources (the guest list of
+    a cluster); a view is all (every guest), qemu (filtered to virtual machines) or lxc
+    (to containers). A list or view without a choice is not in it and shows its defaults,
+    a view of its own falling back to all. columns names the optional columns of each list,
+    views the views. The account's own choice only, whoever else signs in.
+    """
+    from pegaprox.core import list_columns
+    return jsonify({'lists': list_columns.load(request.session['user']),
+                    'columns': {k: list(v) for k, v in list_columns.LISTS.items()},
+                    'views': list(list_columns.VIEWS)})
+
+
+@bp.route('/api/user/list-columns', methods=['PUT'])
+@require_auth()
+def put_list_columns():
+    """Keep the columns the current account shows in one guest list
+
+    Body: {"list": "all_guests" | "resources", "view": "all" | "qemu" | "lxc" (all when left
+    out), "columns": {column: true or false}} with columns of that list only (GET names
+    them), or {"list", "view", "reset": true} to drop the view's own choice, so it shows
+    what all shows (all itself then shows the defaults). Answers the account's lists as
+    GET does; 400 for a list, view or column it does not know, 500 where the database does
+    not take it (nothing is kept then). Audited.
+    """
+    from pegaprox.core import list_columns
+    username = request.session['user']
+    try:
+        list_id, view, columns = list_columns.parse(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    try:
+        list_columns.save(username, list_id, view, columns)
+    except Exception as e:
+        logging.error(f"[list-columns] choice of {_sl(username)} not kept: {e}")
+        return jsonify({'error': 'The column choice could not be saved'}), 500
+    if columns is None:
+        what = f'{list_id}/{view}: back to the default'
+    else:
+        what = f"{list_id}/{view}: {', '.join(k for k, on in columns.items() if on) or 'no optional column'}"
+    log_audit(username, 'user.list_columns_updated', f'Guest list columns {what}')
+    return jsonify({'success': True, 'lists': list_columns.load(username)})
+
+
 @bp.route('/api/user/avatar', methods=['PUT'])
 @require_auth()
 def update_user_avatar():

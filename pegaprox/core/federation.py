@@ -4581,6 +4581,7 @@ def _drop_row(conn, table, keys, sql_keys, home, dropped_users):
         # half a snapshot, and a later failure would roll back only the rest
         _db().purge_user_grants(name, commit=False)
         conn.execute('DELETE FROM user_favorites WHERE username = ?', (name,))
+        conn.execute('DELETE FROM user_list_columns WHERE username = ?', (name,))
         dropped_users.add(name)
     cur = conn.execute(f'DELETE FROM "{table}" WHERE {kwhere} AND fed_home = ?',
                        (*sql_keys, home))
@@ -4765,13 +4766,17 @@ def drop_mirror_rows(home):
             'SELECT username FROM users WHERE fed_home = ?', (home,)).fetchall()]
         for table in IDENTITY_TABLES:
             conn.execute(f'DELETE FROM "{table}" WHERE fed_home = ?', (home,))
+        # in the commit that drops the accounts: once their rows are gone no sweep finds
+        # the names again, and the next account under one would get what is left
+        for name in names:
+            conn.execute('DELETE FROM user_favorites WHERE username = ?', (name,))
+            conn.execute('DELETE FROM user_list_columns WHERE username = ?', (name,))
         conn.execute('DELETE FROM federation_sync_state WHERE peer = ?', (home,))
         conn.execute('DELETE FROM federation_identity_map WHERE home = ?', (home,))
         conn.commit()
         try:
             for name in names:
                 _db().purge_user_grants(name)
-                conn.execute('DELETE FROM user_favorites WHERE username = ?', (name,))
             conn.commit()
         except Exception as e:
             logging.warning(f"[FED] could not purge the grants of {home}'s users: {e}")

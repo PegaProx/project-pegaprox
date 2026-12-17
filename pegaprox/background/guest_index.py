@@ -192,9 +192,11 @@ def parse_config(vm_type, cfg):
         if m and vm_type == 'qemu':
             ips.extend((f'net{m.group(1)}', ip) for ip in _addresses(value, ('ip', 'ip6')))
     notes = cfg.get('description')
+    # MK Dec 2026 (#1225) - the Notes column says so where the index kept only the start
+    cut = isinstance(notes, str) and len(notes) > NOTES_MAX
     notes = notes[:NOTES_MAX] if isinstance(notes, str) else ''
     disks, partial = _volumes(vm_type, cfg)
-    return {'macs': macs, 'ips': ips, 'notes': notes, 'notes_lc': notes.lower(),
+    return {'macs': macs, 'ips': ips, 'notes': notes, 'notes_lc': notes.lower(), 'notes_cut': cut,
             'disks': disks, 'disks_partial': partial}
 
 
@@ -286,6 +288,26 @@ def same_guest(entry, name):
     known = (entry or {}).get('name')
     name = str(name or '').strip().lower()
     return not known or not name or known == name
+
+
+def notes_of(entry, row, listed_at=None):
+    """(state, notes, cut) of the guest a row of the resource list shows, for the Notes
+    column of the guest lists. 'ok' with the notes as the index last read them, '' where the
+    guest has none, and cut True where they were longer than NOTES_MAX. 'pending' with None
+    where the index holds no read of the config yet (never asked, only failed reads) or one
+    it would not hand out for this row (stands_for, against `listed_at`, the moment the list
+    of the row came): read from a guest of another name, or of none where this one has a
+    name, before the guest last started, in another state or on another node. That is how a
+    VMID that went to a new guest shows, and the refresher reads such a guest again first.
+    MK Dec 2026 (#1225) - the rule the disk export hands out a list by, so the notes of the
+    guest that had the id before never reach whoever may see the new one, and 'not read
+    yet' is never shown as 'no notes'. A stopped guest made anew on the id outside PegaProx,
+    on the same node and under the same name, keeps the old notes until it is read again,
+    as it keeps the old disks."""
+    entry = entry or {}
+    if 'read' not in entry or not stands_for(entry, row, listed_at):
+        return 'pending', None, False
+    return 'ok', entry.get('notes') or '', bool(entry.get('notes_cut'))
 
 
 def listed_name(vm_type, vmid, name):

@@ -159,6 +159,7 @@ POST /excluded-vms/<int:vmid>
 GET /fallback-hosts
 PUT /fallback-hosts
 GET /fingerprint
+GET /guest-notes
 GET /guest-permissions
 GET /ha
 GET /ha/status
