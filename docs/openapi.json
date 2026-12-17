@@ -37699,6 +37699,222 @@
         ]
       }
     },
+    "/api/clusters/{cluster_id}/compliance/compensations": {
+      "get": {
+        "operationId": "reports.list_compensations_get",
+        "tags": [
+          "reports"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The compensating controls of a cluster (#728).",
+        "description": "compensations: {control id: the version that holds now}, withdrawn ones included. Each\nhas version, state (compensated or withdrawn), active (it counts now), expired (its\nreview date has passed, so the control counts as failed again), justification,\nevidence, review_by (YYYY-MM-DD, or '' for none), by and at (who stored that version,\nand when in UTC). A mark counts only where the check of a control failed: it is never\na pass. today: the day review dates are held against (UTC). can_manage: whether the\ncaller may mark, change and withdraw them. 503 when they cannot be read, never an\nempty list then. Takes what the hardening check of the cluster takes.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.maintenance"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/compliance/compensations/{control_id}/history": {
+      "get": {
+        "operationId": "reports.compensation_history_get",
+        "tags": [
+          "reports"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Every stored version of the compensation of one control on a cluster, newest first (#728): marks, changes and withdrawals, each with version, state, justification (for a withdrawal its reason), evidence, review_by, by and at. At most 200; truncated says there are more. 404 for an id no control can have.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "control_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.maintenance"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/compliance/compensations/{control_id}": {
+      "put": {
+        "operationId": "reports.mark_compensation_put",
+        "tags": [
+          "reports"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Mark a control of a cluster compensated, or change the mark that holds (#728).",
+        "description": "Body: justification (required, up to 2000 characters, line breaks allowed), evidence\n(text or a link, up to 2000), review_by (YYYY-MM-DD from today up to ten years ahead,\nor '' for none; from the day after it the mark has expired), version (the version the\nform was filled from, 0 for none: when another one was stored meanwhile the answer is\n409 with current). A change keeps the fields its body leaves out. Each change stores a\nnew version and is audited; a body that changes nothing stores nothing (changed is\nempty). The audit line names control, version and review date, not the text. 400 for\na body that is not a JSON object, 404 for a control the hardening check of this\ncluster does not have. Takes what the custom hardening profiles take:\nnode.maintenance, admin.settings and no tenant or cluster list limiting the caller.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "control_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.maintenance",
+          "admin.settings"
+        ]
+      },
+      "delete": {
+        "operationId": "reports.withdraw_compensation_delete",
+        "tags": [
+          "reports"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Withdraw the mark of a control on a cluster (#728): a new version says so, with the reason the body may give (up to 500 characters), and the history stays. The control counts as failed again where its check fails. version as for the PUT. No body is a withdrawal without version check and reason; a body that is not a JSON object is a 400. 404 when no mark holds. Audited without the reason; takes what the PUT takes.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "control_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.maintenance",
+          "admin.settings"
+        ]
+      }
+    },
     "/api/tags": {
       "get": {
         "operationId": "reports.get_tags_legacy_get",

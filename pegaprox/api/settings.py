@@ -3515,6 +3515,14 @@ def backup_config():
         except Exception as e:
             logging.warning(f"[Backup] could not read the hardening profiles: {e}")
             backup_data['hardening_profiles'] = []
+
+        # MK Dec 2026 - the compensating controls with every version (#728). Unreadable, the
+        # key stays out: an empty list would say there were none
+        try:
+            from pegaprox.core.compliance_compensations import backup_rows as _cc_backup_rows
+            backup_data['compliance_compensations'] = _cc_backup_rows()
+        except Exception as e:
+            logging.warning(f"[Backup] could not read the compensating controls: {e}")
         
         # MK Nov 2026 - the OCFS2 domains with their nodes and datastores, and the jobs. No
         # secret in any of it, so secrets or not. Unreadable, the key stays out: an empty
@@ -4120,6 +4128,43 @@ def restore_config():
             except Exception as e:
                 logging.warning(f"[Restore] hardening profiles not restored: {e}")
                 results['errors'].append('Hardening profiles: could not be restored')
+
+        # MK Dec 2026 - compensating controls (#728): the versions this instance does not hold
+        # yet, for its clusters (a dry run counts those the backup brings as well). A history
+        # here that went another way since the backup stays as it is
+        if 'compliance_compensations' in data:
+            try:
+                from pegaprox.core.compliance_compensations import restore_rows as _cc_restore_rows
+                _cc_brought = data.get('clusters')
+                if isinstance(_cc_brought, dict):
+                    _cc_brought = set(_cc_brought)
+                elif isinstance(_cc_brought, list):
+                    _cc_brought = {c.get('id') for c in _cc_brought if isinstance(c, dict)}
+                else:
+                    _cc_brought = set()
+                count, why, done = _cc_restore_rows(
+                    data['compliance_compensations'],
+                    lambda cid: bool(database.get_cluster(cid)) or (dry_run and cid in _cc_brought),
+                    dry_run=dry_run)
+                results['restored']['compliance_compensations'] = count
+                results['errors'].extend(why)
+                # the restored versions change which controls count as compensated: one audit
+                # line per cluster by the admin who restored, naming control and version. The
+                # rows keep who made them; the justification stays in the history
+                _cc_done = {}
+                for _cid, _ctl, _ver in done:
+                    _cc_done.setdefault(_cid, []).append(f'{_ctl} v{_ver}')
+                for _cid, _what in sorted(_cc_done.items()):
+                    _mgr = cluster_managers.get(_cid)
+                    _name = getattr(getattr(_mgr, 'config', None), 'name', None) or _cid
+                    log_audit(username, 'compliance.compensation_restored',
+                              f"{len(_what)} versions of compensating controls on {_name} restored from a "
+                              f"backup: {', '.join(_what[:40])}"
+                              + (f" and {len(_what) - 40} more" if len(_what) > 40 else ''),
+                              cluster=_name, cluster_id=_cid)
+            except Exception as e:
+                logging.warning(f"[Restore] compensating controls not restored: {e}")
+                results['errors'].append('Compensating controls: could not be restored')
         
         # MK Nov 2026 - OCFS2 domains of the clusters this instance has (a dry run counts those
         # the backup brings as well), each whole or not at all, and the kernels marked as

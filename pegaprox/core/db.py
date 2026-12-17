@@ -3093,6 +3093,30 @@ class PegaProxDB:
         except Exception as e:
             logging.error(f"Error creating hardening_profiles table: {e}")
 
+        # MK Dec 2026 - compensating controls of the compliance dashboard
+        # (core/compliance_compensations.py). Never updated or deleted in place: a mark, a
+        # change and a withdrawal each add the next version of a control on a cluster, the
+        # newest one holds. review_by is YYYY-MM-DD or ''. Shared with the standbys
+        # (core/ha.py SYNC_TABLES); goes with its cluster (delete_cluster) (#728)
+        try:
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS compliance_compensations (
+                    id TEXT PRIMARY KEY,
+                    cluster_id TEXT NOT NULL,
+                    control_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    justification TEXT NOT NULL DEFAULT '',
+                    evidence TEXT NOT NULL DEFAULT '',
+                    review_by TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    UNIQUE (cluster_id, control_id, version)
+                )
+            ''')
+        except Exception as e:
+            logging.error(f"Error creating compliance_compensations table: {e}")
+
         # MK Nov 2026 - OCFS2 shared datastores (core/ocfs2_state.py). One domain is one o2cb
         # cluster, named pp + 10 random characters and unique in this database; its nodes
         # carry the o2cb number PegaProx gave them, a node sits in one domain at most. The
