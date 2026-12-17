@@ -1258,6 +1258,37 @@ def test_runtime_it_fits_without_sideways_scroll(open_app, engine, size, theme):
     assert app.errors == []
 
 
+@pytest.mark.parametrize('engine', ['chromium', 'firefox'])
+def test_runtime_the_start_dialog_ends_above_the_open_task_center(open_app, engine):
+    # the open drawer of the task center lay over the dialog's lower end and its buttons (#1448)
+    app = open_app(engine=engine, viewport=(1280, 800))
+    page = _tab(app)
+    _open_start(page)
+    # the drawer opened with the dialog up: the dialog's layer moves up with it
+    page.locator('.cr-tc-hit').click()
+    _need(page, '#cr-tc-drawer', 'the drawer of the task center opens')
+    page.wait_for_timeout(200)
+    tc = page.locator('.cr-taskcenter').bounding_box()
+    dlg = page.locator('[data-cr-upd-dialog="start"]').bounding_box()
+    assert dlg['y'] + dlg['height'] <= tc['y'] + 1, (dlg, tc)
+    btn = page.locator('[data-cr-upd-confirm="start"]')
+    cb = btn.bounding_box()
+    assert cb['y'] + cb['height'] <= tc['y'] + 1, (cb, tc)
+    # what a click on the button's middle reaches is the button, not the drawer
+    on_top = page.evaluate('([x, y]) => { const e = document.elementFromPoint(x, y); '
+                           'return !!(e && e.closest(\'[data-cr-upd-confirm="start"]\')); }',
+                           [cb['x'] + cb['width'] / 2, cb['y'] + cb['height'] / 2])
+    assert on_top, 'the confirm button is under the drawer'
+    # a taller drawer pushes the layer's end up with it
+    before = page.locator('.cr-sb-layer').bounding_box()
+    page.evaluate('() => { const d = document.querySelector("#cr-tc-drawer"); d.style.height = (d.offsetHeight + 120) + "px"; }')
+    page.wait_for_timeout(200)
+    tc2 = page.locator('.cr-taskcenter').bounding_box()
+    after = page.locator('.cr-sb-layer').bounding_box()
+    assert after['y'] + after['height'] <= tc2['y'] + 1 and after['height'] < before['height'], (before, after, tc2)
+    assert app.errors == []
+
+
 @pytest.mark.parametrize('engine,size', [('chromium', (1600, 1000)), ('chromium', (1280, 800)), ('firefox', (1280, 800))],
                          ids=['chromium-1600', 'chromium-1280', 'firefox-1280'])
 def test_runtime_the_start_dialog_fits(open_app, engine, size):
