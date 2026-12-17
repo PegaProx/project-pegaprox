@@ -200,6 +200,37 @@ def _group_grant_keys(groups):
     return keys
 
 
+def _acl_row_groups(value):
+    """The group names a vm_acls row grants to: stripped, non-empty strings, from the
+    stored JSON or a list. A broken value names no group - it is read on every ACL load, and
+    one bad row must not take the table down. MK Dec 2026 (#635)"""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value or '[]')
+        except (ValueError, TypeError):
+            return []
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [g.strip() for g in value if isinstance(g, str) and g.strip()]
+
+
+def _vm_acl_of(row) -> dict:
+    """A vm_acls row as the ACL code reads it: users, permissions, inherit_role, groups."""
+    keys = row.keys()
+    return {
+        'users': json.loads(row['users'] or '[]'),
+        'permissions': json.loads(row['permissions'] or '[]'),
+        # default True for legacy rows (pre-column) to preserve behaviour
+        'inherit_role': bool(row['inherit_role']) if 'inherit_role' in keys else True,
+        # the directory groups the row grants to as well
+        'groups': _acl_row_groups(row['member_groups'] if 'member_groups' in keys else '[]'),
+    }
+
+
+class VmAclChanged(Exception):
+    """The VM ACL row is no longer the one the write was authorized against. MK Dec 2026 (#635)"""
+
+
 # auth_source values whose rows carry directory groups. The groups come from the LDAP
 # result or the IdP's claims at sign-in and from nowhere else, so a local account never
 # has any - whatever the column holds, and whatever a restored backup put there.
@@ -621,6 +652,7 @@ class PegaProxDB:
                 users TEXT DEFAULT '[]',
                 permissions TEXT DEFAULT '[]',
                 inherit_role INTEGER DEFAULT 1,
+                member_groups TEXT DEFAULT '[]',
                 UNIQUE(cluster_id, vmid)
             )
         ''')
@@ -637,6 +669,15 @@ class PegaProxDB:
                 logging.info("Added inherit_role column to vm_acls table")
         except Exception as _ae:
             logging.error(f"vm_acls inherit_role column migration failed: {_ae}")
+        # MK Dec 2026 - the directory groups a row grants its VM to, beside its users (#635).
+        # Named member_groups: GROUPS is a keyword of SQLite's window frames
+        try:
+            cursor.execute("PRAGMA table_info(vm_acls)")
+            if 'member_groups' not in [c[1] for c in cursor.fetchall()]:
+                cursor.execute("ALTER TABLE vm_acls ADD COLUMN member_groups TEXT DEFAULT '[]'")
+                logging.info("Added member_groups column to vm_acls table")
+        except Exception as _ae:
+            logging.error(f"vm_acls member_groups column migration failed: {_ae}")
 
         # Affinity rules table
         # MK: added enforce column Feb 2026 - was losing this value on every restart lol
@@ -4330,11 +4371,14 @@ class PegaProxDB:
         
         cursor = self.conn.cursor()
         
+        # MK Dec 2026 - into missing rows only, as the users import: this runs again on a start
+        # without clusters, and REPLACE put the file's old row back over the live one, taking
+        # the groups the row names (a column the file never had) away with it (#635)
         for cluster_id, vms in data.items():
             for vmid, acl in vms.items():
                 try:
                     cursor.execute('''
-                        INSERT OR REPLACE INTO vm_acls (cluster_id, vmid, users, permissions, inherit_role)
+                        INSERT OR IGNORE INTO vm_acls (cluster_id, vmid, users, permissions, inherit_role)
                         VALUES (?, ?, ?, ?, ?)
                     ''', (
                         cluster_id,
@@ -5860,7 +5904,7 @@ class PegaProxDB:
             # full scan on purpose: the member list is JSON in a column, so there is no
             # index to ask, and a LIKE prefilter would quietly miss an escaped name. This
             # runs on an admin deleting an account, not on a request path.
-            cursor.execute('SELECT id, users FROM vm_acls')
+            cursor.execute('SELECT id, users, member_groups FROM vm_acls')
             rows = cursor.fetchall()
         except Exception as e:
             logging.error(f"Failed to read VM ACLs while purging '{username}': {e}")
@@ -5875,7 +5919,8 @@ class PegaProxDB:
                 continue
             members = [m for m in members if m != username]
             try:
-                if members:
+                # MK Dec 2026 - a row that still names a group keeps granting its members (#635)
+                if members or _acl_row_groups(row['member_groups']):
                     cursor.execute('UPDATE vm_acls SET users = ? WHERE id = ?',
                                    (json.dumps(members), row['id']))
                 else:
@@ -7113,29 +7158,85 @@ class PegaProxDB:
             cluster_id = row['cluster_id']
             if cluster_id not in acls:
                 acls[cluster_id] = {}
-            acls[cluster_id][row['vmid']] = {
-                'users': json.loads(row['users'] or '[]'),
-                'permissions': json.loads(row['permissions'] or '[]'),
-                # default True for legacy rows (pre-column) to preserve behaviour
-                'inherit_role': bool(row['inherit_role']) if 'inherit_role' in row.keys() else True,
-            }
+            acls[cluster_id][row['vmid']] = _vm_acl_of(row)
         
         return acls
+
+    def get_vm_acl(self, cluster_id: str, vmid) -> Optional[dict]:
+        """The stored ACL row of one VM as get_all_vm_acls gives it, None when it has none.
+        Raises when it cannot read. MK Dec 2026 (#635)"""
+        row = self.conn.execute('SELECT * FROM vm_acls WHERE cluster_id = ? AND vmid = ?',
+                                (cluster_id, str(vmid))).fetchone()
+        return _vm_acl_of(row) if row else None
+
+    def _vm_acl_write_txn(self, cluster_id: str, vmid, expected, work):
+        """work(cursor) in one write transaction, run only while the VM's row is still
+        `expected` (None: no row); VmAclChanged, with nothing written, when it is not.
+
+        MK Dec 2026 - the ACL routes authorize a write against the row as it stands, and a
+        change landing between that read and the write went unseen: a tenant admin's save
+        wrote over a group a global admin had just put on the row, a delete took it away. The
+        read and the write are one transaction now, taken up front by BEGIN IMMEDIATE, and
+        nothing in here yields. (#635)"""
+        conn = self.conn
+        began = not conn.in_transaction
+        if began:
+            conn.execute('BEGIN IMMEDIATE')
+        try:
+            row = conn.execute('SELECT * FROM vm_acls WHERE cluster_id = ? AND vmid = ?',
+                               (cluster_id, str(vmid))).fetchone()
+            now = _vm_acl_of(row) if row else None
+            if now != (dict(expected) if expected is not None else None):
+                raise VmAclChanged(f'the ACL row of {cluster_id}/{vmid} changed')
+            out = work(conn.cursor())
+            conn.commit()
+        except Exception:
+            if began:
+                conn.rollback()
+            raise
+        return out
+
+    def save_vm_acl_if(self, cluster_id: str, vmid, expected, data: dict):
+        """save_vm_acl, while the stored row of the VM is still `expected`."""
+        self._vm_acl_write_txn(cluster_id, vmid, expected,
+                               lambda cur: self._write_vm_acl(cur, cluster_id, str(vmid), data))
+
+    def delete_vm_acl_if(self, cluster_id: str, vmid, expected) -> bool:
+        """delete_vm_acl, while the stored row of the VM is still `expected`."""
+        def _work(cur):
+            cur.execute('DELETE FROM vm_acls WHERE cluster_id = ? AND vmid = ?', (cluster_id, str(vmid)))
+            return cur.rowcount > 0
+        return self._vm_acl_write_txn(cluster_id, vmid, expected, _work)
     
     def save_vm_acl(self, cluster_id: str, vmid: str, data: dict):
-        """Save VM ACL"""
-        cursor = self.conn.cursor()
+        """Save VM ACL, with the groups the row names.
+
+        MK Dec 2026 - a row written without a 'groups' key (a backup from before them, the
+        legacy file) keeps the groups stored for that VM: INSERT OR REPLACE cleared them, so a
+        merge restore of an older backup took the VM from every group it was granted to. A new
+        row without the key names none, and a writer that means "no group" says groups=[]. (#635)"""
+        self._write_vm_acl(self.conn.cursor(), cluster_id, vmid, data)
+        self.conn.commit()
+
+    @staticmethod
+    def _write_vm_acl(cursor, cluster_id: str, vmid: str, data: dict):
         cursor.execute('''
-            INSERT OR REPLACE INTO vm_acls (cluster_id, vmid, users, permissions, inherit_role)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO vm_acls (cluster_id, vmid, users, permissions, inherit_role, member_groups)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cluster_id, vmid) DO UPDATE SET
+                users = excluded.users,
+                permissions = excluded.permissions,
+                inherit_role = excluded.inherit_role,
+                member_groups = CASE WHEN ? THEN excluded.member_groups ELSE vm_acls.member_groups END
         ''', (
             cluster_id,
             vmid,
             json.dumps(data.get('users', [])),
             json.dumps(data.get('permissions', [])),
-            (0 if str(data.get('inherit_role', True)).strip().lower() in ('false', '0', 'no', 'off', 'none', '') else 1)
+            (0 if str(data.get('inherit_role', True)).strip().lower() in ('false', '0', 'no', 'off', 'none', '') else 1),
+            json.dumps(_acl_row_groups(data.get('groups'))),
+            1 if 'groups' in data else 0,
         ))
-        self.conn.commit()
     
     def save_all_vm_acls(self, acls: dict):
         """Save all VM ACLs"""
@@ -7328,9 +7429,30 @@ class PegaProxDB:
         # what the caller passed (tests, an in-flight row) plus what is stored
         return _group_grant_keys(list(groups or []) + self.get_user_directory_groups(username))
 
+    def directory_group_keys(self, username: str, groups=None) -> set:
+        """The lowercased spellings a group grant of `username` is matched against: the
+        groups its last sign-in stored plus `groups`, each as stored and by its bare name.
+        Raises when the account row cannot be read, and when a directory account's stored
+        groups are no JSON list. MK Dec 2026 (#635)
+
+        A broken value read as "no groups" here, and a VM row naming one of them then no
+        longer confined its member: the role-wide grant came back for every other guest.
+        The pool lookups keep reading it as none, where none grants less."""
+        cursor = self.conn.cursor()
+        cursor.execute('SELECT auth_source, directory_groups FROM users WHERE username = ?',
+                       (username,))
+        row = cursor.fetchone()
+        stored = []
+        if row and (row[0] or 'local') in DIRECTORY_AUTH_SOURCES and row[1] is not None:
+            value = json.loads(row[1] or '[]') if isinstance(row[1], str) else row[1]
+            if not isinstance(value, (list, tuple)):
+                raise ValueError(f"the directory groups stored for '{username}' are no list")
+            stored = _directory_groups(row[0], value)
+        return _group_grant_keys(list(groups or []) + stored)
+
     def group_grants_lost(self, held: List[str], kept: List[str]) -> bool:
         """Whether going from groups `held` to `kept` drops a spelling that a pool grant
-        with permissions names (#625 standby check, #940).
+        with permissions names (#625 standby check, #940), or one a VM ACL row names (#635).
 
         Not every dropped group: nested AD memberships churn (distribution lists, an OU
         move that keeps the CN) without touching anything a grant reads. MK Oct 2026"""
@@ -7340,7 +7462,13 @@ class PegaProxDB:
         cursor = self.conn.cursor()
         cursor.execute("SELECT subject_id FROM pool_permissions WHERE subject_type = 'group'"
                        + _NON_EMPTY_GRANT)
-        return any((row[0] or '').lower() in lost for row in cursor.fetchall())
+        if any((row[0] or '').lower() in lost for row in cursor.fetchall()):
+            return True
+        # MK Dec 2026 - a row naming the group grants its VM, whatever its permission list
+        # says: the row decides the guest for the member, and it confines them (#635)
+        cursor.execute("SELECT member_groups FROM vm_acls WHERE member_groups IS NOT NULL "
+                       "AND TRIM(member_groups) NOT IN ('', '[]')")
+        return any(g.lower() in lost for row in cursor.fetchall() for g in _acl_row_groups(row[0]))
 
     # ========================================
     # KEY ROTATION (HIPAA/ISO Compliance)

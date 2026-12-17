@@ -23,7 +23,8 @@ from flask import request, jsonify, send_file
 from pegaprox.api.plugins import register_plugin_route
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.rbac import (load_vm_acls, user_can_access_vm, get_user_permissions,
-                                 get_user_pool_vmids, acl_grants_user, has_permission, user_vm_access)
+                                 get_user_pool_vmids, acl_grants_user, has_permission, user_vm_access,
+                                 acl_group_keys_for)
 from pegaprox.utils.auth import load_users
 
 
@@ -144,7 +145,9 @@ def _web_link(value):
 
 
 def _my_vms_route():
-    """GET my-vms: the caller's guests with their OS, and the tenant's quota and usage"""
+    """GET my-vms: the caller's guests with their OS, and the tenant's quota and usage.
+    `partial: true` with `partial_code: GROUPS_UNREAD` when the caller's directory groups could
+    not be read: the guests granted by name and by pool are listed, the ones a group gives are not."""
     return _get_my_vms(extras=True)
 
 
@@ -169,6 +172,7 @@ def _get_my_vms(extras=False):
     all_acls = load_vm_acls()
     result = []
     listed = []   # (cluster_id, mgr, row, vm_info) for the OS labels
+    groups_unread = False   # a cluster's group rows could not be weighed for this account
 
     for cluster_id, mgr in cluster_managers.items():
         if not mgr.is_connected:
@@ -176,10 +180,22 @@ def _get_my_vms(extras=False):
         viewable = None
 
         cluster_acls = all_acls.get(cluster_id, {})
-        # find VMIDs where this user has access
+        # find VMIDs where this user has access: the rows naming them, '*', or one of their
+        # directory groups.
+        # MK Dec 2026 - groups that cannot be read cost the rows naming a group and nothing
+        # else: the guests granted by name are still listed, and the answer says it is short
+        # (the gates below decide those rows as no as well). It raised, and one unread account
+        # row took the whole list down. (#635)
+        try:
+            gkeys = acl_group_keys_for(cluster_acls.values(), username, user.get('groups', []))
+        except Exception as e:
+            logging.error(f"[client_portal] directory groups of '{username}' unread, listing "
+                          f"the guests granted by name on {cluster_id}: {e}")
+            gkeys = frozenset()
+            groups_unread = True
         user_vmids = set()
         for vmid_str, acl in cluster_acls.items():
-            if acl_grants_user(acl, username):
+            if acl_grants_user(acl, username, gkeys):
                 user_vmids.add(int(vmid_str))
 
         # #555 — pool-only users: include VMs reachable via their resource-pool perms.
@@ -275,6 +291,10 @@ def _get_my_vms(extras=False):
             listed.append((cluster_id, mgr, vm, vm_info))
 
     out = {'vms': result, 'user': username}
+    if groups_unread:
+        # a list that may lack guests says so, with the code the VM access list answers
+        out['partial'] = True
+        out['partial_code'] = 'GROUPS_UNREAD'
     if not extras:
         return out
     # neither of the two may cost the customer the list
@@ -1444,7 +1464,12 @@ def _portal_snapshot_policies():
                 applies = False
                 if pol['target_type'] == 'vm':
                     wanted = {x.strip() for x in (pol['target_value'] or '').split(',') if x.strip()}
-                    applies = bool(wanted & ctx['vmids'])
+                    mine = wanted & ctx['vmids']
+                    applies = bool(mine)
+                    # MK Dec 2026 - of the guests it names, the caller's: the list went out whole, and
+                    # a group's member from another tenant read the VMIDs of the hoster's other
+                    # customers in it (#635)
+                    pol['target_value'] = ','.join(sorted(mine, key=lambda v: (len(v), v)))
                 elif pol['target_type'] == 'tag':
                     applies = (pol['target_value'] or '').strip().lower() in ctx['tags']
                 if applies:
@@ -1747,7 +1772,9 @@ def _create_ct():
     from pegaprox.utils.audit import log_audit
     granted = True
     try:
-        get_db().save_vm_acl(cluster_id, str(new_vmid), {'users': [username]})
+        # MK Dec 2026 - groups=[]: a row left on this id by a guest removed outside PegaProx
+        # keeps its groups on a write without the key, and they would get the new guest (#635)
+        get_db().save_vm_acl(cluster_id, str(new_vmid), {'users': [username], 'groups': []})
     except Exception:
         logging.exception(f'[client_portal] CT {new_vmid}: the ACL grant failed')
         granted = False
@@ -2109,7 +2136,8 @@ def _configure_new_vm(mgr, node, cluster_id, new_vmid, form, facts, username):
     from pegaprox.core.db import get_db
     err = None
     try:
-        get_db().save_vm_acl(cluster_id, str(new_vmid), {'users': [username]})
+        # the row names the customer and no group, whatever an old row on this id named (#635)
+        get_db().save_vm_acl(cluster_id, str(new_vmid), {'users': [username], 'groups': []})
     except Exception:
         logging.exception(f'[client_portal] VM {new_vmid}: the ACL grant failed')
         err = 'granting access to the VM failed'

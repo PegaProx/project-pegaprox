@@ -649,6 +649,21 @@ def test_the_vm_is_cloned_configured_and_granted(api, estate, monkeypatch):
     assert 'cust' in (rbac.get_vm_acls().get('cluster_a', {}).get('105') or {}).get('users', [])
 
 
+def test_the_grant_names_no_group_an_old_row_on_the_id_named(api, estate, seed, monkeypatch):
+    """A row left on the new id (its guest removed outside PegaProx) keeps its groups on a
+    write that leaves them out, as a restore of an older backup needs. The grant says no group,
+    or every member of the old row's groups got the customer's new VM. MK Dec 2026 (#635)"""
+    from pegaprox.core.db import get_db
+    seed.vm_acl('cluster_a', 105, ['old'], groups=['Team-Web'])
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res.get('vmid') == 105, res
+    row = get_db().get_all_vm_acls()['cluster_a']['105']
+    assert (row['users'], row['groups']) == (['cust'], [])
+
+
 def test_pve_gets_the_login_and_the_log_does_not(api, estate, monkeypatch, caplog):
     transport = _real_config_path(estate['cluster_a'])
     caplog.set_level(logging.INFO)

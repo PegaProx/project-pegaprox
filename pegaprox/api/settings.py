@@ -4619,7 +4619,9 @@ def get_audit_log_api():
 @bp.route('/api/clusters/<cluster_id>/audit', methods=['GET'])
 @require_auth(perms=['cluster.view'])
 def get_cluster_audit_log_api(cluster_id):
-    """Get audit log entries for a specific cluster, optionally filtered by vmid"""
+    """Get audit log entries for a specific cluster, optionally filtered by vmid. A caller
+    confined to some guests of the cluster (by VM rows, their groups' rows or pool grants)
+    gets the entries of the guests they may view."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     
@@ -4646,6 +4648,56 @@ def get_cluster_audit_log_api(cluster_id):
     from pegaprox.utils.rbac import get_user_clusters
     from pegaprox.api.helpers import acting_user
     sees_every_cluster = get_user_clusters(acting_user()) is None
+
+    # sec (private disclosure Sep 2026 - audit): the cluster audit trail (co-tenants' usernames,
+    # source IPs, actions) was returned to any cluster-reaching caller. Confine a pool-/ACL-scoped
+    # caller to entries that reference a VM they can access; admins and plain cluster-wide operators
+    # keep the full log (mirrors the /clusters/<id>/tasks confinement). vmids are detected from the
+    # entry's free-text details with the same patterns the ?vmid filter below uses.
+    # MK Dec 2026 - weighed inside the loop, before the limit: a page of newer entries of other
+    # guests filled the limit and was then dropped, and the caller got none of theirs (#635)
+    _in_scope = None
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import get_user_pool_vmids as _gupv, get_vm_acls as _gva
+    _au = build_authz_user(request.session.get('user', ''), request.session)
+    from pegaprox.api.helpers import caller_is_scoped
+    if caller_is_scoped(_au, cluster_id):
+        _acc = set(_gupv(_au, cluster_id) or [])
+        # MK Dec 2026 - the rows naming one of their directory groups are theirs too;
+        # groups that cannot be read add none, so the log shows less, never more (#635)
+        from pegaprox.utils.rbac import acl_names_user, acl_group_keys_for
+        _rows = _gva().get(cluster_id, {}) or {}
+        try:
+            _gk = acl_group_keys_for(_rows.values(), _au.get('username', ''), _au.get('groups', []))
+        except Exception as _ge:
+            logging.error(f"[AUDIT] directory groups of '{_au.get('username', '')}' unread: {_ge}")
+            _gk = frozenset()
+        for _v, _a in _rows.items():
+            if acl_names_user(_a, _au.get('username', ''), _gk) and str(_v).lstrip('-').isdigit():
+                _acc.add(int(_v))
+        # MK Dec 2026 - a guest whose entries they may read is one they may view: a row naming
+        # them (or now their whole group) for vm.start alone, a denied vm.view or a token
+        # without it showed who did what on that guest from where (#635)
+        from pegaprox.utils.rbac import user_vm_access
+        _may_view = user_vm_access(_au, cluster_id, 'vm.view')
+        _acc = {_v for _v in _acc if _may_view(_v)}
+
+        def _mentions_accessible(_d):
+            # an ACL line is of the guest it starts with; the accounts and groups it names
+            # after that are free text, and a group path like /org/200 read as guest 200
+            _head, _, _rest = _d[3:].partition(' ') if _d.startswith('VM ') else ('', '', '')
+            if _head.isdigit() and _rest.startswith(('ACL updated', 'ACL removed')):
+                return int(_head) in _acc
+            for _vid in _acc:
+                s = str(_vid)
+                for p in (f"VM {s} ", f"VM {s}-", f"VM {s})", f"CT {s} ", f"CT {s}-", f"CT {s})",
+                          f"QEMU {s} ", f"LXC {s} ", f"/{s} ", f"/{s})", f"qemu/{s}", f"lxc/{s}"):
+                    if p in _d:
+                        return True
+                if _d.endswith((f"VM {s}", f"CT {s}", f"QEMU {s}", f"LXC {s}")):
+                    return True
+            return False
+        _in_scope = _mentions_accessible
 
     # Filter by cluster and vmid
     filtered = []
@@ -4717,37 +4769,11 @@ def get_cluster_audit_log_api(cluster_id):
             if not vmid_found:
                 continue
         
+        if _in_scope is not None and not _in_scope(details or ''):
+            continue
         filtered.append(entry)
         if len(filtered) >= limit:
             break
-
-    # sec (private disclosure Sep 2026 — audit): the cluster audit trail (co-tenants' usernames,
-    # source IPs, actions) was returned to any cluster-reaching caller. Confine a pool-/ACL-scoped
-    # caller to entries that reference a VM they can access; admins and plain cluster-wide operators
-    # keep the full log (mirrors the /clusters/<id>/tasks confinement). vmids are detected from the
-    # entry's free-text details with the same patterns the ?vmid filter above uses.
-    from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import get_user_pool_vmids as _gupv, get_vm_acls as _gva
-    _au = build_authz_user(request.session.get('user', ''), request.session)
-    from pegaprox.api.helpers import caller_is_scoped
-    if caller_is_scoped(_au, cluster_id):
-        _acc = set(_gupv(_au, cluster_id) or [])
-        for _v, _a in (_gva().get(cluster_id, {}) or {}).items():
-            if _au.get('username') in (_a.get('users') or []) and str(_v).lstrip('-').isdigit():
-                _acc.add(int(_v))
-
-        def _mentions_accessible(_d):
-            for _vid in _acc:
-                s = str(_vid)
-                for p in (f"VM {s} ", f"VM {s}-", f"VM {s})", f"CT {s} ", f"CT {s}-", f"CT {s})",
-                          f"QEMU {s} ", f"LXC {s} ", f"/{s} ", f"/{s})", f"qemu/{s}", f"lxc/{s}"):
-                    if p in _d:
-                        return True
-                if _d.endswith((f"VM {s}", f"CT {s}", f"QEMU {s}", f"LXC {s}")):
-                    return True
-            return False
-
-        filtered = [e for e in filtered if _mentions_accessible(e.get('details', ''))]
 
     return jsonify(masked_rows(filtered))
 

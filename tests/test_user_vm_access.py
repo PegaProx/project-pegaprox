@@ -32,6 +32,10 @@ ROLES = ('admin', 'user', 'viewer', 'ops_g', 'ops_t', 'blind', 'twice', 'gone')
 TENANTS = ('default', 't_a', 't_b', 't_none')
 GROUPS = ('g_ops', 'g_dev')
 POOLS = ('p1', 'p2', 'p3')
+# MK Dec 2026 - what VM-ACL rows name as groups, and what directory sign-ins stored: a DN
+# and a Keycloak path whose bare names match, a spelling in another case, a group nobody is in (#635)
+ACL_GROUPS = ('g_ops', 'G_DEV', 'g_lab', 'CN=g_ops,OU=Groups,DC=corp', 'g_nobody')
+DIR_GROUPS = ('CN=g_dev,OU=Groups,DC=corp', '/org/g_ops', 'g_lab', 'CN=Domain Users,DC=corp')
 
 
 def _members(cluster_id, data):
@@ -80,12 +84,15 @@ def _random_estate(seed, rng, n_users=20, n_guests=20):
         if rng.random() < 0.25:
             override = {rng.choice((tenant, 't_a')):
                         {'role': rng.choice(('viewer', 'user', 'admin', 'ops_g', 'ops_t'))}}
+        # the groups a directory sign-in stored, drawn apart so the estates before them stay
+        own = random.Random(f'{rng_tag(rng)}:{name}')
+        stored = own.sample(DIR_GROUPS, own.randint(0, 2)) if own.random() < 0.5 else None
         u = seed.user(name, role=rng.choice(ROLES), tenant_id=tenant,
                       portal_only=rng.random() < 0.2,
                       permissions=rng.sample(('vm.view', 'vm.start', 'vm.delete'), rng.randint(0, 1)),
                       denied=(rng.sample(('vm.view', 'vm.start', 'pool.view'), 1)
                               if rng.random() < 0.3 else []),
-                      tenant_permissions=override)
+                      tenant_permissions=override, directory_groups=stored)
         u['groups'] = rng.sample(GROUPS, rng.randint(0, 2))
         if rng.random() < 0.3:
             # an API token: its own role, of what its owner holds
@@ -105,9 +112,11 @@ def _random_estate(seed, rng, n_users=20, n_guests=20):
         keys = [str(v) for v, _ in rng.sample(rows[:n_guests], 8)]
         keys += ['0' + str(rows[7][0]), '-7', 'x1']
         for key in keys:
+            own = random.Random(f'{rng_tag(rng)}:{cid}:{key}')
             seed.vm_acl(cid, key, users=rng.sample(names + ['*'], rng.randint(0, 3)),
                         inherit_role=rng.random() < 0.5,
-                        permissions=rng.sample(ACL_PERMS, rng.randint(0, 2)))
+                        permissions=rng.sample(ACL_PERMS, rng.randint(0, 2)),
+                        groups=own.sample(ACL_GROUPS, own.randint(1, 2)) if own.random() < 0.4 else [])
         for pool in POOLS:
             for subject in rng.sample(names, 3):
                 seed.pool(cid, pool, subject, rng.sample(POOL_PERMS, rng.randint(0, 2)))
@@ -118,6 +127,11 @@ def _random_estate(seed, rng, n_users=20, n_guests=20):
                        for v, t in rows[:n_guests + 1] if rng.random() < 0.5})
     _forget_caches()
     return accounts, guests
+
+
+def rng_tag(rng):
+    """A name for the estate an rng builds, read without drawing from it."""
+    return str(rng.getstate()[1][1])
 
 
 def _exits(*fns):
@@ -199,6 +213,14 @@ def test_user_vm_access_agrees_with_user_can_access_vm(seed, monkeypatch, rng_se
             wrong += _disagreements(accounts, guests, ('c1',), seen)
         rbac.invalidate_vm_acls_cache()
 
+        # the directory groups cannot be read: a row naming a group grants nothing
+        # unless it names the account itself, and the account counts as confined
+        def no_groups(*a, **k):
+            raise RuntimeError('users table unreadable')
+        with monkeypatch.context() as m:
+            m.setattr(rbac, 'acl_group_keys', no_groups)
+            wrong += _disagreements(accounts, guests, ('c1', 'c2'), seen)
+
     assert not wrong, f'{len(wrong)} of {seen[True] + seen[False]} answers differ, e.g. {wrong[:5]}'
     assert seen[True] > 1000 and seen[False] > 1000 and seen['everything'], seen
     missed = sorted(line for code, line in _exits(*checked) - run.lines)
@@ -218,6 +240,8 @@ def estate(seed):
     seed.vm_acl('c1', 101, users=['carol'], inherit_role=False, permissions=['vm.console'])
     seed.vm_acl('c1', 102, users=['*'])
     seed.vm_acl('c1', '0105', users=['zed'])
+    # 104: the row of the directory group g_team
+    seed.vm_acl('c1', 104, users=[], groups=['g_team'])
     seed.pool('c1', 'p1', 'pam', ['pool.admin'])
     seed.pool('c1', 'p1', 'pete', ['vm.start'])
     seed.pool('c1', 'p1', 'quinn', ['vm.start'])
@@ -234,6 +258,10 @@ def estate(seed):
     who['polly'] = seed.user('polly', role='user', tenant_id='acme', portal_only=True)
     who['blind'] = seed.user('blind', role='user', tenant_id='acme', denied=['vm.view'])
     who['pam_token'] = dict(who['pam'], effective_role='viewer', _token_owner_capped=True)
+    who['gary'] = seed.user('gary', role='user', tenant_id='acme',
+                            directory_groups=['CN=g_team,OU=Groups,DC=corp'])
+    who['gwen'] = seed.user('gwen', role='user', tenant_id='acme',
+                            directory_groups=['CN=g_other,OU=Groups,DC=corp'])
     _forget_caches()
     return who
 
@@ -268,6 +296,11 @@ BRANCHES = [
     ('quinn', 'x', 'qemu', 'vm.view', False),        # no vmid is in no scope
     ('ops', 300, None, 'vm.view', True),
     ('pete', 201, None, 'vm.view', True),            # no kind given: either kind's member
+    ('gary', 104, 'qemu', 'vm.view', True),          # the row of his directory group decides
+    ('gary', 104, 'qemu', 'vm.delete', False),       # with what the row hands out
+    ('gary', 300, 'qemu', 'vm.view', False),         # and confines him as one naming him does
+    ('gwen', 104, 'qemu', 'vm.view', True),          # not in the group: her role, as before
+    ('gwen', 300, 'qemu', 'vm.view', True),
 ]
 
 
@@ -289,8 +322,9 @@ def test_every_guest_is_said_only_where_each_one_is_yes(estate, seed):
                 assert all(rbac.user_can_access_vm(u, 'c1', vmid, 'vm.view', 'qemu')
                            for vmid in guests), name
         return out
-    # not the ACL- or pool-scoped, not portal_only, not another tenant's or a withheld vm.view
-    assert unconfined() == {'ops', 'ops2', 'erin'}
+    # not the ACL- or pool-scoped, not portal_only, not another tenant's or a withheld vm.view,
+    # not the member of a group a row names (gwen is in another group)
+    assert unconfined() == {'ops', 'ops2', 'erin', 'gwen'}
     # a '*' row whose list leaves vm.view out takes its guest from everyone
     seed.vm_acl('c1', 103, users=['*'], inherit_role=False, permissions=['vm.console'])
     rbac.invalidate_vm_acls_cache()
@@ -318,6 +352,22 @@ def test_unread_pool_grants_confine(estate, monkeypatch, name, vmid, expected):
     def unreadable(*a, **k):
         raise RuntimeError('pool_permissions unreadable')
     monkeypatch.setattr(rbac, '_pool_perms_for', unreadable)
+    u = estate[name]
+    assert rbac.user_can_access_vm(u, 'c1', vmid, 'vm.view', 'qemu') is expected
+    assert rbac.user_vm_access(u, 'c1', 'vm.view')(vmid, 'qemu') is expected
+
+
+@pytest.mark.parametrize('name,vmid,expected', [
+    ('gary', 104, False),     # the row may be his through the group, and would decide alone
+    ('gary', 300, False),     # unknown groups confine
+    ('alice', 100, True),     # a row naming her decides without them
+    ('ops', 300, False),      # an operator too, on a cluster where a row names a group
+    ('root', 104, True),
+])
+def test_unread_directory_groups_grant_nothing_and_confine(estate, monkeypatch, name, vmid, expected):
+    def unreadable(*a, **k):
+        raise RuntimeError('users table unreadable')
+    monkeypatch.setattr(rbac, 'acl_group_keys', unreadable)
     u = estate[name]
     assert rbac.user_can_access_vm(u, 'c1', vmid, 'vm.view', 'qemu') is expected
     assert rbac.user_vm_access(u, 'c1', 'vm.view')(vmid, 'qemu') is expected
@@ -392,7 +442,7 @@ def _statements(db, fn):
 
 
 def test_a_resources_frame_reads_an_account_once_whatever_the_guest_count(estate, seed):
-    for name in ('ops', 'alice', 'quinn', 'pete'):
+    for name in ('ops', 'alice', 'quinn', 'pete', 'gary'):
         frame = rt._filtered_resources_frame(_rows(30), 'c1', name, 'ts')   # caches warm
         u = rt._sse_stored_user(name)
         assert [r['vmid'] for r in json.loads(frame)['data']] == [

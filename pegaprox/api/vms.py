@@ -12434,9 +12434,17 @@ def _console_authz(user, cluster_id, vmid, vm_type=None, by_session=False):
     # cluster gate (mirrors helpers.check_cluster_access, but no request.session)
     allowed = get_user_clusters(user)
     if allowed is not None and cluster_id not in allowed:
+        # MK Dec 2026 - the one membership test (acl_grants_user), which knows the rows naming
+        # a directory group of the account as well; groups that cannot be read reach
+        # nothing through a group (#635)
+        from pegaprox.utils.rbac import acl_grants_user, acl_group_keys_for
         cluster_acls = load_vm_acls().get(cluster_id, {}) or {}
-        if not any(username in (a.get('users') or []) or '*' in (a.get('users') or [])
-                   for a in cluster_acls.values()):
+        try:
+            gkeys = acl_group_keys_for(cluster_acls.values(), username, user.get('groups', []))
+        except Exception as e:
+            logging.error(f"[CONSOLE] directory groups of '{username}' unread for {cluster_id}: {e}")
+            gkeys = frozenset()
+        if not any(acl_grants_user(a, username, gkeys) for a in cluster_acls.values()):
             return False, 'no cluster access'
     # per-VM gate
     try:
@@ -12566,6 +12574,11 @@ class _RecheckedConsole:
         self._due = time.monotonic() + CONSOLE_REAUTHZ_INTERVAL
         username = (self._auth or {}).get('user')
         try:
+            # MK Dec 2026 - the socket is one request for as long as it is open: what its last
+            # check kept of the account's groups and pool grants is read again, or a member the
+            # directory dropped kept the console of its group's VM (#635)
+            from pegaprox.utils.rbac import forget_request_authz_memos
+            forget_request_authz_memos()
             user = resolve_authz_user(self._auth)
             ok, why = self._decide(user) if user else (None, 'account not readable')
         except Exception as e:

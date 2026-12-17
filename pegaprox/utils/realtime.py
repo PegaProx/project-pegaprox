@@ -975,7 +975,7 @@ def _filtered_vmware_vms_frame(data, username, timestamp, effective_role=None):
     user = _sse_stored_user(username, effective_role)
     if not user:
         return None
-    from pegaprox.utils.rbac import user_can_access_vmware_vm
+    from pegaprox.utils.rbac import vmware_vm_access
     from pegaprox.api.helpers import vmware_server_reach
     from pegaprox.globals import vmware_managers
     data = data or {}
@@ -986,8 +986,9 @@ def _filtered_vmware_vms_frame(data, username, timestamp, effective_role=None):
     mgr = vmware_managers.get(vmware_id)
     if mgr is not None and not vmware_server_reach(user)(getattr(mgr, 'linked_clusters', None)):
         return None
-    allowed = [v for v in (data.get('vms') or [])
-               if user_can_access_vmware_vm(user, vmware_id, str(v.get('vm', '')), 'vmware.vm.view')]
+    # MK Dec 2026 - the account worked out once per frame, not once per guest (#635)
+    may_view = vmware_vm_access(user, vmware_id, 'vmware.vm.view')
+    allowed = [v for v in (data.get('vms') or []) if may_view(str(v.get('vm', '')))]
     return _serialize_sse_message('vmware_vms', {**data, 'vms': allowed}, None, timestamp)
 
 

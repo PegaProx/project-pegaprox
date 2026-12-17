@@ -2229,7 +2229,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Get VM ACLs for a cluster",
+        "summary": "Get VM ACLs for a cluster: one row per VM with the users and the directory groups (LDAP / OIDC, `groups`) it grants the VM to, and what it grants.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -2274,7 +2274,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Get ACL for a specific VM",
+        "summary": "Get ACL for a specific VM: its users, its directory groups (`groups`), what it grants",
         "parameters": [
           {
             "name": "cluster_id",
@@ -2325,7 +2325,8 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Set ACL for a specific VM",
+        "summary": "Set ACL for a specific VM.",
+        "description": "Body: users (account names, '*' for everyone), groups (directory group names from LDAP\nor OIDC: every member gets the VM with what the row grants, matched against the groups\nof their last sign-in, a bare name matching the group's DN or path as well), inherit_role\nand permissions. Without a `groups` key the row keeps the groups it has.\n\nA group, and a change to a row that names one, needs a global admin: a group carries no\ntenant. The same holds for a row that names an account of another tenant or '*'.\n\nThe row is written only while it is the one these checks read: 409 with code ACL_CHANGED,\nand nothing written, when another write changed it meanwhile. `expected`, the row as the\ncaller read it (null for none), makes it the one the caller saw as well.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -2386,7 +2387,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Remove VM-specific ACL (use default permissions)",
+        "summary": "Remove VM-specific ACL (use default permissions). The audit line names the accounts and groups the row granted the VM to. A row naming a group needs a global admin. 409 with code ACL_CHANGED, and nothing removed, when the row changed after it was checked.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -39170,7 +39171,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Get audit log entries for a specific cluster, optionally filtered by vmid",
+        "summary": "Get audit log entries for a specific cluster, optionally filtered by vmid. A caller confined to some guests of the cluster (by VM rows, their groups' rows or pool grants) gets the entries of the guests they may view.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -42311,7 +42312,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Get all VMs a user has explicit access to",
+        "summary": "Get all VMs a user has explicit access to: the VM ACL rows that name the account, a group of it (as its last sign-in stored them) or '*'. Each entry says which by `via`: 'user', 'group' (with the row's `groups` that matched) or 'wildcard'. A caller who is no global admin gets the rows of the guests they may look up themselves.",
         "parameters": [
           {
             "name": "username",

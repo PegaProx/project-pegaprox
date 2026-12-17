@@ -18,7 +18,7 @@ from pegaprox.utils.audit import log_audit
 # MK 2026-06-04 (CWE-117): mgr.name is from cluster-config (admin-controlled),
 # vmware_id from URL. Sanitise both before logging for consistency.
 from pegaprox.utils.sanitization import sanitize_log_message as _sl
-from pegaprox.utils.rbac import user_can_access_vmware_vm, acts_as_admin
+from pegaprox.utils.rbac import user_can_access_vmware_vm, vmware_vm_access, acts_as_admin
 from pegaprox.utils.ratelimit import SlidingWindow
 from pegaprox.api.helpers import (check_cluster_access, check_vmware_access, caller_is_scoped,
                                   acting_user, vmware_server_reach, upstream_failure,
@@ -551,8 +551,9 @@ def get_vmware_vms(vmware_id):
     # per-VM so an ACL-scoped caller sees only their VMs; admins/plain operators pass the helper.
     _vmw_user = build_authz_user(request.session.get('user', ''), request.session)
     _vms = result.get('data', []) or []
-    _scoped = [v for v in _vms
-               if user_can_access_vmware_vm(_vmw_user, vmware_id, str(v.get('vm', '')), 'vmware.vm.view')]
+    # MK Dec 2026 - the account worked out once for the list, not once per guest (#635)
+    _may_view = vmware_vm_access(_vmw_user, vmware_id, 'vmware.vm.view')
+    _scoped = [v for v in _vms if _may_view(str(v.get('vm', '')))]
     return jsonify(_scoped)
 
 

@@ -497,8 +497,9 @@ def _forget_siem_events():
 
 
 def _seed_user(db, username, role='user', tenant_id=DEFAULT_TENANT, enabled=True,
-               portal_only=False, permissions=None, denied=None, tenant_permissions=None):
-    db.save_user(username, {
+               portal_only=False, permissions=None, denied=None, tenant_permissions=None,
+               directory_groups=None):
+    row = {
         'password_salt': 'x',
         'password_hash': 'x',
         'role': role,
@@ -508,7 +509,11 @@ def _seed_user(db, username, role='user', tenant_id=DEFAULT_TENANT, enabled=True
         'permissions': permissions or [],
         'denied_permissions': denied or [],
         'tenant_permissions': tenant_permissions or {},
-    })
+    }
+    if directory_groups is not None:
+        # MK Dec 2026 - a directory account, with the groups its last sign-in stored (#635)
+        row.update(auth_source='ldap', groups=list(directory_groups))
+    db.save_user(username, row)
     # Return the same shape the app hands to rbac. build_authz_user() always sets
     # user['username'] (auth.py:322); get_user() alone does not, so mirror it here
     # or rbac's `username in allowed_users` ACL check would never match.
@@ -521,9 +526,10 @@ def _seed_tenant(db, tenant_id, clusters):
     db.save_tenant(tenant_id, {'name': tenant_id, 'clusters': list(clusters)})
 
 
-def _seed_vm_acl(db, cluster_id, vmid, users, inherit_role=True, permissions=None):
+def _seed_vm_acl(db, cluster_id, vmid, users, inherit_role=True, permissions=None, groups=None):
     db.save_vm_acl(cluster_id, str(vmid), {
         'users': list(users),
+        'groups': list(groups or []),
         'inherit_role': inherit_role,
         'permissions': permissions or [],
     })
