@@ -24,6 +24,8 @@ KEYS = ('vmAclGroups', 'vmAclGroupAdd', 'vmAclGroupRemove', 'vmAclGroupsHint', '
 ACLS = [{'vmid': 100, 'users': ['ann'], 'groups': ['Team-Web', 'CN=Ops,OU=Groups,DC=corp'],
          'permissions': [], 'inherit_role': True},
         {'vmid': 101, 'users': ['ann'], 'groups': [], 'permissions': ['vm.view'], 'inherit_role': False}]
+# what a save says it saw: the row the editor opened with
+SEEN_100 = {k: ACLS[0][k] for k in ('users', 'groups', 'permissions', 'inherit_role')}
 PUT_100 = ('PUT', '/api/clusters/c1/vm-acls/100')
 PUT_101 = ('PUT', '/api/clusters/c1/vm-acls/101')
 REFUSED = 'Access denied: group-based grants require a global admin'
@@ -158,7 +160,7 @@ def test_runtime_a_rows_groups_are_listed_edited_and_saved(open_app, layout):
     assert _wait_for_toast(page, 'VM permissions saved')
     assert app.server.bodies['/api/clusters/c1/vm-acls/100'][-1] == {
         'users': ['ann'], 'groups': ['Team-Web', 'db-admins', 'auditors'], 'permissions': [],
-        'inherit_role': True}
+        'inherit_role': True, 'expected': SEEN_100}
     assert page.locator('[data-vm-acl-groups]').count() == 0
     assert not app.errors, app.errors
 
@@ -230,7 +232,7 @@ def test_runtime_a_vm_picked_under_add_opens_with_the_row_it_has(open_app):
     assert _wait_for_toast(page, 'VM permissions saved')
     assert app.server.bodies['/api/clusters/c1/vm-acls/100'][-1] == {
         'users': ['ann'], 'groups': ['Team-Web', 'CN=Ops,OU=Groups,DC=corp'], 'permissions': [],
-        'inherit_role': True}
+        'inherit_role': True, 'expected': SEEN_100}
     assert not app.errors, app.errors
 
 
@@ -400,4 +402,33 @@ def test_runtime_a_save_or_delete_that_reaches_no_server_says_so_in_words(open_a
     page.get_by_role('button', name='Save', exact=True).last.click()
     assert _wait_for_toast(page, 'Could not save the VM permission')
     assert not any(t.strip() == 'Error' for t in _toasts(page))
+    assert not app.errors, app.errors
+
+
+# -- the review of the third version (MK Dec 2026) ---------------------------------------------
+
+def test_runtime_a_save_says_which_row_its_editor_opened_with(open_app):
+    """The server weighed a save against the row as it found it, and the editor sent its fields
+    alone: a group another admin took off after the editor opened came back with an unrelated
+    change. The save names the row it saw, none for a VM that had none, and the server refuses
+    one that is no longer so (test_vm_acl_group_grants_635.py)."""
+    app, page = _open(open_app, 'corporate-redesigned', acls=[ACLS[0]])
+    _edit(page, 'web-1')
+    page.locator('label', has_text='Bob').locator('input[type=checkbox]').check()
+    page.get_by_role('button', name='Save', exact=True).last.click()
+    assert _wait_for_toast(page, 'VM permissions saved')
+    body = app.server.bodies['/api/clusters/c1/vm-acls/100'][-1]
+    assert (body['users'], body['expected']) == (['ann', 'bob'], SEEN_100)
+
+    # under Add, a VM without a row: none
+    page.get_by_role('button', name='Add VM Permission').first.click()
+    page.locator('[data-vm-acl-groups]').wait_for(timeout=3000)
+    page.locator('[data-vm-acl-dialog] select').select_option('101')
+    page.locator('label', has_text='Ann').locator('input[type=checkbox]').check()
+    page.get_by_role('button', name='Save', exact=True).last.click()
+    for _ in range(50):
+        if app.server.bodies.get('/api/clusters/c1/vm-acls/101'):
+            break
+        page.wait_for_timeout(100)
+    assert app.server.bodies['/api/clusters/c1/vm-acls/101'][-1]['expected'] is None
     assert not app.errors, app.errors
