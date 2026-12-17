@@ -771,6 +771,8 @@ AUTOMATIONS = {
     # the metrics history and the guest list (an API GET), nothing else
     ('pegaprox/api/helpers.py', '_report_start'): (1, 'read'),
     ('pegaprox/api/multi_sdn.py', 'start_scanner'): (1, 'confirm'),
+    # the watch of the cross-cluster EVPN spans: vtysh reads in ha.reading() and the alerts (#1154)
+    ('pegaprox/api/multi_sdn_checks.py', 'start_watch'): (1, 'read'),
     ('pegaprox/api/realtime.py', 'update_sse_subscription'): (1, 'read'),
     ('pegaprox/api/reports.py', '<module>'): (2, 'read'),
     ('pegaprox/api/schedules.py', 'start_scheduler'): (1, 'confirm'),
@@ -1325,6 +1327,9 @@ READ_SITES = [
     ('pegaprox/core/ocfs2_bundle.py', 'collect', {'open_shells': 1, 'per_node': 1}),
     # the disk timeouts inside a guest, read through its agent by a fixed script that writes nothing
     ('pegaprox/core/ocfs2_guest_timeouts.py', '_start_exec', {'_api_post': 1}),
+    # the EVPN checks of a node: ping, a TCP connect closed at once, one datagram and vtysh
+    # show commands, from a request and from the watch of the verified spans (#1154)
+    ('pegaprox/api/multi_sdn_checks.py', '_node_read', {'_pve_node_exec': 1}),
 ]
 
 

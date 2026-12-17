@@ -258,6 +258,11 @@ LEADER_ONLY_READS = frozenset((
     # MK Dec 2026 (#1132) - only the active collects the SMART samples, and the table is
     # one of this host's: a standby's own is empty and would read as a disk without history
     '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history',
+    # MK Dec 2026 - the EVPN checks a standby forwards run on the active and are kept there,
+    # with the watch's reads: the check after the apply and the runbook that lists them. A
+    # standby's own copy is from when it acted, if at all, and would read as the last check (#1154)
+    '/api/multi-sdn/vnets/<vid>/verify',
+    '/api/multi-sdn/vnets/<vid>/runbook',
 ))
 # The task lists of an XCP-ng pool. PegaProx follows the XAPI tasks it started itself, in
 # the process that started them (core/xcpng.py _active_tasks), so a member lists none of
@@ -436,6 +441,9 @@ LOCAL_TABLES = (
     # the ESXi migrations this instance ran and their logs: a run lives in the process that
     # started it, and a standby reads them from the active (#1278)
     'v2p_migration_runs', 'v2p_migration_log',
+    # the last EVPN prerequisite, underlay and after-apply checks this host ran; the spans
+    # it watches are in pegaprox_kv (#1154)
+    'multi_sdn_check_results',
 )
 
 # server_settings keys that describe this host, not the deployment

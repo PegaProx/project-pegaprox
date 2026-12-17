@@ -1001,6 +1001,10 @@ def check_prerequisites():
                 # key by cluster id: two clusters can carry the same name
                 node_ips[f'{cid}:{node_name}'] = check['mgmt_ip']
 
+    # MK Dec 2026 - kept per cluster for the runbook of a span built on them (#1154)
+    from pegaprox.api.multi_sdn_checks import keep_prereqs
+    keep_prereqs(results, errors, request.session.get('user', ''))
+
     ok_count = sum(1 for r in results if all(i['status'] in ('ok', 'warn') for i in r['items']))
     return jsonify({
         'checks': results,

@@ -3052,6 +3052,24 @@ class PegaProxDB:
         except Exception as e:
             logging.error(f"Error creating multi_cluster_vnets table: {e}")
 
+        # MK Dec 2026 - the last EVPN checks this instance ran (api/multi_sdn_checks.py), one
+        # row per scope and kind: a cluster id for 'prereq' and 'underlay', a cross-cluster
+        # vnet id for 'verify'. result is JSON. What this host read, so not synced
+        # (core/ha.py LOCAL_TABLES); which spans are watched sits in pegaprox_kv, which is (#1154)
+        try:
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS multi_sdn_check_results (
+                    scope TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    result TEXT NOT NULL DEFAULT '{}',
+                    checked_by TEXT NOT NULL DEFAULT '',
+                    checked_at TEXT NOT NULL,
+                    PRIMARY KEY (scope, kind)
+                )
+            ''')
+        except Exception as e:
+            logging.error(f"Error creating multi_sdn_check_results table: {e}")
+
         # MK Sep 2026 - automated installations: answer files plus the runs the
         # prepared ISOs report back. The answer file is stored encrypted, it holds
         # the root password of every machine built from it.

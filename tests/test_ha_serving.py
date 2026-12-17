@@ -1142,6 +1142,9 @@ LEADER_VIEWS = {
         f'/api/clusters/{CID}/ocfs2/support-bundles/0123456789abcdef/download',
     '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history':
         f'/api/clusters/{CID}/nodes/n1/disks/smart-history?key=serial:d1&hours=48',
+    # the EVPN check after the apply and the runbook: kept where the checks ran (#1154)
+    '/api/multi-sdn/vnets/<vid>/verify': '/api/multi-sdn/vnets/sp1/verify',
+    '/api/multi-sdn/vnets/<vid>/runbook': '/api/multi-sdn/vnets/sp1/runbook',
 }
 ACKS = {
     ('POST', '/api/drift/events/<int:eid>/acknowledge'): '/api/drift/events/7/acknowledge',
