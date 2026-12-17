@@ -70,9 +70,10 @@ the check probed with other ones.
 The header counts a node as ready only once both lists are in and both have it, with no
 item failed or unknown, all of its own probes made and none of the warnings *not probed*:
 neither its own nor one for a node it could not probe for want of an address (the answer
-counts those as `left_out`). While a list is still running, and while the peers or the vNet
-MTU differ from the ones the check probed with, there is no count; a new Run checks drops
-the last lists first.
+counts those as `left_out`). A peer whose TCP or UDP probe could not run at all (the item
+says *could not be probed*) counts as not probed. While a list is still running, and while
+the peers or the vNet MTU differ from the ones the check probed with, there is no count; a
+new Run checks drops the last lists first.
 
 Scale: one SSH command per node, 8 clusters at a time and 8 nodes per cluster, more for a
 big cluster so it goes through in about five rounds (40 at the most: 200 nodes in five
@@ -84,8 +85,8 @@ side by side, up to 64 for a long list, at most 256 peers. The whole check has 9
 the script on one node 55; a node late in the queue gets the time that is left, and one with
 too little left is not started and says so. The node's firewall is read beside its SSH
 command. The answer's `coverage` says how many probes from a node to a peer were planned,
-how many came back, which nodes had no address and which came past the 256 targets. Every
-run is in the audit log as `multi_sdn.underlay_checks` (and Run checks per node as
+how many came back whole, which nodes had no address and which came past the 256 targets.
+Every run is in the audit log as `multi_sdn.underlay_checks` (and Run checks per node as
 `multi_sdn.prereq_checks`): who had the nodes send the probes, from how many nodes, toward
 how many addresses.
 
@@ -108,7 +109,9 @@ A node that could not be read, or without FRR, is unknown. The row keeps the las
 reads it again each time it opens and on Refresh. Each Verify is in the audit log as
 `multi_sdn.vnet_verified`. A check read while a cluster was still a member is not shown once
 that cluster has left the span, nor one read before a cluster joined it; Verify reads it
-again. A Verify during which a member joins or leaves keeps nothing and says so (409).
+again. A Verify during which a member joins or leaves keeps nothing and says so (409);
+one where that happens after its check was kept, and a Stop where it happens meanwhile,
+switch the peer alerts neither on nor off and say so too.
 
 ### Peer alerts
 
@@ -127,8 +130,10 @@ end out of order the later one stands. A node or a whole member cluster that can
 for a while keeps what it had up, so a session still down when it can be read again raises
 the alert then; so does a member whose node list PegaProx could not read. **Stop** also
 holds back a read already under way, and a Verify that began before the Stop does not
-switch the alerts on again when it ends. Verify and Stop of one span do not run side by
-side in the page.
+switch the alerts on again when it ends. Of two Verify that overlap, the one that began
+later decides whether the alerts are on, even when the other one ends first. A Verify
+that cannot read whether the alerts are on reads no node and answers 503. Verify and Stop
+of one span do not run side by side in the page.
 
 The alert names the nodes of its cluster and how many sessions each lost, and nothing of the
 other members; which peers went down is in Verify. It reaches a push subscriber only who may
@@ -147,9 +152,10 @@ for reading it again later:
 - the values chosen (vNet, alias, zone, controller, VNI, VRF-VXLAN, ASN, peers, subnets,
   members, who created it and when);
 - per member cluster the objects and what this span made there, with the `pvesh` lines that
-  make the same by hand (every value one shell-quoted word; an alias with a code fence or a
-  line break is left out of the line, another such value leaves its line out, and the
-  runbook says so);
+  make the same by hand, one line at a time (every value one shell-quoted word; an alias
+  with a code fence or a line break is left out of the line, another such value leaves its
+  line out, and the runbook says so), and the apply as a step of its own after them, since
+  it reloads every SDN change pending on that cluster;
 - the last checks of each member this instance stored (Run checks, each node and between the
   nodes), with when and by whom, and what was not probed. A check that also covered a
   cluster the reader does not reach is not shown, as it names that cluster's nodes;
