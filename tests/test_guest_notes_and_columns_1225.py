@@ -110,6 +110,21 @@ def test_the_notes_of_the_guest_that_had_the_id_before_go_to_no_new_one():
     guest_index.clear()
 
 
+def test_the_drift_sweep_keeps_the_node_it_read_a_guest_on():
+    # MK Dec 2026 - the drift sweep reads each config on the node the list shows the guest on, and
+    # its read says so: a guest made anew on the id on another node gets none of these notes
+    from pegaprox.api import drift
+    from test_guest_search_index import CONFIGS, VMS, _Pve
+    guest_index.clear()
+    drift._fetch_state(_Pve([dict(v) for v in VMS], CONFIGS), 'c9')
+    got = guest_index.snapshot('c9')
+    assert {k: v.get('node') for k, v in got.items()} == {('qemu', 100): 'n1', ('qemu', 101): 'n1', ('lxc', 900): 'n2'}
+    web = dict(VMS[0], uptime=3600)
+    assert guest_index.notes_of(got[('qemu', 100)], web)[0] == 'ok'
+    assert guest_index.notes_of(got[('qemu', 100)], dict(web, node='n3')) == ('pending', None, False)
+    guest_index.clear()
+
+
 def test_long_notes_are_kept_to_their_start_and_say_so():
     guest_index.clear()
     _read('c9', 101, 'web01', 'x' * 5000)
@@ -445,6 +460,28 @@ def test_the_choice_survives_a_new_connection_and_goes_with_the_account(api, see
     assert list_columns.load('alice') == {'all_guests': {'all': {'notes': True}}}
     dbmod.get_db().delete_user('alice')
     assert list_columns.load('alice') == {}
+
+
+def test_the_accounts_of_a_member_that_left_take_their_choice_along_in_one_commit(seed, db, monkeypatch):
+    # MK Dec 2026 - once the mirrored accounts are gone no sweep finds their names again: their
+    # column choice and favorites go in the same commit, not after it, so a purge that fails
+    # afterwards leaves nothing the next account under the name would get
+    import pegaprox.core.db as dbmod
+    from pegaprox.core import federation, list_columns
+    seed.user('mira', role='user')
+    db.conn.execute("UPDATE users SET fed_home = 'peer-gone' WHERE username = 'mira'")
+    db.conn.execute("INSERT INTO user_favorites (username, cluster_id, vmid, vm_type) VALUES ('mira', 'c1', 100, 'qemu')")
+    db.conn.commit()
+    list_columns.save('mira', 'all_guests', 'all', {'notes': True})
+
+    def interrupted(self, *a, **kw):
+        raise RuntimeError('interrupted')
+    monkeypatch.setattr(dbmod.PegaProxDB, 'purge_user_grants', interrupted)
+    federation.drop_mirror_rows('peer-gone')
+    count = lambda sql: db.conn.execute(sql).fetchone()[0]
+    assert count("SELECT COUNT(*) FROM users WHERE username = 'mira'") == 0
+    assert list_columns.load('mira') == {}
+    assert count("SELECT COUNT(*) FROM user_favorites WHERE username = 'mira'") == 0
 
 
 def test_a_stored_choice_that_no_longer_reads_falls_back_to_the_defaults(db):
