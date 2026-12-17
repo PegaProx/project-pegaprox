@@ -2258,7 +2258,7 @@
           }
         },
         "summary": "Set ACL for a specific VM.",
-        "description": "Body: users (account names, '*' for everyone), groups (directory group names from LDAP\nor OIDC: every member gets the VM with what the row grants, matched against the groups\nof their last sign-in, a bare name matching the group's DN or path as well), inherit_role\nand permissions. Without a `groups` key the row keeps the groups it has.\n\nA group, and a change to a row that names one, needs a global admin: a group carries no\ntenant. The same holds for a row that names an account of another tenant or '*'.\n\nThe row is written only while it is the one these checks read: 409 with code ACL_CHANGED,\nand nothing written, when another write changed it meanwhile.",
+        "description": "Body: users (account names, '*' for everyone), groups (directory group names from LDAP\nor OIDC: every member gets the VM with what the row grants, matched against the groups\nof their last sign-in, a bare name matching the group's DN or path as well), inherit_role\nand permissions. Without a `groups` key the row keeps the groups it has.\n\nA group, and a change to a row that names one, needs a global admin: a group carries no\ntenant. The same holds for a row that names an account of another tenant or '*'.\n\nThe row is written only while it is the one these checks read: 409 with code ACL_CHANGED,\nand nothing written, when another write changed it meanwhile. `expected`, the row as the\ncaller read it (null for none), makes it the one the caller saw as well.",
         "parameters": [
           {
             "name": "cluster_id",

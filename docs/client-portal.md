@@ -96,7 +96,9 @@ Through the API, the row's `groups` go with `PUT /api/clusters/<cluster>/vm-acls
 next to `users`; a write without `groups` keeps the ones the row has, an empty list removes
 them. A save or a delete goes through only while the row is the one it was checked against:
 when another admin changed it in the meantime the answer is `409` with `code: ACL_CHANGED`,
-and nothing was written. `GET /api/users/<name>/vm-access` says for each guest whether it
+and nothing was written. A save with `expected`, the row as it was read (`null` for a VM
+without one), goes through only while the row is still that one; the dialog sends the row it
+opened with, so a group another admin took off meanwhile does not come back. `GET /api/users/<name>/vm-access` says for each guest whether it
 came by the account (`via: user`), by a group (`via: group`, with the row's groups that
 matched in `groups`) or by a `*` row (`via: wildcard`); a row that names one of the groups and
 `*` reads `via: group`. An administrator limited to a tenant gets the rows of the guests they
