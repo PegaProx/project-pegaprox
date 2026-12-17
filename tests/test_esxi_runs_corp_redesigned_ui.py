@@ -575,6 +575,71 @@ def test_runtime_a_started_migration_opens_in_its_panel(runs):
     assert not app.errors, app.errors
 
 
+def test_runtime_a_bulk_run_with_a_guest_that_landed_with_warnings_is_no_plain_success(runs):
+    warned = dict(B_DONE, warnings=[WARNING])
+    clean = _run('m-b3', 'vm-2', 'win2025', 'completed', 'completed', 100, _t('12:41:00'), proxmox_vmid=125,
+                 total_downtime_seconds=40, completed_at=_t('12:58:00'))
+    done = dict(BULK, state='done', counts={'done': 2}, current=[], may_cancel=False, total=2,
+                items=[BULK['items'][0], dict(BULK['items'][1], state='done', migration_id='m-b3', phase='completed', progress=100)])
+    app = runs(runs=[HOLD, warned, clean], bulks=[done])
+    page = app.page
+    open_tab(page)
+    row = page.locator('[data-esxi-group-row="r1"]')
+    assert row.locator('[data-esxi-group-state="done"]').inner_text().strip() == 'Completed with warnings'
+    row.click()
+    group = page.locator('[data-esxi-group="r1"]')
+    group.wait_for(timeout=3000)
+    # the guest with the warning says so in its row; the other one is done
+    assert group.locator('[data-esxi-bulk-item="vm-3"] [data-esxi-bulk-warned="1"]').inner_text().strip() == 'Completed with warnings'
+    assert group.locator('[data-esxi-bulk-item="vm-2"] [data-esxi-bulk-warned]').count() == 0
+    assert group.locator('[data-esxi-bulk-item="vm-2"] .cr-badge-success').count() == 1
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_run_whose_own_read_failed_says_why_beside_the_listed_row(runs):
+    app = runs(extra={('GET', '/api/vmware/migrations/m-old'): (500, {'error': 'database is locked'})})
+    page = app.page
+    held = []
+    page.route(re.compile(r'.*/api/vmware/migrations/m-done$'), lambda route, request: held.append(route))
+    open_tab(page)
+    open_run(page, 'm-done')
+    for _ in range(50):
+        if held:
+            break
+        page.wait_for_timeout(100)
+    assert held, 'the run was not read'
+    # another run opens while that read is out, and its own read fails: the list's row stands in, with the reason
+    panel = open_run(page, 'm-old')
+    warn = panel.locator('[data-cr-nc-for="esxi-run-read"]')
+    warn.wait_for(timeout=5000)
+    assert 'database is locked' in warn.inner_text()
+    assert panel.locator('[data-esxi-run-error]').inner_text().strip() == 'no space left on local-lvm'
+    # the answer for the first run comes late: it clears nothing of the run open now
+    held[0].fulfill(status=200, body=json.dumps(DONE), headers={'Content-Type': 'application/json'})
+    page.wait_for_timeout(500)
+    assert warn.count() == 1
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_log_that_could_not_be_read_says_so_and_is_read_again(runs):
+    log = '/api/vmware/migrations/m-done/log'
+    app = runs(extra={('GET', log): (500, {'error': 'database is locked'})})
+    page = app.page
+    open_tab(page)
+    panel = open_run(page, 'm-done')
+    failed = panel.locator('[data-cr-nc-for="esxi-log-read"]')
+    failed.wait_for(timeout=5000)
+    assert failed.inner_text().strip().startswith('The log could not be read.')
+    assert panel.get_by_text('The log has no lines yet.').count() == 0
+    app.server.extra[('GET', log)] = (200, {'id': 'm-done', 'offset': 0, 'lines': ['[13:52:00] Phase: planning'], 'next': 1,
+                                           'total': 1, 'dropped': 0, 'status': 'completed', 'running': False})
+    failed.locator('[data-cr-nc-retry]').click()
+    panel.locator('[data-esxi-log-count="1"]').wait_for(timeout=5000)
+    assert failed.count() == 0
+    assert '[13:52:00]' in panel.locator('.cr-esxi-log').inner_text()
+    assert not app.errors, app.errors
+
+
 def test_runtime_it_speaks_german(runs):
     app = runs(language='de')
     page = app.page

@@ -16,6 +16,7 @@
 Source checks read web/src; the runtime tests drive the built bundle in headless Chromium against the
 fake server of tests/test_ha_ui.py and skip without Playwright. MK Dec 2026
 """
+import json
 import os
 import re
 
@@ -593,6 +594,55 @@ def test_runtime_live_mirror_says_how_many_at_once_suit_it(bulk):
     assert page.locator('[data-esxi-bulk-mirror-wide]').count() == 0
     page.locator('[data-esxi-bulk-width] [data-cr-cw-choice="3"]').click()
     page.locator('[data-esxi-bulk-mirror-wide]').wait_for(timeout=2000)
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_guest_the_check_could_not_read_gets_its_adapters_from_the_next_check(bulk):
+    unread = _item('vm-2', 'win2025', nics=0, disks=0, errors=['The guest could not be read on ESXi: read timed out'])
+    app = bulk(extra={('POST', BULK): (200, dict(CHECK, ok=False, items=[unread, LINUX_ITEM]))})
+    page = app.page
+    pick_target(page)
+    next_step(page, 'windows')
+    next_step(page, 'guests')
+    page.locator('[data-esxi-bulk-guest="vm-2"][data-esxi-bulk-guest-state="problems"]').wait_for(timeout=5000)
+    page.locator('[data-esxi-bulk-guest="vm-2"]').click()
+    detail = page.locator('[data-esxi-bulk-guest-detail="vm-2"]')
+    detail.wait_for(timeout=3000)
+    assert detail.locator('[data-esxi-bulk-nic-vlan]').count() == 0
+    # the host answers again: the check that read the guest brings its adapters and disks
+    app.server.extra[('POST', BULK)] = (200, CHECK)
+    page.locator('[data-esxi-bulk-check-again]').click()
+    page.locator('[data-esxi-bulk-guest="vm-2"][data-esxi-bulk-guest-state="ok"]').wait_for(timeout=5000)
+    detail.locator('[data-esxi-bulk-nic-vlan="1"]').wait_for(timeout=3000)
+    # a VLAN typed for an adapter that is then left behind does not go: the server checks it
+    detail.locator('[data-esxi-bulk-nic-vlan="1"]').fill('5000')
+    detail.locator('[data-esxi-bulk-nic-skip="1"]').check()
+    next_step(page, 'review')
+    checked(page)
+    vm2 = checks(app)[-1]['vms'][0]
+    assert vm2 == {'vm_id': 'vm-2', 'nic_map': [{'index': 0, 'skip': False}, {'index': 1, 'skip': True}]}, vm2
+    assert not app.errors, app.errors
+
+
+def test_runtime_after_another_node_the_bridges_are_that_node_s(bulk):
+    app = bulk()
+    page = app.page
+
+    def _inventory(route, request):
+        if (json.loads(request.post_data or '{}')).get('target_node') == 'pve2':
+            return route.fulfill(status=200, body=json.dumps(dict(W.DRY, available=W.PVE2)), headers={'Content-Type': 'application/json'})
+        return route.fallback()
+    page.route('**/api/vmware/v1/vms/vm-2/migrate', _inventory)
+    pick_target(page)
+    next_step(page, 'windows')
+    next_step(page, 'guests')
+    page.locator('[data-esxi-bulk-guest="vm-2"][data-esxi-bulk-guest-state="ok"]').wait_for(timeout=5000)
+    # back on the target: pve2 has bridges of its own, the check of pve1 does not stand in for them
+    to_step(page, 'target')
+    page.locator('[data-esxi-bulk-target-node]').select_option('pve2')
+    page.locator('[data-esxi-bulk-target-storage]').select_option('local-lvm')
+    page.locator('select[data-esxi-bulk-bridge] option', has_text='vmbr7').wait_for(state='attached', timeout=5000)
+    assert page.locator('select[data-esxi-bulk-bridge] option', has_text='dmz10 (vnet)').count() == 0
     assert not app.errors, app.errors
 
 

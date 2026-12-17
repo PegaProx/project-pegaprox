@@ -252,8 +252,11 @@ def test_the_wizard_keeps_its_passwords_to_itself():
     dry_part = body[body.index('if (dryRun) {'):]
     assert 'delete body.esxi_password;' in dry_part and 'delete body.guest_password;' in dry_part
     assert 'delete body.oc_acknowledge;' in body
-    assert 'const key = plan ? JSON.stringify(v2pMigrateBody(f, plan, nics, disks, true))' in src
-    assert 'v2pStart(x.authFetch, sid, vmId, v2pMigrateBody(f, plan, nics, disks, false))' in src
+    assert 'const key = plan ? JSON.stringify(v2pMigrateBody(fSent, plan, nics, disks, true))' in src
+    assert 'v2pStart(x.authFetch, sid, vmId, v2pMigrateBody(fSent, plan, nics, disks, false))' in src
+    # the review and the start send the same form: the one of the wizard, without the Windows choices
+    # once an OS type that is no Windows took the Windows step away
+    assert "const fSent = win ? f : { ...f, ...v2pGuestPrepPatch(f, false), virtio_iso_path: '' };" in src
 
 
 def test_modern_and_the_redesign_share_the_form():
@@ -780,6 +783,124 @@ def test_runtime_without_the_manage_right_the_source_stays(wiz):
     box = page.locator('[data-v2p-remove-source]')
     assert box.is_disabled() and not box.is_checked()
     page.get_by_text('Needs the vmware.vm.manage permission').first.wait_for(timeout=2000)
+    assert not app.errors, app.errors
+
+
+
+PVE2 = {'bridges': [{'name': 'vmbr0', 'kind': 'bridge'}, {'name': 'vmbr7', 'kind': 'bridge'}],
+        'storages': [{'storage': 'local-lvm', 'type': 'lvmthin', 'avail_bytes': 200 * GiB}]}
+
+
+def test_runtime_a_skipped_nic_a_hidden_iso_and_a_pasted_path_go_as_the_server_takes_them(wiz):
+    app = wiz()
+    page = app.page
+    pick_target(page)
+    # a VLAN typed for an adapter that is then left behind: the server checks it, so it does not go
+    page.locator('[data-v2p-nic-vlan="1"]').fill('5000')
+    page.locator('[data-v2p-nic-skip="1"]').check()
+    for want in ('transfer', 'hardware', 'windows'):
+        next_step(page, want)
+    # a path pasted with a space in front goes as the field checked it
+    page.locator('[data-v2p-virtio-iso]').fill(' /var/lib/vz/template/iso/virtio-win.iso')
+    next_step(page, 'review')
+    wait_for(page, lambda: dry(app), 'reviewed')
+    got = dry(app)[-1]
+    assert got['nic_map'] == [{'index': 0, 'skip': False}, {'index': 1, 'skip': True}], got['nic_map']
+    assert got['virtio_iso_path'] == '/var/lib/vz/template/iso/virtio-win.iso'
+    # a wrong path in a field the automatic preparation took away with it holds nothing and goes nowhere
+    to_step(page, 'windows')
+    page.locator('[data-v2p-virtio-iso]').fill('/root/not-an-iso.img')
+    page.locator('[data-v2p-win-auto]').uncheck(force=True)
+    assert page.locator('[data-v2p-virtio-iso]').count() == 0
+    n = len(dry(app))
+    next_step(page, 'review')
+    wait_for(page, lambda: len(dry(app)) > n, 'reviewed again')
+    assert dry(app)[-1]['virtio_iso_path'] == ''
+    # the path typed is there again with the preparation
+    to_step(page, 'windows')
+    page.locator('[data-v2p-win-auto]').check(force=True)
+    assert page.locator('[data-v2p-virtio-iso]').input_value() == '/root/not-an-iso.img'
+    assert not app.errors, app.errors
+
+
+def test_runtime_an_os_type_that_is_no_windows_takes_the_preparation_in_the_guest_along(wiz):
+    app = wiz()
+    page = app.page
+    pick_target(page)
+    for want in ('transfer', 'hardware', 'windows'):
+        next_step(page, want)
+    page.locator('[data-cr-cw-fold="guest-prep"] button').first.click()
+    page.locator('[data-v2p-guest-prep]').check(force=True)
+    # Linux on Hardware: the Windows step goes, and what it asked for neither goes nor holds the start
+    to_step(page, 'hardware')
+    page.locator('select[data-v2p-hw="ostype"]').select_option('l26')
+    assert steps(page) == ['1 Target', '2 Transfer', '3 Hardware', '4 Review']
+    next_step(page, 'review')
+    page.locator('[data-v2p-check="check"][data-v2p-check-state="ok"]').wait_for(timeout=5000)
+    assert 'login' not in [k for k, _ in checks(page)], checks(page)
+    assert page.locator('[data-v2p-guest-prep-needs-login]').count() == 0
+    got = dry(app)[-1]
+    assert got['ostype'] == 'l26' and got['guest_prep'] is False and 'guest_user' not in got, got
+    # Windows again: the choice is still there
+    to_step(page, 'hardware')
+    page.locator('select[data-v2p-hw="ostype"]').select_option('win11')
+    to_step(page, 'windows')
+    assert page.locator('[data-v2p-guest-prep]').is_checked()
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_late_review_of_the_node_before_leaves_the_bridges_of_the_one_picked(wiz):
+    app = wiz()
+    page = app.page
+    held = []
+
+    def _migrate(route, request):
+        body = json.loads(request.post_data or '{}')
+        if body.get('target_node') == 'pve2':
+            return route.fulfill(status=200, body=json.dumps(dict(DRY, available=PVE2)), headers={'Content-Type': 'application/json'})
+        if body.get('dry_run') and 'check_packages' not in body:
+            # the review of pve1 stays out until the test answers it
+            held.append(route)
+            return None
+        return route.fallback()
+    page.route('**/api/vmware/v1/vms/vm-2/migrate', _migrate)
+    pick_target(page)
+    for want in ('transfer', 'hardware', 'windows', 'review'):
+        next_step(page, want)
+    wait_for(page, lambda: held, 'the review asked')
+    to_step(page, 'target')
+    page.locator('[data-v2p-target-node]').select_option('pve2')
+    page.locator('[data-v2p-target-storage]').select_option('local-lvm')
+    page.locator('[data-v2p-nic-bridge="0"] option', has_text='vmbr7').wait_for(state='attached', timeout=5000)
+    held[0].fulfill(status=200, body=json.dumps(DRY), headers={'Content-Type': 'application/json'})
+    page.wait_for_timeout(500)
+    # pve1's answer came late: the bridges are still pve2's
+    assert page.locator('[data-v2p-nic-bridge="0"] option', has_text='vmbr7').count() == 1
+    assert page.locator('[data-v2p-nic-bridge="0"] option', has_text='dmz10 (vnet)').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_runtime_automatic_names_the_controller_the_dry_run_takes(wiz):
+    app = wiz()
+    page = app.page
+    pick_target(page)
+    for want in ('transfer', 'hardware', 'windows'):
+        next_step(page, want)
+    page.locator('[data-v2p-two-stage]').uncheck(force=True)
+    # without the two-stage boot and the preparation in the guest the controller and NICs of the source stay
+    to_step(page, 'hardware')
+    assert page.locator('select[data-v2p-hw="scsihw"] option[value="auto"]').inner_text().strip() == 'Automatic: PVSCSI'
+    assert 'VirtIO' not in page.locator('select[data-v2p-hw="net_driver"] option[value="auto"]').inner_text()
+    next_step(page, 'windows')
+    next_step(page, 'review')
+    page.locator('[data-v2p-check="check"][data-v2p-check-state="ok"]').wait_for(timeout=5000)
+    hw = page.locator('[data-v2p-what-row="hardware"]').inner_text()
+    assert 'PVSCSI' in hw and 'VirtIO SCSI' not in hw, hw
+    # with it, VirtIO
+    to_step(page, 'windows')
+    page.locator('[data-v2p-two-stage]').check(force=True)
+    to_step(page, 'hardware')
+    assert page.locator('select[data-v2p-hw="scsihw"] option[value="auto"]').inner_text().strip() == 'Automatic: VirtIO SCSI single'
     assert not app.errors, app.errors
 
 

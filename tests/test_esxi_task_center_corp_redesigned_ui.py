@@ -131,6 +131,18 @@ def test_the_task_center_takes_the_esxi_runs_through_its_job_rows():
     assert chr(0x2014) not in src
 
 
+def test_a_poll_of_the_live_runs_that_failed_is_said_in_the_task_center():
+    # the dashboard's poll keeps the rows moving; one that fails keeps them and the count, and the
+    # task center says the read failed until a poll works again (30 s apart, too slow for the browser here)
+    src = _read('web', 'src', 'dashboard.js')
+    fn = src[src.index('const fetchEsxiLive = async () => {'):]
+    fn = fn[:fn.index('\n            };') + 15]
+    assert 'if (!r.error) setEsxiLive(r.list);' in fn
+    assert "else crTaskFeed.jobs('esxi', null, r.status);" in fn
+    jobs = _read('web', 'src', 'cr_tasks.js')
+    assert "state: code === 403 ? 'denied' : 'error'" in jobs
+
+
 def test_its_words_are_in_english_and_german():
     blocks = P._blocks()
     want = {'crTaskEsxiMigrate': ('ESXi migration', 'ESXi-Migration'),

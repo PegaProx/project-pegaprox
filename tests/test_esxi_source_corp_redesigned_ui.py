@@ -461,6 +461,36 @@ POOL = {'id': 'x1', 'name': 'Pool1', 'display_name': 'Pool1', 'host': '10.0.0.30
         'status': 'running', 'cluster_type': 'xcpng', 'type': 'xcpng', 'enabled': True}
 
 
+def test_runtime_a_test_that_answers_after_an_edit_says_nothing_about_the_new_fields(esxi):
+    app = esxi()
+    page = app.page
+    held = []
+    page.route('**/api/vmware/test-connection', lambda route, request: held.append(route))
+    page.locator('[data-esxi-add]').first.click()
+    dialog = _connection(page)
+    dialog.locator('[data-esxi-conn="host"]').fill('10.0.0.20')
+    dialog.locator('[data-esxi-conn="password"]').fill(SECRET)
+    dialog.locator('[data-esxi-conn-test]').click()
+    for _ in range(50):
+        if held:
+            break
+        page.wait_for_timeout(100)
+    assert held, 'no test was asked for'
+    # the address changes while the test is out: its answer is about the one before
+    dialog.locator('[data-esxi-conn="host"]').fill('10.0.0.21')
+    ok = {'success': True, 'server_info': {'version': '8.0.3', 'build': '24022510'}}
+    held[0].fulfill(status=200, body=json.dumps(ok), headers={'Content-Type': 'application/json'})
+    page.wait_for_timeout(500)
+    assert dialog.locator('[data-esxi-conn-result]').count() == 0
+    # a test of what the fields hold now answers
+    page.unroute('**/api/vmware/test-connection')
+    app.server.extra[('POST', '/api/vmware/test-connection')] = (200, ok)
+    dialog.locator('[data-esxi-conn-test]').click()
+    dialog.locator('[data-esxi-conn-result="ok"]').wait_for(timeout=5000)
+    assert _sent(app, '/api/vmware/test-connection')[-1]['host'] == '10.0.0.21'
+    assert not app.errors, app.errors
+
+
 def test_runtime_hypervisor_migration_points_an_esxi_source_to_its_own_migration(esxi):
     app = esxi(clusters=[CLUSTER, POOL, FACADE], extra={('GET', '/api/xhm/migrations'): (200, []),
                                                          ('GET', '/api/clusters/v1/resources'): (200, [])})

@@ -210,6 +210,15 @@ def test_the_page_gets_what_belongs_to_the_host_shown_and_a_standby_refuses_in_i
     assert 'if (haReadOnly && asked) return { error: haRefusedRef.current?.(true) };' in head
 
 
+def test_a_snapshot_change_that_ends_after_another_guest_opened_reads_nothing_of_the_old_one():
+    # the dialogs are modal while the host works, so only a way from outside the panel opens another guest then
+    src = _read('web', 'src', 'cr_esxi.js')
+    snaps = src[src.index('function CrEsxiSnapshots('):]
+    snaps = snaps[:snaps.index('const list = read')]
+    assert 'idNow.current = id;' in snaps
+    assert 'if (idNow.current !== id) return;' in snaps and 'if (idNow.current === id) load();' in snaps
+
+
 def test_the_markup_uses_classes_the_redesign_has():
     from test_ha_ui import _classes
     css = _read('static', 'css', 'tailwind.min.css') + _read('web', 'index.html.original')
@@ -682,6 +691,78 @@ def test_runtime_a_read_only_standby_shows_everything_and_offers_no_change(esxi)
     assert panel.locator('[data-esxi-console]').count() == 0
     assert panel.locator('[data-ha-on-active]').count() == 1
     assert not [c for c in app.server.calls if c[0] != 'GET' and c[1].startswith('/api/vmware') and not c[1].endswith('/watch')]
+    assert not app.errors, app.errors
+
+
+def test_runtime_not_migrated_needs_every_run_of_the_host(esxi):
+    app = esxi()
+    page = app.page
+
+    def _older_left(route, request):
+        # more runs than the first page holds: the older ones are not read
+        route.fulfill(status=200, body=json.dumps(RUNS), headers={'Content-Type': 'application/json', 'X-History-More': '1'})
+    page.route(re.compile(r'.*/api/vmware/migrations\?limit=\d+&vmware_id=v1$'), _older_left)
+    open_host(page)
+    page.locator('[data-esxi-last="vm-3"]', has_text='None among the runs read').wait_for(timeout=5000)
+    assert sorted(b.get_attribute('data-esxi-filter') for b in page.locator('[data-esxi-filter]').all()) == ['all', 'off', 'on']
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_ticked_guest_that_a_new_read_moves_out_of_the_filter_is_unticked(esxi):
+    app = esxi(extra={('POST', '/api/vmware/v1/vms/vm-1/power/stop'): (200, {'message': 'ok'})})
+    page = app.page
+    open_host(page)
+    page.locator('[data-esxi-filter="on"]').click()
+    page.locator('[data-esxi-bulk-pick="vm-1"]').check()
+    page.locator('[data-esxi-bulk-count="1"]').wait_for(timeout=3000)
+    # powered off: the next read of the guests has it off, and Powered on no longer shows it
+    app.server.extra[('GET', '/api/vmware/v1/vms')] = (200, [dict(GUESTS[0], power_state='POWERED_OFF')] + GUESTS[1:])
+    page.locator('[data-esxi-row-menu="vm-1"]').click()
+    page.locator('[data-esxi-power="stop"]').click()
+    page.locator('[data-cr-nc-confirm-go="esxi-power"]').click()
+    page.locator('[data-esxi-guest="vm-1"]').wait_for(state='detached', timeout=8000)
+    # the bar counts and migrates only what is in sight
+    page.locator('[data-esxi-bulk-bar]').wait_for(state='detached', timeout=3000)
+    page.locator('[data-esxi-filter="all"]').click()
+    assert not page.locator('[data-esxi-bulk-pick="vm-1"]').is_checked()
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_clone_takes_the_name_it_proposes(esxi):
+    app = esxi(extra={('POST', '/api/vmware/v1/vms/vm-2/clone'): (200, {'message': 'ok'})})
+    page = app.page
+    open_host(page)
+    panel = _panel(page, 'vm-2')
+    panel.locator('[data-cr-nc-kv="esxi-hw"]').wait_for(timeout=5000)
+    panel.locator('[data-esxi-change-toggle]').click()
+    panel.locator('[data-esxi-clone]').click()
+    dlg = page.locator('[data-cr-upd-dialog="esxi-clone"]')
+    assert dlg.locator('[data-esxi-name="clone"]').input_value() == 'win2025-clone'
+    dlg.locator('[data-esxi-name-go="clone"]').click()
+    assert _wait_for_call(app, ('POST', '/api/vmware/v1/vms/vm-2/clone'))
+    assert _sent(app, '/api/vmware/v1/vms/vm-2/clone')[-1] == {'name': 'win2025-clone'}
+    dlg.wait_for(state='detached', timeout=3000)
+    # a rename still needs a name of its own
+    panel.locator('[data-esxi-rename]').click()
+    assert page.locator('[data-cr-upd-dialog="esxi-rename"] [data-esxi-name-go="rename"]').is_disabled()
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_network_change_the_host_refused_stays_picked(esxi):
+    app = esxi(extra={('PUT', '/api/vmware/v1/vms/vm-2/network'): (500, {'error': 'the port group DMZ is full'})})
+    page = app.page
+    open_host(page)
+    panel = _panel(page, 'vm-2')
+    panel.locator('[data-cr-nc-kv="esxi-hw"]').wait_for(timeout=5000)
+    panel.locator('[data-esxi-change-toggle]').click()
+    panel.locator('[data-esxi-nic="4001"]').select_option('DMZ')
+    panel.locator('[data-cr-nc-save="esxi-net"]').click()
+    assert _wait_for_call(app, ('PUT', '/api/vmware/v1/vms/vm-2/network'))
+    page.get_by_text('the port group DMZ is full').first.wait_for(timeout=3000)
+    page.wait_for_timeout(300)
+    # still picked, for another try
+    assert panel.locator('[data-esxi-nic="4001"]').input_value() == 'DMZ'
+    assert panel.locator('[data-cr-nc-save="esxi-net"]').count() == 1
     assert not app.errors, app.errors
 
 
