@@ -5879,7 +5879,14 @@
                     const j = r ? await r.json().catch(() => null) : null;
                     if (!lastVerify(vid, n)) return;
                     if (r?.ok && j) setVerify(vid, { data: j });
-                    else setVerify(vid, { error: (j && j.error) || t('mcevpnVerifyFailed') });
+                    else if (r?.status === 409 && !(j && j.code)) {
+                        // LW Dec 2026 - the members changed meanwhile (a 409 without a code, unlike
+                        // a standby's): the check shown is of the old ones, what the server keeps
+                        // for the span now replaces it (#1154)
+                        const g = await authFetch(`${API_URL}/multi-sdn/vnets/${vid}/verify`).catch(() => null);
+                        const kept = g?.ok ? await g.json().catch(() => null) : null;
+                        if (lastVerify(vid, n)) setVerify(vid, { data: kept, error: (j && j.error) || t('mcevpnVerifyFailed') });
+                    } else setVerify(vid, { error: (j && j.error) || t('mcevpnVerifyFailed') });
                 } catch (e) { if (lastVerify(vid, n)) setVerify(vid, { error: String(e?.message || e) }); }
                 finally { verifyWriting.current[vid] = false; setVerify(vid, { busy: false }); }
             };
