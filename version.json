@@ -36,6 +36,7 @@
     "docs/proxmox-permissions.md",
     "docs/qdevice.md",
     "docs/release-watchdog.md",
+    "docs/rolling-updates.md",
     "docs/site-recovery.md",
     "docs/smart-history.md",
     "docs/transfer-network.md",

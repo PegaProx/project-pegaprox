@@ -174,7 +174,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 ### Automation & Monitoring
 - ⏰ **Scheduled Tasks** - Automate VM actions (start, stop, snapshot, backup)
 - 📸 **Snapshot Schedules** - Tag-based or VMID-list snapshot policies with retention pruning (hourly / daily / weekly + “keep last N” + “keep N days”)
-- 🔄 **Rolling Node Updates** - Update cluster nodes one by one with automatic evacuation
+- 🔄 **Rolling Node Updates** - Update cluster nodes one by one with automatic evacuation ([docs](docs/rolling-updates.md))
 - 🚨 **Alerts** - Get notified on high CPU, memory, or disk usage
 - 💾 **SMART History** - The SMART values of every disk stored as a history, kept 30 days by default, while an admin has switched the collector on, a pass 15 minutes after the last one ended by default, with a read API ([docs](docs/smart-history.md))
 - 📜 **Audit Logging** - Track all user actions with IP addresses
