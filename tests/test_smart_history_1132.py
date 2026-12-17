@@ -129,7 +129,7 @@ SAS_SSD_TEXT = {
 }
 SAMPLE_KEYS = {'health', 'wearout', 'reallocated', 'pending', 'media_errors', 'temperature', 'hours'}
 EMPTY = {'clusters': 0, 'nodes': 0, 'disks': 0, 'rows': 0, 'seconds': 0.0,
-         'nodes_cut': 0, 'no_list': 0, 'cut': 0, 'silent': 0, 'twins': 0, 'given_up': 0}
+         'nodes_cut': 0, 'no_list': 0, 'no_roster': 0, 'cut': 0, 'silent': 0, 'twins': 0, 'given_up': 0}
 
 
 # --- parse_smart -------------------------------------------------------------------------
@@ -824,10 +824,16 @@ def test_the_loop_survives_a_failing_pass_says_so_and_ends_at_the_stop_flag(monk
     stop = threading.Event()
     looks = []
 
+    class _Runaway(BaseException):
+        """Ends a loop that ran on past its stop flag: _loop catches Exception only, and the
+        fake tick yields nothing, so the loop would hold its thread for good."""
+
     def tick():
         looks.append(1)
         if len(looks) == 1:
             raise RuntimeError('a pass blew up')
+        if len(looks) >= 3:
+            raise _Runaway()
         stop.set()
 
     monkeypatch.setattr(mod, 'tick', tick)
@@ -979,7 +985,8 @@ def test_the_collector_reads_the_answers_only_up_to_a_cap_and_quietly(estate):
     # the collector's, one by one
     assert lab.caps == [('disks', mod.LIST_MAX, True, True), ('smart', mod.SMART_MAX, True)]
     assert lab.rosters == [(mod.ROSTER_MAX, True)]
-    assert mod.ROSTER_MAX <= 4 << 20 and mod.LIST_MAX <= 4 << 20 and mod.SMART_MAX <= 1 << 20 and mod.NODES_MAX <= 128
+    # the ones docs/smart-history.md names: 1 MiB for the two lists, 256 KiB for one disk, 64 nodes
+    assert (mod.ROSTER_MAX, mod.LIST_MAX, mod.SMART_MAX, mod.NODES_MAX) == (1 << 20, 1 << 20, 1 << 18, 64)
 
 
 def test_the_wear_comes_from_the_smart_answer_since_the_list_runs_no_smartctl(estate, db):
@@ -1581,11 +1588,13 @@ def test_the_manager_reads_an_answer_up_to_a_cap_and_no_further(caplog):
 
 def test_the_manager_hands_out_the_nodes_up_to_a_cap_and_nothing_else(caplog):
     """get_node_roster through a session of its own, for the branches a real manager takes
-    nowhere else in these tests: no request for a cluster that is not connected; the request
-    goes out with the timeout of the manager and nothing else, and never through the
-    bookkeeping of _api_get; an answer nobody reads is closed; an answer past the cap, no
-    JSON, anything but a list, a broken connection and a paused cluster are {}; entries
-    without a name are left out. With quiet a failed call is no error line."""
+    nowhere else in these tests: no request for a cluster that is not connected or paused;
+    the request goes out with the timeout of the manager and nothing else, and never through
+    the bookkeeping of _api_get; an answer nobody reads is closed; an answer past the cap, no
+    JSON, anything but a list and a broken connection are None, and {} is a list that was
+    read and is empty: the two must not look the same, or a cluster whose list failed is a
+    cluster without nodes to the collector; entries without a name are left out. With quiet
+    a failed call is no error line."""
     from pegaprox.core.manager import PegaProxManager
     roster = getattr(PegaProxManager, 'get_node_roster', None)
     assert roster, 'the manager has no get_node_roster()'
@@ -1610,7 +1619,7 @@ def test_the_manager_hands_out_the_nodes_up_to_a_cap_and_nothing_else(caplog):
 
     # a cluster that is not connected is asked for nothing
     stub.is_connected = False
-    assert PegaProxManager.get_node_roster(stub, max_bytes=1000) == {} and sent == []
+    assert PegaProxManager.get_node_roster(stub, max_bytes=1000) is None and sent == []
     stub.is_connected = True
     online = {'node': 'pve1', 'status': 'online'}
     good = _Response([b'{"data": [{"node": "pve1", "status": "online"}, {"node": "pve2", "status": "offline"}]}'])
@@ -1624,17 +1633,17 @@ def test_the_manager_hands_out_the_nodes_up_to_a_cap_and_nothing_else(caplog):
     # the body is one a good answer has: the status alone says it is no roster
     refused = Refused([b'{"data": [{"node": "pve1", "status": "online"}]}'])
     queue[:] = [refused]
-    assert PegaProxManager.get_node_roster(stub, max_bytes=1000, quiet=True) == {}
+    assert PegaProxManager.get_node_roster(stub, max_bytes=1000, quiet=True) is None
     # a good answer one byte past the cap is none: the cap is the one of the caller
     big = json.dumps({'data': [{'node': 'pve9', 'status': 'online', 'pad': 'x' * 40}]}).encode()
     queue[:] = [_Response([big])]
-    assert PegaProxManager.get_node_roster(stub, max_bytes=len(big) - 1, quiet=True) == {}, 'an answer past the cap was read'
+    assert PegaProxManager.get_node_roster(stub, max_bytes=len(big) - 1, quiet=True) is None, 'an answer past the cap was read'
     queue[:] = [_Response([big])]
     assert PegaProxManager.get_node_roster(stub, max_bytes=len(big), quiet=True)['pve9']['status'] == 'online'
     # no JSON object, no data, anything but a list
     for chunks in ([b'<html>'], [b'[]'], [b'"x"'], [b''], [b'{"data": 5}'], [b'{"nodes": []}']):
         queue[:] = [_Response(chunks)]
-        assert PegaProxManager.get_node_roster(stub, max_bytes=1000, quiet=True) == {}, chunks
+        assert PegaProxManager.get_node_roster(stub, max_bytes=1000, quiet=True) is None, chunks
     # an entry without a name of its own is left out, and one with keeps its entry
     picky = _Response([b'{"data": [{"status": "online"}, {"node": ""}, {"node": 5}, "x", '
                        b'{"node": "pve9", "status": "online"}]}'])
@@ -1643,18 +1652,20 @@ def test_the_manager_hands_out_the_nodes_up_to_a_cap_and_nothing_else(caplog):
         'pve9': {'node': 'pve9', 'status': 'online'}}
     assert all(r.closed for r in held), 'an answer stays open that nobody reads on'
     assert sent == [asked] * 11, sent
-    # a broken connection, and a cluster that is paused: nothing goes out for it
+    # a list that was read and is empty is a cluster without nodes, and not a list not read
+    queue[:] = [_Response([b'{"data": []}'])]
+    assert PegaProxManager.get_node_roster(stub, max_bytes=1000, quiet=True) == {}
+    # a broken connection, and a cluster that is paused: nothing goes out for it, not even
+    # for a session, whoever asks
     queue[:] = [ConnectionError('cluster gone')]
-    assert PegaProxManager.get_node_roster(stub, max_bytes=1000, quiet=True) == {}
+    assert PegaProxManager.get_node_roster(stub, max_bytes=1000, quiet=True) is None
     stub.config.paused = True
-    stub._create_session = types.MethodType(PegaProxManager._create_session, stub)
-    assert PegaProxManager.get_node_roster(stub, max_bytes=1000, quiet=True) == {}
-    assert len(sent) == 12, 'the request of a paused cluster went out'
+    assert PegaProxManager.get_node_roster(stub, max_bytes=1000, quiet=True) is None
+    assert len(sent) == 13, 'the request of a paused cluster went out'
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR], [r.getMessage() for r in caplog.records]
     stub.config.paused = False
-    stub._create_session = lambda: types.SimpleNamespace(get=get)
     queue[:] = [ConnectionError('cluster gone')]
-    assert PegaProxManager.get_node_roster(stub, max_bytes=1000) == {}
+    assert PegaProxManager.get_node_roster(stub, max_bytes=1000) is None
     assert [r.levelno for r in caplog.records][-1] == logging.ERROR, 'without quiet a failed call is an error line'
 
 
@@ -1664,14 +1675,16 @@ def test_the_sizes_of_the_collector_are_the_ones_of_its_design():
     mod = _mod()
     names = ('FANOUT', 'DISK_MAX', 'NODE_BUDGET', 'NODES_MAX', 'NODE_MAX', 'RAW_HOURS', 'THIN_SLICE',
              'RETENTION_SLICE', 'RETENTION_DAYS', 'INTERVAL_DEFAULT', 'INTERVAL_MIN', 'INTERVAL_MAX', 'TICK',
-             'REQUEST_MAX', 'LIST_WAIT', 'HEALTH_MAX', 'KEY_MAX', 'PATH_MAX', 'TEXT_MAX', 'LIST_MAX', 'SMART_MAX')
+             'REQUEST_MAX', 'LIST_WAIT', 'HEALTH_MAX', 'KEY_MAX', 'PATH_MAX', 'TEXT_MAX', 'ROSTER_MAX', 'LIST_MAX',
+             'SMART_MAX')
     sized = {name: getattr(mod, name, None) for name in names}
     assert all(value is not None for value in sized.values()), sorted(k for k, v in sized.items() if v is None)
     assert (sized['FANOUT'], sized['DISK_MAX'], sized['NODE_BUDGET'], sized['NODES_MAX'], sized['NODE_MAX']) == (8, 48, 45, 64, 63)
     assert (sized['RAW_HOURS'], sized['THIN_SLICE'], sized['RETENTION_SLICE'], sized['RETENTION_DAYS']) == (24, 900, 3600, 30)
     assert (sized['INTERVAL_DEFAULT'], sized['INTERVAL_MIN'], sized['INTERVAL_MAX'], sized['TICK']) == (15, 5, 120, 30)
     assert (sized['REQUEST_MAX'], sized['LIST_WAIT'], sized['HEALTH_MAX'], sized['KEY_MAX'], sized['PATH_MAX']) == (15, 15, 40, 255, 255)
-    assert 16 <= sized['TEXT_MAX'] <= 64 and sized['LIST_MAX'] <= 4 << 20 and sized['SMART_MAX'] <= 1 << 20
+    assert (16 <= sized['TEXT_MAX'] <= 64
+            and (sized['ROSTER_MAX'], sized['LIST_MAX'], sized['SMART_MAX']) == (1 << 20, 1 << 20, 1 << 18))
 
 
 def test_no_more_than_fanout_nodes_are_read_at_once(estate, db):
@@ -1743,11 +1756,26 @@ class _Net:
 
 def _real(answers):
     """A real manager of a connected cluster, with _Net for its session: what the collector
-    asks of it runs through its real methods."""
+    asks of it runs through its real methods. The constructor opens a file for the log of the
+    cluster and changes the logger of the cluster's name for the whole process; here the file
+    log is off for the moment of the constructor and the logger is as it was after it."""
+    from pegaprox import constants
     from pegaprox.core.manager import PegaProxManager
     from pegaprox.models.tasks import PegaProxConfig
-    m = PegaProxManager('lab', PegaProxConfig({'name': 'lab', 'host': 'pve1.example.org',
-                                               'user': 'root@pam', 'pass': 'pw'}))
+    logger, was_off = logging.getLogger('PegaProx_lab'), constants.FILE_LOG_DISABLED
+    was = (logger.level, logger.propagate, list(logger.handlers))
+    constants.FILE_LOG_DISABLED = True
+    try:
+        m = PegaProxManager('lab', PegaProxConfig({'name': 'lab', 'host': 'pve1.example.org',
+                                                   'user': 'root@pam', 'pass': 'pw'}))
+    finally:
+        constants.FILE_LOG_DISABLED = was_off
+        for handler in list(logger.handlers):
+            if handler not in was[2]:
+                logger.removeHandler(handler)
+                handler.close()
+        logger.setLevel(was[0])
+        logger.propagate = was[1]
     net = _Net(answers)
     m.is_connected, m._ticket, m._csrf_token = True, 'PVE:root@pam:T', 'csrf'
     m._session_cache = net
@@ -1779,9 +1807,17 @@ def test_the_collector_asks_a_cluster_for_three_reads_and_nothing_else(estate, m
     def booked(url, **kw):
         raise AssertionError(f'the collector went through the bookkeeping of the manager: {url}')
     monkeypatch.setattr(m, '_api_get', booked)
+    # the seconds a read may take go to the manager, which looks at the clock between two
+    # pieces of an answer: the node list, the disk list, and every SMART answer
+    from pegaprox.core.manager import PegaProxManager
+    times, within = [], PegaProxManager._json_within
+    monkeypatch.setattr(PegaProxManager, '_json_within',
+                        lambda mgr, response, max_bytes, max_seconds=None: (times.append(max_seconds)
+                                                                            or within(mgr, response, max_bytes, max_seconds)))
     estate.use(lab=m)
     summary = _pass(estate, settings=ON)
     assert (summary['clusters'], summary['nodes'], summary['disks'], summary['rows']) == (1, 1, 2, 2), summary
+    assert times == [estate.mod.REQUEST_MAX, estate.mod.LIST_WAIT] + [estate.mod.REQUEST_MAX] * 2, times
     assert [path for path, _kw in net.sent] == ['/nodes', '/nodes/pve1/disks/list'] + ['/nodes/pve1/disks/smart'] * 2
     streamed = {'timeout': m.api_timeout, 'stream': True}
     assert [kw for _path, kw in net.sent] == [
@@ -1792,7 +1828,8 @@ def test_the_collector_asks_a_cluster_for_three_reads_and_nothing_else(estate, m
     net.answers['/nodes'] = lambda: _said({'data': None}, 401)
     estate.clock.advance(15 * 60)
     summary = _pass(estate, settings=ON)
-    assert (summary['nodes'], summary['disks'], summary['rows']) == (0, 0, 0), summary
+    assert (summary['nodes'], summary['disks'], summary['rows'], summary.get('no_roster', 'not counted')) == \
+        (0, 0, 0, 1), summary
     assert _state(m) == before, 'a refused node list changed what the manager knows of its cluster'
     # a cluster that is not connected is asked for nothing
     m.is_connected = False
@@ -1810,32 +1847,39 @@ def test_a_cluster_that_hangs_on_its_node_list_costs_the_hub_nothing(estate, mon
     mod = estate.mod
     for name in ('LIST_WAIT', 'NODE_BUDGET', 'REQUEST_MAX'):
         monkeypatch.setattr(mod, name, 0.3, raising=False)
-    gate = gevent.event.Event()
-    dark, dark_net = _real({'/nodes': lambda: gate.wait(5)})
+    gate, order = gevent.event.Event(), []
+
+    def hangs():
+        order.append('asked')
+        gate.wait(5)                 # longer than REQUEST_MAX: the ask is cut before it ends
+        return _said({'data': []})
+    dark, dark_net = _real({'/nodes': hangs})
     lab = Pve('Lab', {'pve1': 'online'}, clock=estate.clock)
     lab.disks['pve1'] = [_disk('/dev/sda')]
     lab.smart[('pve1', '/dev/sda')] = ATA
     estate.use(dark=dark, lab=lab)
     monkeypatch.setattr(mod, '_mono', time.monotonic)
-    ticks, stop = [0], gevent.event.Event()
+    stop = gevent.event.Event()
 
     def other_request():
         while not stop.is_set():
             gevent.sleep(0.02)              # what a request waiting for its turn does
-            ticks[0] += 1
+            order.append('request')
     waiter = gevent.spawn(other_request)
-    began = time.monotonic()
     try:
         summary = _pass(estate, settings=ON)
     finally:
+        order.append('the pass ended')
         stop.set()
         gate.set()
         waiter.join(1)
     assert (summary['nodes'], summary['rows'], summary['skipped']) == (1, 1, None), summary
-    # the other requests ran all the while: a turn of theirs every 25 ms at least
-    seconds = time.monotonic() - began
-    assert ticks[0] >= 40 * seconds, (f'the hub stood still while a cluster did not answer: {ticks[0]} turns in '
-                                      f'{seconds:.2f} s')
+    assert summary.get('no_roster', 'not counted') == 1, 'the cluster that did not answer in time is not counted'
+    # another request had its turn while the ask waited, before the pass went on without
+    # it: the hub did not stand still for the cluster that did not answer
+    assert 'asked' in order and 'the pass ended' in order, order
+    between = order[order.index('asked'):order.index('the pass ended')]
+    assert 'request' in between, 'the hub stood still while a cluster did not answer'
     assert dark_net.sent == [('/nodes', {'timeout': dark.api_timeout, 'stream': True})], dark_net.sent
 
 
@@ -2055,7 +2099,8 @@ def test_samples_of_a_cluster_that_left_after_the_last_look_land_nowhere(estate,
     caplog.set_level(logging.WARNING, logger='pegaprox.background.smart_history')
     summary = _pass(estate, settings=ON)
     assert (summary['disks'], summary['rows']) == (1, 0), summary
-    assert '1 sample(s) of lab/' in caplog.text and 'its cluster is gone' in caplog.text, caplog.text
+    assert '1 sample(s) of lab/' in caplog.text and 'its cluster is gone' in caplog.text, \
+        f'the pass does not say that its samples landed nowhere: {caplog.text!r}'
     assert _history(db)('lab', 'pve1', 'serial:ssda', 0) == []
 
 
@@ -2181,3 +2226,447 @@ def test_the_percent_of_life_left_is_kept_only_from_0_to_100():
         assert parse(_worn(('Wear_Leveling_Count', value)), 'ssd')['wearout'] is None, value
     for said, left in ((-5, 0), (-0.5, 0), (0, 0), (100, 100), (101, None), ('x', None), (True, None)):
         assert parse(dict(NVME_TEXT, wearout=said, text='Power On Hours: 5\n'))['wearout'] == left, said
+
+
+# --- what the review of the pull request found ---------------------------------------------
+
+def test_a_node_that_stays_online_keeps_its_turn_however_the_list_of_the_cluster_changes(estate):
+    """The turn of a cluster is kept as the node its last pass read last, by name. Kept as a
+    place in the list, it moved with every node that came or went: one node before another
+    went offline and one after it came online, the other was one place earlier, and the pass
+    began one place behind it. Two lists that took turns left it out of every pass."""
+    mod = _mod()
+    nodes = {f'n{i:03}': 'online' for i in range(2 * mod.NODES_MAX)}
+    lab = Pve('Lab', dict(nodes))
+    for node in lab.nodes:
+        lab.disks[node] = []
+    estate.use(lab=lab)
+
+    def listed():
+        return [r[1] for r in lab.reads if r[0] == 'disks']
+
+    def one_pass():
+        before = len(listed())
+        estate.clock.advance(15 * 60)
+        summary = _pass(estate, settings=ON)
+        return listed()[before:], summary
+    first, summary = one_pass()
+    assert first == sorted(nodes)[:mod.NODES_MAX] and summary['nodes_cut'] == mod.NODES_MAX
+    # n000 goes offline and o000 comes online: n064, the first node beyond the limit, is one
+    # place earlier in the list now
+    changed = dict(nodes, o000='online')
+    del changed['n000']
+    lab.nodes = {node: {'status': status} for node, status in changed.items()}
+    assert sorted(changed).index('n064') == mod.NODES_MAX - 1
+    second, summary = one_pass()
+    assert second[0] == 'n064', 'a node that moved one place forward was left out of its pass'
+    assert second == (sorted(changed)[mod.NODES_MAX - 1:] + sorted(changed)[:mod.NODES_MAX - 1])[:mod.NODES_MAX]
+    # and the list as it was: the pass goes on after the node read last, round to the first
+    lab.nodes = {node: {'status': status} for node, status in nodes.items()}
+    third, summary = one_pass()
+    assert third == sorted(nodes)[:mod.NODES_MAX], third
+
+
+def test_a_cluster_that_is_away_for_a_pass_keeps_its_turn(estate):
+    """A cluster that is disconnected or paused while a pass runs keeps its turn and goes on
+    where it stopped when it is back. Its turn went with every pass it missed, and a cluster
+    that drops out now and then began again with its first nodes and never got past them. A
+    cluster that is removed loses its turn."""
+    mod = _mod()
+    nodes = {f'pve{i:03}': 'online' for i in range(mod.NODES_MAX + 10)}
+    lab = Pve('Lab', dict(nodes))
+    for node in lab.nodes:
+        lab.disks[node] = []
+    estate.use(lab=lab)
+
+    def listed():
+        return [r[1] for r in lab.reads if r[0] == 'disks']
+    _pass(estate, settings=ON)
+    assert listed() == sorted(nodes)[:mod.NODES_MAX]
+    for away in (lambda: setattr(lab, 'is_connected', False), lambda: setattr(lab.config, 'paused', True)):
+        last = listed()[-1]                       # the node the pass before read last
+        away()
+        assert _pass(estate, settings=ON)['nodes'] == 0
+        lab.is_connected, lab.config.paused = True, False
+        before = len(listed())
+        _pass(estate, settings=ON)
+        assert listed()[before] == sorted(nodes)[sorted(nodes).index(last) + 1], (
+            'the cluster began again at its first nodes')
+    estate.use()                                   # the cluster is gone: its turn goes with it
+    _pass(estate, settings=ON)
+    assert mod._node_turn == {}, mod._node_turn
+    estate.use(lab=lab)
+    before = len(listed())
+    _pass(estate, settings=ON)
+    assert listed()[before:] == sorted(nodes)[:mod.NODES_MAX]
+
+
+def test_a_cluster_whose_node_list_is_not_read_is_counted_and_said_with_why(estate, monkeypatch, caplog):
+    """A cluster whose node list could not be read is no cluster without online nodes: the
+    summary counts it, the line of the pass says it, and a warning says which cluster and
+    why. A list that was read and is empty is a cluster without online nodes and is said
+    nowhere. A cluster whose ask was not sent, because the pass may read no more, is counted
+    and not complained of."""
+    import gevent
+    mod = estate.mod
+    lab = Pve('Lab', {'pve1': 'online'}, clock=estate.clock)
+    lab.disks['pve1'] = [_disk('/dev/sda')]
+    lab.smart[('pve1', '/dev/sda')] = ATA
+    dark, net = _real({'/nodes': lambda: _said({'errors': 'invalid ticket'}, 401)})
+    estate.use(lab=lab, dark=dark)
+    caplog.set_level(logging.INFO, logger='pegaprox.background.smart_history')
+    summary = _pass(estate, settings=ON)
+    assert (summary['clusters'], summary['nodes'], summary.get('no_roster', 'not counted')) == (1, 1, 1), summary
+    assert '1 cluster(s) whose node list was not read' in caplog.text
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warned == ['[smart-history] the nodes of dark (the cluster answered no list of nodes) were not read: '
+                      'no disk of these clusters is read in this pass'], caplog.text
+    # a list that was read and is empty: a cluster without online nodes
+    caplog.clear()
+    net.answers['/nodes'] = lambda: _said({'data': []})
+    summary = _pass(estate, settings=ON)
+    assert summary.get('no_roster', 'not counted') == 0 and summary['clusters'] == 1, summary
+    assert 'node list was not read' not in caplog.text, caplog.text
+    # one that is cut at its time
+    caplog.clear()
+    monkeypatch.setattr(mod, 'REQUEST_MAX', 0.3, raising=False)
+    net.answers['/nodes'] = lambda: (gevent.sleep(5), _said({'data': []}))[1]
+    summary = _pass(estate, settings=ON)
+    assert summary.get('no_roster', 'not counted') == 1, summary
+    assert '(it took longer than 0.3 s)' in caplog.text, caplog.text
+
+
+def test_the_reason_a_cluster_gives_is_one_line_and_cut(estate, monkeypatch, caplog):
+    """What a cluster says in an error ends in the warning of the pass: one line, and cut
+    after 120 signs, so that a cluster that answers with pages, or with line breaks, writes
+    no page and no line that looks like another record into the log. An error that says
+    nothing is named by its kind."""
+    dark, _net = _real({'/nodes': lambda: _said({'data': []})})
+
+    def page(*args, **kw):
+        raise OSError('x' * 500 + '\n[smart-history] a line that looks like another record\n' + ':tail:' * 60)
+    monkeypatch.setattr(dark, 'get_node_roster', page)
+    estate.use(dark=dark)
+    caplog.set_level(logging.WARNING, logger='pegaprox.background.smart_history')
+    summary = _pass(estate, settings=ON)
+    assert summary.get('no_roster', 'not counted') == 1, summary
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warned) == 1 and '\n' not in warned[0], caplog.text
+    assert f"(not read: {'x' * 120}) were not read" in warned[0], warned[0]
+    assert ':tail:' not in warned[0] and 'another record' not in warned[0], warned[0]
+
+    # short, and with line breaks and runs of spaces: one line of the log all the same
+    def broken(*args, **kw):
+        raise OSError('the cluster answered\n\n  with \tpages   of \n nothing')
+    monkeypatch.setattr(dark, 'get_node_roster', broken)
+    caplog.clear()
+    _pass(estate, settings=ON)
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warned) == 1, warned
+    assert 'dark (not read: the cluster answered with pages of nothing)' in warned[0], warned[0]
+
+    def mute(*args, **kw):
+        raise OSError()
+    monkeypatch.setattr(dark, 'get_node_roster', mute)
+    caplog.clear()
+    _pass(estate, settings=ON)
+    assert 'dark (not read: OSError)' in caplog.text, caplog.text
+
+
+def test_an_error_whose_text_cannot_be_had_is_named_by_its_kind(estate, monkeypatch, caplog):
+    """An error whose text raises when it is asked for is named by its kind, as one that says
+    nothing is. Asked for its text, it ended the ask, and the cluster was said as one that
+    did not answer in time."""
+    dark, _net = _real({'/nodes': lambda: _said({'data': []})})
+
+    class BadText(Exception):
+        def __str__(self):
+            raise RuntimeError('the text of this error cannot be had')
+
+    def broken(*args, **kw):
+        raise BadText()
+    monkeypatch.setattr(dark, 'get_node_roster', broken)
+    estate.use(dark=dark)
+    caplog.set_level(logging.WARNING, logger='pegaprox.background.smart_history')
+    summary = _pass(estate, settings=ON)
+    assert summary.get('no_roster', 'not counted') == 1, summary
+    assert 'dark (not read: BadText)' in caplog.text, caplog.text
+
+
+def test_the_kind_an_error_is_named_by_is_cut_as_a_text_is():
+    """The kind stands in for a text, and is cut as a text is: a line of the log stays one
+    line of at most 120 signs, whatever the kind of an error a manager raises is called."""
+    one_line = _fn('_one_line')
+    long_named = type('N' * 200, (Exception,), {})
+    assert one_line(long_named()) == 'N' * 120, 'the kind an error is named by is not cut'
+
+
+def test_a_kind_whose_name_cannot_be_had_is_no_reason_to_raise():
+    """_one_line runs where an error is already being handled: a kind whose name raises when
+    it is asked for must not raise out of it, as the text of an error must not."""
+    one_line = _fn('_one_line')
+
+    class Unnamed(type):
+        @property
+        def __name__(cls):
+            raise RuntimeError('the name of this kind cannot be had')
+    unnamed = Unnamed('?', (Exception,), {})
+    try:
+        got = one_line(unnamed())
+    except RuntimeError as e:
+        got = f'raised: {e}'
+    assert got == 'an error', got
+
+
+def test_no_sign_a_terminal_takes_for_a_command_reaches_the_log(estate, monkeypatch, caplog):
+    """What a cluster answers may hold signs a terminal takes for a command, an escape of
+    ANSI or one that turns the writing around: none of them reaches the warning."""
+    dark, _net = _real({'/nodes': lambda: _said({'data': []})})
+
+    def escapes(*args, **kw):
+        raise OSError('\x1b[31mred\x1b[0m \u202eplain\x1b]0;a title\x07')
+    monkeypatch.setattr(dark, 'get_node_roster', escapes)
+    estate.use(dark=dark)
+    caplog.set_level(logging.WARNING, logger='pegaprox.background.smart_history')
+    _pass(estate, settings=ON)
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warned) == 1, caplog.text
+    assert '(not read: [31mred[0m plain]0;a title)' in warned[0], warned[0]
+    assert all(ch.isprintable() for ch in warned[0]), warned[0]
+
+
+def test_a_cluster_whose_nodes_are_all_offline_keeps_its_turn(estate):
+    """A list that was read and names no online node has nothing to read: the turn stays, as
+    it does for a cluster that is away, and the cluster goes on where it stopped when its
+    nodes are back. No Proxmox VE cluster answers so (the node that answers is online); a
+    list is data all the same."""
+    mod = _mod()
+    nodes = {f'pve{i:03}': 'online' for i in range(mod.NODES_MAX + 10)}
+    lab = Pve('Lab', dict(nodes))
+    for node in lab.nodes:
+        lab.disks[node] = []
+    estate.use(lab=lab)
+    _pass(estate, settings=ON)
+    turn = mod._node_turn['lab']
+    lab.nodes = {node: {'status': 'offline'} for node in nodes}
+    assert _pass(estate, settings=ON)['nodes'] == 0
+    assert mod._node_turn == {'lab': turn}, 'the turn of a cluster whose nodes are all offline went with the pass'
+    lab.nodes = {node: {'status': 'online'} for node in nodes}
+    before, start = len(lab.reads), sorted(nodes).index(turn) + 1
+    _pass(estate, settings=ON)
+    assert [r[1] for r in lab.reads[before:] if r[0] == 'disks'] == \
+        (sorted(nodes)[start:] + sorted(nodes)[:start])[:mod.NODES_MAX], 'the cluster began again at its first nodes'
+
+
+def test_a_manager_that_does_not_say_its_type_is_one_of_proxmox_ve_everywhere(estate, monkeypatch):
+    """A manager without a cluster type is read as a Proxmox VE cluster by the pass and by the
+    prune of the turn alike. Read as something else there, its turn went with every pass and
+    a cluster of many nodes began again at its first nodes for good."""
+    mod = _mod()
+    nodes = {f'pve{i:03}': 'online' for i in range(mod.NODES_MAX + 10)}
+    lab = Pve('Lab', dict(nodes))
+    for node in lab.nodes:
+        lab.disks[node] = []
+    monkeypatch.delattr(Pve, 'cluster_type', raising=False)
+    estate.use(lab=lab)
+    _pass(estate, settings=ON)
+    assert mod._node_turn == {'lab': sorted(nodes)[mod.NODES_MAX - 1]}, mod._node_turn
+    before = len(lab.reads)
+    _pass(estate, settings=ON)
+    assert [r[1] for r in lab.reads[before:] if r[0] == 'disks'][:1] == [sorted(nodes)[mod.NODES_MAX]], \
+        'the turn of the cluster went with the pass before'
+
+
+def test_nothing_is_asked_for_by_a_pass_that_may_no_longer_read(estate, db, monkeypatch, caplog):
+    """Before a cluster is asked for its nodes, and before a node for its list, the pass looks
+    that it still may read. An ask that got its place in the fan-out after the switch went off
+    went out all the same, and so did the list of a node whose read began after the pass had
+    given the node up."""
+    import gevent
+    mod = estate.mod
+    monkeypatch.setattr(mod, 'FANOUT', 1, raising=False)
+    db.save_server_settings({'smart_history_enabled': True})
+    def switched_off():
+        mod.save('smart_history_enabled', False)        # an admin turned it off while the asks wait
+        return _said({'data': []})
+    one, net_one = _real({'/nodes': switched_off})
+    two, net_two = _real({'/nodes': switched_off})
+    caplog.set_level(logging.WARNING, logger='pegaprox.background.smart_history')
+    estate.use(one=one, two=two)
+    summary = _pass(estate)                             # the stored settings count, as in the loop
+    # the first ask switches the collector off: the second, waiting for its place, is not sent
+    assert len(net_one.sent) + len(net_two.sent) == 1, (net_one.sent, net_two.sent)
+    assert summary.get('no_roster', 'not counted') == 1 and summary['nodes'] == 0, summary
+    assert 'were not read' not in caplog.text, 'a cluster the pass was no longer allowed to ask is complained of'
+    # a cluster removed while its ask waits for its place is not asked either
+    db.save_server_settings({'smart_history_enabled': True})
+
+    def takes_the_other(cid):
+        def answer():
+            estate.clusters.pop('two' if cid == 'one' else 'one', None)     # it left PegaProx on the way
+            return _said({'data': []})
+        return answer
+    one, net_one = _real({'/nodes': takes_the_other('one')})
+    two, net_two = _real({'/nodes': takes_the_other('two')})
+    estate.use(one=one, two=two)
+    caplog.clear()
+    summary = _pass(estate)
+    assert len(net_one.sent) + len(net_two.sent) == 1, (net_one.sent, net_two.sent)
+    # the cluster that is gone is no cluster of the pass any more: not counted, not complained of
+    assert summary.get('no_roster', 'not counted') == 0, summary
+    assert 'were not read' not in caplog.text, caplog.text
+    # a node whose read gets its place after the pass gave it up asks for no list. The clock
+    # is the one of the test and the wait of the wave is real: whichever node is first, its
+    # list takes longer than the pass has time; the other gets its place after the pass gave
+    # it up. A stall of the host before the first node begins costs nothing: the wave waits
+    # for the clock of the test, which only the list moves
+    monkeypatch.setattr(mod, '_pass_deadline', lambda nodes: 0.02, raising=False)
+    lab = Pve('Lab', {'pve1': 'online', 'pve2': 'online'}, clock=estate.clock)
+    for node in ('pve1', 'pve2'):
+        lab.disks[node] = [_disk('/dev/sda')]
+        lab.smart[(node, '/dev/sda')] = ATA
+    estate.use(lab=lab)
+    real = lab.get_node_disks
+
+    def slow_list(node, **kw):
+        estate.clock.advance(0.05)
+        gevent.sleep(0.03)                 # longer than the wave waits before it looks at the clock
+        return real(node, **kw)
+    lab.get_node_disks = slow_list
+    summary = _pass(estate, settings=ON)
+    gevent.sleep(0.3)
+    # both were under way or waiting when the pass ran out of time: two given up
+    assert summary['given_up'] == 2, summary
+    assert len([r for r in lab.reads if r[0] == 'disks']) == 1, lab.reads
+
+
+def test_a_node_read_that_gets_its_place_after_the_pass_may_read_no_longer_asks_for_no_list(
+        estate, monkeypatch):
+    """The reads of a pass run FANOUT at a time; a node beyond them gets its place as one of
+    them ends. The switch went off, the instance stood by, or the cluster was removed and
+    added anew while a node read waited for its place: its list was asked for all the same,
+    one list more per node after an admin had switched the collector off. The fan-out looks
+    whether the pass still waits before it hands a place; the look before the list of a node
+    is what stops the read there."""
+    mod = estate.mod
+    monkeypatch.setattr(mod, 'FANOUT', 1, raising=False)
+    state, held = {'active': True}, dict(ON)
+    lab = Pve('Lab', {'pve1': 'online', 'pve2': 'online'}, clock=estate.clock)
+    for node in ('pve1', 'pve2'):
+        lab.disks[node] = [_disk('/dev/sda')]
+        lab.smart[(node, '/dev/sda')] = ATA
+    estate.use(lab=lab)
+    monkeypatch.setattr(ha, 'is_active', lambda: state['active'])
+    real = lab.get_node_disks
+
+    def switched_off():
+        held['smart_history_enabled'] = False
+
+    def stood_by():
+        state['active'] = False
+
+    def added_anew():
+        estate.clusters['lab'] = Pve('Lab', lab.nodes)
+
+    def first_list(node, **kw):
+        happened()                     # on the way, while the other node waits for its place
+        return real(node, **kw)
+    lab.get_node_disks = first_list
+    for happened in (switched_off, stood_by, added_anew):
+        held.update(ON)
+        state['active'] = True
+        estate.clusters['lab'] = lab
+        lab.reads.clear()
+        summary = _pass(estate, settings=held)
+        # one list was asked, by the read that switched it off, stood by or changed its
+        # cluster on the way; no disk was read, and the node that got its place after asks
+        # for nothing
+        assert [r[0] for r in lab.reads] == ['disks'], (happened.__name__, lab.reads)
+        assert (summary['disks'], summary['rows']) == (0, 0), (happened.__name__, summary)
+
+
+def test_an_ask_that_gets_its_place_after_the_instance_stood_by_is_not_sent(estate, monkeypatch):
+    """The asks for the node lists run under the fan-out as well. The instance stood by while
+    an ask waited for its place: the ask was sent all the same, by what was a standby now.
+    That the switch went off on the way is looked at by the test before."""
+    mod = estate.mod
+    monkeypatch.setattr(mod, 'FANOUT', 1, raising=False)
+    state = {'active': True}
+
+    def stood_by():
+        state['active'] = False          # the lease went elsewhere while the other ask waited
+        return _said({'data': []})
+    one, net_one = _real({'/nodes': stood_by})
+    two, net_two = _real({'/nodes': stood_by})
+    estate.use(one=one, two=two)
+    monkeypatch.setattr(ha, 'is_active', lambda: state['active'])
+    summary = _pass(estate, settings=ON)
+    # one ask went out, the one under which the instance stood by; the other was not sent
+    assert len(net_one.sent) + len(net_two.sent) == 1, (net_one.sent, net_two.sent)
+    assert summary.get('no_roster', 'not counted') == 1 and summary['nodes'] == 0, summary
+
+
+def test_the_collector_hands_the_manager_the_time_a_read_may_take(estate):
+    """The manager gets the seconds a read may take: it looks at the clock between two pieces
+    of an answer, which ends a read that comes in byte by byte also where no hub is."""
+    lab = _one_disk(estate)
+    mod, given = _mod(), []
+    roster, disks, smart = lab.get_node_roster, lab.get_node_disks, lab.get_node_disk_smart
+    lab.get_node_roster = lambda **kw: given.append(('nodes', kw.get('max_seconds'))) or roster(**kw)
+    lab.get_node_disks = lambda node, **kw: given.append(('disks', kw.get('max_seconds'))) or disks(node, **kw)
+    lab.get_node_disk_smart = lambda node, disk, **kw: (given.append(('smart', kw.get('max_seconds')))
+                                                         or smart(node, disk, **kw))
+    _pass(estate, settings=ON)
+    assert given == [('nodes', mod.REQUEST_MAX), ('disks', mod.LIST_WAIT), ('smart', mod.REQUEST_MAX)], given
+
+
+def test_a_streamed_answer_ends_at_its_time_also_where_no_hub_is(caplog):
+    """A timer ends a read that comes in piece by piece only where the sockets yield, which is
+    not so without gevent. The read looks at the clock between two pieces of an answer: past
+    max_seconds the answer is none and its connection is let go, a socket timeout later at
+    the most. Without max_seconds nothing changes: the cap alone ends the answer."""
+    from pegaprox.core.manager import PegaProxManager
+    assert 'max_seconds' in inspect.signature(PegaProxManager._json_within).parameters, \
+        'the read of an answer looks at no clock'
+    stub = types.SimpleNamespace(is_connected=True, host='pve1', api_port=8006, api_timeout=15,
+                                 logger=logging.getLogger('t-1132'))
+    stub._json_within = types.MethodType(PegaProxManager._json_within, stub)
+    queue = []
+    stub._create_session = lambda: types.SimpleNamespace(get=lambda url, **kw: queue.pop(0))
+
+    class Trickle(_Response):
+        """An answer that comes in one byte every 20 ms, as long as nobody ends it, 300 pieces
+        at the most."""
+
+        def iter_content(self, size):
+            yield b'{"data": ['
+            while self.pieces < 300:
+                time.sleep(0.02)
+                self.pieces += 1
+                yield b' '
+    caplog.set_level(logging.DEBUG, logger='t-1132')
+    trickle = Trickle([])
+    trickle.pieces = 0
+    queue[:] = [trickle]
+    assert PegaProxManager.get_node_roster(stub, max_bytes=1 << 20, quiet=True, max_seconds=0.1) is None
+    assert trickle.pieces < 150, trickle.pieces
+    assert trickle.closed, 'an answer ended at its time keeps its connection'
+    # the cap alone: the same answer is read up to the cap and is none there
+    trickle = Trickle([])
+    trickle.pieces = 0
+    queue[:] = [trickle]
+    assert PegaProxManager.get_node_roster(stub, max_bytes=20, quiet=True) is None
+    assert 5 <= trickle.pieces < 150 and trickle.closed, trickle.pieces
+
+
+def test_the_real_manager_of_the_tests_leaves_nothing_behind(tmp_path, monkeypatch):
+    """The constructor of the manager opens a file for the log of the cluster and changes the
+    logger of the cluster's name for the whole process. A test that builds one for its real
+    read methods must not leave either behind."""
+    before = logging.getLogger('PegaProx_lab')
+    was = (before.level, before.propagate, list(before.handlers))
+    monkeypatch.chdir(tmp_path)
+    _real({})
+    assert not (tmp_path / 'logs').exists(), 'the log of the cluster was written under the working directory'
+    after = logging.getLogger('PegaProx_lab')
+    assert (after.level, after.propagate, after.handlers) == was, 'the logger of the cluster was left changed'

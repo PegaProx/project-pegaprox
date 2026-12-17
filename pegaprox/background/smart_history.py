@@ -18,17 +18,19 @@ where this one stopped, so a node with slow disks gets each of them in turn. A d
 read runs into the time of its node costs the others nothing: the next pass starts after
 it, and the disk comes round again once the others had their turn. So a pass costs one
 SMART request per disk: 200 nodes with 8 disks each are 1600 requests, at most 8 at a
-time. Without skipsmart the list itself would run smartctl on every disk of
-the node, one after the other, outside these bounds, and one disk whose smartctl hangs would
-hold the list past the timeout of the request and cost the node all its samples. A SMART
-read can wake a disk from standby, which is why the collector is off
+time, where no cluster has more than NODES_MAX of them; one cluster of 200 nodes reads 64
+in a pass and the rest in the next. Without skipsmart the list itself would run smartctl on
+every disk of the node, one after the other, outside these bounds, and one disk whose
+smartctl hangs would hold the list past the timeout of the request and cost the node all
+its samples. A SMART read can wake a disk from standby, which is why the collector is off
 (smart_history_enabled) until an admin switches it on.
 
 What a cluster answers is data. An answer is read up to ROSTER_MAX bytes (the nodes),
 LIST_MAX bytes (the list) or SMART_MAX bytes (one disk) and is none past that; a number is
 looked at up to TEXT_MAX characters; the name of a disk is at most KEY_MAX characters and
 a device path PATH_MAX; a node read ends after LIST_WAIT + NODE_BUDGET + REQUEST_MAX
-seconds, however slowly the answer comes, where the loop runs on gevent's hub.
+seconds, however slowly the answer comes: on gevent's hub at the moment itself, elsewhere
+after the next piece of the answer, for the read looks at the clock between two pieces.
 
 One request gives one sample (parse_smart): the health text, the percent of life left, the
 reallocated and the pending sectors, the media errors, the temperature and the hours run.
@@ -61,12 +63,14 @@ read of the manager makes where it finds the cluster marked disconnected, which 
 between the look of the pass and theirs. The node list a pass starts from is asked for by
 the collector itself (get_node_roster), not taken from the manager's cached one, whose
 refresh runs through that bookkeeping, and the ask ends after REQUEST_MAX seconds however
-slowly the answer comes in. Before each disk the pass looks that it may read on: the
+slowly the answer comes in: on gevent's hub at the moment itself, elsewhere after the next
+piece of the answer. Before each disk the pass looks that it may read on: the
 instance active, the switch still on, the cluster the same. The node lists and the reads of
 the nodes run side by side under _fan_out, which waits for every wave of them, so a cluster
 that hangs costs its own greenlet and not the hub.
 """
 
+import bisect
 import logging
 import os
 import re
@@ -116,7 +120,7 @@ _thread = None
 _last_pass = None      # when the loop last passed, on the monotonic clock
 _last_prune = None     # when the table was last pruned, on the monotonic clock
 _cursor = {}           # (cluster id, node) -> where the next pass of the node goes on
-_node_turn = {}        # cluster id -> where the next pass of the cluster starts among its nodes
+_node_turn = {}        # cluster id -> the node a pass read last there, by name: the next pass starts after it
 # MK Dec 2026 (#1132) - the switch as the loop read it last or a save set it. The node reads
 # of a pass look at this before every disk: reading the settings there cost a load of all of
 # them, and a database connection of its own, in every node greenlet before each disk
@@ -547,6 +551,11 @@ def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
             timer.start()
         if not getattr(mgr, 'is_connected', False):
             return out
+        # MK Dec 2026 (#1132) - looked at before the list of the node too: a read that got its
+        # place in the fan-out after the pass gave the node up, or after the switch went off,
+        # asked for the list all the same
+        if going is not None and not going():
+            return out
         # MK Dec 2026 (#1132) - no login from here: the two reads below log in where they find
         # the cluster disconnected, as every read of the manager does, but is_connected is
         # looked at right before each of them, and before every disk, with nothing between
@@ -554,7 +563,9 @@ def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
         # the cluster
         # MK Dec 2026 (#1132) - skipsmart: without it the list runs smartctl on every disk of
         # the node before it answers, and one that hangs costs the node all its samples
-        listed = mgr.get_node_disks(node, max_bytes=LIST_MAX, quiet=True, skipsmart=True)
+        # MK Dec 2026 (#1132) - the list and every SMART answer end at their time also where no
+        # hub is: the manager looks at the clock between two pieces of the answer
+        listed = mgr.get_node_disks(node, max_bytes=LIST_MAX, quiet=True, skipsmart=True, max_seconds=LIST_WAIT)
         out['list'] = isinstance(listed, (list, tuple))
         disks, names = [], {}
         for entry in listed if out['list'] else ():
@@ -588,7 +599,8 @@ def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
                 # coming in when the time of the node runs out is left for the pass after the
                 # next, so one that never answers costs no other disk its turn
                 out['next'] = (start + seen) % len(disks)
-                answer = mgr.get_node_disk_smart(node, devpath, max_bytes=SMART_MAX, quiet=True)
+                answer = mgr.get_node_disk_smart(node, devpath, max_bytes=SMART_MAX, quiet=True,
+                                                 max_seconds=REQUEST_MAX)
                 out['reads'] += 1
                 if not isinstance(answer, dict) or not answer:
                     continue
@@ -609,6 +621,12 @@ def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
     return out
 
 
+def _is_proxmox(mgr):
+    """Whether a manager is one of Proxmox VE. Without the attribute it is taken for one;
+    None is none."""
+    return mgr is not None and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox'
+
+
 def _clusters():
     """{cluster id: manager} of the connected Proxmox VE clusters that are not paused, the
     clusters a pass asks for their nodes. Nothing is read here."""
@@ -616,7 +634,7 @@ def _clusters():
     for cluster_id, mgr in list(cluster_managers.items()):
         # MK Dec 2026 (#1132) - an ESXi host or an XCP-ng pool has no /disks/list, a cluster
         # nobody can reach or one in maintenance is asked for nothing
-        if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
+        if not _is_proxmox(mgr):
             continue
         if not getattr(mgr, 'is_connected', False):
             continue
@@ -626,27 +644,54 @@ def _clusters():
     return out
 
 
-def _roster(cluster_id, mgr):
-    """{node: info} as the cluster answers GET /nodes, read the way the collector reads (the
-    manager's get_node_roster, without its bookkeeping); None when it was not read. The ask
+def _one_line(error, cap=120):
+    """The text of an error, as the warning of a pass says it: one line, and cut after `cap`
+    signs. What a cluster answers ends in the text of an error, and a cluster that answers with
+    pages, or with line breaks, writes no pages and no lines that look like other records into
+    the log, and no sign that a terminal takes for a command. An error whose text raises when
+    it is asked for is named by its kind, as one that says nothing is, cut as a text is, and
+    a kind whose name cannot be had either is an error: never raises."""
+    try:
+        text = ' '.join(str(error).split())
+    except Exception:        # an error whose text cannot be had
+        text = ''
+    text = ''.join(ch for ch in text if ch.isprintable())[:cap]
+    if text:
+        return text
+    try:
+        return type(error).__name__[:cap]
+    except Exception:        # a kind whose name cannot be had either
+        return 'an error'
+
+
+def _roster(cluster_id, mgr, going=None):
+    """({node: info} as the cluster answers GET /nodes, or None where it was not read; why it
+    was not read, or None), read the way the collector reads (the manager's get_node_roster,
+    without its bookkeeping). A list that was read and is empty is {}. Where `going` says the
+    pass no longer waits for the ask or may no longer read, nothing is asked for. The ask
     ends after REQUEST_MAX seconds however slowly the answer comes in, as a node read does:
     the timeout of a socket bounds a silence only, and a cluster that sent a byte every few
-    seconds kept its greenlet and its socket for good."""
+    seconds kept its greenlet and its socket for good. The bound is the timer of the gevent
+    hub; without it the ask ends after the piece of the answer that comes past its time, and
+    while the connection is made and the head of the answer comes, the timeouts of the
+    socket alone hold."""
+    if going is not None and not going():
+        return None, 'the pass no longer waits for it'
     timer = _deadline(REQUEST_MAX)
     try:
         if timer is not None:
             timer.start()
-        roster = mgr.get_node_roster(max_bytes=ROSTER_MAX, quiet=True)
+        roster = mgr.get_node_roster(max_bytes=ROSTER_MAX, quiet=True, max_seconds=REQUEST_MAX)
     except _CUT:
-        log.debug(f"[smart-history] the nodes of {cluster_id} took longer than {REQUEST_MAX} s")
-        return None
+        return None, f'it took longer than {REQUEST_MAX} s'
     except Exception as e:
-        log.debug(f"[smart-history] the nodes of {cluster_id} were not read: {e}")
-        return None
+        return None, 'not read: ' + _one_line(e)
     finally:
         if timer is not None:
             timer.close()
-    return roster if isinstance(roster, dict) else None
+    if not isinstance(roster, dict):
+        return None, 'the cluster answered no list of nodes'
+    return roster, None
 
 
 def _hosts(roster):
@@ -664,25 +709,30 @@ def _online(roster):
 
 def _targets(rosters, managers):
     """([(cluster id, node), manager], nodes_cut) of the nodes a pass reads: the online nodes
-    of the clusters whose node list was read, at most NODES_MAX of a cluster, starting where
-    the last pass of the cluster stopped, so that a cluster of many nodes gets each of them
-    in turn; nodes_cut counts the ones that wait for the next pass."""
+    of the clusters whose node list was read, at most NODES_MAX of a cluster, from where the
+    last pass of the cluster stopped, which is kept as the node it read last, by name: the
+    list changes from pass to pass, a place in it moves with every node that comes or goes,
+    and a node could be left out of every pass. That holds where the names stay: a list that
+    brought new names under the turn faster than it goes round could keep a node waiting,
+    which no Proxmox VE cluster does. A list that names no online node leaves the turn as it
+    is. nodes_cut counts the ones that wait for the next pass."""
     targets, cut = [], 0
     for cluster_id, roster in rosters.items():
         mgr, online = managers.get(cluster_id), _online(roster)
         if mgr is None:
             continue
         if not online:
-            _node_turn.pop(cluster_id, None)
-            continue
+            continue        # nothing to read: the turn stays, as it does for a cluster that is away
         # MK Dec 2026 (#1132) - a cluster says what it wants: no pass sends a thousand
-        # requests because a list of nodes was long. The nodes beyond the limit are the first
-        # of the next pass, round to the first again
-        start = _node_turn.get(cluster_id, 0) % len(online)
+        # requests because a list of nodes was long. The first node after the one read last,
+        # by name, round to the first again, is where this pass starts
+        last = _node_turn.get(cluster_id)
+        start = bisect.bisect_right(online, last) % len(online) if last is not None else 0
         cut += max(len(online) - NODES_MAX, 0)
-        targets.extend(((cluster_id, node), mgr) for node in (online[start:] + online[:start])[:NODES_MAX])
+        turn = (online[start:] + online[:start])[:NODES_MAX]
+        targets.extend(((cluster_id, node), mgr) for node in turn)
         if len(online) > NODES_MAX:
-            _node_turn[cluster_id] = (start + NODES_MAX) % len(online)
+            _node_turn[cluster_id] = turn[-1]
         else:
             _node_turn.pop(cluster_id, None)
     return targets, cut
@@ -742,24 +792,27 @@ def _fan_out(calls, deadline):
 
 def collect_pass(now=None, settings=None):
     """One pass over every disk. {'clusters', 'nodes', 'disks', 'rows', 'seconds', 'skipped',
-    'nodes_cut', 'no_list', 'cut', 'silent', 'twins', 'given_up'}: the clusters and the nodes
-    asked, the SMART reads made, the samples stored, how long it took, and why nothing was
-    read ('disabled', 'standby'), else None; then the nodes of a cluster beyond NODES_MAX,
-    which wait for the next pass, the nodes whose list was not read, the nodes with disks
-    left for the next pass, the reads that gave no sample, the disks left out because two go
-    by one name, and the nodes whose read was still under way when the pass ran out of time.
+    'nodes_cut', 'no_list', 'no_roster', 'cut', 'silent', 'twins', 'given_up'}: the clusters
+    and the nodes asked, the SMART reads made, the samples stored, how long it took, and why
+    nothing was read ('disabled', 'standby'), else None; then the nodes of a cluster beyond
+    NODES_MAX, which wait for the next pass, the nodes whose list was not read, the clusters
+    whose node list was not read, the nodes with disks left for the next pass, the reads that
+    gave no sample, the disks left out because two go by one name, and the nodes whose read
+    was still under way when the pass ran out of time.
 
     Reads the settings itself when none are handed over. Prunes the table first, asks every
     cluster for its nodes under the fan-out, then reads FANOUT nodes at a time within one
     deadline (_fan_out), and stores what they gave once
-    every node answered and the instance is still the active one. Before every disk the pass
-    looks whether it still may read: the instance active, the switch still on (it exists
-    because a read can wake a disk), the cluster still the one the pass started with, and
-    the pass still waiting for the node."""
+    every node answered and the instance is still the active one. Before a cluster is asked
+    for its nodes, before a node for its list, and before every disk the pass looks whether
+    it still may read: the instance active, the switch still on (it exists because a read
+    can wake a disk), the cluster still the one the pass started with, and the pass still
+    waiting for what it asks."""
     global _last_prune
     began = _mono()
     summary = {'clusters': 0, 'nodes': 0, 'disks': 0, 'rows': 0, 'seconds': 0.0, 'skipped': None,
-               'nodes_cut': 0, 'no_list': 0, 'cut': 0, 'silent': 0, 'twins': 0, 'given_up': 0}
+               'nodes_cut': 0, 'no_list': 0, 'no_roster': 0, 'cut': 0, 'silent': 0, 'twins': 0,
+               'given_up': 0}
     if not switch(settings)[0]:
         summary['skipped'] = 'disabled'
         return summary
@@ -772,14 +825,41 @@ def collect_pass(now=None, settings=None):
     _last_prune = _mono()
     get_db().prune_smart_history(at)
     managers = _clusters()
+    # the switch as the pass holds it, which save() turns over: no settings read per disk
+    still_on = (lambda: _on(settings.get(SWITCH))) if isinstance(settings, dict) else (lambda: _held['on'])
+
+    def asked(cluster_id, mgr):
+        # MK Dec 2026 (#1132) - an ask that gets its place in the fan-out after the switch went
+        # off or the instance stood by is not sent; nor is it for a cluster that was removed or
+        # added anew while the ask waited for its place. An ask gets its place only while the
+        # pass still waits for it, the fan-out looks before it hands the place: the callable
+        # that says whether it does is not looked at here again
+        def ask(_key, _live):
+            if cluster_managers.get(cluster_id) is not mgr:
+                return None, 'the cluster changed on the way'
+            return _roster(cluster_id, mgr, lambda: ha.is_active() and still_on())
+        return ask
     # MK Dec 2026 (#1132) - the node list of every cluster is asked for under the fan-out as
     # well: a cluster that hangs costs its own greenlet and not the hub every request runs on.
     # None of the asks is given up at the end of the wave, each ends at its own REQUEST_MAX
-    # seconds, long before. A cluster whose list was not read, or that answers an empty list,
-    # is left out here and keeps the place of its nodes
-    lists, _unreached = _fan_out({('roster', cluster_id): (lambda key, live, c=cluster_id, m=mgr: _roster(c, m))
+    # seconds, long before. A cluster whose list was not read is left out here and keeps the
+    # place of its nodes; a list that was read and is empty is a cluster without online nodes
+    lists, _unreached = _fan_out({('roster', cluster_id): asked(cluster_id, mgr)
                                   for cluster_id, mgr in managers.items()}, _pass_deadline(len(managers)))
-    rosters = {key[1]: roster for key, roster in lists.items() if roster}
+    got = {key[1]: value for key, value in lists.items()}       # {cluster id: (roster, why)}
+    rosters = {cluster_id: roster for cluster_id, (roster, _why) in got.items() if roster is not None}
+    # MK Dec 2026 (#1132) - a cluster that is gone, or another one now under its id, is no
+    # cluster of this pass any more: neither counted nor complained of
+    unread = {cluster_id: got.get(cluster_id, (None, 'not read in time'))[1]
+              for cluster_id in managers
+              if cluster_id not in rosters and cluster_managers.get(cluster_id) is managers[cluster_id]}
+    summary['no_roster'] = len(unread)
+    if unread and ha.is_active() and still_on():
+        # MK Dec 2026 (#1132) - a cluster whose nodes were not read is no cluster without nodes:
+        # said where the log shows it, with why, for the reads of the cluster stop with it
+        log.warning("[smart-history] the nodes of "
+                    + ', '.join(f"{cluster_id} ({why})" for cluster_id, why in sorted(unread.items(), key=str))
+                    + " were not read: no disk of these clusters is read in this pass")
     targets, summary['nodes_cut'] = _targets(rosters, managers)
     # how many disks a node may read this pass: a cluster lends CLUSTER_DISKS_MAX over all
     # its nodes, so one of a cluster of many nodes reads its share and the rest next pass
@@ -793,12 +873,11 @@ def collect_pass(now=None, settings=None):
         limit = max(1, min(DISK_MAX, CLUSTER_DISKS_MAX // nodes_of[cluster_id]))
         # MK Dec 2026 (#1132) - looked at before every disk: an admin who switches the collector
         # off must not see reads go on to the end of a pass that may take half an hour, and a
-        # cluster removed on the way is not read on with a ticket that died with it. The
-        # switch as it is held, which save() turns over: no settings read per disk
-        still_on = (lambda: _on(settings.get(SWITCH))) if isinstance(settings, dict) else (lambda: _held['on'])
+        # cluster removed on the way is not read on with a ticket that died with it
         going = (lambda c=cluster_id, m=mgr: ha.is_active() and still_on() and cluster_managers.get(c) is m)
         calls[(cluster_id, node)] = (lambda target, live, _mgr=mgr, _start=start, _limit=limit, _going=going:
-                                    _read_node(_mgr, target[1], at, _start, lambda: live() and _going(), _limit))
+                                    _read_node(_mgr, target[1], at, _start,
+                                               lambda: bool(live) and live() and _going(), _limit))
     results, summary['given_up'] = _fan_out(calls, _pass_deadline(len(calls)))
     db, reads, kept, gone = get_db(), 0, ha.is_active(), 0
     for (cluster_id, node), got in results.items():
@@ -845,7 +924,10 @@ def collect_pass(now=None, settings=None):
     named = {(cluster_id, node) for cluster_id, roster in rosters.items() for node in _hosts(roster)}
     for key in [k for k in _cursor if k[0] not in managers or (k[0] in rosters and k not in named)]:
         del _cursor[key]
-    for cluster_id in [k for k in _node_turn if k not in managers]:
+    # the turn of a cluster that is gone goes with it. One that is only disconnected or
+    # paused keeps it: back, it goes on where it stopped and not with the first NODES_MAX
+    # nodes again, which a cluster that drops out now and then never got past
+    for cluster_id in [k for k in _node_turn if not _is_proxmox(cluster_managers.get(k))]:
         del _node_turn[cluster_id]
     if reads and not kept:
         log.warning(f"[smart-history] {reads} disk(s) were read after the instance stood by: not stored")
@@ -858,6 +940,7 @@ def collect_pass(now=None, settings=None):
              f"{summary['seconds']} s"
              + (f", {summary['nodes_cut']} node(s) wait for the next pass" if summary['nodes_cut'] else '')
              + (f", {summary['no_list']} node(s) without a list" if summary['no_list'] else '')
+             + (f", {summary['no_roster']} cluster(s) whose node list was not read" if summary['no_roster'] else '')
              + (f", {summary['cut']} node(s) with disks left for the next pass" if summary['cut'] else '')
              + (f", {summary['twins']} disk(s) left out that go by one name" if summary['twins'] else '')
              + (f", {summary['given_up']} node(s) given up before their read ended" if summary['given_up'] else ''))

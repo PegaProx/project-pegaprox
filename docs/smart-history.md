@@ -56,10 +56,18 @@ else its device path. The name is at most 255 characters.
 ## The cost
 
 - One SMART request per disk per pass, one list per node that runs no smartctl, and one
-  request per cluster for its nodes: 200 nodes with 8 disks each are 1,600 SMART requests
-  in every pass, each one smartctl run on the node.
+  request per cluster for its nodes. A cluster lends at most 64 online nodes to a pass, so
+  200 nodes with 8 disks each are 1,600 SMART requests in a pass only where no cluster has
+  more than 64 of them; one cluster of 200 nodes reads 64 of them, 512 disks, in a pass and
+  the rest in the next. Each request is one smartctl run on the node.
 - The ask for the node list of a cluster ends after 15 seconds at the latest, also while an
-  answer is still coming in, and costs nothing but its own request.
+  answer is still coming in, and costs nothing but its own request. That is the timer of the
+  gevent hub; where the sockets do not yield (PEGAPROX_NO_GEVENT), the ask ends after the
+  piece of the answer that comes past its time, and while the connection is made and the
+  head of the answer comes, the timeouts of the socket alone hold. A cluster whose list
+  could not be read is not a cluster without online nodes: the log of the pass says so with
+  the reason, one line and cut after 120 signs, without a sign a terminal takes for a
+  command, and its nodes keep their place for the next pass.
 - 8 nodes are read at once, one disk at a time on each. A node is read for at most 45
   seconds or 48 disks per pass. What is left of its disks is read by the next passes: each
   one goes on where the last one stopped, so every disk gets its turn.
@@ -68,18 +76,27 @@ else its device path. The name is at most 255 characters.
   read in that pass: the next pass starts after it, so a disk that never answers costs no
   other disk its turn and comes round again once the others had theirs. Until then it holds
   one of the 8 places, so slow nodes delay the nodes waiting behind them, not the ones read
-  beside them.
+  beside them. These two bounds are the timer of the gevent hub; where the sockets do not
+  yield (PEGAPROX_NO_GEVENT), a read ends after the piece of an answer that comes past its
+  time, for the manager looks at the clock between two pieces; while the connection is made
+  and the head of the answer comes, the timeouts of the socket alone hold.
 - A cluster lends at most 64 online nodes and 512 disks to a pass: a node of a cluster of
   many nodes reads its share of the disks and the rest next pass. The nodes beyond the 64
-  are the first of the next pass, which starts where the last one stopped, so a cluster of
-  many nodes gets each of them in turn; the log line of the pass counts the ones that wait.
+  are the first of the next pass, which starts after the node the last one read, by name,
+  so a cluster of many nodes gets each of them in turn and a node that comes or goes moves
+  no other one out of its turn; the log line of the pass counts the ones that wait. A
+  cluster that is disconnected or paused for a pass keeps its turn and goes on where it
+  stopped when it is back, and so does one whose list names no online node for a pass. The
+  turn goes by the names of the nodes: a list that brought new names under the turn faster
+  than it goes round could keep a node waiting, which no Proxmox VE cluster does.
   A node that is offline keeps its place and goes on where it stopped when it is back.
   A pass that could not read the list of a node leaves its place as it was, so a list that
   fails now and then costs no disk its turn. The node list of a cluster and the disk list
   of a node are read up to 1 MiB each, a SMART answer up to 256 KiB; past that the answer
   counts as none.
-- Before every disk the pass looks that it may read on: the instance is still the active
-  one, the switch is still on and the cluster is the one the pass began with. Switched off
+- Before a cluster is asked for its nodes, before a node for its list, and before every
+  disk, the pass looks that it may read on: the instance is still the active one, the switch
+  is still on and the cluster is the one the pass began with. Switched off
   while a pass is under way, it reads no disk more. The pass waits for every node read; one
   still under way when the time of the pass is over is given up and reads no disk more. What
   the nodes read is stored once they all answered; what was read while the instance stood by,
@@ -94,8 +111,8 @@ else its device path. The name is at most 255 characters.
   theirs.
 - Every pass writes one line to the log: the clusters, nodes and disks read, the samples
   stored, how long it took, and what was left out (nodes that wait for the next pass, nodes
-  whose list was not read, nodes with disks left for the next pass, nodes given up before
-  their read ended, disks that go by one name).
+  whose list was not read, clusters whose node list was not read, nodes with disks left for
+  the next pass, nodes given up before their read ended, disks that go by one name).
 - A SMART read can wake a disk from standby. That is why the collector is off until an
   admin switches it on.
 

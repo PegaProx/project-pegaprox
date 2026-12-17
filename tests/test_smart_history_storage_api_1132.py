@@ -353,13 +353,15 @@ def test_a_database_without_the_table_still_loses_its_cluster(db):
 # --- what the table refuses and what it looks at --------------------------------------------
 
 def _lands(db, node, row):
+    """Whether the table took the row: one row stored, and no error. A call that returns 0
+    without one stored nothing all the same, as the schema may refuse a row silently."""
     _cluster(db, 'c1')
     try:
-        db.add_smart_samples('c1', node, [row])
+        stored = db.add_smart_samples('c1', node, [row])
     except Exception as e:
         assert type(e).__name__ == 'IntegrityError', e
         return False
-    return True
+    return stored == 1
 
 
 def test_the_table_takes_no_name_longer_than_it_keeps(db):
@@ -1003,7 +1005,7 @@ def test_a_deleted_cluster_drops_its_history_over_the_index_of_the_cluster(db):
     lookups = [sql for sql in statements if 'SELECT rowid FROM smart_history WHERE cluster_id =' in sql]
     assert len(lookups) == 2, statements
     plan = ' '.join(r['detail'] for r in db.query(
-        'EXPLAIN QUERY PLAN SELECT rowid FROM smart_history WHERE cluster_id = ? LIMIT 2000', ('c1',)))
+        'EXPLAIN QUERY PLAN SELECT rowid FROM smart_history WHERE cluster_id = ? LIMIT ?', ('c1', 2000)))
     assert ('idx_smart_history_disk' in plan or 'idx_smart_history_path' in plan) and 'SCAN' not in plan, plan
 
 

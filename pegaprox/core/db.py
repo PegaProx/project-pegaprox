@@ -5147,7 +5147,7 @@ class PegaProxDB:
         if self.query_one("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'smart_history'") is not None:
             while True:
                 cursor.execute('DELETE FROM smart_history WHERE rowid IN (SELECT rowid FROM smart_history '
-                               f'WHERE cluster_id = ? LIMIT {_SMART_DELETE_BATCH})', (cluster_id,))
+                               'WHERE cluster_id = ? LIMIT ?)', (cluster_id, _SMART_DELETE_BATCH))
                 self.conn.commit()
                 if not cursor.rowcount:
                     break
