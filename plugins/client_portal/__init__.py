@@ -1464,7 +1464,12 @@ def _portal_snapshot_policies():
                 applies = False
                 if pol['target_type'] == 'vm':
                     wanted = {x.strip() for x in (pol['target_value'] or '').split(',') if x.strip()}
-                    applies = bool(wanted & ctx['vmids'])
+                    mine = wanted & ctx['vmids']
+                    applies = bool(mine)
+                    # MK Dec 2026 - of the guests it names, the caller's: the list went out whole, and
+                    # a group's member from another tenant read the VMIDs of the hoster's other
+                    # customers in it (#635)
+                    pol['target_value'] = ','.join(sorted(mine, key=lambda v: (len(v), v)))
                 elif pol['target_type'] == 'tag':
                     applies = (pol['target_value'] or '').strip().lower() in ctx['tags']
                 if applies:

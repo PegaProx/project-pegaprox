@@ -979,3 +979,19 @@ def test_a_save_from_an_editor_that_saw_the_row_as_it_is_goes_through(api, seed,
                                                   'permissions': [], 'expected': None})
     assert r.status_code == 200, r.data
     assert _admin(api, seed).put(f'{ACL}/101', json={'users': ['ann'], 'expected': 'yes'}).status_code == 400
+
+
+def test_the_portal_names_no_guest_of_a_policy_beyond_the_callers(api, seed, lab, portal, db):
+    """A member of another tenant with one guest by a group's row read the whole policy that
+    named it: every VMID it snapshots, the hoster's other customers' among them."""
+    _grant(api, seed, vmid=100)
+    db.conn.execute("INSERT INTO snapshot_policies (id, cluster_id, name, target_type, target_value, schedule, "
+                    "enabled, created_at) VALUES ('polX', ?, 'nightly', 'vm', '102, 100,101', 'daily', 1, '')",
+                    (CID,))
+    db.conn.commit()
+    jdoe = api.as_user(seed.user('jdoe', role='grp_base', directory_groups=[DN]))
+
+    r = jdoe.get('/api/plugins/client_portal/api/snapshot-policies')
+
+    assert r.status_code == 200, r.data
+    assert [(p['id'], p['target_value']) for p in r.get_json()['policies']] == [('polX', '100')]
