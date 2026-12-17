@@ -3675,6 +3675,10 @@
             // LW Dec 2026 - the directory groups a row grants its VM to, beside its users (#635)
             const [vmAclGroups, setVmAclGroups] = useState([]);
             const [vmAclGroupDraft, setVmAclGroupDraft] = useState('');
+            // the row the editor opened with (null: the VM had none). Save sends it along, and the
+            // server refuses when the row is no longer that one: an editor left open wrote a group
+            // back that another admin had taken off in the meantime (#635)
+            const [vmAclSeen, setVmAclSeen] = useState(null);
             const [availableVms, setAvailableVms] = useState([]);
             const [selectedClusterForAcl, setSelectedClusterForAcl] = useState('');
             // LW Dec 2026 - the cluster picked right now. An answer that comes back after a switch
@@ -3730,7 +3734,13 @@
                             users: vmAclUsers,
                             groups,
                             permissions: vmAclPerms,
-                            inherit_role: vmAclInherit
+                            inherit_role: vmAclInherit,
+                            expected: vmAclSeen && {
+                                users: vmAclSeen.users || [],
+                                groups: vmAclSeen.groups || [],
+                                permissions: vmAclSeen.permissions || [],
+                                inherit_role: vmAclSeen.inherit_role !== false
+                            }
                         })
                     });
                     if(r.ok) {
@@ -6760,6 +6770,7 @@
                                                     <button
                                                         onClick={() => {
                                                             setSelectedVmForAcl(null);
+                                                            setVmAclSeen(null);
                                                             setVmAclUsers([]);
                                                             setVmAclGroups([]);
                                                             setVmAclGroupDraft('');
@@ -6804,6 +6815,7 @@
                                                                             <button
                                                                                 onClick={() => {
                                                                                     setSelectedVmForAcl(acl.vmid);
+                                                                                    setVmAclSeen(acl);
                                                                                     setVmAclUsers(acl.users || []);
                                                                                     setVmAclGroups(acl.groups || []);
                                                                                     setVmAclGroupDraft('');
@@ -6862,6 +6874,7 @@
                                                                     // LW Dec 2026 - a VM that has a row opens with it: the blank one
                                                                     // saved over its accounts and took its groups away (#635)
                                                                     const row = vmid != null && vmAcls.find(a => a.vmid === vmid);
+                                                                    setVmAclSeen(row || null);
                                                                     if (row) {
                                                                         setVmAclUsers(row.users || []);
                                                                         setVmAclGroups(row.groups || []);
