@@ -130,39 +130,49 @@ def _authz_object_write(cluster_id, subjects=(), permissions=(), groups=()):
     scoped caller has no business authoring grants at all), the subjects must be inside their
     tenant, and they may not hand out permissions they do not hold themselves."""
     from pegaprox.utils.auth import build_authz_user
+    why = grant_refusal(build_authz_user(request.session.get('user', ''), request.session), cluster_id,
+                        subjects=subjects, permissions=permissions, groups=groups)
+    return (jsonify({'error': why}), 403) if why else None
+
+
+def grant_refusal(caller, cluster_id, subjects=(), permissions=(), groups=()):
+    """_authz_object_write without a request: why `caller` (the identity build_authz_user
+    makes) may not write this grant, or None.
+
+    MK Dec 2026 - a blueprint deploy writes the VM ACL row it was asked for in its job, once
+    the VM is there, and asks this again right before (#1220); one copy of the rules, so the
+    job cannot weigh a grant differently from the routes."""
     from pegaprox.api.helpers import caller_is_scoped
-    caller = build_authz_user(request.session.get('user', ''), request.session)
     if acts_as_admin(caller):
         return None
     if caller_is_scoped(caller, cluster_id):
-        return jsonify({'error': 'Access denied: you cannot manage access rules on this cluster'}), 403
-    _ct = _caller_tenant_or_none()
-    if _ct is not None:
-        # MK Sep 2026 - a GROUP subject is the wildcard case wearing a different hat. Group
-        # names come from LDAP or OIDC and carry no tenant association at all; the grant is
-        # matched by name, so a delegate can hand pool permissions to a group whose members
-        # sit in somebody else's tenant, and neither they nor we can see how far it reaches.
-        # Members who have never logged in are not even in our user table, so counting them
-        # would only look like a check. Same answer as the wildcard below: not a tenant-scoped
-        # decision.
-        for g in groups:
-            if g:
-                return jsonify({'error': 'Access denied: group-based grants require a '
-                                         'global admin'}), 403
-        _users = load_users()
-        for s in subjects:
-            if not s or s == '*':
-                # A wildcard row reaches every account, including other tenants'. That
-                # holds whichever direction the write goes: creating one grants across the
-                # boundary, deleting one revokes across it. Either way it is not a
-                # tenant-scoped decision.
-                return jsonify({'error': 'Access denied: wildcard rules require a global admin'}), 403
-            _t = (_users.get(s) or {}).get('tenant_id', DEFAULT_TENANT_ID)
-            if _t != _ct:
-                return jsonify({'error': f'Access denied: {s} is not in your tenant'}), 403
+        return 'Access denied: you cannot manage access rules on this cluster'
+    # the caller's own tenant, as _caller_tenant_or_none reads it for one below a global admin
+    _ct = (get_db().get_user(caller.get('username', '')) or {}).get('tenant_id', DEFAULT_TENANT_ID)
+    # MK Sep 2026 - a GROUP subject is the wildcard case wearing a different hat. Group
+    # names come from LDAP or OIDC and carry no tenant association at all; the grant is
+    # matched by name, so a delegate can hand pool permissions to a group whose members
+    # sit in somebody else's tenant, and neither they nor we can see how far it reaches.
+    # Members who have never logged in are not even in our user table, so counting them
+    # would only look like a check. Same answer as the wildcard below: not a tenant-scoped
+    # decision.
+    for g in groups:
+        if g:
+            return 'Access denied: group-based grants require a global admin'
+    _users = load_users()
+    for s in subjects:
+        if not s or s == '*':
+            # A wildcard row reaches every account, including other tenants'. That
+            # holds whichever direction the write goes: creating one grants across the
+            # boundary, deleting one revokes across it. Either way it is not a
+            # tenant-scoped decision.
+            return 'Access denied: wildcard rules require a global admin'
+        _t = (_users.get(s) or {}).get('tenant_id', DEFAULT_TENANT_ID)
+        if _t != _ct:
+            return f'Access denied: {s} is not in your tenant'
     _over = [p for p in (permissions or []) if not has_permission(caller, p)]
     if _over:
-        return jsonify({'error': 'Cannot grant permissions you do not hold: ' + ', '.join(_over)}), 403
+        return 'Cannot grant permissions you do not hold: ' + ', '.join(_over)
     return None
 
 

@@ -5,6 +5,9 @@
         // Network, DNS, Confirm), built from the kit of the redesign. Confirm shows what goes to
         // Proxmox VE as the server's preview route builds it, nothing is copied from the server
         // here. Modern, Cloud and classic Corporate keep CreateVmModal (create_modals.js).
+        // LW Dec 2026 - a VM can start from a blueprint picked in General: the wizard then takes the
+        // steps of a blueprint deploy (where to, hardware, network, Cloud-Init, HA and access, confirm) filled
+        // from the blueprint, and deploys it with what was changed (cr_blueprints.js holds the rules). (#1220)
         // ═══════════════════════════════════════════════════════════
 
         const CR_CW_STEPS = {
@@ -948,6 +951,243 @@
             );
         }
 
+        // --- a VM from a blueprint -----------------------------------------------------------------
+
+        // the blueprints the account sees, to pick one from (read when the picker opens first)
+        function CrCwBpPicker({ w }) {
+            const { t } = w;
+            const b = w.bp;
+            const rows = b.list.rows.slice().sort((x, y) => crCompare(x.name || '', y.name || ''));
+            return (
+                <div className="cr-cw-bp" data-cr-cw-bp-list={b.list.state}>
+                    <p className="cr-vc-hint">{t('crCwBpPickHint')}</p>
+                    {(b.list.state === 'loading' || b.list.state === 'idle') && <CrNcState id="cw-bp" kind="loading" />}
+                    {b.list.state === 'error' && <CrNcState id="cw-bp" kind="error" onRetry={b.reload}>{crFill(t('crBpReadFailed'), { reason: b.list.why })}</CrNcState>}
+                    {b.list.state === 'ok' && !rows.length && <CrNcState id="cw-bp-empty" kind="info">{t('crCwBpNone')}</CrNcState>}
+                    {rows.length > 0 && (
+                        <div className="cr-cw-bp-rows" role="list">
+                            {rows.map(r => {
+                                const gone = !crBpIsTpl(r) && r.template_missing;
+                                // the list item holds the button, which stays a button to a screen reader
+                                return (
+                                    <div key={r.id} className="cr-cw-bp-item" role="listitem">
+                                        <button type="button" className="cr-cw-bp-row" disabled={gone}
+                                            title={gone ? t('crBpImageGoneHint') : r.description || undefined} onClick={() => b.pick(r)} data-cr-cw-bp-pick={r.id}>
+                                            <span className="cr-strong">{r.name}</span>
+                                            <span className="cr-cw-bp-meta">{gone ? t('crBpImageGone') : `${crBpSourceText(r, t)} · ${crBpHw(r, t)}`}</span>
+                                        </button>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    )}
+                    {b.manage && <button type="button" className="cr-vc-link" onClick={b.manage} data-cr-cw-bp-manage="">{t('crCwBpManage')}</button>}
+                </div>
+            );
+        }
+
+        const CR_CW_BP_STEPS = ['general', 'hardware', 'network', 'cloudinit', 'access', 'confirm'];
+        const CR_CW_BP_STEP_WORD = { general: 'crCwStepGeneral', hardware: 'crBpGroupHw', network: 'crBpGroupNet', cloudinit: 'crBpGroupCi',
+                                     access: 'crCwBpStepAccess', confirm: 'crCwStepConfirm' };
+
+        // the step of a field of a blueprint deploy (one the checks or a refusal of the server name)
+        function crCwBpStep(field) {
+            if (['cluster_id', 'node', 'storage', 'template_vmid', 'name', 'vmid', 'tags'].includes(field)) return 'general';
+            if (['cores', 'memory', 'disk_gb', 'cpu'].includes(field)) return 'hardware';
+            if (field === 'nics' || /^nic\d/.test(field || '')) return 'network';
+            if (['ciuser', 'sshkeys', 'ip_mode', 'nameserver', 'searchdomain', 'ciupgrade', 'ip', 'gw', 'password'].includes(field)) return 'cloudinit';
+            if (/^ha_/.test(field || '') || field === 'pool' || field === 'access') return 'access';
+            return '';
+        }
+
+        // the words of the settings a deploy changed, once each
+        const crCwBpChangedWords = (keys, t) => [...new Set(keys.map(k => {
+            const lock = CR_BP_DEP_KEYS[k] || k;
+            return t((CR_BP_LOCKS.find(([l]) => l === lock) || [lock, lock])[1]);
+        }))];
+
+        function CrCwBpConfirm({ d, bp }) {
+            const { t } = useTranslation();
+            const e = d.eff;
+            const access = [d.form.pool ? crFill(t('crCwBpPoolSum'), { pool: d.form.pool }) : '',
+                            d.form.users.length ? `${d.form.users.join(', ')} (${t(CR_BP_ACCESS_WORD[d.form.level] || 'crBpAccOperate')})` : ''].filter(Boolean).join(' · ');
+            const tiles = [
+                ['node', t('crVcNode'), d.form.node || '-'], ['vmid', t('crVcVmId'), crBpBlank(d.form.vmid) ? t('crCwBpNextId') : d.form.vmid, 'num'],
+                ['name', t('name'), d.form.name], ['storage', t('crBpFStorage'), d.form.storage || '-'],
+                ['hw', t('crBpColHw'), crBpHw(e, t), 'num'], ['network', t('crCwStepNetwork'), crBpNet(e, t)],
+                ['ip', t('crBpColIp'), t(CR_BP_IP_WORD[d.ipMode] || 'crBpIpDhcp')],
+                ['ha', t('crBpGroupHa'), d.ha ? `${crFill(t('crCwBpHaSum'), { r: e.ha_max_restart, l: e.ha_max_relocate })}${e.ha_group ? ` · ${e.ha_group}` : ''}` : t('crBpHaOff')],
+                ['access', t('crBpGroupAccess'), access || t('crCwBpAccessNone')],
+            ];
+            const words = crCwBpChangedWords(d.changed, t);
+            return (
+                <>
+                    <CrVcSection id="summary" title={t('crCwSecSummary')}>
+                        <div className="cr-vc-state cr-cw-sum" data-cr-cw-bp-summary="">
+                            {tiles.map(([id, k, v, how]) => (
+                                <div key={id} className="cr-vc-kv" data-cr-cw-tile={id}>
+                                    <span>{k}</span>
+                                    <strong className={how === 'num' ? 'cr-cw-num' : undefined} title={String(v)}>{v}</strong>
+                                </div>
+                            ))}
+                        </div>
+                        <p className="cr-vc-hint" data-cr-cw-bp-changed={d.changed.join(' ')}>
+                            {words.length ? crFill(t('crCwBpChanged'), { name: bp.name, list: words.join(', ') }) : crFill(t('crCwBpUnchanged'), { name: bp.name })}
+                        </p>
+                    </CrVcSection>
+                    {!d.tplSrc && <CrBpTemplateHint tpl={d.tpl} />}
+                    <CrBpDeployNotes d={d} bp={bp} />
+                    <div className="cr-cw-startrow">
+                        <CrBpToggle checked={d.form.start && d.canStart} disabled={!d.canStart || d.busy} onChange={x => d.set('start', x)} label={t('crBpFStartNow')} data-cr-bp-dep="start" />
+                        {!d.canStart && <p className="cr-vc-hint">{t('crBpNoStartPerm')}</p>}
+                        {d.canStart && d.ha && d.form.start && <p className="cr-vc-hint">{t('crCwBpHaStarts')}</p>}
+                    </div>
+                </>
+            );
+        }
+
+        // The wizard once a blueprint is picked: the steps of a deploy of it onto this cluster, filled from the
+        // blueprint; a locked setting shows, unchanged. initial: {node, vmid, name} of the wizard so far.
+        // onBack goes back to an empty VM, onOpenGuest(cid, guest) opens the guest a finished deploy made
+        function CrCwBlueprint({ bp, clusterId, clusterName, authFetch, initial, onBack, onClose, onOpenGuest }) {
+            const { t } = useTranslation();
+            const { haReadOnly } = useAuth();
+            const clusters = useMemo(() => [{ id: clusterId, name: clusterName || clusterId, cluster_type: 'proxmox' }], [clusterId, clusterName]);
+            const d = crBpUseDeploy({ bp, clusters, clusterId, authFetch, t, onStarted: () => {}, initial });
+            const [at, setAt] = useState(0);
+            const [reached, setReached] = useState(0);
+            const headRef = useRef(null);
+            const rootRef = useRef(null);
+            const sid = CR_CW_BP_STEPS[at];
+            const bad = (step) => [...Object.keys(d.errs), ...Object.keys(d.ovErrs)].filter(k => crCwBpStep(k) === step);
+            useEffect(() => {
+                const box = rootRef.current && rootRef.current.closest('.cr-sb-dbody');
+                if (box) box.scrollTop = 0;
+                if (headRef.current) headRef.current.focus({ preventScroll: true });
+                // HA and access read the cluster's HA groups, its pools and the accounts when their step opens
+                if (sid === 'access') d.setWant({ ha: true, access: true });
+            }, [at]);
+            // a refusal of the server opens the step of the field it names
+            useEffect(() => {
+                const step = d.server && d.server.field ? crCwBpStep(d.server.field) : '';
+                if (step) setAt(CR_CW_BP_STEPS.indexOf(step));
+            }, [d.server]);
+            // a step after one with an error: that one opens and says what is wrong
+            const go = (n) => {
+                if (d.busy || n === at) return;
+                const first = n > at ? CR_CW_BP_STEPS.slice(0, n).find(x => bad(x).length) : null;
+                if (first) {
+                    d.touch();
+                    setAt(CR_CW_BP_STEPS.indexOf(first));
+                    return;
+                }
+                setAt(n);
+                setReached(r => Math.max(r, n));
+            };
+            const deploy = () => {
+                const first = CR_CW_BP_STEPS.find(x => bad(x).length);
+                if (first) {
+                    d.touch();
+                    setAt(CR_CW_BP_STEPS.indexOf(first));
+                    return;
+                }
+                d.go();
+            };
+            const label = (x) => t(CR_CW_BP_STEP_WORD[x]);
+            const n = bad(sid).length;
+            const why = d.dep ? '' : d.tried && n ? crCwT(t, 'crCwWhyFields', { n }) : haReadOnly && sid === 'confirm' ? t('crBpStandby') : '';
+            const views = {
+                general: (
+                    <>
+                        <CrVcSection id="bp" title={t('crCwBpSec')}
+                            aside={<button type="button" className="cr-vc-link" onClick={onBack} disabled={d.busy} data-cr-cw-bp-leave="">{t('crCwBpLeave')}</button>}>
+                            <p className="cr-cw-bp-picked" data-cr-cw-bp-picked={bp.id}>
+                                <span className="cr-strong">{bp.name}</span>
+                                <span className="cr-cw-bp-meta">{`${crBpSourceText(bp, t)} · ${crBpHw(bp, t)}`}</span>
+                            </p>
+                            {bp.description && <p className="cr-vc-hint">{bp.description}</p>}
+                            {Array.isArray(bp.locked) && bp.locked.length > 0 && (
+                                <p className="cr-vc-hint" data-cr-cw-bp-locks={bp.locked.join(' ')}>{crFill(t('crCwBpLocked'), { list: crCwBpChangedWords(bp.locked, t).join(', ') })}</p>
+                            )}
+                        </CrVcSection>
+                        <CrVcSection id="where" title={t('crCwBpSecWhere')}>
+                            <div className="cr-nc-form">
+                                <CrBpWhereFields d={d} cluster={false} />
+                                <CrBpTagsField v={d.view} />
+                            </div>
+                            {!d.tplSrc && <CrBpTemplateHint tpl={d.tpl} />}
+                        </CrVcSection>
+                    </>
+                ),
+                hardware: <CrVcSection id="hw" title={t('crBpGroupHw')}><CrBpHwFields v={d.view} /></CrVcSection>,
+                network: (
+                    <CrVcSection id="net" title={t('crBpGroupNet')}>
+                        <CrBpNetFields v={d.view} />
+                        <CrBpDeployNotes d={{ ...d, access: '' }} bp={bp} />
+                    </CrVcSection>
+                ),
+                cloudinit: (
+                    <CrVcSection id="ci" title={t('crBpGroupCi')}>
+                        <CrBpCiFields v={d.view} upgrade />
+                        <div className="cr-nc-form"><CrBpGuestCiFields d={d} /></div>
+                        {d.access && <CrUpdNote tone="info" id="bp-access"><span data-cr-bp-access={bp.created_by || ''}>{d.access}</span></CrUpdNote>}
+                    </CrVcSection>
+                ),
+                access: (
+                    <>
+                        <CrVcSection id="ha" title={t('crBpGroupHa')}><CrBpHaFields v={d.view} ha={d.canHa ? d.haRead : null} can={d.canHa} /></CrVcSection>
+                        <CrVcSection id="acc" title={t('crBpGroupAccess')}><CrBpAccessFields d={d} /></CrVcSection>
+                    </>
+                ),
+                confirm: <CrCwBpConfirm d={d} bp={bp} />,
+            };
+            const done = d.dep && d.done;
+            const footer = d.dep ? (
+                <>
+                    {done && typeof onOpenGuest === 'function' && (
+                        <CrButton variant="primary" onClick={() => onOpenGuest(clusterId, d.guest())} data-cr-bp-open-guest={d.dep.vmid}>{crFill(t('crBpOpenGuest'), { vmid: d.dep.vmid })}</CrButton>
+                    )}
+                    <CrButton onClick={onClose} data-cr-cw-cancel="">{t('close')}</CrButton>
+                </>
+            ) : (
+                <>
+                    <span className="cr-cw-why" data-cr-cw-why="" title={why}>{why}</span>
+                    <CrButton onClick={onClose} disabled={d.busy} data-cr-cw-cancel="">{t('cancel')}</CrButton>
+                    {at > 0 && <CrButton icon={<Icons.ArrowLeft />} onClick={() => setAt(at - 1)} disabled={d.busy} data-cr-cw-back="">{t('back')}</CrButton>}
+                    {sid === 'confirm' ? (
+                        <CrButton variant="primary" icon={<Icons.Play />} onClick={deploy} disabled={d.busy || haReadOnly} data-cr-cw-bp-deploy="">
+                            {d.busy ? t('crBpStarting') : t('crCwBpDeploy')}
+                        </CrButton>
+                    ) : (
+                        <CrButton variant="primary" onClick={() => go(at + 1)} data-cr-cw-next="">{t('next')}</CrButton>
+                    )}
+                </>
+            );
+            return (
+                <CrUpdDialog id="create-qemu" title={crCwT(t, 'crCwTitleVm', { cluster: clusterName || clusterId })}
+                    sub={crFill(t('crCwBpSub'), { name: bp.name, node: d.form.node || '-', id: crCwTrim(d.form.vmid) || '-' })}
+                    busy={d.busy} onCancel={onClose} footer={footer} wide sticky>
+                    <div className="cr-cw" data-cr-cw="bp" data-cr-cw-bp={bp.id} ref={rootRef}>
+                        {d.dep ? <CrBpProgress dep={d.dep} onRow={d.setRow} /> : (
+                            <>
+                                <div className="cr-cw-stepbar">
+                                    <CrSteps id="create-bp" steps={CR_CW_BP_STEPS.map(x => ({ id: x, label: label(x) }))} at={at} reached={reached}
+                                        onPick={d.busy ? null : go} label={t('crCwSteps')} />
+                                </div>
+                                <div className="cr-cw-step" data-cr-cw-step={sid}>
+                                    <h3 tabIndex={-1} className="cr-sr-only" ref={headRef}>{label(sid)}</h3>
+                                    {d.general && <CrUpdNote tone="error" id="cw-bp-server"><span data-cr-cw-server-error="">{d.server.msg}</span></CrUpdNote>}
+                                    <div className="cr-bp-deploy" data-cr-bp-deploy-form={bp.id} data-cr-bp-src={d.tplSrc ? 'template' : 'library'}>
+                                        {views[sid]}
+                                    </div>
+                                </div>
+                            </>
+                        )}
+                    </div>
+                </CrUpdDialog>
+            );
+        }
+
         // --- the VM steps --------------------------------------------------------------------------
 
         function CrCwVmGeneral({ w }) {
@@ -956,7 +1196,10 @@
             return (
                 <>
                     <CrVcSection id="quick" title={t('crCwSecQuick')}
-                        aside={w.onBlueprints ? <button type="button" className="cr-vc-link" onClick={w.onBlueprints} data-cr-cw-blueprints="">{t('crCwFromBlueprint')}</button> : null}>
+                        aside={w.bp ? (
+                            <button type="button" className="cr-vc-link" onClick={w.bp.toggle} aria-expanded={w.bp.open} data-cr-cw-blueprints="">{t('crCwFromBlueprint')}</button>
+                        ) : w.onBlueprints ? <button type="button" className="cr-vc-link" onClick={w.onBlueprints} data-cr-cw-blueprints="">{t('crCwFromBlueprint')}</button> : null}>
+                        {w.bp && w.bp.open && <CrCwBpPicker w={w} />}
                         <div className="cr-cw-presets" role="group" aria-label={t('crCwSecQuick')}>
                             {CR_CW_PRESETS.map(p => {
                                 const I = Icons[p.icon];
@@ -2297,7 +2540,8 @@
 
         // --- the wizard ----------------------------------------------------------------------------
 
-        function CrCreateGuest({ vmType, clusterId, clusterName, nodes, initialNode, onCreate, onClose, onBlueprints }) {
+        // authFetch: for a VM from a blueprint (its picker and deploy), onOpenGuest(cid, guest): the guest it made
+        function CrCreateGuest({ vmType, clusterId, clusterName, nodes, initialNode, onCreate, onClose, onBlueprints, authFetch, onOpenGuest }) {
             const { t } = useTranslation();
             const { getAuthHeaders, user, isAdmin, haReadOnly } = useAuth();
             const kind = vmType === 'lxc' ? 'lxc' : 'qemu';
@@ -2307,6 +2551,19 @@
             const canPool = holds('pool.assign');
             const canStart = holds('vm.start');
             const canImport = holds('storage.view');
+            // LW Dec 2026 - a VM from a blueprint: the list is read when the picker opens first
+            const canBp = kind === 'qemu' && typeof authFetch === 'function' && holds('vm.create');
+            const [bpList, setBpList] = useState({ state: 'idle', rows: [], why: '' });
+            const [bpOpen, setBpOpen] = useState(false);
+            const [bpPicked, setBpPicked] = useState(null);
+            const readBps = () => {
+                setBpList({ state: 'loading', rows: [], why: '' });
+                crDriftRead(authFetch, `${API_URL}/blueprints`).then(read => {
+                    if (!alive.current) return;
+                    setBpList(read.state === 'ok' ? { state: 'ok', rows: Array.isArray(read.body.blueprints) ? read.body.blueprints : [], why: '' }
+                        : { state: 'error', rows: [], why: crDriftReadText(read, t) });
+                });
+            };
 
             const [f, setF] = useState(() => (kind === 'qemu' ? crCwVmStart('') : crCwCtStart('')));
             const check = kind === 'qemu' ? crCwCheckVm : crCwCheckCt;
@@ -2823,6 +3080,8 @@
             const w = {
                 t, kind, f, at, rd, reload, images, hw, nodeRows, pools, clusterTags, haGroups, range, preset, osNote,
                 canHa, canPool, canStart, canImport, isAdmin: !!isAdmin, rootRefused, drivers, preview: pv, diskGib, onBlueprints, busy,
+                bp: canBp ? { open: bpOpen, list: bpList, reload: readBps, pick: setBpPicked, manage: onBlueprints,
+                              toggle: () => { setBpOpen(o => !o); if (bpList.state === 'idle') readBps(); } } : null,
                 set, setMany, setWith, setDisk, addDisk, removeDisk, setOs, setDrivers, applyPreset, checkVmid, go, editIn, templates,
                 onRetry: onConfirm && !busy ? runPreview : null,
                 onRootAccept: onConfirm && rootRefused && !rootAck && !busy ? () => { rootErr.current = null; setRootAck(true); setSrvErr(null); } : null,
@@ -2834,6 +3093,13 @@
                                          'aria-describedby': errMap[field] ? `${crCwFieldId(field)}-err` : undefined }),
                 fold,
             };
+            if (bpPicked) {
+                return (
+                    <CrCwBlueprint bp={bpPicked} clusterId={clusterId} clusterName={clusterName} authFetch={authFetch} onClose={onClose}
+                        initial={{ node: f.node, vmid: crCwTrim(f.vmid), name: crCwTrim(f.name) }} onBack={() => setBpPicked(null)}
+                        onOpenGuest={onOpenGuest} />
+                );
+            }
             const View = CR_CW_STEP_VIEW[kind][sid];
             const label = (s) => t(CR_CW_STEP_WORD[s]);
             const nodeNow = f.node || '-';

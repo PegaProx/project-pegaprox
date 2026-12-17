@@ -9110,6 +9110,10 @@
             );
         }
 
+        // LW Dec 2026 - the Add dialog of the template library, empty: what it opens with and goes back to
+        const TPL_ADD_EMPTY = { name: '', description: '', distro: '', version: '', image_url: '', default_user: 'root',
+                                cores: 2, memory: 2048, disk_gb: 10, tags: '', sha256: '' };
+
         // NS May 2026 — Cloud-Init Template Library.
         // Curated catalog of cloud images. Pick one, target cluster + node + storage,
         // backend SSHs in and runs the qm pipeline (download → import → cloudinit drive
@@ -9128,12 +9132,13 @@
             const [form, setForm] = React.useState({ node: '', storage: '', vmid: '', name: '' });
             const [submitting, setSubmitting] = React.useState(false);
             const [showAdd, setShowAdd] = React.useState(false);
-            const [addForm, setAddForm] = React.useState({
-                name: '', description: '', distro: '', version: '',
-                image_url: '', default_user: 'root',
-                cores: 2, memory: 2048, disk_gb: 10, tags: '',
-            });
+            const [addForm, setAddForm] = React.useState(TPL_ADD_EMPTY);
             const [adding, setAdding] = React.useState(false);
+            // LW Dec 2026 - the custom image the Add dialog changes, null while it adds one; the button that
+            // opened the dialog gets the focus back when it closes
+            const [editing, setEditing] = React.useState(null);
+            const addOpener = React.useRef(null);
+            const addLayer = React.useRef(null);
 
             const load = async () => {
                 if (!clusterId) return;
@@ -9240,9 +9245,38 @@
                 'alpine': 'border-purple-500/40',
             }[d] || 'border-proxmox-border');
 
+            // the Add dialog filled with a custom image of the catalog: its id stays, the blueprints that name
+            // it keep it (the URL comes as the catalog shows it, the server keeps a login it hides)
+            const openEdit = (tpl) => {
+                addOpener.current = document.activeElement;
+                setEditing(tpl);
+                setAddForm({ name: tpl.name || '', description: tpl.description || '', distro: tpl.distro === 'custom' ? '' : tpl.distro || '',
+                             version: tpl.version || '', image_url: tpl.image_url || '', default_user: tpl.default_user || 'root',
+                             cores: tpl.cores ?? 2, memory: tpl.memory ?? 2048, disk_gb: tpl.disk_gb ?? 10,
+                             tags: (tpl.tags || []).filter(x => x !== 'custom').join(', '), sha256: tpl.sha256 || '' });
+                setShowAdd(true);
+            };
+            const closeAdd = () => {
+                setShowAdd(false);
+                setEditing(null);
+                setAddForm(TPL_ADD_EMPTY);
+                const back = addOpener.current;
+                addOpener.current = null;
+                if (back && typeof back.focus === 'function' && document.contains(back)) setTimeout(() => back.focus(), 0);
+            };
+            useEscapeToClose(showAdd && !adding, closeAdd, addLayer);
+
             const submitAdd = async () => {
                 if (!addForm.name.trim() || !addForm.image_url.trim()) {
                     addToast(t('templateAddRequired') || 'Name and Image URL are required', 'error');
+                    return;
+                }
+                if (addForm.sha256.trim() && !/^[0-9a-fA-F]{64}$/.test(addForm.sha256.trim())) {
+                    addToast(t('crImgErrSha'), 'error');
+                    return;
+                }
+                if (editing && crImgMaskedEdit(addForm.image_url, editing.image_url)) {
+                    addToast(t('crImgErrMasked'), 'error');
                     return;
                 }
                 setAdding(true);
@@ -9258,20 +9292,18 @@
                         memory: parseInt(addForm.memory, 10) || 2048,
                         disk_gb: parseInt(addForm.disk_gb, 10) || 10,
                         tags: addForm.tags.split(',').map(s => s.trim()).filter(Boolean),
+                        sha256: addForm.sha256.trim(),
+                        // the URL and checksum the dialog opened with, so an old form puts back none saved since
+                        ...(editing ? { was: { image_url: editing.image_url || '', sha256: editing.sha256 || '' } } : {}),
                     };
-                    const r = await authFetch(`${API_URL}/templates/custom`, {
-                        method: 'POST',
+                    const r = await authFetch(editing ? `${API_URL}/templates/custom/${encodeURIComponent(editing.id)}` : `${API_URL}/templates/custom`, {
+                        method: editing ? 'PUT' : 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(body),
                     });
                     if (r?.ok) {
-                        addToast(t('templateAdded') || 'Template added', 'success');
-                        setShowAdd(false);
-                        setAddForm({
-                            name: '', description: '', distro: '', version: '',
-                            image_url: '', default_user: 'root',
-                            cores: 2, memory: 2048, disk_gb: 10, tags: '',
-                        });
+                        addToast(editing ? t('crImgSaved') : (t('templateAdded') || 'Template added'), 'success');
+                        closeAdd();
                         await load();
                     } else {
                         const d = r ? await r.json().catch(() => ({})) : {};
@@ -9308,7 +9340,7 @@
                         </div>
                         <div className="flex gap-2">
                             {canAct && (
-                                <button onClick={() => setShowAdd(true)}
+                                <button onClick={() => { addOpener.current = document.activeElement; setShowAdd(true); }}
                                     className="px-3 py-1.5 bg-proxmox-card border border-proxmox-border text-gray-300 hover:text-white rounded-lg text-sm flex items-center gap-1.5">
                                     <Icons.Plus className="w-3.5 h-3.5" />
                                     {t('templateAddCustom') || 'Add Custom'}
@@ -9337,6 +9369,13 @@
                                             <Icons.Trash className="w-3.5 h-3.5" />
                                         </button>
                                     )}
+                                    {tpl.custom && canAct && (
+                                        <button type="button" onClick={() => openEdit(tpl)} data-tpl-edit={tpl.id}
+                                            className="absolute top-2 right-8 p-1 text-gray-500 hover:text-white rounded"
+                                            title={crFill(t('crImgEditTitle'), { name: tpl.name })} aria-label={crFill(t('crImgEditTitle'), { name: tpl.name })}>
+                                            <Icons.Edit className="w-3.5 h-3.5" />
+                                        </button>
+                                    )}
                                     <div className="flex items-start justify-between mb-2">
                                         <div>
                                             <div className="text-sm font-semibold text-white flex items-center gap-1.5">
@@ -9350,7 +9389,7 @@
                                             <div className="text-xs text-gray-500 mt-0.5">{tpl.description}</div>
                                         </div>
                                         {owned && (
-                                            <span className="text-[10px] px-2 py-0.5 bg-green-500/15 text-green-400 rounded mr-6">
+                                            <span className="text-[10px] px-2 py-0.5 bg-green-500/15 text-green-400 rounded mr-6" style={tpl.custom && canAct ? { marginRight: 52 } : undefined}>
                                                 {t('templateAlreadyDeployed') || 'deployed'}
                                             </span>
                                         )}
@@ -9412,15 +9451,19 @@
 
                     {/* Add Custom modal */}
                     {showAdd && (
-                        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={() => !adding && setShowAdd(false)}>
-                            <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-5 w-full max-w-lg max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
-                                <h3 className="text-base font-semibold text-white mb-1 flex items-center gap-2">
-                                    <Icons.Plus className="w-4 h-4 text-proxmox-orange" />
-                                    {t('templateAddCustom') || 'Add Custom Template'}
+                        <div ref={addLayer} className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={() => !adding && closeAdd()}>
+                            <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-5 w-full max-w-lg max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}
+                                role="dialog" aria-modal="true" aria-labelledby="tpl-add-title" data-tpl-add={editing ? editing.id : ''}>
+                                <h3 id="tpl-add-title" className="text-base font-semibold text-white mb-1 flex items-center gap-2">
+                                    {editing ? <Icons.Edit className="w-4 h-4 text-proxmox-orange" /> : <Icons.Plus className="w-4 h-4 text-proxmox-orange" />}
+                                    {editing ? crFill(t('crImgEditTitle'), { name: editing.name }) : (t('templateAddCustom') || 'Add Custom Template')}
                                 </h3>
                                 <p className="text-xs text-gray-500 mb-4">
-                                    {t('templateAddDesc') || 'Add your own cloud image to the catalog. Anything Proxmox can wget + qm importdisk works.'}
+                                    {editing ? t('crImgEditDesc') : (t('templateAddDesc') || 'Add your own cloud image to the catalog. Anything Proxmox can wget + qm importdisk works.')}
                                 </p>
+                                {editing && (addForm.image_url.trim() !== (editing.image_url || '') || addForm.sha256.trim().toLowerCase() !== (editing.sha256 || '')) && (
+                                    <div className="bg-blue-500/10 border border-blue-500/30 rounded p-2 mb-3 text-[11px] text-blue-300" data-tpl-edit-moved="">{t('crImgEditMoved')}</div>
+                                )}
                                 <div className="space-y-3">
                                     <div>
                                         <label className="text-xs text-gray-400 block mb-1">{t('name') || 'Name'} *</label>
@@ -9496,16 +9539,24 @@
                                             placeholder="lts, recommended, internal"
                                             className="w-full px-3 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
                                     </div>
+                                    <div>
+                                        <label htmlFor="tpl-add-sha256" className="text-xs text-gray-400 block mb-1">{t('crImgFSha')}</label>
+                                        <input id="tpl-add-sha256" type="text" value={addForm.sha256} maxLength={64} spellCheck={false} data-tpl-sha256=""
+                                            onChange={e => setAddForm({...addForm, sha256: e.target.value})}
+                                            placeholder={t('optional') || 'optional'}
+                                            className="w-full px-3 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm font-mono" />
+                                        <div className="text-[10px] text-gray-600 mt-1">{t('crImgFShaHint')}</div>
+                                    </div>
                                 </div>
                                 <div className="flex justify-end gap-2 mt-5">
-                                    <button onClick={() => setShowAdd(false)} disabled={adding}
+                                    <button onClick={closeAdd} disabled={adding}
                                         className="px-3 py-1.5 text-sm text-gray-400 hover:text-white">
                                         {t('cancel') || 'Cancel'}
                                     </button>
-                                    <button onClick={submitAdd} disabled={adding || !addForm.name.trim() || !addForm.image_url.trim()}
+                                    <button onClick={submitAdd} disabled={adding || !addForm.name.trim() || !addForm.image_url.trim()} data-tpl-add-go=""
                                         className="px-3 py-1.5 bg-proxmox-orange hover:bg-orange-600 disabled:opacity-50 text-white text-sm rounded flex items-center gap-1.5">
-                                        {adding ? <Icons.RotateCw className="w-3.5 h-3.5 animate-spin" /> : <Icons.Plus className="w-3.5 h-3.5" />}
-                                        {t('templateAdd') || 'Add'}
+                                        {adding ? <Icons.RotateCw className="w-3.5 h-3.5 animate-spin" /> : editing ? <Icons.Save className="w-3.5 h-3.5" /> : <Icons.Plus className="w-3.5 h-3.5" />}
+                                        {editing ? t('save') : (t('templateAdd') || 'Add')}
                                     </button>
                                 </div>
                             </div>
@@ -33822,6 +33873,8 @@
                             initialNode={createVmNode}
                             onCreate={(type, node, body, cid) => handleCreateVm(type, node, body, { coded: true, clusterId: cid })}
                             onBlueprints={crTaskNav ? () => { setShowCreateVm(null); setCreateVmNode(null); crTaskNav.openBlueprints(selectedCluster.id); } : undefined}
+                            authFetch={authFetch}
+                            onOpenGuest={crTaskNav ? (cid, guest) => { setShowCreateVm(null); setCreateVmNode(null); crTaskNav.openGuest(cid, guest); } : undefined}
                             onClose={() => { setShowCreateVm(null); setCreateVmNode(null); }}
                         />
                     ) : (

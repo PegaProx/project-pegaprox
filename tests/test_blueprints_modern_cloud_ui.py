@@ -258,7 +258,9 @@ def test_runtime_a_library_blueprint_is_checked_and_sends_the_body_the_server_ta
         'nics': [{'bridge': 'vmbr0', 'vlan': 30, 'model': 'virtio', 'firewall': False},
                  {'bridge': 'vmbr1', 'vlan': None, 'model': 'e1000', 'firewall': True}],
         'ciuser': 'ops', 'sshkeys': 'ssh-ed25519 AAAAC3Nza key1@lab\necdsa-sha2-nistp256 AAAAE2Vj key2@lab',
-        'ip_mode': 'static', 'nameserver': '10.0.0.53', 'searchdomain': '', 'ciupgrade': True, 'tags': ['app', 'prod'], 'start': False}
+        'ip_mode': 'static', 'nameserver': '10.0.0.53', 'searchdomain': '', 'ciupgrade': True, 'tags': ['app', 'prod'], 'start': False,
+                    # HA off and nothing locked, as a new blueprint starts (#1220)
+                    'ha_enabled': False, 'ha_max_restart': 1, 'ha_max_relocate': 1, 'ha_group': '', 'locked': []}
     assert _wait(page, lambda: page.locator('[data-bp-editor]').count() == 0)
     assert _wait(page, lambda: _row(page, 'n7').count() == 1)
 
@@ -307,7 +309,8 @@ def test_runtime_a_windows_template_blueprint_leaves_out_what_windows_ignores(op
     assert app.server.bodies['/api/blueprints'][-1] == {
         'name': 'win-server', 'description': '', 'source_kind': 'template', 'os': 'windows', 'template_id': '',
         'cores': 4, 'memory': 8192, 'disk_gb': 0, 'cpu': '', 'nics': [], 'ciuser': '', 'sshkeys': '',
-        'ip_mode': 'dhcp', 'nameserver': '', 'searchdomain': '', 'ciupgrade': True, 'tags': [], 'start': True}
+        'ip_mode': 'dhcp', 'nameserver': '', 'searchdomain': '', 'ciupgrade': True, 'tags': [], 'start': True,
+        'ha_enabled': False, 'ha_max_restart': 1, 'ha_max_relocate': 1, 'ha_group': '', 'locked': []}
 
 
 @pytest.mark.parametrize('layout', LAYOUTS)

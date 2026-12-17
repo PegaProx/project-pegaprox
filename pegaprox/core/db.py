@@ -2587,6 +2587,12 @@ class PegaProxDB:
                 )
             ''')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_custom_tpl_created ON custom_cloud_templates(created_at DESC)')
+            # MK Dec 2026 - the checksum a download is held against, and when it was changed
+            cols = [r[1] for r in cursor.execute("PRAGMA table_info(custom_cloud_templates)").fetchall()]
+            if 'sha256' not in cols:
+                cursor.execute("ALTER TABLE custom_cloud_templates ADD COLUMN sha256 TEXT DEFAULT ''")
+            if 'updated_at' not in cols:
+                cursor.execute("ALTER TABLE custom_cloud_templates ADD COLUMN updated_at TEXT")
             logging.info("Ensured custom_cloud_templates table exists")
         except Exception as e:
             logging.error(f"Error creating custom_cloud_templates table: {e}")
@@ -2647,6 +2653,15 @@ class PegaProxDB:
                 cursor.execute("ALTER TABLE vm_blueprints ADD COLUMN source_kind TEXT DEFAULT 'library'")
             if 'os' not in cols:
                 cursor.execute("ALTER TABLE vm_blueprints ADD COLUMN os TEXT DEFAULT 'linux'")
+            # MK Dec 2026 - HA for the VMs of a blueprint, and what a deploy may not change of it
+            for col, alter in (
+                    ('ha_enabled', "ALTER TABLE vm_blueprints ADD COLUMN ha_enabled INTEGER DEFAULT 0"),
+                    ('ha_max_restart', "ALTER TABLE vm_blueprints ADD COLUMN ha_max_restart INTEGER DEFAULT 1"),
+                    ('ha_max_relocate', "ALTER TABLE vm_blueprints ADD COLUMN ha_max_relocate INTEGER DEFAULT 1"),
+                    ('ha_group', "ALTER TABLE vm_blueprints ADD COLUMN ha_group TEXT DEFAULT ''"),
+                    ('locked', "ALTER TABLE vm_blueprints ADD COLUMN locked TEXT DEFAULT '[]'")):
+                if col not in cols:
+                    cursor.execute(alter)
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS blueprint_templates (
                     blueprint_id TEXT NOT NULL,
