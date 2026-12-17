@@ -23,7 +23,8 @@ saved it, or an admin, changes or deletes it.
 - tags, and whether the VM starts after a deploy;
 - **High availability**: whether the VM goes into HA, its max restart and max relocate (0 to 10, 1 by
   default) and an optional HA group. The group is a name of the cluster deployed to; a cluster that
-  keeps HA placement in rules (Proxmox VE 9) takes none, add the VM to a node affinity rule there;
+  keeps HA placement in rules (Proxmox VE 9) takes none, add the VM to a node affinity rule there (a
+  deploy with a group fails there before it clones anything);
 - **Locked at deploy**: which of these settings a deploy may not change. Anything not locked can be
   changed for each VM.
 
@@ -70,11 +71,12 @@ A name that is no account, and one of another tenant for an account below a glob
 same answer (400, `field: access`), and only an account that may hand out VMs at all is told: a
 deploy is no way to find out which names exist. A template build and the clone can take a while, so
 the job weighs the rule again right before it writes it: when the deploying account was disabled,
-deleted or made again under its name, lost `admin.users` or a permission of the rule in the
-meantime, or an account it names was deleted, made again under the same name or moved to another
-tenant, the deploy fails at Access and writes no rule. The pool is weighed the same way: an account
-that was disabled, is gone or made again, lost `pool.assign`, or is now confined on the cluster puts
-the VM into no pool, and the deploy fails at Access.
+held to the Client Portal, deleted or made again under its name, lost `admin.users` or a permission
+of the rule in the meantime, or an account it names was deleted, made again under the same name or
+moved to another tenant, the deploy fails at Access and writes no rule. The pool is weighed the same
+way: an account that was disabled, held to the Client Portal, is gone or made again, lost
+`pool.assign`, or is now confined on the cluster puts the VM into no pool, and the deploy fails at
+Access. A deploy asked for with an API token writes neither once that token is revoked or expired.
 
 The tenant quota counts a VM cloned from a library template that is already on the cluster with the
 disk that template has, which an edit of the image does not change.
@@ -123,8 +125,10 @@ they are, and blueprint deploys there go on cloning them until they are deleted;
 the new URL. With a checksum, a download that has another one is not imported. A login in the image
 URL is shown as `****`; sent back exactly as the catalog shows it now, the stored one stays. A changed
 URL that still has `****` for its login is refused (400, `code: IMAGE_URL_MASKED`): type the whole URL
-with its login. An image URL or checksum someone else saved after you read the image is not written
-over (409, `code: IMAGE_CHANGED`): open the image again. Only the one who added an image, or an admin,
+with its login. An image URL or checksum someone else saved after you opened the image is not written
+over (409, `code: IMAGE_CHANGED`): open the image again. Over the API that takes `was: {image_url,
+sha256}`, the two as the catalog showed them when you read the image; without it, only a change made
+while the request runs is caught. Only the one who added an image, or an admin,
 changes it (`PUT /api/templates/custom/<id>`). Adding, changing and deleting a custom image is in the
 audit log. A build that has started takes the image as it was when the deploy was asked for.
 
