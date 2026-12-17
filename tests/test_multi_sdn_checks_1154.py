@@ -1416,7 +1416,8 @@ def test_a_verify_whose_result_cannot_be_saved_says_so_and_switches_nothing(api,
     _span(db)
     monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(_healthy()))
     real = chk._store
-    monkeypatch.setattr(chk, '_store', lambda scope, kind, result, by: kind != 'verify' and real(scope, kind, result, by))
+    monkeypatch.setattr(chk, '_store', lambda scope, kind, result, by, watch=None:
+                        kind != 'verify' and real(scope, kind, result, by, watch))
     r = _admin(api, seed).post(VERIFY)
     assert r.status_code == 503 and 'could not save' in r.get_json()['error']
     assert chk.watch_of('sp1') is None
@@ -1867,3 +1868,221 @@ def test_the_watch_reads_every_15_minutes_from_a_pass_start_and_at_once_when_pro
     with pytest.raises(_Stop):
         chk._watch_loop()
     assert starts == [1300, 1300 + chk.WATCH_INTERVAL, 1300 + 2 * chk.WATCH_INTERVAL]
+
+
+# --- MK Dec 2026 - the second review: the order of the watch changes, the members at the
+# switch, one write for the result and its baseline, the probes that could not run (#1154)
+
+class _KvFails:
+    """The connection while the watch row cannot be read (`select`) or written (`write`)."""
+    def __init__(self, conn, select=False, write=False):
+        self.conn, self.select, self.write = conn, select, write
+
+    def execute(self, sql, *a):
+        head = sql.lstrip().upper()
+        if self.select and head.startswith('SELECT') and 'PEGAPROX_KV' in head:
+            raise __import__('sqlite3').OperationalError('database is locked')
+        if self.write and head.startswith('INSERT') and 'PEGAPROX_KV' in head:
+            raise __import__('sqlite3').OperationalError('disk I/O error')
+        return self.conn.execute(sql, *a)
+
+    def commit(self):
+        return self.conn.commit()
+
+    def rollback(self):
+        return self.conn.rollback()
+
+
+def test_an_earlier_verify_without_watch_ending_while_a_later_one_reads_leaves_it_the_alerts(
+        api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    side = _verify_side(nodes)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    c = _admin(api, seed)
+    c.post(VERIFY)
+    gen = chk.watch_of('sp1')['gen']
+    # a Verify with {"watch": false} began first; this one begins after it, the session down
+    earlier = next(chk._READS)
+    nodes['pve1'] = DOWN
+    ended = []
+
+    def _exec(mgr, node, *a, **k):
+        if node == 'pve1' and not ended:
+            # the earlier one ends while this one reads: a later one is on its way
+            ended.append(chk._switch_watch('sp1', 'other', False, ['ca', 'cb'], earlier))
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    r = c.post(VERIFY)
+    assert r.status_code == 200, r.get_data(as_text=True)
+    assert ended == ['']
+    # the watch it began under is still on, and the drop it read is alerted
+    assert chk.watch_of('sp1')['gen'] == gen
+    assert [a['cluster_id'] for a in alerts['hook']] == ['ca']
+
+
+def test_a_verify_overtaken_by_one_of_the_new_members_answers_409(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _mgr(api, 'cc', ['pve5'], {'pve5': '10.2.0.5'})
+    _span(db)
+    nodes = dict(_healthy(), pve5=(['10.2.0.5'], _summary({'10.0.0.1': ('Established', 3)}), _vni('10.2.0.5', [])))
+    side = _verify_side(nodes)
+    c = _admin(api, seed)
+    later = []
+
+    def _exec(mgr, node, *a, **k):
+        if node == 'pve1' and not later:
+            later.append(None)
+            # cc joins, and a Verify of the three begins after this one and ends first
+            _members_now(db, ['ca', 'cb', 'cc'])
+            later[0] = c.post(VERIFY)
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    r = c.post(VERIFY)
+    assert later[0].status_code == 200
+    # not a 200 that hands out nothing: the members changed, and it says so
+    assert r.status_code == 409 and 'changed while it was read' in r.get_json()['error']
+    assert chk._stored('sp1', 'verify')['result']['scope'] == ['ca', 'cb', 'cc']
+
+
+def test_a_member_that_comes_before_the_alerts_are_switched_keeps_them_as_they_are(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(_healthy()))
+    c = _admin(api, seed)
+    c.post(VERIFY)
+    gen = chk.watch_of('sp1')['gen']
+    real_settle = chk._settle
+
+    def _settle(*a, **k):
+        got = real_settle(*a, **k)
+        _members_now(db, ['ca', 'cb', 'cc'])   # cc joins once the check is kept
+        return got
+    monkeypatch.setattr(chk, '_settle', _settle)
+    r = c.post(VERIFY, json={'watch': False})
+    assert r.status_code == 409 and 'were not switched' in r.get_json()['error']
+    assert chk.watch_of('sp1')['gen'] == gen
+    # a Stop let in for the two members while cc joins switches nothing either
+    _members_now(db, ['ca', 'cb'])
+    monkeypatch.setattr(chk, '_settle', real_settle)
+    real_access = chk._require_members_access
+
+    def _access(*a, **k):
+        got = real_access(*a, **k)
+        _members_now(db, ['ca', 'cb', 'cc'])
+        return got
+    monkeypatch.setattr(chk, '_require_members_access', _access)
+    r = c.delete(VERIFY)
+    assert r.status_code == 409 and chk.watch_of('sp1')['gen'] == gen
+    assert _audits(db, 'multi_sdn.vnet_watch_off') == []
+
+
+def test_a_verify_whose_baseline_cannot_be_written_keeps_no_result_either(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(nodes))
+    c = _admin(api, seed)
+    c.post(VERIFY)
+    kept, base = chk._stored('sp1', 'verify'), chk.watch_of('sp1')['baseline']
+    nodes['pve1'] = DOWN
+    real = chk._kv_conn
+    monkeypatch.setattr(chk, '_kv_conn', lambda: _KvFails(real(), write=True))
+    r = c.post(VERIFY)
+    assert r.status_code == 503 and 'could not save' in r.get_json()['error']
+    monkeypatch.setattr(chk, '_kv_conn', real)
+    # the result and its baseline went together: neither moved, nothing was alerted
+    assert chk._stored('sp1', 'verify')['result']['read'] == kept['result']['read']
+    assert chk.watch_of('sp1')['baseline'] == base
+    assert c.get(VERIFY).get_json()['status'] == 'ok' and alerts['hook'] == []
+    # the next read compares with the same baseline, and alerts the drop
+    with api.app.app_context():
+        chk._watch_once()
+    assert [a['cluster_id'] for a in alerts['hook']] == ['ca']
+
+
+def test_a_verify_that_cannot_read_the_watch_keeps_nothing_it_did_not_compare(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    nodes = _healthy()
+    side = _verify_side(nodes)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    c = _admin(api, seed)
+    c.post(VERIFY)
+    kept = chk._stored('sp1', 'verify')
+    real = chk._kv_conn
+    # not readable when it begins: no node is read at all
+    monkeypatch.setattr(chk, '_kv_conn', lambda: _KvFails(real(), select=True))
+    calls = len(side.calls)
+    r = c.post(VERIFY)
+    assert r.status_code == 503 and len(side.calls) == calls
+    monkeypatch.setattr(chk, '_kv_conn', real)
+    # not readable once the nodes are read, a session down: kept, it would never be compared
+    nodes['pve1'] = DOWN
+
+    def _exec(mgr, node, *a, **k):
+        monkeypatch.setattr(chk, '_kv_conn', lambda: _KvFails(real(), select=True))
+        return side(mgr, node, *a, **k)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _exec)
+    r = c.post(VERIFY)
+    monkeypatch.setattr(chk, '_kv_conn', real)
+    assert r.status_code == 503 and alerts['hook'] == []
+    assert chk._stored('sp1', 'verify')['result']['read'] == kept['result']['read']
+    monkeypatch.setattr(sshmod, '_pve_node_exec', side)
+    with api.app.app_context():
+        chk._watch_once()
+    assert [a['cluster_id'] for a in alerts['hook']] == ['ca']
+
+
+def test_a_span_that_is_gone_takes_its_watch_order_along(api, db, seed, monkeypatch, alerts):
+    _members(api)
+    _span(db)
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _verify_side(_healthy()))
+    _admin(api, seed).post(VERIFY)
+    assert 'sp1' in chk._intent
+    db.execute('DELETE FROM multi_cluster_vnets WHERE id = ?', ('sp1',))
+    with api.app.app_context():
+        chk._watch_once()
+    assert 'sp1' not in chk._intent and chk.watch_of('sp1') is None
+
+
+def test_a_peer_whose_tcp_or_udp_probe_could_not_run_is_not_counted_as_probed(api, db, seed, monkeypatch):
+    own = _two(api)
+
+    def _say(node, ip):
+        if (node, ip) == ('pve1', '10.1.0.3'):
+            return {'tcp': 'error'}
+        if (node, ip) == ('pve2', '10.0.0.1'):
+            return {'udp': 'error'}
+        return {}
+    monkeypatch.setattr(sshmod, '_pve_node_exec', _node_side(own, _say))
+    body = _admin(api, seed).post(ROUTE, json={'cluster_ids': ['ca', 'cb']}).get_json()
+    checks = {x['node']: x for x in body['checks']}
+    assert {n: (x['planned'], x['probed']) for n, x in checks.items()} == {
+        'pve1': (2, 1), 'pve2': (2, 1), 'pve3': (2, 2)}
+    assert 'could not be probed' in _items(checks['pve1'])['bgp_port']['detail']
+    assert 'could not be probed' in _items(checks['pve2'])['vxlan_port']['detail']
+    assert body['coverage']['not_probed'] == 2
+
+
+def test_the_runbook_applies_on_its_own_after_every_create_line(api, db, seed):
+    _members(api)
+    _span(db)
+    md = _admin(api, seed).get(RUNBOOK).get_data(as_text=True)
+    blocks, block = [], None
+    for line in md.splitlines():
+        if line == '```':
+            if block is None:
+                block = []
+            else:
+                blocks.append(block)
+                block = None
+        elif block is not None:
+            block.append(line)
+    creates = [b for b in blocks if any(x.startswith('pvesh create') for x in b)]
+    applies = [b for b in blocks if 'pvesh set /cluster/sdn' in b]
+    # one of each per member: the apply is never pasted along with the lines that create
+    assert len(creates) == 2 and len(applies) == 2
+    assert all(b == ['pvesh set /cluster/sdn'] for b in applies)
+    assert md.index('pvesh set /cluster/sdn') > md.index('pvesh create /cluster/sdn/vnets/evpn1/subnets')

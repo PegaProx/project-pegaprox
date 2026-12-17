@@ -93,6 +93,8 @@ class _EvpnServer(_FakeServer):
         # nodes take their time, and a read of the span can be overtaken by a Verify (#1154)
         self.hold = set()
         self.held_back = []
+        # (status, body) for the next POSTs of Verify instead of a new check
+        self.verify_refused = None
 
     def let_go(self):
         held, self.held_back = self.held_back, []
@@ -114,6 +116,9 @@ class _EvpnServer(_FakeServer):
             if path.endswith('/runbook'):
                 return route.fulfill(status=200, body=RUNBOOK, headers={
                     'Content-Type': 'text/markdown', 'Content-Disposition': 'attachment; filename="evpn-evpn10-runbook.md"'})
+            if req.method == 'POST' and self.verify_refused:
+                status, data = self.verify_refused
+                return route.fulfill(status=status, body=json.dumps(data), headers={'Content-Type': 'application/json'})
             if req.method == 'POST':
                 self.kept = dict(VERIFIED, watch={'by': 'admin', 'at': '2026-12-15T10:00:00'})
             elif req.method == 'DELETE':
@@ -487,6 +492,27 @@ def test_verify_cannot_start_while_a_stop_of_the_span_is_on_its_way(open_evpn):
     panel.locator('[data-evpn-watch="off"]').wait_for(timeout=5000)
     assert not verify.is_disabled()
     assert app.server.calls.count(('POST', '/api/multi-sdn/vnets/n1/verify')) == posts
+    assert not app.errors, app.errors
+
+
+def test_a_verify_the_members_changed_under_shows_what_the_server_keeps_now(open_evpn):
+    app = open_evpn('corporate-redesigned')
+    page = app.page
+    page.get_by_text('evpn10').first.click()
+    panel = page.locator('[data-evpn-verify="n1"]')
+    panel.wait_for(timeout=5000)
+    panel.get_by_role('button', name='Verify').click()
+    panel.locator('[data-evpn-verify-status="issues"]').wait_for(timeout=5000)
+    # a member joins while the next Verify reads: the server keeps no check of the new members
+    app.server.kept = {'status': 'not_checked', 'clusters': [], 'checked_at': None, 'checked_by': None,
+                       'watch': {'by': 'admin', 'at': '2026-12-15T10:00:00'}}
+    app.server.verify_refused = (409, {'error': 'The member clusters of the span changed while it was read'})
+    panel.get_by_role('button', name='Verify').click()
+    panel.get_by_text('changed while it was read').wait_for(timeout=5000)
+    # the check of the old members goes; the alerts stay as the server has them
+    page.wait_for_function('() => !document.querySelector("[data-evpn-verify-status]")', timeout=5000)
+    assert 'Not checked yet.' in panel.inner_text()
+    assert panel.locator('[data-evpn-watch="on"]').count() == 1
     assert not app.errors, app.errors
 
 

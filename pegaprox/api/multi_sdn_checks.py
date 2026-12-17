@@ -246,13 +246,26 @@ def _body():
 # ---------------------------------------------------------------------------
 # stored results (per host) and the watch (shared with the standbys)
 # ---------------------------------------------------------------------------
-def _store(scope, kind, result, by):
+def _store(scope, kind, result, by, watch=None):
+    """Keeps a result. `watch`: the watch of span `scope` with the baseline this result moved
+    on, written in the same transaction, so a Verify keeps both or neither (#1154)."""
+    conn = None
     try:
-        get_db().execute(f'INSERT OR REPLACE INTO {RESULTS_TABLE} (scope, kind, result, checked_by, checked_at) '
-                         'VALUES (?, ?, ?, ?, ?)',
-                         (str(scope), kind, json.dumps(result), by or '', datetime.now().isoformat()))
+        conn = _kv_conn() if watch is not None else get_db().conn
+        conn.execute(f'INSERT OR REPLACE INTO {RESULTS_TABLE} (scope, kind, result, checked_by, checked_at) '
+                     'VALUES (?, ?, ?, ?, ?)',
+                     (str(scope), kind, json.dumps(result), by or '', datetime.now().isoformat()))
+        if watch is not None:
+            conn.execute('INSERT OR REPLACE INTO pegaprox_kv (k, v) VALUES (?, ?)',
+                         (WATCH_KV + str(scope), json.dumps(watch)))
+        conn.commit()
         return True
     except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         logging.warning(f"[MultiSDN] the {kind} result of {scope} was not stored: {type(e).__name__}: {e}")
         return False
 
@@ -835,6 +848,9 @@ def underlay_items(raw, targets, vnet_mtu, labels, cut_off=False, missing=(), no
         if untested:
             detail += f'; not tested toward {_names(untested, labels)} (no ping answer)'
         mtu = _item('mtu', _mtu_label(vnet_mtu), _partial(carried, lost + untested), detail + lost_note)
+    # MK Dec 2026 - a peer whose TCP or UDP probe could not run came back, but was not
+    # probed: the ready count goes by these numbers, as the items say "could not be probed"
+    counts = (len(todo), len([t for t in probed if t not in odd and t not in failed]))
 
     # the peers with something to say, not all of them: 200 nodes times 200 peers is too
     # much to hand out and keep for every check
@@ -1588,62 +1604,80 @@ def _settle(vid, fresh, by, gen, watched_only=False):
     read began under (None: the span was not watched then). Under one lock, so a watch pass
     and a Verify click never compare with the same baseline and one drop raises one alert:
 
-    - a read that began before the one kept is dropped ('older'): the later read stands, as
-      the result and as the baseline;
     - a read of other members than the span has now (one came or left while it read, or
-      the span is gone) is dropped too ('changed'): kept, it would pass a member it never
-      read, and its drops would name one that left;
+      the span is gone) is dropped ('changed'): kept, it would pass a member it never
+      read, and its drops would name one that left. Asked first, so a Verify overtaken by
+      a later one of the new members says so instead of handing out nothing;
+    - a read that began before the one kept is dropped too ('older'): the later read
+      stands, as the result and as the baseline;
     - drops count only for the watch the read began under: one stopped meanwhile (or
       stopped and switched on again) raises nothing, and with `watched_only` the read is
       not even kept ('stopped');
     - the baseline (pegaprox_kv, so a promoted standby has it) moves on for each node that
       was read, the rest keep theirs (baseline_after);
     - nothing is settled before it is written: where the result or the baseline could not
-      be saved nothing is alerted ('unsaved'), and the next read compares with the same
-      baseline again."""
+      be saved, or the watch the read began under could not be read, nothing is kept or
+      alerted ('unsaved'), and the next read compares with the same baseline again."""
     with _settle_lock:
-        prior = _stored(vid, 'verify')
-        if prior and _started_after(prior['result'], fresh):
-            return {}, 'older'
         span = _load_span(vid)
         members = (span or {}).get('member_clusters') or []
         if not span or set(members) != set(fresh.get('scope') or []):
+            if not span:
+                _intent.pop(str(vid), None)
             return {}, 'changed'
-        w = watch_of(vid)
+        prior = _stored(vid, 'verify')
+        if prior and _started_after(prior['result'], fresh):
+            return {}, 'older'
+        w, read = _watch_read(vid)
+        if not read and gen is not None:
+            return {}, 'unsaved'
         live = w if (w and gen is not None and w.get('gen') == gen) else None
         if watched_only and not live:
             return {}, 'stopped'
-        drops, base = {}, None
+        drops, moved = {}, None
         if live:
             drops = dropped_sessions(live.get('baseline'), fresh)
             base = baseline_after(fresh, live.get('baseline'), members)
-        if not _store(vid, 'verify', fresh, by):
+            if base != (live.get('baseline') or {}):
+                moved = dict(live, baseline=base)
+        if not _store(vid, 'verify', fresh, by, moved):
             return {}, 'unsaved'
-        if live and base != (live.get('baseline') or {}):
-            if not _set_watch(vid, dict(live, baseline=base)):
-                return {}, 'unsaved'
     return drops, 'kept'
 
 
 # MK Dec 2026 - per span, the number of the last watch change asked for: a Stop takes a new
-# one, a Verify the one its read began with. A Verify that ends after a later Stop or Verify
-# switches nothing, whichever way it would have, and one that began after a Stop still
-# switches the alerts on (#1154)
+# one, a Verify one before it reads (_ask_watch). A Verify that ends after a later Stop, or
+# after a later Verify began, switches nothing, whichever way it would have, and one that
+# began after a Stop still switches the alerts on. A span that is gone takes its entry
+# along (#1154)
 _intent = {}
+
+
+def _ask_watch(vid):
+    """The number of the watch change a Verify of `vid` asks for, taken before it reads: an
+    earlier Verify that ends while this one reads leaves the alerts to this one."""
+    with _settle_lock:
+        seq = next(_READS)
+        _intent[str(vid)] = seq
+        return seq
 
 
 def _switch_watch(vid, user, want, members, seq=None):
     """Switches the watch of `vid` on (with the baseline of the kept result) or off: 'on',
-    'off', '' where it already was or a change asked for later stands, None where it could
-    not be read or written. `seq`: the number the read of a Verify began with; None for a
-    Stop, which is asked now. Under the settle lock: a watch pass settles before or after
-    it, never across it."""
+    'off', '' where it already was or a change asked for later stands, 'changed' where the
+    span has other members than `members` (the ones the caller was let in for) or is gone,
+    None where it could not be read or written. `seq`: the number a Verify took with
+    _ask_watch; None for a Stop, which is asked now. Under the settle lock: a watch pass
+    settles before or after it, never across it."""
     with _settle_lock:
         key = str(vid)
         if seq is None:
             seq = next(_READS)
         elif seq < _intent.get(key, 0):
             return ''
+        span = _load_span(vid)
+        if not span or set(span.get('member_clusters') or []) != set(members or []):
+            return 'changed'
         w, read = _watch_read(vid)
         if not read:
             # not known whether it is on: a start would replace a watch and its baseline,
@@ -1681,6 +1715,9 @@ def _verify_answer(vid, rec):
 _UNSAVED = 'The check ran, but this instance could not save its result; the peer alerts were not switched'
 _CHANGED = ('The member clusters of the span changed while it was read, so this check was not kept and the '
             'peer alerts were not switched. Verify again')
+_CHANGED_SWITCH = ('The member clusters of the span changed meanwhile, so the peer alerts were not switched. '
+                   'Try again with the members the span has now')
+_WATCH_UNREAD = 'This instance could not read the peer alerts of the span; nothing was read on the nodes'
 
 
 @bp.route('/api/multi-sdn/vnets/<vid>/verify', methods=['POST'])
@@ -1702,10 +1739,12 @@ def verify_multi_vnet(vid):
     Stop or a later Verify that came while this one read: it switches nothing then.
 
     Body, a JSON object or none: {"watch": false} checks without watching (and ends a
-    watch). 503 where the result could not be saved, or this instance lost the active
-    role while it read (HA_NO_LEASE); 409 where the members of the span changed while it
-    read. Nothing is kept, switched or alerted then. Needs sdn.manage and admin.settings
-    and every member unconfined; the check and switching the watch are audited.
+    watch). 503 where the watch could not be read (before any node is), the result could
+    not be saved, or this instance lost the active role while it read (HA_NO_LEASE); 409
+    where the members of the span changed while it read. Nothing is kept, switched or
+    alerted then. 409 as well where they changed after the result was kept: the alerts
+    are not switched then. Needs sdn.manage and admin.settings and every member
+    unconfined; the check and switching the watch are audited.
     """
     rec = _load_span(vid)
     if not rec:
@@ -1723,7 +1762,12 @@ def verify_multi_vnet(vid):
         return jsonify({'error': err}), 400
     want_watch = body.get('watch', True) is not False
     user = _caller()
-    was = watch_of(vid)
+    # MK Dec 2026 - a watch that could not be read is not taken for none: the drops of this
+    # read would go uncompared while the alerts stay on (#1154)
+    was, read = _watch_read(vid)
+    if not read:
+        return jsonify({'error': _WATCH_UNREAD}), 503
+    seq = _ask_watch(vid)
     result = verify_span(rec)
     # MK Dec 2026 - the role can go while the nodes are read, as in the watch: a former
     # active keeps, alerts and switches nothing, the one after it compares as before (#1154)
@@ -1745,8 +1789,9 @@ def verify_multi_vnet(vid):
               f"{sm.get('established', 0)} of {sm.get('sessions', 0)} BGP sessions established"
               + (', a later check stands' if outcome == 'older' else ''))
     # as asked, unless a Stop or a later Verify came while this one read: that one stands
-    switched = _switch_watch(vid, user, want_watch, rec.get('member_clusters') or [],
-                             (result.get('read') or {}).get('seq'))
+    switched = _switch_watch(vid, user, want_watch, rec.get('member_clusters') or [], seq)
+    if switched == 'changed':
+        return jsonify({'error': _CHANGED_SWITCH}), 409
     if switched is None:
         return jsonify({'error': 'The check is saved, but the peer alerts could not be switched '
                                  + ('on' if want_watch else 'off')}), 503
@@ -1780,7 +1825,8 @@ def stop_multi_vnet_watch(vid):
     """Stops watching a cross-cluster EVPN vNet for BGP peers that go down; a read of the
     watch still under way raises nothing after it, and neither does a Verify that began
     before it. The last check stays. Audited. 503 where the watch could not be read or
-    written. Same rights as the check."""
+    written, 409 where the members of the span changed meanwhile. Same rights as the
+    check."""
     rec = _load_span(vid)
     if not rec:
         return jsonify({'error': 'not found'}), 404
@@ -1788,6 +1834,8 @@ def stop_multi_vnet_watch(vid):
     if deny:
         return deny
     switched = _switch_watch(vid, _caller(), False, rec.get('member_clusters') or [])
+    if switched == 'changed':
+        return jsonify({'error': _CHANGED_SWITCH}), 409
     if switched is None:
         return jsonify({'error': 'The peer alerts could not be switched off'}), 503
     if switched == 'off':
@@ -1811,6 +1859,7 @@ def _watch_span(vid):
         if not rec:
             _set_watch(vid, None)
             _forget(vid, 'verify')
+            _intent.pop(str(vid), None)
             return
         if not rec.get('enabled', True) or not rec.get('member_clusters'):
             return
@@ -1966,8 +2015,10 @@ def runbook(rec, user):
         '## Objects per cluster',
         '',
         'Each member carries the same three objects and the subnets, made through the Proxmox VE API. '
-        'The pvesh lines do the same by hand on one node of the cluster; the last one applies the SDN '
-        'configuration, which reloads it on every node of that cluster.',
+        'The pvesh lines make them by hand on one node of the cluster, one line at a time: where one '
+        'fails (the object is there already, or the cluster refuses it), look at that before the next. '
+        'The apply comes after them, on its own, and only where a line made something: it reloads the '
+        'SDN configuration on every node of that cluster, with every other SDN change pending there.',
         '',
     ]
     ctl, zone, vnet = _controller_body(defn), _zone_body(defn), _vnet_body(defn)
@@ -2009,7 +2060,9 @@ def runbook(rec, user):
                            '--type', 'subnet', *(['--gateway', s['gateway']] if s.get('gateway') else []),
                            *(['--snat', '1'] if s.get('snat') else [])))
     left_out = sum(1 for x in lines if x is None)
-    block = [x for x in lines if x is not None] + ['pvesh set /cluster/sdn']
+    # MK Dec 2026 - the apply is no line of the block: pasted as a whole, it ran after a
+    # create that failed or before an object made by hand (#1154)
+    block = [x for x in lines if x is not None]
 
     for cid in members:
         st = status.get(cid) or {}
@@ -2033,6 +2086,8 @@ def runbook(rec, user):
         if left_out:
             out += [f'{left_out} line(s) left out of the block: a value of the span holds a line break or a code '
                     'fence, which it cannot carry. Make that object by hand.', '']
+        out += ['Once every object is there, and no other SDN change is pending on this cluster that should '
+                'not go live with it, apply:', '', '```', 'pvesh set /cluster/sdn', '```', '']
 
     out += ['## Prerequisites found', '',
             'The last checks this instance ran on the member clusters, from the create form (Run checks). '
