@@ -361,9 +361,10 @@ def end_session_channels(username: str, sids=None, keep: str = None) -> int:
     with _held_ws_lock:
         socks = _hang_up_held([k for k, (user, _ws) in _held_ws.items()
                                if _ends({'user': user, 'sid': _held_ws_sid.get(k)})])
-    for ws in socks:
+    # _hang_up_held hung them up already, with the lock held: a second shutdown found the
+    # socket closed and a second end() of a polling console ended it twice (MK Dec 2026)
+    for _ws in socks:
         logging.info(f"[WS] hung up a WebSocket of '{_sl(username)}' - its session ended")
-        _hang_up(ws)
     return n + len(socks)
 
 
