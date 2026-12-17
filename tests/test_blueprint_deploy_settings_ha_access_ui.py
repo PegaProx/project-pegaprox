@@ -438,6 +438,8 @@ def test_runtime_the_redesign_edits_a_custom_image_in_place(open_app):
     body = app.server.bodies['/api/templates/custom/c0ffee12'][-1]
     assert body['image_url'] == 'https://mirror.example/company-2.qcow2' and body['sha256'] == 'A' * 64
     assert body['tags'] == ['internal'] and body['name'] == 'Company Ubuntu'
+    # and the URL and checksum as the dialog read them: the server holds a stale form against them
+    assert body['was'] == {'image_url': 'https://mirror.example/company.qcow2', 'sha256': ''}
     assert _wait(page, lambda: page.locator('[data-cr-img-add-form]').count() == 0)
     _no_errors(app)
 
@@ -457,6 +459,7 @@ def test_runtime_modern_and_cloud_edit_a_custom_image_on_its_card(open_app, layo
     assert _wait(page, lambda: ('PUT', '/api/templates/custom/c0ffee12') in app.server.calls)
     body = app.server.bodies['/api/templates/custom/c0ffee12'][-1]
     assert body['sha256'] == 'b' * 64 and body['name'] == 'Company Ubuntu' and body['tags'] == ['internal']
+    assert body['was'] == {'image_url': body['image_url'], 'sha256': ''}
     assert _wait(page, lambda: page.locator('[data-tpl-add]').count() == 0)
 
 
@@ -594,7 +597,8 @@ def test_runtime_the_redesign_asks_for_the_whole_url_when_a_hidden_login_would_s
     page.locator('[data-cr-img-a="name"]').fill('Company Ubuntu LTS')
     page.locator('[data-cr-img-add-go]').click()
     assert _wait(page, lambda: ('PUT', '/api/templates/custom/c0ffee12') in app.server.calls)
-    assert app.server.bodies['/api/templates/custom/c0ffee12'][-1]['image_url'] == MASKED
+    sent = app.server.bodies['/api/templates/custom/c0ffee12'][-1]
+    assert sent['image_url'] == MASKED and sent['was']['image_url'] == MASKED
     _no_errors(app)
 
 
