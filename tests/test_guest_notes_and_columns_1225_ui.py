@@ -435,21 +435,30 @@ HOLD = '''({part, method}) => { const real = window.fetch; window.__held = 0; wi
             window.__held++; await gate; window.__released++; }
         return r; }; }'''
 # holds the PUTs of the column choice in the page before they go out (all of them, or the first only)
-# until the test calls window.__open(); counts them, and the reads of the choice that came back
-GATE_PUT = '''first => { const real = window.fetch; window.__waiting = 0; window.__reads = 0;
+# until the test calls window.__open(); counts them, the reads of the choice the page took the answer
+# of and the saves it was answered for. A count goes up a task after the answer, so the code of the
+# page that handles it has run by then
+GATE_PUT = '''first => { const real = window.fetch; window.__waiting = 0; window.__reads = 0; window.__saved = 0;
     const gate = new Promise(ok => { window.__open = ok; });
+    const count = k => setTimeout(() => { window[k]++; }, 0);
     window.fetch = async (...a) => {
         const m = ((a[1] && a[1].method) || 'GET').toUpperCase();
         const cols = String(a[0]).includes('/user/list-columns');
         if (cols && m === 'PUT' && !(first && window.__waiting)) { window.__waiting++; await gate; }
         const r = await real(...a);
-        if (cols && m === 'GET') window.__reads++;
+        if (cols && m === 'GET') { const json = r.json.bind(r); r.json = () => json().then(v => { count('__reads'); return v; }); }
+        if (cols && m === 'PUT') count('__saved');
         return r; }; }'''
 HAS_COL = '''c => [...document.querySelectorAll("table thead th[data-col]")].some(t => t.dataset.col === c)'''
 
 
 def _headers(page):
     return page.locator('table thead th[data-col]').evaluate_all('ts => ts.map(t => t.dataset.col)')
+
+
+def _drawn(page):
+    """Two frames: what the page set before is on the screen."""
+    page.evaluate('() => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)))')
 
 
 def test_runtime_a_late_first_read_does_not_undo_a_change(app_for):
@@ -523,16 +532,16 @@ def test_runtime_a_list_opened_again_while_its_save_is_out_keeps_the_change(app_
     if page.locator('button[title="List View"]').count():
         page.locator('button[title="List View"]').first.click()
     page.locator('table th[data-col="vmid"]').first.wait_for(timeout=5000)
+    # the new list took the server's older answer
     page.wait_for_function('() => window.__reads >= 1', timeout=5000)
-    page.wait_for_timeout(300)
+    _drawn(page)
     assert list_columns.load(app.user) == {}
     assert 'pool' in _headers(page)
     page.evaluate('window.__open()')
-    for _ in range(50):
-        if _puts(app):
-            break
-        page.wait_for_timeout(100)
-    page.wait_for_timeout(300)
+    # and the answer to the save
+    page.wait_for_function('() => window.__saved >= 1', timeout=8000)
+    _drawn(page)
+    assert len(_puts(app)) == 1
     assert 'pool' in _headers(page)
     page.locator('[data-col-picker]').first.click()
     page.locator('[data-col-menu]').wait_for(timeout=3000)
@@ -685,6 +694,28 @@ def test_runtime_notes_search_looks_again_when_another_guest_takes_the_place_of_
     page.wait_for_function('''() => { const rs = document.querySelectorAll("table tbody tr");
         return rs.length === 1 && rs[0].innerText.includes("web03"); }''', timeout=8000)
     assert len([u for u in app.server.urls if '/guest-notes?q=' in u]) > asked
+    assert not app.errors, app.errors
+
+
+def test_runtime_notes_search_looks_again_when_a_container_takes_the_id_of_a_vm(app_for):
+    # MK Dec 2026 - web01 goes and a container comes on its id, with its name, node and state: the
+    # update differs in the type only. The search asks again, the notes found for the VM are not
+    # the container's
+    app = app_for(layout='modern', clock=True)
+    page = app.page
+    _resources(app, 'modern')
+    page.locator('input[placeholder="Search by name or ID..."]').first.fill('notes:sundays')
+    page.wait_for_function(ONLY_WEB01, timeout=6000)
+    asked = len([u for u in app.server.urls if '/guest-notes?q=' in u])
+    _relist(app, lambda rows: [dict(g, type='lxc') if g['vmid'] == 100 else dict(g) for g in rows])
+    page.clock.run_for(16000)
+    for _ in range(80):
+        if len([u for u in app.server.urls if '/guest-notes?q=' in u]) > asked:
+            break
+        page.wait_for_timeout(100)
+    assert len([u for u in app.server.urls if '/guest-notes?q=' in u]) > asked
+    # the container was never read: no hit, and the VM's is gone with it
+    page.wait_for_function('() => !document.querySelector("table tbody").innerText.includes("web01")', timeout=6000)
     assert not app.errors, app.errors
 
 
