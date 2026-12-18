@@ -3006,6 +3006,17 @@
             );
         }
 
+        // LW Dec 2026 (#1244) - what the search of the dialog that adds VMs to a pool looks at:
+        // the id and the name of a VM, each as text, whatever their case. Several words must
+        // all be found, each in one of the two.
+        function poolPickMatches(vm, search) {
+            const words = String(search == null ? '' : search).trim().toLowerCase().split(/\s+/).filter(Boolean);
+            if (!words.length) return true;
+            const said = [vm && vm.vmid, vm && vm.name]
+                .map(v => String(v == null ? '' : v).toLowerCase()).join('\n');
+            return words.every(w => said.includes(w));
+        }
+
         // ═══════════════════════════════════════════════
         // PegaProx - Settings Modal
         // PegaProxSettingsModal (Server, SSL, SMTP, RBAC, Audit, Tenants)
@@ -3138,7 +3149,22 @@
             const [editingPool, setEditingPool] = useState(null);
             const [poolManagerLoading, setPoolManagerLoading] = useState(false);
             const [vmsWithoutPool, setVmsWithoutPool] = useState([]);
+            // LW Dec 2026 (#1244) - the cluster the pool manager is on now. Its lists, the pools and
+            // the VMs without a pool, are those of that cluster and of no other: they are cleared
+            // when the cluster is picked anew, and an answer that comes for a cluster that was
+            // left is dropped. Kept, the guests of one cluster were added to a pool of another
+            const poolListCluster = useRef('');
+            poolListCluster.current = selectedPoolCluster;
+            // LW Dec 2026 (#1244) - the pool whose permissions are shown now, for the same reason:
+            // an answer that comes for a pool that was left since is dropped
+            const poolOfPerms = useRef(null);
+            poolOfPerms.current = selectedPool;
             const [showAddVmToPool, setShowAddVmToPool] = useState(null); // pool_id when open
+            // LW Dec 2026 (#1244) - the dialog that adds VMs to a pool: which are ticked (their
+            // ids as text), what is searched for, and why a VM could not be added last time
+            const [poolPick, setPoolPick] = useState([]);
+            const [poolPickSearch, setPoolPickSearch] = useState('');
+            const [poolPickFailed, setPoolPickFailed] = useState({});
             
             const [filterDate, setFilterDate] = useState('');
             const [snapshotsSubTab, setSnapshotsTab] = useState('overview');
@@ -3794,6 +3820,18 @@
             };
             
             // Pool Permissions functions - MK Jan 2026
+            // LW Dec 2026 (#1244) - a pool of the list of the pools, as the tab and the manager
+            // draw it: an id that is a text, and nothing but a number or a text where it says
+            // how many VMs it holds and what it is for. The route answers such pools; a broken
+            // proxy may answer anything, and an object drawn where a text is expected takes the
+            // whole page down
+            const poolOfList = pool => {
+                if (!pool || typeof pool !== 'object') return false;
+                const id = pool.poolid;
+                if (!(typeof id === 'string' && id)) return false;
+                return ['vms', 'comment'].every(k => pool[k] == null || ['string', 'number'].includes(typeof pool[k]));
+            };
+
             const fetchPools = async (clusterId) => {
                 if (!clusterId) return;
                 try {
@@ -3802,14 +3840,34 @@
                         headers: getAuthHeaders() 
                     });
                     if (r.ok) {
-                        const data = await r.json();
-                        setPools(data);
+                        const data = await r.json().catch(() => null);
+                        // LW Dec 2026 (#1244) - what the route answers is data: the list is an array of
+                        // pools, anything else is no list. Taken as it came, a broken answer took
+                        // the whole page down as soon as the list of the pools was read
+                        if (!Array.isArray(data)) console.warn('The pools came as no list:', data);
+                        // LW Dec 2026 (#1244) - an answer for a cluster that was left since is not the
+                        // list of the pools of the one picked now
+                        if (poolListCluster.current !== clusterId) return;
+                        setPools(Array.isArray(data) ? data.filter(poolOfList) : []);
+                    } else {
+                        // LW Dec 2026 (#1244) - a read the server refused says so: the list stays
+                        // empty, and the tab says that there are no pools
+                        console.warn('The pools did not come:', r.status);
                     }
                 } catch(e) {
                     console.error('Failed to fetch pools:', e);
                 }
             };
             
+            // LW Dec 2026 (#1244) - a permission of the list of a pool, as the panel draws it:
+            // who holds what. Its holder and its permissions are what its buttons send, and a
+            // permission is a text where the panel says its name
+            const poolPermRow = perm => {
+                if (!perm || typeof perm !== 'object') return false;
+                if (!(typeof perm.subject_type === 'string' && perm.subject_type && typeof perm.subject_id === 'string' && perm.subject_id)) return false;
+                return Array.isArray(perm.permissions) && perm.permissions.every(p => typeof p === 'string');
+            };
+
             const fetchPoolPermissions = async (clusterId, poolId) => {
                 if (!clusterId || !poolId) return;
                 try {
@@ -3818,9 +3876,24 @@
                         headers: getAuthHeaders() 
                     });
                     if (r.ok) {
-                        const data = await r.json();
-                        setPoolPermissions(data.permissions || []);
-                        setAvailablePoolPerms(data.available_permissions || []);
+                        const data = await r.json().catch(() => null);
+                        const said = data && typeof data === 'object' ? data : {};
+                        const held = Array.isArray(said.permissions) ? said.permissions : null;
+                        const giveable = Array.isArray(said.available_permissions) ? said.available_permissions : null;
+                        // LW Dec 2026 (#1244) - what the route answers is data: two lists, of the
+                        // permissions held on the pool and of those that can be given. Anything
+                        // else is no list, and is taken as empty
+                        if (!held || !giveable) console.warn('The permissions of the pool came as no lists:', data);
+                        // LW Dec 2026 (#1244) - an answer for a pool that was left since, by another
+                        // pool picked or by another cluster, tells nothing of the pool picked now.
+                        // Kept, its rows stood under the name of the pool picked since, and their
+                        // buttons went to that pool
+                        if (poolListCluster.current !== clusterId || poolOfPerms.current !== poolId) return;
+                        setPoolPermissions(held ? held.filter(poolPermRow) : []);
+                        setAvailablePoolPerms(giveable ? giveable.filter(text => typeof text === 'string') : []);
+                    } else {
+                        // LW Dec 2026 (#1244) - a read the server refused says so, as with the pools
+                        console.warn('The permissions of the pool did not come:', r.status);
                     }
                 } catch(e) {
                     console.error('Failed to fetch pool permissions:', e);
@@ -3986,47 +4059,101 @@
                 }
             };
             
+            // LW Dec 2026 (#1244) - a guest the dialog can show: an id that is a number or a text,
+            // and nothing but a number or a text where it says its name, its node and its state.
+            // The route answers such guests; a broken proxy may answer anything, and an object
+            // drawn where a text is expected takes the whole page down
+            const poolPickGuest = vm => {
+                if (!vm || typeof vm !== 'object') return false;
+                const id = vm.vmid;
+                if (!((typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id.trim()))) return false;
+                return ['name', 'status', 'node'].every(k => vm[k] == null || ['string', 'number'].includes(typeof vm[k]));
+            };
+
             const fetchVmsWithoutPool = async (clusterId) => {
                 if (!clusterId) return;
                 try {
                     const r = await fetch(`${API_URL}/clusters/${clusterId}/vms-without-pool`, { credentials: 'include', headers: getAuthHeaders()
                     });
                     if (r.ok) {
-                        const data = await r.json();
-                        setVmsWithoutPool(data);
+                        const data = await r.json().catch(() => null);
+                        // LW Dec 2026 (#1244) - what the route answers is data: the list is an array of
+                        // guests, anything else is no list. Taken as it came, a broken answer took
+                        // the whole page down as soon as the manager of the pools read it
+                        if (!Array.isArray(data)) console.warn('The VMs without a pool came as no list:', data);
+                        // LW Dec 2026 (#1244) - an answer for a cluster that was left since is no list of
+                        // the one picked now
+                        if (poolListCluster.current !== clusterId) return;
+                        setVmsWithoutPool(Array.isArray(data) ? data.filter(poolPickGuest) : []);
+                    } else {
+                        // LW Dec 2026 (#1244) - a read the server refused says so, as with the pools
+                        console.warn('The VMs without a pool did not come:', r.status);
                     }
                 } catch(e) {
                     console.error('Failed to fetch VMs without pool:', e);
                 }
             };
             
-            const addVmToPool = async (poolId, vmid) => {
-                if (!selectedPoolCluster || !poolId || !vmid) return;
-                
+            // LW Dec 2026 (#1244) - an id of a VM in the dialog, as the ticked ones are kept
+            const poolPickId = vm => String(vm.vmid);
+            // the VMs ticked in the dialog, one after another: the pool takes them one by one, as
+            // the list took one VM before, and each answer counts for its VM alone. What was added
+            // leaves the list when it is read again; what was refused stays ticked with the reason
+            // beside it, for a second try. One toast says how many went in and one how many did not.
+            const addVmsToPool = async (poolId, vms) => {
+                if (!selectedPoolCluster || !poolId || !vms.length) return;
+
+                // LW Dec 2026 (#1244) - by the id of the VM, over an object without a prototype: an id
+                // that happens to be the name of a member of Object shows no reason before one was given
+                const failed = Object.create(null);
                 setPoolManagerLoading(true);
                 try {
-                    const r = await fetch(`${API_URL}/clusters/${selectedPoolCluster}/pools/${poolId}/members`, {
-                        method: 'POST',
-                        credentials: 'include',
-                        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ vmid: vmid })
-                    });
-                    
-                    const data = await r.json();
-                    if (r.ok) {
-                        addToast(data.message || t('vmAddedToPool') || 'VM added to pool', 'success');
-                        setTimeout(() => {
-                            fetchPools(selectedPoolCluster);
-                            fetchVmsWithoutPool(selectedPoolCluster);
-                        }, 300);
-                    } else {
-                        addToast(data.error || 'Failed to add VM to pool', 'error');
+                    for (const vm of vms) {
+                        let why = null;               // null: it went in; a text: why it did not
+                        try {
+                            const r = await fetch(`${API_URL}/clusters/${selectedPoolCluster}/pools/${poolId}/members`, {
+                                method: 'POST',
+                                credentials: 'include',
+                                headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ vmid: vm.vmid })
+                            });
+                            // an answer that is no JSON object says nothing but its status
+                            const data = (await r.json().catch(() => null)) || {};
+                            if (!r.ok) why = data.error || `HTTP ${r.status}`;
+                        } catch(e) {
+                            why = t('poolPickNoAnswer') || 'the server did not answer';
+                        }
+                        if (why !== null) failed[poolPickId(vm)] = why;
                     }
-                } catch(e) {
-                    addToast('Failed to add VM to pool', 'error');
                 } finally {
                     setPoolManagerLoading(false);
                 }
+                setPoolPickFailed(failed);
+                setPoolPick(Object.keys(failed));
+                // the pool and the list without a pool are read again a moment on, as the add of
+                // one VM gave the cluster: what was refused is still there to be seen
+                setTimeout(() => {
+                    fetchPools(selectedPoolCluster);
+                    fetchVmsWithoutPool(selectedPoolCluster);
+                }, 300);
+                const added = vms.length - Object.keys(failed).length;
+                if (added) addToast((t('poolPickAdded') || '{added} added to pool {pool}')
+                    .replace('{added}', added).replace('{pool}', poolId), 'success');
+                if (Object.keys(failed).length) addToast((t('poolPickNotAdded') || '{failed} could not be added to the pool')
+                    .replace('{failed}', Object.keys(failed).length), 'error');
+            };
+
+            // what the dialog adds: the ticked VMs that are still without a pool, in the order of
+            // the list; and what it shows: those that match the search
+            const poolPickSet = new Set(poolPick);
+            const poolPicked = vmsWithoutPool.filter(vm => poolPickSet.has(poolPickId(vm)));
+            const poolShown = vmsWithoutPool.filter(vm => poolPickMatches(vm, poolPickSearch));
+            // the dialog opens empty for a pool: nothing ticked, nothing searched
+            const openAddVmToPool = (poolId) => {
+                setPoolPick([]);
+                setPoolPickSearch('');
+                setPoolPickFailed(Object.create(null));
+                setShowAddVmToPool(poolId);
             };
             
             const removeVmFromPool = async (poolId, vmid) => {
@@ -7044,6 +7171,8 @@
                                                         setSelectedPoolCluster(e.target.value);
                                                         setSelectedPool(null);
                                                         setPoolPermissions([]);
+                                                        setPools([]);
+                                                        setVmsWithoutPool([]);
                                                         if (e.target.value) fetchPools(e.target.value);
                                                     }}
                                                     className="flex-1 px-3 py-2 bg-proxmox-darker border border-proxmox-border rounded-lg text-white text-sm"
@@ -7085,6 +7214,9 @@
                                                                 key={pool.poolid}
                                                                 onClick={() => {
                                                                     setSelectedPool(pool.poolid);
+                                                                    // LW Dec 2026 (#1244) - the permissions of the pool picked now, and none of the pool
+                                                                    // picked before while they come, or for good when they do not come
+                                                                    setPoolPermissions([]);
                                                                     fetchPoolPermissions(selectedPoolCluster, pool.poolid);
                                                                 }}
                                                                 className={`w-full text-left px-3 py-2 rounded-lg text-sm transition-colors ${
@@ -7418,7 +7550,7 @@
                                                                         {/* Actions */}
                                                                         <div className="flex items-center gap-2">
                                                                             <button
-                                                                                onClick={() => setShowAddVmToPool(pool.poolid)}
+                                                                                onClick={() => openAddVmToPool(pool.poolid)}
                                                                                 className="px-3 py-1.5 bg-green-600 hover:bg-green-700 rounded text-xs flex items-center gap-1"
                                                                                 title={t('addVmToPool') || 'Add VM to pool'}
                                                                             >
@@ -7558,56 +7690,114 @@
                                     )}
                                     
                                     {/* Add VM to Pool Modal */}
+                                    {/* LW Dec 2026 (#1244) - the VMs are ticked and added together, and the list is searched */}
                                     {showAddVmToPool && (
                                         <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[60]">
-                                            <div className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg max-h-[70vh] flex flex-col">
+                                            <div className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg max-h-[70vh] flex flex-col" data-pool-pick-dialog={showAddVmToPool}>
                                                 <h3 className="text-lg font-semibold text-white mb-4 flex items-center gap-2">
                                                     <Icons.Plus />
                                                     {t('addVmToPool') || 'Add VM to Pool'}: {showAddVmToPool}
                                                 </h3>
                                                 
-                                                <div className="flex-1 overflow-auto">
+                                                <div className="flex-1 overflow-hidden flex flex-col">
                                                     {vmsWithoutPool.length === 0 ? (
                                                         <div className="text-center py-8 text-gray-500">
                                                             <Icons.Check className="w-12 h-12 mx-auto mb-2 opacity-50" />
                                                             <p>{t('allVmsInPools') || 'All VMs are already in pools'}</p>
                                                         </div>
                                                     ) : (
-                                                        <div className="space-y-2">
-                                                            <p className="text-sm text-gray-400 mb-3">{t('selectVmToAdd') || 'Select a VM to add to this pool'}:</p>
-                                                            {vmsWithoutPool.map(vm => (
-                                                                <button
-                                                                    key={vm.vmid}
-                                                                    onClick={() => {
-                                                                        addVmToPool(showAddVmToPool, vm.vmid);
-                                                                        setShowAddVmToPool(null);
-                                                                    }}
-                                                                    className="w-full flex items-center gap-3 p-3 bg-proxmox-dark hover:bg-proxmox-hover border border-proxmox-border rounded-lg text-left transition-colors"
-                                                                >
-                                                                    {vm.type === 'qemu' ? (
-                                                                        <Icons.Monitor className="w-5 h-5 text-blue-400" />
-                                                                    ) : (
-                                                                        <Icons.Box className="w-5 h-5 text-yellow-400" />
-                                                                    )}
-                                                                    <div className="flex-1">
-                                                                        <div className="font-medium text-white">{vm.vmid} - {vm.name}</div>
-                                                                        <div className="text-xs text-gray-500">{vm.node} • {vm.type === 'qemu' ? 'VM' : 'Container'}</div>
-                                                                    </div>
-                                                                    <span className={`px-2 py-0.5 rounded text-xs ${
-                                                                        vm.status === 'running' ? 'bg-green-500/20 text-green-400' : 'bg-gray-500/20 text-gray-400'
-                                                                    }`}>
-                                                                        {vm.status}
-                                                                    </span>
-                                                                </button>
-                                                            ))}
-                                                        </div>
+                                                        <>
+                                                            <p className="text-sm text-gray-400">{t('poolPickHint') || 'Tick the VMs to add to this pool; several go in one step.'}</p>
+                                                            <input
+                                                                type="text"
+                                                                value={poolPickSearch}
+                                                                onChange={e => setPoolPickSearch(e.target.value)}
+                                                                placeholder={t('poolPickSearch') || 'Search by ID or name'}
+                                                                aria-label={t('poolPickSearch') || 'Search by ID or name'}
+                                                                className="w-full px-3 py-2 mt-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm placeholder-gray-500"
+                                                                data-pool-pick-search=""
+                                                            />
+                                                            <div className="flex items-center gap-4 mt-2 text-sm text-gray-300">
+                                                                {/* ticking takes every VM the search shows; unticking takes those out and leaves the rest */}
+                                                                <label className="flex items-center gap-2 cursor-pointer">
+                                                                    <input
+                                                                        type="checkbox"
+                                                                        checked={poolShown.length > 0 && poolShown.every(vm => poolPickSet.has(poolPickId(vm)))}
+                                                                        disabled={poolShown.length === 0}
+                                                                        onChange={e => setPoolPick(e.target.checked
+                                                                            ? [...poolPick, ...poolShown.map(poolPickId).filter(id => !poolPickSet.has(id))]
+                                                                            : poolPick.filter(id => !poolShown.some(vm => poolPickId(vm) === id)))}
+                                                                        data-pool-pick-all=""
+                                                                    />
+                                                                    {t('poolPickAll') || 'All that match'}
+                                                                </label>
+                                                                <span className="text-xs text-gray-500" data-pool-pick-count="" aria-live="polite">
+                                                                    {(t('poolPickSelected') || '{picked} selected').replace('{picked}', poolPicked.length)}
+                                                                    {poolPickSearch.trim() ? ` · ${(t('poolPickShown') || '{shown} of {total} match')
+                                                                        .replace('{shown}', poolShown.length).replace('{total}', vmsWithoutPool.length)}` : ''}
+                                                                </span>
+                                                            </div>
+                                                            {/* the search and the tick for all stay where they are; the list scrolls under them */}
+                                                            <div className="flex-1 overflow-y-auto mt-2 space-y-2" data-pool-pick-list="">
+                                                                {poolShown.length === 0 ? (
+                                                                    <p className="text-sm text-gray-500 py-4 text-center" data-pool-pick-none="">{t('poolPickNone') || 'No VM matches the search'}</p>
+                                                                ) : poolShown.map(vm => {
+                                                                    const id = poolPickId(vm);
+                                                                    const picked = poolPickSet.has(id);
+                                                                    return (
+                                                                        <label
+                                                                            key={vm.vmid}
+                                                                            className={`w-full flex items-center gap-3 p-3 border border-proxmox-border rounded-lg text-left transition-colors cursor-pointer ${
+                                                                                picked ? 'bg-proxmox-hover border-proxmox-orange' : 'bg-proxmox-dark hover:bg-proxmox-hover'
+                                                                            }`}
+                                                                            data-pool-pick-row={id}
+                                                                        >
+                                                                            <input
+                                                                                type="checkbox"
+                                                                                checked={picked}
+                                                                                onChange={() => setPoolPick(picked ? poolPick.filter(x => x !== id) : [...poolPick, id])}
+                                                                                data-pool-pick-box={id}
+                                                                            />
+                                                                            {vm.type === 'qemu' ? (
+                                                                                <Icons.Monitor className="w-5 h-5 text-blue-400" />
+                                                                            ) : (
+                                                                                <Icons.Box className="w-5 h-5 text-yellow-400" />
+                                                                            )}
+                                                                            <div className="flex-1 min-w-0">
+                                                                                <div className="font-medium text-white">{vm.vmid} - {vm.name}</div>
+                                                                                <div className="text-xs text-gray-500">{vm.node} • {vm.type === 'qemu' ? 'VM' : 'Container'}</div>
+                                                                                {poolPickFailed[id] ? (
+                                                                                    <div className="text-xs text-red-400 mt-1" data-pool-pick-error={id}>
+                                                                                        {(t('poolPickFailed') || 'Could not be added: {reason}').replace('{reason}', poolPickFailed[id])}
+                                                                                    </div>
+                                                                                ) : null}
+                                                                            </div>
+                                                                            <span className={`px-2 py-0.5 rounded text-xs ${
+                                                                                vm.status === 'running' ? 'bg-green-500/20 text-green-400' : 'bg-gray-500/20 text-gray-400'
+                                                                            }`}>
+                                                                                {vm.status}
+                                                                            </span>
+                                                                        </label>
+                                                                    );
+                                                                })}
+                                                            </div>
+                                                        </>
                                                     )}
                                                 </div>
                                                 
-                                                <div className="mt-4 pt-4 border-t border-proxmox-border">
+                                                <div className="mt-4 pt-4 border-t border-proxmox-border flex gap-2">
+                                                    <button
+                                                        onClick={() => addVmsToPool(showAddVmToPool, poolPicked)}
+                                                        disabled={poolManagerLoading || poolPicked.length === 0}
+                                                        className="flex-1 px-4 py-2 bg-green-600 hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg text-sm"
+                                                        data-pool-pick-add=""
+                                                    >
+                                                        {(t('poolPickAdd') || 'Add {count} to pool').replace('{count}', poolPicked.length)}
+                                                    </button>
                                                     <button
                                                         onClick={() => setShowAddVmToPool(null)}
-                                                        className="w-full px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg text-sm"
+                                                        disabled={poolManagerLoading}
+                                                        className="px-4 py-2 bg-gray-700 hover:bg-gray-600 disabled:opacity-50 rounded-lg text-sm"
                                                     >
                                                         {t('close') || 'Close'}
                                                     </button>
