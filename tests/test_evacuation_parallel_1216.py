@@ -340,6 +340,73 @@ def test_without_gevent_the_guests_move_one_after_another_and_the_log_says_so(m,
     assert any('no gevent' in line and 'one after another' in line for line in said), said
 
 
+def test_a_process_without_the_patches_of_gevent_moves_the_guests_one_after_another(m, monkeypatch):
+    """gevent installed, the process not patched (PEGAPROX_NO_GEVENT=1): a migration waits in
+    the native thread and holds up the other greenlets, and the lock of the target choice does
+    not tell two greenlets of one thread apart. The guests move one after another, and the
+    log says so."""
+    monkeypatch.setattr(mm, 'GEVENT_PATCHED', False)
+    moves = _Moves()
+    m.migrate_vm = moves
+    task = _evacuate(m, guests(), 3)
+    assert moves.most == 1 and task.migrated_vms == 6 and task.status == 'completed', task.status
+    said = [str(call) for call in m.logger.warning.call_args_list]
+    assert any('no gevent' in line and 'one after another' in line for line in said), said
+
+
+def test_a_guest_that_waits_for_the_target_of_another_reads_nothing_once_called_off(m):
+    """Two guests at once: the target of the first is being picked, and the second waits for
+    the lock of that choice. The node leaves maintenance meanwhile: the second reads and
+    counts nothing more, and neither guest moves."""
+    moves = _Moves()
+    m.migrate_vm = moves
+    gate, picking, looked = Event(), [], []
+
+    def best(**kw):
+        if 'vmid' in kw:
+            picking.append(kw['vmid'])
+            gate.wait(5)
+        return 'n2'
+
+    def resources(*a, **kw):
+        looked.append(1)
+        return guests()
+
+    m.get_best_target_node, m.get_vm_resources = best, resources
+    m.get_node_status = lambda: dict(NODES)
+    task = _task(2, registered=True)
+    m.nodes_in_maintenance[NODE] = task
+    run = gevent.spawn(m._evacuate_node, NODE, task)
+    _until(lambda: picking == [BY_MEMORY[0]])
+    gevent.sleep(0.05)       # the second guest waits for the lock now
+    seen = len(looked)
+    m.nodes_in_maintenance.pop(NODE)
+    gate.set()
+    run.get(timeout=5)
+    assert len(looked) == seen, 'a guest that waited for the lock read the guest list after the cancel'
+    assert picking == [BY_MEMORY[0]], f'targets were picked after the cancel: {picking}'
+    assert moves.started == [] and task.status == 'cancelled', (moves.started, task.status)
+    assert task.migrated_vms == 0 and task.failed_vms == []
+
+
+def test_a_second_move_that_raises_is_said_in_the_log(m):
+    """Two moves raise: the evacuation fails with the first error, as with one guest at a
+    time, and the second is said in the log instead of being lost."""
+    def on_move(vm):
+        if vm['vmid'] in (101, 103):
+            _until(lambda: len(moves.started) == 2)
+            raise RuntimeError(f'the cluster closed the connection of {vm["vmid"]}')
+
+    moves = _Moves(on_move=on_move)
+    m.migrate_vm = moves
+    task = _evacuate(m, guests(), 2)
+    assert task.status == 'failed' and task.error in (
+        'the cluster closed the connection of 101', 'the cluster closed the connection of 103'), task.error
+    other = '103' if task.error.endswith('101') else '101'
+    said = [str(call) for call in m.logger.error.call_args_list]
+    assert any('failed too' in line and f'connection of {other}' in line for line in said), said
+
+
 def test_every_move_of_a_worker_is_carried_like_the_tasks_of_a_fan_out(m, monkeypatch):
     """In an automatic group each move sends what the evacuation may send: the workers
     run through ha.carry, as the tasks of a fan-out do. The server monkey-patches threading,
@@ -404,8 +471,21 @@ def _audit(seed, action):
         "SELECT details FROM audit_log WHERE action=?", (action,)).fetchall()]
 
 
-def test_the_maintenance_route_carries_the_number_and_audits_it(api, seed):
+def _maint_fake_with_the_number(api):
+    """The maintenance fake whose task moves its guests with the number handed over, as
+    enter_maintenance_mode does for a node that was not in maintenance."""
     fake = _maint_fake(api)
+
+    def enter(node, **kw):
+        task = MaintenanceTask(node)
+        task.evacuation_parallel = kw.get('evacuation_parallel', 1)
+        return task
+    fake.enter_maintenance_mode.side_effect = enter
+    return fake
+
+
+def test_the_maintenance_route_carries_the_number_and_audits_it(api, seed):
+    fake = _maint_fake_with_the_number(api)
     c = api.as_user(seed.user('root', role='admin'))
     r = c.put(MAINT, json={'enable': True, 'evacuation_parallel': 3})
     assert r.status_code == 200, r.data
@@ -419,6 +499,19 @@ def test_the_maintenance_route_carries_the_number_and_audits_it(api, seed):
     assert fake.enter_maintenance_mode.call_args.kwargs.get('evacuation_parallel') == 4
     assert _audit(seed, 'node.maintenance_entered')[-1] == (
         f'Node pve5 entered maintenance mode: templates move with the evacuation; 4 {SAID} [Testi]')
+
+
+def test_a_node_in_maintenance_already_is_not_audited_with_the_number_asked_for_now(api, seed):
+    """The node is in maintenance with a task that moves the guests one after another: the
+    manager hands back that task as it is, and the audit says what it does, not what was
+    asked for now."""
+    fake = _maint_fake(api)       # its task moves one guest at a time
+    c = api.as_user(seed.user('root', role='admin'))
+    r = c.put(MAINT, json={'enable': True, 'evacuation_parallel': 3})
+    assert r.status_code == 200, r.data
+    assert fake.enter_maintenance_mode.call_args.kwargs.get('evacuation_parallel') == 3
+    assert _audit(seed, 'node.maintenance_entered') == ['Node pve5 entered maintenance mode [Testi]'], \
+        'the audit says that 3 guests move at once while the task moves one'
 
 
 def test_the_maintenance_route_passes_no_number_unless_more_than_one_was_asked_for(api, seed):
@@ -539,7 +632,8 @@ def test_the_api_description_names_the_number_on_both_routes(api):
     schema = paths[maintenance]['put']['requestBody']['content']['application/json']['schema']
     assert 'evacuation_parallel' in schema['properties'], 'the body of the maintenance route does not name it'
     prop = schema['properties']['evacuation_parallel']
-    assert prop['type'] == 'integer' and (prop['minimum'], prop['maximum']) == (1, bulk_migrate.PARALLEL_MAX)
+    # null is taken as nothing asked for, and so is described
+    assert prop['type'] == ['integer', 'null'] and (prop['minimum'], prop['maximum']) == (1, bulk_migrate.PARALLEL_MAX)
     assert '400' in hand_written_parts()[(maintenance, 'put')]['responses'], 'the 400 of the number is not described'
     said = paths[rolling]['post']['description']
     assert any(line.startswith('- evacuation_parallel:') for line in said.splitlines()), said
