@@ -684,10 +684,10 @@ def _operations():
             # MK Dec 2026 (#1216) - how many guests of the node move at once while it is evacuated
             'requestBody': dict(_json({
                 'enable': {'type': 'boolean'},
-                'evacuation_parallel': {'type': 'integer', 'minimum': 1, 'maximum': 5,
+                'evacuation_parallel': {'type': ['integer', 'null'], 'minimum': 1, 'maximum': 5,
                                         'description': 'how many guests of the node move at once while it is '
                                                        'evacuated, a whole number from 1 to 5 (default: 1, one '
-                                                       'after another; Proxmox only)'},
+                                                       'after another, also for null; Proxmox only)'},
                 'accept_small_domain': dict(typed_node, description='the node name: a node of an OCFS2 domain '
                                                                      'below three nodes goes into maintenance '
                                                                      'all the same')}), required=False),

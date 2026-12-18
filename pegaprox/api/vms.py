@@ -3659,8 +3659,13 @@ def set_maintenance_mode(cluster_id, node_name):
             log_audit(usr, 'node.maintenance_entered', f"Node {node_name} entered maintenance mode (skip_evacuation=True)", cluster=mgr.config.name)
             broadcast_action('maintenance_enter', 'node', node_name, {'status': 'completed', 'skip_evacuation': True}, cluster_id, usr)
         else:
+            # MK Dec 2026 (#1216) - the number the task moves its guests with: a node that is in
+            # maintenance already keeps its task, and the number asked for now changes nothing.
+            # A task that carries none (XCP-ng) moves them as asked
+            at_once = getattr(task, 'evacuation_parallel', None)
             log_audit(usr, 'node.maintenance_entered', f"Node {node_name} entered maintenance mode"
-                      + evacuation_options_said(migrate_templates, relax_anti_affinity, evacuation_parallel),
+                      + evacuation_options_said(migrate_templates, relax_anti_affinity,
+                                                at_once if isinstance(at_once, int) else evacuation_parallel),
                       cluster=mgr.config.name)
             broadcast_action('maintenance_enter', 'node', node_name, {'status': 'evacuating'}, cluster_id, usr)
 

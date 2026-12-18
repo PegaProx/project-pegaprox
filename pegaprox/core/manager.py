@@ -7429,6 +7429,8 @@ class PegaProxManager:
                 plan = self._evacuation_target(node_name, task, vm, placement, lock)
                 if plan is None:
                     return False
+                if plan.get('called_off'):
+                    return True
                 return self._evacuation_move(node_name, task, vm, plan)
 
             # JB Nov 2026 - a cancel or an exit of maintenance takes the task off the node. This thread went on moving every
@@ -7535,11 +7537,16 @@ class PegaProxManager:
         is still here, and where it goes. Under the lock, so that the reads of the target
         choice see one guest at a time however many guests move at once. {'target', 'off_pin'}
         for a guest to move; None for one that needs no move, gone already (counted as moved)
-        or without a target (counted as failed)."""
+        or without a target (counted as failed); {'called_off': True} once the evacuation was
+        called off while the guest waited for the lock."""
         vm_name = vm.get('name', 'unnamed')
         vmid = vm.get('vmid')
 
         with lock:
+            # a guest that waited here while the target of another was picked: called off
+            # meanwhile, nothing more is read or counted for it
+            if self._evacuation_called_off(node_name, task):
+                return {'called_off': True}
             task.current_vm = {'vmid': vmid, 'name': vm_name}
 
             # NS: #78 - check if VM is still on this node before migrating.
@@ -7688,16 +7695,19 @@ class PegaProxManager:
         gevent the guests move one after another, and the log says so. True when the
         evacuation was called off."""
         at_once = self._evacuation_at_once(getattr(task, 'evacuation_parallel', 1))
-        if not GEVENT_AVAILABLE:
+        # a process that runs without gevent (PEGAPROX_NO_GEVENT=1, or none installed) waits in
+        # native threads: a greenlet that waits there holds up the others, and the lock of the
+        # target choice does not tell two greenlets of one thread apart
+        if not (GEVENT_AVAILABLE and GEVENT_PATCHED):
             self.logger.warning(f"[MAINT] {at_once} guests at once were asked "
-                                f"for {node_name}, and this process has no gevent: the guests move "
+                                f"for {node_name}, and this process runs with no gevent: the guests move "
                                 f"one after another")
             for vm in node_vms:
                 if one(vm):
                     return True
             return False
         from gevent import joinall, spawn, wait
-        moves, running, seen, raised = [], [], set(), []
+        running, raised = [], []
 
         def guarded(vm):
             """MK Dec 2026 (#1216) - the move of one guest in its greenlet. An exception comes
@@ -7713,29 +7723,36 @@ class PegaProxManager:
         called_off = False
 
         def settled():
-            """MK Dec 2026 (#1216) - what the moves that are done came to, each read once."""
-            nonlocal called_off
-            for g in moves:
-                if g.ready() and id(g) not in seen:
-                    seen.add(id(g))
+            """MK Dec 2026 (#1216) - what the moves that are done came to, each read once: a
+            move that is done leaves running, so a node with many guests is not read over
+            and over."""
+            nonlocal called_off, running
+            still = []
+            for g in running:
+                if g.ready():
                     called_off = bool(g.get()) or called_off
+                else:
+                    still.append(g)
+            running = still
             return called_off
 
         for vm in node_vms:
             # MK Dec 2026 (#1216) - as many on their way as asked for, no more: the next starts
             # when one of them is done
-            running = [g for g in running if not g.ready()]
+            settled()
             if len(running) >= at_once:
                 wait(running, count=1)
-            settled()
+                settled()
             if raised or called_off:
                 break
-            started = spawn(carried, vm)
-            moves.append(started)
-            running.append(started)
-        joinall(moves)
+            running.append(spawn(carried, vm))
+        joinall(running)
         settled()
         if raised:
+            # the first error fails the evacuation, as with one guest at a time; one more
+            # move that raised meanwhile is said here, not lost
+            for e in raised[1:]:
+                self.logger.error(f"[MAINT] Another move of the evacuation of {node_name} failed too: {e}")
             raise raised[0]
         return called_off
 
