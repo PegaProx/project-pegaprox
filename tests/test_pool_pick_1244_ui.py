@@ -144,13 +144,24 @@ def test_the_dialog_ticks_searches_and_adds_one_after_another(src):
     # the reason of a refusal is what the server said, else the status of its answer; and when
     # nothing came the row says so
     assert 'const data = (await r.json().catch(() => null)) || {};' in add
-    assert 'if (!r.ok) why = data.error || `HTTP ${r.status}`;' in add
+    assert 'if (!r.ok || data.success !== true) why = data.error || `HTTP ${r.status}`;' in add, \
+        'an answer of 2xx without the confirmation of the route counts as an add'
     assert "why = t('poolPickNoAnswer') || 'the server did not answer';" in add
     assert 'failed[poolPickId(vm)] = why;' in add
     assert 'Promise.all' not in add, 'the adds wait for each other'
     assert '} finally {\n                    setPoolManagerLoading(false);\n                }' in add
     # what was refused stays ticked, with the reason beside it; one toast each way
     assert 'setPoolPick(Object.keys(failed));' in add
+    # ... in the dialog that asked for it and in no other
+    assert 'if (poolPickSession.current === session && poolListCluster.current === cluster) {' in add
+    assert 'poolPickSession.current += 1;' in src[src.index('const openAddVmToPool = (poolId) => {'):]
+    # the ticks stay as they are while an add is under way: what it ends with replaces them
+    assert dialog.count('disabled={poolManagerLoading}\n') == 2
+    assert 'disabled={poolManagerLoading || poolShown.length === 0}' in dialog
+    # the dialog is named as one for a screen reader, and the search has the focus
+    assert 'role="dialog" aria-modal="true" aria-labelledby="pool-pick-title"' in dialog \
+        and '<h3 id="pool-pick-title"' in dialog
+    assert 'autoFocus' in dialog
     assert "{(t('poolPickFailed') || 'Could not be added: {reason}').replace('{reason}', poolPickFailed[id])}" in dialog
     assert ".replace('{added}', added).replace('{pool}', poolId), 'success');" in add
     assert ".replace('{failed}', Object.keys(failed).length), 'error');" in add
@@ -237,7 +248,14 @@ def test_a_pool_of_the_list_and_a_row_of_the_permissions_are_what_the_page_can_d
     pools = [[POOL, True], [None, False], ['junk', False], [5, False], [UNSET, False],
              [dict(POOL, poolid=''), False], [dict(POOL, poolid=7), False],
              [dict(POOL, comment={'a': 1}), False], [dict(POOL, vms={'a': 1}), False],
-             [dict(POOL, vms='two', comment=None), True], [{'poolid': 'p'}, True]]
+             [dict(POOL, vms='two', comment=None), True], [{'poolid': 'p'}, True],
+             [dict(POOL, members=None), True], [dict(POOL, members=[]), True],
+             [dict(POOL, members=[{'id': 'storage/pve1/local', 'type': 'storage', 'node': 'pve1',
+                                   'storage': 'local'}]), True],
+             [dict(POOL, members='bad'), False], [dict(POOL, members={'vmid': 1}), False],
+             [dict(POOL, members=[None]), False], [dict(POOL, members=['qemu/100']), False],
+             [dict(POOL, members=[{'vmid': 100, 'name': {'a': 1}, 'type': 'qemu'}]), False],
+             [dict(POOL, members=[{'vmid': [100], 'type': 'qemu'}]), False]]
     rows = [[ROW, True], [dict(ROW, subject_type='group', permissions=[]), True],
             [None, False], ['junk', False], [5, False], [UNSET, False],
             [dict(ROW, permissions='pool.view'), False], [dict(ROW, permissions=[5]), False],
@@ -545,6 +563,10 @@ def test_runtime_the_ticked_vms_are_added_one_after_the_other_and_leave_the_list
     assert app.server.bodies[MEMBERS] == [{'vmid': 100}], 'the adds wait for each other'
     assert add.is_disabled(), 'no second add while one is under way'
     assert _close(page).is_disabled(), 'the dialog stays while an add is under way'
+    # what the add ends with replaces the ticks: they are not to be changed meanwhile
+    assert _box(page, '101').is_disabled() and _box(page, '100').is_disabled(), \
+        'a tick given while an add is under way is lost when it ends'
+    assert page.locator('[data-pool-pick-all]').is_disabled()
     app.server.release_adds()
     _until(page, lambda: app.server.added == [100, 102, 103])
     assert app.server.bodies[MEMBERS] == [{'vmid': 100}, {'vmid': 102}, {'vmid': 103}]
@@ -605,8 +627,10 @@ def test_runtime_the_search_finds_by_id_and_name_and_takes_all_that_match(open_p
     ((500, {}), 'HTTP 500'),
     ((502, '<html><body>Bad Gateway</body></html>'), 'HTTP 502'),
     ((503, 'null'), 'HTTP 503'),
+    ((200, '<html><body>OK</body></html>'), 'HTTP 200'),
     ('abort', 'the server did not answer'),
-], ids=['with a reason', 'a status and nothing else', 'no JSON', 'a JSON null', 'no answer at all'])
+], ids=['with a reason', 'a status and nothing else', 'no JSON', 'a JSON null', 'a 200 without the confirmation',
+        'no answer at all'])
 def test_runtime_a_vm_the_pool_did_not_take_stays_ticked_with_the_reason_and_the_others_go_in(open_pool, answer, said):
     # 100 is refused and comes first: an add that stopped at a refusal would leave 102 out
     app = open_pool(refuse={100: answer})
@@ -748,6 +772,30 @@ def test_runtime_nothing_closes_the_dialog_while_an_add_is_under_way(open_pool):
     assert toasts == [{'text': '2 added to pool pool1', 'kind': 'success'}], app.toasts()
     assert app.errors == [], app.errors
 
+
+
+def test_runtime_an_add_that_ends_after_the_dialog_of_another_pool_opened_ticks_nothing_there(open_pool):
+    """The dialog of one pool is busy with an add when the dialog of another pool is opened
+    behind its layer (the buttons of the manager can still be reached by the keyboard). What
+    the add ends with ticks nothing in the dialog of the other pool: a VM the first pool
+    refused would be added to the second by the next click."""
+    app = open_pool(pools=[dict(POOL), dict(POOL3)], hold=[100], refuse={100: (500, {'error': 'locked'})})
+    page = app.page
+    _box(page, '100').check()
+    _add_button(page).click()
+    _until(page, lambda: _adds(app) == 1)
+    # the "VM" button of pool3 in the manager, as the Enter key on it gives
+    page.get_by_title('Add VM to pool').nth(1).dispatch_event('click')
+    page.locator('[data-pool-pick-dialog="pool3"]').wait_for(timeout=5000)
+    app.server.release_adds()
+    _until(page, lambda: ('1 could not be added to the pool', 'error') in
+           [(toast['text'], toast['kind']) for toast in app.toasts()])
+    page.wait_for_timeout(600)
+    assert page.locator('[data-pool-pick-dialog="pool3"]').count() == 1
+    assert _ticked(page) == [], 'the refused VM of pool1 is ticked in the dialog of pool3'
+    assert page.locator('[data-pool-pick-error]').count() == 0
+    assert _add_button(page).inner_text() == 'Add 0 to pool' and _add_button(page).is_disabled()
+    assert app.errors == [], app.errors
 
 def test_runtime_an_id_that_names_a_member_of_object_shows_no_reason_of_its_own(open_pool):
     """The reasons are kept by the id of the VM. An id that is the name of a member of Object
@@ -903,6 +951,33 @@ def test_runtime_an_answer_with_the_pools_of_a_cluster_that_was_left_is_no_list(
         app.ctx.close()
 
 
+
+def test_runtime_pools_whose_members_cannot_be_drawn_take_no_manager_down(browser):
+    """The manager of the pools draws the members of a pool. Members that are no list, a
+    member that is no object, or one with an object where the manager draws a text took the
+    whole page down as soon as Manage Pools was clicked. Such a pool is no pool; the others
+    are listed, a pool that holds a storage among them."""
+    answer = [dict(POOL, poolid='pool8', members='qemu/100'), dict(POOL, poolid='pool7', members=[None]),
+              dict(POOL, poolid='pool6', members=[{'vmid': 100, 'name': {'a': 1}, 'type': 'qemu'}]),
+              dict(POOL3, members=[{'id': 'storage/pve1/local', 'type': 'storage', 'node': 'pve1',
+                                    'storage': 'local'}]),
+              dict(POOL)]
+    app = _PoolApp(browser, _PoolServer(pools_answer=answer))
+    try:
+        app.open_settings()
+        page = app.page
+        page.wait_for_timeout(600)
+        _to_the_manager(page)
+        assert page.get_by_text('Manage Pools', exact=True).first.is_visible(), \
+            'the page went blank where the manager drew the members'
+        _until(page, lambda: _pool_rows(page) == 2)
+        for gone in ('pool8', 'pool7', 'pool6'):
+            assert page.get_by_text(gone, exact=True).count() == 0, gone
+        assert page.get_by_text('200 - old', exact=True).count() == 1
+        assert app.errors == [], app.errors
+    finally:
+        app.ctx.close()
+
 # --- what the lists take as they come ------------------------------------------------------------
 
 def _to_the_tab(page):
@@ -997,7 +1072,15 @@ def test_runtime_a_read_the_server_refused_says_so_in_the_console(browser, route
             _pool_in_tab(page, 'pool1').click()
             page.wait_for_timeout(600)
             assert page.get_by_role('heading', name='Permissions for "pool1"', exact=True).is_visible()
-            assert _perm_rows(page) == [] and page.get_by_text(NO_PERMS).is_visible()
+            assert _perm_rows(page) == []
+            # the panel says that they could not be read, and not that the pool has none
+            assert page.locator('[data-pool-perms-unread]').is_visible()
+            assert page.get_by_text(NO_PERMS).count() == 0, 'a refused read says that the pool has no permissions'
+            # a read that comes takes the word back
+            del app.server.status[route]
+            _pool_in_tab(page, 'pool1').click()
+            _until(page, lambda: _perm_rows(page) == ['root-pool1'])
+            assert page.locator('[data-pool-perms-unread]').count() == 0
         assert ('warning', line) in console, console
         assert app.errors == [], app.errors
     finally:
@@ -1030,8 +1113,9 @@ def test_runtime_permissions_that_come_as_no_lists_take_no_page_down(browser, an
         assert page.get_by_role('heading', name='Permissions for "pool1"', exact=True).is_visible(), \
             'the page went blank where the permissions were read'
         assert _perm_rows(page) == rows, 'other permissions are listed than the rows the answer holds'
-        if not rows:
-            assert page.get_by_text(NO_PERMS).is_visible()
+        # what was left out is said, and no answer of these says that the pool has none
+        assert page.locator('[data-pool-perms-unread]').is_visible()
+        assert page.get_by_text(NO_PERMS).count() == 0
         page.get_by_role('button', name='Add Permission', exact=True).click()
         page.wait_for_timeout(500)
         assert page.get_by_role('heading', name='Add Pool Permission', exact=True).is_visible(), \
@@ -1072,6 +1156,7 @@ def test_runtime_the_permissions_of_the_pool_before_are_not_shown_under_the_pool
         assert page.get_by_text(NO_PERMS).is_visible()
         app.server.release_perms(('c1', 'pool3'))
         _until(page, lambda: _perm_rows(page) == ['ops-pool3'])
+        assert page.locator('[data-pool-perms-unread]').count() == 0, 'an answer in full says that it is not'
         assert app.errors == [], app.errors
     finally:
         app.ctx.close()
