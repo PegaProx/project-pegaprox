@@ -1493,6 +1493,10 @@ def test_what_a_cluster_names_for_its_nodes_is_taken_as_data(estate):
     assert hosts(said) == {'pve1': {'status': 'online'}, 'pve3': {'status': 'offline'}}
     assert online(said) == ['pve1'], 'a node that is not online, or no node, is one to read'
     assert hosts(None) == {} and online(None) == [] and online({}) == []
+    # the name goes into the path of the API: one that would not stay one segment of it is no node
+    odd = {name: {'status': 'online'} for name in ('pve1/../../access', 'pve1?x=1', 'pve1#a', '..', '.',
+                                                     'pve%2f1', 'pve\\1', 'pve\n1')}
+    assert hosts(odd) == {} and online(dict(odd, pve4={'status': 'online'})) == ['pve4']
 
 
 def test_a_pass_that_loses_the_active_role_on_the_way_reads_one_disk_more_and_stores_nothing(estate, db, monkeypatch):
@@ -1850,6 +1854,8 @@ def _real(answers):
             if handler not in was[2]:
                 logger.removeHandler(handler)
                 handler.close()
+        # the constructor takes the console handlers it finds: they come back, in their order
+        logger.handlers[:] = list(was[2]) + [h for h in logger.handlers if h not in was[2]]
         logger.setLevel(was[0])
         logger.propagate = was[1]
     net = _Net(answers)
@@ -2199,22 +2205,27 @@ def test_a_lone_surrogate_in_a_name_costs_no_batch(estate, db):
 
 
 def test_a_node_name_that_wants_a_line_of_its_own_makes_none(estate, db, monkeypatch, caplog):
-    """The name of a node is what its cluster says, 63 characters at most, a line break
-    among them. A log line writes it the way Python writes a string, so it forges no second
-    line."""
-    node = 'pve1\n[smart-history] 1 cluster(s), 1 node(s), 500 disk(s) read'
-    lab = Pve('Lab', {node: 'online'}, clock=estate.clock)
-    lab.disks[node] = [_disk('/dev/sda')]
-    lab.smart[(node, '/dev/sda')] = ATA
-    estate.use(lab=lab)
-
+    """The name of a node is what its cluster says, 63 characters at most. One with a line
+    break is no node: it would not stay one segment of the path it goes into, and it is not
+    read. One with a line break the path keeps (U+2028) is written by a log line the way
+    Python writes a string, so it forges no second line."""
     def refuse(*args, **kw):
         raise RuntimeError('disk full')
     monkeypatch.setattr(db, 'add_smart_samples', refuse)
     caplog.set_level(logging.WARNING, logger='pegaprox.background.smart_history')
-    assert _pass(estate, settings=ON)['rows'] == 0
-    lines = caplog.text.splitlines()
-    assert len(lines) == 1 and repr(node) in lines[0], caplog.text
+    for node, read in (('pve1\n[smart-history] 1 cluster(s), 1 node(s), 500 disk(s) read', False),
+                       ('pve1\u2028[smart-history] 1 cluster(s), 1 node(s), 500 disk(s) read', True)):
+        lab = Pve('Lab', {node: 'online'}, clock=estate.clock)
+        lab.disks[node] = [_disk('/dev/sda')]
+        lab.smart[(node, '/dev/sda')] = ATA
+        estate.use(lab=lab)
+        caplog.clear()
+        assert _pass(estate, settings=ON)['rows'] == 0
+        lines = caplog.text.splitlines()
+        if read:
+            assert len(lines) == 1 and repr(node) in lines[0], caplog.text
+        else:
+            assert lab.reads == [] and lines == [], (lab.reads, caplog.text)
 
 
 def test_a_cluster_lends_at_most_cluster_disks_max_disks_to_a_pass(estate):
@@ -2746,3 +2757,65 @@ def test_the_real_manager_of_the_tests_leaves_nothing_behind(tmp_path, monkeypat
     assert not (tmp_path / 'logs').exists(), 'the log of the cluster was written under the working directory'
     after = logging.getLogger('PegaProx_lab')
     assert (after.level, after.propagate, after.handlers) == was, 'the logger of the cluster was left changed'
+    # a console handler the logger had before, which the constructor takes off, is back after it
+    console = logging.StreamHandler()
+    before.addHandler(console)
+    try:
+        seeded = list(before.handlers)
+        _real({})
+        assert logging.getLogger('PegaProx_lab').handlers == seeded, 'a handler the logger had was left off'
+    finally:
+        before.removeHandler(console)
+
+
+def test_a_pass_that_asks_no_node_for_its_list_leaves_the_turn_where_it_was(estate, db):
+    """The turn of a cluster of many nodes moves on past the nodes whose list was asked for,
+    and no further. Switched off while the node list was asked for, a pass asked no node for
+    its list and moved the turn past the first NODES_MAX nodes all the same: they waited a
+    whole round."""
+    mod = estate.mod
+    nodes = {f'pve{i:03}': 'online' for i in range(mod.NODES_MAX + 10)}
+    lab = Pve('Lab', dict(nodes))
+    for node in lab.nodes:
+        lab.disks[node] = []
+    real = lab.get_node_roster
+
+    def switched_off(**kw):
+        mod.save('smart_history_enabled', False)      # an admin turned it off while the list came
+        return real(**kw)
+    lab.get_node_roster = switched_off
+    estate.use(lab=lab)
+    db.save_server_settings({'smart_history_enabled': True})
+    _pass(estate)
+    assert [r for r in lab.reads if r[0] == 'disks'] == [] and mod._node_turn == {}, mod._node_turn
+    lab.get_node_roster = real
+    _pass(estate, settings=ON)
+    assert [r[1] for r in lab.reads if r[0] == 'disks'] == sorted(nodes)[:mod.NODES_MAX], 'the first nodes waited a round'
+    assert mod._node_turn == {'lab': sorted(nodes)[mod.NODES_MAX - 1]}
+
+
+def test_a_cluster_that_is_away_for_a_pass_keeps_the_places_of_its_disks(estate, monkeypatch):
+    """Disconnected or paused for a pass, a cluster keeps its turn, and its nodes keep where
+    their disks stopped: back, a long node goes on there. The places went with every pass the
+    cluster missed, and a long node of a cluster that drops out now and then never came past
+    its first disks. A cluster that is removed loses them."""
+    mod = estate.mod
+    monkeypatch.setattr(mod, 'DISK_MAX', 3, raising=False)
+    lab = Pve('Lab', {'pve1': 'online'}, clock=estate.clock)
+    lab.disks['pve1'] = [_disk(f'/dev/sd{c}') for c in 'abcdef']
+    for entry in lab.disks['pve1']:
+        lab.smart[('pve1', entry['devpath'])] = ATA
+    estate.use(lab=lab)
+    _pass(estate, settings=ON)
+    assert mod._cursor == {('lab', 'pve1'): 3}
+    for away in (lambda: setattr(lab, 'is_connected', False), lambda: setattr(lab.config, 'paused', True)):
+        away()
+        assert _pass(estate, settings=ON)['nodes'] == 0
+        assert mod._cursor == {('lab', 'pve1'): 3}, 'a cluster that was away for a pass lost the places of its disks'
+        lab.is_connected, lab.config.paused = True, False
+    before = len(lab.reads)
+    _pass(estate, settings=ON)
+    assert [r[2] for r in lab.reads[before:] if r[0] == 'smart'] == ['/dev/sdd', '/dev/sde', '/dev/sdf']
+    estate.use()
+    _pass(estate, settings=ON)
+    assert mod._cursor == {}, 'the places of a cluster that is gone stayed behind'

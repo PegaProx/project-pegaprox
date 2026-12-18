@@ -18,12 +18,13 @@ on where this one stopped, so a node with slow disks gets each of them in turn. 
 read has REQUEST_MAX seconds; a disk whose answer takes longer is passed over, so it does
 not keep the disks behind it from their turn. So a pass costs one SMART request per disk:
 200 nodes with 8 disks each are 1600 requests, at most 8 at a time, where no cluster has
-more than NODES_MAX of them; one cluster of 200 nodes reads 64 in a pass and the rest in
-the next. Without skipsmart the list itself would run smartctl on every disk of the node,
-one after the other, outside these bounds, and one disk whose smartctl hangs would hold the
-list past the timeout of the request and cost the node all its samples. A SMART read can
-wake a disk from standby, which is why the collector is off (smart_history_enabled) until
-an admin switches it on.
+more than NODES_MAX of them; one cluster of 200 nodes reads 64 in a pass, and the passes
+after it go on with the rest: four passes until each of its nodes was read once. Without
+skipsmart the list itself would run smartctl on every disk of the node, one after the
+other, outside these bounds, and one disk whose smartctl hangs would hold the list past the
+timeout of the request and cost the node all its samples. A SMART read can wake a disk from
+standby, which is why the collector is off (smart_history_enabled) until an admin switches
+it on.
 
 What a cluster answers is data. An answer is read up to ROSTER_MAX bytes (the nodes),
 LIST_MAX bytes (the list) or SMART_MAX bytes (one disk) and is none past that; a number is
@@ -81,6 +82,7 @@ import time
 from pegaprox.globals import cluster_managers
 from pegaprox.core import ha
 from pegaprox.core.db import get_db
+from pegaprox.utils.sanitization import not_one_path_segment
 
 SWITCH = 'smart_history_enabled'
 INTERVAL = 'smart_history_interval'
@@ -539,9 +541,10 @@ def _says_something(sample):
 
 
 def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
-    """{'reads', 'rows', 'next', 'cut', 'twin', 'list'} of one node: the SMART reads made,
-    what they gave, where the next pass of the node goes on when disks are left for it
-    (cut), how many disks go by one name (twin), and whether the list was read (list).
+    """{'reads', 'rows', 'next', 'cut', 'twin', 'list', 'asked'} of one node: the SMART reads
+    made, what they gave, where the next pass of the node goes on when disks are left for it
+    (cut), how many disks go by one name (twin), whether the list was read (list) and whether
+    it was asked for at all (asked).
 
     The disks are taken from the list at `cursor`, round to the first again: a node with
     more disks than one pass reads gets each of them in turn. At most `limit` (DISK_MAX)
@@ -550,7 +553,7 @@ def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
     nothing or does not end within REQUEST_MAX, nor one of two disks that would go by one
     name. None where `going` says stop before the list is asked for: the node was not read,
     like one the fan-out gave up before its turn. Never raises."""
-    out = {'reads': 0, 'rows': [], 'next': cursor, 'cut': False, 'twin': 0, 'list': False}
+    out = {'reads': 0, 'rows': [], 'next': cursor, 'cut': False, 'twin': 0, 'list': False, 'asked': False}
     # MK Dec 2026 (#1132) - the whole node read ends after its time, also while an answer
     # still comes in byte by byte
     timer = _deadline(LIST_WAIT + NODE_BUDGET + REQUEST_MAX)
@@ -572,6 +575,7 @@ def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
         # the node before it answers, and one that hangs costs the node all its samples
         # MK Dec 2026 (#1132) - the list and every SMART answer end at their time also where no
         # hub is: the manager looks at the clock between two pieces of the answer
+        out['asked'] = True
         listed = mgr.get_node_disks(node, max_bytes=LIST_MAX, quiet=True, skipsmart=True, max_seconds=LIST_WAIT)
         out['list'] = isinstance(listed, (list, tuple))
         disks, names = [], {}
@@ -720,9 +724,13 @@ def _roster(cluster_id, mgr, going=None):
 
 def _hosts(roster):
     """{node: info} of the nodes of a roster that have a name: a string of at most NODE_MAX
-    characters. A node the list still names is not gone, online or not."""
+    characters that stays one segment of the path it goes into. A node the list still names
+    is not gone, online or not."""
+    # MK Dec 2026 (#1132) - the name goes into /nodes/<name>/disks: a slash, a '?', a '..' of
+    # a cluster that answers junk would ask for another path of its API
     return {node: info for node, info in (roster or {}).items()
-            if isinstance(node, str) and 0 < len(node) <= NODE_MAX and isinstance(info, dict)}
+            if isinstance(node, str) and 0 < len(node) <= NODE_MAX and isinstance(info, dict)
+            and not not_one_path_segment(node) and node not in ('.', '..')}
 
 
 def _online(roster):
@@ -739,8 +747,10 @@ def _targets(rosters, managers):
     and a node could be left out of every pass. That holds where the names stay: a list that
     brought new names under the turn faster than it goes round could keep a node waiting,
     which no Proxmox VE cluster does. A list that names no online node leaves the turn as it
-    is. nodes_cut counts the ones that wait for the next pass."""
-    targets, cut = [], 0
+    is. nodes_cut counts the ones that wait for the next pass. The turn itself moves in
+    _move_turns, once the reads are done: ({cluster id: the nodes of its turn, or None where
+    all its online nodes are read}) is the third of the answer."""
+    targets, cut, moves = [], 0, {}
     for cluster_id, roster in rosters.items():
         mgr, online = managers.get(cluster_id), _online(roster)
         if mgr is None:
@@ -755,11 +765,28 @@ def _targets(rosters, managers):
         cut += max(len(online) - NODES_MAX, 0)
         turn = (online[start:] + online[:start])[:NODES_MAX]
         targets.extend(((cluster_id, node), mgr) for node in turn)
-        if len(online) > NODES_MAX:
-            _node_turn[cluster_id] = turn[-1]
-        else:
+        moves[cluster_id] = turn if len(online) > NODES_MAX else None
+    return targets, cut, moves
+
+
+def _move_turns(moves, results):
+    """The turn of a cluster goes on past the nodes of this pass whose list was asked for, in
+    their order, and stops at the first that was not: a pass the switch, the standby or the
+    deadline stopped before the lists leaves those nodes the first of the next one. MK Dec
+    2026 (#1132) - the turn was kept before a node was read, and a pass that read none moved
+    a cluster of many nodes past 64 of them all the same."""
+    for cluster_id, turn in moves.items():
+        if turn is None:
             _node_turn.pop(cluster_id, None)
-    return targets, cut
+            continue
+        asked = 0
+        for node in turn:
+            got = results.get((cluster_id, node))
+            if not (isinstance(got, dict) and got.get('asked')):
+                break
+            asked += 1
+        if asked:
+            _node_turn[cluster_id] = turn[asked - 1]
 
 
 def _pass_deadline(nodes):
@@ -884,7 +911,7 @@ def collect_pass(now=None, settings=None):
         log.warning("[smart-history] the nodes of "
                     + ', '.join(f"{cluster_id} ({why})" for cluster_id, why in sorted(unread.items(), key=str))
                     + " were not read: no disk of these clusters is read in this pass")
-    targets, summary['nodes_cut'] = _targets(rosters, managers)
+    targets, summary['nodes_cut'], moves = _targets(rosters, managers)
     # how many disks a node may read this pass: a cluster lends CLUSTER_DISKS_MAX over all
     # its nodes, so one of a cluster of many nodes reads its share and the rest next pass
     nodes_of = {}
@@ -903,6 +930,7 @@ def collect_pass(now=None, settings=None):
                                     _read_node(_mgr, target[1], at, _start,
                                                lambda: bool(live) and live() and _going(), _limit))
     results, summary['given_up'] = _fan_out(calls, _pass_deadline(len(calls)))
+    _move_turns(moves, results)
     db, reads, kept, gone = get_db(), 0, ha.is_active(), 0
     for (cluster_id, node), got in results.items():
         if not got:
@@ -944,9 +972,11 @@ def collect_pass(now=None, settings=None):
     # the cursors of nodes that are gone go with them: of a cluster that left, or one whose
     # node list no longer names them. A cluster whose list was not read this pass keeps them,
     # and so does a node that is offline: the list still names it, and it goes on where it
-    # stopped when it is back
+    # stopped when it is back. MK Dec 2026 (#1132) - so does a cluster that is disconnected or
+    # paused for a pass, as it keeps its turn: it is no cluster of this pass, and not gone
     named = {(cluster_id, node) for cluster_id, roster in rosters.items() for node in _hosts(roster)}
-    for key in [k for k in _cursor if k[0] not in managers or (k[0] in rosters and k not in named)]:
+    for key in [k for k in _cursor if not _is_proxmox(cluster_managers.get(k[0]))
+                or (k[0] in rosters and k not in named)]:
         del _cursor[key]
     # the turn of a cluster that is gone goes with it. One that is only disconnected or
     # paused keeps it: back, it goes on where it stopped and not with the first NODES_MAX

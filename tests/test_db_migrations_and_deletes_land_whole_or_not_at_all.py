@@ -115,6 +115,11 @@ def test_the_replica_vmid_fill_that_failed_is_tried_again(db):
     assert row[0] == 9100
 
 
+def _lab(db, cluster_id='c1'):
+    """The row of a cluster: a sample lands only while the row of its cluster is there."""
+    db.save_cluster(cluster_id, {'name': 'lab', 'host': '10.0.0.1', 'user': 'root@pam', 'pass': 'pw'})
+
+
 def _smart(db, cluster_id, n=5):
     db.add_smart_samples(cluster_id, 'n1', [('serial:a', '/dev/sda', NOW + i, 'PASSED', 97, 0, 0, None, 31, 1)
                                             for i in range(n)])
@@ -148,6 +153,7 @@ def test_a_database_without_the_smart_table_still_deletes_a_cluster(db):
 
 
 def test_a_smart_batch_whose_commit_fails_leaves_nothing_open(db, monkeypatch):
+    _lab(db)
     real = db.conn
 
     class _Failing:
@@ -169,6 +175,7 @@ def test_a_smart_batch_whose_commit_fails_leaves_nothing_open(db, monkeypatch):
 
 
 def test_the_earliest_reading_of_an_hour_is_kept_also_when_it_was_stored_later(db):
+    _lab(db)
     old = NOW - 3 * DAY + 3600
     # a clock that went back: 10:05 stored first, 10:02 after it
     db.add_smart_samples('c1', 'n1', [('serial:a', '/dev/sda', old + 300, 'PASSED', 90, 0, 0, None, 30, 1)])
@@ -181,6 +188,7 @@ def test_a_sample_that_was_dated_ahead_does_not_cut_a_gap_into_the_thinning(db):
     """Passes every quarter hour, prune then store, as the collector runs them; one sample of
     another disk was dated ahead to the middle of a later interval. When that time came it was
     the newest sample, and the thinning started at it instead of at the last pass."""
+    _lab(db)
     start = NOW - 3 * DAY
     ahead = start + DAY + 7 * 900 + 600
     db._smart_thinned_at = 0
@@ -193,6 +201,7 @@ def test_a_sample_that_was_dated_ahead_does_not_cut_a_gap_into_the_thinning(db):
         db.add_smart_samples('c1', 'n1', rows)
     a = [r['ts'] for r in db.smart_history('c1', 'n1', 'serial:a', 0)]
     older = [ts for ts in a if ts < NOW - DAY]
+    assert older, 'no sample landed: the thinning was looked at in an empty table'
     hours = [ts // 3600 for ts in older]
     assert len(hours) == len(set(hours)), f'more than one sample in an hour: {older}'
 
