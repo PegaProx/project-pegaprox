@@ -303,12 +303,16 @@ line, and a local OCFS2 mount (`heartbeat=none`) holds no cluster lock: neither 
 
 ### The VM start guard
 
-VMFS keeps a VM on one host with its locks on the disk. On OCFS2 nothing on the disk did:
-QEMU locks its images with `fcntl`, and with the o2cb stack those locks stay on the node that
-takes them (o2cb has no cluster lock for them), so a second node that starts the same VM sees
-no lock and writes the same images. `flock` is different: on o2cb it goes through the lock
-manager and every node of the domain sees it. Node bundle 15 uses that (switch
-`ocfs2_vm_start_guard`, on by default).
+VMFS keeps a VM on one host with its locks on the disk. Proxmox VE keeps a VM on one node
+above the disk: the config of a guest belongs to one node in pmxcfs, a node without quorum
+starts nothing, and HA recovers a guest only after its node fenced itself, so Proxmox VE
+itself never starts a VM on two nodes. On OCFS2 nothing below that did: QEMU locks its images
+with `fcntl`, and with the o2cb stack those locks stay on the node that takes them (o2cb has
+no cluster lock for them), so a start that goes around Proxmox VE (a guest config moved by
+hand off a node that looks dead but still runs the guest) sees no lock and writes the same
+images. `flock` is different: on o2cb it goes through the lock manager and every node of the
+domain sees it. Node bundle 15 uses that as the second line (switch `ocfs2_vm_start_guard`,
+on by default).
 
 Each VM with disks on a datastore gets a hookscript, the snippet
 `pegaprox-snippets:snippets/pegaprox-ocfs2-vmlock.sh`. `pegaprox-snippets` is a directory

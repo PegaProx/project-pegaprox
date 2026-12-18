@@ -50,7 +50,9 @@ the guest gets both back.
      Windows 10 2004 and Server 2022 or later; older versions keep them as hidden devices
      without an address);
    - the ESXi guest tools are uninstalled, never while a disk or a NIC still runs on one of
-     their drivers (pvscsi, vmxnet3); when that fails their service is disabled;
+     their drivers (pvscsi, vmxnet3); when that fails their service is disabled, and turned
+     on again if the guest boots on ESXi once more (Live Mirror runs it from the source's own
+     disks);
    - every step goes to `C:\ProgramData\KVMMigration\migrate.log`, the outcome to
      `firstboot.json`, and the script removes its service. An address that could not be put
      back is tried again at the next two boots.
