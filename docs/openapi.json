@@ -10404,10 +10404,13 @@
                     "type": "boolean"
                   },
                   "evacuation_parallel": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
                     "minimum": 1,
                     "maximum": 5,
-                    "description": "how many guests of the node move at once while it is evacuated, a whole number from 1 to 5 (default: 1, one after another; Proxmox only)"
+                    "description": "how many guests of the node move at once while it is evacuated, a whole number from 1 to 5 (default: 1, one after another, also for null; Proxmox only)"
                   },
                   "accept_small_domain": {
                     "oneOf": [
