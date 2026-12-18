@@ -158,8 +158,11 @@ def _with_quota(seed, **quota):
 
 
 def _fits(mem_gb):
-    """What another create of the tenant that adds mem_gb would hear from the quota now"""
-    return rbac.check_tenant_quota('t_cust', add_vms=0, add_mem_gb=mem_gb)['ok']
+    """What another create of the tenant that adds mem_gb would hear from the quota now: its
+    check runs under the tenant's quota lock, as every create's does (only such a check ends
+    a hold the cluster shows done)"""
+    with rbac.quota_tenant_lock('t_cust'):
+        return rbac.check_tenant_quota('t_cust', add_vms=0, add_mem_gb=mem_gb)['ok']
 
 
 def test_the_container_counts_from_the_check_until_the_cluster_shows_its_size(api, mgr, seed):
@@ -342,6 +345,19 @@ def test_the_grant_writes_only_its_own_row(api, mgr, seed, monkeypatch):
     assert not isinstance(res, tuple) and res['success'] is True, res
     rows = type(db).get_all_vm_acls(db).get('cluster_a', {})
     assert rows['200']['users'] == ['cust'] and '150' not in rows, rows
+
+
+def test_the_grant_names_no_group_an_old_row_on_the_id_named(api, mgr, seed):
+    """As for a VM: the grant says no group, or the groups of a row left on the id got the
+    customer's container. MK Dec 2026 (#635)"""
+    from pegaprox.core.db import get_db
+    seed.vm_acl('cluster_a', 200, ['old'], groups=['Team-Web'])
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    row = get_db().get_all_vm_acls()['cluster_a']['200']
+    assert (row['users'], row['groups']) == (['cust'], [])
 
 
 def test_a_failed_grant_is_said_and_audited_and_leaves_no_row(api, mgr, monkeypatch):

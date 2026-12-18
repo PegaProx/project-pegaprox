@@ -279,3 +279,47 @@ def test_the_vnc_console_ends_when_the_acl_it_opened_with_is_removed(api, seed, 
         assert page.closed == (1008, 'Permission denied'), page.closed
     else:
         assert b'key-after' in forwarded, forwarded
+
+
+# --- a long wait for the page (MK Dec 2026) --------------------------------------------------
+
+class _QuietPage:
+    """A page that sends nothing: each read waits its timeout out and answers None."""
+
+    def __init__(self):
+        self.waits, self.refused = [], False
+
+    def receive(self, timeout=None):
+        import gevent
+        self.waits.append(timeout)
+        gevent.sleep(timeout if timeout is not None else 3600)
+        return None
+
+
+def test_a_long_wait_for_the_page_is_hung_up_once_the_account_lost_the_console(db, monkeypatch):
+    """The SSH login dialog waits five minutes for its credentials in one read. The check
+    ran only after a read came back, so an account that lost node.shell kept the console
+    for those five minutes; it is hung up on the usual cadence now."""
+    monkeypatch.setattr(vms, 'CONSOLE_REAUTHZ_INTERVAL', 0.05)
+    monkeypatch.setattr(vms, 'resolve_authz_user', lambda auth: {'username': 'ops'})
+    page = _QuietPage()
+
+    def refuse(ws):
+        ws.refused = True
+    console = vms._RecheckedConsole(page, {'user': 'ops'}, lambda u: (False, 'no node.shell'), refuse)
+    started = _time.monotonic()
+    with pytest.raises(ConnectionAbortedError):
+        console.receive(timeout=300)
+    assert _time.monotonic() - started < 5, page.waits
+    assert page.refused and max(page.waits) <= 0.06
+
+
+def test_a_long_wait_of_an_account_that_keeps_the_console_lasts_its_timeout(db, monkeypatch):
+    monkeypatch.setattr(vms, 'CONSOLE_REAUTHZ_INTERVAL', 0.05)
+    monkeypatch.setattr(vms, 'resolve_authz_user', lambda auth: {'username': 'ops'})
+    page = _QuietPage()
+    console = vms._RecheckedConsole(page, {'user': 'ops'}, lambda u: (True, None), lambda ws: None)
+    started = _time.monotonic()
+    assert console.receive(timeout=0.3) is None
+    took = _time.monotonic() - started
+    assert 0.25 <= took < 3 and len(page.waits) > 2

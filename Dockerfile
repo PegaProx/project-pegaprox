@@ -1,4 +1,4 @@
-FROM python:3.12-slim@sha256:ddb0207ae1f0356c2b724d740769b0c5f5f51cc54a0525178f721825f78fe74c
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 LABEL org.label-schema.name="PegaProx"
 LABEL org.label-schema.description="Modern Multi-Cluster Management for Proxmox VE"

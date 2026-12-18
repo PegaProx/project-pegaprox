@@ -165,6 +165,43 @@ def test_a_replication_clone_does_not_take_a_vmid_a_failback_frees(db):
     # another cluster's failback frees nothing here
     assert vms._next_clone_vmid(mgr, 'site_c') == 100
 
+    # MK Dec 2026 - a probe that gets no answer is a None, not a raise: the run made its
+    # snapshot already, and only a None takes the way that removes it again
+    import requests
+
+    def timing_out(url, params=None):
+        if params and params.get('vmid') is not None:
+            raise requests.exceptions.ReadTimeout('no answer')
+        return types.SimpleNamespace(status_code=200, json=lambda: {'data': 100})
+    assert vms._next_clone_vmid(types.SimpleNamespace(host='site_a.example', api_port=8006,
+                                                      _api_get=timing_out), 'site_a') is None
+
+    def down(url, params=None):
+        raise requests.exceptions.ConnectionError('refused')
+    assert vms._next_clone_vmid(types.SimpleNamespace(host='site_a.example', api_port=8006,
+                                                      _api_get=down), 'site_a') is None
+
+
+def test_a_replication_clone_waits_when_the_failbacks_under_way_cannot_be_read(db, monkeypatch):
+    """MK Dec 2026 - an unreadable reservation table read as "no failback": the clone took
+    PVE's next id, which may be the one a failback just freed. It waits for the next run."""
+    import types
+    from pegaprox.api import vms
+    asked = []
+
+    def get(url, params=None, **kw):
+        asked.append(dict(params or {}))
+        return types.SimpleNamespace(status_code=200, json=lambda: {'data': 100})
+    mgr = types.SimpleNamespace(host='site_a.example', api_port=8006, _api_get=get)
+
+    def unreadable(cluster_id):
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(sr_fence, 'being_freed', unreadable)
+    assert vms._next_clone_vmid(mgr, 'site_a') is None
+    # a table that reads, with nothing under way, gives PVE's next id as before
+    monkeypatch.setattr(sr_fence, 'being_freed', lambda cluster_id: set())
+    assert vms._next_clone_vmid(mgr, 'site_a') == 100
+
 
 def test_the_failback_audits_its_deletes_and_its_end_under_the_user_who_asked(two):
     db, a, b, clock, admin = two

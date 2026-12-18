@@ -168,7 +168,8 @@ class _Page:
 
     def portal_signed_in(self, timeout=15000):
         self.page.wait_for_url(BASE + '/portal', timeout=timeout)
-        self.page.locator('#bo').wait_for(timeout=timeout)
+        # MK Dec 2026 - Log out sits in the account menu, which is closed: there, not on screen
+        self.page.locator('#bo').wait_for(state='attached', timeout=timeout)
         assert self.page.locator('#lf').count() == 0
 
     def close(self):

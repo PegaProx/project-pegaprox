@@ -80,14 +80,14 @@ def test_every_dialog_that_moves_the_lead_says_where_the_address_goes(modal):
 
 def test_the_requests_are_what_the_route_reads(card):
     assert "haGroupSend(getAuthHeaders, 'PUT', 'vip', payload, t('pgHaActionFailed'))" in card
-    assert ("const payload = dry ? { ...body(), dry_run: true }\n                    : { ...body(), accept: ticked, "
+    assert ("const payload = dry ? { ...body(), dry_run: true }\n                    : { ...body(), accept: ticked, accept_warnings: reviewed, "
             "...(seen.current ? { seen: seen.current } : {}), ...(sso ? {} : { user_password: password }) };") in card
     for key in ('enabled: form.enabled', 'v4: form.v4.trim()', 'v6: form.v6.trim()', 'hostname: form.hostname.trim()',
                 'announce_s:', 'interfaces: Object.fromEntries(Object.entries(form.ifaces).filter(([id]) => current(id)))'):
         assert key in card, key
     api = _read('pegaprox', 'api', 'ha.py')
     route = api[api.index("@bp.route('/api/ha/vip', methods=['PUT'])"):api.index("@bp.route('/api/ha/apply-config'")]
-    for code in ('HA_VIP_REFUSED', 'HA_VIP_CONFIRM', "data.get('dry_run') is True", "data.get('accept')",
+    for code in ('HA_VIP_REFUSED', 'HA_VIP_CONFIRM', "data.get('dry_run') is True", "data.get('accept_warnings')",
                  "data.get('seen')"):
         assert code in route, code
     # the codes the card turns into its own words
@@ -285,8 +285,9 @@ class _VipServer(_GroupServer):
             return 200, {'success': True, 'dry_run': True, 'changed': False, 'findings': findings, 'vip': self.vip}
         if any(f['level'] == 'block' for f in findings):
             return 409, {'code': 'HA_VIP_REFUSED', 'error': 'The virtual IP cannot be set like this', 'findings': findings}
-        accept = body.get('accept') or []
-        if any(f['level'] == 'warn' and f['code'] not in accept for f in findings):
+        # as the route: each warning by its code and the member it is about
+        reviewed = {(w.get('code'), w.get('member') or '') for w in body.get('accept_warnings') or []}
+        if any(f['level'] == 'warn' and (f['code'], f.get('member') or '') not in reviewed for f in findings):
             return 409, {'code': 'HA_VIP_CONFIRM', 'error': 'Confirm the warnings first', 'findings': findings}
         if self.vip_changed:
             return 409, {'code': 'HA_VIP_CHANGED', 'error': 'The virtual IP was changed meanwhile - open the form again to see what holds now'}
@@ -384,6 +385,8 @@ def test_runtime_the_leader_checks_ticks_and_saves(open_vip):
     assert _wait_for_toast(page, 'Virtual IP saved')
     assert sent[-1] == {'enabled': True, 'v4': VIP, 'v6': '', 'hostname': 'pegaprox.example.com', 'announce_s': 60,
                         'interfaces': {OWN: '', B: 'ens19', C: ''}, 'accept': ['VIP_NOT_EVERYWHERE'],
+                        # each warning ticked with the member it is about
+                        'accept_warnings': [{'code': 'VIP_NOT_EVERYWHERE', 'member': C}],
                         'user_password': PASSWORD,
                         # what the form opened on, for the server to see a save made since
                         'seen': {'config': None, 'interfaces': {OWN: '', B: '', C: ''}}}

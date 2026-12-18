@@ -306,6 +306,8 @@ class _Seen:
 
     def __init__(self, cid, mgr):
         self.cid, self.mgr = cid, mgr
+        # what this cycle read of the cluster was read from here on: the age of a look's facts
+        self.since = _now()
         self.probes = {}
         self._lists = {}
         self._once = {}
@@ -792,7 +794,7 @@ def _refresh_discovered(t, probes, storages, cluster_nodes):
 
 def _entry(t, state, items, unknown, nodes, started, deadline, moves=None, storages_on=None, mounts=None,
            scripts=None, guests_read=(), guests_whole=False, guests_unread=None, views=None, carry=None,
-           offline=None):
+           offline=None, read_from=None):
     """guests_read the guests whose config the look read, guests_whole whether that is every
     guest with a volume on the datastores. guests_unread the guests with a volume there whose
     config it did not read, None when not every storage was listed: a guest in neither list
@@ -811,6 +813,9 @@ def _entry(t, state, items, unknown, nodes, started, deadline, moves=None, stora
     return {'cluster_id': t['cluster_id'], 'domain': t['name'], 'managed': t['managed'],
             'display_name': t.get('display_name') or '', 'state': state, 'items': items, 'unknown': unknown,
             'nodes': nodes, 'datastores': ds, 'checked_at': _now(),
+            # when the oldest fact of the look was read (a probe of the cycle may come from before
+            # it started): a refresh a job asked for is only done by a look read after the job
+            'read_from': read_from,
             'duration_s': round(_mono() - started, 2), 'deadline_s': deadline, 'lawinmoves': moves or {},
             'storages_on': storages_on, 'scripts': dict(scripts or {}),
             'guests_read': sorted(guests_read), 'guests_whole': bool(guests_whole),
@@ -919,25 +924,38 @@ def _store(entry):
         _cache[(entry['cluster_id'], entry['domain'])] = entry
 
 
+def _look_nodes(t):
+    """(nodes, watched) a look at the target reads: its nodes, and the nodes taken out as dead
+    that it looks at again while Proxmox VE lists them online (one that runs the domain again
+    with its old files is no member, yet it writes on the regions). Worked out once per target:
+    the budget of a cycle and the deadline of the look count the same nodes."""
+    if '_watch' not in t:
+        from pegaprox.core import ocfs2_members       # it imports this module
+        t['_watch'] = [n for n in ocfs2_members.watch_nodes(t) if n not in t['nodes']]
+    return list(t['nodes']), list(t['_watch'])
+
+
+def _look_count(t):
+    nodes, watch = _look_nodes(t)
+    return len(nodes) + len(watch)
+
+
 def _look(t, seen):
     from pegaprox.core import ocfs2_members       # it imports this module
     started = _mono()
-    nodes = list(t['nodes'])
-    # a node taken out as dead is looked at again while Proxmox VE lists it online: one that
-    # runs the domain again with its old files is no member, yet it writes on the regions
-    watch = [n for n in ocfs2_members.watch_nodes(t) if n not in nodes]
+    nodes, watch = _look_nodes(t)
     deadline = look_deadline(len(nodes) + len(watch))
     end = started + deadline
     mgr = seen.mgr
     if not nodes:
         # a domain without a node would otherwise read as one with nothing wrong
         _store(_entry(t, 'unknown', [], [{'node': None, 'what': 'nodes', 'why': 'the domain has no nodes'}],
-                      {}, started, deadline))
+                      {}, started, deadline, read_from=seen.since))
         return
     if mgr is None or getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox' or not getattr(mgr, 'is_connected', False):
         _store(_entry(t, 'unknown', [], [{'node': None, 'what': 'cluster', 'why': 'the cluster is not connected'}],
                       {n: {'readable': False, 'error': 'the cluster is not connected'} for n in nodes},
-                      started, deadline))
+                      started, deadline, read_from=seen.since))
         return
     online, to_read = seen.online(), seen.to_read()
     for n in nodes:
@@ -1000,7 +1018,8 @@ def _look(t, seen):
                   {sid: o['mountpoint'] for sid, o in on.items()}, _mounts(t, probes),
                   {n: (st[0] if st else None) for n, st in stamps.items()},
                   guests_read=[g['vmid'] for g in guests or ()], guests_whole=guests_whole,
-                  guests_unread=unread, views=res['views'], carry=res['carry'], offline=res['offline']))
+                  guests_unread=unread, views=res['views'], carry=res['carry'], offline=res['offline'],
+                  read_from=seen.since))
     if not t['managed']:
         names = [e.get('node') or e.get('name') for e in cluster_nodes or ()]
         _refresh_discovered(t, probes, storages, [n for n in names if isinstance(n, str)])
@@ -1029,7 +1048,7 @@ def _cluster_run(cid, items, t0):
                 # what the look before found is no answer for now
                 _store(_entry(t, 'unknown', [], [{'node': None, 'what': 'look',
                                                   'why': f'the look failed ({type(e).__name__})'}],
-                              {}, started, look_deadline(len(t['nodes']))))
+                              {}, started, look_deadline(_look_count(t)), read_from=seen.since))
         return True
     finally:
         with _lock:
@@ -1057,7 +1076,8 @@ def run_cycle():
         if todo:
             # each cluster's looks are sequential: its budget is its last start plus the
             # deadline of every look in it
-            budget = max(items[-1][0] + sum(look_deadline(len(t['nodes'])) for _o, t in items)
+            # MK Dec 2026 - with the watched nodes, as each look counts them for its deadline
+            budget = max(items[-1][0] + sum(look_deadline(_look_count(t)) for _o, t in items)
                          for items in todo.values()) + 30
             from pegaprox.utils.concurrent import run_per_node
             run_per_node({cid: (lambda c, its=items: _cluster_run(c, its, t0)) for cid, items in todo.items()},
@@ -1107,7 +1127,7 @@ def _look_due():
     """The looks look_soon() asked for, each managed domain once; one whose cluster a cycle
     looks at right now stays due for the next tick. True when it looked at one."""
     with _lock:
-        for key in [k for k, at in _due.items() if (_cache.get(k) or {}).get('checked_at', 0) >= at]:
+        for key in [k for k, at in _due.items() if _read_after(_cache.get(k), at)]:
             _due.pop(key, None)
         due = dict(_due)
     if not due:
@@ -1131,12 +1151,26 @@ def _look_due():
     return bool(by)
 
 
+def _read_after(e, at):
+    """Whether the look `e` read what it shows after `at`: its oldest fact, not when it was
+    stored. MK Dec 2026 - a look that read the nodes before a job ended and was stored after
+    the job asked for a refresh took the refresh for done, and the status showed the state from
+    before the job."""
+    if not e:
+        return False
+    since = e.get('read_from')
+    if not isinstance(since, (int, float)):
+        since = e.get('checked_at') or 0
+    return since >= at
+
+
 def _view(e, now):
     v = dict(e)
     at = _due.get((e['cluster_id'], e['domain']))
     # a cycle looks within the interval anyway: a look that never came says nothing after that
-    if at is not None and (e.get('checked_at') or 0) < at and now - at < INTERVAL:
+    if at is not None and not _read_after(e, at) and now - at < INTERVAL:
         v['refreshing'] = True
+    v.pop('read_from', None)
     # the status route adds its own fields to each datastore; they stay out of the cache
     v['datastores'] = [dict(ds) for ds in e.get('datastores') or []]
     for k in ('lawinmoves', 'storages_on', 'guests_read', 'guests_whole', 'guests_unread', 'carry'):

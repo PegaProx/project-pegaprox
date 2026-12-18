@@ -208,3 +208,39 @@ def test_an_older_database_trusts_only_a_pinned_local_job_that_went_through(db):
     db._init_db()
     got = dict(db.conn.execute("SELECT id, replica_vmid FROM cross_cluster_replications").fetchall())
     assert got == {'went': 900, 'never': None, 'refused': None, 'failed-else': 903, 'unpinned': None, 'cross': None}
+
+
+def test_a_replica_the_job_could_not_note_is_no_run_that_went_through(run):
+    """MK Dec 2026 - the clone went through, the note of its ID did not: the run said ok, and
+    the next one refused the replica as a guest the job did not create. It says so now, and
+    the replica stays for the operator."""
+    import sqlite3
+    pve = _Pve()
+    tries = []
+
+    def broken(sql, params=()):
+        if 'SET replica_vmid' in sql:
+            tries.append(params)
+            raise sqlite3.OperationalError('database is locked')
+    db = vms.get_db()
+    db.execute.side_effect = broken
+    st, _noted = run(pve, replica_vmid=None)
+    assert st[0] == 'error' and 'VM 900' in st[1] and 'could not store' in st[1], st
+    assert pve.cloned == [900] and 900 in pve.vms and pve.deleted == []
+    # asked twice: once after the clone, once more before the run says how it went
+    assert tries == [(900, 'J1'), (900, 'J1')]
+
+
+def test_a_note_that_works_the_second_time_is_a_run_that_went_through(run):
+    import sqlite3
+    pve = _Pve()
+    tries = []
+
+    def once_locked(sql, params=()):
+        if 'SET replica_vmid' in sql:
+            tries.append(params)
+            if len(tries) == 1:
+                raise sqlite3.OperationalError('database is locked')
+    vms.get_db().execute.side_effect = once_locked
+    st, _noted = run(pve, replica_vmid=None)
+    assert st == ('ok', '') and len(tries) == 2

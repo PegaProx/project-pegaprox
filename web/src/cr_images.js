@@ -247,12 +247,31 @@
         }
 
         const CR_IMG_ADD_EMPTY = { name: '', image_url: '', description: '', distro: '', version: '', default_user: 'root',
-                                   cores: '2', memory: '2048', disk_gb: '10', tags: '' };
+                                   cores: '2', memory: '2048', disk_gb: '10', tags: '', sha256: '' };
+        // the SHA-256 a download is held against
+        const CR_IMG_SHA256_RE = /^[0-9a-fA-F]{64}$/;
+        // LW Dec 2026 - an edited image URL that still has the login as the catalog hides it (****@): the server
+        // keeps the stored login only for the URL exactly as shown, any other one would take the stars for it,
+        // so the whole URL has to be typed (#1220). shown: the URL the dialog opened with
+        function crImgMaskedEdit(url, shown) {
+            const u = String(url || '').trim();
+            return u !== String(shown || '').trim() && /^https?:\/\/\*\*\*\*@/i.test(u);
+        }
 
-        // Add custom image: an image of one's own for the library, the body the classic dialog sends
-        function CrImgAdd({ authFetch, onCancel, onAdded }) {
+        // the form of a custom image of the catalog (its URL as the catalog shows it, a login in it as ****,
+        // which the server keeps as it is when it comes back unchanged)
+        const crImgForm = (img) => (img ? {
+            name: img.name || '', image_url: img.image_url || '', description: img.description || '', distro: img.distro === 'custom' ? '' : img.distro || '',
+            version: img.version || '', default_user: img.default_user || 'root', cores: String(img.cores ?? 2), memory: String(img.memory ?? 2048),
+            disk_gb: String(img.disk_gb ?? 10), tags: (Array.isArray(img.tags) ? img.tags : []).filter(x => x && x !== 'custom').join(', '), sha256: img.sha256 || '',
+        } : CR_IMG_ADD_EMPTY);
+
+        // Add custom image: an image of one's own for the library, the body the classic dialog sends. LW Dec 2026
+        // (#1220) - and Edit of one: img is the image (null for a new one), used the blueprints that name it.
+        // Its id stays, so do they; the templates already built from it stay until they are deleted
+        function CrImgAdd({ img, used, authFetch, onCancel, onAdded }) {
             const { t } = useTranslation();
-            const [form, setForm] = useState(CR_IMG_ADD_EMPTY);
+            const [form, setForm] = useState(() => crImgForm(img));
             const [tried, setTried] = useState(false);
             const [busy, setBusy] = useState(false);
             const [server, setServer] = useState('');
@@ -261,8 +280,11 @@
             if (!form.name.trim()) errs.name = t('crImgErrRequired');
             if (!form.image_url.trim()) errs.image_url = t('crImgErrRequired');
             else if (!/^https?:\/\/\S+$/i.test(form.image_url.trim())) errs.image_url = t('crImgErrUrl');
+            else if (img && crImgMaskedEdit(form.image_url, img.image_url)) errs.image_url = t('crImgErrMasked');
             ['cores', 'memory', 'disk_gb'].forEach(k => { if (!(crImgInt(form[k]) >= 1)) errs[k] = t('crImgErrNumber'); });
+            if (form.sha256.trim() && !CR_IMG_SHA256_RE.test(form.sha256.trim())) errs.sha256 = t('crImgErrSha');
             const err = (k) => (tried ? errs[k] || '' : '');
+            const moved = !!img && (form.image_url.trim() !== (img.image_url || '') || form.sha256.trim().toLowerCase() !== (img.sha256 || ''));
             const go = async () => {
                 setTried(true);
                 setServer('');
@@ -271,27 +293,33 @@
                     name: form.name.trim(), description: form.description.trim(), distro: form.distro.trim() || 'custom',
                     version: form.version.trim(), image_url: form.image_url.trim(), default_user: form.default_user.trim() || 'root',
                     cores: crImgInt(form.cores), memory: crImgInt(form.memory), disk_gb: crImgInt(form.disk_gb),
-                    tags: form.tags.split(',').map(s => s.trim()).filter(Boolean),
+                    tags: form.tags.split(',').map(s => s.trim()).filter(Boolean), sha256: form.sha256.trim(),
+                    // LW Dec 2026 - the URL and checksum as this dialog read them: one saved by someone else since is
+                    // not put back by an old form, the server answers IMAGE_CHANGED (#1220)
+                    ...(img ? { was: { image_url: img.image_url || '', sha256: img.sha256 || '' } } : {}),
                 };
                 setBusy(true);
-                const res = await crImgSend(authFetch, `${API_URL}/templates/custom`, 'POST', body);
+                const res = img ? await crImgSend(authFetch, `${API_URL}/templates/custom/${encodeURIComponent(img.id)}`, 'PUT', body)
+                    : await crImgSend(authFetch, `${API_URL}/templates/custom`, 'POST', body);
                 setBusy(false);
-                if (res.ok && res.body && res.body.template) { onAdded(res.body.template); return; }
+                if (res.ok && res.body && res.body.template) { onAdded(res.body.template, res.body); return; }
                 setServer(crImgSendText(res, t));
             };
             const input = (k, extra = {}) => (
                 <input id={`cr-nc-img-${k}`} className="cr-input" value={form[k]} spellCheck={false} onChange={e => set(k, e.target.value)} data-cr-img-a={k} {...extra} />
             );
             return (
-                <CrUpdDialog id="img-add" sticky busy={busy} onCancel={onCancel} title={t('crImgAddTitle')}
+                <CrUpdDialog id={img ? 'img-edit' : 'img-add'} sticky busy={busy} onCancel={onCancel} title={img ? crFill(t('crImgEditTitle'), { name: img.name }) : t('crImgAddTitle')}
                     footer={(
                         <>
                             <CrButton onClick={onCancel} disabled={busy} data-cr-img-add-cancel="">{t('cancel')}</CrButton>
-                            <CrButton variant="primary" onClick={go} disabled={busy} data-cr-img-add-go="">{busy ? t('crNcSaving') : t('crImgAddGo')}</CrButton>
+                            <CrButton variant="primary" onClick={go} disabled={busy} data-cr-img-add-go="">{busy ? t('crNcSaving') : t(img ? 'save' : 'crImgAddGo')}</CrButton>
                         </>
                     )}>
-                    <div className="cr-img-dialog" data-cr-img-add-form="">
-                        <p className="cr-img-fine">{t('crImgAddDesc')}</p>
+                    <div className="cr-img-dialog" data-cr-img-add-form={img ? img.id : ''}>
+                        <p className="cr-img-fine">{t(img ? 'crImgEditDesc' : 'crImgAddDesc')}</p>
+                        {img && used > 0 && <p className="cr-img-fine" data-cr-img-edit-used={used}>{crFill(t('crImgEditUsed'), { n: used })}</p>}
+                        {moved && <CrUpdNote tone="info" id="img-edit-moved"><span data-cr-img-edit-moved="">{t('crImgEditMoved')}</span></CrUpdNote>}
                         {server && <CrUpdNote tone="error" id="img-add">{server}</CrUpdNote>}
                         <div className="cr-nc-form">
                             <CrImgField id="name" label={t('crImgFImgName')} error={err('name')}>{input('name', { maxLength: 100 })}</CrImgField>
@@ -310,6 +338,9 @@
                         </div>
                         <div className="cr-nc-form">
                             <CrImgField id="tags" label={t('crImgFTags')} wide hint={t('crImgFTagsHint')}>{input('tags', { placeholder: 'lts, internal' })}</CrImgField>
+                            <CrImgField id="sha256" label={t('crImgFSha')} wide error={err('sha256')} hint={t('crImgFShaHint')}>
+                                {input('sha256', { className: 'cr-input cr-nc-mono-input', maxLength: 64, placeholder: 'e3b0c442...' })}
+                            </CrImgField>
                         </div>
                     </div>
                 </CrUpdDialog>
@@ -326,6 +357,7 @@
             const { haReadOnly } = useAuth();
             const [build, setBuild] = useState(null);
             const [add, setAdd] = useState(false);
+            const [edit, setEdit] = useState(null);
             const [del, setDel] = useState(null);
             const [delBusy, setDelBusy] = useState(false);
             const libWhy = canAct ? undefined : t(haReadOnly ? 'crImgStandby' : 'crImgAdminOnly');
@@ -373,13 +405,18 @@
                   render: r => (pve && reading ? <span className="cr-muted">{t('crNcReading')}</span> : <CrImgHere here={hereOf(r)} unread={unread} pve={pve} />) },
                 canRead && { key: 'used', label: t('crImgColUsed'), width: 88, align: 'right', hidden: narrow, title: t('crImgColUsedTitle'), sortValue: used,
                              render: r => (bps.state === 'ok' ? <span data-cr-img-used={used(r)}>{used(r)}</span> : '') },
-                { key: 'act', label: '', width: wide ? 300 : 190, sortable: false, render: r => (
+                { key: 'act', label: '', width: wide ? 330 : 222, sortable: false, render: r => (
                     <span className="cr-img-acts">
                         <CrButton className="cr-btn-xs" icon={<Icons.Plus />} disabled={!write} title={bpWhy}
                             onClick={e => { e.stopPropagation(); onNewBlueprint(r.id); }} data-cr-img-new={r.id}>{t('crImgNewBp')}</CrButton>
                         <CrButton className="cr-btn-xs" variant="ghost" icon={<Icons.Download />} disabled={!canAct || !pve}
                             title={buildWhy || (wide ? undefined : t('crImgBuild'))} aria-label={wide ? undefined : t('crImgBuild')}
                             onClick={e => { e.stopPropagation(); setBuild(r); }} data-cr-img-build={r.id}>{wide ? t('crImgBuild') : null}</CrButton>
+                        {r.custom && (
+                            <CrButton className="cr-btn-xs" variant="ghost" icon={<Icons.Edit />} disabled={!canAct}
+                                title={libWhy || crFill(t('crImgEditTitle'), { name: r.name })} aria-label={crFill(t('crImgEditTitle'), { name: r.name })}
+                                onClick={e => { e.stopPropagation(); setEdit(r); }} data-cr-img-edit={r.id} />
+                        )}
                         {r.custom && (
                             <CrButton className="cr-btn-xs" variant="danger" icon={<Icons.Trash2 />} disabled={!canAct}
                                 title={libWhy || crFill(t('crImgDeleteTitle'), { name: r.name })} aria-label={crFill(t('crImgDeleteTitle'), { name: r.name })}
@@ -414,6 +451,10 @@
                             onStarted={(res) => { setBuild(null); onBuilt(res); }} />
                     )}
                     {add && <CrImgAdd authFetch={authFetch} onCancel={() => setAdd(false)} onAdded={() => { setAdd(false); addToast(t('crImgAdded'), 'success'); onChanged(); }} />}
+                    {edit && (
+                        <CrImgAdd img={edit} used={used(edit)} authFetch={authFetch} onCancel={() => setEdit(null)}
+                            onAdded={() => { setEdit(null); addToast(t('crImgSaved'), 'success'); onChanged(); }} />
+                    )}
                     {del && (
                         <CrNcConfirm id="img-delete" title={crFill(t('crImgDeleteTitle'), { name: del.name })} goLabel={t('delete')} busy={delBusy}
                             onCancel={() => setDel(null)} onConfirm={remove}>

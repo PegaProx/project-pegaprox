@@ -216,6 +216,37 @@ def test_the_download_closes_its_streamed_answer_whatever_came(monkeypatch, http
     assert http.closed == 1
 
 
+def test_a_folder_that_could_not_be_removed_says_why_and_a_missing_one_is_gone():
+    s, _ = _sess(Ops(fail={'DeleteDirectoryInGuest': _fault('GuestOperationsUnavailable')()}))
+    left = s.remove_dir('C:\\Temp\\pegaprox-1')
+    assert left and 'removing a folder' in left
+    s, _ = _sess(Ops(fail={'DeleteDirectoryInGuest': _fault('FileNotFound')()}))
+    assert s.remove_dir('C:\\Temp\\pegaprox-1') == ''
+    s, ops = _sess()
+    assert s.remove_dir('C:\\Temp\\pegaprox-1') == '' and 'DeleteDirectoryInGuest' in ops.names()
+
+
+def test_the_key_pin_talks_tls_1_2_or_later(monkeypatch):
+    seen = []
+
+    class _Sock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def wrap(ctx, sock, server_hostname=None):
+        seen.append(ctx.minimum_version)
+        raise OSError('stop here')
+    monkeypatch.setattr(go.socket, 'create_connection', lambda *a, **kw: _Sock())
+    monkeypatch.setattr(go.ssl.SSLContext, 'wrap_socket', wrap)
+    for verify in (False, True):
+        with pytest.raises(OSError):
+            go.pinned_key('esx1.lab', 443, verify)
+    assert seen == [go.ssl.TLSVersion.TLSv1_2] * 2
+
+
 def test_after_close_nothing_more_runs_with_the_login():
     s, ops = _sess()
     s.close()
@@ -265,3 +296,20 @@ def test_the_tools_installer_is_mounted_and_unmounted_over_soap():
     assert calls == ['mount', 'unmount']
     m, calls = _vmw('rest')
     assert 'error' in m.mount_tools_installer('vm-1') and calls == []
+
+
+def test_a_guest_state_that_raised_says_its_kind_and_keeps_the_text_in_the_log(caplog):
+    # MK Dec 2026 - the login check route hands this out: no exception text in it
+    from pegaprox.core.vmware import VMwareManager
+    from pegaprox.core import v2p_guestprep
+    m = VMwareManager.__new__(VMwareManager)
+    m.id, m._connection_type = 'esx1', 'soap'
+
+    def broken(vm_id):
+        raise RuntimeError('/usr/lib/python3/dist-packages/pyVmomi/SoapAdapter.py line 42: socket closed')
+    m._soap_vm = broken
+    got = m.guest_state('vm-1')
+    assert got == {'error': 'the ESXi API call failed (RuntimeError)'}
+    assert 'SoapAdapter.py' in caplog.text
+    mgr = types.SimpleNamespace(guest_state=broken)
+    assert v2p_guestprep.guest_state(mgr, 'vm-1') == {'error': 'the ESXi API call failed (RuntimeError)'}

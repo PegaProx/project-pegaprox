@@ -1292,6 +1292,30 @@ def update_schedule_last_run(cluster_id: str, last_run: str, next_run: str):
         logging.error(f"Error updating schedule last_run: {e}")
 
 
+def _skip_update_slot(cluster_id: str, once: bool, next_run: str):
+    """A slot skipped while the cluster is paused, used up like one that ran: a one-time
+    schedule switches off (it ran a week later at the same time after the resume), a
+    recurring one shows its next run. last_run stays the last real run."""
+    try:
+        db = get_db()
+        cursor = db.conn.cursor()
+        now = datetime.now().isoformat()
+        if once:
+            cursor.execute('UPDATE update_schedules SET enabled = 0, updated_at = ? WHERE cluster_id = ?',
+                           (now, cluster_id))
+        else:
+            cursor.execute('UPDATE update_schedules SET next_run = ?, updated_at = ? WHERE cluster_id = ?',
+                           (next_run, now, cluster_id))
+        db.conn.commit()
+    except Exception as e:
+        logging.error(f"Error recording the skipped update of {cluster_id}: {e}")
+        return
+    log_audit('scheduler', 'update.schedule_skipped',
+              'Scheduled rolling update skipped: the cluster is paused'
+              + (' - the one-time schedule is switched off' if once else ''),
+              cluster=getattr(getattr(cluster_managers.get(cluster_id), 'config', None), 'name', None) or cluster_id)
+
+
 def load_all_update_schedules() -> dict:
     """Load all enabled update schedules from SQLite"""
     schedules = {}
@@ -1551,6 +1575,8 @@ def check_scheduled_updates(minutes=None):
                 if paused:
                     logging.info(f"[SCHEDULER] Scheduled update of {cluster_id} skipped: the "
                                  f"cluster is paused")
+                    _skip_update_slot(cluster_id, schedule_type == 'once',
+                                      calculate_next_update_run(day, time_str))
                     continue
                 
                 # Check if rolling update already running, or paused (one a restart interrupted

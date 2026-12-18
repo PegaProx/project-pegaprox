@@ -86,7 +86,12 @@ def test_what_a_discard_asks_before_it_starts(two):
     assert r.status_code == 409 and r.get_json()['code'] == 'SR_SOURCE_NOT_FENCED'
     db.execute("UPDATE site_recovery_vms SET fence_state = 'fenced', source_diverged = 1 WHERE vmid = 100")
     assert _discard(admin, mode='keep').get_json()['code'] == 'SR_DIVERGED'
-    assert _discard(admin, mode='keep', accept_diverged=True).status_code == 200
+    # MK Dec 2026 - a yes covers the guests it names, not the whole request
+    for said in ({'accept_diverged': True}, {'accept_diverged': True, 'accept_diverged_vmids': [101]},
+                 {'accept_diverged_vmids': ['100']}):
+        r = _discard(admin, mode='keep', **said)
+        assert (r.status_code, r.get_json()['code'], r.get_json()['vmids']) == (400, 'SR_DIVERGED', [100]), said
+    assert _discard(admin, mode='keep', accept_diverged=True, accept_diverged_vmids=[100]).status_code == 200
     assert done(db, 'discard')['status'] == 'completed'
 
 

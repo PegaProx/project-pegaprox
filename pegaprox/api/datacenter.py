@@ -156,8 +156,13 @@ _MP_INSTALL = ('export DEBIAN_FRONTEND=noninteractive\n'
                f'apt-get update -qq && apt-get install -y {_MP_PACKAGE} 2>&1')
 _MP_SERVICE = ('systemctl enable multipathd && systemctl restart multipathd && sleep 2 && '
                'systemctl is-active multipathd')
-_MP_SCAN = ('multipathd reconfigure && sleep 1 && multipath -ll 2>/dev/null | head -20 || '
-            'echo "No multipath devices found"')
+# MK Dec 2026 - a reconfigure or a listing that fails ends with its exit code; only a
+# listing that worked and found nothing says so. The echo after `||` stood in for both
+_MP_SCAN = ('multipathd reconfigure || exit $?\n'
+            'sleep 1\n'
+            'out=$(multipath -ll 2>/dev/null) || exit $?\n'
+            '[ -n "$out" ] || out="No multipath devices found"\n'
+            'printf \'%s\\n\' "$out" | head -20')
 # the words sudo answers with when it will not run the command as root
 _MP_SUDO_WORDS = ('sudo', 'sudoers', 'not allowed to execute', 'a password is required',
                   'a terminal is required')
@@ -557,11 +562,13 @@ def _mp_setup_steps(shell, node, res, conf_text, skip_existing, allow_install):
     if not service_ok:
         res['error'] = str(_mp_failure(node, rc, err or out, 'starting multipathd'))
 
-    rc, out, _err = shell.run(_MP_SCAN, timeout=60)
+    rc, out, err = shell.run(_MP_SCAN, timeout=60)
     steps.append({'action': 'scan', 'success': rc == 0, 'devices': str(out or '')[:1000]})
+    if rc != 0 and not res.get('error'):
+        res['error'] = str(_mp_failure(node, rc, err or out, 'the multipath scan'))
 
     res['success'] = all(s.get('success', False) for s in steps
-                         if s['action'] in ('install', 'config', 'service'))
+                         if s['action'] in ('install', 'config', 'service', 'scan'))
 
 
 def _mp_setup_node(manager, node, conf_text, skip_existing, allow_install):
@@ -625,6 +632,10 @@ def setup_multipath(cluster_id):
 
     data = request.get_json(silent=True)
     if data is None:
+        # MK Dec 2026 - no body is the setup with its defaults. A body that is no JSON is
+        # refused: read as none it chose every online node and wrote over existing configs
+        if request.get_data(cache=True).strip():
+            return jsonify({'error': 'The request body must be a JSON object'}), 400
         data = {}
     if not isinstance(data, dict):
         return jsonify({'error': 'The request body must be a JSON object'}), 400
@@ -2549,26 +2560,27 @@ def get_node_disk_smart_history_api(cluster_id, node):
     from pegaprox.utils.sanitization import sanitize_int
     db = get_db()
     key = (request.args.get('key') or '').strip()
+    # MK Dec 2026 (#1132) - the window on the clock the samples are stamped with, and closed at
+    # now: after the wall clock went back, rows dated ahead would take the newest places. The
+    # same bound picks the disk: a row dated ahead named a key whose history then came back empty
+    now = int(_smart._now())
     # a name longer than any disk goes by is asked for nowhere
     named, devpath = bool(key) and len(key) <= _smart.KEY_MAX, ''
     if named:
         # the device path of the newest sample under the key, where there is one
-        devpath = db.smart_history_disk_of(cluster_id, node, disk=key)[1] or ''
+        devpath = db.smart_history_disk_of(cluster_id, node, disk=key, until=now)[1] or ''
     elif not key:
         asked = re.sub(r'^/+', '/', (request.args.get('disk') or '').strip())
         if not asked:
             return jsonify({'error': 'key or disk is required'}), 400
         if not asked.startswith('/dev/'):
             asked = '/dev/' + asked.lstrip('/')
-        key, devpath = db.smart_history_disk_of(cluster_id, node, devpath=asked)
+        key, devpath = db.smart_history_disk_of(cluster_id, node, devpath=asked, until=now)
         # the key the path goes by now, where anything was stored under it
         named = bool(key)
         key, devpath = key or '', devpath or ''
     hours = sanitize_int(request.args.get('hours'), default=24, min_val=1, max_val=24 * _smart.retention_days())
     limit = sanitize_int(request.args.get('limit'), default=2000, min_val=1, max_val=5000)
-    # MK Dec 2026 (#1132) - the window on the clock the samples are stamped with, and closed at
-    # now: after the wall clock went back, rows dated ahead would take the newest places
-    now = int(_smart._now())
     samples = db.smart_history(cluster_id, node, key, now - hours * 3600, limit, until=now) if named else []
     for sample in samples:
         sample['health'] = sample['health'] or None

@@ -349,3 +349,29 @@ def test_both_clusters_of_this_site_are_not_a_federation_migration(linked, pve):
     finally:
         g.cluster_managers.pop('other', None)
     assert r.status_code == 400 and pve['post'] == []
+
+
+def test_no_token_for_a_migration_onto_an_ocfs2_datastore_at_its_fill_limit(linked, pve, monkeypatch):
+    """The site that leads the target refuses it before the token, however the request came:
+    relayed from the other site, or a single storage name sent as a string."""
+    from pegaprox.core import ocfs2_fill
+    asked = []
+
+    def full(mgr, cid, targets, action='copy', adds=None):
+        asked.append(list(targets))
+        return 'ceph-b is at its fill limit' if 'ceph-b' in targets else None
+    monkeypatch.setattr(ocfs2_fill, 'refusal', full)
+    a, b = linked
+    r = _migrate(a, b, _session(a, 'alice'))
+    assert r.status_code == 409 and r.get_json()['code'] == ocfs2_fill.LOCK_CODE, r.data
+    assert pve['post'] == [] and MIGRATIONS == []
+    body = {'target_node': 'pve-b1', 'vm_type': 'qemu', 'vmid': 101, 'storages': 'ceph-b', 'bridges': 'vmbr1'}
+    with at(b):
+        with pytest.raises(fmig.MigrationRefused) as e:
+            fmig.mint_target(CID, body, {'username': 'root', 'role': 'admin'}, 'root')
+    assert e.value.code == ocfs2_fill.LOCK_CODE and asked[-1] == ['ceph-b']
+    assert pve['post'] == []
+    # a storage with room gets its token
+    with at(b):
+        granted = fmig.mint_target(CID, dict(body, storages='ceph-c'), {'username': 'root', 'role': 'admin'}, 'root')
+    assert granted.get('token_name')

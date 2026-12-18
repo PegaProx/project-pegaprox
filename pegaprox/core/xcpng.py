@@ -4086,7 +4086,17 @@ SSHEOF
       -e '/^IgnoreRhosts /d' -e '/^# CIS SSH Cryptographic Hardening/d' /etc/ssh/sshd_config
   } > "$NEW" && chown --reference=/etc/ssh/sshd_config -- "$NEW" && chmod --reference=/etc/ssh/sshd_config -- "$NEW" &&
     sshd -t -f "$NEW" 2>/dev/null && mv -f -- "$NEW" /etc/ssh/sshd_config; then
-  systemctl restart sshd
+  # MK Dec 2026 - as on Proxmox VE: an sshd that does not restart runs the old config while the
+  # file and the check say the new one, so the old file goes back and the apply fails
+  if ! { systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; }; then
+    cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config
+    if systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; then
+      echo "sshd did not restart with the hardened config: the previous config is back and sshd runs with it"
+    else
+      echo "sshd did not restart with the hardened config: the previous config is back, and sshd did not restart with it either"
+    fi
+    exit 1
+  fi
 else
   rm -f -- "$NEW"
 fi
@@ -4886,10 +4896,12 @@ echo DONE""",
     def vdi_on_iso_sr(self, uuid):
         """True when the VDI with this uuid sits on an ISO SR, False when not, None when it
         cannot be read. MK Nov 2026"""
-        api = self._api()
-        if not api:
-            return None
         try:
+            # MK Dec 2026 - a disconnect between _api()'s check and its proxy raised past the
+            # caller's refusal; unreadable is None like any other failed read
+            api = self._api()
+            if not api:
+                return None
             vdi_ref = api.VDI.get_by_uuid(uuid)
             return api.SR.get_type(api.VDI.get_SR(vdi_ref)) == 'iso'
         except Exception as e:

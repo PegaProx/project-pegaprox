@@ -46,6 +46,8 @@ STATUS = 'Name:\tpython3\nState:\tR (running)\nVmRSS:\t   1234 kB\nThreads:\t7\n
 SELF_STAT = '31415 (python3 with a space) S ' + ' '.join(['0'] * 18) + ' 250 0 0\n'
 FILES = {'/proc/stat': STAT_IDLE, '/proc/meminfo': MEMINFO, '/proc/uptime': UPTIME,
          '/proc/self/status': STATUS, '/proc/self/stat': SELF_STAT}
+# what the sizes read, in the order of the collector: the three places, then the database
+READS = ('config', 'database', 'logs', 'db_bytes')
 
 
 def _mod():
@@ -275,36 +277,195 @@ def test_the_three_places_say_their_size_and_their_free_space(host):
 
 
 def test_a_file_system_that_hangs_costs_its_values_and_not_the_loop(host, monkeypatch, capfd):
-    """The sizes are taken on a helper thread that is waited for no longer than SIZES_WAIT:
-    a mount that hangs costs the disk values and a warning, said once until it answers, and
-    the rest of the sample is taken all the same. While the helper is still out, none is
-    started beside it."""
+    """The sizes are each taken on a helper thread of its own that is waited for no longer
+    than SIZES_WAIT: a mount that hangs costs the disk values of its place and a warning,
+    said once until it answers and again for a hang that comes after it, and the other
+    places and the database are read all the same. While its helper is still out, none is
+    started again for that place; the others are read on. Said on fd 2, for the threads of
+    the loop log nothing through the handlers of logging."""
     mod = host.mod
-    gate, calls = mod._Event(), []      # on locks of the kernel: the helper is a native thread
+    monkeypatch.setattr(mod, '_unread', set())
+    gates, calls = [mod._Event()], []     # on locks of the kernel: the helpers are native threads
 
     def hung(path):
         calls.append(path)
-        gate.wait(5)
+        if path == '/t/config':
+            gates[0].wait(5)            # the first file system is a mount that hangs
         return (1000, 400)
     monkeypatch.setattr(mod, '_usage', hung)
-    monkeypatch.setattr(mod, 'SIZES_WAIT', 0.05)
-    monkeypatch.setattr(mod, '_sizes_out', False)
+    monkeypatch.setattr(mod, 'SIZES_WAIT', 0.3)
+    monkeypatch.setattr(mod, '_sizes_out', set())
+    capfd.readouterr()
+
+    def arrived(count):
+        # the helpers are native threads: what they asked for is known once they ran
+        _wait_until(lambda: len(calls) >= count)
+    try:
+        sample, _ = mod.read()
+        arrived(3)
+        assert sorted(calls) == ['/t/config', '/t/db', '/t/logs'], \
+            'every file system was asked, each on a helper of its own'
+        assert (sample['disk_total_config'], sample['disk_free_config']) == (None, None)
+        assert (sample['disk_free_database'], sample['disk_free_logs'],
+                sample['db_bytes']) == (400, 400, 140), \
+            'the other places and the database are read all the same'
+        assert sample['rss'] == 1234 * 1024 and sample['uptime'] == 50000, \
+            'the rest of the sample is there'
+        said = capfd.readouterr().err
+        assert said.count('a mount that hangs') == 1 and 'the config file system' in said, said
+        assert 'took more than 0.3 s' in said, 'the time it was given'
+        sample, _ = mod.read()
+        arrived(5)
+        assert sorted(calls) == ['/t/config', '/t/db', '/t/db', '/t/logs', '/t/logs'], \
+            'while the helper is out none is started for that place, and the others are'
+        assert (sample['disk_free_config'], sample['disk_free_database'], sample['db_bytes']) == (None, 400, 140)
+        assert 'a mount that hangs' not in capfd.readouterr().err, 'said once until it answers'
+        gates[0].set()
+        _wait_until(lambda: not mod._sizes_out)
+        sample, _ = mod.read()
+        arrived(8)
+        assert sorted(calls[5:]) == ['/t/config', '/t/db', '/t/logs'], 'a new helper once the old one is back'
+        assert (sample['disk_total_config'], sample['disk_free_logs'],
+                sample['db_bytes']) == (1000, 400, 140), 'the place is read again'
+        assert 'a mount that hangs' not in capfd.readouterr().err
+        gates[0] = mod._Event()         # the mount answers once, and hangs again
+        sample, _ = mod.read()
+        arrived(11)
+        assert (sample['disk_total_config'], sample['disk_free_logs']) == (None, 400)
+        said = capfd.readouterr().err
+        assert said.count('a mount that hangs') == 1, f'said again for the hang that came after it answered: {said}'
+    finally:
+        gates[0].set()
+        _wait_until(lambda: not mod._sizes_out)
+
+
+def test_a_helper_gives_its_name_back_before_it_wakes_the_sampler(host, monkeypatch, capfd):
+    """A helper that is home takes its name out of _sizes_out first and wakes the sampler
+    after: woke first, the sampler could be back in _sizes() for the next sample while the
+    name is still out, and that read would be left out of a sample although nobody is out
+    for it any more."""
+    mod = host.mod
+    assert not isinstance(mod._sizes_out, bool),         'host_status.py keeps one helper for every size and not one for each: no name is given back'
+    monkeypatch.setattr(mod, '_unread', set())
+    monkeypatch.setattr(mod, 'SIZES_WAIT', 0.3)
+    monkeypatch.setattr(mod, '_sizes_out', set())
+    gates, out_when_set = [mod._Event()], []    # what was still out each time a helper woke the sampler
+    make_event = mod._Event
+
+    def event():
+        made = make_event()
+        set_it = made.set
+
+        def set_():
+            out_when_set.append(sorted(mod._sizes_out))
+            set_it()
+        made.set = set_
+        return made
+    monkeypatch.setattr(mod, '_Event', event)
+
+    def hung(path):
+        if path == '/t/config':
+            gates[0].wait(5)            # the first file system is a mount that hangs
+        return (1000, 400)
+    monkeypatch.setattr(mod, '_usage', hung)
+    capfd.readouterr()
+    try:
+        sample, _ = mod.read()
+        assert sample['disk_total_config'] is None and sample['disk_free_logs'] == 400
+        # the three that answered at once woke the sampler while the first was still out
+        assert len(out_when_set) == 3 and all('config' in out for out in out_when_set), out_when_set
+        gates[0].set()
+        # waited for is the wake-up itself, not the empty set: a helper paused between giving
+        # its name back and waking the sampler would leave the fourth record out for a moment
+        _wait_until(lambda: len(out_when_set) == 4)
+        # the one that was out: its name went before the sampler heard of it
+        assert out_when_set[3] == [], out_when_set
+        assert capfd.readouterr().err.count('a mount that hangs') == 1
+    finally:
+        gates[0].set()
+        _wait_until(lambda: len(out_when_set) >= 4 and not mod._sizes_out)
+
+
+def test_the_size_reads_share_one_time_of_waiting(host, monkeypatch, capfd):
+    """The helpers start together and are waited for no longer than SIZES_WAIT seconds, all
+    of them: the first is given the whole time and each one behind it what is left of it, so
+    a slow file system costs the loop no second time. Told on the clock of the collector,
+    which the waits of the loop move: by what each was given, or to the moment its helper
+    answered. The configuration file system answers after a quarter of the time, the one of
+    the database never, the rest at once."""
+    mod = host.mod
+    monkeypatch.setattr(mod, 'SIZES_WAIT', 0.3)
+    monkeypatch.setattr(mod, '_unread', set())
+    monkeypatch.setattr(mod, '_sizes_out', set())
+    # when a helper answers, in seconds from the sample; one that is not named never does
+    answered = {'config': 0.25, 'logs': 0, 'db_bytes': 0}
+    names, asked, made = iter(READS), [], []    # made: the real event of every helper
+    real_event = mod._Event
+
+    def seen():
+        name, event = next(names), real_event()
+        made.append(event)
+
+        def wait(seconds, event=event, when=answered.get(name)):
+            asked.append(seconds)
+            if when is not None and event.wait(5) and when <= host.clock[0] - T0 + seconds:
+                host.clock[0] = max(host.clock[0], T0 + when)    # it answered within the time given
+                return True
+            host.clock[0] += max(seconds, 0.0)
+            return False
+        return types.SimpleNamespace(wait=wait, set=event.set)
+    monkeypatch.setattr(mod, '_Event', seen)
+    capfd.readouterr()
+    try:
+        sample, _ = mod.read()
+        assert asked == pytest.approx([0.3, 0.05, 0.0, 0.0]), \
+            'the first read is given the whole time and each one behind it what is left of it'
+        assert [name for name, _, _ in mod._SIZE_READS] == list(READS)
+        assert host.clock[0] == pytest.approx(T0 + 0.3), 'the waits took more than one SIZES_WAIT'
+        assert (sample['disk_total_config'], sample['disk_free_config']) == (1000, 400)
+        assert (sample['disk_free_logs'], sample['db_bytes']) == (600, 140)
+        assert (sample['disk_total_database'], sample['disk_free_database']) == (None, None)
+        said = capfd.readouterr().err
+        assert said.count('a mount that hangs') == 1 and 'the database file system' in said, said
+    finally:
+        # the database is said to run out of time, on the clock of the test; its helper is out
+        # all the same, and is waited for here so that it is home before the patches go off
+        for event in made:
+            event.wait(5)
+
+
+def test_a_size_helper_that_cannot_be_had_costs_its_values_and_no_other(host, monkeypatch, capfd):
+    """A thread for one of the size reads that cannot be made: that read is None for the
+    sample and is said once, every other value is taken, the reads behind it are asked all
+    the same, and nothing of it stays behind for the next sample."""
+    mod, real, started = host.mod, host.mod._original, []
+    monkeypatch.setattr(mod, '_unread', set())
+
+    def original(module, name, fallback):
+        call = real(module, name, fallback)
+
+        def start(function, args):
+            started.append(1)
+            if len(started) == 2:            # the second helper of a sample cannot be had
+                raise RuntimeError("can't start new thread")
+            return call(function, args)
+        return start
+    monkeypatch.setattr(mod, '_original', original)
+    capfd.readouterr()
     sample, _ = mod.read()
-    assert calls == ['/t/config'], 'the helper went for the first file system and stays there'
-    assert sample['disk_total_config'] is None and sample['disk_free_logs'] is None
-    assert sample['db_bytes'] is None
-    assert sample['rss'] == 1234 * 1024 and sample['uptime'] == 50000, 'the rest of the sample is there'
+    assert len(started) == 4, started
+    assert (sample['disk_total_database'], sample['disk_free_database']) == (None, None)
+    assert (sample['disk_free_config'], sample['disk_free_logs'],
+            sample['db_bytes']) == (400, 600, 140), \
+        'the other places, and the reads behind the one that could not be had'
+    assert sample['rss'] == 1234 * 1024
     said = capfd.readouterr().err
-    assert said.count('a mount that hangs') == 1, said
+    assert said.count("can't start new thread") == 1 and 'the database file system' in said, said
+    assert not mod._sizes_out, 'a read whose helper could not be had kept its helpers from being started again'
+    monkeypatch.setattr(mod, '_original', real)
     sample, _ = mod.read()
-    assert calls == ['/t/config'], 'while the helper is still out none is started'
-    assert sample['disk_free_logs'] is None and sample['db_bytes'] is None
-    assert 'a mount that hangs' not in capfd.readouterr().err, 'said once until it answers'
-    gate.set()
-    _wait_until(lambda: not mod._sizes_out)
-    sample, _ = mod.read()
-    assert calls == ['/t/config', '/t/db', '/t/logs'] * 2, 'a new helper once the old one is back'
-    assert sample['disk_total_config'] == 1000 and sample['disk_free_logs'] == 400 and sample['db_bytes'] == 140
+    assert (sample['disk_total_database'], sample['disk_free_database']) == (2000, 500), \
+        'asked again on the next sample'
 
 
 def test_what_cannot_be_read_is_said_once_and_its_value_stays_null(tmp_path, monkeypatch, capfd):
@@ -342,6 +503,34 @@ def test_the_places_are_the_configuration_the_database_and_the_logs(api):
                               'database': os.path.dirname(get_db().db_path)}
 
 
+def test_the_free_space_of_the_database_is_of_the_volume_a_link_leads_to(host, monkeypatch, tmp_path):
+    """The database file is a link onto another volume: the free space of its place is the
+    one of that volume, where SQLite writes, as its size and its log are taken there. The
+    link is followed on the helper of the read, not on the thread of the loop."""
+    mod = _mod()
+    real_paths = mod.paths
+    host.mod                                             # the kernel of the test is in place
+    named, target = tmp_path / 'etc-pegaprox', tmp_path / 'big-volume'
+    named.mkdir()
+    target.mkdir()
+    (target / 'pegaprox.db').write_bytes(b'x')
+    (named / 'pegaprox.db').symlink_to(target / 'pegaprox.db')
+    monkeypatch.setattr('pegaprox.core.db.get_db', lambda: types.SimpleNamespace(db_path=str(named / 'pegaprox.db')))
+    monkeypatch.setattr(mod, 'paths', real_paths)
+    asked = []
+    loop = _ident()
+
+    def usage(path):
+        asked.append((path, _ident()))
+        return (9000, 10) if path == str(target) else (9000, 8000)
+    monkeypatch.setattr(mod, '_usage', usage)
+    sample, _ = mod.read()
+    assert (sample['disk_total_database'], sample['disk_free_database']) == (9000, 10), asked
+    assert [ident for path, ident in asked if path == str(target)] != [loop]
+    # a place that is no directory of the database is not taken for one
+    assert mod._database_place('/somewhere/else') == '/somewhere/else'
+
+
 def test_where_the_database_cannot_be_named_its_place_and_its_size_are_none(monkeypatch):
     def broken():
         raise RuntimeError('the database is away')
@@ -370,6 +559,19 @@ def test_uptime_and_process_uptime_come_from_the_kernel(host):
     del host.kernel.files[host.mod.PROC_UPTIME]
     sample, _ = host.mod.read()
     assert sample['uptime'] is None
+
+
+def test_the_process_uptime_is_worked_out_before_the_seconds_are_cut(host):
+    """A host up for 100.90 seconds and a process started at 30.50 seconds after the boot: the
+    process runs for 70 whole seconds, not 69, and the host for 100."""
+    host.kernel.files[host.mod.PROC_UPTIME] = '100.90 0\n'
+    host.kernel.files[host.mod.PROC_SELF_STAT] = SELF_STAT.replace(' 250 ', ' 3050 ')
+    sample, _ = host.mod.read()
+    assert (sample['uptime'], sample['process_uptime']) == (100, 70), sample
+    for junk in ('inf 0\n', 'nan 0\n', 'x\n', ''):
+        host.kernel.files[host.mod.PROC_UPTIME] = junk
+        sample, _ = host.mod.read()
+        assert sample['uptime'] is None and sample['process_uptime'] is None, junk
 
 
 def test_the_process_says_its_memory_and_its_threads(host):
@@ -458,6 +660,43 @@ def test_the_database_is_sized_with_its_write_ahead_log(tmp_path, monkeypatch):
     assert mod._db_bytes() == 140
     (tmp_path / 'pegaprox.db-wal').unlink()
     assert mod._db_bytes() == 100
+
+
+def test_a_log_of_the_database_nobody_can_size_makes_the_size_unknown(tmp_path, monkeypatch):
+    """A write-ahead log that is not there adds nothing. One that is there and nobody can
+    size makes the whole unknown, and it is said: a size nobody read is no part of one."""
+    mod = _mod()
+    monkeypatch.setattr(mod, '_unread', set())
+    path = tmp_path / 'pegaprox.db'
+    path.write_bytes(b'x' * 100)
+    (tmp_path / 'pegaprox.db-wal').write_bytes(b'y' * 40)
+    monkeypatch.setattr('pegaprox.core.db.get_db', lambda: types.SimpleNamespace(db_path=str(path)))
+    real_getsize, locked = os.path.getsize, [False]
+
+    def sized(name):
+        if name.endswith('-wal') and locked[0]:
+            raise PermissionError('nobody may look at the log')
+        return real_getsize(name)
+    monkeypatch.setattr(os.path, 'getsize', sized)
+    assert mod._db_bytes() == 140
+    locked[0] = True
+    assert mod._db_bytes() is None, 'a log nobody can size gave a total that is not one'
+    assert 'the write-ahead log of the database' in mod._unread, 'not said'
+    locked[0] = False
+    assert mod._db_bytes() == 140, 'asked again all the same'
+
+
+def test_the_log_of_the_database_is_sought_where_sqlite_puts_it(tmp_path, monkeypatch):
+    """SQLite makes the write-ahead log beside the file the path leads to, not beside a link
+    to it: the size is sought there, or the log is missed."""
+    mod = _mod()
+    real = tmp_path / 'real.db'
+    real.write_bytes(b'x' * 100)
+    (tmp_path / 'real.db-wal').write_bytes(b'y' * 40)
+    link = tmp_path / 'link.db'
+    link.symlink_to(real)
+    monkeypatch.setattr('pegaprox.core.db.get_db', lambda: types.SimpleNamespace(db_path=str(link)))
+    assert mod._db_bytes() == 140, 'the log of a database behind a link was not found'
 
 
 def test_a_database_file_nobody_can_look_at_has_no_size_and_not_zero(tmp_path, monkeypatch):
@@ -800,7 +1039,7 @@ def test_many_samples_on_a_native_thread_keep_their_sizes_and_leave_no_descripto
         (tmp_path / place).mkdir()
         host.places[place] = str(tmp_path / place)
     monkeypatch.setattr(mod, 'SIZES_WAIT', 1)
-    monkeypatch.setattr(mod, '_sizes_out', False)
+    monkeypatch.setattr(mod, '_sizes_out', set())
     count = 30
 
     def fds():

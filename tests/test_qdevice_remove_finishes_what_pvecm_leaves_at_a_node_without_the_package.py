@@ -86,8 +86,59 @@ def test_the_cleanup_tolerates_the_missing_unit(world):
     node without the package takes it too."""
     assert qnetd.CLEANUP_SCRIPT.startswith('systemctl stop corosync-qdevice >/dev/null 2>&1; ')
     assert 'systemctl disable corosync-qdevice >/dev/null 2>&1; ' in qnetd.CLEANUP_SCRIPT
-    assert qnetd.CLEANUP_SCRIPT.endswith('rm -rf -- /etc/corosync/qdevice')
+    assert 'rm -rf -- /etc/corosync/qdevice' in qnetd.CLEANUP_SCRIPT
     assert '&&' not in qnetd.CLEANUP_SCRIPT
+
+
+@pytest.mark.parametrize('unit,rc,said', [
+    ('missing', 0, ''),                                       # a node without the package is clean
+    ('stopped', 0, ''),
+    ('stop-refused', 3, 'corosync-qdevice still runs'),
+    ('disable-refused', 4, 'corosync-qdevice is still enabled'),
+])
+def test_the_cleanup_says_a_daemon_it_could_not_stop_or_disable(tmp_path, unit, rc, said):
+    """MK Dec 2026 - the script answered with the rm's status only: a stop or a disable that
+    failed read as a node cleaned. Run in bash against a stand-in systemctl."""
+    import os
+    import stat as st
+    import subprocess
+    fake = tmp_path / 'bin' / 'systemctl'
+    fake.parent.mkdir()
+    fake.write_text('#!/bin/sh\n'
+                    'case "$UNIT:$1" in\n'
+                    '  missing:*) exit 5 ;;\n'
+                    '  stop-refused:stop) exit 1 ;;\n'
+                    '  stop-refused:is-active) exit 0 ;;\n'
+                    '  disable-refused:disable) exit 1 ;;\n'
+                    '  disable-refused:is-enabled) exit 0 ;;\n'
+                    '  *:is-active|*:is-enabled) exit 3 ;;\n'
+                    'esac\nexit 0\n')
+    fake.chmod(fake.stat().st_mode | st.S_IEXEC)
+    state = tmp_path / 'qdevice'
+    (state / 'net').mkdir(parents=True)
+    script = qnetd.CLEANUP_SCRIPT.replace('/etc/corosync/qdevice', str(state))
+    env = dict(os.environ, PATH=f"{fake.parent}:{os.environ.get('PATH', '')}", UNIT=unit)
+    got = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True, timeout=30)
+    assert got.returncode == rc, (got.returncode, got.stderr)
+    assert said in got.stderr and not state.exists()
+
+
+def test_a_cluster_whose_corosync_conf_has_no_qdevice_any_more_is_cleaned_on_its_nodes(world):
+    """An earlier removal died after corosync.conf: pvecm answers "No QDevice configured" at
+    once, and the attachment still stands. The daemons of the nodes may still run; they get
+    the same rest as after a pvecm that stopped halfway. A member that is offline is named in
+    the warning, as it gets nothing now."""
+    _attached(world)
+    _pvecm(world, (255, '', 'No QDevice configured!'))
+    plain = world.cluster.entries
+    world.cluster.entries = lambda: plain() + [{'type': 'node', 'name': 'pve9', 'online': 0, 'ip': '10.0.0.9'}]
+    view = _run(qnetd.Job('remove', 'aaaaaaaaaaaa', ['c1'], 'admin', ''), qnetd.run_remove)
+    assert view['state'] == 'done' and world.db.list_qnetd_attachments(cluster_id='c1') == []
+    nodes = sorted(world.cluster.nodes)
+    assert _calls(world, qnetd.CLEANUP_SCRIPT) == nodes
+    assert _calls(world, qnetd.RELOAD_SCRIPT) == [nodes[0]]
+    (state, message), = [s for s in _steps(view, 'remove') if 'by hand' in s[1]]
+    assert state == 'warning' and 'pve9: offline' in message
 
 
 def test_a_node_that_does_not_take_the_cleanup_is_a_warning_with_what_to_run(world):

@@ -297,8 +297,12 @@ def refusals(f):
     if look is None:
         out.append(_no('state_unknown', f"The status has no recent look at {ds['storeid']}."))
     else:
-        if f['node'] not in (look.get('mounted_on') or []) or (f['node'], 'datastore_read_only') in look['codes']:
-            out.append(_no('not_mounted', f"{ds['storeid']} is not mounted, or mounted read-only, on {f['node']}."))
+        # MK Dec 2026 - the new VM starts on the target: a mount there that could not be read
+        # is no mount
+        for n in dict.fromkeys([f['node']] + ([target] if target in nodes else [])):
+            if n not in (look.get('mounted_on') or []) or (n, 'datastore_read_only') in look['codes']:
+                out.append(_no('not_mounted', f"{ds['storeid']} is not mounted, or mounted read-only, on {n}."))
+                break
         bad = sorted({c for _n, c in look['codes'] if c in UNHEALTHY})
         if bad:
             out.append(_no('datastore_unhealthy', f"{ds['storeid']} is not healthy: {', '.join(bad)}."))
@@ -468,19 +472,33 @@ def _call(mgr, method, path, data=None, params=None):
                                             f'HTTP {resp.status_code}', 200)
 
 
-def _wait(mgr, node, upid):
-    """None when the task ended OK, else why not."""
+NO_TASK = 'Proxmox VE answered without a task'
+
+
+def _ended(mgr, node, upid):
+    """(ended, why): (True, None) for a task that ended OK, (True, its exit status) for one
+    that ended otherwise, (False, why) when its end was not seen."""
     if not isinstance(upid, str) or not upid.startswith('UPID:'):
-        return 'Proxmox VE answered without a task'
+        return False, NO_TASK
     end = _mono() + TASK_WAIT
     while True:
         st, data = _read(mgr, f"/nodes/{quote(node, safe='')}/tasks/{quote(upid, safe='')}/status")
         if st == 200 and isinstance(data, dict) and data.get('status') == 'stopped':
             ex = str(data.get('exitstatus') or '')
-            return None if ex == 'OK' else nodejobs.short(ex or 'no exit status', 200)
+            return True, (None if ex == 'OK' else nodejobs.short(ex or 'no exit status', 200))
         if _mono() >= end:
-            return f'the task did not end within {TASK_WAIT} s'
+            return False, f'the task did not end within {TASK_WAIT} s'
         _sleep(TASK_EVERY)
+
+
+def _wait(mgr, node, upid):
+    """None when the task ended OK, else why not."""
+    _done, why = _ended(mgr, node, upid)
+    return why
+
+
+# answers of a gateway or proxy: the request may have reached Proxmox VE all the same
+_NO_VERDICT = (0, 502, 504, 596)
 
 
 def _new_config(mgr, target, newid):
@@ -508,6 +526,13 @@ def _destroy(run, mgr, target, newid, pinned, storeid=None, images=()):
             f'Proxmox VE refused it: {data}'
         if why:
             return f'the image {vol} could not be removed: {why}'
+    # MK Dec 2026 - the image deletes may have taken a while: an edit of the VM meanwhile makes
+    # it no longer this job's to remove. Read once more right before the delete
+    cfg = _new_config(mgr, target, newid)
+    if cfg is None:
+        return f'whether VM {newid} is still the one this job made cannot be read'
+    if cfg.get('digest') != pinned:
+        return f'VM {newid} changed since this job made it'
     st, data = _call(mgr, 'DELETE', f"/nodes/{quote(target, safe='')}/qemu/{newid}", params={'purge': 1})
     why = _wait(mgr, target, data) if st == 200 else f'Proxmox VE refused it: {data}'
     if why:
@@ -568,13 +593,21 @@ def _run(run, ctx):
         if not ha.confirm_step(f'creating VM {newid}'):
             return end('failed', 'The lease of this instance could not be confirmed; nothing was made', 'create')
         st, data = _call(mgr, 'POST', f"/nodes/{quote(target, safe='')}/qemu", dict(create, vmid=newid))
+        if st in _NO_VERDICT:
+            # MK Dec 2026 - the request may have reached Proxmox VE: whether it makes the VM is
+            # not known, so neither "nothing kept" nor a delete of a VM this job cannot call its own
+            return end('partial', f'Proxmox VE gave no answer to making VM {newid} ({data}): check VM {newid} in '
+                                  f'Proxmox VE before you clone into it again', 'create')
         if st != 200:
             return end('failed', f'Proxmox VE did not make VM {newid}: {data}; nothing kept', 'create')
-        why = _wait(mgr, target, data)
+        ended, why = _ended(mgr, target, data)
         cfg = _new_config(mgr, target, newid)
         if why or cfg is None or not isinstance(cfg.get('digest'), str):
-            if cfg is None and why:
+            if cfg is None and why and ended:
                 return end('failed', f'Making VM {newid} failed: {why}; nothing kept', 'create')
+            if cfg is None and why:
+                return end('partial', f'Making VM {newid} did not end in sight ({why}): Proxmox VE may make it yet; '
+                                      f'check VM {newid} in Proxmox VE before you clone into it again', 'create')
             # a create that did not end well may have left a VM behind; whose it is, is not known
             return end('partial', f'Making VM {newid} did not end well ({why or "its config reads without a digest"}): '
                                   f'check VM {newid} in Proxmox VE before you delete anything', 'create')

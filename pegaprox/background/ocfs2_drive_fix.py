@@ -26,7 +26,7 @@ import threading
 from urllib.parse import quote
 
 from pegaprox.globals import cluster_managers
-from pegaprox.core import ha, nodejobs, ocfs2_jobs, ocfs2_state
+from pegaprox.core import ha, nodejobs, ocfs2_files, ocfs2_jobs, ocfs2_state
 from pegaprox.background import ocfs2_aio, ocfs2_health
 
 log = logging.getLogger(__name__)
@@ -103,12 +103,13 @@ def _holder():
     return f"{(socket.gethostname() or 'pegaprox')[:40]}:{os.getpid()}"
 
 
-def start_fix(cluster_id, guests=None, what=None, user='', ip=None):
+def start_fix(cluster_id, guests=None, what=None, user='', ip=None, vet=None):
     """Start the drive fix on the guests and drives `guests` names ([{'vmid', 'drives'}],
     no drives for every listed one of that VM), or on what the status lists when it is empty
     or None (FIX_MAX VMs at a time). what: the changes to make, both by default. Returns the
     job row. Raises FixRefused: 400 bad input, 403 code 'switched_off', 404 nothing managed,
-    409 nothing listed or a fix already running, 503 a standby or a cluster not connected."""
+    409 nothing listed or a fix already running, 503 a standby or a cluster not connected.
+    vet(vmids): the caller's check of the VMs the fix would change; its text refuses with 403."""
     want = ocfs2_aio._parse_guests(guests)
     whats = _whats(what)
     if not ocfs2_state.datastores_enabled():
@@ -141,6 +142,9 @@ def start_fix(cluster_id, guests=None, what=None, user='', ip=None):
         targets, left = {v: every[v] for v in keep}, max(0, len(every) - FIX_MAX)
     if not targets:
         raise FixRefused('No VM is listed with a drive this fix changes', 409)
+    why = vet(sorted(targets)) if vet is not None else None
+    if why:
+        raise FixRefused(why, 403)
     job = nodejobs.Job(_board, 'drive-fix', user, ip)
     try:
         _board.register(job, [('drive-fix', cluster_id)], lambda *_c: 'A drive fix runs in this cluster already')
@@ -165,16 +169,46 @@ def start_fix(cluster_id, guests=None, what=None, user='', ip=None):
     return ocfs2_state.get_job(job_id)
 
 
+def policies(cluster_id):
+    """{PVE storage: {'guest_trim', 'pause_on_error'}} of the storages on the managed datastores
+    as the database has them now: each datastore's own storage and the dir storages the last
+    looks found on its mount. Raises when the tables cannot be read."""
+    rows = ocfs2_aio._managed_rows(cluster_id)
+    out = dict(rows)
+    base = ocfs2_files.MOUNT_BASE + '/'
+    for d in ocfs2_state.list_domains(cluster_id):
+        for st, mp in ((ocfs2_health.cached(cluster_id, d['name']) or {}).get('storages_on') or {}).items():
+            sid = mp[len(base):] if isinstance(mp, str) and mp.startswith(base) else None
+            if sid in rows:
+                out.setdefault(st, rows[sid])
+    return out
+
+
+def _wanted(value, whats, policy):
+    """(the changes of `whats` the drive's datastore still asks for, why none) by the policy
+    {storage: row} read now: the look that listed the drive may be older than a move of the
+    disk or a change of the datastore's options."""
+    row = (policy or {}).get(ocfs2_aio.drive_storage(value))
+    if row is None:
+        return set(), 'it is on no OCFS2 datastore PegaProx manages any more'
+    keep = {w for w in whats if (w == 'discard' and row['guest_trim']) or
+            (w == 'error_policy' and row['pause_on_error'])}
+    if not keep:
+        return set(), 'its datastore no longer asks for ' + ' or '.join(sorted(whats))
+    return keep, None
+
+
 def _others(rows, mine):
     """The keys of /pending rows with a change pending, other than the drives of `mine`."""
     return sorted(r['key'] for r in rows or () if isinstance(r, dict) and isinstance(r.get('key'), str)
                   and (r.get('delete') or r.get('pending') is not None) and r['key'] not in mine)
 
 
-def fix_guest(mgr, vmid, node, drives, gate=None):
-    """Read one VM and write the changes {drive: {what}} into it. Returns {'vmid', 'running',
-    'changed': [{'drive', 'what', 'old', 'new', 'state'}], 'refused': [(drive, why)],
-    'error'}."""
+def fix_guest(mgr, vmid, node, drives, gate=None, policy=None):
+    """Read one VM and write the changes {drive: {what}} into it, each only where the drive's
+    datastore asks for it by `policy` ({storage: {'guest_trim', 'pause_on_error'}}, read right
+    before). Returns {'vmid', 'running', 'changed': [{'drive', 'what', 'old', 'new', 'state'}],
+    'refused': [(drive, why)], 'error'}."""
     out = {'vmid': vmid, 'running': None, 'changed': [], 'refused': [], 'error': None}
     base = f"/nodes/{quote(node, safe='')}/qemu/{vmid}"
     st = ocfs2_aio._get(mgr, f'{base}/status/current')
@@ -205,6 +239,10 @@ def fix_guest(mgr, vmid, node, drives, gate=None):
         if not ocfs2_aio._is_disk(dr, cur):
             out['refused'].append((dr, 'it is no disk of the VM any more'))
             continue
+        whats, why = _wanted(cur, whats, policy)
+        if why:
+            out['refused'].append((dr, why))
+            continue
         try:
             new, did = changed(cur, whats)
         except ocfs2_aio.DriveUnreadable as e:
@@ -225,7 +263,25 @@ def fix_guest(mgr, vmid, node, drives, gate=None):
         return out
     body = {dr: new for dr, _c, new, _d in plan}
     body['digest'] = digest
-    code, said = ocfs2_aio._write(mgr, node, vmid, body)
+    seen = {}
+
+    def still_running():
+        # MK Dec 2026 - as the aio fix does: a VM that stopped since it was read would get its
+        # other pending changes applied with this write, and the digest does not change with the
+        # state
+        now = ocfs2_aio._get(mgr, f'{base}/status/current')
+        seen['status'] = now.get('status') if isinstance(now, dict) else None
+        return seen['status'] == 'running'
+
+    code, said = ocfs2_aio._write(mgr, node, vmid, body, still_running if others else None)
+    if code is None:
+        if seen.get('status') != 'stopped':
+            out['error'] = 'its state could not be read again right before the write; nothing written'
+            return out
+        why = (f"other changes of this VM are pending ({', '.join(others[:6])}); apply or revert them first "
+               f"(it no longer reads as running)")
+        out['refused'].extend((p[0], why) for p in plan)
+        return out
     if code != 200:
         out['error'] = f'Proxmox VE did not take the change ({code or "no answer"}{": " + said if said else ""})'
         return out
@@ -287,8 +343,14 @@ def _run_fix(job, cid, job_id, targets, user, ip, left=0, holder=None):
             if where is None or where[1] != 'qemu':
                 step(f'VM {vmid}', 'failed', 'not in the guest list of the cluster as a VM')
                 continue
+            try:
+                policy = policies(cid)
+            except Exception as e:
+                log.warning(f"[OCFS2] datastore options of {cid} unreadable: {e}")
+                step(f'VM {vmid}', 'failed', 'the options of the datastores could not be read; nothing written')
+                continue
             with ocfs2_aio._guest_lock(cid):
-                res = fix_guest(mgr, vmid, where[0], drives, gate=gate)
+                res = fix_guest(mgr, vmid, where[0], drives, gate=gate, policy=policy)
             _audit(cid, res, user, ip)
             failed = bool(res['error'] or res['refused'] or any(c['state'] == 'unverified' for c in res['changed']))
             step(f'VM {vmid}', 'failed' if failed else 'ok', _line(res))

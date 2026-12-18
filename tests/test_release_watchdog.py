@@ -1075,6 +1075,51 @@ def test_a_low_rate_limit_leaves_the_commits_unread_and_the_run_red():
     assert rep.blind and _reads(w, shas) == []
 
 
+def test_a_low_rate_limit_lists_no_further_page_of_a_big_merge():
+    # the first page is the compare the other checks share; the second one only widens the list
+    w = healthy()
+    w.rate_left = '400'
+    _big_merge(w)
+    rep = run(w)
+    assert any('100 of 137 commits listed, the rate limit is down to 400' in t
+               for t in not_checked(rep, 'workflow-files')), not_checked(rep)
+    assert rep.blind
+    assert [u for _, u, _ in w.calls if '/compare/' in u and 'page=2' in u] == []
+
+
+def test_the_file_pages_of_a_commit_wait_for_the_rate_reserve_too():
+    # the commit read itself leaves 400 calls: its second file page, where the workflow is,
+    # does not go out, and that is not checked rather than passed
+    w = healthy()
+    c = _testing_commit(w, 0x6100, [f'web/src/gen/f{i}.js' for i in range(320)] + ['.github/workflows/docker.yml'],
+                        login='mallory', email='m@evil.invalid', actor='MrMasterbay', kind='pr_merge')
+
+    def transport(method, url, headers, body):
+        status, hdrs, raw, err = w(method, url, headers, body)
+        if urlparse(url).path.endswith('/commits/' + c):
+            w.rate_left = '400'
+            hdrs = dict(hdrs, **{'x-ratelimit-remaining': '400'})
+        return status, hdrs, raw, err
+    ctx = wd.Ctx(wd.Api('test-token', transport), w.b, NOW, 40, 360, {})
+    wd.run_checks(ctx, wd.CHECKS)
+    rep = ctx.report
+    assert any(f'commit {c[:8]}' in t and 'the rest of its files not read, the rate limit is down to 400' in t
+               for t in not_checked(rep, 'workflow-files')), not_checked(rep)
+    assert rep.blind
+    assert [u for _, u, _ in w.calls if f'/commits/{c}' in u and 'page=2' in u] == []
+
+
+def test_an_unreadable_commit_is_not_counted_as_read():
+    w = healthy()
+    c = _testing_commit(w, 0x6200, ['.github/workflows/docker.yml'], login='mallory', email='m@evil.invalid',
+                        actor='MrMasterbay', kind='pr_merge')
+    w.override[f'/repos/{REPO}/commits/{c}'] = (503, {'message': 'Service Unavailable'})
+    rep = run(w)
+    assert any(f'commit {c[:8]} unreadable, HTTP 503' in t for t in not_checked(rep, 'workflow-files'))
+    assert any('1 commit(s) in them, 0 read one by one' in t for t in rep.passed['workflow-files']), \
+        rep.passed['workflow-files']
+
+
 def test_an_unreadable_page_of_a_big_merge_is_not_checked():
     w = healthy()
     w.failing_compare_pages = {2}

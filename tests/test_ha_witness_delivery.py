@@ -290,11 +290,17 @@ def test_the_paired_witness_fetches_it_from_any_member_and_nothing_else_comes_wi
     host.w.start()
     assert _sync(auto.g, auto.admin, 'b') == 'applied'
     monkeypatch.setattr(wm, 'RELEASE', '1.0.0')
+    with auto.at('a') as ha:
+        named = ha._own_bundle_name()
     for n in 'ab':
         data = host.w.fetch_bundle({'instance_id': IDS[n], 'url': URLS[n], 'fingerprint': ''})
-        manifest, archive = host.w.verify_bundle(data)
-        assert manifest['by'] == IDS[n] and manifest['files'] == listed
+        # MK Dec 2026 - another member signs what it serves itself: the witness takes that as
+        # the leader's code only under the name the leader's order gave it (release and digest)
+        manifest, archive = host.w.verify_bundle(data, named=named)
+        assert manifest['by'] == IDS[n] and manifest['files'] == listed and manifest['name'] == named
         assert hashlib.sha256(archive).hexdigest() == manifest['sha256']
+    with pytest.raises(wm.WitnessError, match='does not lead this group'):
+        host.w.verify_bundle(data)
 
 
 def test_the_witness_takes_only_a_bundle_a_data_voter_signed_over_what_it_holds(auto, host, seed,

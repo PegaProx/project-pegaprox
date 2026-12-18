@@ -71,15 +71,17 @@ else its device path. The name is at most 255 characters.
 - 8 nodes are read at once, one disk at a time on each. A node is read for at most 45
   seconds or 48 disks per pass. What is left of its disks is read by the next passes: each
   one goes on where the last one stopped, so every disk gets its turn.
+- One SMART read has 15 seconds, also while its answer is still coming in. A disk that takes
+  longer gives no sample in that pass and is passed over, so it does not keep the disks
+  behind it from their turn; it is asked again when the order comes round to it.
 - A node read ends 75 seconds after it began at the latest, also while an answer is still
-  coming in; what it read until then is kept, and no disk after the one it was reading is
-  read in that pass: the next pass starts after it, so a disk that never answers costs no
-  other disk its turn and comes round again once the others had theirs. Until then it holds
-  one of the 8 places, so slow nodes delay the nodes waiting behind them, not the ones read
-  beside them. These two bounds are the timer of the gevent hub; where the sockets do not
-  yield (PEGAPROX_NO_GEVENT), a read ends after the piece of an answer that comes past its
-  time, for the manager looks at the clock between two pieces; while the connection is made
-  and the head of the answer comes, the timeouts of the socket alone hold.
+  coming in; what it read until then is kept, and the disk under way then is the first of
+  the next pass, where it has its own 15 seconds again. Until then it holds one of the 8
+  places, so slow nodes delay the nodes waiting behind them, not the ones read beside them.
+  These bounds are timers of the gevent hub; where the sockets do not yield
+  (PEGAPROX_NO_GEVENT), a read ends after the piece of an answer that comes past its time,
+  for the manager looks at the clock between two pieces; while the connection is made and
+  the head of the answer comes, the timeouts of the socket alone hold.
 - A cluster lends at most 64 online nodes and 512 disks to a pass: a node of a cluster of
   many nodes reads its share of the disks and the rest next pass. The nodes beyond the 64
   are the first of the next pass, which starts after the node the last one read, by name,
@@ -96,11 +98,12 @@ else its device path. The name is at most 255 characters.
   counts as none.
 - Before a cluster is asked for its nodes, before a node for its list, and before every
   disk, the pass looks that it may read on: the instance is still the active one, the switch
-  is still on and the cluster is the one the pass began with. Switched off
-  while a pass is under way, it reads no disk more. The pass waits for every node read; one
-  still under way when the time of the pass is over is given up and reads no disk more. What
-  the nodes read is stored once they all answered; what was read while the instance stood by,
-  or for a cluster that was removed on the way, is not stored and is said so in the log.
+  is still on and the cluster is the one the pass began with. Switched off while a pass is
+  under way, it reads no disk more, and a node still waiting for its place asks for no list
+  either. The pass waits for every node read; one still under way when the time of the pass
+  is over is given up and reads no disk more. What the nodes read is stored once they all
+  answered; what was read while the instance stood by, or for a cluster that was removed on
+  the way, is not stored and is said so in the log.
 - The three reads of the collector change nothing of what PegaProx knows of a cluster: they
   are no samples of the API latency of the cluster, and they do not mark it connected or
   disconnected. The node list a pass starts from is asked for by the collector itself, not
@@ -162,9 +165,12 @@ other requests run: also after a pause, when days of samples wait, nobody stands
 a second of SQLite. While the collector is switched off, and on a standby, the same pruning
 runs once an hour, so the samples go after the retention also when no pass runs.
 
-The history is kept per instance, like the metrics history: a PegaProx standby collects
-nothing and does not get the table. A standby that serves hands the read to the active,
-whose table it is; an instance that takes over starts a history of its own.
+The history is kept per instance and is not replicated, like the metrics history: a
+PegaProx standby collects nothing and does not get the table. A standby that serves hands
+the read to the active, whose table it is. An instance that takes over goes on with the
+table it has itself: one that was never the active starts an empty history, one that was
+the active before answers the samples it kept from then (pruned by the retention as
+always) and has a gap for the time it stood by.
 
 ## The API
 
@@ -182,7 +188,7 @@ unknown disk is an empty list, an unknown cluster `404`. A sample without a heal
 ```
 {
   "cluster_id": "c1", "node": "pve1", "disk": "serial:wd-wcc4e1234567",
-  "devpath": "/dev/sda", "hours": 24, "count": 96,
+  "devpath": "/dev/sda", "hours": 24, "count": 1,
   "samples": [
     {"ts": 1800000000, "health": "PASSED", "wearout": 97, "reallocated": 0,
      "pending": 0, "media_errors": null, "temperature": 31, "hours": 4380}

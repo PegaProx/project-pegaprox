@@ -64,7 +64,8 @@ def test_a_member_block_of_other_types_leaves_the_admin_a_decision_on_the_addres
     _member_answers(man, monkeypatch, 'b', extra)
     _watch(man.g, 'a')
     dry = _put(man, {'enabled': True, 'v4': VIP, 'dry_run': True}, password=False)
-    r = _put(man, {'enabled': True, 'v4': VIP, 'accept': ['VIP_NOT_EVERYWHERE', 'VIP_OLD_RELEASE']})
+    r = _put(man, {'enabled': True, 'v4': VIP, 'accept_warnings': [{'code': c, 'member': IDS['b']}
+                                                                   for c in ('VIP_NOT_EVERYWHERE', 'VIP_OLD_RELEASE')]})
     assert dry.status_code != 500 and r.status_code != 500, (
         f"dry run {dry.status_code}, save {r.status_code}: one member's status answer made the leader's "
         'virtual IP route fail')

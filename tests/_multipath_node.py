@@ -60,7 +60,7 @@ class FakeNode:
     def __init__(self, uid=0, sudo=True, pkg=True, active=True, conf=False, conf_d=(),
                  pvefs=True, pvecfg=False, maps=(), paths=(), sizes=(), maps_rc=0, hang=0.0,
                  delay=0.0, gauge=None, write_rc=0, service='active', apt_rc=0, apt_installs=True,
-                 service_rc=None, pkg_status=None, write_raises=None):
+                 service_rc=None, pkg_status=None, write_raises=None, scan_rc=0):
         """`pkg_status`: what dpkg says of multipath-tools, when not the plain installed or
         not; `write_raises`: an exception the write of multipath.conf raises in the SSH
         session (socket.timeout for the deadline, EOFError for a login that broke)."""
@@ -70,7 +70,7 @@ class FakeNode:
         self.maps, self.paths, self.sizes, self.maps_rc = list(maps), list(paths), list(sizes), maps_rc
         self.hang, self.delay, self.gauge = hang, delay, gauge
         self.write_rc, self.service, self.apt_rc, self.apt_installs = write_rc, service, apt_rc, apt_installs
-        self.service_rc = service_rc
+        self.service_rc, self.scan_rc = service_rc, scan_rc
         self.cmds, self.stdins, self.closed = [], [], False
 
     # --- what the tests read --------------------------------------------------------------
@@ -147,6 +147,8 @@ class FakeNode:
             rc = self.service_rc if self.service_rc is not None else (0 if self.active else 3)
             return rc, f'{self.service}\n', ''
         if 'multipathd reconfigure' in script:
+            if self.scan_rc:
+                return self.scan_rc, '', 'error receiving packet\n'
             return 0, 'mpatha (36589cfc000000aaa) dm-0 TrueNAS,iSCSI Disk\n', ''
         return 99, '', 'not a script this node knows'
 

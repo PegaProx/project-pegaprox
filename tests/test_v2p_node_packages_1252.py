@@ -208,15 +208,32 @@ def test_an_answer_without_a_verdict_is_unknown_whatever_its_exit_code():
 
 # --------------------------------------------------------------------------- the probe of the review
 
-def test_the_probe_reads_dpkg_and_counts_a_tool_from_elsewhere(tmp_path):
-    box = Box(tmp_path, have=('lz4',),
+def test_the_probe_counts_what_the_run_checks_for_and_a_tool_from_elsewhere(tmp_path):
+    box = Box(tmp_path, have=('lz4', 'sshpass'),
               dpkg='sshfs=install ok installed;sshpass=deinstall ok config-files;ntfs-3g=install ok installed')
     rc, out, _ = box.sh(pk.probe_script(EVERY))
     found = pk.parse_probe(out, EVERY)
     # MK Nov 2026 - curl (in-guest preparation) and virtio-win.iso (a download, no package) joined
-    assert found == {'sshfs': True, 'sshpass': False, 'python3-hivex': False, 'ntfs-3g': True,
+    # MK Dec 2026 - dpkg's word alone is not enough: sshfs and ntfs-3g are listed, their tools are not
+    assert found == {'sshfs': False, 'sshpass': True, 'python3-hivex': False, 'ntfs-3g': False,
                      'libhivex-bin': False, 'ceph-common': False, 'lz4': True, 'curl': False,
                      'virtio-win.iso': False}
+
+
+def test_a_package_dpkg_lists_without_the_tool_the_run_needs_stops_a_run_that_may_not_install(tmp_path, monkeypatch):
+    # ntfs-3g installed by dpkg's word, ntfsfix gone: the injection checks both and would skip
+    # the drivers, so the run that may not install says so before it starts
+    box = Box(tmp_path, have=('sshfs', 'sshpass', 'python3', 'ntfs-3g', 'hivexsh'),
+              dpkg='sshfs=install ok installed;python3-hivex=install ok installed;ntfs-3g=install ok installed')
+    _shell_node(monkeypatch, box)
+    task = _task(False, transfer_mode='offline', install_virtio_drivers=True)
+    monkeypatch.setattr(v2p, '_pve_storage_type', lambda *a, **kw: 'lvmthin')
+    why = v2p._node_packages_refusal(None, task)
+    assert why and 'ntfs-3g (' in why and 'pve1' in why, why
+    box._tool('ntfsfix', '#!/bin/sh\nexit 0\n')
+    assert v2p._node_packages_refusal(None, task) is None
+    rep = pk.package_report(v2p._pve_node_exec, None, 'pve1', pk.package_plan('offline', True, 'lvmthin'))
+    assert {it['package']: it['dpkg'] for it in rep['items']}['ntfs-3g'] is True
 
 
 @pytest.mark.parametrize('out', [
@@ -234,6 +251,7 @@ def _answer(have):
     def node(mgr, n, cmd, timeout=600, **kw):
         names = re.search(r'for p in (.*?); do', cmd).group(1).split()
         lines = [f"V2P_PKG {p} {'installed' if p in have else ''}" for p in names]
+        lines += [f"V2P_BIN {p}" for p in names if p in have]
         return 0, '\n'.join(lines + ['V2P_PKG_PROBE_END']) + '\n', ''
     return node
 
@@ -290,7 +308,7 @@ def _run(monkeypatch, allow=False, have=None, mode='offline', probe='answer', **
                 return 1, '', "cannot run node commands on 'pve1': not a node of this cluster"
             names = re.search(r'for p in (.*?); do', cmd).group(1).split()
             return 0, ''.join(f"V2P_PKG {p} {'installed' if p in have else ''}\n" for p in names) \
-                + 'V2P_PKG_PROBE_END\n', ''
+                + ''.join(f"V2P_BIN {p}\n" for p in names if p in have) + 'V2P_PKG_PROBE_END\n', ''
         return real(mgr, n, cmd, timeout, **kw)
     monkeypatch.setattr(v2p, '_pve_node_exec', node)
     return r
@@ -459,7 +477,7 @@ def probe(monkeypatch):
             raise OSError('no route to host')
         names = re.search(r'for p in (.*?); do', cmd).group(1).split()
         return 0, ''.join(f"V2P_PKG {p} {'installed' if p in state.have else ''}\n" for p in names) \
-            + 'V2P_PKG_PROBE_END\n', ''
+            + ''.join(f"V2P_BIN {p}\n" for p in names if p in state.have) + 'V2P_PKG_PROBE_END\n', ''
     monkeypatch.setattr(v2p, '_pve_node_exec', node)
     return state
 

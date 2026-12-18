@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "PegaProx API",
-    "version": "1.5.1",
+    "version": "1.6.0",
     "description": "Multi-cluster management API for Proxmox VE, ESXi and XCP-ng.\n\nGenerated from the live route table. Path, method, parameter, tag and permission information is derived from the application itself. Request and response body schemas are being filled in per resource group and are described as generic objects until then.",
     "license": {
       "name": "AGPL-3.0-only",
@@ -881,6 +881,74 @@
           }
         },
         "summary": "Update current user's preferences (theme, language, ui_layout)",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ]
+      }
+    },
+    "/api/user/list-columns": {
+      "get": {
+        "operationId": "users.get_list_columns_get",
+        "tags": [
+          "users"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "The columns the current account picked for the guest lists",
+        "description": "lists: {list: {view: {column: shown}}} for every list and view the account chose\nfor. The lists are all_guests (the All Guests page) and resources (the guest list of\na cluster); a view is all (every guest), qemu (filtered to virtual machines) or lxc\n(to containers). A list or view without a choice is not in it and shows its defaults,\na view of its own falling back to all. columns names the optional columns of each list,\nviews the views. The account's own choice only, whoever else signs in.",
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ]
+      },
+      "put": {
+        "operationId": "users.put_list_columns_put",
+        "tags": [
+          "users"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "Keep the columns the current account shows in one guest list",
+        "description": "Body: {\"list\": \"all_guests\" | \"resources\", \"view\": \"all\" | \"qemu\" | \"lxc\" (all when left\nout), \"columns\": {column: true or false}} with columns of that list only (GET names\nthem), or {\"list\", \"view\", \"reset\": true} to drop the view's own choice, so it shows\nwhat all shows (all itself then shows the defaults). Answers the account's lists as\nGET does; 400 for a list, view or column it does not know, 500 where the database does\nnot take it (nothing is kept then). Audited.",
         "requestBody": {
           "required": false,
           "content": {
@@ -2161,7 +2229,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Get VM ACLs for a cluster",
+        "summary": "Get VM ACLs for a cluster: one row per VM with the users and the directory groups (LDAP / OIDC, `groups`) it grants the VM to, and what it grants.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -2206,7 +2274,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Get ACL for a specific VM",
+        "summary": "Get ACL for a specific VM: its users, its directory groups (`groups`), what it grants",
         "parameters": [
           {
             "name": "cluster_id",
@@ -2257,7 +2325,8 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Set ACL for a specific VM",
+        "summary": "Set ACL for a specific VM.",
+        "description": "Body: users (account names, '*' for everyone), groups (directory group names from LDAP\nor OIDC: every member gets the VM with what the row grants, matched against the groups\nof their last sign-in, a bare name matching the group's DN or path as well), inherit_role\nand permissions. Without a `groups` key the row keeps the groups it has.\n\nA group, and a change to a row that names one, needs a global admin: a group carries no\ntenant. The same holds for a row that names an account of another tenant or '*'.\n\nThe row is written only while it is the one these checks read: 409 with code ACL_CHANGED,\nand nothing written, when another write changed it meanwhile. `expected`, the row as the\ncaller read it (null for none), makes it the one the caller saw as well.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -2318,7 +2387,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Remove VM-specific ACL (use default permissions)",
+        "summary": "Remove VM-specific ACL (use default permissions). The audit line names the accounts and groups the row granted the VM to. A row naming a group needs a global admin. 409 with code ACL_CHANGED, and nothing removed, when the row changed after it was checked.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -5556,7 +5625,47 @@
           }
         },
         "summary": "One page of the guests of every cluster the caller reaches",
-        "description": "The guests the caller may see, of every Proxmox cluster and XCP-ng pool or of one\n(?cluster=), filtered, sorted and cut to a page. Query:\n- limit (1-500, default 100), offset (default 0)\n- q: text in the name, VMID, node, cluster, pool, IP addresses or tags\n- status: running, stopped or other; type: qemu, lxc or template; tag: one tag\n- sort: name, vmid, cluster, node, status, type, cpu, mem, disk or uptime; dir: asc or desc\n\nThe answer has the rows of the page (guests, each with lock and ha_state as Proxmox VE\nreports them, '' for none, and `can`: which of start, stop, reboot, snapshot and\nmigrate the caller may do to it), total (the guests the filters\nleave), count (all the caller sees), status_counts (by status, the status filter aside),\ntags (every tag among the guests) and clusters (each with its state and guest count).\nThe figures are those of the cluster's guest list, a few seconds old at most.\nq also takes the expressions of the global search (tag:web OR node:pve2, -status:running,\nlock:any, ha:error); one that cannot be read answers 400 with code SEARCH_SYNTAX.",
+        "description": "The guests the caller may see, of every Proxmox cluster and XCP-ng pool or of one\n(?cluster=), filtered, sorted and cut to a page. Query:\n- limit (1-500, default 100), offset (default 0)\n- q: text in the name, VMID, node, cluster, pool, IP addresses or tags\n- status: running, stopped or other; type: qemu, lxc or template; tag: one tag\n- sort: name, vmid, cluster, node, status, type, cpu, mem, disk, uptime or pool; dir: asc or desc\n- notes: 1 (or true) adds the PVE notes of the guests of the page\n\nThe answer has the rows of the page (guests, each with lock and ha_state as Proxmox VE\nreports them, '' for none, and `can`: which of start, stop, reboot, snapshot and\nmigrate the caller may do to it), total (the guests the filters\nleave), count (all the caller sees), status_counts (by status, the status filter aside),\ntags (every tag among the guests) and clusters (each with its state and guest count).\nThe figures are those of the cluster's guest list, a few seconds old at most.\nq also takes the expressions of the global search (tag:web OR node:pve2, -status:running,\nlock:any, ha:error); one that cannot be read answers 400 with code SEARCH_SYNTAX.\n\nWith notes=1 each row of the page carries notes, notes_state and notes_cut. The notes\ncome from the guest search index, which reads the guest configs in the background, not\nfrom Proxmox VE per request: notes_state 'ok' with the notes as last read ('' for a guest\nwithout any, notes_cut true where only the first 2048 characters were kept), 'pending'\nwith notes null where the config was not read yet, or was read before the guest last\nstarted, in another state, on another node or from a guest of another name (the guest\non the id may be a new one; it is read again first), 'unsupported' for a guest of an\nXCP-ng pool. notes:<text> in q finds guests by their notes.",
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/guest-notes": {
+      "get": {
+        "operationId": "clusters.get_guest_notes_get",
+        "tags": [
+          "clusters"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "The PVE notes of guests of one cluster, for the Notes column of its guest list",
+        "description": "Query (one of the two at least):\n- vmids: the guests to answer for, comma separated, at most 500\n- q: text to look for in the notes of every guest, at most 200 characters, case\n  ignored (what notes:<text> finds in the search field of the list)\n\nThe notes come from the guest search index, which reads the guest configs in the\nbackground; nothing is asked of Proxmox VE per guest. The answer has supported (false\nfor an XCP-ng pool, whose guests have no notes here) and, with vmids, notes: per VMID\n{state, text, cut}. state 'ok' with text as last read ('' for a guest without notes,\ncut true where only the first 2048 characters were kept), 'pending' with text null\nwhere the config was not read yet, or was read before the guest last started, in\nanother state, on another node or from a guest of another name (the guest on the id\nmay be a new one; it is read again first). A guest the caller may not see, or one the\nguest list of the cluster does not show, is left out. With q, matches (the VMIDs whose\nnotes hold the text, ascending), pending (how many guests the caller sees whose notes\nare not read yet, so may hold it unseen) and cut (how many of the others do not hold it\nin the first 2048 characters, the part kept of notes that are longer, so may hold it\nfurther on). 503 where the cluster is not connected or its guest list cannot be read.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "x-pegaprox-auth": "decorator",
         "security": [
           {
@@ -11606,7 +11715,7 @@
           }
         },
         "summary": "Action-dispatched HTTP-polling endpoint for VNC.",
-        "description": "Body shapes:\n  {action: 'open',  enc_session?: '...'}    -> {ok, poll_id, ...}\n  {action: 'send',  poll_id, data_b64}      -> {ok, sent}\n  {action: 'recv',  poll_id, max_wait?}     -> {ok, chunks_b64, closed}\n  {action: 'close', poll_id}                -> {ok}",
+        "description": "Body shapes:\n  {action: 'open',  enc_session?: '...'}    -> {ok, poll_id, ...}\n  {action: 'send',  poll_id, data_b64}      -> {ok, sent}\n  {action: 'recv',  poll_id, max_wait?}     -> {ok, chunks_b64, closed}\n  {action: 'close', poll_id}                -> {ok}\n\nAn open counts on the console budgets of the console sockets: 429 (code\nACCOUNT_CONSOLES_FULL) when the account holds PEGAPROX_MAX_CONSOLES_PER_USER consoles,\n503 (code CONSOLES_FULL) when the instance holds PEGAPROX_MAX_CONSOLES, each with the\nreason and the close_code a console socket gets.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -13369,7 +13478,7 @@
           }
         },
         "summary": "Get available storage on a node",
-        "description": "Each Proxmox VE storage carries 'formats' ({supported, default}). With ?content=images,\nrootdir, iso, vztmpl, backup, snippets or import only the storages a new volume of that\ncontent can go to are listed: enabled, active and holding it. Another content is a 400.",
+        "description": "Each Proxmox VE storage carries 'formats' ({supported, default}). With ?content=images,\nrootdir, iso, vztmpl, backup, snippets or import only the storages a new volume of that\ncontent can go to are listed: enabled, active and holding it. Another content is a 400.\nA list Proxmox VE did not give is a 502, never an empty list: the dialogs say no storage\ntakes the volume only when one was read and none does.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -14256,7 +14365,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The snapshot task started: {message, task}, and warning (an English text) when the VM has a qcow2 disk on an OCFS2 storage that keeps snapshots inside the qcow2: while the snapshot exists those images grow at their end again"
+            "description": "The snapshot task started: {message, task}, and warning (an English text) when the VM has a qcow2 disk on an OCFS2 storage that keeps snapshots inside the qcow2: while the snapshot exists those images grow at their end again. With it warning_code ocfs2_snapshot_in_qcow2 and warning_params {vmid, storages}, to say it in another language"
           },
           "400": {
             "description": "Bad request"
@@ -16680,20 +16789,76 @@
                     "minimum": 0
                   },
                   "protection": {
-                    "type": "boolean",
-                    "description": "protection=1"
+                    "description": "protection=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "onboot": {
-                    "type": "boolean",
-                    "description": "start at boot"
+                    "description": "start at boot; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "start": {
-                    "type": "boolean",
-                    "description": "start after the create; needs vm.start"
+                    "description": "start after the create; needs vm.start; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "ha_enabled": {
-                    "type": "boolean",
-                    "description": "add the guest to HA; needs ha.config"
+                    "description": "add the guest to HA; needs ha.config; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "ha_group": {
                     "type": "string",
@@ -16709,8 +16874,22 @@
                     "minimum": 16
                   },
                   "ballooning": {
-                    "type": "boolean",
-                    "description": "false: balloon=0"
+                    "description": "false: balloon=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "min_memory": {
                     "type": "integer",
@@ -16724,8 +16903,22 @@
                     "maximum": 50000
                   },
                   "allow_ksm": {
-                    "type": "boolean",
-                    "description": "false: allow-ksm=0 (qemu-server 9.0.30 on the node)"
+                    "description": "false: allow-ksm=0 (qemu-server 9.0.30 on the node); true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "cores": {
                     "type": "integer",
@@ -16792,8 +16985,22 @@
                     "description": "host CPUs like 0,5,8-11; only root@pam may set it, the create goes through a root@pam login or is a 403 PVE_ROOT_REQUIRED"
                   },
                   "numa": {
-                    "type": "boolean",
-                    "description": "numa=1"
+                    "description": "numa=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "ostype": {
                     "type": "string",
@@ -16823,8 +17030,22 @@
                     ]
                   },
                   "efi_disk": {
-                    "type": "boolean",
-                    "description": "false: an OVMF VM without efidisk0 (default true)"
+                    "description": "false: an OVMF VM without efidisk0 (default true); true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "efi_storage": {
                     "type": "string",
@@ -16840,8 +17061,22 @@
                     ]
                   },
                   "efi_pre_enroll": {
-                    "type": "boolean",
-                    "description": "pre-enrolled-keys=1"
+                    "description": "pre-enrolled-keys=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "tpm_storage": {
                     "type": "string",
@@ -16874,8 +17109,22 @@
                     "description": "a display type like std, qxl, virtio or serial0 (serialN gets its port)"
                   },
                   "agent": {
-                    "type": "boolean",
-                    "description": "agent=1"
+                    "description": "agent=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "scsihw": {
                     "type": "string",
@@ -16948,28 +17197,112 @@
                     ]
                   },
                   "disk_discard": {
-                    "type": "boolean",
-                    "description": "discard=on"
+                    "description": "discard=on; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_iothread": {
-                    "type": "boolean",
-                    "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single"
+                    "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_ssd": {
-                    "type": "boolean",
-                    "description": "ssd=1, not on VirtIO Block"
+                    "description": "ssd=1, not on VirtIO Block; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_ro": {
-                    "type": "boolean",
-                    "description": "read-only, SCSI and VirtIO Block only"
+                    "description": "read-only, SCSI and VirtIO Block only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_backup": {
-                    "type": "boolean",
-                    "description": "false: backup=0"
+                    "description": "false: backup=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_replicate": {
-                    "type": "boolean",
-                    "description": "false: replicate=0"
+                    "description": "false: replicate=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_aio": {
                     "type": "string",
@@ -17051,28 +17384,112 @@
                           ]
                         },
                         "discard": {
-                          "type": "boolean",
-                          "description": "discard=on"
+                          "description": "discard=on; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "iothread": {
-                          "type": "boolean",
-                          "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single"
+                          "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "ssd": {
-                          "type": "boolean",
-                          "description": "ssd=1, not on VirtIO Block"
+                          "description": "ssd=1, not on VirtIO Block; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "ro": {
-                          "type": "boolean",
-                          "description": "read-only, SCSI and VirtIO Block only"
+                          "description": "read-only, SCSI and VirtIO Block only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "backup": {
-                          "type": "boolean",
-                          "description": "false: backup=0"
+                          "description": "false: backup=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "replicate": {
-                          "type": "boolean",
-                          "description": "false: replicate=0"
+                          "description": "false: replicate=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "aio": {
                           "type": "string",
@@ -17152,8 +17569,22 @@
                     }
                   },
                   "net_none": {
-                    "type": "boolean",
-                    "description": "no network device; the net_* fields are not read"
+                    "description": "no network device; the net_* fields are not read; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "net_model": {
                     "type": "string",
@@ -17186,8 +17617,22 @@
                     "maximum": 4094
                   },
                   "net_firewall": {
-                    "type": "boolean",
-                    "description": "firewall=1"
+                    "description": "firewall=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "net_macaddr": {
                     "type": "string",
@@ -17220,8 +17665,22 @@
                     "maximum": 64
                   },
                   "net_disconnect": {
-                    "type": "boolean",
-                    "description": "link_down=1"
+                    "description": "link_down=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   }
                 }
               }
@@ -17347,20 +17806,76 @@
                     "minimum": 0
                   },
                   "protection": {
-                    "type": "boolean",
-                    "description": "protection=1"
+                    "description": "protection=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "onboot": {
-                    "type": "boolean",
-                    "description": "start at boot"
+                    "description": "start at boot; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "start": {
-                    "type": "boolean",
-                    "description": "start after the create; needs vm.start"
+                    "description": "start after the create; needs vm.start; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "ha_enabled": {
-                    "type": "boolean",
-                    "description": "add the guest to HA; needs ha.config"
+                    "description": "add the guest to HA; needs ha.config; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "ha_group": {
                     "type": "string",
@@ -17380,8 +17895,16 @@
                   },
                   "password": {
                     "type": "string",
-                    "description": "root password, 5 characters at least; it or a key is needed",
-                    "minLength": 5
+                    "description": "root password, 5 characters at least, empty for none; it or a key is needed",
+                    "anyOf": [
+                      {
+                        "maxLength": 0
+                      },
+                      {
+                        "minLength": 5,
+                        "pattern": "^[^\\u0000]*$"
+                      }
+                    ]
                   },
                   "ssh_public_keys": {
                     "type": "string",
@@ -17393,23 +17916,79 @@
                   },
                   "unprivileged": {
                     "type": "boolean",
-                    "description": "default true; always sent"
+                    "description": "default true; always sent; false, 0 or '0' make a privileged container"
                   },
                   "nesting": {
-                    "type": "boolean",
-                    "description": "nesting=1"
+                    "description": "nesting=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "keyctl": {
-                    "type": "boolean",
-                    "description": "keyctl=1; root@pam only"
+                    "description": "keyctl=1; root@pam only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "fuse": {
-                    "type": "boolean",
-                    "description": "fuse=1; root@pam only"
+                    "description": "fuse=1; root@pam only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "mknod": {
-                    "type": "boolean",
-                    "description": "mknod=1; root@pam only"
+                    "description": "mknod=1; root@pam only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "mount": {
                     "type": "string",
@@ -17454,8 +18033,22 @@
                     ]
                   },
                   "rootfs_quota": {
-                    "type": "boolean",
-                    "description": "quota=1; needs a privileged container on a storage other than ZFS"
+                    "description": "quota=1; needs a privileged container on a storage other than ZFS; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "rootfs_acl": {
                     "description": "ACLs: 1 on, 0 off, empty the default",
@@ -17482,8 +18075,22 @@
                     }
                   },
                   "rootfs_replicate": {
-                    "type": "boolean",
-                    "description": "false: replicate=0"
+                    "description": "false: replicate=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "additional_disks": {
                     "type": "array",
@@ -17507,20 +18114,62 @@
                           "description": "absolute path in the container, unique (default /mnt/data<N>)"
                         },
                         "backup": {
-                          "type": "boolean",
-                          "description": "in backups (default true)"
+                          "description": "in backups (default true); true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "idmap": {
                           "type": "string",
                           "description": "'passthrough' or u:1000:1000:1;g:1000:1000:1 (pve-container 6.1.6)"
                         },
                         "keepattrs": {
-                          "type": "boolean",
-                          "description": "keepattrs=1 (pve-container 6.1.2)"
+                          "description": "keepattrs=1 (pve-container 6.1.2); true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "quota": {
-                          "type": "boolean",
-                          "description": "quota=1; needs a privileged container on a storage other than ZFS"
+                          "description": "quota=1; needs a privileged container on a storage other than ZFS; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "acl": {
                           "description": "ACLs: 1 on, 0 off, empty the default",
@@ -17549,12 +18198,40 @@
                           }
                         },
                         "replicate": {
-                          "type": "boolean",
-                          "description": "false: replicate=0"
+                          "description": "false: replicate=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "ro": {
-                          "type": "boolean",
-                          "description": "read-only"
+                          "description": "read-only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         }
                       }
                     }
@@ -17610,12 +18287,40 @@
                     "maximum": 4094
                   },
                   "net_firewall": {
-                    "type": "boolean",
-                    "description": "firewall=1"
+                    "description": "firewall=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "net_disconnected": {
-                    "type": "boolean",
-                    "description": "link_down=1"
+                    "description": "link_down=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "net_macaddr": {
                     "type": "string",
@@ -17633,8 +18338,22 @@
                     "minimum": 0
                   },
                   "net_host_managed": {
-                    "type": "boolean",
-                    "description": "host-managed=1 (pve-container 6.0.15; no SLAAC)"
+                    "description": "host-managed=1 (pve-container 6.0.15; no SLAAC); true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "dns_domain": {
                     "type": "string",
@@ -17652,17 +18371,32 @@
                   {
                     "required": [
                       "password"
-                    ]
+                    ],
+                    "properties": {
+                      "password": {
+                        "minLength": 1
+                      }
+                    }
                   },
                   {
                     "required": [
                       "ssh_public_keys"
-                    ]
+                    ],
+                    "properties": {
+                      "ssh_public_keys": {
+                        "pattern": "\\S"
+                      }
+                    }
                   },
                   {
                     "required": [
                       "ssh_key"
-                    ]
+                    ],
+                    "properties": {
+                      "ssh_key": {
+                        "pattern": "\\S"
+                      }
+                    }
                   }
                 ]
               }
@@ -17785,20 +18519,76 @@
                     "minimum": 0
                   },
                   "protection": {
-                    "type": "boolean",
-                    "description": "protection=1"
+                    "description": "protection=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "onboot": {
-                    "type": "boolean",
-                    "description": "start at boot"
+                    "description": "start at boot; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "start": {
-                    "type": "boolean",
-                    "description": "start after the create; needs vm.start"
+                    "description": "start after the create; needs vm.start; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "ha_enabled": {
-                    "type": "boolean",
-                    "description": "add the guest to HA; needs ha.config"
+                    "description": "add the guest to HA; needs ha.config; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "ha_group": {
                     "type": "string",
@@ -17814,8 +18604,22 @@
                     "minimum": 16
                   },
                   "ballooning": {
-                    "type": "boolean",
-                    "description": "false: balloon=0"
+                    "description": "false: balloon=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "min_memory": {
                     "type": "integer",
@@ -17829,8 +18633,22 @@
                     "maximum": 50000
                   },
                   "allow_ksm": {
-                    "type": "boolean",
-                    "description": "false: allow-ksm=0 (qemu-server 9.0.30 on the node)"
+                    "description": "false: allow-ksm=0 (qemu-server 9.0.30 on the node); true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "cores": {
                     "type": "integer",
@@ -17897,8 +18715,22 @@
                     "description": "host CPUs like 0,5,8-11; only root@pam may set it, the create goes through a root@pam login or is a 403 PVE_ROOT_REQUIRED"
                   },
                   "numa": {
-                    "type": "boolean",
-                    "description": "numa=1"
+                    "description": "numa=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "ostype": {
                     "type": "string",
@@ -17928,8 +18760,22 @@
                     ]
                   },
                   "efi_disk": {
-                    "type": "boolean",
-                    "description": "false: an OVMF VM without efidisk0 (default true)"
+                    "description": "false: an OVMF VM without efidisk0 (default true); true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "efi_storage": {
                     "type": "string",
@@ -17945,8 +18791,22 @@
                     ]
                   },
                   "efi_pre_enroll": {
-                    "type": "boolean",
-                    "description": "pre-enrolled-keys=1"
+                    "description": "pre-enrolled-keys=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "tpm_storage": {
                     "type": "string",
@@ -17979,8 +18839,22 @@
                     "description": "a display type like std, qxl, virtio or serial0 (serialN gets its port)"
                   },
                   "agent": {
-                    "type": "boolean",
-                    "description": "agent=1"
+                    "description": "agent=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "scsihw": {
                     "type": "string",
@@ -18053,28 +18927,112 @@
                     ]
                   },
                   "disk_discard": {
-                    "type": "boolean",
-                    "description": "discard=on"
+                    "description": "discard=on; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_iothread": {
-                    "type": "boolean",
-                    "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single"
+                    "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_ssd": {
-                    "type": "boolean",
-                    "description": "ssd=1, not on VirtIO Block"
+                    "description": "ssd=1, not on VirtIO Block; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_ro": {
-                    "type": "boolean",
-                    "description": "read-only, SCSI and VirtIO Block only"
+                    "description": "read-only, SCSI and VirtIO Block only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_backup": {
-                    "type": "boolean",
-                    "description": "false: backup=0"
+                    "description": "false: backup=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_replicate": {
-                    "type": "boolean",
-                    "description": "false: replicate=0"
+                    "description": "false: replicate=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "disk_aio": {
                     "type": "string",
@@ -18156,28 +19114,112 @@
                           ]
                         },
                         "discard": {
-                          "type": "boolean",
-                          "description": "discard=on"
+                          "description": "discard=on; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "iothread": {
-                          "type": "boolean",
-                          "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single"
+                          "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "ssd": {
-                          "type": "boolean",
-                          "description": "ssd=1, not on VirtIO Block"
+                          "description": "ssd=1, not on VirtIO Block; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "ro": {
-                          "type": "boolean",
-                          "description": "read-only, SCSI and VirtIO Block only"
+                          "description": "read-only, SCSI and VirtIO Block only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "backup": {
-                          "type": "boolean",
-                          "description": "false: backup=0"
+                          "description": "false: backup=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "replicate": {
-                          "type": "boolean",
-                          "description": "false: replicate=0"
+                          "description": "false: replicate=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "aio": {
                           "type": "string",
@@ -18257,8 +19299,22 @@
                     }
                   },
                   "net_none": {
-                    "type": "boolean",
-                    "description": "no network device; the net_* fields are not read"
+                    "description": "no network device; the net_* fields are not read; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "net_model": {
                     "type": "string",
@@ -18291,8 +19347,22 @@
                     "maximum": 4094
                   },
                   "net_firewall": {
-                    "type": "boolean",
-                    "description": "firewall=1"
+                    "description": "firewall=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "net_macaddr": {
                     "type": "string",
@@ -18325,8 +19395,22 @@
                     "maximum": 64
                   },
                   "net_disconnect": {
-                    "type": "boolean",
-                    "description": "link_down=1"
+                    "description": "link_down=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   }
                 }
               }
@@ -18449,20 +19533,76 @@
                     "minimum": 0
                   },
                   "protection": {
-                    "type": "boolean",
-                    "description": "protection=1"
+                    "description": "protection=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "onboot": {
-                    "type": "boolean",
-                    "description": "start at boot"
+                    "description": "start at boot; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "start": {
-                    "type": "boolean",
-                    "description": "start after the create; needs vm.start"
+                    "description": "start after the create; needs vm.start; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "ha_enabled": {
-                    "type": "boolean",
-                    "description": "add the guest to HA; needs ha.config"
+                    "description": "add the guest to HA; needs ha.config; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "ha_group": {
                     "type": "string",
@@ -18482,8 +19622,16 @@
                   },
                   "password": {
                     "type": "string",
-                    "description": "root password, 5 characters at least; it or a key is needed",
-                    "minLength": 5
+                    "description": "root password, 5 characters at least, empty for none; it or a key is needed",
+                    "anyOf": [
+                      {
+                        "maxLength": 0
+                      },
+                      {
+                        "minLength": 5,
+                        "pattern": "^[^\\u0000]*$"
+                      }
+                    ]
                   },
                   "ssh_public_keys": {
                     "type": "string",
@@ -18495,23 +19643,79 @@
                   },
                   "unprivileged": {
                     "type": "boolean",
-                    "description": "default true; always sent"
+                    "description": "default true; always sent; false, 0 or '0' make a privileged container"
                   },
                   "nesting": {
-                    "type": "boolean",
-                    "description": "nesting=1"
+                    "description": "nesting=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "keyctl": {
-                    "type": "boolean",
-                    "description": "keyctl=1; root@pam only"
+                    "description": "keyctl=1; root@pam only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "fuse": {
-                    "type": "boolean",
-                    "description": "fuse=1; root@pam only"
+                    "description": "fuse=1; root@pam only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "mknod": {
-                    "type": "boolean",
-                    "description": "mknod=1; root@pam only"
+                    "description": "mknod=1; root@pam only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "mount": {
                     "type": "string",
@@ -18556,8 +19760,22 @@
                     ]
                   },
                   "rootfs_quota": {
-                    "type": "boolean",
-                    "description": "quota=1; needs a privileged container on a storage other than ZFS"
+                    "description": "quota=1; needs a privileged container on a storage other than ZFS; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "rootfs_acl": {
                     "description": "ACLs: 1 on, 0 off, empty the default",
@@ -18584,8 +19802,22 @@
                     }
                   },
                   "rootfs_replicate": {
-                    "type": "boolean",
-                    "description": "false: replicate=0"
+                    "description": "false: replicate=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "additional_disks": {
                     "type": "array",
@@ -18609,20 +19841,62 @@
                           "description": "absolute path in the container, unique (default /mnt/data<N>)"
                         },
                         "backup": {
-                          "type": "boolean",
-                          "description": "in backups (default true)"
+                          "description": "in backups (default true); true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "idmap": {
                           "type": "string",
                           "description": "'passthrough' or u:1000:1000:1;g:1000:1000:1 (pve-container 6.1.6)"
                         },
                         "keepattrs": {
-                          "type": "boolean",
-                          "description": "keepattrs=1 (pve-container 6.1.2)"
+                          "description": "keepattrs=1 (pve-container 6.1.2); true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "quota": {
-                          "type": "boolean",
-                          "description": "quota=1; needs a privileged container on a storage other than ZFS"
+                          "description": "quota=1; needs a privileged container on a storage other than ZFS; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "acl": {
                           "description": "ACLs: 1 on, 0 off, empty the default",
@@ -18651,12 +19925,40 @@
                           }
                         },
                         "replicate": {
-                          "type": "boolean",
-                          "description": "false: replicate=0"
+                          "description": "false: replicate=0; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         },
                         "ro": {
-                          "type": "boolean",
-                          "description": "read-only"
+                          "description": "read-only; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
                         }
                       }
                     }
@@ -18712,12 +20014,40 @@
                     "maximum": 4094
                   },
                   "net_firewall": {
-                    "type": "boolean",
-                    "description": "firewall=1"
+                    "description": "firewall=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "net_disconnected": {
-                    "type": "boolean",
-                    "description": "link_down=1"
+                    "description": "link_down=1; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "net_macaddr": {
                     "type": "string",
@@ -18735,8 +20065,22 @@
                     "minimum": 0
                   },
                   "net_host_managed": {
-                    "type": "boolean",
-                    "description": "host-managed=1 (pve-container 6.0.15; no SLAAC)"
+                    "description": "host-managed=1 (pve-container 6.0.15; no SLAAC); true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, any other text is on",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
                   },
                   "dns_domain": {
                     "type": "string",
@@ -18754,17 +20098,32 @@
                   {
                     "required": [
                       "password"
-                    ]
+                    ],
+                    "properties": {
+                      "password": {
+                        "minLength": 1
+                      }
+                    }
                   },
                   {
                     "required": [
                       "ssh_public_keys"
-                    ]
+                    ],
+                    "properties": {
+                      "ssh_public_keys": {
+                        "pattern": "\\S"
+                      }
+                    }
                   },
                   {
                     "required": [
                       "ssh_key"
-                    ]
+                    ],
+                    "properties": {
+                      "ssh_key": {
+                        "pattern": "\\S"
+                      }
+                    }
                   }
                 ]
               }
@@ -34896,7 +36255,7 @@
           }
         },
         "summary": "Start near-zero-downtime migration from VMware to Proxmox.",
-        "description": "Required body:\n- target_cluster, target_node, target_storage\n- esxi_password: Root password for ESXi SSH access\n\nOptional:\n- esxi_host: ESXi host IP (default: from the ESXi server config)\n- esxi_user: SSH username (default: root)\n- esxi_datastore: Datastore name (auto-detected if not set)\n- esxi_vm_dir: VM directory name on datastore (default: VM name)\n- network_bridge, start_after, remove_source\n- wait_for_confirmation (#562): hold before the final switchover and wait for an\n  explicit POST .../confirm-cutover (or .../cancel-cutover). Default false.\n- confirmation_timeout: seconds to wait at that gate before auto-aborting (default 86400).\n- nic_map: [{index, bridge, vlan, skip}] per source NIC, in the order of the migration\n  plan's source.nics. The bridge must exist on the target node (bridge, OVS bridge or an\n  SDN VNet of a zone on that node).\n- disk_map: [{index, storage, skip}] per source disk, in the order of source.disks. The\n  storage must be active on the target node and take images; disk 0 cannot be skipped.\n  EFI and TPM state stay on target_storage.\n- verify: 'sample' (default), 'full' (every copied disk compared with its source before\n  the target starts; Live Clone, Auto and Offline Copy only) or 'off'.\n- target_vmid (#1339): the VMID of the new guest, 100 to 999999999. It has to be free on\n  the target cluster, inside the caller's tenant range and allowed by the cluster's next-id\n  setting. It is asked again right before the guest is created, and the migration fails\n  when it got taken meanwhile. Empty: the next free VMID, inside the caller's tenant range.\n- allow_package_install (#1252): default true. False installs nothing on the target node;\n  a run that misses a package it needs stops before it changes anything and names them.\n- Windows guests are prepared fully automatically (MK Nov 2026), no login needed: the VirtIO\n  drivers and the guest agent are staged offline after the copy (virtio-win.iso from the\n  node, downloaded into its ISO storage when missing and package installs are allowed), the\n  static IPv4 of every adapter is carried over to the new VirtIO NIC at the first boot, the\n  old adapter's address is cleared, the old adapters are removed where Windows can, the ESXi\n  guest tools are uninstalled, and the two-stage boot (SATA first, then VirtIO SCSI) runs.\n  The source VM on ESXi is not changed by it.\n  install_virtio_drivers: absent = on for Windows guests, false turns the preparation off.\n  two_stage_boot: absent/null = on for Windows guests whose drivers will be there, false off,\n  true refused where it cannot run (Live Mirror, disk_bus sata/ide, another scsihw, agent\n  false, no drivers). Its failure is a warning, never a failed migration.\n  guest_prep: true prepares the guest in the running source VM first, over the ESXi guest\n  operations (SOAP connection, guest tools running), with guest_user and guest_password (a\n  Windows administrator; with UAC only the built-in Administrator gets a full token). They\n  are used for that and nothing else: never stored, logged or returned. Any problem before\n  the guest is released falls back to the offline preparation; a failure after it powers\n  the source on again with its guest tools installer mounted.\n- dry_run: true checks all of it against the target node and answers 200 with the\n  resolved plan ({ok, errors, warnings, nics, disks, storages, available, node_packages});\n  nothing is started and no ESXi password is needed. node_packages lists what the options\n  may install on the target node and which of it is missing (one SSH call to that node;\n  checked false when it could not be asked). check_packages: false leaves that call out\n  (node_packages null), for a dry run that only wants the node's bridges and storages.",
+        "description": "Required body:\n- target_cluster, target_node, target_storage\n- esxi_password: Root password for ESXi SSH access\n\nOptional:\n- esxi_host: ESXi host IP (default: from the ESXi server config)\n- esxi_user: SSH username (default: root)\n- esxi_datastore: Datastore name (auto-detected if not set)\n- esxi_vm_dir: VM directory name on datastore (default: VM name)\n- network_bridge, start_after, remove_source\n- wait_for_confirmation (#562): hold before the final switchover and wait for an\n  explicit POST .../confirm-cutover (or .../cancel-cutover). Default false.\n- confirmation_timeout: seconds to wait at that gate before auto-aborting (default 86400).\n- nic_map: [{index, bridge, vlan, skip}] per source NIC, in the order of the migration\n  plan's source.nics. The bridge must exist on the target node (bridge, OVS bridge or an\n  SDN VNet of a zone on that node).\n- disk_map: [{index, storage, skip}] per source disk, in the order of source.disks. The\n  storage must be active on the target node and take images; disk 0 cannot be skipped.\n  EFI and TPM state stay on target_storage.\n- verify: 'sample' (default), 'full' (every copied disk compared with its source before\n  the target starts; Live Clone, Auto and Offline Copy only) or 'off'.\n- target_vmid (#1339): the VMID of the new guest, 100 to 999999999. It has to be free on\n  the target cluster, inside the caller's tenant range and allowed by the cluster's next-id\n  setting. It is asked again right before the guest is created, and the migration fails\n  when it got taken meanwhile. Empty: the next free VMID, inside the caller's tenant range.\n- allow_package_install (#1252): default true. False installs nothing on the target node;\n  a run that misses a package it needs stops before it changes anything and names them.\n- Windows guests are prepared fully automatically (MK Nov 2026), no login needed: the VirtIO\n  drivers and the guest agent are staged offline after the copy (virtio-win.iso from the\n  node, downloaded into its ISO storage when missing and package installs are allowed), the\n  static IPv4 of every adapter is carried over to the new VirtIO NIC at the first boot, the\n  old adapter's address is cleared, the old adapters are removed where Windows can, the ESXi\n  guest tools are uninstalled, and the two-stage boot (SATA first, then VirtIO SCSI) runs.\n  The source VM on ESXi is not changed by it.\n  install_virtio_drivers: absent = on for Windows guests, false turns the preparation off.\n  two_stage_boot: absent/null = on for Windows guests whose drivers will be there, false off,\n  true refused where it cannot run (Live Mirror, disk_bus sata/ide, another scsihw, agent\n  false, no drivers). Its failure is a warning, never a failed migration.\n  guest_prep: true prepares the guest in the running source VM first, over the ESXi guest\n  operations (SOAP connection, guest tools running), with guest_user and guest_password (a\n  Windows administrator; with UAC only the built-in Administrator gets a full token). They\n  are used for that and nothing else: never stored, logged or returned. Any problem before\n  the guest is released falls back to the offline preparation; a failure after it powers\n  the source on again with its guest tools installer mounted.\n- dry_run: true checks all of it against the target node and answers 200 with the\n  resolved plan ({ok, errors, warnings, nics, disks, storages, available, node_packages});\n  nothing is started and no ESXi password is needed. node_packages lists what the options\n  may install on the target node and which of it is missing (one SSH call to that node;\n  checked false when it could not be asked). check_packages: false leaves that call out\n  (node_packages null), for a dry run that only wants the node's bridges and storages.\n  agent_privileges (#1445), for a Windows guest the preparation or the two-stage boot\n  runs for (null otherwise, left out with check_packages false): {checked, missing:\n  [{privs, path, partial}], error}, the guest agent privileges the API user of the target\n  cluster lacks for them (one GET /access/permissions), with a warning when any is missing.",
         "parameters": [
           {
             "name": "vmware_id",
@@ -35060,7 +36419,7 @@
           }
         },
         "summary": "List all active and recent migrations",
-        "description": "The runs this instance holds (running, or ended a few minutes ago), newest first, then a\npage of the stored ones the caller may see, newest first. Query: limit (stored runs, default\n50, at most 500, 0 for none) and offset (stored runs to skip). The header X-History-More: 1\nsays older ones follow. A stored run carries its fields as of its last write, an empty log\nand log_total; its whole log is at /api/vmware/migrations/{mid}/log.",
+        "description": "The runs this instance holds (running, or ended a few minutes ago), newest first, then a\npage of the stored ones the caller may see, newest first. Query: limit (stored runs, default\n50, at most 500, 0 for none) and offset (stored runs to skip). Both count the stored runs\nthis instance still lists among the live ones too, which the page leaves out, so a run that\nleaves the registry between two pages moves nothing. The header X-History-More: 1 says\nolder ones follow. A stored run carries its fields as of its last write, an empty log\nand log_total; its whole log is at /api/vmware/migrations/{mid}/log.",
         "x-pegaprox-auth": "decorator",
         "security": [
           {
@@ -35353,7 +36712,7 @@
           }
         },
         "summary": "ESXi bulk migrations of the last hours",
-        "description": "The runs the caller started (an admin: every run), newest first, with their counts and\nwithout the guests; ?vmware_id= narrows it to one ESXi server. A run lives in the\nprocess of the instance that started it: a restart ends it.",
+        "description": "The runs the caller started (an admin: every run), newest first, with their counts and\nwithout the guests; ?vmware_id= narrows it to one ESXi server, ?items=1 adds the guests\nof each run as GET /api/vmware/bulk-migrate/<run_id> lists them. A run lives in the\nprocess of the instance that started it: a restart ends it.",
         "x-pegaprox-auth": "decorator",
         "security": [
           {
@@ -36446,6 +37805,222 @@
           {
             "sessionId": []
           }
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/compliance/compensations": {
+      "get": {
+        "operationId": "reports.list_compensations_get",
+        "tags": [
+          "reports"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The compensating controls of a cluster (#728).",
+        "description": "compensations: {control id: the version that holds now}, withdrawn ones included. Each\nhas version, state (compensated or withdrawn), active (it counts now), expired (its\nreview date has passed, so the control counts as failed again), justification,\nevidence, review_by (YYYY-MM-DD, or '' for none), by and at (who stored that version,\nand when in UTC). A mark counts only where the check of a control failed: it is never\na pass. today: the day review dates are held against (UTC). can_manage: whether the\ncaller may mark, change and withdraw them. 503 when they cannot be read, never an\nempty list then. Takes what the hardening check of the cluster takes.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.maintenance"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/compliance/compensations/{control_id}/history": {
+      "get": {
+        "operationId": "reports.compensation_history_get",
+        "tags": [
+          "reports"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Every stored version of the compensation of one control on a cluster, newest first (#728): marks, changes and withdrawals, each with version, state, justification (for a withdrawal its reason), evidence, review_by, by and at. At most 200; truncated says there are more. 404 for an id no control can have.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "control_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.maintenance"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/compliance/compensations/{control_id}": {
+      "put": {
+        "operationId": "reports.mark_compensation_put",
+        "tags": [
+          "reports"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Mark a control of a cluster compensated, or change the mark that holds (#728).",
+        "description": "Body: justification (required, up to 2000 characters, line breaks allowed), evidence\n(text or a link, up to 2000), review_by (YYYY-MM-DD from today up to ten years ahead,\nor '' for none; from the day after it the mark has expired), version (the version the\nform was filled from, 0 for none: when another one was stored meanwhile the answer is\n409 with current). A change keeps the fields its body leaves out. Each change stores a\nnew version and is audited; a body that changes nothing stores nothing (changed is\nempty). The audit line names control, version and review date, not the text. 400 for\na body that is not a JSON object, 404 for a control the hardening check of this\ncluster does not have. Takes what the custom hardening profiles take:\nnode.maintenance, admin.settings and no tenant or cluster list limiting the caller.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "control_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.maintenance",
+          "admin.settings"
+        ]
+      },
+      "delete": {
+        "operationId": "reports.withdraw_compensation_delete",
+        "tags": [
+          "reports"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Withdraw the mark of a control on a cluster (#728): a new version says so, with the reason the body may give (up to 500 characters), and the history stays. The control counts as failed again where its check fails. version as for the PUT. No body is a withdrawal without version check and reason; a body that is not a JSON object is a 400. 404 when no mark holds. Audited without the reason; takes what the PUT takes.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "control_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.maintenance",
+          "admin.settings"
         ]
       }
     },
@@ -37596,7 +39171,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Get audit log entries for a specific cluster, optionally filtered by vmid",
+        "summary": "Get audit log entries for a specific cluster, optionally filtered by vmid. A caller confined to some guests of the cluster (by VM rows, their groups' rows or pool grants) gets the entries of the guests they may view.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -38322,10 +39897,13 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "With accept_ocfs2_risk: the run is held for another node or code than hold names (code OCFS2_HOLD_CHANGED, with the hold of now); or it is being continued or cancelled right now"
           }
         },
         "summary": "Continue a paused rolling update",
-        "description": "MK Oct 2026 - one that no worker waits for here (interrupted by a restart or a switch to\nanother instance, or paused before one) gets a worker that looks at its node again and\ngoes on from the phase it was in. A run paused for its quorum looks at it again on a\nContinue; {\"accept_quorum_risk\": true} takes that one node down all the same. One paused\nby its OCFS2 domain goes on past a busy mount with {\"accept_ocfs2_risk\": true}, past a domain\nbelow three nodes only with the node name in \"typed\"; nothing else of the domain is\naccepted.",
+        "description": "MK Oct 2026 - one that no worker waits for here (interrupted by a restart or a switch to\nanother instance, or paused before one) gets a worker that looks at its node again and\ngoes on from the phase it was in. A run paused for its quorum looks at it again on a\nContinue; {\"accept_quorum_risk\": true} takes that one node down all the same. One paused\nby its OCFS2 domain goes on past a busy mount with {\"accept_ocfs2_risk\": true}, past a domain\nbelow three nodes only with the node name in \"typed\"; nothing else of the domain is\naccepted. With accept_ocfs2_risk, \"hold\" ({node, code}) names the hold the admin was shown:\none that differs from the pause of the moment is refused (409 OCFS2_HOLD_CHANGED, with the\nhold of now), so a yes given for one node never lets the run past another.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -38350,6 +39928,18 @@
                   "accept_ocfs2_risk": {
                     "type": "boolean",
                     "description": "a run its OCFS2 domain paused goes on past ocfs2_busy or ocfs2_domain_small"
+                  },
+                  "hold": {
+                    "type": "object",
+                    "description": "with accept_ocfs2_risk: the hold that was accepted, as paused_details shows it",
+                    "properties": {
+                      "node": {
+                        "type": "string"
+                      },
+                      "code": {
+                        "type": "string"
+                      }
+                    }
                   },
                   "typed": {
                     "oneOf": [
@@ -40722,7 +42312,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Get all VMs a user has explicit access to",
+        "summary": "Get all VMs a user has explicit access to: the VM ACL rows that name the account, a group of it (as its last sign-in stored them) or '*'. Each entry says which by `via`: 'user', 'group' (with the row's `groups` that matched) or 'wildcard'. A caller who is no global admin gets the rows of the guests they may look up themselves.",
         "parameters": [
           {
             "name": "username",
@@ -45695,7 +47285,7 @@
           }
         },
         "summary": "Reverse direction - migrate VMs back to original source",
-        "description": "Only guests that are failed over go back: all of them, or the ones a body\n{\"vmids\": [...]} names.",
+        "description": "Only guests that are failed over go back: all of them, or the ones a body\n{\"vmids\": [...]} names. A guest whose two copies both took writes goes only when\naccept_diverged_vmids names it (400 SR_DIVERGED with the vmids that lack it).",
         "parameters": [
           {
             "name": "plan_id",
@@ -45804,7 +47394,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "The guests stay on the target for good. Body {vmids, mode: delete|keep, confirm: <plan name>, accept_diverged?}: the copy at the source is deleted, or kept stopped and detached (tag pegaprox-sr-detached, out of PVE HA, onboot 0, NICs down); the guest leaves the plan and its replication job is switched off.",
+        "summary": "The guests stay on the target for good. Body {vmids, mode: delete|keep, confirm: <plan name>, accept_diverged_vmids?: each guest whose copies both took writes, else 400 SR_DIVERGED}: the copy at the source is deleted, or kept stopped and detached (tag pegaprox-sr-detached, out of PVE HA, onboot 0, NICs down); the guest leaves the plan and its replication job is switched off.",
         "parameters": [
           {
             "name": "plan_id",
@@ -47384,7 +48974,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Persist a user-defined cloud-init template. Body shape mirrors the built-in catalog entries: name, image_url required; the rest gets sane defaults if omitted.",
+        "summary": "Persist a user-defined cloud-init template. Body shape mirrors the built-in catalog entries: name, image_url required; the rest gets sane defaults if omitted. sha256: the checksum a download is held against.",
         "requestBody": {
           "required": false,
           "content": {
@@ -47410,6 +49000,60 @@
       }
     },
     "/api/templates/custom/{tpl_id}": {
+      "put": {
+        "operationId": "templates_lib.update_custom_template_put",
+        "tags": [
+          "templates_lib"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Change a custom image: the whole object, as POST takes it (name, image_url, sha256, description, distro, version, default_user, cores, memory, disk_gb, tags). MK Dec 2026 (#1220)",
+        "description": "The id stays, so the blueprints that name the image keep it. A template a cluster built\nfrom it stays what it is: blueprint deploys there go on cloning it until it is deleted,\nthe next build takes the new URL. An image_url sent back as the catalog shows it now (a\nlogin in it as ****) keeps the stored one; any other URL with the **** login is a 400\ncode IMAGE_URL_MASKED, the login is not the stars. Only its creator or an admin changes\nit, and a new image_url or sha256 of an image that blueprints of other accounts name only\nan admin (403 code IMAGE_IN_USE with blueprints, the number of them the caller sees); the\naudit entry names those blueprints. A URL or checksum changed by someone else since this\nrequest read the image is not written over (409 code IMAGE_CHANGED), nor, with was:\n{image_url, sha256} as the catalog showed them to the editor, one changed since the\neditor read them. Answers {template, url_changed, in_use: {blueprints, templates,\ntemplates_unread}}: templates counts those built from the image that the caller may see\nand the last guest list of their cluster still has, templates_unread those on clusters\nnot read yet.",
+        "parameters": [
+          {
+            "name": "tpl_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.create"
+        ]
+      },
       "delete": {
         "operationId": "templates_lib.delete_custom_template_delete",
         "tags": [
@@ -47700,7 +49344,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Save a blueprint: source_kind (library, or template: an existing PVE template picked per cluster at the deploy), os (linux/windows; a library image is linux), template_id (a library image, '' for a template source), cores, memory (MB), disk_gb (0 keeps the image's size), cpu, nics [{bridge, vlan, model, firewall}] (1 to 4; for a template source 0 to 4, none keeps the template's own), ciuser, sshkeys, ip_mode (dhcp/static/none), nameserver, searchdomain, ciupgrade, tags, start. Windows keeps no ciuser, sshkeys or searchdomain, and ciupgrade stays on.",
+        "summary": "Save a blueprint: source_kind (library, or template: an existing PVE template picked per cluster at the deploy), os (linux/windows; a library image is linux), template_id (a library image, '' for a template source), cores, memory (MB), disk_gb (0 keeps the image's size), cpu, nics [{bridge, vlan, model, firewall}] (1 to 4; for a template source 0 to 4, none keeps the template's own), ciuser, sshkeys, ip_mode (dhcp/static/none), nameserver, searchdomain, ciupgrade, tags, start, ha_enabled, ha_max_restart and ha_max_relocate (0 to 10, 1 each by default), ha_group ('' or the name of an HA group), locked (what a deploy may not change: any of cores, memory, cpu, disk_gb, nics, ciuser, sshkeys, ip_mode, nameserver, searchdomain, ciupgrade, tags, ha). Windows keeps no ciuser, sshkeys or searchdomain, and ciupgrade stays on.",
         "requestBody": {
           "required": false,
           "content": {
@@ -47896,7 +49540,8 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "One VM from a blueprint. Body: {cluster_id, node, storage, name, vmid?, ipconfig0? (only and required with ip_mode static), cipassword? (required for Windows), start?, template_vmid? (a template blueprint: required until one is remembered for the cluster)}. A library blueprint clones the library's template of the image on that node or shared storage, or builds one on the node first; a template blueprint clones the PVE template, remembered for the cluster when the caller may edit the blueprint. A clone from another node goes into shared storage only, as PVE has it. The NIC bridges have to be on the node or SDN VNets, a Windows deploy needs qemu-server 8.2.4 on it. 202 with the deployment to poll and warnings: [str] (also in its log).",
+        "summary": "One VM from a blueprint. Body: {cluster_id, node, storage, name, vmid?, ipconfig0? (only and required with ip_mode static), cipassword? (required for Windows), start?, template_vmid? (a template blueprint: required until one is remembered for the cluster)}. A library blueprint clones the library's template of the image on that node or shared storage, or builds one on the node first; a template blueprint clones the PVE template, remembered for the cluster when the caller may edit the blueprint. A clone from another node goes into shared storage only, as PVE has it. The NIC bridges have to be on the node or SDN VNets, a Windows deploy needs qemu-server 8.2.4 on it.",
+        "description": "For this one VM the body may change what the blueprint gives, in the keys a blueprint\nhas: cores, memory, cpu, disk_gb, nics, ciuser, sshkeys, ip_mode, nameserver,\nsearchdomain, ciupgrade, tags, ha_enabled, ha_max_restart, ha_max_relocate, ha_group. A\nkey left out keeps the blueprint's value; one the blueprint locks is a 400 when it\ndiffers; one the deploy empties is removed from the VM, not left as the template has it.\npool? puts the VM into that resource pool (pool.assign), access? {users, permissions,\ninherit_role} writes its VM ACL row (admin.users, and never more than the caller may\ngrant; an account that is not there and one of another tenant are the same 400). Both\nonce the VM is configured, and the job weighs the grant and the pool again right before\nit writes them. start true needs vm.start and HA ha.config, as for a create (403 code\nMISSING_PERMISSION with required); start left out takes the blueprint's, and an account\nwithout vm.start gets the VM stopped with a warning. A blueprint that locks HA on is a 403\nnaming ha.config to an account without it.\n202 with the deployment to poll, warnings: [str] (also in its log), changed: [keys],\nstart, ha, access (booleans) and pool.",
         "parameters": [
           {
             "name": "bp_id",
@@ -50963,6 +52608,244 @@
         ]
       }
     },
+    "/api/multi-sdn/underlay-checks": {
+      "post": {
+        "operationId": "multi_sdn_checks.check_underlay_post",
+        "tags": [
+          "multi_sdn_checks"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Underlay checks of a planned cross-cluster EVPN span, node to node (#1154).",
+        "description": "Body, a JSON object: cluster_ids (1 to 50), peers (the EVPN peer addresses, a list or\nthe form's comma-separated string, no loopback, multicast, link-local or scoped address;\nempty: the addresses PegaProx reaches the online nodes on, the first 256), vnet_mtu (a\nwhole number from 1280 to 9216, default 1500).\n\nEvery online node of every cluster probes every peer except its own addresses, over one\nread-only SSH command: a ping, TCP 179 (open, refused or no answer), one UDP datagram to\n4789 (a port unreachable back, or silence) and a don't-fragment ping at the size a vNet\nframe of vnet_mtu has with VXLAN around it (50 bytes more over IPv4, 70 over IPv6). The\nhost firewall of each node is read over the API beside it: whether its rules and input\npolicy let TCP 179 and UDP 4789 in. Above 64 targets the pairs of nodes are shared: of\ntwo nodes whose addresses are targets one probes the other, each pair once.\n\nNodes of a cluster go side by side, 8 and up to 40 for a big cluster (about five rounds),\n8 clusters at once, 90 s for all; a node late in the queue gets a shorter script limit,\nand one with too little time left is not started. A node or peer that could not be\nprobed is unknown or a warning, never passed. With the peers empty, an online node\nwithout an address, or with one past the first 256, gets the warning item `address` and\nevery other node a warning that it was not probed (and, where it ran its probes, the\ncount `left_out`). The answer per node has the items reach, bgp_port, vxlan_port, mtu\nand firewall, each with a fix hint, `planned` and `probed` counts, and in `problems`\nthe rows of the peers something was wrong with;\n`coverage` sums up {shared, planned, probed, not_probed, no_address, over_limit}. The\nresult is kept per cluster for the runbook, readable by who reaches every cluster of\nthe check. Audited. Needs sdn.manage and admin.settings, and every cluster unconfined,\nas the prerequisite check.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage",
+          "admin.settings"
+        ]
+      }
+    },
+    "/api/multi-sdn/vnets/{vid}/verify": {
+      "post": {
+        "operationId": "multi_sdn_checks.verify_multi_vnet_post",
+        "tags": [
+          "multi_sdn_checks"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Check after the apply of a cross-cluster EVPN vNet (#1154).",
+        "description": "Reads on every online node of every member, over one read-only SSH command (vtysh):\nthe sessions of `show bgp l2vpn evpn summary` and the VNI of the span from\n`show evpn vni <vni>` with its remote VTEPs. Per node the item bgp (every peer of the span\nestablished, the EVPN routes received) and the item vni (the VNI present, and the VTEP\nevery other node of the span has for it learned, at least one from each other member).\nA node that could not be read is unknown. The result is kept and the span is watched\nfrom then on: every 15 minutes the active instance reads it again and raises the alert\n'Cross-cluster EVPN peer down' for a session that was established and is not any more.\nA Verify of a span that is watched compares the same way and raises that alert itself,\nso a session that dropped since the last read is never passed over by moving the\nbaseline on. Of two reads that end out of order the later one stands, and so does a\nStop or a later Verify that came while this one read: it switches nothing then.\n\nBody, a JSON object or none: {\"watch\": false} checks without watching (and ends a\nwatch). 503 where the watch could not be read (before any node is), the result could\nnot be saved, or this instance lost the active role while it read (HA_NO_LEASE); 409\nwhere the members of the span changed while it read. Nothing is kept, switched or\nalerted then. 409 as well where they changed after the result was kept: the alerts\nare not switched then. Needs sdn.manage and admin.settings and every member\nunconfined; the check and switching the watch are audited.",
+        "parameters": [
+          {
+            "name": "vid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage",
+          "admin.settings"
+        ]
+      },
+      "get": {
+        "operationId": "multi_sdn_checks.get_multi_vnet_verify_get",
+        "tags": [
+          "multi_sdn_checks"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The last check after the apply kept for a cross-cluster EVPN vNet, with checked_at, checked_by and the watch ({by, at} or null). status 'not_checked' where none is kept, or where the one kept was read with other members than the span has now or with one the caller does not reach unconfined. A forwarding standby reads it on the active, where the checks and the watch run, and answers 503 HA_ACTIVE_UNREACHABLE when that does not answer. 404 for a span the caller cannot see on every member unconfined.",
+        "parameters": [
+          {
+            "name": "vid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage",
+          "admin.settings"
+        ]
+      },
+      "delete": {
+        "operationId": "multi_sdn_checks.stop_multi_vnet_watch_delete",
+        "tags": [
+          "multi_sdn_checks"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Stops watching a cross-cluster EVPN vNet for BGP peers that go down; a read of the watch still under way raises nothing after it, and neither does a Verify that began before it. The last check stays. Audited. 503 where the watch could not be read or written, 409 where the members of the span changed meanwhile. Same rights as the check.",
+        "parameters": [
+          {
+            "name": "vid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage",
+          "admin.settings"
+        ]
+      }
+    },
+    "/api/multi-sdn/vnets/{vid}/runbook": {
+      "get": {
+        "operationId": "multi_sdn_checks.runbook_multi_vnet_get",
+        "tags": [
+          "multi_sdn_checks"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The runbook of a cross-cluster EVPN vNet as a Markdown download (#1154): the values chosen, the objects on each member with the pvesh lines that make them (every value a shell-quoted word), the last prerequisite and underlay checks this instance stored for each member, the check after the apply and whether the span is watched. A kept check is in it only where the caller reaches every cluster it was read from, unconfined. A forwarding standby reads it on the active, which keeps the checks, and answers 503 HA_ACTIVE_UNREACHABLE when that does not answer. 404 for a span the caller cannot see on every member unconfined. Needs sdn.manage and admin.settings.",
+        "parameters": [
+          {
+            "name": "vid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage",
+          "admin.settings"
+        ]
+      }
+    },
     "/api/auto-install/profiles": {
       "get": {
         "operationId": "auto_install.list_profiles_get",
@@ -52576,7 +54459,7 @@
           }
         },
         "summary": "The virtual IP of the group, on the leader: one address for users and API clients that moves with the lead (docs/ha-virtual-ip.md). Wants user_password, except for a dry run.",
-        "description": "enabled (true/false; false keeps the addresses for later), v4 and v6 (an address, ''\nclears that family; both empty removes the virtual IP), hostname (the DNS name that\npoints at it, for the certificate check), announce_s (10 to 600, how often the holder\nannounces it again), interfaces ({instance id: name, '' for the one in a subnet with\nthe address}), accept (the codes of the warnings to go ahead with), dry_run (every\ncheck, the live probe of this instance included, and nothing saved), seen ({config,\ninterfaces} of the status a form was opened on: 409 HA_VIP_CHANGED when a save came in\nsince). Every key is optional; one left out keeps what the group holds.\n\n200 {success, changed, vip (the status block), findings}; 400 for a malformed value\n(VIP_BAD_REQUEST, VIP_BAD_ADDRESS, VIP_BAD_IFACE, VIP_BAD_INTERVAL, VIP_BAD_HOSTNAME),\n404 for an instance that is not a member (VIP_UNKNOWN_MEMBER); 409 HA_STANDBY on a\nmember, 409 HA_AUTO_MODE while a switch to automatic failover is pending, 503\nHA_NO_LEASE on a leader without its lease; 409 HA_VIP_REFUSED with findings when one\nblocks (VIP_IS_MEMBER, VIP_IN_USE, VIP_NOWHERE), 409 HA_VIP_CONFIRM when a warning is\nnot in accept (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER,\nVIP_ARP_FLUX, VIP_NOT_PROBED, VIP_GATEWAYS_UNKNOWN); 409 HA_VIP_CHANGED when another save came in while\nthis one was checked, or since the status in seen (nothing changed, check again); 500 when the state could not\nbe written (nothing changed).",
+        "description": "enabled (true/false; false keeps the addresses for later), v4 and v6 (an address, ''\nclears that family; both empty removes the virtual IP), hostname (the DNS name that\npoints at it, for the certificate check), announce_s (10 to 600, how often the holder\nannounces it again), interfaces ({instance id: name, '' for the one in a subnet with\nthe address}), accept_warnings (the warnings to go ahead with, each as [{code, member}]\nwith the member it is about, '' for none: the same code about another member is a\nwarning nobody has read), dry_run (every\ncheck, the live probe of this instance included, and nothing saved), seen ({config,\ninterfaces} of the status a form was opened on: 409 HA_VIP_CHANGED when a save came in\nsince). Every key is optional; one left out keeps what the group holds.\n\n200 {success, changed, vip (the status block), findings}; 400 for a malformed value\n(VIP_BAD_REQUEST, VIP_BAD_ADDRESS, VIP_BAD_IFACE, VIP_BAD_INTERVAL, VIP_BAD_HOSTNAME),\n404 for an instance that is not a member (VIP_UNKNOWN_MEMBER); 409 HA_STANDBY on a\nmember, 409 HA_AUTO_MODE while a switch to automatic failover is pending, 503\nHA_NO_LEASE on a leader without its lease; 409 HA_VIP_REFUSED with findings when one\nblocks (VIP_IS_MEMBER, VIP_IN_USE, VIP_NOWHERE), 409 HA_VIP_CONFIRM when a warning is\nnot in accept_warnings (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER,\nVIP_ARP_FLUX, VIP_NOT_PROBED, VIP_GATEWAYS_UNKNOWN); 409 HA_VIP_CHANGED when another save came in while\nthis one was checked, or since the status in seen (nothing changed, check again); 500 when the state could not\nbe written (nothing changed).",
         "requestBody": {
           "required": false,
           "content": {
@@ -58225,7 +60108,7 @@
                 "volume-chain"
               ]
             },
-            "description": "datastore-create, datastore-import: default internal"
+            "description": "domain-create, datastore-create, datastore-import: default internal"
           },
           {
             "name": "preallocation",
@@ -58266,7 +60149,7 @@
                 "1"
               ]
             },
-            "description": "datastore-create, datastore-import: 1 puts discard=on on the disks PegaProx makes there (default 0)"
+            "description": "domain-create, datastore-create, datastore-import: 1 puts discard=on on the disks PegaProx makes there (default 0)"
           },
           {
             "name": "space_reclaim",
@@ -58279,7 +60162,7 @@
                 "off"
               ]
             },
-            "description": "datastore-create, datastore-import: the daily trim (default daily)"
+            "description": "domain-create, datastore-create, datastore-import: the daily trim (default daily)"
           },
           {
             "name": "release",
@@ -59528,7 +61411,7 @@
             "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
           },
           "404": {
-            "description": "Cluster not found, or PegaProx manages no OCFS2 domain in this cluster"
+            "description": "Cluster not found, or PegaProx manages no OCFS2 domain in this cluster, or the domain was gone when the change was to be kept (nothing changed; a job started before it is named)"
           },
           "409": {
             "description": "A job holds the claim of the domain (claim_held), a node or region change is not finished (domain_change_pending), the database holds more than one OCFS2 domain for this cluster, or the domain left the database meanwhile"
@@ -59609,7 +61492,7 @@
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off, or vm.config is missing on one of the VMs the fix would change (those it takes from the status as well)"
           },
           "404": {
             "description": "Cluster not found, or PegaProx manages no OCFS2 datastore in this cluster"
@@ -61223,7 +63106,7 @@
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off, or vm.config is missing on one of the VMs the fix would change (those it takes from the status as well)"
           },
           "404": {
             "description": "Cluster not found, or PegaProx manages no OCFS2 datastore in this cluster"
@@ -61418,7 +63301,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing. A VM it would guard on which the caller lacks vm.config is such a reason: the job ends failed and names it"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -61427,7 +63310,7 @@
             "description": "Not authenticated, or the password does not confirm it"
           },
           "403": {
-            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off; the job ends failed where vm.config is missing on one of the VMs"
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
           },
           "404": {
             "description": "Cluster not found"
@@ -62400,7 +64283,7 @@
             "description": "The caller has not the Admin role or does not reach the whole cluster"
           },
           "404": {
-            "description": "Cluster not found, or PegaProx manages no OCFS2 domain in it"
+            "description": "Cluster not found, or PegaProx manages no OCFS2 domain in it, or the domain was gone when the switch was to be kept"
           },
           "409": {
             "description": "The cluster has more than one OCFS2 domain in the database"
@@ -62550,7 +64433,7 @@
         ],
         "responses": {
           "200": {
-            "description": "{domain, recommended_s, done [vmid], failed [{vmid, code, reason}], restart_needed [vmid], unchanged [vmid]}: Linux gets the udev rule /etc/udev/rules.d/60-pegaprox-disk-timeout.rules and its disks the timeout now; Windows gets TimeOutValue, which it reads when it starts next. A guest that waits at least as long already is done and unchanged, and a longer timeout is never lowered; only a value that reads back counts as done. failed codes are those of GET plus write_failed, not_taken and unconfirmed (the change was sent and did not report back as set: no answer before the call ended, or an agent error or an answer that cannot be read once Proxmox VE took it; no guest gets a change after the answer)"
+            "description": "{domain, recommended_s, done [vmid], failed [{vmid, code, reason}], restart_needed [vmid], unchanged [vmid]}: Linux gets the udev rule /etc/udev/rules.d/60-pegaprox-disk-timeout.rules and its disks the timeout now; Windows gets TimeOutValue, which it reads when it starts next. A guest that waits at least as long already is done and unchanged, and a longer timeout is never lowered; only a value that reads back counts as done. failed codes are those of GET plus write_failed, not_taken and unconfirmed (the change was sent and did not report back as set: no answer before the call ended, or an agent error or an answer that cannot be read once Proxmox VE took it). No new command goes to a guest after the answer, but one the guest agent took already can still finish there: an unconfirmed guest may change after the answer, so read it again before you set it once more"
           },
           "400": {
             "description": "Bad request: domain or guests is not one"

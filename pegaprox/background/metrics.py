@@ -526,14 +526,19 @@ def save_metrics_snapshot(snapshot):
 
     MK Oct 2026 - the snapshot goes into its per-cluster parts (metrics_store.save), the
     row and its parts and the prune in one transaction, still off the hub.
+
+    MK Dec 2026 - True once it is stored, False when not: a snapshot that is not in the
+    history does not count as the one a cluster came back in (metrics_gaps).
     """
     try:
         from datetime import timedelta
         timestamp = snapshot.get('timestamp', datetime.now().isoformat())
         cutoff = (datetime.now() - timedelta(days=_retention_days())).isoformat()
         metrics_store.save(snapshot, timestamp, cutoff)
+        return True
     except Exception as e:
         logging.error(f"Error saving metrics snapshot: {e}")
+        return False
 
 
 def collect_metrics_snapshot():
@@ -777,10 +782,13 @@ def metrics_collector_loop():
             snapshot = collect_metrics_snapshot()
             
             # Save directly to SQLite
-            save_metrics_snapshot(snapshot)
+            saved = save_metrics_snapshot(snapshot)
             # MK Dec 2026 - a cluster or node back after PegaProx could not poll it: what it
-            # missed of the last 35 minutes comes from the RRD of Proxmox VE, in the background
-            metrics_gaps.after_snapshot(snapshot)
+            # missed of the last 35 minutes comes from the RRD of Proxmox VE, in the background.
+            # Only from a snapshot that was stored: one that was not leaves the clusters as
+            # missing as they were, and the next stored one finds them back
+            if saved:
+                metrics_gaps.after_snapshot(snapshot)
             
         except Exception as e:
             logging.error(f"Metrics collector error: {e}")

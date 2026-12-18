@@ -176,8 +176,10 @@ def devices(sections):
             odd += 1
             continue
         name, wwid, dm_dev, nr = parts
-        nr_active = int(nr)
         mine = by_map.get(name, [])
+        # MK Dec 2026 - maps and paths are two reads: a path that went in between leaves the
+        # map counting more active paths than the path list shows. The smaller count holds
+        nr_active = min(int(nr), sum(1 for p in mine if p['dm_state'] == 'active'))
         for p in mine:
             if p['dm_state'] == 'active':
                 totals['paths_active'] += 1

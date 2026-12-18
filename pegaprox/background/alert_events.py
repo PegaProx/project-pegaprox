@@ -181,6 +181,7 @@ _starts = {}      # cid -> {vmid: [epoch of each start or reboot task]}
 _osd = {}         # cid -> {'at': last try, 'node', 'seen', 'absent_until', 'last': the last read (ceph_osds)}
 _osd_locks = {}
 _own_repl = {}    # job id -> (paused at the last look, epoch it was last resumed or 0)
+_sr_answering = {}  # cid -> {object: epoch since the copy is owed while its cluster answers}
 _wall = time.time  # our clock against the nodes'; the tests set it
 
 
@@ -1849,17 +1850,29 @@ def _eval_ocfs2(rule, seen):
     return p
 
 
-def _eval_site_recovery(rule, seen, now):
+def _eval_site_recovery(rule, seen, now, cid=''):
     """MK Dec 2026 (#806) - one incident per guest whose copy on this cluster a failover left
     behind and PegaProx has not fenced: the fence failed, it is owed longer than the
     threshold while the cluster answers, both copies took writes, or an earlier version's
-    mark waits for an admin to say which copy counts. A copy seen fenced or gone closes it."""
+    mark waits for an admin to say which copy counts. A copy seen fenced or gone closes it.
+
+    MK Dec 2026 - the threshold counts from when the cluster answers again, not from the
+    failover: the failover is mostly because it did not, and after an hour away its copy was
+    reported on the first tick back, before the fence had its turn. Kept per process
+    (_sr_answering): after a restart the time starts over, an open incident stays open."""
     rows = seen.get('sr')
     if rows is None:
         return None
     wait = (_int_in(rule.get('threshold'), 0, 60) or 0) * 60
     p = _Pass()
     p.known = {f"sr:{r['plan_id']}:{r['vmid']}" for r in rows}
+    before, answering = _sr_answering.get(cid) or {}, {}
+    for r in rows:
+        obj = f"sr:{r['plan_id']}:{r['vmid']}"
+        state = r['fence_state'] or 'owed'
+        if state == 'owed' and r['reachable']:
+            answering[obj] = max(before.get(obj, now), r['owed_since'] or now)
+    _sr_answering[cid] = answering
     for r in rows:
         obj = f"sr:{r['plan_id']}:{r['vmid']}"
         state = r['fence_state'] or 'owed'
@@ -1870,7 +1883,7 @@ def _eval_site_recovery(rule, seen, now):
                                'the copy here; fail back or discard decides which data is kept')
         elif state == 'failed':
             why = ('critical', f"could not be fenced: {r['fence_note'] or 'see Site Recovery'}")
-        elif state == 'owed' and r['reachable'] and now - (r['owed_since'] or now) >= wait:
+        elif obj in answering and now - answering[obj] >= wait:
             why = ('critical', 'is not fenced yet although this cluster answers')
         elif state == 'review':
             why = ('warning', 'was failed over by an earlier version: say in Site Recovery which copy counts')
@@ -2340,7 +2353,7 @@ def _evaluate(A, rule, cid, seen, mutes, settings, now):
         elif metric == 'ocfs2_health':
             p = _eval_ocfs2(rule, seen)
         elif metric == 'site_recovery':
-            p = _eval_site_recovery(rule, seen, now)
+            p = _eval_site_recovery(rule, seen, now, cid)
         elif metric == 'ceph_osd_latency':
             p = _eval_osds(rule, seen)
         elif metric == 'replication_rpo':
@@ -2485,7 +2498,9 @@ def check_event_alerts(now=None):
             if seen['sr'] is None:
                 _note(cid, 'site_recovery', False, 'recovery plans unreadable')
             else:
-                _note(cid, 'site_recovery', True, f"{len(seen['sr'])} copy(ies) a failover left here")
+                _note(cid, 'site_recovery', True,
+                      f"{sum(1 for r in seen['sr'] if r.get('fence_state') != 'gone')} copy(ies) a failover "
+                      f"left here")
         if any(r.get('metric') == 'ocfs2_health' for r in crules):
             from pegaprox.background import ocfs2_health
             seen['ocfs2'] = ocfs2_health.alert_view(cid, now=now)

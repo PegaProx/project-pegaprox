@@ -1104,6 +1104,9 @@ class Node:
             if not handed:
                 if pre or T <= led:
                     return self._no('LEADER')
+                refused = self._no_term_for(frm, why, body)
+                if refused is not None:
+                    return refused
                 if self._booting is None:
                     self._step_down(now, f'vote request at epoch {T}')
                     return self._no('LEADER')
@@ -1154,6 +1157,34 @@ class Node:
         if leaves:
             self._left_by_hand(frm)
         return ans
+
+    # MK Dec 2026 - a leader ended its term on any vote request above it, before the rules
+    # looked at the sender: a quarantined voter, a member without a vote or the witness
+    # that skipped its pre-vote took the lead away from a leader that holds a majority.
+
+    def _no_term_for(self, frm, why, body):
+        """The answer of a leader to the vote request `body` of `frm` above its term, when
+        `frm` could not win it: refused as _vote_rules refuses its pre-vote (NOT_CANDIDATE),
+        and the term goes on. None when it could, and the term ends. A vote on the timer
+        needs may_lead, as the pre-vote it follows did: a member that may not lead on its
+        own never sends one.
+
+        Its candidacy goes by the config held here. While a majority backs the lease of
+        this leader no later term can have made a newer one, so a newer chain in the
+        request comes from no leader (any data voter signs a link that holds, a
+        quarantined one included) and counts for nothing. At the start, before the lease
+        is back, the group may have moved on: there it counts once it holds (newer_chain)."""
+        chain = None
+        if self._booting is not None:
+            try:
+                chain = newer_chain(self._chain, body.get('chain'), self.verify)
+            except CfgRefused:
+                chain = None
+        view = CfgView(chain[-1]) if chain else self.view
+        if view.candidate(frm, timer=why == 'timer'):
+            return None
+        self._event('vote_refused', candidate=frm, epoch=body.get('epoch'), why='not a candidate')
+        return self._vote_no('NOT_CANDIDATE', body)
 
     def _left_by_hand(self, frm):
         # what this process started as an active must not outlive the role

@@ -448,3 +448,34 @@ def test_a_held_exit_whose_rejoin_failed_goes_when_pve_ends_the_maintenance(held
     # and the exit an admin tries finds no maintenance and takes the entry along
     assert PegaProxManager.exit_maintenance_mode(held_env.mgr, 'node2') is False
     assert 'node2' not in held_env.mgr._maint_exit_held
+
+
+def test_a_rejoin_job_ends_only_the_maintenance_whose_exit_started_it(held_env, monkeypatch):
+    """MK Dec 2026 - an async exit started the rejoin job for one maintenance. That one ended
+    and a new maintenance of the node began while the job ran: its exit at the end took the
+    new one out, native HA maintenance and record with it. It is left now, and the job says
+    the node is still in maintenance."""
+    real = M.rejoin_steps
+    later = MaintenanceTask('node2')
+    later.status = 'completed'
+
+    def steps(*a, **kw):
+        real(*a, **kw)
+        with held_env.mgr.maintenance_lock:
+            held_env.mgr.nodes_in_maintenance['node2'] = later
+    monkeypatch.setattr(M, 'rejoin_steps', steps)
+    assert PegaProxManager.exit_maintenance_mode(held_env.mgr, 'node2') is False
+    job = M.rejoin_job_of(held_env.mgr, 'node2')
+    assert job
+    _settle()
+    assert held_env.mgr.nodes_in_maintenance.get('node2') is later, 'the new maintenance was ended'
+    row = ocfs2_state.get_job(job, CID)
+    assert row['state'] == 'partial' and 'still in maintenance' in row['error']
+
+
+def test_a_rejoin_job_with_its_exit_ends_the_maintenance_it_started_in(held_env, monkeypatch):
+    first = held_env.mgr.nodes_in_maintenance['node2']
+    assert PegaProxManager.exit_maintenance_mode(held_env.mgr, 'node2') is False
+    _settle()
+    assert 'node2' not in held_env.mgr.nodes_in_maintenance
+    assert held_env.mgr.exit_maintenance_mode.call_args.kwargs.get('task') is first

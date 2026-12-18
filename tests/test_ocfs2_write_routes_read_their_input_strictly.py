@@ -70,7 +70,7 @@ def test_a_guest_list_of_the_wrong_kind_is_400_and_starts_no_fix(world, monkeypa
 def test_an_empty_or_missing_guest_list_is_every_guest_the_status_lists(world, monkeypatch, body):
     picked = []
 
-    def start_fix(cid, guests=None, user='', ip=None):
+    def start_fix(cid, guests=None, user='', ip=None, vet=None):
         picked.append(A._parse_guests(guests))
         raise A.FixRefused('No VM is listed with a drive on io_uring', 409)
     monkeypatch.setattr(A, 'start_fix', start_fix)

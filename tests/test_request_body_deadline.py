@@ -275,11 +275,19 @@ def test_bodies_and_websockets_share_the_account_cap(monkeypatch):
     assert rtu.hold_body('vic') is None, 'a third body came off its clock past the cap'
     assert rtu.hold_body('bob') is not None, 'the cap of one account held up another'
 
+    # a socket the hang-up reaches (MK Dec 2026 - one it cannot reach stays counted)
     class _Ws:
-        sock = None
-    with app_mod.Flask(__name__).test_request_context('/'):
-        rtu.hold_websocket('vic', _Ws())
-        rtu.hold_websocket('vic', _Ws())
+        def __init__(self):
+            self.sock, self.peer = socket.socketpair()
+    socks = [_Ws(), _Ws()]
+    try:
+        with app_mod.Flask(__name__).test_request_context('/'):
+            rtu.hold_websocket('vic', socks[0])
+            rtu.hold_websocket('vic', socks[1])
+    finally:
+        for w in socks:
+            w.sock.close()
+            w.peer.close()
     assert sum(1 for u, _ in rtu._held_ws.values() if u == 'vic') == 1
     assert len([u for u in rtu._held_bodies.values() if u == 'vic']) == 2
 

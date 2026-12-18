@@ -359,15 +359,12 @@ def end_session_channels(username: str, sids=None, keep: str = None) -> int:
                     store.pop(k, None)
         n += len(gone)
     with _held_ws_lock:
-        gone = [k for k, (user, _ws) in _held_ws.items()
-                if _ends({'user': user, 'sid': _held_ws_sid.get(k)})]
-        socks = [_held_ws.pop(k)[1] for k in gone]
-        for k in gone:
-            _held_ws_sid.pop(k, None)
-            _held_consoles.discard(k)
-    for ws in socks:
+        socks = _hang_up_held([k for k, (user, _ws) in _held_ws.items()
+                               if _ends({'user': user, 'sid': _held_ws_sid.get(k)})])
+    # _hang_up_held hung them up already, with the lock held: a second shutdown found the
+    # socket closed and a second end() of a polling console ended it twice (MK Dec 2026)
+    for _ws in socks:
         logging.info(f"[WS] hung up a WebSocket of '{_sl(username)}' - its session ended")
-        _hang_up(ws)
     return n + len(socks)
 
 
@@ -549,6 +546,63 @@ def consoles_open():
         return len(_held_consoles)
 
 
+def _console_room(username, sid):
+    """(room, the session's consoles, how many of them go) for one more console of `username`
+    under `sid`, with _held_ws_lock held. room as hold_websocket answers it."""
+    account = [k for k, (user, _) in _held_ws.items()
+               if user == username and k in _held_consoles]
+    mine = sorted(k for k in account if _held_ws_sid.get(k) == (sid or None))
+    over = len(mine) - MAX_CONSOLES_PER_SESSION + 1
+    if len(account) - max(0, over) >= MAX_CONSOLES_PER_USER:
+        room = None
+    elif len(_held_consoles) - max(0, over) >= MAX_CONSOLES:
+        room = False
+    else:
+        room = True
+    # a full account or instance still lets a session replace its own oldest
+    # console, so a reconnect is never refused because of the dead socket it left
+    # behind
+    if not room and mine:
+        room, over = True, max(over, 1)
+    return room, mine, over
+
+
+class HeldConsole:
+    """A console that is no socket of this process: the HTTP polling one (utils/vnc_polling.py),
+    which lives across many requests. end() ends it from outside, as _hang_up does a socket;
+    it must not block, it runs with _held_ws_lock held."""
+    __slots__ = ('end',)
+
+    def __init__(self, end):
+        self.end = end
+
+
+def hold_console(username, end, sid=None):
+    """MK Dec 2026 - a polling console on the budgets of the console sockets: it opened
+    another PVE console with none of them counted, so an account at its limit, or an instance
+    at MAX_CONSOLES, opened as many as it liked this way. Past MAX_CONSOLES_PER_SESSION the
+    session's oldest console is ended, socket or not. `end` ends this one when that falls to
+    it. (key, True), to let go with release_websocket(key) once it ends; (None, room) when
+    refused, room as hold_websocket answers it. Bound to no request."""
+    key = next(_held_ws_seq)
+    with _held_ws_lock:
+        room, mine, over = _console_room(username, sid)
+        if room:
+            _held_consoles.add(key)
+            gone = _hang_up_held(mine[:max(0, over)])
+            _held_ws[key] = (username, HeldConsole(end))
+            if sid:
+                _held_ws_sid[key] = sid
+    if not room:
+        logging.warning(f"[WS] refused a polling console of '{_sl(username)}' - "
+                        + (f"the account holds {MAX_CONSOLES_PER_USER} consoles" if room is None
+                           else f"{MAX_CONSOLES} consoles are open on this instance"))
+        return None, room
+    for _old in gone:
+        logging.info(f"[WS] ended the oldest console of '{_sl(username)}' - over the per-session cap")
+    return key, True
+
+
 def hold_websocket(username, ws, sid=None, console=False):
     """Count this request's open WebSocket against its account until the route returns.
     Past MAX_WS_PER_USER the account's oldest socket is hung up. sid: the session it was
@@ -563,21 +617,7 @@ def hold_websocket(username, ws, sid=None, console=False):
     key = next(_held_ws_seq)
     with _held_ws_lock:
         if console:
-            account = [k for k, (user, _) in _held_ws.items()
-                       if user == username and k in _held_consoles]
-            mine = sorted(k for k in account if _held_ws_sid.get(k) == (sid or None))
-            over = len(mine) - MAX_CONSOLES_PER_SESSION + 1
-            if len(account) - max(0, over) >= MAX_CONSOLES_PER_USER:
-                room = None
-            elif len(_held_consoles) - max(0, over) >= MAX_CONSOLES:
-                room = False
-            else:
-                room = True
-            # a full account or instance still lets a session replace its own oldest
-            # console, so a reconnect is never refused because of the dead socket it left
-            # behind
-            if not room and mine:
-                room, over = True, max(over, 1)
+            room, mine, over = _console_room(username, sid)
             refused = not room
             if room:
                 _held_consoles.add(key)
@@ -587,12 +627,11 @@ def hold_websocket(username, ws, sid=None, console=False):
                           if user == username and k not in _held_consoles)
             over = len(mine) + _bodies_of(username) - MAX_WS_PER_USER + 1
         if refused:
-            gone = []
+            gone, kept = [], 0
         else:
-            gone = [_held_ws.pop(k)[1] for k in mine[:max(0, over)]]
-            for k in mine[:max(0, over)]:
-                _held_ws_sid.pop(k, None)
-                _held_consoles.discard(k)
+            cut = mine[:max(0, over)]
+            gone = _hang_up_held(cut)
+            kept = len(cut) - len(gone)
             _held_ws[key] = (username, ws)
             if sid:
                 _held_ws_sid[key] = sid
@@ -612,11 +651,16 @@ def hold_websocket(username, ws, sid=None, console=False):
         release_websocket(key)
         return response
 
-    for old in gone:
+    for _old in gone:
         logging.info(f"[WS] hung up the oldest {'console' if console else 'WebSocket'} of "
                      f"'{_sl(username)}' - over the per-{'session' if console else 'user'} cap")
-        _hang_up(old)
-    if console:
+    if kept:
+        # MK Dec 2026 - one whose socket could not be reached may still relay: it stays
+        # counted until its own handler lets go, and the new one stays in the request pool,
+        # whose size bounds it, instead of leaving it as a console that is over the cap
+        logging.warning(f"[WS] {kept} {'console' if console else 'WebSocket'}(s) of '{_sl(username)}' "
+                        f"over the cap could not be hung up; counted until they end")
+    if console and not kept:
         _leave_request_pool()
     return True
 
@@ -650,7 +694,15 @@ def release_body(key):
 def _hang_up(ws):
     """End a WebSocket's connection from outside the greenlet that serves it. A close frame
     waits on a client that may never answer; a shutdown wakes every read on the connection
-    with EOF, TLS or not, and the handler unwinds as it does when a browser goes away."""
+    with EOF, TLS or not, and the handler unwinds as it does when a browser goes away.
+    False when its socket could not be reached (MK Dec 2026 - nothing was ended then)."""
+    if isinstance(ws, HeldConsole):
+        try:
+            ws.end()
+        except Exception as e:
+            logging.warning(f"[WS] a polling console could not be ended: {e}")
+            return False
+        return True
     sock = getattr(ws, 'sock', None)                                    # simple-websocket
     if sock is None:
         sock = getattr(getattr(ws, 'handler', None), 'socket', None)    # geventwebsocket
@@ -658,13 +710,31 @@ def _hang_up(ws):
         # on a dup of the descriptor, so a TLS socket object is left in one piece
         raw = socket.fromfd(sock.fileno(), sock.family, sock.type)
     except (AttributeError, OSError, ValueError):
-        return
+        return False
     try:
         raw.shutdown(socket.SHUT_RDWR)
     except OSError:
-        pass
+        pass        # not connected any more: its reads end all the same
     finally:
         raw.close()
+    return True
+
+
+def _hang_up_held(keys):
+    """Hang up the held sockets of `keys`, with _held_ws_lock held (a shutdown does not
+    yield). The ones hung up leave the registry and come back; one whose socket could not be
+    reached stays counted until its own handler lets go of it (release_websocket): it may
+    still relay, and dropping it from the count let a replacement go over the cap."""
+    done = []
+    for k in keys:
+        entry = _held_ws.get(k)
+        if entry is None or not _hang_up(entry[1]):
+            continue
+        _held_ws.pop(k, None)
+        _held_ws_sid.pop(k, None)
+        _held_consoles.discard(k)
+        done.append(entry[1])
+    return done
 
 
 _SSE_FILTER_MISSING = object()
@@ -905,7 +975,7 @@ def _filtered_vmware_vms_frame(data, username, timestamp, effective_role=None):
     user = _sse_stored_user(username, effective_role)
     if not user:
         return None
-    from pegaprox.utils.rbac import user_can_access_vmware_vm
+    from pegaprox.utils.rbac import vmware_vm_access
     from pegaprox.api.helpers import vmware_server_reach
     from pegaprox.globals import vmware_managers
     data = data or {}
@@ -916,8 +986,9 @@ def _filtered_vmware_vms_frame(data, username, timestamp, effective_role=None):
     mgr = vmware_managers.get(vmware_id)
     if mgr is not None and not vmware_server_reach(user)(getattr(mgr, 'linked_clusters', None)):
         return None
-    allowed = [v for v in (data.get('vms') or [])
-               if user_can_access_vmware_vm(user, vmware_id, str(v.get('vm', '')), 'vmware.vm.view')]
+    # MK Dec 2026 - the account worked out once per frame, not once per guest (#635)
+    may_view = vmware_vm_access(user, vmware_id, 'vmware.vm.view')
+    allowed = [v for v in (data.get('vms') or []) if may_view(str(v.get('vm', '')))]
     return _serialize_sse_message('vmware_vms', {**data, 'vms': allowed}, None, timestamp)
 
 

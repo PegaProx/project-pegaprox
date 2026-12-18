@@ -764,7 +764,10 @@
         // The one-time token plus the finished prepare-iso command. Shared by the
         // editor's reveal box and the wizard's last page so both print the same thing.
         // CopyButton has the textarea fallback, so this also copies over plain http.
-        function AutoInstallTokenBox({ t, reveal, onCopied, onDismiss }) {
+        // LW Dec 2026 - isoNote: what the profile needs of the ISO (a bond or VLAN: 9.3-1). It stands where
+        // the hint for older ISO tools would: their fallback puts the token in access logs, and an older
+        // installer refuses such an answer file anyway
+        function AutoInstallTokenBox({ t, reveal, onCopied, onDismiss, isoNote }) {
             const cmd = autoInstallPrepareCmd(reveal.token, reveal.fp);
             const copyBtn = (value) => (
                 <span className="shrink-0 inline-flex" onClickCapture={() => onCopied && onCopied()}>
@@ -795,7 +798,9 @@
                             <pre className="flex-1 px-3 py-2 bg-black/40 rounded text-xs text-gray-200 overflow-x-auto whitespace-pre">{cmd}</pre>
                             {copyBtn(cmd)}
                         </div>
-                        <div className="text-[11px] text-gray-500 mt-1">{t('autoInstallOldIsoHint')}</div>
+                        {isoNote
+                            ? <div className="text-[11px] text-yellow-300 mt-1" data-ai-iso-note="">{isoNote}</div>
+                            : <div className="text-[11px] text-gray-500 mt-1">{t('autoInstallOldIsoHint')}</div>}
                     </div>
                 </div>
             );
@@ -2402,7 +2407,8 @@
                         <Icons.CheckCircle />
                         <span>{t('autoInstallCreated')}: <span className="text-white">{result.name}</span></span>
                     </div>
-                    <AutoInstallTokenBox t={t} reveal={result} onCopied={() => setCopied(true)} />
+                    <AutoInstallTokenBox t={t} reveal={result} onCopied={() => setCopied(true)}
+                        isoNote={bondVlan(draft) ? t('autoInstallBondVlanIso') : ''} />
                     <div>
                         <h4 className="text-sm font-medium text-white mb-2">{t('autoInstallNextSteps')}</h4>
                         <ol className="space-y-2 text-sm text-gray-300">
@@ -2882,27 +2888,42 @@
             const [loadError, setLoadError] = useState('');
             const [refused, setRefused] = useState('');
             const [saving, setSaving] = useState(false);
+            // LW Dec 2026 - the switches are edited only on a snapshot read after the last write: while a read
+            // is out (loading), and after a save until a read came back (stale), they are read-only. Only the
+            // newest read counts. keep: switches turned here and not saved (a refused save), laid over it
+            const [loading, setLoading] = useState(false);
+            const [stale, setStale] = useState(false);
+            const seq = useRef(0);
 
-            const load = useCallback(async () => {
+            const load = useCallback(async (keep) => {
+                const my = ++seq.current;
+                setLoading(true);
+                let got = null, why = '';
                 try {
                     const r = await fetch(`${API_URL}/settings/server`, { credentials: 'include', headers: getAuthHeaders() });
-                    if (!r.ok) { setLoadError(await PegaProxApiErrors.message(r, t('srvOcfs2LoadFailed'))); return; }
-                    const d = await r.json().catch(() => null);
-                    if (!d || typeof d !== 'object') { setLoadError(t('srvOcfs2LoadFailed')); return; }
-                    const got = ocfs2SwitchesRead(d);
-                    setRead(got);
-                    setDraft(got);
-                    setLoadError('');
+                    if (!r.ok) why = await PegaProxApiErrors.message(r, t('srvOcfs2LoadFailed'));
+                    else {
+                        const d = await r.json().catch(() => null);
+                        if (d && typeof d === 'object') got = ocfs2SwitchesRead(d);
+                        else why = t('srvOcfs2LoadFailed');
+                    }
                 } catch (_) {
-                    setLoadError(t('srvOcfs2LoadFailed'));
+                    why = t('srvOcfs2LoadFailed');
                 }
+                if (my !== seq.current) return;
+                setLoading(false);
+                if (!got) { setLoadError(why || t('srvOcfs2LoadFailed')); return; }
+                setRead(got);
+                setDraft(keep && typeof keep === 'object' ? { ...got, ...keep } : got);
+                setStale(false);
+                setLoadError('');
             }, [getAuthHeaders, t]);
-            useEffect(() => { load(); }, [load]);
+            useEffect(() => { load(null); }, [load]);
 
             const changes = ocfs2SwitchChanges(read, draft);
             const dirty = Object.keys(changes).length > 0;
             const save = async () => {
-                if (!dirty || saving || haStandby) return;
+                if (!dirty || saving || haStandby || loading || stale) return;
                 setSaving(true);
                 setRefused('');
                 try {
@@ -2913,15 +2934,22 @@
                     });
                     if (r.ok) {
                         addToast(t('srvOcfs2Saved'), 'success');
-                        await load();
-                    } else {
-                        setRefused(await PegaProxApiErrors.message(r, t('srvOcfs2SaveFailed')));
+                        setStale(true);
+                        setSaving(false);
+                        await load(null);
+                        return;
                     }
+                    setRefused(await PegaProxApiErrors.message(r, t('srvOcfs2SaveFailed')));
                 } catch (_) {
                     setRefused(t('srvOcfs2SaveFailed'));
                 }
+                // a refusal or no answer does not say the switches stayed: what holds is read again, the
+                // changes not taken stay in the draft for another Save
+                setStale(true);
                 setSaving(false);
+                await load(changes);
             };
+            const locked = haStandby || saving || loading || stale;
 
             const mainOn = !!(draft && draft.ocfs2_enabled);
             return (
@@ -2936,7 +2964,7 @@
                     {loadError && (
                         <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" data-ocfs2-switches-error="">
                             <span>{loadError}</span>
-                            <button onClick={load} className="shrink-0 text-xs text-gray-300 hover:text-white underline">{t('retry')}</button>
+                            <button onClick={() => load(ocfs2SwitchChanges(read, draft))} className="shrink-0 text-xs text-gray-300 hover:text-white underline" data-ocfs2-switches-retry="">{t('retry')}</button>
                         </div>
                     )}
                     {read && draft && OCFS2_SWITCH_ROWS.map((row, i) => {
@@ -2950,7 +2978,7 @@
                                     {sub && !mainOn && <p className="text-xs text-yellow-400 mt-1" data-ocfs2-switch-idle="">{t(row.idle || 'srvOcfs2NeedsMain')}</p>}
                                 </div>
                                 <label className="flex items-center gap-2 cursor-pointer shrink-0">
-                                    <input type="checkbox" checked={!!draft[row.key]} disabled={haStandby || saving}
+                                    <input type="checkbox" checked={!!draft[row.key]} disabled={locked}
                                         onChange={e => { const on = e.target.checked; setDraft(d => ({ ...d, [row.key]: on })); }}
                                         className="rounded border-proxmox-border bg-proxmox-darker" data-ocfs2-switch-input={row.key} />
                                     <span className="text-sm text-gray-300">{t('enabled')}</span>
@@ -2967,7 +2995,7 @@
                     {refused && <div className="px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" role="alert" data-ocfs2-switches-refused="">{refused}</div>}
                     {read && (haStandby ? <HaSettingsOnActive /> : (
                         <div className="pt-3 flex justify-end border-t border-proxmox-border">
-                            <button onClick={save} disabled={!dirty || saving} data-ocfs2-switches-save=""
+                            <button onClick={save} disabled={!dirty || locked} data-ocfs2-switches-save=""
                                 className="flex items-center gap-2 px-4 py-2 bg-proxmox-orange hover:bg-orange-600 rounded-lg text-sm font-medium transition-colors disabled:opacity-50">
                                 {saving ? <Icons.RotateCw /> : <Icons.Save />}
                                 {t('srvOcfs2Save')}
@@ -3644,8 +3672,19 @@
             const [vmAclUsers, setVmAclUsers] = useState([]);
             const [vmAclPerms, setVmAclPerms] = useState([]);
             const [vmAclInherit, setVmAclInherit] = useState(true);
+            // LW Dec 2026 - the directory groups a row grants its VM to, beside its users (#635)
+            const [vmAclGroups, setVmAclGroups] = useState([]);
+            const [vmAclGroupDraft, setVmAclGroupDraft] = useState('');
+            // the row the editor opened with (null: the VM had none). Save sends it along, and the
+            // server refuses when the row is no longer that one: an editor left open wrote a group
+            // back that another admin had taken off in the meantime (#635)
+            const [vmAclSeen, setVmAclSeen] = useState(null);
             const [availableVms, setAvailableVms] = useState([]);
             const [selectedClusterForAcl, setSelectedClusterForAcl] = useState('');
+            // LW Dec 2026 - the cluster picked right now. An answer that comes back after a switch
+            // is of the cluster it was asked for: it put that cluster's rows (and a saved row)
+            // into the list of the next one, and Edit and Save took them there (#635)
+            const aclClusterRef = useRef('');
             
             // fetch VMs for ACL management - LW: Dec 2025
             const fetchVmsForAcl = async (clusterId) => {
@@ -3654,7 +3693,7 @@
                     const r = await fetch(`${API_URL}/clusters/${clusterId}/vms`, { credentials: 'include', headers: getAuthHeaders() });
                     if(r.ok) {
                         const data = await r.json();
-                        setAvailableVms(data.vms || []);
+                        if (aclClusterRef.current === clusterId) setAvailableVms(data.vms || []);
                     }
                 } catch(e) { /* silently fail, user will see empty list */ }
             };
@@ -3664,47 +3703,94 @@
                 if(!clusterId) return;
                 try {
                     const r = await fetch(`${API_URL}/clusters/${clusterId}/vm-acls`, { credentials: 'include', headers: getAuthHeaders() });
-                    if(r.ok) setVmAcls(await r.json());
+                    if(r.ok) {
+                        const rows = await r.json();
+                        if (aclClusterRef.current === clusterId) setVmAcls(rows);
+                    }
                 } catch(e) {}
             };
             
+            // a group name goes in once, as typed; the server matches it case-insensitively
+            const addVmAclGroup = () => {
+                const name = vmAclGroupDraft.trim();
+                if (!name) return;
+                if (!vmAclGroups.some(g => g.toLowerCase() === name.toLowerCase())) setVmAclGroups([...vmAclGroups, name]);
+                setVmAclGroupDraft('');
+            };
+
             // save VM ACL
             const saveVmAcl = async () => {
-                if(!selectedClusterForAcl || !selectedVmForAcl) return;
+                const clusterId = selectedClusterForAcl;
+                if(!clusterId || !selectedVmForAcl) return;
+                // a name typed and not added yet still counts
+                const draft = vmAclGroupDraft.trim();
+                const groups = draft && !vmAclGroups.some(g => g.toLowerCase() === draft.toLowerCase()) ? [...vmAclGroups, draft] : vmAclGroups;
                 try {
-                    const r = await fetch(`${API_URL}/clusters/${selectedClusterForAcl}/vm-acls/${selectedVmForAcl}`, {
+                    const r = await fetch(`${API_URL}/clusters/${clusterId}/vm-acls/${selectedVmForAcl}`, {
                         method: 'PUT',
                         credentials: 'include',
                         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             users: vmAclUsers,
+                            groups,
                             permissions: vmAclPerms,
-                            inherit_role: vmAclInherit
+                            inherit_role: vmAclInherit,
+                            expected: vmAclSeen && {
+                                users: vmAclSeen.users || [],
+                                groups: vmAclSeen.groups || [],
+                                permissions: vmAclSeen.permissions || [],
+                                inherit_role: vmAclSeen.inherit_role !== false
+                            }
                         })
                     });
                     if(r.ok) {
+                        // LW Dec 2026 - the list holds the saved row at once: an Edit before the
+                        // reload below came back opened the old one, and its save took the new
+                        // groups away again (#635)
+                        const saved = { vmid: selectedVmForAcl, users: vmAclUsers, groups, permissions: vmAclPerms, inherit_role: vmAclInherit };
+                        if (aclClusterRef.current === clusterId) setVmAcls(list => list.some(a => a.vmid === saved.vmid) ? list.map(a => a.vmid === saved.vmid ? saved : a) : [...list, saved]);
                         setShowVmAclModal(false);
-                        fetchVmAcls(selectedClusterForAcl);
+                        setVmAclGroupDraft('');
+                        fetchVmAcls(clusterId);
                         addToast(t('vmAclSaved') || 'VM permissions saved', 'success');
+                    } else {
+                        // LW Dec 2026 - a refused save said nothing (a group needs a global admin)
+                        const err = await r.json().catch(() => ({}));
+                        addToast(err.error || t('vmAclSaveFailed'), 'error');
+                        // another admin changed the row meanwhile: the list shows it as it is now, and
+                        // the editor closes - a second Save sent its old fields and wrote them back
+                        if (r.status === 409) {
+                            setShowVmAclModal(false);
+                            setVmAclGroupDraft('');
+                            fetchVmAcls(clusterId);
+                        }
                     }
-                } catch(e) { addToast('Error', 'error'); }
+                } catch(e) { addToast(t('vmAclSaveFailed'), 'error'); }
             };
             
             // delete VM ACL
             const deleteVmAcl = async (vmid) => {
-                if(!selectedClusterForAcl) return;
+                const clusterId = selectedClusterForAcl;
+                if(!clusterId) return;
                 if(!confirm(t('confirmDeleteVmAcl') || 'Remove custom permissions for this VM?')) return;
                 try {
-                    const r = await fetch(`${API_URL}/clusters/${selectedClusterForAcl}/vm-acls/${vmid}`, {
+                    const r = await fetch(`${API_URL}/clusters/${clusterId}/vm-acls/${vmid}`, {
                         method: 'DELETE',
                         credentials: 'include',
                         headers: getAuthHeaders()
                     });
                     if(r.ok) {
-                        fetchVmAcls(selectedClusterForAcl);
+                        if (aclClusterRef.current === clusterId) setVmAcls(list => list.filter(a => a.vmid !== vmid));
+                        fetchVmAcls(clusterId);
                         addToast(t('vmAclDeleted') || 'VM permissions removed', 'success');
+                    } else {
+                        // LW Dec 2026 - a refused delete (a row naming a group needs a global admin)
+                        // left the row with no word why (#635)
+                        const err = await r.json().catch(() => ({}));
+                        addToast(err.error || t('vmAclDeleteFailed'), 'error');
+                        if (r.status === 409) fetchVmAcls(clusterId);
                     }
-                } catch(e) {}
+                } catch(e) { addToast(t('vmAclDeleteFailed'), 'error'); }
             };
             
             // Pool Permissions functions - MK Jan 2026
@@ -6662,6 +6748,12 @@
                                                 <select
                                                     value={selectedClusterForAcl}
                                                     onChange={e => {
+                                                        // LW Dec 2026 - the rows and VMs of the cluster before go at once:
+                                                        // until the new ones came, Add opened a row of the old cluster
+                                                        // for a VM with the same id (#635)
+                                                        aclClusterRef.current = e.target.value;
+                                                        setVmAcls([]);
+                                                        setAvailableVms([]);
                                                         setSelectedClusterForAcl(e.target.value);
                                                         fetchVmAcls(e.target.value);
                                                         fetchVmsForAcl(e.target.value);
@@ -6678,7 +6770,10 @@
                                                     <button
                                                         onClick={() => {
                                                             setSelectedVmForAcl(null);
+                                                            setVmAclSeen(null);
                                                             setVmAclUsers([]);
+                                                            setVmAclGroups([]);
+                                                            setVmAclGroupDraft('');
                                                             setVmAclPerms([]);
                                                             setVmAclInherit(true);
                                                             setShowVmAclModal(true);
@@ -6708,6 +6803,11 @@
                                                                             </div>
                                                                             <div className="text-xs text-gray-400 mt-1">
                                                                                 {acl.users?.length || 0} users • 
+                                                                                {(acl.groups || []).length > 0 && (
+                                                                                    <span data-vm-acl-row-groups={acl.vmid} title={(acl.groups || []).join(', ')}>
+                                                                                        {' '}{t('vmAclRowGroups').replace('{count}', String(acl.groups.length))} •
+                                                                                    </span>
+                                                                                )}
                                                                                 {acl.inherit_role ? ' Inherits role permissions' : ` ${acl.permissions?.length || 0} custom permissions`}
                                                                             </div>
                                                                         </div>
@@ -6715,7 +6815,10 @@
                                                                             <button
                                                                                 onClick={() => {
                                                                                     setSelectedVmForAcl(acl.vmid);
+                                                                                    setVmAclSeen(acl);
                                                                                     setVmAclUsers(acl.users || []);
+                                                                                    setVmAclGroups(acl.groups || []);
+                                                                                    setVmAclGroupDraft('');
                                                                                     setVmAclPerms(acl.permissions || []);
                                                                                     setVmAclInherit(acl.inherit_role !== false);
                                                                                     setShowVmAclModal(true);
@@ -6752,7 +6855,7 @@
                                     {/* VM ACL Modal */}
                                     {showVmAclModal && (
                                         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-                                            <div className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg">
+                                            <div data-vm-acl-dialog className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
                                                 <h3 className="text-lg font-semibold text-white mb-4">
                                                     {selectedVmForAcl ? t('editVmAcl') || 'Edit VM Permission' : t('addVmAcl') || 'Add VM Permission'}
                                                 </h3>
@@ -6766,7 +6869,18 @@
                                                                 value={selectedVmForAcl || ''}
                                                                 onChange={e => {
                                                                     const val = e.target.value;
-                                                                    setSelectedVmForAcl(val ? parseInt(val) : null);
+                                                                    const vmid = val ? parseInt(val) : null;
+                                                                    setSelectedVmForAcl(vmid);
+                                                                    // LW Dec 2026 - a VM that has a row opens with it: the blank one
+                                                                    // saved over its accounts and took its groups away (#635)
+                                                                    const row = vmid != null && vmAcls.find(a => a.vmid === vmid);
+                                                                    setVmAclSeen(row || null);
+                                                                    if (row) {
+                                                                        setVmAclUsers(row.users || []);
+                                                                        setVmAclGroups(row.groups || []);
+                                                                        setVmAclPerms(row.permissions || []);
+                                                                        setVmAclInherit(row.inherit_role !== false);
+                                                                    }
                                                                 }}
                                                                 className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
                                                             >
@@ -6807,7 +6921,52 @@
                                                             ))}
                                                         </div>
                                                     </div>
-                                                    
+
+                                                    {/* LW Dec 2026 - directory groups with access: every member gets the VM (#635) */}
+                                                    <div data-vm-acl-groups>
+                                                        <label htmlFor="vm-acl-group-input" className="block text-sm text-gray-400 mb-1">{t('vmAclGroups')}</label>
+                                                        <div className="flex gap-2">
+                                                            <input
+                                                                id="vm-acl-group-input"
+                                                                type="text"
+                                                                value={vmAclGroupDraft}
+                                                                onChange={e => setVmAclGroupDraft(e.target.value)}
+                                                                onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addVmAclGroup(); } }}
+                                                                placeholder={t('directoryGroupExample')}
+                                                                maxLength={1024}
+                                                                className="flex-1 min-w-0 px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
+                                                            />
+                                                            <button
+                                                                type="button"
+                                                                onClick={addVmAclGroup}
+                                                                disabled={!vmAclGroupDraft.trim()}
+                                                                className="px-3 py-2 bg-proxmox-border hover:bg-gray-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg text-sm"
+                                                            >
+                                                                {t('vmAclGroupAdd')}
+                                                            </button>
+                                                        </div>
+                                                        {vmAclGroups.length > 0 && (
+                                                            <div data-vm-acl-group-list className="flex flex-wrap gap-2 mt-2 max-h-40 overflow-y-auto">
+                                                                {vmAclGroups.map(g => (
+                                                                    <span key={g} data-vm-acl-group={g} className="inline-flex items-center gap-1 max-w-full px-2 py-1 bg-proxmox-dark border border-proxmox-border rounded text-xs text-white">
+                                                                        <Icons.Users />
+                                                                        <span className="truncate" title={g}>{g}</span>
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => setVmAclGroups(vmAclGroups.filter(x => x !== g))}
+                                                                            aria-label={t('vmAclGroupRemove').replace('{name}', () => g)}
+                                                                            title={t('vmAclGroupRemove').replace('{name}', () => g)}
+                                                                            className="text-gray-400 hover:text-red-400"
+                                                                        >
+                                                                            <Icons.X />
+                                                                        </button>
+                                                                    </span>
+                                                                ))}
+                                                            </div>
+                                                        )}
+                                                        <p data-vm-acl-groups-hint className="text-xs text-gray-400 mt-1">{t('vmAclGroupsHint')}</p>
+                                                    </div>
+
                                                     {/* Inherit role permissions */}
                                                     <label className="flex items-center gap-2 cursor-pointer">
                                                         <input
@@ -6849,7 +7008,7 @@
                                                 <div className="flex gap-2 mt-6">
                                                     <button
                                                         onClick={saveVmAcl}
-                                                        disabled={!selectedVmForAcl || vmAclUsers.length === 0}
+                                                        disabled={!selectedVmForAcl || (vmAclUsers.length === 0 && vmAclGroups.length === 0 && !vmAclGroupDraft.trim())}
                                                         className="flex-1 px-4 py-2 bg-proxmox-orange hover:bg-orange-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg text-sm font-medium"
                                                     >
                                                         {t('save') || 'Save'}
@@ -7077,7 +7236,7 @@
                                                                 type="text"
                                                                 value={poolPermForm.subject_id}
                                                                 onChange={e => setPoolPermForm({...poolPermForm, subject_id: e.target.value})}
-                                                                placeholder="developers"
+                                                                placeholder={t('directoryGroupExample')}
                                                                 className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
                                                             />
                                                         )}
@@ -11890,8 +12049,11 @@
             // likewise a copy: an answer to a request sent before it was dismissed still lists it
             const copiesSeq = useRef(0);
             // LW Dec 2026 - the newest status shown: a poll that left before a save and comes
-            // back after the load the save made does not put the old state back
+            // back after the load the save made does not put the old state back.
+            // failedSeq: the newest failure shown. A failure moves only that one on, so a status
+            // that left earlier and comes later is still shown, under the newer failure
             const shownSeq = useRef(0);
+            const failedSeq = useRef(0);
             const load = async () => {
                 const seq = ++loadSeq.current;
                 try {
@@ -11900,8 +12062,8 @@
                         const error = await PegaProxApiErrors.message(r, t('pgHaLoadFailed'));
                         // in the same order as an answer: an older failure says nothing over a newer
                         // status, and the status shown stays while a newer refresh fails
-                        if (seq < shownSeq.current) return;
-                        shownSeq.current = seq;
+                        if (seq < shownSeq.current || seq < failedSeq.current) return;
+                        failedSeq.current = seq;
                         setLoadError(error);
                         return;
                     }
@@ -11915,14 +12077,15 @@
                         && c.expires_at * 1000 > Date.now() ? null : c);
                     if (seq <= copiesSeq.current) setStatus(s => ({ ...data, orphans: s?.orphans ?? data.orphans }));
                     else setStatus(data);
-                    setLoadError('');
+                    // a failure of a newer request stays said
+                    if (seq > failedSeq.current) setLoadError('');
                     // prefill once, never over something typed
                     setOwnUrl(v => v || data.suggested_url || '');
                     setJoinUrl(v => v || data.suggested_url || '');
                     setIntervalValue(v => v === '' ? String(data.interval || 30) : v);
                 } catch (e) {
-                    if (seq < shownSeq.current) return;
-                    shownSeq.current = seq;
+                    if (seq < shownSeq.current || seq < failedSeq.current) return;
+                    failedSeq.current = seq;
                     setLoadError(t('pgHaLoadFailed'));
                 }
             };
@@ -13339,6 +13502,19 @@
 
         // POST/PUT to /api/ha/*: the server's words and code on a refusal, and its body, which
         // carries the findings of a refused switch
+        // LW Dec 2026 - whether a status block (vip) holds what a save sent (payload): the same address,
+        // name, announce time and switch, and the same interface for every member the save named
+        function haVipTook(vip, payload) {
+            const c = vip && vip.config && typeof vip.config === 'object' ? vip.config : null;
+            if (!c || !payload) return false;
+            const low = (v) => String(v || '').toLowerCase();
+            if ((c.enabled !== false) !== (payload.enabled !== false)) return false;
+            if (low(c.v4) !== low(payload.v4) || low(c.v6) !== low(payload.v6) || low(c.hostname) !== low(payload.hostname)) return false;
+            if (Number(c.announce_s) !== Number(payload.announce_s)) return false;
+            const have = vip.interfaces && typeof vip.interfaces === 'object' ? vip.interfaces : {};
+            return Object.entries(payload.interfaces || {}).every(([id, iface]) => (have[id] || '') === (iface || ''));
+        }
+
         async function haGroupSend(getAuthHeaders, method, path, body, fallback) {
             let r;
             try {
@@ -14493,8 +14669,12 @@
                 setRefused(null);
                 const asked = draft.current;
                 const form0 = opened.current;
+                // LW Dec 2026 - accept_warnings: each warning ticked with the member it is about, as the admin
+                // read it; the code alone (accept) would also cover the same code about another member
+                const reviewed = (Array.isArray(findings) ? findings : [])
+                    .filter(f => f && f.level === 'warn' && ticked.includes(f.code)).map(f => ({ code: f.code, member: f.member || '' }));
                 const payload = dry ? { ...body(), dry_run: true }
-                    : { ...body(), accept: ticked, ...(seen.current ? { seen: seen.current } : {}), ...(sso ? {} : { user_password: password }) };
+                    : { ...body(), accept: ticked, accept_warnings: reviewed, ...(seen.current ? { seen: seen.current } : {}), ...(sso ? {} : { user_password: password }) };
                 let res;
                 try {
                     res = await haGroupSend(getAuthHeaders, 'PUT', 'vip', payload, t('pgHaActionFailed'));
@@ -14509,7 +14689,10 @@
                     // opened again meanwhile shows the fields of before, and keeps the snapshot of
                     // before with them, so its save is refused as stale instead of putting them back
                     const now = res.data.vip && typeof res.data.vip === 'object' ? res.data.vip : null;
-                    if (seen.current && now && form0 === opened.current) {
+                    // LW Dec 2026 - the answer is the live state, which may hold another admin's save made
+                    // right after this one: it becomes the baseline only where it is what this save sent.
+                    // Else the old baseline stays, and the draft's next save is refused as stale
+                    if (seen.current && now && form0 === opened.current && haVipTook(now, payload)) {
                         seen.current = { config: now.config && typeof now.config === 'object' ? now.config : null,
                             interfaces: { ...(now.interfaces && typeof now.interfaces === 'object' ? now.interfaces : {}) } };
                     }

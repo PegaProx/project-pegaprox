@@ -18,7 +18,7 @@ from pegaprox.utils.audit import log_audit
 # MK 2026-06-04 (CWE-117): mgr.name is from cluster-config (admin-controlled),
 # vmware_id from URL. Sanitise both before logging for consistency.
 from pegaprox.utils.sanitization import sanitize_log_message as _sl
-from pegaprox.utils.rbac import user_can_access_vmware_vm, acts_as_admin
+from pegaprox.utils.rbac import user_can_access_vmware_vm, vmware_vm_access, acts_as_admin
 from pegaprox.utils.ratelimit import SlidingWindow
 from pegaprox.api.helpers import (check_cluster_access, check_vmware_access, caller_is_scoped,
                                   acting_user, vmware_server_reach, upstream_failure,
@@ -551,8 +551,9 @@ def get_vmware_vms(vmware_id):
     # per-VM so an ACL-scoped caller sees only their VMs; admins/plain operators pass the helper.
     _vmw_user = build_authz_user(request.session.get('user', ''), request.session)
     _vms = result.get('data', []) or []
-    _scoped = [v for v in _vms
-               if user_can_access_vmware_vm(_vmw_user, vmware_id, str(v.get('vm', '')), 'vmware.vm.view')]
+    # MK Dec 2026 - the account worked out once for the list, not once per guest (#635)
+    _may_view = vmware_vm_access(_vmw_user, vmware_id, 'vmware.vm.view')
+    _scoped = [v for v in _vms if _may_view(str(v.get('vm', '')))]
     return jsonify(_scoped)
 
 
@@ -1437,6 +1438,10 @@ def start_vmware_migration(vmware_id, vm_id):
       may install on the target node and which of it is missing (one SSH call to that node;
       checked false when it could not be asked). check_packages: false leaves that call out
       (node_packages null), for a dry run that only wants the node's bridges and storages.
+      agent_privileges (#1445), for a Windows guest the preparation or the two-stage boot
+      runs for (null otherwise, left out with check_packages false): {checked, missing:
+      [{privs, path, partial}], error}, the guest agent privileges the API user of the target
+      cluster lacks for them (one GET /access/permissions), with a warning when any is missing.
     """
     if vmware_id not in vmware_managers:
         return jsonify({'error': 'VMware server not found'}), 404
@@ -1579,15 +1584,26 @@ def start_vmware_migration(vmware_id, vm_id):
             _plan['ok'] = False
         if _pwarn:
             _plan['warnings'].append(_pwarn)
-        # MK Nov 2026 - the in-guest preparation uploads from the node to ESXi's port 443
+        # MK Dec 2026 (#1445) - and whether Proxmox VE lets the API user make the guest agent calls of
+        # the Windows preparation, said here rather than after a run that waited for a refused read
+        if data.get('check_packages') is not False:
+            _plan['agent_privileges'], _awarn = _v2p_agent_privileges(data['target_cluster'], _plan)
+            if _awarn:
+                _plan['warnings'].append(_awarn)
+        # MK Nov 2026 - the in-guest preparation uploads from the node to ESXi's API port.
+        # MK Dec 2026 - the port of the server, 443 or not, in the warning too; reaches_esxi_443
+        # stays for its readers, reaches_esxi and esxi_port say what was checked
         if data.get('guest_prep') is True and data.get('check_packages') is not False and _plan.get('guest_prep'):
+            from pegaprox.core.v2p_guestprep import _esxi_port
+            _gp_port = _esxi_port(mgr)
             _gp_reach = _v2p._node_cannot_reach(cluster_managers.get(data['target_cluster']), data['target_node'],
-                                                mgr.host, int(getattr(mgr, 'port', 443) or 443))
-            _plan['guest_prep']['reaches_esxi_443'] = None if _gp_reach is None else not _gp_reach
+                                                mgr.host, _gp_port)
+            _gp_ok = None if _gp_reach is None else not _gp_reach
+            _plan['guest_prep'].update(reaches_esxi=_gp_ok, esxi_port=_gp_port, reaches_esxi_443=_gp_ok)
             if _gp_reach:
                 _plan['warnings'].append(f"Prepare Windows in the running guest will fall back to the offline "
                                          f"preparation: node {data['target_node']} cannot reach {mgr.host} on port "
-                                         f"443 ({_gp_reach})")
+                                         f"{_gp_port} ({_gp_reach})")
         return jsonify({'dry_run': True, 'vm_name': vm_name, **_plan})
     if _plan is not None and not _plan['ok']:
         # an OCFS2 datastore at its fill limit is a state of the target, not a bad request
@@ -2012,6 +2028,23 @@ def _v2p_node_packages(data, plan=None):
     return report, err, warn
 
 
+def _v2p_agent_privileges(cluster_id, *plans):
+    """(report, warning) - MK Dec 2026 (#1445): the guest agent privileges the Windows preparation
+    and the two-stage boot need of the target cluster's API user, asked like the node packages
+    and only when one of the plans (a dry run's, the guests of a bulk check) has a Windows guest
+    to prepare. (None, '') when none has."""
+    def prepared(plan):
+        wp, ts = plan.get('windows_prep') or {}, plan.get('two_stage') or {}
+        return bool(wp.get('windows')) and bool(wp.get('on') or ts.get('on'))
+    if not any(prepared(p) for p in plans if isinstance(p, dict)):
+        return None, ''
+    from pegaprox.core import v2p_winprep
+    mgr = cluster_managers.get(cluster_id)
+    name = getattr(getattr(mgr, 'config', None), 'name', None) or cluster_id
+    report = v2p_winprep.agent_privileges(mgr)
+    return report, v2p_winprep.agent_privileges_warning(report, name)
+
+
 def _v2p_footprint(vm_detail, data, skipped):
     """{cores, memory_gb, disk_gb} of the guest a migration lands on the target, sized as
     core/v2p.py builds it: the request's sockets, cores and memory over what ESXi reports,
@@ -2222,10 +2255,16 @@ def _v2p_history_ready():
     off read as interrupted (once per process), and runs that ended a while ago leave the
     registry for the table."""
     from pegaprox.core import v2p_history
-    try:
+
+    def live():
         with _migration_lock_v2p:
-            live = set(_vmware_migrations)
+            return set(_vmware_migrations)
+    try:
+        # MK Dec 2026 - the registry is read after the running rows, not before: a run that
+        # started in between was marked interrupted while it ran. A run whose last write
+        # failed is written again here before anything may leave the registry
         v2p_history.sweep_once(live)
+        v2p_history.retry_finished(_vmware_migrations, _migration_lock_v2p)
         v2p_history.evict(_vmware_migrations, _migration_lock_v2p)
     except Exception as e:
         logging.warning(f"[V2P] migration history housekeeping failed: {e}")
@@ -2256,8 +2295,10 @@ def list_vmware_migrations():
 
     The runs this instance holds (running, or ended a few minutes ago), newest first, then a
     page of the stored ones the caller may see, newest first. Query: limit (stored runs, default
-    50, at most 500, 0 for none) and offset (stored runs to skip). The header X-History-More: 1
-    says older ones follow. A stored run carries its fields as of its last write, an empty log
+    50, at most 500, 0 for none) and offset (stored runs to skip). Both count the stored runs
+    this instance still lists among the live ones too, which the page leaves out, so a run that
+    leaves the registry between two pages moves nothing. The header X-History-More: 1 says
+    older ones follow. A stored run carries its fields as of its last write, an empty log
     and log_total; its whole log is at /api/vmware/migrations/{mid}/log.
     """
     # MK Nov 2026 (#1278) - stored runs and the page; the answer stays a list for old callers
@@ -2269,14 +2310,20 @@ def list_vmware_migrations():
         return jsonify({'error': 'limit and offset are whole numbers'}), 400
     if not 0 <= limit <= v2p_history.PAGE_MAX or offset < 0:
         return jsonify({'error': f'limit is 0 to {v2p_history.PAGE_MAX}, offset 0 or more'}), 400
+    # MK Dec 2026 - vmware_id: the runs of one ESXi host only. Filtered before the page is cut, so
+    # a host with few runs is not pushed off the page by another one's
+    source = (request.args.get('vmware_id') or '').strip()
     _v2p_history_ready()
     with _migration_lock_v2p:
         live = list(_vmware_migrations.items())
-    out = [t.to_dict() for _, t in reversed(live) if _migration_reachable(t)]
+    out = [t.to_dict() for _, t in reversed(live)
+           if (not source or getattr(t, 'vmware_id', None) == source) and _migration_reachable(t)]
     more = False
     if limit:
+        reach = _reach_checker()
+        visible = (lambda c, v, g: v == source and reach(c, v, g)) if source else reach
         try:
-            rows, more = v2p_history.page({mid for mid, _ in live}, _reach_checker(), offset, limit)
+            rows, more = v2p_history.page({mid for mid, _ in live}, visible, offset, limit)
             out += [v2p_history.as_dict(r, with_log=False) for r in rows]
         except Exception as e:
             logging.warning(f"[V2P] the stored migrations could not be read: {e}")
@@ -2705,6 +2752,13 @@ def _bulk_check(vmware_id, settings, vms, user):
         else:
             row['ok'] = False
             errors.append(msg + ' - the copy writes every block of a disk')
+    # MK Dec 2026 - and together against the fill limit of an OCFS2 datastore: each guest was
+    # held to it on its own above, two that fit alone can take it past the limit together
+    if any(n > 1 for n in guests_on.values()):
+        from pegaprox.core import ocfs2_fill
+        fill = ocfs2_fill.refusal(pve, settings['target_cluster'], sorted(needed), 'import', needed)
+        if fill:
+            errors.append(f'The guests together: {fill}')
 
     def _adds():
         from pegaprox.utils.rbac import landing_adds, quota_tenant
@@ -2736,12 +2790,16 @@ def _bulk_check(vmware_id, settings, vms, user):
         errors.append(perr)
     if pwarn:
         warnings.append(pwarn)
+    # MK Dec 2026 (#1445) - one target cluster for every guest: its agent privileges are asked once
+    agent_privs, awarn = _v2p_agent_privileges(settings['target_cluster'], *items)
+    if awarn:
+        warnings.append(awarn)
 
     for it in items:
         it.pop('_footprint', None)
         it['ok'] = not it['errors']
     return {'ok': not errors and all(it['ok'] for it in items), 'errors': errors, 'warnings': warnings,
-            'items': items, 'storages': storages, 'node_packages': packages,
+            'items': items, 'storages': storages, 'node_packages': packages, 'agent_privileges': agent_privs,
             'target': {'cluster': settings['target_cluster'], 'node': node, 'storage': settings['target_storage']},
             'available': {
                 'bridges': [{'name': n, 'kind': k} for n, k in sorted(inv['bridges'].items())],
@@ -3041,15 +3099,18 @@ def list_vmware_bulk_migrations():
     """ESXi bulk migrations of the last hours
 
     The runs the caller started (an admin: every run), newest first, with their counts and
-    without the guests; ?vmware_id= narrows it to one ESXi server. A run lives in the
+    without the guests; ?vmware_id= narrows it to one ESXi server, ?items=1 adds the guests
+    of each run as GET /api/vmware/bulk-migrate/<run_id> lists them. A run lives in the
     process of the instance that started it: a restart ends it."""
     from pegaprox.core import esxi_bulk as ebulk
     only = request.args.get('vmware_id') or None
+    # MK Dec 2026 - the migration list of the redesign groups a run's guests under it: one read, not one per run
+    items = request.args.get('items') in ('1', 'true')
     out = []
     for run in ebulk.runs():
         if only is not None and run.vmware_id != only:
             continue
-        view = _bulk_view(run, with_items=False)
+        view = _bulk_view(run, with_items=items)
         if view:
             out.append(view)
     return jsonify({'runs': out})

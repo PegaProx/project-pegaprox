@@ -877,7 +877,7 @@ def _note_macs(note=None):
             for mid, ms in list(raw.items())[:ha.MAX_MEMBERS + 1] if isinstance(ms, list)}
 
 
-def _write_note(entries, macs=None):
+def _write_note(entries, macs=None, strict=False):
     path = _note_path()
     body = {'instance_id': ha.instance_id(), 'addresses': entries}
     macs = _note_macs() if macs is None else macs
@@ -885,20 +885,21 @@ def _write_note(entries, macs=None):
         body['macs'] = macs
     data = json.dumps(body, sort_keys=True).encode()
     ha._write_private(path, data)
-    ha._fsync_dir(path)
+    ha._fsync_dir(path, strict=strict)
 
 
-def _note_set(fam, entry, addr=None):
+def _note_set(fam, entry, addr=None, strict=False):
     """The note's entry of `fam` for its address: `entry`, or none with None and `addr`
     (every entry of the family without). An entry of the family for another address
-    stays: one whose delete failed before the address changed is still to go."""
+    stays: one whose delete failed before the address changed is still to go. strict:
+    a directory that could not be synced raises (ha._fsync_dir)."""
     addr = entry['addr'] if entry is not None else addr
     with _note_lock:
         entries = [e for e in _note_entries()
                    if e.get('family') != fam or (addr is not None and e.get('addr') != addr)]
         if entry is not None:
             entries.append(dict(entry, family=fam))
-        _write_note(entries)
+        _write_note(entries, strict=strict)
 
 
 def _known_macs(rt):
@@ -937,9 +938,9 @@ def boot_cleanup():
         kept = []
         for e in entries:
             for rec in present:
-                if (rec['addr'] == e.get('addr') and rec['index'] == e.get('ifindex')
-                        and rec['valid'] != ha_vip_net.INFINITY_LIFE_TIME
-                        and e.get('cstamp') in (None, rec.get('cstamp'))):
+                # MK Dec 2026 - the runtime's question (_left_by_us), the prefix included: the
+                # same address set up as a /24 with a finite lifetime is not ours
+                if _left_by_us(rec, e):
                     try:
                         if net.delete(rec['index'], rec['addr']):
                             removed.append(rec['addr'])
@@ -1150,8 +1151,10 @@ def _claim(rt, fam, core, addr, fact, gen, wanted=None):
         rt.facts_at = None
         return False
     try:
+        # MK Dec 2026 - synced to disk, directory included, before the address goes on: a
+        # rename that a crash takes back leaves the next start no note to take it away by
         _note_set(fam, {'addr': addr, 'ifindex': link['index'], 'ifname': link['name'],
-                        'added_at': ha._now(), 'cstamp': None})
+                        'added_at': ha._now(), 'cstamp': None}, strict=True)
     except Exception as e:
         # without the note a restart could not tell this address from another's
         core.error = f'the note of the virtual IP could not be written: {e}'[:300]
@@ -1178,6 +1181,11 @@ def _claim(rt, fam, core, addr, fact, gen, wanted=None):
                 # (no acknowledgement for want of memory, a timeout) may have: the note keeps
                 # it, so it reads as ours left over and goes before the next claim
                 unknown = not isinstance(e, ha_vip_net.NetError)
+                if unknown and (rt.closed or rt.gen != gen):
+                    # MK Dec 2026 - a release ran meanwhile and has said nothing is held: no
+                    # next claim comes to take it away, so it goes now, as after an add
+                    # that answered
+                    unknown = not _undo(rt, core, link['index'], addr)
             else:
                 added = True
                 core.claimed(now, addr, link, r['until'], life)
@@ -1242,6 +1250,14 @@ def _renew(rt, fam, core, until, lease_until, gen):
     h = core.held
     if h is None:
         return ''
+    if until is not None:
+        # MK Dec 2026 - the lease as it is now, read before the lock (which takes no file
+        # read): `until` was read before the pass waited (a claim of the other family
+        # confirms its lease first), and a lease shortened since was overshot by the
+        # kernel lifetime
+        fresh = rule(ha.ha_clock(), lease_view())
+        if fresh['until'] is not None:
+            until = min(until, fresh['until'])
     with _locked(rt):
         now = ha.ha_clock()
         if rt.closed or rt.gen != gen or core.held is not h or life_now(until, now) < 1:

@@ -2177,6 +2177,11 @@
                     : list.filter(h => h.wwid !== wwid)));
             };
             const labelHb = (wwid, array) => setHb(list => list.map(h => (h.wwid === wwid ? { ...h, array } : h)));
+            const hbGone = hb.filter(h => !offered(h.wwid)).map(h => h.wwid);
+            const dropGone = () => {
+                setHbOwn(true);
+                setHb(list => list.filter(h => offered(h.wwid)));
+            };
             const takeSuggested = () => {
                 setHbOwn(true);
                 setHb(list => suggested.map(w => { const had = list.find(h => h.wwid === w); return { wwid: w, array: had ? had.array : labelOf(w) }; }));
@@ -2330,7 +2335,7 @@
                                     <CrOcLunTable id="hb" luns={luns.rows} nodes={nodes}
                                         render={l => (
                                             <input type="checkbox" aria-label={l.wwid} data-cr-oc-hb={l.wwid} checked={hb.some(h => h.wwid === l.wwid)}
-                                                disabled={l.eligible !== true || l.wwid === lun || (!hb.some(h => h.wwid === l.wwid) && hb.length >= CR_OC_HB[1])}
+                                                disabled={!hb.some(h => h.wwid === l.wwid) && (l.eligible !== true || l.wwid === lun || hb.length >= CR_OC_HB[1])}
                                                 onChange={e => toggleHb(l.wwid, e.target.checked)} />
                                         )}
                                         extra={l => (l.wwid === lun ? <span data-cr-oc-hb-data=""> <CrBadge tone="info" dot={false}>{t('ocfs2HbIsData')}</CrBadge></span> : null)} />
@@ -2394,6 +2399,14 @@
                                     ))}
                                     <CrOcMeans rows={CR_OC_DEAD_TIMES.map(m => CR_OC_DEAD_WORD[m])} />
                                 </div>
+                                {/* LW Dec 2026 - a pick the last read no longer offers (gone, or not eligible now) blocks
+                                    the check: it is named here and goes with one click, it is never picked again */}
+                                {luns.state === 'ok' && hbGone.length > 0 && (
+                                    <CrNcState id="oc-hb-gone" kind="warning" data-cr-oc-hb-gone={hbGone.join(' ')}>
+                                        <span>{crFill(t('ocfs2HbGone'), { list: hbGone.join(', ') })}</span>{' '}
+                                        <CrButton className="cr-btn-xs" onClick={dropGone} data-cr-oc-hb-drop="">{t('ocfs2HbDropGone')}</CrButton>
+                                    </CrNcState>
+                                )}
                                 {hb.length > 0 && !hbOk && <p className="cr-nc-hint cr-nc-hint-warning">{t('ocfs2HbNeed')}</p>}
                                 <div className="cr-oc-row">
                                     <CrButton icon={<Icons.Activity />} onClick={runCheck} disabled={!hbOk || (few && !single) || !crOcText(name) || check.state === 'loading'}
@@ -2784,7 +2797,10 @@
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const s = crOcStore(d, ds);
-            const stored = crOcStoredOptions(s);
+            // LW Dec 2026 - what a save took already counts as stored here: a retry of the part that failed
+            // sends that part only, not the values the dialog opened on
+            const [committed, setCommitted] = useState({});
+            const stored = { ...crOcStoredOptions(s), ...committed };
             const storedPref = CR_OC_PREFS.includes(s.region_pref) ? s.region_pref : 'auto';
             const wwid = typeof s.wwid === 'string' && CR_OC_WWID_RE.test(s.wwid) ? s.wwid : '';
             const [edits, setEdits] = useState({});
@@ -2830,12 +2846,23 @@
                 if (sent) {
                     const r = await crOcCall(getAuthHeaders, 'PUT', `${crOcBase(clusterId)}/datastores/${encodeURIComponent(ds.storeid)}/options`, body);
                     if (!alive.current) return;
+                    // LW Dec 2026 - the reclamation job starts first: a refusal of another option (the
+                    // preallocation) comes with its id, and the job runs on. Its log is followed next to the
+                    // error; whether the change took is the job's to say
+                    const started = r.data && typeof r.data === 'object' ? String(r.data.job_id || '') : '';
                     if (!r.ok) {
                         setBusy(false);
                         setWhy(crOcWhy(t, r));
+                        if (CR_OC_JOB_RE.test(started)) {
+                            setJobId(started);
+                            if (onChanged) onChanged();
+                        }
                         return;
                     }
                     id = String(r.data.job_id || '');
+                    const took = { ...body };
+                    delete took.thin_ack;
+                    setCommitted(c => ({ ...c, ...took }));
                 }
                 if (prefChanged) {
                     const r = await crOcCall(getAuthHeaders, 'PUT', `${crOcBase(clusterId)}/luns/${encodeURIComponent(wwid)}`, { region_pref: pref });
@@ -2845,6 +2872,8 @@
                         setBusy(false);
                         setEdits({});
                         setWhy(sent ? crFill(t('ocfs2DsOptionsHalf'), { why: crOcWhy(t, r) }) : crOcWhy(t, r));
+                        // a reclamation the first request started is followed, next to the error
+                        if (CR_OC_JOB_RE.test(id)) setJobId(id);
                         if (onChanged) onChanged();
                         return;
                     }
@@ -2879,7 +2908,12 @@
                             )}
                         </>
                     )}>
-                    {jobId ? <CrOcJob clusterId={clusterId} jobId={jobId} onEnd={() => { if (onChanged) onChanged(); }} /> : (
+                    {jobId ? (
+                        <div className="cr-oc-stack" data-cr-oc-ds-options-job={jobId}>
+                            <CrOcJob clusterId={clusterId} jobId={jobId} onEnd={() => { if (onChanged) onChanged(); }} />
+                            {why && <CrNcState id="oc-ds-options" kind="error">{why}</CrNcState>}
+                        </div>
+                    ) : (
                         <div className="cr-oc-stack" data-cr-oc-ds-options={ds.storeid}>
                             <div className="cr-nc-form">
                                 <CrNcField id="oc-fill" label={t('ocfs2FillLimit')} hintTone={fillValid ? undefined : 'error'}

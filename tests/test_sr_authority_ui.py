@@ -195,7 +195,7 @@ def test_runtime_failback_asks_for_the_name_and_the_diverged_yes(open_app):
     dlg.locator('[data-sr-confirm-go]').click()
     page.wait_for_timeout(300)
     assert _posts(app, 'failback') == [{'vmids': [100, 101], 'confirm': 'DR-Plan-One', 'offline': True,
-                                        'accept_diverged': True}]
+                                        'accept_diverged': True, 'accept_diverged_vmids': [101]}]
     assert not app.errors, app.errors
 
 

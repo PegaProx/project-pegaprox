@@ -396,8 +396,9 @@ def test_a_group_name_a_newer_openssl_may_have_cannot_be_told(monkeypatch, tmp_p
     main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768\nGroups = secp384r1:curveSM2\n')
     monkeypatch.setenv('OPENSSL_CONF', str(main))
     monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    line = len((CHAIN + '[sys]\nGroups = X25519MLKEM768\n').splitlines()) + 1
     assert pq_kex.tls_offers_pq() == (
-        None, f'whether {main} keeps X25519MLKEM768 cannot be told: secp384r1:curveSM2 names a group OpenSSL 3.5 '
+        None, f'whether {main} keeps X25519MLKEM768 cannot be told: line {line} names a group OpenSSL 3.5 '
               f'has not, and {version} may have it', ('groups_unknown', {'file': str(main)}))
     assert pq_kex.key_exchange_status()['https']['post_quantum'] is None
     # 3.5 refuses that line, and the one before applies
@@ -483,6 +484,61 @@ def test_a_configuration_it_cannot_read_as_openssl_does_is_unknown(openssl_3_5, 
     assert (code, args) == ('groups_unknown', {'file': str(main)})
     https = pq_kex.key_exchange_status()['https']
     assert https['post_quantum'] is None and https['group'] is None and https['reason_code'] == 'groups_unknown'
+
+
+@pytest.mark.parametrize('text, line', [
+    (CHAIN + '[sys]\nGroups = X25519MLKEM768\n[pkcs11]\nPIN 271828-secret\n', 'OpenSSL refuses line'),
+    (CHAIN + '[sys]\nGroups = "271828-secret"\n', 'the value on line'),
+    (CHAIN + '[sys]\nGroups = X25519MLKEM768\n.pragma 271828-secret\n', 'the pragma on line'),
+    (CHAIN + '[sys]\nGroups = X25519MLKEM768\n.include /etc/$271828-secret\n', 'the .include on line'),
+    (CHAIN + '[sys]\nGroups = X25519MLKEM768\n[ca]\ndir = ${271828-secret\n', 'opens a variable'),
+], ids=['refused-line', 'quoted-value', 'pragma', 'include', 'variable'])
+def test_what_cannot_be_read_is_named_by_its_line_and_never_quoted(openssl_3_5, monkeypatch, tmp_path, text, line):
+    """MK Dec 2026 - the reason goes into the startup log and the server settings: a line
+    OpenSSL refuses can be one with a PIN in it."""
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(text)
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    pq, why, _code = pq_kex.tls_offers_pq()
+    assert pq is None and line in why, why
+    assert '271828' not in why, why
+    status = pq_kex.key_exchange_status()
+    assert '271828' not in repr(status) and not any('271828' in ln for ln in pq_kex.startup_lines(status))
+
+
+@pytest.mark.parametrize('lines, cut', [
+    ('MaxProtocol = TLSv1.2\n', 'TLSv1.2'),
+    ('MaxProtocol = TLSv1.2\nmaxprotocol = TLSv1.3\n', None),
+    ('MaxProtocol = None\n', None),
+    ('MinProtocol = TLSv1.2\nMaxProtocol = TLSv1.3\n', None),
+    ('Protocol = ALL,-TLSv1.3\n', 'no TLSv1.3'),
+    ('Protocol = -ALL,+TLSv1.2,+TLSv1.3\n', None),
+    ('Protocol = -TLSv1\n', None),
+])
+def test_a_configuration_without_tls_1_3_offers_no_hybrid(openssl_3_5, monkeypatch, tmp_path, lines, cut):
+    """MK Dec 2026 - X25519MLKEM768 is a TLS 1.3 group: a MaxProtocol below it, or a Protocol
+    list that takes it out, leaves it unused whatever the groups say."""
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(CHAIN + '[sys]\n' + lines)
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    if cut is None:
+        assert pq_kex.tls_offers_pq() == (True, '', ('', {}))
+        return
+    assert pq_kex.tls_offers_pq() == (
+        False, f'{main} limits TLS to {cut}, and X25519MLKEM768 takes TLS 1.3',
+        ('tls13_off', {'file': str(main), 'version': cut}))
+    assert pq_kex.key_exchange_status()['https_out']['post_quantum'] is False
+
+
+@pytest.mark.parametrize('line', ['MaxProtocol = TLSv1.4\n', 'Protocol = ALL,-TLSv9\n'])
+def test_a_protocol_bound_it_does_not_know_cannot_be_told(openssl_3_5, monkeypatch, tmp_path, line):
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(CHAIN + '[sys]\n' + line)
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    assert pq_kex.tls_offers_pq()[0] is None
 
 
 _PROBE = """

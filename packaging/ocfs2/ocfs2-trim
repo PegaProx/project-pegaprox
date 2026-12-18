@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 17
+# PegaProx OCFS2 node bundle 18
 #
 # pegaprox-ocfs2-trim.service, from its timer once a night on every node of the domain:
 # returns the free space of each datastore to the array with fstrim. One fstrim trims the
@@ -8,14 +8,18 @@
 # tells the nodes after it that the day's trim is done. The datastore lines in /etc/fstab
 # carry X-fstrim.notrim, so the node's own fstrim.timer leaves the OCFS2 volumes to this.
 #
-# Per datastore, in order: off in /etc/pegaprox/ocfs2/reclaim, not mounted (or not on its
-# map), mounted read-only, the map takes no discard, the mount hangs, another node trims it
+# Per datastore, in order: held offline by PegaProx (a filesystem check, a slot change: its
+# .conf says OFFLINE), off in /etc/pegaprox/ocfs2/reclaim, not mounted (or not on its map),
+# mounted read-only, the map takes no discard, the mount hangs, another node trims it
 # right now (busy), one did within 20 hours (done-elsewhere; a pass a slow part ended counts
 # for 6 hours, the rest of that night); then fstrim, in parts (slow when a part took too long
 # and ended the run). What came of it goes to
 # /var/lib/pegaprox-ocfs2/ocfs2-trim/<storeid>.state for the status look of PegaProx, while
 # root alone can change that directory and every one above it. A .conf it cannot read whole
-# is a failure of that datastore and the next one goes on.
+# is a failure of that datastore and the next one goes on. A hold that comes while a pass
+# runs ends it before its next part. The datastores take turns at going first, one further
+# each UTC day, and one is begun only while its whole TRIM_FOR still fits into the 6 hours
+# the unit gives a run: on slow arrays the last ones of a fixed order never had their turn.
 # Exits 1 only when every datastore failed.
 #
 # NS Dec 2026
@@ -36,6 +40,8 @@ FRESH=72000
 # pass stopped during the day over the whole next night as well (NS Dec 2026)
 SLOW_FRESH=21600
 TRIM_FOR=7200
+# the TimeoutStartSec of pegaprox-ocfs2-trim.service (6 h), less 10 minutes for the rest
+RUN_FOR=21000
 # fstrim holds every allocating write of every node of the volume until it ends, which on an
 # array with slow discards takes minutes: the volume is trimmed in parts (at least PART_BYTES,
 # at most PARTS_MAX of them), the next part waits as long as the last one took, and a part
@@ -318,6 +324,9 @@ trim_one() {
     fi
     mp=${C[MOUNTPOINT]:-}
     if [ "$mp" != "/mnt/pve/$id" ] || [ -z "${C[WWID]:-}" ]; then ERROR="${f#"$ROOT"} is incomplete"; return 0; fi
+    # NS Dec 2026 - PegaProx writes the hold before it unmounts: a trim begun in between
+    # kept the volume busy for the offline job
+    if [ -n "${C[OFFLINE]:-}" ]; then RESULT=offline; return 0; fi
     if one_off "$id"; then RESULT=off; return 0; fi
     what=$(findmnt -rn -o FSTYPE,MAJ:MIN,OPTIONS --mountpoint "$mp" 2>/dev/null || true)
     read -r fstype got opts <<< "$what"
@@ -390,6 +399,8 @@ trim_one() {
     while [ "$done_parts" -lt "$parts" ]; do
         left=$((TRIM_FOR - (SECONDS - began)))
         if [ "$left" -le 0 ]; then RC=124; break; fi
+        # a hold that came during the pass ends it before the next part
+        if [ "$done_parts" -gt 0 ] && held_now "$f"; then RC=held; break; fi
         t0=$SECONDS
         _bounded "$left" _fstrim_part "$mp" "$(( (first + done_parts) % parts * part ))" "$part"
         [ "$RC" = 0 ] || break
@@ -403,6 +414,13 @@ trim_one() {
         if [ "$done_parts" -lt "$parts" ] && [ "$took" -gt 0 ]; then sleep "$took"; fi
     done
     PARTS=$parts; FIRST=$((first + 1)); DONE=$done_parts
+    if [ "$RC" = held ]; then
+        # nothing more is written onto a volume on its way offline; the next night goes over
+        # these parts again
+        exec {lk}>&-
+        RESULT=offline
+        return 0
+    fi
     if [ "$RC" != 0 ]; then
         exec {lk}>&-
         case $RC in
@@ -425,8 +443,9 @@ trim_one() {
                 "$parts" "$((first + 1))" "$done_parts")"; then
             log "$id: that the pass stopped early could not be noted on $mp"
         fi
-    else
-        rm -f -- "$openf"
+    elif ! rm -f -- "$openf" 2>/dev/null; then
+        # a volume gone read-only after the last part: the stamp below fails as well and says so
+        log "$id: the note of an unfinished pass could not be taken off $mp"
     fi
     if put_note "$stamp" "$(printf 'FORMAT=1\nAT=%s\nNODE=%s\nBYTES=%s\n' "$NOW" "$HOST" "$bytes")"; then
         LAST_AT=$NOW; LAST_BY=$HOST; LAST_BYTES=$bytes
@@ -459,6 +478,11 @@ store_format() {
 
 OFF=
 one_off() { case ",$OFF," in *",$1,"*) return 0 ;; esac; return 1; }
+# the hold in the .conf $1 as it is now; one no longer readable counts as held
+held_now() {
+    read_conf "$1" store_key && store_format "$1" && [ -z "${C[OFFLINE]:-}" ] && return 1
+    return 0
+}
 
 # --- the run ----------------------------------------------------------------------------
 HOST=$(hostname -s 2>/dev/null || true)
@@ -468,13 +492,23 @@ if [ -e "$CONF_DIR/reclaim" ] || [ -L "$CONF_DIR/reclaim" ]; then
     OFF=${C[OFF]:-}
 fi
 NOW=$(date +%s)
-total=0
-bad=0
+ids=()
 for f in "$CONF_DIR"/*.conf; do
     [ -e "$f" ] || continue
     id=${f##*/}; id=${id%.conf}
     case $id in domain|bundle) continue ;; esac
     [[ $id =~ $STOREID_RX ]] || continue
+    ids+=("$id")
+done
+total=0
+bad=0
+n=${#ids[@]}
+for ((k = 0; k < n; k++)); do
+    id=${ids[(NOW / 86400 + k) % n]}
+    if [ $((SECONDS + TRIM_FOR)) -gt "$RUN_FOR" ]; then
+        log "$id: this run has no time left for it; it goes first on a later night"
+        continue
+    fi
     total=$((total + 1))
     trim_one "$id"
     if [ "$RESULT" = failed ]; then

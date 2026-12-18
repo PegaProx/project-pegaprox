@@ -57,9 +57,12 @@ def test_corporate_comments_are_visible_truncated_and_readable_on_hover(network_
     app = network_app(role=role)
     table = app.page.locator('.corp-datagrid').filter(has=app.page.get_by_text('vmbr0', exact=True))
     expect(table.get_by_role('columnheader', name='Comment', exact=True)).to_be_visible()
+    # by its header: the link speed (#1222) came in before it
+    headers = [h.strip() for h in table.get_by_role('columnheader').all_text_contents()]
+    column = headers.index('Comment')
     for iface in INTERFACES:
         row = table.get_by_role('row').filter(has=app.page.get_by_text(iface['iface'], exact=True))
-        cell = row.get_by_role('cell').nth(5)
+        cell = row.get_by_role('cell').nth(column)
         comment = iface.get('comments', '')
         assert cell.text_content() == comment
         assert cell.get_attribute('title') == comment
@@ -100,9 +103,8 @@ def test_comment_survives_address_edit_apply_revert_and_can_be_changed(network_a
             page.get_by_role('button', name='Save', exact=True).click()
     assert request.value.post_data_json['comments'] == COMMENT
     assert request.value.post_data_json['cidr'] == '192.0.2.20/24'
-    if layout == 'modern':
-        # The existing Modern refresh keeps the editor open after saving.
-        page.get_by_role('button', name='Cancel', exact=True).click()
+    # the editor closes on Save; the refresh after it no longer puts back the state it had when it left
+    expect(page.get_by_role('button', name='Cancel', exact=True)).to_have_count(0)
 
     for name, method in [('Apply Configuration' if layout == 'modern' else 'Apply', 'PUT'),
                          ('Revert', 'DELETE')]:
@@ -121,8 +123,7 @@ def test_comment_survives_address_edit_apply_revert_and_can_be_changed(network_a
             with page.expect_request(lambda r: r.method == 'PUT' and r.url.endswith(NETWORK + '/vmbr0')) as request:
                 page.get_by_role('button', name='Save', exact=True).click()
         assert request.value.post_data_json['comments'] == comment
-        if layout == 'modern':
-            page.get_by_role('button', name='Cancel', exact=True).click()
+        expect(page.get_by_role('button', name='Cancel', exact=True)).to_have_count(0)
 
     page.get_by_role('button', name='Create', exact=True).first.click()
     page.get_by_role('button', name='Linux Bridge', exact=True).click()

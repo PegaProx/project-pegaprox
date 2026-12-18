@@ -404,9 +404,10 @@ def _recheck_grow(run, plan, shells, d, ds):
 
 def _grow_files(run, shells, d, ds, row, la_changed):
     conf, line = ocfs2_files.datastore_files(d['name'], row)
-    kw = {'files': conf}
-    if la_changed:
-        kw['fstab_set'] = {ds['storeid']: line}
+    # MK Dec 2026 - the fstab line goes along every time, la_changed or not: a Grow again after
+    # one whose files step failed on a node reads the new window from the row, and would leave
+    # that node mounting with the old one
+    kw = {'files': conf, 'fstab_set': {ds['storeid']: line}}
     res = FL._install(run, 'files', shells, sorted(shells), **kw)
     bad = sorted(n for n, r in res.items() if not r.get('ok'))
     if bad:
@@ -505,6 +506,14 @@ def run_grow(run, plan):
                 raise nodejobs.StepFailed(step, f"tunefs did not finish within {timeout} s on {tnode}; it may still run "
                                                 f"there. The filesystem grows group by group and stays consistent: read "
                                                 f"the status again later and start nothing on {sid} until it is over")
+            if res.get('status') is None:
+                # MK Dec 2026 - no answer to read: tunefs may have started and grown the
+                # filesystem before the login went
+                trail.settled = 'whether it grew is not known'
+                raise nodejobs.StepFailed(step, f"The answer of tunefs.ocfs2 on {tnode} did not come "
+                                                f"({res.get('error')}): whether {sid} grew is not known. Check for a "
+                                                f"tunefs.ocfs2 still running on {tnode} and read the status again "
+                                                f"before you start anything on {sid}")
             if not t.get('started'):
                 raise nodejobs.StepFailed(step, f"tunefs.ocfs2 did not start on {tnode}: {res.get('error')}; nothing grew")
             after = _measure(shells, sorted(shells), ds)
@@ -708,7 +717,8 @@ def plan_evacuate(p, reaches):
 
 
 def _wait_task(mgr, node, upid):
-    """(ok, why) once the PVE task of a move has ended, MOVE_WAIT at most."""
+    """(ok, why) once the PVE task of a move has ended, MOVE_WAIT at most: ok None when its
+    end was not seen (still running, or its status not read)."""
     from pegaprox.background import ocfs2_health
     waited = 0
     path = f"/nodes/{quote(node, safe='')}/tasks/{quote(str(upid), safe='')}/status"
@@ -719,7 +729,7 @@ def _wait_task(mgr, node, upid):
             return ok, None if ok else str(data.get('exitstatus') or 'failed')[:200]
         FL._sleep(MOVE_POLL)
         waited += MOVE_POLL
-    return False, f'the move did not end within {MOVE_WAIT // 3600} h'
+    return None, f'the move was not seen to end within {MOVE_WAIT // 3600} h'
 
 
 def run_evacuate(run, plan):
@@ -752,6 +762,12 @@ def run_evacuate(run, plan):
         if m['type'] == 'qemu':
             ocfs2_aio.follow(run.cluster_id, upid, m['vmid'], [m['disk']], 'disk move')
         done, why = _wait_task(mgr, m['node'], upid)
+        if done is None:
+            # MK Dec 2026 - one move at a time: the next one waits until this one is seen to end,
+            # and the fill check of the next would miss what this one has yet to write
+            failed.append(f'{label}: {why} (task {upid})')
+            run.log('moves', 'failed', f'{label}: {why}; task {upid} may still run, no further move is started')
+            break
         if not done:
             failed.append(f'{label}: {why}')
             run.log('moves', 'failed', f'{label}: {why}')

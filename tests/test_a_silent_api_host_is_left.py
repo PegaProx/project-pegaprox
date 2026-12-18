@@ -97,3 +97,26 @@ def test_a_connect_timeout_counts_toward_offline_and_a_read_timeout_does_not(cal
         with pytest.raises(requests.exceptions.ReadTimeout):
             getattr(slow, call)('https://10.9.0.1:8006/api2/json/nodes')
     assert slow.is_connected is True and slow._consecutive_failures == 0
+
+
+def test_a_primary_by_dns_name_is_marked_cold_by_that_name(quiet, audits):
+    """MK Dec 2026 - with TLS verification off the login resolves the name and talks to the
+    address: the address was marked cold, the connect loop asks after the name, and it went
+    back to the same dead primary before a fallback that answers."""
+    m = _split(sides=(('pve2', 'pve3'), ('pve1',)))
+    m.config.host = 'pve1.lab.example'
+    m._original_host = 'pve1.lab.example'
+    inner = m.session_mock.get.side_effect
+
+    def get(url, timeout=10, **kw):
+        if '//10.9.0.1:' in url:
+            m.asked.append(('10.9.0.1', url.rsplit('/', 1)[1]))
+            raise requests.exceptions.ConnectTimeout('no answer')
+        return inner(url, timeout=timeout, **kw)
+    m.session_mock.get.side_effect = get
+    tried = _connects_to_the_first_warm_host(m)
+
+    m._ha_check_nodes()
+
+    assert m._host_recently_failed('pve1.lab.example')
+    assert tried == ['10.9.0.2'] and m.current_host == '10.9.0.2', tried

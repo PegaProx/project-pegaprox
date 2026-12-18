@@ -918,6 +918,21 @@ def test_a_number_is_looked_at_up_to_text_max_characters():
     assert mod._life_left('1' * 60) is None and mod.clamp_interval('1' * 100, default=None) is None
 
 
+def test_a_whole_number_in_text_is_read_exactly_as_the_same_number_in_json():
+    """A counter handed out as text is no float: 2**53 + 1 stays itself and the top of 64
+    bits is kept, as the same numbers as JSON integers are. A number with a fraction is
+    still cut at the point."""
+    whole = _mod()._whole
+    for number in (9007199254740993, 2 ** 63 - 1, -(2 ** 63), 1234567890123456789):
+        assert whole(str(number)) == number == whole(number), number
+    assert whole('+42') == 42 and whole('1,234') == 1234 and whole('007') == 7
+    assert whole(str(2 ** 63)) is None and whole(str(-(2 ** 63) - 1)) is None
+    for text, number in (('12.9', 12), ('-12.9', -12), ('.5', 0), ('7.', 7), ('1e3', 1000), ('2.5E1', 25)):
+        assert whole(text) == number, text
+    for junk in ('', '-', '+', '1.2.3', '1e', 'e3', '1 2', '0x10', '1_000', '--1'):
+        assert whole(junk) is None, junk
+
+
 def test_the_percent_of_life_left_is_never_negative():
     parse = _parse()
     for used in (100, 100.0, '100', 101, 101.5, '250', 1e300):
@@ -1115,8 +1130,8 @@ def test_the_next_pass_of_a_node_goes_on_where_the_last_one_stopped(estate):
 
 def test_a_node_read_that_took_too_long_keeps_what_it_read_and_leaves_the_rest(estate):
     """The deadline of a node read ends it however slowly an answer comes in: what was read
-    is kept, the disk it was reading waits for the pass after the next, and the rest is for
-    the next pass."""
+    is kept, and the disk it was reading is the first of the next pass with the rest. Its
+    own REQUEST_MAX is what passes over a disk whose answer never ends."""
     read = getattr(_mod(), '_read_node', None)
     assert read and 'cursor' in inspect.signature(read).parameters, 'a node read knows no cursor yet'
     assert _mod()._Timeout is not None, 'gevent has no Timeout'
@@ -1133,72 +1148,133 @@ def test_a_node_read_that_took_too_long_keeps_what_it_read_and_leaves_the_rest(e
         return real(node, disk, **kw)
     lab.get_node_disk_smart = slow
     got = read(lab, 'pve1', T0)
-    assert (got['reads'], [r[0] for r in got['rows']], got['cut'], got['next']) == (1, ['serial:ssda'], True, 2)
+    assert (got['reads'], [r[0] for r in got['rows']], got['cut'], got['next']) == (1, ['serial:ssda'], True, 1)
     assert read(lab, 'pve1', T0, got['next'])['cut'] is False, 'the hold of the first read is still there'
 
 
-def test_a_disk_that_never_answers_costs_no_other_disk_its_turn(estate, db):
-    """A disk whose SMART read runs into the time of its node in every pass: the next pass
-    starts after it, so the disks behind it are read all the same, and it is asked again when
-    the cursor comes round. A cursor that stayed on it cost a node its other disks for good."""
-    read = getattr(_mod(), '_read_node', None)
-    assert read and 'cursor' in inspect.signature(read).parameters, 'a node read knows no cursor yet'
-    assert _mod()._Timeout is not None, 'gevent has no Timeout'
+def test_a_disk_that_never_answers_costs_no_other_disk_its_turn(estate, db, monkeypatch):
+    """A disk whose SMART answer never comes in, in every pass: its own REQUEST_MAX ends the
+    read, the disks behind it are read in the same pass, and it is asked again in the next.
+    A cursor that stayed on it cost a node its other disks for good."""
+    mod = _mod()
+    assert mod._Timeout is not None, 'gevent has no Timeout'
+    monkeypatch.setattr(mod, 'REQUEST_MAX', 0.2)
     lab = Pve('Lab', {'pve1': 'online'}, clock=estate.clock)
     lab.disks['pve1'] = [_disk(f'/dev/sd{c}') for c in 'abcd']
     for entry in lab.disks['pve1']:
         lab.smart[('pve1', entry['devpath'])] = ATA
-    real = lab.get_node_disk_smart
+    real, asked = lab.get_node_disk_smart, []
 
     def never(node, disk, **kw):
+        asked.append(disk)
         if disk == '/dev/sdb':                # its answer never comes in in time
-            raise _mod()._Timeout()
+            time.sleep(5)
         return real(node, disk, **kw)
     lab.get_node_disk_smart = never
     estate.use(lab=lab)
-
-    def smart():
-        return [r[2] for r in lab.reads if r[:2] == ('smart', 'pve1')]
-    first = _pass(estate, settings=ON)
-    assert (smart(), first.get('cut')) == (['/dev/sda'], 1)
-    for _ in range(2):
+    for _ in range(3):
+        got = _pass(estate, settings=ON)
+        assert got['rows'] == 3 and got['cut'] == 0 and got['silent'] == 1, got
         estate.clock.advance(15 * 60)
-        again = _pass(estate, settings=ON)
-        assert again['rows'] == 3 and again['cut'] == 1, again
-    assert smart()[1:] == ['/dev/sdc', '/dev/sdd', '/dev/sda'] * 2, lab.reads
+    assert asked == ['/dev/sda', '/dev/sdb', '/dev/sdc', '/dev/sdd'] * 3, asked
     history = _history(db)
-    assert [len(history('lab', 'pve1', f'serial:ssd{c}', 0)) for c in 'abcd'] == [3, 0, 2, 2]
-
+    assert [len(history('lab', 'pve1', f'serial:ssd{c}', 0)) for c in 'abcd'] == [3, 0, 3, 3]
 
 def test_a_node_read_ends_at_its_deadline_even_while_an_answer_is_still_coming(estate, monkeypatch):
     """With the deadline itself, in a thread of its own as the collector runs: a read that
     takes as long as it wants ends LIST_WAIT + NODE_BUDGET + REQUEST_MAX seconds after the
-    node read began. The disk it was reading is left for the pass after the next; the next
-    one reads the disks behind it first."""
+    node read began. Here the list took most of that time, so the deadline of the node and
+    not the read's own cuts the first disk, and that disk is the first of the next pass."""
     mod = _mod()
     names = ('LIST_WAIT', 'NODE_BUDGET', 'REQUEST_MAX')
     assert all(getattr(mod, name, None) is not None for name in names), 'a node read has no deadline of its own'
     for name in names:
         monkeypatch.setattr(mod, name, 0.5)
     lab = Pve('Lab', {'pve1': 'online'})
-    lab.disks['pve1'] = [_disk('/dev/sda'), _disk('/dev/sdb'), _disk('/dev/sdc')]
-    lab.get_node_disk_smart = lambda node, disk, **kw: time.sleep(5) if disk == '/dev/sda' else ATA
+    lab.disks['pve1'] = [_disk('/dev/sda'), _disk('/dev/sdb')]
+    real_list = lab.get_node_disks
+    lab.get_node_disks = lambda node, **kw: time.sleep(1.2) or real_list(node, **kw)
+    lab.get_node_disk_smart = lambda node, disk, **kw: time.sleep(5) or ATA
     out = {}
 
-    def run(cursor):
-        def go():
-            began = time.monotonic()
-            got = mod._read_node(lab, 'pve1', T0, cursor)
-            out[cursor] = dict(seconds=time.monotonic() - began, **{k: got[k] for k in ('reads', 'cut', 'next')},
-                               rows=[r[0] for r in got['rows']])
-        worker = threading.Thread(target=go, daemon=True)
-        worker.start()
-        worker.join(8)
-        assert not worker.is_alive(), 'the node read ran on past its deadline'
-    run(0)
-    assert out[0]['seconds'] < 3 and (out[0]['reads'], out[0]['cut'], out[0]['next']) == (0, True, 1), out
-    run(out[0]['next'])
-    assert (out[1]['rows'], out[1]['cut'], out[1]['next']) == (['serial:ssdb', 'serial:ssdc'], True, 1), out
+    def run():
+        began = time.monotonic()
+        got = mod._read_node(lab, 'pve1', T0)
+        out.update(seconds=time.monotonic() - began, **{k: got[k] for k in ('reads', 'cut', 'next')})
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(8)
+    assert not worker.is_alive(), 'the node read ran on past its deadline'
+    assert out['seconds'] < 3 and (out['reads'], out['cut'], out['next']) == (0, True, 0), out
+
+
+def test_a_disk_whose_answer_never_ends_does_not_keep_the_disks_behind_it_from_their_turn(estate, monkeypatch):
+    """One SMART read has REQUEST_MAX seconds of its own. A disk whose answer trickles on
+    past them is passed over, the disks behind it are read in the same pass, and it has its
+    turn again when the order comes round. Cut by the deadline of the node only, it stayed
+    the first of every pass and the disks behind it were never read."""
+    mod = _mod()
+    monkeypatch.setattr(mod, 'LIST_WAIT', 0.3)
+    monkeypatch.setattr(mod, 'REQUEST_MAX', 0.3)
+    monkeypatch.setattr(mod, 'NODE_BUDGET', 2)
+    lab = Pve('Lab', {'pve1': 'online'})
+    lab.disks['pve1'] = [_disk('/dev/sda'), _disk('/dev/sdb')]
+    lab.smart[('pve1', '/dev/sdb')] = ATA
+    real = lab.get_node_disk_smart
+
+    def trickles(node, disk, **kw):
+        if disk == '/dev/sda':
+            time.sleep(5)
+        return real(node, disk, **kw)
+    lab.get_node_disk_smart = trickles
+    out = {}
+
+    def run():
+        began = time.monotonic()
+        got = mod._read_node(lab, 'pve1', T0)
+        out.update(seconds=time.monotonic() - began, rows=[r[0] for r in got['rows']],
+                   **{k: got[k] for k in ('reads', 'cut', 'next')})
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(8)
+    assert not worker.is_alive(), 'the node read ran on past its deadline'
+    assert out['rows'] == ['serial:ssdb'], out
+    assert (out['reads'], out['cut'], out['next']) == (2, False, 0), out
+    assert out['seconds'] < 1.5, out
+
+
+def test_a_node_that_waited_for_its_place_asks_for_no_list_once_the_switch_is_off(estate, db, monkeypatch):
+    """The reads of a pass wait for one of the FANOUT places. Switched off while a node
+    waited, it sends not even its list when its place comes, and where its disks stood is
+    kept for the next pass."""
+    mod = estate.mod
+    monkeypatch.setattr(mod, 'FANOUT', 1)
+    db.save_server_settings({'smart_history_enabled': True})
+    lab = Pve('Lab', {'pve1': 'online', 'pve2': 'online'}, clock=estate.clock)
+    for node in ('pve1', 'pve2'):
+        lab.disks[node] = [_disk('/dev/sda')]
+        lab.smart[(node, '/dev/sda')] = ATA
+    mod._cursor[('lab', 'pve2')] = 0
+    real = lab.get_node_disk_smart
+
+    def switched_off(node, disk, **kw):
+        got = real(node, disk, **kw)
+        mod.save('smart_history_enabled', False)      # an admin turned it off
+        return got
+    lab.get_node_disk_smart = switched_off
+    estate.use(lab=lab)
+    summary = _pass(estate)
+    assert ('disks', 'pve2') not in lab.reads, lab.reads
+    assert lab.reads == [('disks', 'pve1'), ('smart', 'pve1', '/dev/sda')]
+    assert (summary['disks'], summary['no_list']) == (1, 0), summary
+    assert mod._cursor.get(('lab', 'pve2')) == 0
+
+
+def test_a_node_read_told_to_stop_before_its_list_reads_nothing():
+    lab = Pve('Lab', {'pve1': 'online'})
+    lab.disks['pve1'] = [_disk('/dev/sda')]
+    assert _mod()._read_node(lab, 'pve1', T0, going=lambda: False) is None
+    assert lab.reads == []
 
 
 def test_a_node_whose_list_is_not_read_is_counted_and_said(estate, caplog):

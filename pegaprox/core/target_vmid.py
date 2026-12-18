@@ -244,9 +244,38 @@ def _unread(rows):
     return not isinstance(rows, list) or getattr(rows, 'unavailable', False) is True
 
 
+def next_id_bounds(mgr):
+    """(lower, upper) of the IDs Proxmox VE gives a new guest where its datacenter option next-id
+    enforces a range (upper exclusive), else None; None as well where the options cannot be
+    read, and each candidate is asked as before"""
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/options")
+        opts = (r.json().get('data') or {}) if r.status_code == 200 else None
+    except Exception:
+        return None
+    nid = opts.get('next-id') if isinstance(opts, dict) else None
+    if isinstance(nid, str):
+        nid = dict(p.strip().split('=', 1) for p in nid.split(',') if '=' in p)
+    if not isinstance(nid, dict) or str(nid.get('enforce', '')).strip().lower() not in ('1', 'true', 'yes', 'on'):
+        return None
+    try:
+        return int(nid.get('lower') or 100), int(nid.get('upper') or 1000000)
+    except (TypeError, ValueError):
+        return 100, 1000000
+
+
 def _pick_in_range(mgr, cid, start, end, owner, alive, tag='[V2P]'):
     """(vmid, None), (None, why) when no pick can be made, (None, None) when the range is full.
-    tag: the log prefix of the caller."""
+    tag: the log prefix of the caller. MK Dec 2026 - only the part of the range that Proxmox VE's
+    enforced next-id range leaves is searched, as a create does: from the low end of the tenant
+    range every try went to IDs Proxmox VE refuses."""
+    lo, hi = start, end
+    bounds = next_id_bounds(mgr)
+    if bounds:
+        lo, hi = max(start, bounds[0]), min(end, bounds[1] - 1)
+        if lo > hi:
+            return None, (f'Proxmox VE takes no VMID of the tenant range {start}-{end}: its next-id range '
+                          f'is {bounds[0]}-{bounds[1] - 1}')
     try:
         # a few seconds old is fine: the list only names candidates, Proxmox VE confirms each
         # one, and the guests of a bulk run share one walk of the cluster instead of one each
@@ -258,7 +287,7 @@ def _pick_in_range(mgr, cid, start, end, owner, alive, tag='[V2P]'):
         return None, (f'The guests of the target cluster could not be read, so no free VMID in the '
                       f'tenant range {start}-{end} could be picked')
     tries = 0
-    for v in free_ids(rows, start, end, skip=claimed(cid)):
+    for v in free_ids(rows, lo, hi, skip=claimed(cid)):
         if claim(cid, v, owner, alive) is not None:
             continue
         state, why = ask(mgr, v)

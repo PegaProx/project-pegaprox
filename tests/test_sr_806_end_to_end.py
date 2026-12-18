@@ -116,8 +116,14 @@ def test_806_from_the_outage_to_the_way_back(world, monkeypatch):
     # both ran in service at the site's return: the failback deletes them only acknowledged
     r = admin.post('/api/site-recovery/plans/p1/failback', json={'vmids': [101, 102], 'confirm': 'DR plan'})
     assert r.status_code == 400 and r.get_json()['code'] == 'SR_DIVERGED'
+    # a yes given for 101 alone, as a dialog opened before 102 diverged sends it
     r = admin.post('/api/site-recovery/plans/p1/failback', json={'vmids': [101, 102], 'confirm': 'DR plan',
-                                                                  'accept_diverged': True})
+                                                                  'accept_diverged': True,
+                                                                  'accept_diverged_vmids': [101]})
+    assert (r.status_code, r.get_json()['code'], r.get_json()['vmids']) == (400, 'SR_DIVERGED', [102])
+    r = admin.post('/api/site-recovery/plans/p1/failback', json={'vmids': [101, 102], 'confirm': 'DR plan',
+                                                                  'accept_diverged': True,
+                                                                  'accept_diverged_vmids': [101, 102]})
     assert r.status_code == 200, r.get_json()
     for _ in range(200):
         if started and not srw.run_alive('p1'):
@@ -144,7 +150,8 @@ def test_806_from_the_outage_to_the_way_back(world, monkeypatch):
     assert row(db, 102)['failed_over'] == 'emergency'
     assert admin.post('/api/site-recovery/plans/p1/rearm').status_code == 200
     r = admin.post('/api/site-recovery/plans/p1/failback', json={'vmids': [102], 'confirm': 'DR plan',
-                                                                  'accept_diverged': True})
+                                                                  'accept_diverged': True,
+                                                                  'accept_diverged_vmids': [102]})
     assert r.status_code == 200, r.get_json()
     assert done(db, 'failback', n=2)['status'] == 'completed'
     assert row(db, 102)['failed_over'] == '' and a.guests[102].status == 'running'
@@ -156,7 +163,8 @@ def test_806_from_the_outage_to_the_way_back(world, monkeypatch):
     # 7. 103 stays on the DR site: both copies took writes, so that is said apart
     body = {'vmids': [103], 'mode': 'keep', 'confirm': 'DR plan'}
     assert admin.post('/api/site-recovery/plans/p1/discard', json=body).get_json()['code'] == 'SR_DIVERGED'
-    r = admin.post('/api/site-recovery/plans/p1/discard', json=dict(body, accept_diverged=True))
+    r = admin.post('/api/site-recovery/plans/p1/discard', json=dict(body, accept_diverged=True,
+                                                                      accept_diverged_vmids=[103]))
     assert r.status_code == 200, r.get_json()
     assert done(db, 'discard')['status'] == 'completed'
     assert row(db, 103) is None

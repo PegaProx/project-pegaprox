@@ -107,13 +107,19 @@ def cap(task):
     task.log_dropped = dropped
 
 
-def note_line(task):
-    """After V2PMigrationTask.log() appended a line: cut it, cap the log, and write the run
-    when a batch is due."""
+def note_line(task, line=None):
+    """V2PMigrationTask.log() hands its line in: cut, appended, the log capped, and the run
+    written when a batch is due. Without a line, for one the caller appended itself.
+
+    MK Dec 2026 - the cut and the append share the lock: the disk monitor of a copy logs from
+    a thread of its own, and a short line of it appended between a long one and its cut left
+    the long one whole in the log and the table."""
     try:
         with _lock:
             lines = task.log_lines
-            if lines and len(lines[-1]) > LINE_MAX_CHARS:
+            if line is not None:
+                lines.append(_cut(str(line)))
+            elif lines and len(lines[-1]) > LINE_MAX_CHARS:
                 lines[-1] = _cut(lines[-1])
             cap(task)
         h = getattr(task, '_hist', None)
@@ -263,22 +269,37 @@ def _save(task):
     completed = completed.isoformat() if hasattr(completed, 'isoformat') else None
     conn = get_db().conn
     cur = conn.cursor()
-    for k, text in chunks:
-        cur.execute('INSERT OR REPLACE INTO v2p_migration_log (run_id, chunk, lines) VALUES (?, ?, ?)',
-                    (task.id, k, text))
-    if dropped != h['dropped']:
-        cur.execute('DELETE FROM v2p_migration_log WHERE run_id = ? AND chunk >= ? AND chunk < ?',
-                    (task.id, LOG_HEAD_LINES // LOG_CHUNK, (LOG_HEAD_LINES + dropped) // LOG_CHUNK))
-    cur.execute(
-        'INSERT OR REPLACE INTO v2p_migration_runs (id, vmware_id, vm_id, vm_name, target_cluster, '
-        'status, phase, summary, log_total, log_dropped, started_at, updated_at, completed_at) '
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        (task.id, str(getattr(task, 'vmware_id', '') or ''), str(getattr(task, 'vm_id', '') or ''),
-         str(getattr(task, 'vm_name', '') or ''), str(getattr(task, 'target_cluster', '') or ''),
-         str(getattr(task, 'status', '') or ''), str(getattr(task, 'phase', '') or ''),
-         json.dumps(summary, default=str), total, dropped, started, _now_iso(), completed))
-    conn.commit()
+    try:
+        for k, text in chunks:
+            cur.execute('INSERT OR REPLACE INTO v2p_migration_log (run_id, chunk, lines) VALUES (?, ?, ?)',
+                        (task.id, k, text))
+        if dropped != h['dropped']:
+            cur.execute('DELETE FROM v2p_migration_log WHERE run_id = ? AND chunk >= ? AND chunk < ?',
+                        (task.id, LOG_HEAD_LINES // LOG_CHUNK, (LOG_HEAD_LINES + dropped) // LOG_CHUNK))
+        cur.execute(
+            'INSERT OR REPLACE INTO v2p_migration_runs (id, vmware_id, vm_id, vm_name, target_cluster, '
+            'status, phase, summary, log_total, log_dropped, started_at, updated_at, completed_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (task.id, str(getattr(task, 'vmware_id', '') or ''), str(getattr(task, 'vm_id', '') or ''),
+             str(getattr(task, 'vm_name', '') or ''), str(getattr(task, 'target_cluster', '') or ''),
+             str(getattr(task, 'status', '') or ''), str(getattr(task, 'phase', '') or ''),
+             json.dumps(summary, default=str), total, dropped, started, _now_iso(), completed))
+        conn.commit()
+    except Exception:
+        _rollback(conn)
+        raise
     h.update(saved=total, at=time.time(), dropped=dropped)
+
+
+def _rollback(conn):
+    """MK Dec 2026 - a write that failed halfway must not leave its first statements in an open
+    transaction of this thread's connection: that one holds the write lock until the thread
+    commits (the other writers run into "database is locked"), and the next commit of the thread
+    lands log chunks without their run row"""
+    try:
+        conn.rollback()
+    except Exception as e:
+        logging.debug(f"[V2P-HISTORY] rollback: {e}")
 
 
 def _flush(task, wait=True):
@@ -318,12 +339,45 @@ def finish(task):
         _flush(task)
         h['done'] = time.time()
     except Exception as e:
-        logging.warning(f"[V2P-HISTORY] could not save migration {getattr(task, 'id', '?')}: {e}")
+        h['retry'] = time.time() + RETRY_SECONDS
+        logging.warning(f"[V2P-HISTORY] could not save migration {getattr(task, 'id', '?')}, "
+                        f"tried again in {RETRY_SECONDS} s: {e}")
         return
     try:
         prune()
     except Exception as e:
         logging.warning(f"[V2P-HISTORY] could not prune the migration history: {e}")
+
+
+def retry_finished(registry, lock, now=None):
+    """The last write of runs whose job returned while the database could not be written,
+    again once their retry time came. Returns how many went through.
+
+    MK Dec 2026 - finish() tried it once: a locked database at that moment left the run in the
+    registry for good and its row saying running with half its log, until PegaProx stopped and
+    the sweep called it interrupted. evict() still waits for this write."""
+    now = time.time() if now is None else now
+    with lock:
+        tasks = list(registry.values())
+    saved = 0
+    for t in tasks:
+        h = getattr(t, '_hist', None)
+        if not (isinstance(h, dict) and h.get('ended') and not h.get('done') and now >= h.get('retry', 0)):
+            continue
+        try:
+            _flush(t)
+            h['done'] = time.time()
+            saved += 1
+        except Exception as e:
+            h['retry'] = time.time() + RETRY_SECONDS
+            logging.warning(f"[V2P-HISTORY] could not save migration {getattr(t, 'id', '?')}, "
+                            f"tried again in {RETRY_SECONDS} s: {e}")
+    if saved:
+        try:
+            prune()
+        except Exception as e:
+            logging.warning(f"[V2P-HISTORY] could not prune the migration history: {e}")
+    return saved
 
 
 def evict(registry, lock, now=None):
@@ -347,17 +401,19 @@ def prune():
     conn = get_db().conn
     cur = conn.cursor()
     cutoff = (datetime.now() - timedelta(days=KEEP_DAYS)).isoformat()
-    ids = [r[0] for r in cur.execute(
+    ids = [(r[0],) for r in cur.execute(
         "SELECT id FROM v2p_migration_runs WHERE status != 'running' AND (started_at < ? OR id NOT IN "
         "(SELECT id FROM v2p_migration_runs ORDER BY started_at DESC, rowid DESC LIMIT ?))",
         (cutoff, KEEP_RUNS)).fetchall()]
-    for i in range(0, len(ids), 200):
-        part = ids[i:i + 200]
-        marks = ','.join('?' * len(part))
-        cur.execute(f'DELETE FROM v2p_migration_log WHERE run_id IN ({marks})', part)
-        cur.execute(f'DELETE FROM v2p_migration_runs WHERE id IN ({marks})', part)
-    if ids:
+    if not ids:
+        return 0
+    try:
+        cur.executemany('DELETE FROM v2p_migration_log WHERE run_id = ?', ids)
+        cur.executemany('DELETE FROM v2p_migration_runs WHERE id = ?', ids)
         conn.commit()
+    except Exception:
+        _rollback(conn)
+        raise
     return len(ids)
 
 
@@ -370,7 +426,8 @@ def _interrupted_source(summary):
         return ("Live Mirror had started the guest on Proxmox VE from the disks of the source: keep the source "
                 "off on ESXi, after the guest's first boot on Proxmox VE it has no network and no guest tools "
                 "there. Check the VM on Proxmox before you start the migration again.")
-    if gp.get('state') in ('shutting_down', 'shut_down'):
+    # MK Dec 2026 - go_unknown: the answer to the go got lost, the guest may have released itself
+    if gp.get('state') in ('shutting_down', 'shut_down', 'go_unknown'):
         return ("The Windows preparation had released the source guest, its static address and its ESXi guest "
                 "tools are gone: power it on in ESXi and mount the installer of its ESXi guest tools within 15 "
                 "min, its first boot task reinstalls them and puts the address back. ESXi powers it on only once "
@@ -380,11 +437,34 @@ def _interrupted_source(summary):
 
 def mark_interrupted(live_ids):
     """Rows that say running while this process holds no task for them: PegaProx stopped
-    while they ran. They read as interrupted from now on, with a line at the end of the log."""
+    while they ran. They read as interrupted from now on, with a line at the end of the log.
+
+    MK Dec 2026 - live_ids may be a callable that reads the registry: it is asked after the
+    rows were read. A run registers before its job writes its first row, so every row read
+    here whose run is alive is in that answer; a set taken before the read missed a run that
+    started in between and marked it interrupted while it ran."""
     conn = get_db().conn
     cur = conn.cursor()
     rows = cur.execute("SELECT id, phase, summary, log_total FROM v2p_migration_runs "
                        "WHERE status = 'running'").fetchall()
+    if not rows:
+        return 0
+    live_ids = set(live_ids() if callable(live_ids) else live_ids)
+    marked = 0
+    try:
+        marked = _mark_rows(cur, rows, live_ids)
+        if marked:
+            conn.commit()
+    except Exception:
+        _rollback(conn)
+        raise
+    if marked:
+        logging.info(f"[V2P-HISTORY] {marked} ESXi migration(s) cut off by a stop of PegaProx "
+                     f"marked interrupted")
+    return marked
+
+
+def _mark_rows(cur, rows, live_ids):
     marked = 0
     for r in rows:
         if r['id'] in live_ids:
@@ -416,20 +496,17 @@ def mark_interrupted(live_ids):
                     "WHERE id = ? AND status = 'running'",
                     (INTERRUPTED, json.dumps(summary, default=str), total + 1, _now_iso(), r['id']))
         marked += 1
-    if marked:
-        conn.commit()
-        logging.info(f"[V2P-HISTORY] {marked} ESXi migration(s) cut off by a stop of PegaProx "
-                     f"marked interrupted")
     return marked
 
 
 def sweep_once(live_ids):
-    """mark_interrupted, once for the database of this process."""
+    """mark_interrupted, once for the database of this process. live_ids: a set, or a callable
+    that reads the registry (see mark_interrupted)."""
     db = get_db()
     if getattr(db, '_v2p_swept', False):
         return
     try:
-        mark_interrupted(set(live_ids))
+        mark_interrupted(live_ids if callable(live_ids) else set(live_ids))
         db._v2p_swept = True
     except Exception as e:
         logging.warning(f"[V2P-HISTORY] could not check for interrupted migrations: {e}")
@@ -471,25 +548,34 @@ def as_dict(row, with_log=True):
 
 def page(exclude, visible, offset=0, limit=PAGE_DEFAULT):
     """(rows, more): a page of the stored runs the caller may see, newest first, without the
-    ids in `exclude`. visible(target_cluster, vmware_id, vm_id) is asked per run; offset counts
-    the runs the caller sees. Retention keeps the walk to about KEEP_RUNS rows."""
+    ids in `exclude`. visible(target_cluster, vmware_id, vm_id) is asked per run; offset and
+    limit count the stored runs the caller sees, those in `exclude` among them. Retention
+    keeps the walk to about KEEP_RUNS rows.
+
+    MK Dec 2026 - the runs in `exclude` (the live ones, listed before the page) take their
+    place in the count and are only left out of the answer: counted without them, a run that
+    left the registry between two pages moved every later run by one, and the next page
+    handed one out again and skipped another."""
     cur = get_db().conn.cursor()
     keys = cur.execute('SELECT id, target_cluster, vmware_id, vm_id FROM v2p_migration_runs '
                        'ORDER BY started_at DESC, rowid DESC LIMIT ?', (KEEP_RUNS * 2,)).fetchall()
     picked, seen, more = [], 0, False
     for k in keys:
-        if k['id'] in exclude or not visible(k['target_cluster'], k['vmware_id'], k['vm_id']):
+        if not visible(k['target_cluster'], k['vmware_id'], k['vm_id']):
             continue
         seen += 1
         if seen <= offset:
             continue
-        if len(picked) >= limit:
-            more = True
-            break
-        picked.append(k['id'])
-    if not picked:
-        return [], more
-    marks = ','.join('?' * len(picked))
-    rows = {r['id']: _row(r) for r in cur.execute(
-        f'SELECT * FROM v2p_migration_runs WHERE id IN ({marks})', picked).fetchall()}
-    return [rows[i] for i in picked if i in rows], more
+        if seen > offset + limit:
+            if k['id'] not in exclude:
+                more = True
+                break
+            continue
+        if k['id'] not in exclude:
+            picked.append(k['id'])
+    rows = []
+    for i in picked:
+        r = cur.execute('SELECT * FROM v2p_migration_runs WHERE id = ?', (i,)).fetchone()
+        if r is not None:
+            rows.append(_row(r))
+    return rows, more

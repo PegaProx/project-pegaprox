@@ -93,7 +93,11 @@ def abort_asked(job_id):
 
 def abort_run(job_id):
     """Ask the run of job_id under way to stop. True when a transfer into its replica was
-    cut off, False when there was none (its next step stops by itself)."""
+    cut off, False when there was none (its next step stops by itself), 'failed' when the
+    cut-off raised: the transfer may still write into the replica.
+
+    MK Dec 2026 - a cut-off that raised answered True, and the failover started the replica
+    after its short wait as though the writer were gone."""
     with _xcrepl_inflight_lock:
         if job_id not in _xcrepl_inflight:
             return False
@@ -104,7 +108,8 @@ def abort_run(job_id):
     try:
         fn()
     except Exception as e:
-        logger.warning(f"[XCREPL] Job {job_id}: the transfer under way was not cut off cleanly: {e}")
+        logger.error(f"[XCREPL] Job {job_id}: the transfer under way was not cut off: {e}")
+        return 'failed'
     logger.warning(f"[XCREPL] Job {job_id}: run stopped, its guest was failed over")
     return True
 

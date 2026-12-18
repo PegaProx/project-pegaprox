@@ -186,9 +186,19 @@ def test_warnings_want_their_codes_accepted(man, seed):
     codes = _codes(r)
     assert ('VIP_NOT_EVERYWHERE', 'warn', IDS['b']) in codes
     assert ('VIP_STALE_HOLDER', 'warn', IDS['c']) in codes
-    r = _put(man, {'enabled': True, 'v4': VIP, 'accept': ['VIP_NOT_EVERYWHERE']})
+    not_b = {'code': 'VIP_NOT_EVERYWHERE', 'member': IDS['b']}
+    stale_c = {'code': 'VIP_STALE_HOLDER', 'member': IDS['c']}
+    r = _put(man, {'enabled': True, 'v4': VIP, 'accept_warnings': [not_b]})
     assert r.status_code == 409 and r.get_json()['code'] == 'HA_VIP_CONFIRM'
-    r = _put(man, {'enabled': True, 'v4': VIP, 'accept': ['VIP_NOT_EVERYWHERE', 'VIP_STALE_HOLDER']})
+    # MK Dec 2026 - a tick goes with the member it was given for: the same codes about other
+    # members, or by the code alone, are warnings nobody has read
+    for said in ({'accept_warnings': [dict(not_b, member=IDS['c']), dict(stale_c, member=IDS['b'])]},
+                 {'accept': ['VIP_NOT_EVERYWHERE', 'VIP_STALE_HOLDER']},
+                 {'accept_warnings': ['VIP_NOT_EVERYWHERE', 'VIP_STALE_HOLDER']}):
+        r = _put(man, dict({'enabled': True, 'v4': VIP}, **said))
+        assert r.status_code == 409 and r.get_json()['code'] == 'HA_VIP_CONFIRM', said
+    assert 'vip' not in man.g.file('a')
+    r = _put(man, {'enabled': True, 'v4': VIP, 'accept_warnings': [not_b, stale_c]})
     assert r.status_code == 200, r.data
 
 
@@ -219,7 +229,8 @@ def test_a_members_own_address_is_refused_whatever_its_url_names(man, seed):
     assert ('VIP_IS_MEMBER', 'block', IDS['b']) in codes, codes
     assert 'is an address of https://standby.example:5000 on ens18' in str(r.get_json()['findings'])
     assert not [c for c in codes if c[0] == 'VIP_STALE_HOLDER']
-    r = _put(man, {'enabled': True, 'v4': ip_of('b'), 'accept': ['VIP_STALE_HOLDER']})
+    r = _put(man, {'enabled': True, 'v4': ip_of('b'), 'accept_warnings': [{'code': 'VIP_STALE_HOLDER',
+                                                                             'member': IDS['b']}]})
     assert r.status_code == 409 and r.get_json()['code'] == 'HA_VIP_REFUSED'
     assert 'vip' not in man.g.file('a')
     # the same for IPv6, and with nobody answering (b is down)
@@ -619,3 +630,21 @@ def test_the_metrics_say_who_holds_it(man, seed, monkeypatch):
         body = man.g.api.anon().get('/api/metrics').get_data(as_text=True)
     assert 'pegaprox_ha_vip_held{family="v4"} 0' in body
     assert body.count('# TYPE pegaprox_ha_vip_held gauge') == 1
+
+
+def test_an_anonymous_scrape_metrics_public_lets_in_does_not_learn_who_holds_it(man, seed, monkeypatch):
+    """Who holds the virtual IP and whether another host answers for it is HA state of the
+    instance, as the host series are: a scrape metrics_public lets in without a token gets
+    the families and no series, one that named itself gets them."""
+    import pegaprox.api.metrics_exporter as mx
+    man.form(seed)
+    monkeypatch.setattr(mx, '_auth_ok', lambda: 'public')
+    with man.g.at('a'):
+        body = man.g.api.anon().get('/api/metrics').get_data(as_text=True)
+    assert '# TYPE pegaprox_ha_vip_held gauge' in body
+    assert '# TYPE pegaprox_ha_vip_conflict gauge' in body
+    assert 'pegaprox_ha_vip_held{' not in body and 'pegaprox_ha_vip_conflict{' not in body
+    monkeypatch.setattr(mx, '_auth_ok', lambda: 'token')
+    with man.g.at('a'):
+        body = man.g.api.anon().get('/api/metrics').get_data(as_text=True)
+    assert 'pegaprox_ha_vip_held{family="v4"} 1' in body

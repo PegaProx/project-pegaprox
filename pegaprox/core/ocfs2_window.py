@@ -334,17 +334,18 @@ def up(run, shells, d, w, stopped):
         up_now = [n for n in stopped if n not in bad_nodes]
         got = FL._on(shells, up_now, ocfs2_steps.verify(d['name']))
         for n, r in sorted(got.items()):
-            if not r.get('ok') or r.get('cluster_conf') != gen or r.get('configfs') != cfs:
+            why = runs_why(r, gen, cfs)
+            if why:
                 bad_nodes.add(n)
-                left.append(f"{n} does not run the domain as PegaProx has it"
-                            + ('' if r.get('ok') else f": {r.get('error')}"))
+                left.append(f"{n} does not run the domain as PegaProx has it: {why}")
         fine = [n for n in up_now if n not in bad_nodes]
         if fine:
             run.log(step, 'ok', f"o2cb runs the domain on {', '.join(fine)}")
     step = 'release'
     _go_on(run, step, said)
     res = FL._on(shells, nodes, ocfs2_steps.units(['leave-release']))
-    bad_nodes.update(n for n, r in res.items() if not r.get('ok'))
+    marked = sorted(n for n, r in res.items() if not r.get('ok'))
+    bad_nodes.update(marked)
     left += _failed(res, 'the maintenance marker stays', '; rejoin it')
     released = [n for n in nodes if n not in bad_nodes]
     if released:
@@ -363,8 +364,34 @@ def up(run, shells, d, w, stopped):
             probed = FL._on(shells, ok, ocfs2_steps.probe(sid, io_uring=False))
             left += _failed(probed, f'the O_DIRECT probe of {sid} failed')
     if left:
-        run.log('up', 'failed', '; '.join(left) + '. The retry timer mounts what is left once o2cb runs')
+        # MK Dec 2026 - the retry timer mounts nothing on a node that keeps the marker: that one
+        # needs its rejoin (or a reboot), the others get what is left from the timer
+        after = []
+        timer = [n for n in nodes if n not in marked]
+        if timer:
+            after.append(f"the retry timer mounts what is left on {', '.join(timer)} once o2cb runs there")
+        if marked:
+            after.append(f"{', '.join(marked)} keep{'s' if len(marked) == 1 else ''} the maintenance marker and "
+                         f"mount{'s' if len(marked) == 1 else ''} nothing until rejoined or rebooted")
+        text = '; '.join(after)
+        run.log('up', 'failed', '; '.join(left) + '. ' + text[:1].upper() + text[1:])
     return left
+
+
+def runs_why(r, gen, cfs):
+    """Why a verify answer does not show a node that runs the domain as PegaProx has it, None
+    when it does. MK Dec 2026 - the files and configfs alone passed a node whose o2cb.service
+    was not active or whose heartbeat could not be told, and no alert followed."""
+    if not r.get('ok'):
+        return r.get('error') or 'no answer'
+    if r.get('cluster_conf') != gen or r.get('configfs') != cfs:
+        return 'cluster.conf or configfs is not the one of the domain'
+    if r.get('o2cb') != 'active':
+        return f"o2cb.service is {r.get('o2cb') or 'not known to systemd'}"
+    hb = r.get('heartbeat') or {}
+    if not hb.get('live_regions'):
+        return 'its heartbeat runs on no region' if hb else 'its heartbeat could not be read'
+    return None
 
 
 def down_why(r, gen):

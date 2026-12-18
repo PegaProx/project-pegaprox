@@ -86,6 +86,31 @@ def test_a_line_of_a_whole_page_is_cut(db, quiet):
     assert t.log_lines[-1].endswith('more characters)')
 
 
+class _OtherThreadFirst:
+    """The history lock, with a line of the disk monitor's thread appended right before the
+    first caller gets it: what a thread switch between an append and its cut looks like."""
+
+    def __init__(self, real, task):
+        self.real, self.task, self.fired = real, task, False
+
+    def __enter__(self):
+        if not self.fired:
+            self.fired = True
+            self.task.log_lines.append('[00:00:00] copy at 40%')
+        return self.real.__enter__()
+
+    def __exit__(self, *exc):
+        return self.real.__exit__(*exc)
+
+
+def test_a_long_line_is_cut_even_when_another_thread_logs_right_after_it(db, quiet, monkeypatch):
+    t = _task()
+    monkeypatch.setattr(hist, '_lock', _OtherThreadFirst(hist._lock, t))
+    t.log('x' * 10000)
+    assert '[00:00:00] copy at 40%' in t.log_lines
+    assert all(len(x) < hist.LINE_MAX_CHARS + 60 for x in t.log_lines), [len(x) for x in t.log_lines]
+
+
 # -- reading from an offset -------------------------------------------------------------------
 
 def test_reads_from_an_offset_hand_out_each_line_once(db):
@@ -177,6 +202,65 @@ def test_a_line_from_another_thread_leaves_a_write_under_way_alone(db, monkeypat
         lk.release()
     _fill(t, 1, start=300)
     assert saves == [301]
+
+
+class _FailingAt:
+    """The database connection, with the statement that holds `word` refused"""
+
+    def __init__(self, conn, word):
+        self.conn, self.word = conn, word
+
+    def cursor(self):
+        cur, word = self.conn.cursor(), self.word
+
+        class _Cur:
+            def execute(self, sql, *a):
+                if word in sql:
+                    raise RuntimeError('disk I/O error')
+                return cur.execute(sql, *a)
+
+            def executemany(self, sql, *a):
+                if word in sql:
+                    raise RuntimeError('disk I/O error')
+                return cur.executemany(sql, *a)
+        return _Cur()
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+
+def test_a_write_that_fails_halfway_leaves_no_transaction_open(db, monkeypatch):
+    # the log chunks went in, the run row was refused: without a rollback the thread's
+    # connection kept the write lock and its next commit landed the chunks without their row
+    real, real_get_db = db.conn, hist.get_db
+    _stored('done1')
+    cut = _task('cut1')
+    hist.track(cut)
+
+    def refusing(word):
+        monkeypatch.setattr(hist, 'get_db', lambda: types.SimpleNamespace(conn=_FailingAt(real, word)))
+    t = _task('half1')
+    _fill(t, 3)
+    t._hist = {'saved': 0, 'dropped': 0}
+    refusing('v2p_migration_runs (id')
+    with pytest.raises(RuntimeError):
+        hist._save(t)
+    assert real.in_transaction is False
+    real.commit()
+    assert 'half1' not in {r['run_id'] for r in _rows(db, 'v2p_migration_log')}
+    # the sweep of interrupted runs and the pruning roll back the same way
+    refusing('UPDATE v2p_migration_runs')
+    with pytest.raises(RuntimeError):
+        hist.mark_interrupted(set())
+    assert real.in_transaction is False
+    monkeypatch.setattr(hist, 'KEEP_RUNS', 0)
+    refusing('DELETE FROM v2p_migration_runs')
+    with pytest.raises(RuntimeError):
+        hist.prune()
+    assert real.in_transaction is False
+    monkeypatch.setattr(hist, 'get_db', real_get_db)
+    assert {r['run_id'] for r in _rows(db, 'v2p_migration_log')} == {'done1'}
+    assert hist.load('cut1')['status'] == 'running'
 
 
 def test_the_stored_log_reads_like_the_live_one(db):
@@ -353,12 +437,13 @@ def test_the_list_answers_live_runs_then_a_page_of_stored_ones(estate):
     live = _task('live1')
     estate.reg['live1'] = live
     hist.track(live)
+    # MK Dec 2026 - the page counts live1's row too (the newest), and leaves it out of the answer
     r = admin.get('/api/vmware/migrations?limit=3')
-    assert _ids(r) == ['live1', 's6', 's5', 's4'] and r.headers['X-History-More'] == '1'
+    assert _ids(r) == ['live1', 's6', 's5'] and r.headers['X-History-More'] == '1'
     r = admin.get('/api/vmware/migrations?limit=3&offset=3')
-    assert _ids(r) == ['live1', 's3', 's2', 's1'] and r.headers['X-History-More'] == '1'
+    assert _ids(r) == ['live1', 's4', 's3', 's2'] and r.headers['X-History-More'] == '1'
     r = admin.get('/api/vmware/migrations?limit=3&offset=6')
-    assert _ids(r) == ['live1', 's0'] and r.headers['X-History-More'] == '0'
+    assert _ids(r) == ['live1', 's1', 's0'] and r.headers['X-History-More'] == '0'
     assert _ids(admin.get('/api/vmware/migrations?limit=0')) == ['live1']
     # the default page, the live run once
     assert _ids(admin.get('/api/vmware/migrations')) == ['live1'] + [f's{i}' for i in range(6, -1, -1)]
@@ -466,6 +551,67 @@ def test_a_run_whose_job_never_started_is_saved_and_leaves_the_registry(estate):
     estate.reg['ran1'] = ran
     vmw._never_ran('ran1')
     assert ran.status == 'completed' and not hasattr(ran, '_hist') and hist.load('ran1') is None
+
+
+def test_a_last_write_that_failed_is_tried_again_and_the_run_leaves_the_registry_after_it(estate, monkeypatch):
+    admin = estate.api.as_user(estate.users['admin'])
+    t = _task('late1')
+    estate.reg['late1'] = t
+    hist.track(t)
+    _fill(t, 3)
+    t.status, t.phase = 'completed', 'completed'
+    real = hist._save
+
+    def _locked(task):
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(hist, '_save', _locked)
+    hist.finish(t)
+    assert not t._hist['done'] and t._hist['retry'] > time.time()
+    monkeypatch.setattr(hist, '_save', real)
+    # not before its retry time
+    admin.get('/api/vmware/migrations')
+    assert not t._hist['done'] and hist.load('late1')['status'] == 'running'
+    t._hist['retry'] -= hist.RETRY_SECONDS + 1
+    admin.get('/api/vmware/migrations')
+    assert t._hist['done'] and hist.load('late1')['status'] == 'completed'
+    assert hist.load('late1')['log_total'] == 3
+    t._hist['done'] -= hist.EVICT_AFTER + 1
+    assert _ids(admin.get('/api/vmware/migrations')) == ['late1'] and 'late1' not in estate.reg
+
+
+def test_a_run_that_starts_while_the_first_sweep_runs_is_not_called_interrupted(estate, monkeypatch):
+    from pegaprox.api import vmware as vmw
+    started = _task('new1')
+    real_get_db = hist.get_db
+    state = {'done': False}
+
+    def get_db():
+        # the run registers and writes its first row after the route looked, before the sweep reads
+        if not state['done']:
+            state['done'] = True
+            estate.reg['new1'] = started
+            hist.track(started)
+        return real_get_db()
+    monkeypatch.setattr(hist, 'get_db', get_db)
+    estate.db._v2p_swept = False
+    vmw._v2p_history_ready()
+    assert estate.db._v2p_swept
+    assert hist.load('new1')['status'] == 'running'
+
+
+def test_the_pages_stay_put_when_a_run_leaves_the_registry_between_them(estate):
+    admin = estate.api.as_user(estate.users['admin'])
+    for i in range(3):
+        _stored(f's{i}', ago=100 - i)
+    ended = _stored('ended1')
+    estate.reg['ended1'] = ended
+    got = _ids(admin.get('/api/vmware/migrations?limit=1'))
+    assert got == ['ended1']
+    ended._hist['done'] -= hist.EVICT_AFTER + 1
+    for off in (1, 2, 3):
+        got += _ids(admin.get(f'/api/vmware/migrations?limit=1&offset={off}'))
+    assert 'ended1' not in estate.reg
+    assert got == ['ended1', 's2', 's1', 's0']
 
 
 def test_a_run_that_never_started_and_could_not_be_saved_stays_and_raises_nothing(estate, monkeypatch):

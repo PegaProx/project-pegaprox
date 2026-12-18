@@ -126,3 +126,52 @@ def test_a_target_removed_while_held_leaves_nothing_behind(forwarder, monkeypatc
     monkeypatch.setattr(siem, '_list_enabled', lambda: [dict(TARGETS[1])])
     run(1, start=10)
     assert siem._held == {}
+
+
+# MK Dec 2026 - a target that answers a test, or gets a new endpoint, is not held back any more
+
+@pytest.fixture
+def held_target(api, seed, monkeypatch):
+    monkeypatch.setattr(siem, '_held', {}, raising=False)
+    monkeypatch.setattr(siem, '_hold_epoch', {}, raising=False)
+    admin = api.as_user(seed.user('root', role='admin'))
+    r = admin.post('/api/siem/targets', json={'name': 'soc', 'type': 'syslog_tcp', 'endpoint': '10.0.0.9:514'})
+    assert r.status_code == 200, r.get_data(as_text=True)
+    tid = r.get_json()['target']['id']
+    siem._held[tid] = {'until': time.monotonic() + 300, 'wait': 300.0, 'skipped': 7}
+    return admin, tid
+
+
+def test_a_test_that_gets_through_ends_the_hold(held_target, monkeypatch):
+    admin, tid = held_target
+    monkeypatch.setattr(siem, '_deliver_one', lambda target, event, note='': False)
+    assert admin.post(f'/api/siem/targets/{tid}/test').get_json()['ok'] is False
+    assert tid in siem._held, 'a test that failed changes nothing'
+    monkeypatch.setattr(siem, '_deliver_one', lambda target, event, note='': True)
+    assert admin.post(f'/api/siem/targets/{tid}/test').get_json()['ok'] is True
+    assert tid not in siem._held
+
+
+def test_a_new_endpoint_ends_the_hold_and_a_new_name_does_not(held_target):
+    admin, tid = held_target
+    assert admin.put(f'/api/siem/targets/{tid}', json={'name': 'soc-2'}).status_code == 200
+    assert tid in siem._held
+    assert admin.put(f'/api/siem/targets/{tid}', json={'endpoint': '10.0.0.10:514'}).status_code == 200
+    assert tid not in siem._held
+
+
+def test_a_send_on_its_way_when_the_hold_ended_does_not_set_it_again(monkeypatch):
+    monkeypatch.setattr(siem, '_held', {}, raising=False)
+    monkeypatch.setattr(siem, '_hold_epoch', {}, raising=False)
+    monkeypatch.setattr(siem, '_SLOW_FAIL_S', 0.03, raising=False)
+    monkeypatch.setattr(siem, '_record_result', lambda *a, **k: None)
+
+    def slow(target, event):
+        # the admin fixes the target while this send to the old address waits out its timeout
+        # (a build without the release just has no hold to end yet)
+        getattr(siem, '_release_hold', lambda tid: None)('t1')
+        time.sleep(0.06)
+        raise TimeoutError('timed out')
+    monkeypatch.setitem(siem._DISPATCH, 'syslog_tcp', slow)
+    assert siem._deliver_or_hold({'id': 't1', 'name': 'soc', 'type': 'syslog_tcp'}, {'action': 'e0'}) is False
+    assert 't1' not in siem._held

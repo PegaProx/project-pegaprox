@@ -215,22 +215,58 @@
 
         // A bulk migration or batch restore that still has guests waiting is one queued row.
         // The guests on their way are real PVE tasks already and are not counted twice.
+        // LW Dec 2026 - so is an ESXi bulk run (esxibulk), on its target cluster; the guests it started are
+        // ESXi migrations (esxi), each a row of its own: every run this instance holds, running or just ended
         function crJobRows(kind, job) {
             if (!job || !Array.isArray(job.runs)) return [];
+            if (kind === 'esxi') return job.runs.filter(m => m && m.id).map(crEsxiTaskRow);
             const out = [];
             job.runs.forEach(r => {
                 const c = (r && r.counts) || {};
                 if (!r || r.state !== 'running' || !(c.wait > 0)) return;
                 const total = r.total || 0;
+                const s = kind === 'esxibulk' ? (r.settings || {}) : null;
                 out.push({
                     upid: `${kind}:${r.id}`, _job: kind, _run: r, status: 'queued',
-                    type: kind === 'bulk' ? 'bulkmigrate' : 'batchrestore',
-                    cluster_id: r.cluster_id, node: r.node || '', pegaprox_user: r.user || '', starttime: r.created || null,
+                    type: kind === 'bulk' ? 'bulkmigrate' : s ? 'esxibulkmigrate' : 'batchrestore',
+                    cluster_id: s ? s.target_cluster : r.cluster_id, node: (s ? s.target_node : r.node) || '',
+                    pegaprox_user: r.user || '', starttime: r.created || null,
                     _wait: c.wait, _total: total,
                     _over: Math.max(0, total - c.wait - (Array.isArray(r.current) ? r.current.length : 0)),
                 });
             });
             return out;
+        }
+
+        // an ESXi migration as a task: the state of its status (interrupted is cut off, as a PVE task by a signal),
+        // a run done with warnings says WARNINGS as PVE does, the percentage it reports while it copies
+        const CR_TC_ESXI_STATE = { running: 'running', completed: 'completed', failed: 'failed', cancelled: 'cancelled', interrupted: 'cancelled' };
+        const crTcSec = (iso) => { const v = iso ? Date.parse(iso) : NaN; return Number.isFinite(v) ? Math.floor(v / 1000) : null; };
+        function crEsxiTaskRow(m) {
+            const warned = m.status === 'completed' ? (m.warnings || []).length : 0;
+            const pct = Number(m.progress);
+            return {
+                upid: `esxi:${m.id}`, _job: 'esxi', _run: m, type: 'esximigrate',
+                status: CR_TC_ESXI_STATE[m.status] || 'failed',
+                exitstatus: m.status === 'completed' ? (warned ? `WARNINGS: ${warned}` : 'OK') : undefined,
+                cluster_id: m.target_cluster || '', node: m.target_node || '',
+                starttime: crTcSec(m.started_at), endtime: m.status === 'running' ? null : crTcSec(m.completed_at),
+                _name: m.vm_name || m.vm_id || '', _hold: crEsxiHolds(m),
+                _pct: m.status === 'running' && Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : null,
+            };
+        }
+        // what an ESXi migration got to, in the words of the ESXi page
+        function crEsxiTaskText(t, m, clusterName) {
+            if (crEsxiHolds(m)) return t('crEsxiRunAwaiting');
+            if (m.status === 'running') return crEsxiPhase(t, m.phase);
+            if (m.status === 'completed') {
+                const n = (m.warnings || []).length;
+                return [crFill(t('crEsxiRunLanded'), { vmid: m.proxmox_vmid != null ? m.proxmox_vmid : '-', cluster: clusterName(m.target_cluster) || '-' }),
+                        n ? (n === 1 ? t('crEsxiWizWarnOne') : crFill(t('crEsxiWizWarnN'), { n })) : ''].filter(Boolean).join(', ');
+            }
+            if (m.status === 'interrupted') return crFill(t('crEsxiRunStopped'), { phase: crEsxiPhase(t, m.phase) || '-' });
+            if (m.status === 'cancelled') return t('phaseCancelled');
+            return m.error || t('failed');
         }
 
         // guests by VMID, per inventory list
@@ -259,8 +295,21 @@
         function crTaskTarget(row, nav) {
             if (!row || !nav) return null;
             const cid = row.cluster_id;
+            // an ESXi migration names its guest; the VM it left on Proxmox VE opens when the inventory has it
+            if (row._job === 'esxi') {
+                const m = row._run || {};
+                const vmid = m.status === 'completed' && m.proxmox_vmid != null ? String(m.proxmox_vmid) : '';
+                const g = vmid ? crGuestMap(nav.guestsOf && nav.guestsOf(cid)) : null;
+                const guest = g && g.get(vmid);
+                const text = [row._name, m.vm_id, vmid, nav.esxiHost ? nav.esxiHost(m.vmware_id) : ''].join(' ');
+                return guest ? { kind: 'guest', guest, label: `${guest.name || row._name} (${vmid})`, text } : { kind: 'text', label: row._name, text };
+            }
             if (row._job) {
                 const r = row._run || {};
+                if (row._job === 'esxibulk') {
+                    const label = [nav.esxiHost ? nav.esxiHost(r.vmware_id) : r.vmware_name, (r.settings || {}).target_node].filter(Boolean).join(' → ');
+                    return { kind: 'text', label, text: label };
+                }
                 return { kind: 'text', label: row._job === 'bulk' ? (r.target ? `→ ${r.target}` : '') : (r.storage || '') };
             }
             // the portal rows of the audit log carry vmid 0 for "no guest"; classic shows a VMID only when it is set
@@ -314,13 +363,17 @@
             };
         }
 
+        // the registries of what waits to start, and the ESXi migrations this instance holds (limit 0: none of the
+        // stored ones), which answers a list
+        const CR_TC_JOBS = { bulk: 'bulk-migrations', restore: 'batch-restores', esxi: 'vmware/migrations?limit=0', esxibulk: 'vmware/bulk-migrate' };
         function crReadJobsJob(authFetch, kind, signal) {
             return async () => {
-                const res = await authFetch(`${API_URL}/${kind === 'bulk' ? 'bulk-migrations' : 'batch-restores'}`, { signal });
+                const res = await authFetch(`${API_URL}/${CR_TC_JOBS[kind]}`, { signal });
                 if (signal.aborted) return;
                 const data = res && res.ok ? await res.json().catch(() => null) : null;
                 if (signal.aborted) return;
-                crTaskFeed.jobs(kind, data && Array.isArray(data.runs) ? data.runs : null, res ? res.status : 0);
+                const runs = Array.isArray(data) ? data : data && Array.isArray(data.runs) ? data.runs : null;
+                crTaskFeed.jobs(kind, runs, res ? res.status : 0);
             };
         }
 
@@ -400,7 +453,7 @@
         }
 
         function CrTaskProgress({ task, pct, t }) {
-            if (task._job) {
+            if (task._job && task._job !== 'esxi') {
                 const v = task._total ? Math.round(task._over * 100 / task._total) : 0;
                 const label = t('crUsedOf').replace('{used}', task._over).replace('{total}', task._total);
                 return (
@@ -535,6 +588,8 @@
             fmtRef.current = { type: formatTaskType, dur: formatDuration };
             const authFetch = nav && nav.authFetch;
             const clusters = nav && Array.isArray(nav.clusters) ? nav.clusters : [];
+            // LW Dec 2026 - the ESXi migrations, for an account that reads them while there is an ESXi host
+            const esxiOn = !!(nav && nav.esxiRuns);
             const ids = clusters.map(c => c.id).join(',');
 
             const ver = React.useSyncExternalStore(crTaskFeed.subscribe, crTaskFeed.version);
@@ -580,7 +635,7 @@
                         return m && crTaskState(r) === 'running' ? { ...r, ...m } : r;
                     });
                 }
-                ['bulk', 'restore'].forEach(kind => crJobRows(kind, crTaskFeed.job(kind)).forEach(r => {
+                ['bulk', 'restore', ...(esxiOn ? ['esxibulk', 'esxi'] : [])].forEach(kind => crJobRows(kind, crTaskFeed.job(kind)).forEach(r => {
                     if (scope === 'all' || r.cluster_id === clusterId) list.push(r);
                 }));
                 const all = list.length;
@@ -589,7 +644,7 @@
                 }
                 list.sort((a, b) => (b.starttime || 0) - (a.starttime || 0) || String(a.upid).localeCompare(String(b.upid)));
                 return { list, clearedN: all - list.length };
-            }, [scope, clusterId, tasks, ver, ids, cleared]);
+            }, [scope, clusterId, tasks, ver, ids, cleared, esxiOn]);
             const counts = useMemo(() => crTaskCounts(rows), [rows]);
 
             // --- reads on open and on refresh, never on a timer ---
@@ -621,6 +676,10 @@
                 if (!authFetch) return;
                 if (may('vm.view')) crTcQueue.run(crReadJobsJob(authFetch, 'bulk', signal), signal);
                 if (may('backup.view')) crTcQueue.run(crReadJobsJob(authFetch, 'restore', signal), signal);
+                if (navRef.current && navRef.current.esxiRuns) {
+                    crTcQueue.run(crReadJobsJob(authFetch, 'esxi', signal), signal);
+                    crTcQueue.run(crReadJobsJob(authFetch, 'esxibulk', signal), signal);
+                }
             };
             // the other clusters: nothing for one the stream keeps live, or (on open) one read a moment ago
             const readClusters = (signal, onOpen) => {
@@ -731,6 +790,7 @@
             const dialogLog = crUseTaskLog(dialogRow, !!dialogRow, authFetch, t);
             const pctOf = (r) => {
                 if (crTaskState(r) !== 'running') return null;
+                if (r._job === 'esxi') return r._pct;
                 const k = crTaskKey(r);
                 if (k === dialogKey) return crParseProgress(dialogLog.lines);
                 if (paneRow && k === logKey) return crParseProgress(paneLog.lines);
@@ -757,6 +817,12 @@
                 if (el && el.isConnected && el.focus) el.focus({ preventScroll: true });
             };
             const openRow = (r) => {
+                // an ESXi migration opens in its panel on the page of its host, a bulk run as its row there
+                if (r._job === 'esxi' || r._job === 'esxibulk') {
+                    const go = nav && (r._job === 'esxi' ? nav.openEsxiRun : nav.openEsxiBulk);
+                    if (go && go(r._run)) setExpanded(false);
+                    return;
+                }
                 if (r._job === 'bulk' && nav && nav.openBulkRun) {
                     // the run's own dialog sits under the drawer
                     setExpanded(false);
@@ -850,6 +916,24 @@
                 window.addEventListener('resize', fit);
                 return () => window.removeEventListener('resize', fit);
             }, []);
+            // LW Dec 2026 (#1448) - the open drawer as tall as it is, for the dialogs to end above it
+            // (--cr-layer-bottom): only the bar was counted, so the open list lay over the lower end
+            // of a dialog and its buttons. A resize of the drawer moves it along
+            React.useLayoutEffect(() => {
+                const el = rootRef.current;
+                if (!expanded || !el) return undefined;
+                const body = document.body;
+                const put = () => body.style.setProperty('--cr-tc-h', `${Math.ceil(el.getBoundingClientRect().height)}px`);
+                put();
+                body.dataset.crTcOpen = '1';
+                const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(put) : null;
+                if (ro) ro.observe(el);
+                return () => {
+                    if (ro) ro.disconnect();
+                    delete body.dataset.crTcOpen;
+                    body.style.removeProperty('--cr-tc-h');
+                };
+            }, [expanded]);
 
             // Escape: the dialog first, then the cluster list, the log pane, then the drawer.
             // The dialog is modal, so Tab stays in it
@@ -889,6 +973,8 @@
             function crOpLabel(r) {
                 if (r._job === 'bulk') return t('crTaskQueuedBulk');
                 if (r._job === 'restore') return t('crTaskQueuedRestore');
+                if (r._job === 'esxi') return t('crTaskEsxiMigrate');
+                if (r._job === 'esxibulk') return t('crTaskQueuedEsxiBulk');
                 return fmtRef.current.type ? fmtRef.current.type(r.type) : (r.type || '');
             }
             const clusterNameOf = (cid) => {
@@ -905,6 +991,7 @@
                 else if (tg.kind === 'storage' && n.openStorage) n.openStorage(r.cluster_id, tg.store, tg.node);
             };
             const resultOf = (r) => {
+                if (r._job === 'esxi') return crEsxiTaskText(t, r._run || {}, clusterNameOf);
                 if (r._job) return t('crTaskWaiting').replace('{n}', r._wait).replace('{total}', r._total);
                 const s = crTaskState(r);
                 return s === 'running' || s === 'queued' ? '' : crTaskResult(r);
@@ -965,7 +1052,7 @@
                       const logged = !r._job && r.node && r.upid && (s === 'failed' || s === 'cancelled' || tone === 'warning');
                       return (
                           <span className="cr-tc-resultcell">
-                              {text && <span className={`cr-tc-result cr-tc-result-${r._job ? 'neutral' : tone}`} title={text}>{text}</span>}
+                              {text && <span className={`cr-tc-result cr-tc-result-${r._job === 'esxi' ? (r._hold ? 'warning' : tone) : r._job ? 'neutral' : tone}`} title={text}>{text}</span>}
                               {logged && (
                                   <button type="button" className="cr-tc-link cr-tc-showlog" tabIndex={-1} onClick={go(() => showLog(r))}
                                       data-cr-tc-showlog="">{t('crTaskShowLog')}</button>
@@ -979,7 +1066,9 @@
                 const items = [];
                 if (!r._job) items.push({ label: t('crTaskDetails'), icon: <Icons.Info className="w-3.5 h-3.5" />, onClick: () => openDialog(r) });
                 if (!r._job && r.node && r.upid) items.push({ label: t('crTaskShowLog'), icon: <Icons.FileText className="w-3.5 h-3.5" />, onClick: () => showLog(r) });
-                if (r._job === 'bulk' && nav && nav.openBulkRun) items.push({ label: t('crOpen'), icon: <Icons.ArrowRight className="w-3.5 h-3.5" />, onClick: () => openRow(r) });
+                if ((r._job === 'bulk' && nav && nav.openBulkRun) || ((r._job === 'esxi' || r._job === 'esxibulk') && nav && nav.openEsxiRun)) {
+                    items.push({ label: t('crOpen'), icon: <Icons.ArrowRight className="w-3.5 h-3.5" />, onClick: () => openRow(r) });
+                }
                 const tg = crTaskTarget(r, navRef.current);
                 if (tg && tg.kind !== 'text') {
                     items.push({ separator: true });
@@ -994,18 +1083,21 @@
 
             // --- what the bar says ---
             // LW Nov 2026 - the task that runs now, newest first; with none running the newest one, said as the last
-            const running = rows.filter(r => !r._job && crTaskState(r) === 'running');
-            const latest = running[0] || rows.find(r => !r._job) || null;
+            // an ESXi migration is a task that runs as well; the rows of what waits to start are none
+            const isTask = (r) => !r._job || r._job === 'esxi';
+            const running = rows.filter(r => isTask(r) && crTaskState(r) === 'running');
+            const latest = running[0] || rows.find(isTask) || null;
             const latestRuns = !!running[0];
             const scopeText = scope === 'cluster' ? (clusterName || '') : t('allClusters');
             // Queued is what the two job registries said: a number only once one of them was read
-            const jobKinds = [['bulk', 'vm.view'], ['restore', 'backup.view']].filter(([, p]) => may(p)).map(([k]) => k);
+            const pveKinds = [['bulk', 'vm.view'], ['restore', 'backup.view']].filter(([, p]) => may(p)).map(([k]) => k);
+            const jobKinds = [...pveKinds, ...(esxiOn ? ['esxibulk'] : [])];
             const jobsRead = jobKinds.map(k => crTaskFeed.job(k)).filter(j => j && j.state === 'ok');
             const jobsState = !jobKinds.length ? 'denied' : jobsRead.length ? 'read' : 'unread';
             const queuedHint = t('crTaskQueuedHint') + ' ' + (jobsState === 'denied' ? t('crTcJobsNoAccess')
                 : jobsState === 'read'
                     ? t('crTaskJobsReadAt').replace('{time}', new Date(Math.max(...jobsRead.map(j => j.at || 0))).toLocaleTimeString(crLocale()))
-                        + (jobsRead.length < jobKinds.length || jobKinds.length < 2 ? ' ' + t('crTcJobsPart') : '')
+                        + (jobsRead.length < jobKinds.length || pveKinds.length < 2 ? ' ' + t('crTcJobsPart') : '')
                     : t('crTaskJobsNotRead'));
             const coverText = scope === 'all' && connected.length
                 ? t('crTaskReadOf').replace('{n}', covered).replace('{m}', connected.length) : '';
@@ -1035,8 +1127,10 @@
             const failText = !tasks.length && ownFailed
                 ? crFill(t(own.state === 'denied' ? 'crTcReadDenied' : 'crTcReadFailed'), { code: own.code ? `HTTP ${own.code}` : t('crTcNoAnswer'), cluster: clusterName || '' })
                 : '';
+            // the ESXi migrations that could not be read are not none
+            const esxiJob = esxiOn ? crTaskFeed.job('esxi') : null;
             const windowText = [countsUnread ? (scope === 'cluster' && failText ? failText : t('crTcNotRead')) : t('crTcWindow'),
-                                scope === 'all' ? failText : '', expanded ? '' : coverText,
+                                scope === 'all' ? failText : '', esxiJob && esxiJob.state !== 'ok' ? t('crTcEsxiFailed') : '', expanded ? '' : coverText,
                                 clearedN ? t('crTcCleared').replace('{n}', clearedN) : '']
                 .filter(Boolean).join(' · ');
 
@@ -1111,7 +1205,7 @@
                                 <span className="cr-tc-latest" id="cr-tc-latest" data-cr-tc-latest="" data-cr-tc-latest-state={latestRuns ? 'running' : 'last'}>
                                     <span className={`cr-dot cr-dot-${crTaskTone(latest)}`} aria-hidden="true" />
                                     {!latestRuns && <span className="cr-muted">{t('crTcLast')}</span>}
-                                    <span className="cr-strong">{crOpLabel(latest)}{latest.vmid ? ` (${latest.vmid})` : ''}</span>
+                                    <span className="cr-strong">{crOpLabel(latest)}{latest.vmid ? ` (${latest.vmid})` : latest._name ? ` (${latest._name})` : ''}</span>
                                     {latest.node && <span className="cr-muted">{latest.node}</span>}
                                     <span className="cr-muted" data-cr-tc-latest-cluster="">{clusterNameOf(latest.cluster_id)}</span>
                                     {/* a start time, not a live duration: the collapsed bar keeps no 1 s beat */}

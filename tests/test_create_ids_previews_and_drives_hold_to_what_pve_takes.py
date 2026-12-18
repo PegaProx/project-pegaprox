@@ -264,7 +264,7 @@ def test_the_bodies_say_the_mtu_gap_and_what_a_container_needs():
     assert mtu['anyOf'] == [{'enum': [1]}, {'minimum': 576, 'maximum': 65520}]
     ct = c.ct_body()
     assert ct['required'] == ['template']
-    assert ct['anyOf'] == [{'required': ['password']}, {'required': ['ssh_public_keys']}, {'required': ['ssh_key']}]
+    assert ct['anyOf'] == c.CT_CREDENTIAL
     doc = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'docs', 'openapi.json'), encoding='utf-8'))
     for kind in ('qemu', 'lxc'):
         for tail in ('', '/preview'):
@@ -274,3 +274,48 @@ def test_the_bodies_say_the_mtu_gap_and_what_a_container_needs():
                 assert sch['properties']['net_mtu'] == mtu
             else:
                 assert sch['required'] == ['template'] and sch['anyOf'] == ct['anyOf']
+
+
+def _holds(schema, value):
+    """The part of JSON Schema the credential rule of the container body uses: type,
+    required, properties, anyOf, minLength, maxLength and pattern (searched, not anchored)."""
+    import re
+    kind = schema.get('type')
+    if kind == 'string' and not isinstance(value, str):
+        return False
+    if kind == 'object' and not isinstance(value, dict):
+        return False
+    if isinstance(value, str):
+        if len(value) < schema.get('minLength', 0) or len(value) > schema.get('maxLength', len(value)):
+            return False
+        if 'pattern' in schema and not re.search(schema['pattern'], value):
+            return False
+    if isinstance(value, dict):
+        if any(k not in value for k in schema.get('required', ())):
+            return False
+        if any(k in value and not _holds(sub, value[k]) for k, sub in schema.get('properties', {}).items()):
+            return False
+    return all(any(_holds(alt, value) for alt in schema[key]) for key in ('anyOf',) if key in schema)
+
+
+KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl root@lab'
+
+
+@pytest.mark.parametrize('given', [
+    {'ssh_public_keys': '   '}, {'ssh_public_keys': '', 'ssh_key': ' \n'}, {'password': ''},
+    {'password': 'abc'}, {'password': 'abc', 'ssh_public_keys': KEY},
+    {'password': 'abc\x00de'},
+    {'password': '', 'ssh_public_keys': KEY}, {'ssh_public_keys': '', 'ssh_key': KEY}, {'password': 'secret'},
+    {'password': 'secret', 'ssh_public_keys': '  '}, {'ssh_key': KEY},
+], ids=['blank-key', 'two-blank-keys', 'empty-password', 'short-password',
+        'short-password-and-key', 'nul-in-password', 'empty-password-and-key', 'old-name-holds-the-key',
+        'password', 'password-and-blank-key', 'old-name'])
+def test_the_published_credential_rule_takes_what_the_create_takes(given):
+    """MK Dec 2026 - the container body said a blank key alone was enough and an empty password
+    next to a key was not, the reverse of the check the create runs first."""
+    from pegaprox.api import create_openapi as c
+    from pegaprox.core.manager import ct_root_credentials
+    body = dict(given, template='local:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst')
+    pw, keys, err = ct_root_credentials(body)
+    server_takes = not err and bool(pw or keys)
+    assert _holds(c.ct_body(), body) is server_takes, (body, err)

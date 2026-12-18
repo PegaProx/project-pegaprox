@@ -223,3 +223,17 @@ def test_identity_refusal_in_task_never_waits_on_a_node_without_the_check(versio
 def test_identity_refusal_in_task_without_a_task(upid):
     m = _Mgr((9, 3, 1), [{'status': 'stopped', 'exitstatus': REFUSED}])
     assert batch.identity_refusal_in_task(m, 'pve1', upid) == '' and m.reads == 0
+
+
+def test_the_pbs_wizard_says_the_fill_limit_refusal_by_its_code_and_no_pve_status(api, seed, admin, monkeypatch):
+    """MK Dec 2026 - a restore PegaProx refused itself (an OCFS2 datastore at its fill limit)
+    lost its code on the way out and carried pve_status 409, though Proxmox VE was never asked."""
+    from pegaprox.core import ocfs2_fill
+    pve = _Pve93(api, version='9.3.1', guests=[GUEST_200])
+    monkeypatch.setattr(ocfs2_fill, 'restore_refusal', lambda mgr, cid, storage: 'ocfsdata is at its fill limit')
+    r = _pbs(admin, mode='new', target_vmid=300, target_storage='ocfsdata')
+    body = r.get_json()
+    assert r.status_code == 409, body
+    assert body['code'] == ocfs2_fill.LOCK_CODE and body['error'] == 'ocfsdata is at its fill limit'
+    assert 'pve_status' not in body
+    assert pve.posts == []
