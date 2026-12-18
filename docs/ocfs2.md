@@ -233,8 +233,8 @@ covered by tests with simulated nodes only.
 
 **Not run in the lab yet** with this version of PegaProx: removing a node that is up (at
 three nodes only its refusal ran), rolling updates with the package step and the canary,
-the kernel check and the kernel pin guard, and the write barrier job (the fstab line and the
-remount of every node, also while guests write). The sections on them say so again. Covered by
+the kernel check and the kernel pin guard, and a write barrier remount while guests write.
+The sections on them say so again. Covered by
 tests only since their last change: the warning while the other nodes wait to evict a
 crashed node (the crash in the lab brought no `datastore_hanging`), the size a grow names
 from what every node measured, the stop of the SAN unit and the gate at a removal (a create
@@ -1844,8 +1844,14 @@ node without them). The remount is refused while the last look shows the datasto
 or read-only on a node (`datastore_hanging`, `datastore_read_only`), while it is held
 offline or under fsck, and while another job works on the domain. In the lab a remount
 switched a live mount on and off (exit 0, the same mount, no kernel line); the first one on
-a node took 4 s while it wrote out what the node held, later ones 0.2 to 0.5 s. A remount
-while guests write on that node was not tested in the lab.
+a node took 4 s while it wrote out what the node held, later ones 0.2 to 0.5 s. The job ran
+in the lab through this route on 18.12.2026: on took 2.1 s for three nodes, off 1.6 s, the
+fstab lines and mounts were byte for byte as before after the way back, no kernel line, and a
+guest on the datastore kept running; it did not write while the job ran, so a remount while
+guests write on that node is still untested.
+
+The 202 answer carries the datastore as the job found it and, apart, `pending`: what the job
+sets (`write_barrier`, `barrier_ack`, `space_reclaim`) once it gets that far.
 
 **Keep them off** only with your word: `{"write_barrier": false, "barrier_ack": true}` (the
 box under the choice in the panel). Without `barrier_ack` the route refuses
