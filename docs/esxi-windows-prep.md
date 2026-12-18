@@ -3,8 +3,12 @@
 A Windows guest moved from ESXi to Proxmox VE needs more than its disks: the VirtIO drivers,
 its static IPv4 configuration on the new network adapter, the ESXi guest tools gone, and the
 disks on VirtIO SCSI. PegaProx does all of it on its own for every Windows guest. Nothing has
-to be typed in and nothing in the guest has to be done by hand; the source VM on ESXi is not
-changed, so giving a migration up needs nothing but powering the source on again.
+to be typed in and nothing in the guest has to be done by hand. The preparation described here
+works on the copy and leaves the source VM on ESXi unchanged, so giving such a migration up
+needs nothing but powering the source on again. The optional preparation in the running guest
+(see [With a Windows login](#with-a-windows-login-optional)) does change the source: it
+releases the static IPv4 and uninstalls the ESXi guest tools there, and that section says how
+the guest gets both back.
 
 ## What happens
 
@@ -46,7 +50,9 @@ changed, so giving a migration up needs nothing but powering the source on again
      Windows 10 2004 and Server 2022 or later; older versions keep them as hidden devices
      without an address);
    - the ESXi guest tools are uninstalled, never while a disk or a NIC still runs on one of
-     their drivers (pvscsi, vmxnet3); when that fails their service is disabled;
+     their drivers (pvscsi, vmxnet3); when that fails their service is disabled, and turned
+     on again if the guest boots on ESXi once more (Live Mirror runs it from the source's own
+     disks);
    - every step goes to `C:\ProgramData\KVMMigration\migrate.log`, the outcome to
      `firstboot.json`, and the script removes its service. An address that could not be put
      back is tried again at the next two boots.
@@ -61,7 +67,11 @@ changed, so giving a migration up needs nothing but powering the source on again
 
 PegaProx reads `firstboot.json` and the log through the guest agent and puts the outcome
 into the migration log; anything that did not work is a warning of the migration, never a
-failed migration.
+failed migration. The account PegaProx uses on the cluster needs the guest agent privileges
+for that: on Proxmox VE 9 `VM.GuestAgent.FileRead` and `VM.GuestAgent.Unrestricted` besides
+`VM.GuestAgent.Audit`, on Proxmox VE 8 `VM.Monitor` (`esxiWindows` in
+[Proxmox VE permissions](proxmox-permissions.md)). The review of the migration warns when they
+are missing.
 
 ## When it does not run, and what then
 
@@ -73,6 +83,7 @@ failed migration.
 | the injection failed after the copy | the NICs go back to the model of the source, the disks to the controller and bus of the source |
 | the driver package was not on the ISO, or the first boot could not be staged | the NICs go back to the model of the source (nothing would install the VirtIO network driver), the disks to the controller of the source |
 | the guest agent does not answer in the first boot, or `vioscsi` is not bound | the disks stay on (or go back to) SATA, warning |
+| Proxmox VE refuses the guest agent calls to the account (privileges missing) | no wait for the report, the disks stay on (or go back to) SATA, warning naming the privileges |
 | the second boot from VirtIO SCSI does not come up | the boot disk goes back to SATA and the guest starts from there, warning |
 
 A boot disk left on SATA or on the controller of the source can be moved to VirtIO SCSI later
@@ -164,14 +175,15 @@ volume as `unusedN` after it was attached again, delete only that line from
 
 ## With a Windows login (optional)
 
-With `guest_prep: true`, `guest_user` and `guest_password` (in the wizard: "Prepare Windows
-in the running guest"), PegaProx prepares the guest before the copy as well, over the
-guest operations of the ESXi host. This needs the ESXi server connected over SOAP, the
-ESXi guest tools running in the guest and an account with a full administrator token: with
-UAC on, that is the built-in Administrator (or a domain admin where UAC remote restrictions
-are off). The login is used for this and nothing else; it is never stored, logged or
-returned. `POST /api/vmware/<id>/vms/<vm_id>/guest-login` checks it with one login attempt
-(at most 5 checks per guest and 15 over all guests in 5 minutes).
+With `guest_prep: true`, `guest_user` and `guest_password` (in the migration wizard: the fold
+"Optional: prepare inside the guest before the copy", switch "Prepare Windows in the guest before
+the copy"; Corporate Redesigned has the fold on the Windows step), PegaProx prepares the guest
+before the copy as well, over the guest operations of the ESXi host. This needs the ESXi host
+connected over SOAP, the ESXi guest tools running in the guest and an account with a full
+administrator token: with UAC on, that is the built-in Administrator (or a domain admin where
+UAC remote restrictions are off). The login is used for this and nothing else; it is never
+stored, logged or returned. `POST /api/vmware/<id>/vms/<vm_id>/guest-login` checks it with one
+login attempt (at most 5 checks per guest and 15 over all guests in 5 minutes).
 
 The preparation runs the script of `GET /api/vmware/guest-prep-script` in the guest: drivers
 into the Driver Store, the virtio-win guest tools and the guest agent installed, `vioscsi`

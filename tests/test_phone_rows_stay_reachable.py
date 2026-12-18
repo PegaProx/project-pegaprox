@@ -16,9 +16,15 @@ from test_ha_ui import browser  # noqa: F401
 
 BUNDLE = pathlib.Path(__file__).resolve().parent.parent / 'web' / 'index.html'
 WIDTHS = [600, 412]
+# an account on classic Corporate opens Corporate Redesigned since 1.6: where the guard finds a view by
+# what only classic Corporate drew, that case is skipped until it is retargeted or goes with the view
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
+CLASSIC_ONLY = {'drift', 'tasks', 'alerts', 'harden'}
 CASES = [('corporate', v) for v in ('config', 'drift', 'perf', 'node_network', 'rep_costs', 'rep_power', 'topology', 'tasks', 'alerts')] + \
         [('modern', v) for v in ('drift', 'rep_costs', 'rep_power', 'topology')] + \
         [('corporate-redesigned', v) for v in ('compliance', 'perf')] + [('cloud', 'updates'), ('corporate', 'vm'), ('corporate', 'harden')]
+CASES = [pytest.param(*c, marks=pytest.mark.skip(reason=CLASSIC_GONE)) if c[0] == 'corporate' and c[1] in CLASSIC_ONLY else c
+         for c in CASES]
 
 # a control is lost when its middle is out of the window and no box around it, itself inside the window, scrolls sideways
 LOST = '''() => {
@@ -54,11 +60,19 @@ ROWS_IN_TOPBAR = '''() => {
   return bar ? [...bar.querySelectorAll('*')].filter(e => rules.some(s => e.matches(s)))
     .map(e => ['topbar', String(e.className).slice(0, 40)]).slice(0, 5) : [];
 }'''
+# Text is measured line by line: the box of a link that wraps ("AGPL-" / "3.0" in the footer of the
+# side menu) spans both lines and so lay over its neighbours on them. And only in the window: the side
+# menu of a phone waits closed to the left of it.
 TEXT_ON_TEXT = '''() => {
-  const boxes = [...document.querySelectorAll('.pp-main-row *')].filter(e => !e.children.length && e.textContent.trim().length > 1)
-    .map(e => [e, e.getBoundingClientRect()]).filter(([e, q]) => q.width > 2 && q.height > 2 && getComputedStyle(e).visibility !== 'hidden');
+  const boxes = [];
+  for (const e of document.querySelectorAll('.pp-main-row *')) {
+    if (e.children.length || e.textContent.trim().length <= 1 || getComputedStyle(e).visibility === 'hidden') continue;
+    for (const q of e.getClientRects())
+      if (q.width > 2 && q.height > 2 && q.right > 0 && q.left < innerWidth) boxes.push([e, q]);
+  }
   const out = [];
   for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
+    if (boxes[i][0] === boxes[j][0]) continue;
     const a = boxes[i][1], b = boxes[j][1];
     const w = Math.min(a.right, b.right) - Math.max(a.left, b.left), h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
     if (w > 3 && h > 5) out.push([boxes[i][0].textContent.trim().slice(0, 16), boxes[j][0].textContent.trim().slice(0, 16)]);

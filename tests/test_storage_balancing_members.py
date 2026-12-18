@@ -767,3 +767,48 @@ def test_the_disk_move_dialog_names_the_volume_the_way_pve_wants(monkeypatch, vm
     assert m.move_disk('n1', vmid, vm_type, disk, 'half')['success'] is True
     # move_volume takes 'volume' and refuses any other parameter
     assert posts == [(path, {key: disk, 'storage': 'half', 'delete': 1})]
+
+
+# --- a member over its OCFS2 fill limit (MK Dec 2026) --------------------------------------
+
+def _locked_full(storage, monkeypatch):
+    """'full' is an OCFS2 member at its fill limit; the others are no OCFS2 at all."""
+    def view(cluster_id, stats):
+        out = []
+        for s in stats:
+            if s['storage'] == 'full' and s.get('usable'):
+                s = dict(s, ocfs2={'unknown': False, 'locked': True, 'blocked': None, 'limit': 90,
+                                   'reserve': 0, 'size': s['total'], 'used': s['used']})
+            out.append(s)
+        return out
+    monkeypatch.setattr(storage, '_ocfs2_members', view)
+
+
+def test_a_disk_off_a_locked_member_goes_to_a_fuller_member_with_room_when_the_emptiest_has_none(
+        admin, pve, storage, monkeypatch):
+    """The emptiest member (10 % of 10 GiB) has no room for a 20 GiB disk, a fuller but larger
+    one (30 % of 1000 GiB) has: the disk is recommended there, not left on the locked one."""
+    _locked_full(storage, monkeypatch)
+    pve(_Pve({'n1': [_store('full', 92), _store('small', 10, total=10 * GiB),
+                     _store('big', 30, total=1000 * GiB)]},
+             guests=[_guest(100)], configs={100: {'scsi0': 'full:vm-100-disk-0,size=20G'}}),
+        [_group(['full', 'small', 'big'])])
+    recs = _status(admin)['recommendations']
+    assert [(r['vmid'], r['source'], r['target']) for r in recs] == [(100, 'full', 'big')], recs
+
+
+def test_a_disk_off_a_locked_member_that_fits_the_emptiest_still_goes_there(admin, pve, storage, monkeypatch):
+    _locked_full(storage, monkeypatch)
+    pve(_Pve({'n1': [_store('full', 92), _store('small', 10, total=100 * GiB),
+                     _store('big', 30, total=1000 * GiB)]},
+             guests=[_guest(100)], configs={100: {'scsi0': 'full:vm-100-disk-0,size=20G'}}),
+        [_group(['full', 'small', 'big'])])
+    assert [r['target'] for r in _status(admin)['recommendations']] == ['small']
+
+
+def test_a_disk_off_a_locked_member_that_fits_no_member_stays(admin, pve, storage, monkeypatch):
+    _locked_full(storage, monkeypatch)
+    pve(_Pve({'n1': [_store('full', 92), _store('small', 10, total=10 * GiB)]},
+             guests=[_guest(100)], configs={100: {'scsi0': 'full:vm-100-disk-0,size=20G'}}),
+        [_group(['full', 'small'])])
+    assert _status(admin)['recommendations'] == []

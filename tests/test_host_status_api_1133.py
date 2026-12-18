@@ -595,4 +595,8 @@ def test_the_host_series_are_documented_with_the_others():
     assert 'follow the gate of the scrape' in doc and 'only to a scraper that names itself' in doc
     assert 'A scrape that only `metrics_public` lets in gets every other series and none of these' in doc
     assert 'runs in a container' in doc
+    # how a mount that hangs counts, and who evaluates the expressions of the alert
+    assert 'each read on a helper thread of its own, and together they are given five seconds' in doc
+    assert 'a mount that hangs costs the series of its place' in doc
+    assert 'PegaProx does not evaluate these expressions itself and sends no alert from them' in doc
     assert '\u2014' not in doc

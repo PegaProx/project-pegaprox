@@ -67,6 +67,11 @@ class _Pbs:
 NODES = ['node1', 'node2']
 
 
+def _verify_upid(at):
+    """The task id of a verification on PBS that started at `at`"""
+    return f'UPID:backup01:00000F2A:0000C2E3:00000004:{int(at):08X}:verificationjob:store1\\x3av-1:root@pam:'
+
+
 def _content(node, storage):
     return f'/nodes/{node}/storage/{storage}/content?content=backup'
 
@@ -120,7 +125,7 @@ def _only_pve(**over):
     contents = {
         # the same run in both datastores (a sync job), and an older one in one of them
         _content('node1', 'pbs-offsite'): (200, [
-            _pbs_item(101, NOW - 7 * H, encrypted='aa:bb', verification={'state': 'ok', 'upid': 'x'}),
+            _pbs_item(101, NOW - 7 * H, encrypted='aa:bb', verification={'state': 'ok', 'upid': _verify_upid(NOW - 7 * H)}),
             _pbs_item(102, NOW - 30 * H, subtype='lxc')]),
         _content('node1', 'pbs-store4'): (200, [
             _pbs_item(101, NOW - 7 * H), _pbs_item(101, NOW - 31 * H)]),
@@ -228,3 +233,52 @@ def test_without_storage_cfg_pve_lists_the_pbs_storages_too():
     assert len(cm.reads_of('pbs-root')) == 1
     assert rows[101]['count_30d'] == 1
     assert sorted(rows) == [101, 201]
+
+
+# -- when a backup was verified, and a shared storage a node passed (MK Dec 2026) -------------
+
+def test_the_verify_age_is_that_of_the_verification_not_of_the_backup():
+    """A backup made ten days ago and verified two hours ago was said verified ten days ago."""
+    cm = _only_pve(**{_content('node1', 'nfs-dumps'): (200, [
+        {'volid': 'n:backup/a.vma.zst', 'vmid': 103, 'ctime': NOW - 240 * H,
+         'verification': {'state': 'ok', 'upid': _verify_upid(NOW - 2 * H)}}])})
+    rows = _scan(cm)
+    assert 1.9 <= rows[103]['last_verify_age_hours'] <= 2.1
+    assert rows[103]['last_backup_age_hours'] >= 239
+
+
+@pytest.mark.parametrize('verification', [{'state': 'ok'}, {'state': 'ok', 'upid': 'x'},
+                                          {'state': 'ok', 'upid': 'UPID:a:b:c:d'}])
+def test_a_verification_without_a_time_leaves_the_verify_age_unknown(verification):
+    cm = _only_pve(**{_content('node1', 'nfs-dumps'): (200, [
+        {'volid': 'n:backup/a.vma.zst', 'vmid': 103, 'ctime': NOW - 240 * H,
+         'verification': verification}])})
+    assert _scan(cm)[103]['last_verify_age_hours'] is None
+
+
+def test_a_pve_task_id_says_its_start_as_well():
+    upid = f'UPID:pve1:0000A1B2:00003C4D:{NOW - H:08X}:verify:x:root@pam:'
+    assert pbs_mod._verified_at({'state': 'ok', 'upid': upid}) == NOW - H
+
+
+def test_a_shared_storage_a_node_passed_is_read_there_when_the_read_it_waited_for_fails():
+    """node1 takes nfs-dumps and waits for its answer, node2 passes it meanwhile, then node1
+    gets a 500: node2 reads it after the fan-out, and the scan is whole."""
+    import gevent
+    cm = _only_pve(**{_content('node2', 'nfs-dumps'): (200, [
+        {'volid': 'n:backup/a.vma.zst', 'vmid': 103, 'ctime': NOW - 48 * H}])})
+    real = cm._api_get
+
+    def slow(url, timeout=10, **kw):
+        if url.endswith(_content('node1', 'nfs-dumps')):
+            gevent.sleep(0.3)
+            cm.calls.append(url.split('/api2/json', 1)[1])
+            return _Resp(500, None)
+        return real(url, timeout=timeout, **kw)
+    cm._api_get = slow
+
+    rows = _scan(cm)
+
+    assert cm.reads_of('nfs-dumps') == [_content('node1', 'nfs-dumps'), _content('node2', 'nfs-dumps')], cm.calls
+    assert rows[103]['last_backup_ts'] == NOW - 48 * H
+    assert pbs_mod._backup_status_cache['c1'][2] == pbs_mod._BACKUP_STATUS_TTL

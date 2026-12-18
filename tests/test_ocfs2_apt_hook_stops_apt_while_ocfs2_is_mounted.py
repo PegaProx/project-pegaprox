@@ -69,3 +69,16 @@ def test_apt_runs_the_hook_with_version_3_of_its_list():
         text = fh.read()
     assert 'DPkg::Pre-Install-Pkgs { "/usr/lib/pegaprox/ocfs2-apt-hook"; };' in text
     assert 'DPkg::Tools::Options::/usr/lib/pegaprox/ocfs2-apt-hook::Version "3";' in text
+
+
+def test_a_domain_conf_that_cannot_be_read_stops_apt_and_a_missing_one_guards_ocfs2_tools(node):
+    # MK Dec 2026 - an unreadable file is no empty HELD list: the packages held with ocfs2-tools
+    # are not known then, so nothing passes
+    conf = node.path('etc/pegaprox/ocfs2/domain.conf')
+    os.unlink(conf)
+    os.mkdir(conf)
+    out = node.run_file('ocfs2-apt-hook', data=CONF + _line('libglib2.0-0t64'))
+    assert out.returncode == 1 and 'cannot be read' in out.stderr and 'stopping' in out.stderr
+    os.rmdir(conf)
+    assert node.run_file('ocfs2-apt-hook', data=CONF + _line('libglib2.0-0t64')).returncode == 0
+    assert node.run_file('ocfs2-apt-hook', data=CONF + _line('ocfs2-tools')).returncode == 1

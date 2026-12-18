@@ -206,6 +206,28 @@ _SLA_SCAN_TTL = 600
 _SLA_PARTIAL_TTL = 90
 # the rules that scan the backups of their cluster
 SLA_METRICS = ('backup_sla_breached_pct', 'backup_sla_compliance_pct')
+_SLA_NO_TARGET = 'no backup SLA target is set on this cluster'
+# MK Dec 2026 - the alert keys of the Backup SLA rules whose last look could not tell (their
+# backups were not read) while the last look that read them found the condition true. Their
+# incident is no recovery: process_alert_lifecycle keeps it open without a notice until a look
+# that read the backups says so. Set anew each pass; _sla_found holds that last verdict per
+# key, also from the scans of a rule in its cooldown
+_sla_unknown = set()
+_sla_found = {}
+
+
+def _triggers(value, operator, threshold):
+    return ((operator == '>' and value > threshold) or (operator == '<' and value < threshold)
+            or (operator == '>=' and value >= threshold) or (operator == '<=' and value <= threshold))
+
+
+def _sla_look(alert_key, value, no_value, operator, threshold, unknown):
+    """Note what one look of a Backup SLA rule found: the verdict where it read the backups,
+    else the key in `unknown` while the verdict before was a breach (or there was none)."""
+    if value is not None:
+        _sla_found[alert_key] = _triggers(value, operator, threshold)
+    elif no_value and no_value != _SLA_NO_TARGET and _sla_found.get(alert_key, True):
+        unknown.add(alert_key)
 
 
 # MK Dec 2026 (#1416) - (started, ended) of the last few passes of check_and_send_alerts, and the
@@ -276,7 +298,7 @@ def _backup_sla_current(manager, per_node):
     it keeps, read anew once that is due (_sla_kept) or as soon as the nodes that are online
     differ from the ones it saw."""
     if int(getattr(manager.config, 'backup_sla_max_age_hours', 0) or 0) <= 0:
-        return 'no backup SLA target is set on this cluster'
+        return _SLA_NO_TARGET
     seen = frozenset(n for n, st in (per_node or {}).items()
                      if isinstance(st, dict) and (st.get('status') or '').lower() == 'online')
     ent = getattr(manager, '_backup_sla_cache', None)
@@ -351,6 +373,7 @@ def check_and_send_alerts():
     _last_tick_at = time.time()
     config = load_alerts_config()
     if not config.get('enabled'):
+        _sla_unknown.clear()
         return
 
     settings = load_server_settings()
@@ -370,7 +393,17 @@ def check_and_send_alerts():
     # CPU at 10k guests) and searched the list for one guest
     guest_rows = {}
     logging.info(f"[AlertCheck] tick: {len(alerts_list)} alert(s), {len(cluster_managers)} cluster(s) loaded, recipients={len(recipients)}")
+    unknown = set()
+    try:
+        _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_scans, guest_rows, unknown)
+    finally:
+        _sla_unknown.clear()
+        _sla_unknown.update(unknown)
 
+
+def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_scans, guest_rows, unknown):
+    """The rules of one pass of check_and_send_alerts; `unknown` gets the alert keys of the
+    Backup SLA rules that could not tell this pass."""
     for alert in alerts_list:
         alert_id = alert.get('id', '')
         if not alert.get('enabled', True):
@@ -427,6 +460,17 @@ def check_and_send_alerts():
                         sla_scans[cluster_id] = _backup_sla_current(manager, manager.get_node_status() or {})
                     except Exception as e:
                         logging.debug(f"[AlertCheck]   alert {alert_id} backup_sla scan in cooldown raised: {e}")
+                # MK Dec 2026 - and what the scan says counts for the incident: a breach read as
+                # over within the cooldown is one, a scan that read nothing holds it open
+                if metric in SLA_METRICS and target_type == 'cluster' and cluster_id in sla_scans:
+                    try:
+                        value, _note, why = _backup_sla_value(cluster_managers[cluster_id], metric,
+                                                              sla_scans[cluster_id])
+                        _sla_look(alert_key, value, why, operator, threshold, unknown)
+                    except Exception as e:
+                        logging.debug(f"[AlertCheck]   alert {alert_id} backup_sla value in cooldown raised: {e}")
+                        if _sla_found.get(alert_key, True):
+                            unknown.add(alert_key)
                 continue
 
         # Get current value
@@ -552,6 +596,10 @@ def check_and_send_alerts():
                              cluster_id=cluster_id, metric=metric, target_type=target_type)
                 continue
         
+        if metric in SLA_METRICS and target_type == 'cluster':
+            # MK Dec 2026 - backups that were not read are not known to be in order: an open
+            # breach is not resolved by them (_sla_unknown)
+            _sla_look(alert_key, current_value, no_value, operator, threshold, unknown)
         if current_value is None:
             _record_eval(alert_id, reason=no_value or f"metric '{metric}' returned no value for {target_type} '{target_id}'",
                          cluster_id=cluster_id, metric=metric, target_type=target_type, target_id=target_id)
@@ -559,15 +607,7 @@ def check_and_send_alerts():
             continue
 
         # Check condition
-        triggered = False
-        if operator == '>' and current_value > threshold:
-            triggered = True
-        elif operator == '<' and current_value < threshold:
-            triggered = True
-        elif operator == '>=' and current_value >= threshold:
-            triggered = True
-        elif operator == '<=' and current_value <= threshold:
-            triggered = True
+        triggered = _triggers(current_value, operator, threshold)
 
         # #601 — temperature is an absolute °C reading, every other metric is a %.
         unit = '°C' if metric == 'temperature' else '' if metric == 'hardware_health' else '%'
@@ -1224,7 +1264,8 @@ def process_alert_lifecycle():
             lf = datetime.fromisoformat(last_fired_at) if last_fired_at else None
         except Exception:
             lf = None
-        if metric not in EVENT_METRICS and lf and (now - lf).total_seconds() > resolve_grace:
+        if metric not in EVENT_METRICS and lf and (now - lf).total_seconds() > resolve_grace \
+                and alert_key not in _sla_unknown:
             cur.execute("UPDATE active_alerts SET resolved_at=?, resolved_by='auto' WHERE id=?",
                         (now.isoformat(), aid))
             rule = rules_by_id.get(rule_id) or {}
@@ -1236,6 +1277,11 @@ def process_alert_lifecycle():
         # an ack does, for as long as it holds: muting a firing incident is how it is
         # silenced from the alert list.
         if acked_at:
+            continue
+        # MK Dec 2026 - a cluster an admin paused sends nothing: its event rules are not looked
+        # at (alert_events) and its incidents do not escalate either. No step is used up, the
+        # one that is due goes out once the pause ends
+        if getattr(getattr(cluster_managers.get(cluster_id), 'config', None), 'paused', False) is True:
             continue
         if mutes is None:
             mutes = active_mutes()

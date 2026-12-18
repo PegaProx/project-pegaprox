@@ -103,7 +103,7 @@ def test_the_block_reads_and_saves_on_its_own_and_only_for_an_admin_who_sees_eve
     assert 'const changes = ocfs2SwitchChanges(read, draft);' in block
     assert 'body: JSON.stringify(changes),' in block
     assert block.count('`${API_URL}/settings/server`') == 2
-    assert 'if (!dirty || saving || haStandby) return;' in block
+    assert 'if (!dirty || saving || haStandby || loading || stale) return;' in block
     assert '{read && (haStandby ? <HaSettingsOnActive /> : (' in block
     # the refusal of the server is shown as it said it
     assert 'setRefused(await PegaProxApiErrors.message(r, t(\'srvOcfs2SaveFailed\')));' in block

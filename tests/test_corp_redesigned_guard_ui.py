@@ -52,8 +52,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # e5b2a3ad the storage balancing without its experimental banner, d11a4d2c the "All disks"
 # box next to the inventory export in the Modern header, also behind an open dialog, and
 # 488988a8 the OCFS2 view of its own with Datacenter > Storage in the kit of the redesign, whose
-# hint under the Cloud storage config tabs now names Datacenter > OCFS2
-BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', '488988a8')
+# hint under the Cloud storage config tabs now names Datacenter > OCFS2. MK Dec 2026 - b7092969
+# is the bump to 1.6.0, whose version shows in the footer and under the Settings title
+BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', 'b7092969')
+# the last bundle with classic Corporate in it (488988a8, before the layout went): what an account
+# on it saw there is what the counterproof below holds against the redesign it opens now
+CLASSIC_REV = '488988a8'
 
 # 2026-10-30 09:00:00 UTC, what Date.now() says in every guarded page
 FIXED = calendar.timegm((2026, 10, 30, 9, 0, 0))
@@ -1741,11 +1745,13 @@ def bundles():
     try:
         base = subprocess.run(['git', 'show', f'{BASE_REV}:web/index.html'], cwd=ROOT,
                               capture_output=True, check=True, timeout=60).stdout
+        classic = subprocess.run(['git', 'show', f'{CLASSIC_REV}:web/index.html'], cwd=ROOT,
+                                 capture_output=True, check=True, timeout=60).stdout
     except (OSError, subprocess.SubprocessError):
-        pytest.skip(f'the base revision {BASE_REV} is not in this clone')
+        pytest.skip(f'the base revision {BASE_REV} or {CLASSIC_REV} is not in this clone')
     with open(os.path.join(ROOT, 'web', 'index.html'), 'rb') as fh:
         new = fh.read()
-    return {'base': base, 'new': new}
+    return {'base': base, 'classic': classic, 'new': new}
 
 
 def same_pixels(browser, bundles, run, view):
@@ -1801,9 +1807,9 @@ def test_classic_corporate_dark_opens_the_redesign(browser, bundles, view):
 
 
 def test_the_guard_sees_a_change(browser, bundles):
-    """Counterproof: classic Corporate of the base bundle is not pixel-identical to what the same
-    account opens now, so a zero above means nothing moved, not that the comparison is blind."""
-    classic = shoot(browser, bundles['base'], 'corporate', '', 'dashboard')
+    """Counterproof: classic Corporate of the last bundle that had it is not pixel-identical to what
+    the same account opens now, so a zero above means nothing moved, not that the comparison is blind."""
+    classic = shoot(browser, bundles['classic'], 'corporate', '', 'dashboard')
     now = shoot(browser, bundles['new'], 'corporate', '', 'dashboard')
     found = diff_box(classic, now)
     assert found is not None and found[1] > 1000, found

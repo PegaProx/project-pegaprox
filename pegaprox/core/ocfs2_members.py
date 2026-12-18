@@ -1386,9 +1386,9 @@ def _settle(run, shells, nodes, d):
 
 def _strip_node(run, shells, node, d, b):
     """What PegaProx put on a node that leaves the domain taken away: the SAN and gate units
-    stopped, its files (originals back), the fstab lines of the datastores, the drop-in, what
-    the node scripts kept for the status, the mask of ocfs2.service, the panic settings, HA
-    maintenance the gate asked for, the apt hold, and last the unit states noted before the
+    stopped, the apt hold, its files (originals back), the fstab lines of the datastores, the
+    drop-in, what the node scripts kept for the status, the mask of ocfs2.service, the panic
+    settings, HA maintenance the gate asked for, and last the unit states noted before the
     domain. Never raises: what fails is logged and said for the admin."""
     left = []
     step = 'teardown'
@@ -1405,9 +1405,21 @@ def _strip_node(run, shells, node, d, b):
     else:
         left.append(f"stop the gate and SAN units on {node} once o2cb is down there, or reboot it "
                     f"({res.get('error')})")
+    # MK Dec 2026 - the apt hold before the files: with domain.conf gone a second Remove node
+    # cannot tell the node for one of the domain any more, and a hold left there would stay
+    held = sorted(set(d.get('held') or []) | {ocfs2_flows.HOLD_ALWAYS})
+    res = ocfs2_flows._on(shells, [node], ocfs2_steps.apt('unhold', held))[node]
+    keep = []
+    if res.get('ok'):
+        run.log(step, 'ok', f"apt hold of {', '.join(held)} released on {node}")
+    else:
+        # domain.conf stays: by it a second Remove node tells the node and finishes the teardown
+        keep = [ocfs2_files.DOMAIN_CONF]
+        left.append(f"release the apt hold of {', '.join(held)} on {node}: {ocfs2_files.DOMAIN_CONF} stays there "
+                    f"until then, Remove node again finishes it ({res.get('error')})")
     sids = sorted(s['storeid'] for s in d['datastores'])
-    paths = sorted(set(ocfs2_files.bundle_files(b)) | set(ocfs2_files.NODE_FILES)
-                   | {ocfs2_files.datastore_conf_path(s) for s in sids})
+    paths = sorted((set(ocfs2_files.bundle_files(b)) | set(ocfs2_files.NODE_FILES)
+                    | {ocfs2_files.datastore_conf_path(s) for s in sids}) - set(keep))
     res = ocfs2_flows._install(run, step, shells, [node], releases=paths, fstab_remove=sids, fstab_orig=True)[node]
     if res.get('ok'):
         run.log(step, 'ok', f'PegaProx files removed from {node}, kept originals back')
@@ -1426,12 +1438,6 @@ def _strip_node(run, shells, node, d, b):
     else:
         left.append(f"remove the state of the node scripts, unmask ocfs2.service, set the panic settings back and "
                     f"lift HA maintenance on {node} by hand ({res.get('error')})")
-    held = sorted(set(d.get('held') or []) | {ocfs2_flows.HOLD_ALWAYS})
-    res = ocfs2_flows._on(shells, [node], ocfs2_steps.apt('unhold', held))[node]
-    if res.get('ok'):
-        run.log(step, 'ok', f"apt hold of {', '.join(held)} released on {node}")
-    else:
-        left.append(f"release the apt hold of {', '.join(held)} on {node} by hand ({res.get('error')})")
     if left:
         run.log(step, 'failed', '; '.join(left))
     units = ocfs2_flows._unit_states_back(run, shells, [node])
@@ -1565,9 +1571,12 @@ def run_node_add(run, plan):
         _note(run, trail, d, _pending('add', node, number, ip, d, d_new, run.id), plan.ctx['previous'], broken)
 
         _members_switch(run, trail, shells, members, d, d_new, gone=None, back_gone=number, broken=broken)
-        # after the start's undo stopped o2cb on the node, the members drop it before they go back
-        trail.add(f'no member sees node {number} any more', lambda: _wait_gone(
-            run, shells, members, d, number, ocfs2_eval.dead_time(d['threshold']) + GONE_MARGIN, 'rollback'))
+        # after the start's undo stopped o2cb on the node, the members drop it before they go back.
+        # MK Dec 2026 - only where this attempt stops it: a resumed add that found o2cb running
+        # there leaves it running, and no member drops a node that runs
+        if not plan.ctx['o2cb_up']:
+            trail.add(f'no member sees node {number} any more', lambda: _wait_gone(
+                run, shells, members, d, number, ocfs2_eval.dead_time(d['threshold']) + GONE_MARGIN, 'rollback'))
 
         step = 'start'
         run.check(step)
@@ -1746,6 +1755,9 @@ def run_node_remove(run, plan):
         step = 'unmount'
         run.check(step)
         gone = []
+        # MK Dec 2026 - in the trail before the first unmount: a second one that is busy raises,
+        # and the first one has to come back all the same. It lists what this job unmounted
+        trail.add(f'the datastores this job unmounted on {node} mounted again', _undo_mounts(shells, node, gone))
         for s in sorted(d['datastores'], key=lambda x: x['storeid']):
             sid = s['storeid']
             r = ocfs2_flows._on(shells, [node], ocfs2_steps.unmount(sid))[node]
@@ -1756,7 +1768,6 @@ def run_node_remove(run, plan):
                                                 f"remove the node again")
             if not r.get('ok'):
                 raise nodejobs.StepFailed(step, f"{node}: {sid}: {r.get('error')}")
-        trail.add(f'{", ".join(gone) or "nothing"} mounted again on {node}', _undo_mounts(shells, node, gone))
         run.log(step, 'ok', f"Unmounted on {node}: {', '.join(gone) or 'nothing was mounted'}")
 
         step = 'o2cb'

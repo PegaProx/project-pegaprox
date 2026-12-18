@@ -84,6 +84,36 @@ def test_a_paused_cluster_is_not_logged_in_to(monkeypatch):
     assert opened == [] and m.is_connected is False
 
 
+def test_a_pause_while_a_login_waits_tries_no_other_host(monkeypatch):
+    """MK Dec 2026 - the pause landed while the login to the first host waited for an answer:
+    that one timed out, and the loop went on to log in at a fallback host."""
+    import requests
+    import pegaprox.core.manager as mgrmod
+    m = _mgr(fallback_hosts=['10.9.0.2'])
+    asked = []
+
+    class _Login:
+        def __init__(self, *a, **k):
+            self.verify, self.headers, self.cookies = True, {}, {}
+
+        def mount(self, *a, **k):
+            pass
+
+        def post(self, url, data=None, timeout=None, **kw):
+            asked.append(url.split('//')[1].split(':')[0])
+            m.config.paused = True          # the admin paused it meanwhile
+            raise requests.exceptions.ConnectTimeout('no answer')
+
+        def get(self, url, **kw):
+            return self.post(url)
+
+        def close(self):
+            pass
+    monkeypatch.setattr(mgrmod.requests, 'Session', _Login)
+    assert m.connect_to_proxmox() is False
+    assert asked == ['127.0.0.1'] and m.is_connected is False and m._ticket is None
+
+
 def test_no_api_call_leaves_for_a_paused_cluster():
     """The session every route and loop sends through refuses, as a ConnectionError, which
     every caller already takes as a cluster that does not answer."""
@@ -439,6 +469,43 @@ def test_a_rolling_update_due_on_a_paused_cluster_is_skipped_with_a_word(manager
     assert any('skipped' in r.getMessage() and 'paused' in r.getMessage() for r in caplog.records)
 
 
+@pytest.mark.parametrize('kind', ['once', 'recurring'])
+def test_a_rolling_update_slot_skipped_while_paused_is_used_up(db, managers, monkeypatch, kind):
+    """MK Dec 2026 - a one-time update did not run, stayed armed and ran on the same weekday
+    and time after the resume; a recurring one kept showing the skipped slot as its next run."""
+    import pegaprox.api.schedules as S
+    from datetime import datetime
+    due = datetime(2026, 12, 6, 3, 0)            # a Sunday
+    managers['c1'] = _held()
+    S.save_update_schedule('c1', {'enabled': True, 'schedule_type': kind, 'day': 'sunday', 'time': '03:00',
+                                  'next_run': due.isoformat()}, user='alice')
+    monkeypatch.setattr(S.ha, 'schedule_now', lambda: due)
+    started = []
+    monkeypatch.setattr(S, 'execute_scheduled_rolling_update', lambda *a: started.append(a))
+
+    S.check_scheduled_updates([due])
+
+    assert started == []
+    row = db.conn.execute('SELECT enabled, last_run, next_run, created_by FROM update_schedules '
+                          "WHERE cluster_id = 'c1'").fetchone()
+    assert row['last_run'] is None and row['created_by'] == 'alice', dict(row)
+    if kind == 'once':
+        assert row['enabled'] == 0
+    else:
+        assert row['enabled'] == 1 and datetime.fromisoformat(row['next_run']) == datetime(2026, 12, 13, 3, 0)
+    assert db.conn.execute("SELECT COUNT(*) FROM audit_log WHERE action = 'update.schedule_skipped'").fetchone()[0] == 1
+
+    # the next pass after the resume, a week on: only a recurring schedule runs
+    later = datetime(2026, 12, 13, 3, 0)
+    managers['c1'] = types.SimpleNamespace(config=types.SimpleNamespace(paused=False, name='lab'),
+                                           is_connected=True)
+    monkeypatch.setattr(S.ha, 'schedule_now', lambda: later)
+    monkeypatch.setattr(S.rolling_runs, 'busy', lambda *a: '')
+    monkeypatch.setattr(S, '_creator_may_update', lambda *a: True)
+    S.check_scheduled_updates([later])
+    assert len(started) == (0 if kind == 'once' else 1)
+
+
 def test_a_snapshot_policy_due_on_a_paused_cluster_is_skipped_and_not_kept(db, managers, monkeypatch):
     import pegaprox.api.snapshots as snaps
     from test_ha_loop_gates import _drive
@@ -455,6 +522,39 @@ def test_a_snapshot_policy_due_on_a_paused_cluster_is_skipped_and_not_kept(db, m
     assert ran == []
     stamped = db.conn.execute("SELECT last_run_at FROM snapshot_policies WHERE id = 'p1'").fetchone()[0]
     assert stamped, 'the slot is used up, a once policy does not run after the resume'
+    # MK Dec 2026 - and it says skipped, not the state of the run before it
+    said = db.conn.execute("SELECT last_run_status FROM snapshot_policies WHERE id = 'p1'").fetchone()[0]
+    assert said == 'skipped'
+
+
+def test_a_skip_that_could_not_be_stored_is_stored_before_the_policy_runs_again(db, managers, monkeypatch):
+    """The stamp of a skip failed: a resume before the next tick ran the slot after all,
+    a 'once' policy too. The skip is owed, stored on the next tick, and nothing runs for it."""
+    import pegaprox.api.snapshots as snaps
+    from test_ha_loop_gates import _drive
+    db.execute("INSERT INTO snapshot_policies (id, cluster_id, name, target_type, target_value, "
+               "schedule, enabled, created_at) VALUES ('p1', 'c1', 'once', 'tag', 'web', 'once', 1, 'x')")
+    monkeypatch.setattr(snaps, '_skips_owed', {})
+    managers['c1'] = _held()
+
+    class _Broken:
+        def cursor(self):
+            raise OSError('disk I/O error')
+    assert snaps._skipped_while_paused(types.SimpleNamespace(conn=_Broken()), {'id': 'p1', 'cluster_id': 'c1'})
+    assert db.conn.execute("SELECT last_run_at FROM snapshot_policies WHERE id = 'p1'").fetchone()[0] is None
+
+    # resumed before the next tick, and the policy is due
+    managers['c1'] = _mgr()
+    ran = []
+    monkeypatch.setattr(snaps, '_is_due', lambda p, now=None: True)
+    monkeypatch.setattr(snaps, '_execute_policy', lambda pid, force=False: ran.append(pid))
+    monkeypatch.setattr(snaps, '_scheduler_running', True)
+    _drive(monkeypatch, snaps, snaps._scheduler_loop)
+
+    assert ran == []
+    at, said = db.conn.execute("SELECT last_run_at, last_run_status FROM snapshot_policies "
+                               "WHERE id = 'p1'").fetchone()
+    assert at and said == 'skipped' and snaps._skips_owed == {}
 
 
 @pytest.mark.parametrize('side', ['source_cluster', 'target_cluster'])
@@ -517,11 +617,15 @@ def test_holding_a_manager_closes_its_connections_to_the_cluster():
         def close(self):
             self.closed = True
     m = PegaProxManager('c9', PegaProxConfig({'name': 'lab', 'host': '10.9.0.1', 'user': 'root@pam', 'pass': 'x'}))
-    s = m.session = _Session()
+    # MK Dec 2026 - the pool is the cached session, m.session only the connected flag
+    m.session = True
+    s = m._session_cache = _Session()
+    m._session_auth_key = ('token', None, None, False)
 
     m.hold()
 
     assert m.session is None and s.closed
+    assert m._session_cache is None and m._session_auth_key is None
 
 
 def test_the_weekly_restore_tests_leave_a_paused_cluster_out(db, managers, monkeypatch):

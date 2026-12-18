@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 17
+# PegaProx OCFS2 node bundle 18
 #
 # pegaprox-ocfs2@<storeid>.service: mounts one datastore of the OCFS2 domain, and only
 # after the device proved to be the one PegaProx formatted: the multipath map of the
@@ -237,6 +237,18 @@ configfs_text() {
 _mount() { mount "$MP" 2>&1; }
 _fuser() { fuser -vm "$MP" 2>&1; }
 
+# NS Dec 2026 - the hold as it is now. The offline job of PegaProx writes it, disables this unit
+# and takes "not mounted" for done, while a start may still wait here for the map: the .conf
+# is read again right before the mount and once more after it, and a mount the hold came in
+# under is taken back. 0 when it holds now (OFFLINE, or a .conf no longer readable), with HOLD_WHY
+HOLD_WHY=
+held_now() {
+    HOLD_WHY=
+    if ! read_conf "$1" store_key || ! store_format "$1"; then HOLD_WHY=$CONF_ERR; return 0; fi
+    [ -n "${C[OFFLINE]:-}" ] || return 1
+    HOLD_WHY="$ID was taken offline for ${C[OFFLINE]} meanwhile"
+}
+
 # FSTYPE exactly ocfs2: ocfs2_dlmfs on /dlm is no datastore
 is_mounted() {
     local t
@@ -339,11 +351,23 @@ do_start() {
         log "$MP is mounted already"
         return 0
     fi
+    if held_now "$f"; then
+        log "$HOLD_WHY; $MP is not mounted"
+        exit 3
+    fi
     mkdir -p -- "$ROOT$MP"
     _bounded 120 _mount
     [ "$RC" = 0 ] || die "mount $MP failed (exit $RC): $(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-300)"
     is_mounted || die "$MP is no OCFS2 mount after mounting"
     on_map || die "$MP is mounted, but not from $WWID"
+    if held_now "$f"; then
+        # one plain umount: nothing can use it yet, its storage is off in Proxmox VE before the
+        # hold. One that fails leaves it to the offline job, whose look at the slot map sees it
+        log "$HOLD_WHY, while $MP was being mounted; unmounting it again"
+        _bounded 15 umount -- "$MP"
+        is_mounted || exit 3
+        die "$MP could not be unmounted again (exit $RC); it stays mounted until PegaProx takes it down"
+    fi
     log "mounted $MP"
 }
 

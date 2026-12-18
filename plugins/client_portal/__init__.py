@@ -9,17 +9,22 @@ Hoster configures allowed actions via config.json.
 import os
 import re
 import json
+import functools
+import ipaddress
 import logging
 import math
 import threading
+import time
 import unicodedata
 import uuid
+from urllib.parse import urlparse
 from flask import request, jsonify, send_file
 
 from pegaprox.api.plugins import register_plugin_route
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.rbac import (load_vm_acls, user_can_access_vm, get_user_permissions,
-                                 get_user_pool_vmids, acl_grants_user, has_permission)
+                                 get_user_pool_vmids, acl_grants_user, has_permission, user_vm_access,
+                                 acl_group_keys_for)
 from pegaprox.utils.auth import load_users
 
 
@@ -75,7 +80,8 @@ def _load_config():
         with open(cfg_path) as f:
             return json.load(f)
     except Exception:
-        return {"allowed_actions": ["vm.view", "vm.start", "vm.stop", "vm.console"]}
+        # the shipped config.json's actions; reboot asks vm.restart on the guest as well
+        return {"allowed_actions": ["vm.view", "vm.start", "vm.stop", "vm.restart", "vm.console"]}
 
 
 def _portal_user(username):
@@ -111,11 +117,45 @@ def _get_portal_config():
         'custom_logo_url': cfg.get('custom_logo_url', ''),
         'theme_color': cfg.get('theme_color', '#e57000'),
         'reverse_proxy_enabled': rp_enabled,
+        'support_url': _web_link(cfg.get('support_url')),
+        'terms_url': _web_link(cfg.get('terms_url')),
     }
 
 
-def _get_my_vms():
-    """Return all VMs the authenticated user can access across all clusters"""
+def _web_link(value):
+    """A link the hoster puts on the page (support, terms): an http(s) URL with a host, else ''.
+    MK Dec 2026 - the page puts it into an href, where javascript: would run in the customer's
+    session, and a bare host would be taken as a path of the portal."""
+    if not isinstance(value, str):
+        return ''
+    value = value.strip()
+    if len(value) > 2048 or not value.lower().startswith(('https://', 'http://')):
+        return ''
+    if any(c.isspace() or c in '"\'<>\\`' or unicodedata.category(c)[0] == 'C' for c in value):
+        return ''
+    try:
+        parts = urlparse(value)
+        # a user and password in it would go to every customer
+        if not parts.hostname or parts.username is not None or parts.password is not None:
+            return ''
+        parts.port   # raises on a port that is no number
+    except ValueError:
+        return ''
+    return value
+
+
+def _my_vms_route():
+    """GET my-vms: the caller's guests with their OS, and the tenant's quota and usage.
+    `partial: true` with `partial_code: GROUPS_UNREAD` when the caller's directory groups could
+    not be read: the guests granted by name and by pool are listed, the ones a group gives are not."""
+    return _get_my_vms(extras=True)
+
+
+def _get_my_vms(extras=False):
+    """Return all VMs the authenticated user can access across all clusters.
+
+    extras adds each guest's OS and the tenant's quota and usage, for the page only: the
+    teardown and the snapshot policies ask this for the ownership alone."""
     username = request.session.get('user', '')
     if not username:
         return {'error': 'Not authenticated', 'code': 'AUTH_REQUIRED'}, 401
@@ -131,16 +171,31 @@ def _get_my_vms():
     cfg = _load_config()
     all_acls = load_vm_acls()
     result = []
+    listed = []   # (cluster_id, mgr, row, vm_info) for the OS labels
+    groups_unread = False   # a cluster's group rows could not be weighed for this account
 
     for cluster_id, mgr in cluster_managers.items():
         if not mgr.is_connected:
             continue
+        viewable = None
 
         cluster_acls = all_acls.get(cluster_id, {})
-        # find VMIDs where this user has access
+        # find VMIDs where this user has access: the rows naming them, '*', or one of their
+        # directory groups.
+        # MK Dec 2026 - groups that cannot be read cost the rows naming a group and nothing
+        # else: the guests granted by name are still listed, and the answer says it is short
+        # (the gates below decide those rows as no as well). It raised, and one unread account
+        # row took the whole list down. (#635)
+        try:
+            gkeys = acl_group_keys_for(cluster_acls.values(), username, user.get('groups', []))
+        except Exception as e:
+            logging.error(f"[client_portal] directory groups of '{username}' unread, listing "
+                          f"the guests granted by name on {cluster_id}: {e}")
+            gkeys = frozenset()
+            groups_unread = True
         user_vmids = set()
         for vmid_str, acl in cluster_acls.items():
-            if acl_grants_user(acl, username):
+            if acl_grants_user(acl, username, gkeys):
                 user_vmids.add(int(vmid_str))
 
         # #555 — pool-only users: include VMs reachable via their resource-pool perms.
@@ -161,6 +216,16 @@ def _get_my_vms():
             vmid = vm.get('vmid')
             if vmid not in user_vmids:
                 continue
+            # MK Dec 2026 - an ACL row may name the account for an action alone (vm.start
+            # without vm.view): the guest was listed with its state, usage and addresses all
+            # the same, where the inventory does not show it. Listed only with vm.view now,
+            # asked before anything of it is read. A pool grant carries the view of its
+            # members (#793), as it does in the inventory.
+            if viewable is None:
+                viewable = user_vm_access(user, cluster_id, 'vm.view')
+                rights = {p: user_vm_access(user, cluster_id, p) for p in _PORTAL_RIGHTS}
+            if not viewable(vmid, vm.get('type')):
+                continue
 
             vm_info = {
                 'vmid': vmid,
@@ -171,6 +236,9 @@ def _get_my_vms():
                 'cluster_id': cluster_id,
                 'cluster_name': mgr.config.name,
                 'uptime': vm.get('uptime', 0),
+                # MK Dec 2026 - the rights the account holds on this guest, of those the
+                # portal's actions ask for: the page offers only what the server would allow
+                'actions': [p for p, ok in rights.items() if ok(vmid, vm.get('type'))],
             }
 
             if cfg.get('show_resource_usage', True):
@@ -185,13 +253,16 @@ def _get_my_vms():
             # get IP addresses if guest agent available
             if cfg.get('show_ip_addresses', True) and vm.get('status') == 'running':
                 try:
-                    host = mgr.host
                     node = vm.get('node')
                     vt = vm.get('type', 'qemu')
-                    if vt == 'qemu':
+                    if vt == 'qemu' and _agent_silent(cluster_id, vmid):
+                        pass   # its agent did not answer a minute ago
+                    elif vt == 'qemu':
                         agent_resp = mgr._api_get(
-                            f"https://{host}:8006/api2/json/nodes/{node}/qemu/{vmid}/agent/network-get-interfaces"
+                            f"{_pve_base(mgr)}/nodes/{node}/qemu/{vmid}/agent/network-get-interfaces"
                         )
+                        if agent_resp.status_code != 200:
+                            _agent_did_not_answer(cluster_id, vmid)
                         if agent_resp.status_code == 200:
                             interfaces = agent_resp.json().get('data', {}).get('result', [])
                             ips = []
@@ -205,7 +276,7 @@ def _get_my_vms():
                     elif vt == 'lxc':
                         # LXC: IPs from config
                         cfg_resp = mgr._api_get(
-                            f"https://{host}:8006/api2/json/nodes/{node}/lxc/{vmid}/interfaces"
+                            f"{_pve_base(mgr)}/nodes/{node}/lxc/{vmid}/interfaces"
                         )
                         if cfg_resp.status_code == 200:
                             interfaces = cfg_resp.json().get('data', [])
@@ -217,8 +288,593 @@ def _get_my_vms():
                     pass
 
             result.append(vm_info)
+            listed.append((cluster_id, mgr, vm, vm_info))
 
-    return {'vms': result, 'user': username}
+    out = {'vms': result, 'user': username}
+    if groups_unread:
+        # a list that may lack guests says so, with the code the VM access list answers
+        out['partial'] = True
+        out['partial_code'] = 'GROUPS_UNREAD'
+    if not extras:
+        return out
+    # neither of the two may cost the customer the list
+    try:
+        _add_os_labels(listed)
+    except Exception:
+        logging.warning('[client_portal] could not add the OS of the guests', exc_info=True)
+    try:
+        seen = _quota_and_usage(user)
+    except Exception:
+        logging.warning('[client_portal] could not read the tenant quota for the guest list', exc_info=True)
+        seen = None
+    if seen:
+        out['quota'], out['usage'] = seen
+    return out
+
+
+# MK Dec 2026 - what the portal says of a guest's OS, from the ostype of its config. PVE has
+# no better source for a stopped guest, and the guest agent's own answer is text the guest
+# owner writes (details shows it next to this as os_name)
+_QEMU_OS = {
+    'win11': ('windows', 'Windows 11 / Server 2022-2025'),
+    'win10': ('windows', 'Windows 10 / Server 2016-2019'),
+    'win8': ('windows', 'Windows'), 'win7': ('windows', 'Windows'), 'w2k8': ('windows', 'Windows'),
+    'wvista': ('windows', 'Windows'), 'wxp': ('windows', 'Windows'), 'w2k': ('windows', 'Windows'),
+    'w2k3': ('windows', 'Windows'),
+    'l26': ('linux', 'Linux'), 'l24': ('linux', 'Linux'),
+    'solaris': ('other', 'Solaris'),
+    'other': ('other', 'Other'),
+}
+# a container shares the node's kernel, so it always is Linux; the distro is what pct set up
+_LXC_OS = {'debian': 'Debian', 'devuan': 'Devuan', 'ubuntu': 'Ubuntu', 'centos': 'CentOS',
+           'fedora': 'Fedora', 'opensuse': 'openSUSE', 'archlinux': 'Arch Linux', 'alpine': 'Alpine',
+           'gentoo': 'Gentoo', 'nixos': 'NixOS', 'unmanaged': 'Linux'}
+_OSTYPE = re.compile(r'[a-z][a-z0-9]{0,23}')
+
+
+def _clean_ostype(value):
+    return value if isinstance(value, str) and _OSTYPE.fullmatch(value) else None
+
+
+def _os_of(vm_type, ostype):
+    """(os_family, os_label) of a guest's ostype, or (None, None) when it tells nothing"""
+    ostype = _clean_ostype(ostype)
+    if not ostype:
+        return None, None
+    if vm_type == 'qemu':
+        return _QEMU_OS.get(ostype, (None, None))
+    if vm_type == 'lxc':
+        # one pct learned after this list was written still names its distro
+        return 'linux', _LXC_OS.get(ostype) or ostype.capitalize()
+    return None, None
+
+
+# MK Dec 2026 - the ostype is one config read per guest, and the page reloads the list every
+# 30 seconds: 50 guests would be 100 config reads a minute for one customer. Each guest's
+# ostype (or that its config could not be read) is kept for five minutes, and one list reads
+# at most _OS_READS_AT_ONCE of the guests it does not know yet, 8 at a time.
+_OS_TTL = 300
+_OS_KEPT = 10000
+_OS_READS_AT_ONCE = 64
+# the rights the actions of the portal ask for on a guest (power, console, snapshots, the
+# CD drive, the teardown), named per guest in the list
+_PORTAL_RIGHTS = ('vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.snapshot', 'vm.config')
+
+_os_seen = {}     # (cluster_id, vmid) -> (monotonic time, guest type, ostype or None, signature)
+# MK Dec 2026 - a read that started before the guest was made, deleted or read afresh by
+# the details must not put back what it saw: each of those notes when it happened, and a
+# list's read is kept only when it started after that. A list's reads end within their
+# 10 s deadline, so what is older than _OS_INVALID_KEPT can go.
+_os_invalidated = {}  # (cluster_id, vmid) -> monotonic time
+_OS_INVALID_KEPT = 120
+# a config read that ran past the deadline is tried again after a minute, so the next list
+# moves on to the guests after it
+_OS_RETRY = 60
+_os_seen_guard = threading.Lock()
+
+
+def _os_sig(row):
+    """What tells a guest from the next one on its VMID without reading its config: the
+    name and the sizes of the resource row"""
+    return '|'.join(str(row.get(k) or '') for k in ('name', 'maxcpu', 'maxmem', 'maxdisk'))
+
+
+def _os_known(cluster_id, vmid, vm_type, now, name=''):
+    """(True, ostype) for a guest read in the last five minutes, else (False, None)"""
+    with _os_seen_guard:
+        hit = _os_seen.get((cluster_id, vmid))
+    # MK Dec 2026 - a VMID that now carries a guest of the other type or another name was
+    # given to a new guest: its owner must not see the OS of the one before
+    if hit and now - hit[0] < _OS_TTL and hit[1] == vm_type and hit[3] == (name or ''):
+        return True, hit[2]
+    return False, None
+
+
+def _os_invalidate(key, at):
+    _os_invalidated[key] = at
+    if len(_os_invalidated) > _OS_KEPT:
+        for k in [k for k, t in _os_invalidated.items() if at - t > _OS_INVALID_KEPT]:
+            del _os_invalidated[k]
+
+
+def _os_forget(cluster_id, vmid):
+    """The portal deleted or made the guest `vmid`: whatever was read for the id is gone"""
+    with _os_seen_guard:
+        _os_seen.pop((cluster_id, vmid), None)
+        _os_invalidate((cluster_id, vmid), time.monotonic())
+
+
+def _os_remember(cluster_id, vmid, vm_type, ostype, now=None, name='', started=None):
+    """Keep what was read. started: when a list's read began, and nothing is kept when the
+    guest was made, deleted or read afresh since; None for a read that is the newest by
+    itself (details)."""
+    now = time.monotonic() if now is None else now
+    with _os_seen_guard:
+        key = (cluster_id, vmid)
+        if started is not None and _os_invalidated.get(key, float('-inf')) >= started:
+            return
+        if started is None:
+            _os_invalidate(key, time.monotonic())
+        _os_seen.pop(key, None)
+        if len(_os_seen) >= _OS_KEPT:
+            for key in [k for k, v in _os_seen.items() if now - v[0] >= _OS_TTL]:
+                del _os_seen[key]
+        if len(_os_seen) >= _OS_KEPT:
+            # still full of fresh ones: the oldest quarter goes (a dict keeps its order)
+            for key in list(_os_seen)[:_OS_KEPT // 4]:
+                del _os_seen[key]
+        _os_seen[(cluster_id, vmid)] = (now, vm_type, _clean_ostype(ostype), name or '')
+
+
+def _add_os_labels(listed):
+    """os_family and os_label for each guest of the list whose ostype tells them"""
+    now = time.monotonic()
+    known, todo = {}, {}
+    for cluster_id, mgr, row, info in listed:
+        key = (cluster_id, info['vmid'])
+        hit, ostype = _os_known(cluster_id, info['vmid'], info['type'], now, _os_sig(row))
+        if hit:
+            known[key] = ostype
+        elif len(todo) < _OS_READS_AT_ONCE and info['type'] in ('qemu', 'lxc') \
+                and _NODE.fullmatch(str(row.get('node') or '')):
+            todo[f'{cluster_id}/{info["vmid"]}'] = (key, mgr, row['node'], info['type'], _os_sig(row))
+    if todo:
+        from pegaprox.utils.concurrent import run_per_node
+        started = time.monotonic()
+
+        def read(mgr, node, vm_type, vmid):
+            raw = _guest_config(mgr, node, vm_type, vmid)
+            # a tuple, so a read that never ran (None) is told apart from an unread config
+            return ('read', raw.get('ostype') if raw is not None else None)
+        got = run_per_node({name: (lambda _n, m=mgr, n=node, t=vt, v=key[1]: read(m, n, t, v))
+                            for name, (key, mgr, node, vt, _sig) in todo.items()},
+                           max_concurrent=8, timeout=10, whole=True)
+        for name, (key, mgr, node, vt, sig) in todo.items():
+            res = got.get(name)
+            if res is None:
+                # cut off by the deadline: tried again in a minute, the next lists go on
+                # with the guests after it
+                _os_remember(key[0], key[1], vt, None, now - _OS_TTL + _OS_RETRY, name=sig, started=started)
+                continue
+            _os_remember(key[0], key[1], vt, res[1], now, name=sig, started=started)
+            known[key] = _clean_ostype(res[1])
+    for cluster_id, mgr, row, info in listed:
+        family, label = _os_of(info['type'], known.get((cluster_id, info['vmid'])))
+        if label:
+            info['os_family'], info['os_label'] = family, label
+
+
+_QUOTA_SHOWN = ('vms', 'cores', 'memory_gb', 'disk_gb')
+
+
+# MK Dec 2026 - the list reloads every 30 s per open portal: what it shows of the quota is
+# read once a minute per tenant, and only looked at - the reconciliation of the create
+# holds stays with the checks that place them (check_tenant_quota observe=True)
+_QUOTA_SHOWN_FOR = 60
+_quota_shown = {}     # tenant -> (monotonic time, answer)
+_quota_shown_locks = {}
+_quota_shown_guard = threading.Lock()
+
+
+def _quota_and_usage(user):
+    """The quota of the caller's tenant and its usage, from check_tenant_quota as the create
+    forms read them: (quota, usage), or None for a tenant without a quota. None as well when
+    the usage cannot be read whole: a check that failed open answers no quota, and a counted
+    cluster whose guest list did not answer counts no guests, so the page would show less
+    than the tenant uses."""
+    from pegaprox.utils import rbac
+    tenant_id = rbac.quota_tenant(user)
+    hit = _quota_shown.get(tenant_id)
+    if hit and time.monotonic() - hit[0] < _QUOTA_SHOWN_FOR:
+        return hit[1]
+    # one read per tenant at a time: the others wait for it and take its answer
+    with _quota_shown_guard:
+        lock = _quota_shown_locks.setdefault(tenant_id, threading.Lock())
+    with lock:
+        hit = _quota_shown.get(tenant_id)
+        now = time.monotonic()
+        if hit and now - hit[0] < _QUOTA_SHOWN_FOR:
+            return hit[1]
+        got = _quota_read(rbac, tenant_id)
+        if len(_quota_shown) > 1000:
+            _quota_shown.clear()
+        _quota_shown[tenant_id] = (now, got)
+        return got
+
+
+def _quota_read(rbac, tenant_id):
+    counted = {}
+    q = rbac.check_tenant_quota(tenant_id, add_vms=0, counted=counted, observe=True)
+    quota = q.get('quota') or {}
+    if not any((quota.get(k) or 0) > 0 for k in _QUOTA_SHOWN):
+        return None
+    if any(cid not in counted and rbac.tenant_counts_cluster(tenant_id, cid) for cid in list(cluster_managers)):
+        return None
+    usage = q.get('usage') or {}
+    return ({k: quota.get(k) or 0 for k in _QUOTA_SHOWN}, {k: usage.get(k) or 0 for k in _QUOTA_SHOWN})
+
+
+# a node name as PVE takes it, before it goes into a URL path
+_NODE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9.-]{0,62})')
+
+
+def _pve_base(mgr):
+    return f"https://{mgr.host}:{getattr(mgr, 'api_port', None) or 8006}/api2/json"
+
+
+def _guest_config(mgr, node, vm_type, vmid):
+    """A guest's config as PVE keeps it, in one read; None when that fails."""
+    if vm_type not in ('qemu', 'lxc') or not _NODE.fullmatch(str(node or '')):
+        return None
+    try:
+        resp = mgr._api_get(f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{int(vmid)}/config", timeout=15)
+        if resp.status_code != 200:
+            return None
+        data = resp.json().get('data')
+        return data if isinstance(data, dict) else None
+    except Exception as e:
+        logging.debug(f'[client_portal] config of {vm_type} {vmid} on {node}: {e}')
+        return None
+
+
+_VMID = re.compile(r'[1-9][0-9]{0,9}')
+
+
+def _viewed_guest(refused=None):
+    """The guest a details or graphs request names, for a caller with vm.view on it: ((mgr,
+    row, vmid), None), or (None, the answer). The gate of the power and console routes; the
+    vmid and the cluster are checked before anything is asked of PVE. refused: the route's own
+    answer to the rest of its arguments, given after the admin redirect."""
+    username = request.session.get('user', '')
+    if not username:
+        return None, ({'error': 'Not authenticated', 'code': 'AUTH_REQUIRED'}, 401)
+    user = _portal_user(username)
+    user['username'] = username
+    from pegaprox.models.permissions import ROLE_ADMIN
+    if user.get('effective_role', user.get('role')) == ROLE_ADMIN:
+        return None, {'redirect': '/', 'reason': 'admin'}
+    if refused is not None:
+        return None, refused
+
+    cluster_id = request.args.get('cluster_id') or ''
+    raw_vmid = request.args.get('vmid') or ''
+    if not cluster_id or not raw_vmid:
+        return None, ({'error': 'Missing cluster_id or vmid'}, 400)
+    # int() alone takes ' 100' and '1_00' as well
+    if not _VMID.fullmatch(raw_vmid):
+        return None, ({'error': 'vmid must be a number'}, 400)
+    vmid = int(raw_vmid)
+    # the right first, as the power and console routes do: a customer learns nothing about
+    # which cluster ids exist from the answer
+    if not user_can_access_vm(user, cluster_id, vmid, 'vm.view'):
+        return None, ({'error': 'Permission denied'}, 403)
+    mgr = cluster_managers.get(cluster_id)
+    if mgr is None:
+        return None, ({'error': 'Cluster not found'}, 404)
+    if not mgr.is_connected:
+        return None, ({'error': 'Cluster not connected'}, 503)
+    try:
+        rows = mgr.get_vm_resources()
+    except Exception:
+        rows = None
+    if rows is None or getattr(rows, 'unavailable', False):
+        return None, ({'error': 'Cannot read the guest right now - try again shortly'}, 503)
+    row = next((r for r in rows if isinstance(r, dict) and r.get('vmid') == vmid), None)
+    if not row:
+        return None, ({'error': 'VM not found'}, 404)
+    if row.get('type') not in ('qemu', 'lxc') or not _NODE.fullmatch(str(row.get('node') or '')):
+        return None, ({'error': 'No details for this guest'}, 400)
+    return (mgr, row, vmid), None
+
+
+def _plain_text(value, limit):
+    """Text a guest or its owner wrote, as one plain line of at most limit characters: control,
+    format (bidi overrides among them) and line break characters go. None when nothing is left."""
+    if not isinstance(value, str):
+        return None
+    kept = ''.join(c for c in value if unicodedata.category(c) not in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp'))
+    kept = ' '.join(kept.split())[:limit].strip()
+    return kept or None
+
+
+def _num_or(value, default=None):
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return n if n >= 0 else default
+
+
+def _memory_mb(value):
+    """qemu's memory is '2048' or, since PVE 8.1, the property string 'current=2048'"""
+    for part in str(value if value is not None else '').split(','):
+        k, _, v = part.rpartition('=')
+        if k in ('', 'current'):
+            return _num_or(v)
+    return None
+
+
+# the drives of a VM and the volumes of a container, in the order the page lists them
+_DISK_ORDER = {'rootfs': 0, 'scsi': 1, 'virtio': 2, 'sata': 3, 'ide': 4, 'mp': 5}
+_QEMU_DISK = re.compile(r'(scsi|virtio|sata|ide)(\d+)')
+_LXC_DISK = re.compile(r'rootfs|mp(\d+)')
+_STORAGE_ID = re.compile(r'[A-Za-z][A-Za-z0-9._-]{0,99}')
+_ISO_VOLID = re.compile(r'[A-Za-z][A-Za-z0-9._-]{0,99}:iso/[^,\s]{1,255}')
+
+
+def _disks_of(raw, vm_type):
+    """The guest's disks as {id, size_gb, storage}. A VM's CD-ROM and Cloud-Init drive are none,
+    neither are its EFI and TPM state volumes; a passed-through device and a container's bind
+    mount are left out, as they would show a path of the node."""
+    from pegaprox.api.blueprints import _CLOUDINIT, _volume, disk_gb_of
+    disks = []
+    for key, line in raw.items():
+        if not isinstance(key, str) or not isinstance(line, str):
+            continue
+        if vm_type == 'qemu':
+            m = _QEMU_DISK.fullmatch(key)
+            if not m or 'media=cdrom' in line.split(',')[1:]:
+                continue
+            order = (_DISK_ORDER[m.group(1)], int(m.group(2)))
+        else:
+            m = _LXC_DISK.fullmatch(key)
+            if not m:
+                continue
+            order = (_DISK_ORDER['rootfs'], 0) if key == 'rootfs' else (_DISK_ORDER['mp'], int(m.group(1)))
+        vol = _volume(line)
+        if vol.startswith('/') or ':' not in vol or _CLOUDINIT.fullmatch(vol):
+            continue
+        storage = vol.split(':', 1)[0]
+        size = disk_gb_of(line)
+        disks.append((order, {'id': key, 'size_gb': round(size, 2) if size is not None else None,
+                              'storage': storage if _STORAGE_ID.fullmatch(storage) else None}))
+    return [d for _, d in sorted(disks, key=lambda x: x[0])]
+
+
+# where a VM can have a CD-ROM drive; the mount route writes ide and sata ones only
+_ANY_CDROM = re.compile(r'(?:ide|sata|scsi)\d+')
+
+
+def _iso_of(raw):
+    """(ISO, drive, loaded) of the VM's CD-ROM drives, ide2 (where the portal mounts one) first:
+    the first drive with an ISO of a storage, else the first one with other media in it (the
+    node's own drive, a path of the node, a volume that is no ISO), whose name is not handed
+    out but which can be ejected all the same; (None, None, False) when every drive is empty.
+    The Cloud-Init drive is no CD the customer put in."""
+    from pegaprox.api.blueprints import _CLOUDINIT, _volume
+    keys = sorted((k for k in raw if isinstance(k, str) and _ANY_CDROM.fullmatch(k)), key=lambda k: k != 'ide2')
+    other = None
+    for key in keys:
+        line = raw.get(key)
+        if isinstance(line, str) and 'media=cdrom' in line.split(',')[1:]:
+            vol = _volume(line)
+            if vol in ('', 'none') or _CLOUDINIT.fullmatch(vol):
+                continue
+            if _ISO_VOLID.fullmatch(vol) and not any(unicodedata.category(c)[0] == 'C' for c in vol):
+                return vol, key, True
+            other = other or key
+    return None, other, other is not None
+
+
+def _agent_on(raw):
+    """Whether the VM's config enables the guest agent: agent: 1, or enabled=1 in its options"""
+    opts = {}
+    for i, part in enumerate(str(raw.get('agent') or '').split(',')):
+        k, sep, v = part.partition('=')
+        if sep:
+            opts[k.strip()] = v.strip()
+        elif i == 0:
+            opts['enabled'] = k.strip()   # enabled is the option a bare value sets
+    return opts.get('enabled') in ('1', 'yes', 'on', 'true')
+
+
+def _shown_address(text, v4, v6):
+    """Adds an address to v4 or v6 unless it is a loopback, link-local or no address at all"""
+    try:
+        ip = ipaddress.ip_address(str(text).split('/')[0].split('%')[0].strip())
+    except ValueError:
+        return
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return
+    to = v4 if ip.version == 4 else v6
+    if str(ip) not in to and len(to) < 16:
+        to.append(str(ip))
+
+
+# MK Dec 2026 - a VM whose config turns the guest agent on while no agent runs in it costs
+# every agent call several seconds of PVE's own wait: the details of such a VM took 6 s and
+# the list 3 s. One that did not answer is not asked again for a minute, by the list nor by
+# the details.
+_AGENT_QUIET_FOR = 60
+_agent_quiet = {}     # (cluster_id, vmid) -> monotonic time its agent did not answer
+
+
+def _agent_silent(cluster_id, vmid):
+    t = _agent_quiet.get((cluster_id, vmid))
+    return t is not None and time.monotonic() - t < _AGENT_QUIET_FOR
+
+
+def _agent_did_not_answer(cluster_id, vmid):
+    if len(_agent_quiet) > 10000:
+        _agent_quiet.clear()
+    _agent_quiet[(cluster_id, vmid)] = time.monotonic()
+
+
+def _guest_addresses(mgr, node, vm_type, vmid, cluster_id=None):
+    """(ipv4, ipv6) of a running guest: the guest agent's interfaces for a VM, the container's
+    own for a container. A VM whose agent did not answer is noted (_agent_silent)."""
+    v4, v6 = [], []
+    base = f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}"
+    url = f"{base}/agent/network-get-interfaces" if vm_type == 'qemu' else f"{base}/interfaces"
+    try:
+        resp = mgr._api_get(url, timeout=8)
+        if resp.status_code != 200:
+            if vm_type == 'qemu' and cluster_id is not None:
+                _agent_did_not_answer(cluster_id, vmid)
+            return v4, v6
+        data = resp.json().get('data')
+    except Exception:
+        if vm_type == 'qemu' and cluster_id is not None:
+            _agent_did_not_answer(cluster_id, vmid)
+        return v4, v6
+    ifaces = (data or {}).get('result') if vm_type == 'qemu' and isinstance(data, dict) else data
+    for iface in ifaces if isinstance(ifaces, list) else []:
+        if not isinstance(iface, dict) or iface.get('name') == 'lo':
+            continue
+        addrs = iface.get('ip-addresses')
+        for addr in addrs if isinstance(addrs, list) else []:
+            if isinstance(addr, dict):
+                _shown_address(addr.get('ip-address', ''), v4, v6)
+        if vm_type == 'lxc':
+            for k in ('inet', 'inet6'):
+                if isinstance(iface.get(k), str):
+                    _shown_address(iface[k], v4, v6)
+    return v4, v6
+
+
+def _agent_os_name(mgr, node, vmid):
+    """The pretty name the guest agent tells of the OS, as plain text; None without an answer"""
+    try:
+        resp = mgr._api_get(f"{_pve_base(mgr)}/nodes/{node}/qemu/{vmid}/agent/get-osinfo", timeout=8)
+        if resp.status_code != 200:
+            return None
+        data = resp.json().get('data')
+        res = data.get('result') if isinstance(data, dict) else None
+    except Exception:
+        return None
+    if not isinstance(res, dict):
+        return None
+    return _plain_text(res.get('pretty-name'), 80) or _plain_text(res.get('name'), 80)
+
+
+def _vm_details():
+    """GET vm/details: what the server page shows of one guest, built field by field.
+
+    MK Dec 2026 - the guest config also holds the Cloud-Init password, SSH keys, args, a
+    hookscript, the description and the network lines. None of it is passed on: only the
+    fields below are read out of it, so a key PVE adds later stays out as well."""
+    guest, answer = _viewed_guest()
+    if answer is not None:
+        return answer
+    mgr, row, vmid = guest
+    node, vm_type = row['node'], row['type']
+    raw = _guest_config(mgr, node, vm_type, vmid)
+    if raw is None:
+        return {'error': 'Cannot read the guest configuration right now - try again shortly'}, 503
+    cluster_id = request.args.get('cluster_id')
+    ostype = _clean_ostype(raw.get('ostype'))
+    # the list reads the same key: what is read here is fresh, so it goes there too
+    _os_remember(cluster_id, vmid, vm_type, ostype, name=_os_sig(row))
+
+    out = {'vmid': vmid, 'type': vm_type, 'ostype': ostype}
+    family, label = _os_of(vm_type, ostype)
+    if label:
+        out['os_family'], out['os_label'] = family, label
+    if vm_type == 'qemu':
+        out['cores'] = _num_or(raw.get('cores'), 1)
+        out['sockets'] = _num_or(raw.get('sockets'), 1)
+        out['memory_mb'] = _memory_mb(raw.get('memory'))
+    else:
+        # a container without cores may use every core of its node, which is its row's maxcpu
+        out['cores'] = _num_or(raw.get('cores')) or _num_or(row.get('maxcpu'))
+        out['sockets'] = 1
+        out['memory_mb'] = _num_or(raw.get('memory'))
+    if out['memory_mb'] is None and _num_or(row.get('maxmem')):
+        out['memory_mb'] = _num_or(row.get('maxmem')) // (1024 * 1024)
+    out['disks'] = _disks_of(raw, vm_type)
+    if vm_type == 'qemu':
+        # MK Dec 2026 - whether the drive holds something apart from the name shown: a disc of
+        # the node or a volume that is no ISO has no name here and is ejected all the same
+        out['cdrom'], drive, out['cdrom_media'] = _iso_of(raw)
+        # the drive the eject goes to; a SCSI one the portal does not write
+        out['cdrom_drive'] = drive if drive and _CDROM_DRIVE.match(drive) else None
+        ciuser = _plain_text(raw.get('ciuser'), 64)
+        if ciuser:
+            out['ciuser'] = ciuser
+
+    v4, v6 = [], []
+    running = row.get('status') == 'running'
+    cluster_id = request.args.get('cluster_id')
+    agent = vm_type == 'qemu' and running and _agent_on(raw) and not _agent_silent(cluster_id, vmid)
+    # the hoster's switch for the list holds here too
+    if running and _load_config().get('show_ip_addresses', True) and (vm_type == 'lxc' or agent):
+        v4, v6 = _guest_addresses(mgr, node, vm_type, vmid, cluster_id)
+    out['ipv4'], out['ipv6'] = v4, v6
+    # an agent that just did not answer the addresses is not asked for the OS name either
+    if agent and not _agent_silent(cluster_id, vmid):
+        name = _agent_os_name(mgr, node, vmid)
+        if name:
+            out['os_name'] = name
+    return out
+
+
+_RRD_TIMEFRAMES = ('hour', 'day', 'week', 'month')
+_RRD_KEYS = ('cpu', 'mem', 'maxmem', 'diskread', 'diskwrite', 'netin', 'netout')
+
+
+def _rrd_number(value, digits):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        n = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return round(n, digits) if math.isfinite(n) else None
+
+
+def _vm_rrd():
+    """GET vm/rrd: the guest's graphs over an hour, a day, a week or a month, as PVE averages
+    them. Only the seven series of _RRD_KEYS go out, a slot PVE has no sample for as null."""
+    timeframe = request.args.get('timeframe') or 'hour'
+    refused = None
+    if timeframe not in _RRD_TIMEFRAMES:
+        refused = {'error': 'timeframe must be one of hour, day, week, month'}, 400
+    elif not _load_config().get('show_resource_usage', True):
+        # the switch that hides the usage in the list hides its history as well
+        refused = {'error': 'Resource graphs are not enabled'}, 403
+    guest, answer = _viewed_guest(refused)
+    if answer is not None:
+        return answer
+    mgr, row, vmid = guest
+    url = f"{_pve_base(mgr)}/nodes/{row['node']}/{row['type']}/{vmid}/rrddata"
+    try:
+        resp = mgr._api_get(url, params={'timeframe': timeframe, 'cf': 'AVERAGE'}, timeout=15)
+        data = resp.json().get('data') if resp.status_code == 200 else None
+    except Exception:
+        logging.debug(f'[client_portal] rrddata of {vmid} failed', exc_info=True)
+        data = None
+    if not isinstance(data, list):
+        return {'error': 'Cannot read the graphs right now - try again shortly'}, 503
+    points = []
+    for p in data[:2000]:
+        t = _rrd_number(p.get('time'), 0) if isinstance(p, dict) else None
+        if t is None:
+            continue
+        point = {'t': int(t)}
+        for k in _RRD_KEYS:
+            point[k] = _rrd_number(p.get(k), 4 if k == 'cpu' else 1)
+        points.append(point)
+    return {'timeframe': timeframe, 'points': points}
 
 
 def _vm_power():
@@ -271,13 +927,12 @@ def _vm_power():
 
         node = vm.get('node')
         vm_type = vm.get('type', 'qemu')
-        host = mgr.host
 
         action_map = {
-            'start': f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/status/start",
-            'stop': f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/status/stop",
-            'shutdown': f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/status/shutdown",
-            'reboot': f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/status/reboot",
+            'start': f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/status/start",
+            'stop': f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/status/stop",
+            'shutdown': f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/status/shutdown",
+            'reboot': f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/status/reboot",
         }
 
         url = action_map.get(action)
@@ -368,7 +1023,6 @@ def _vm_snapshots():
         return {'error': 'Cluster not found'}
 
     mgr = cluster_managers[cluster_id]
-    host = mgr.host
 
     # find VM
     try:
@@ -385,7 +1039,7 @@ def _vm_snapshots():
     if request.method == 'GET':
         # list snapshots
         try:
-            resp = mgr._api_get(f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/snapshot")
+            resp = mgr._api_get(f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/snapshot")
             if resp.status_code == 200:
                 snaps = [s for s in resp.json().get('data', []) if s.get('name') != 'current']
                 return {'snapshots': snaps, 'max': cfg.get('max_snapshots_per_vm', 5)}
@@ -402,7 +1056,7 @@ def _vm_snapshots():
         # check limit
         max_snaps = cfg.get('max_snapshots_per_vm', 5)
         try:
-            resp = mgr._api_get(f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/snapshot")
+            resp = mgr._api_get(f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/snapshot")
             if resp.status_code == 200:
                 existing = [s for s in resp.json().get('data', []) if s.get('name') != 'current']
                 if len(existing) >= max_snaps:
@@ -412,7 +1066,7 @@ def _vm_snapshots():
 
         try:
             snap_resp = mgr._api_post(
-                f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/snapshot",
+                f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/snapshot",
                 data={'snapname': snap_name, 'description': description}
             )
             if snap_resp.status_code == 200:
@@ -498,7 +1152,6 @@ def _vm_snapshot_delete():
         return {'error': 'Cluster not found'}
 
     mgr = cluster_managers[cluster_id]
-    host = mgr.host
 
     try:
         resources = mgr.get_vm_resources()
@@ -512,7 +1165,7 @@ def _vm_snapshot_delete():
         if not _valid_snapshot_name(snapname):
             return {'error': 'Invalid snapshot name'}
         resp = mgr._api_delete(
-            f"https://{host}:8006/api2/json/nodes/{node}/{vm_type}/{vmid}/snapshot/{snapname}"
+            f"{_pve_base(mgr)}/nodes/{node}/{vm_type}/{vmid}/snapshot/{snapname}"
         )
         if resp.status_code == 200:
             from pegaprox.utils.audit import log_audit
@@ -690,7 +1343,10 @@ def _mount_iso():
         if vm_type != 'qemu':
             return {'error': 'ISO mount only supported for QEMU VMs'}, 400
 
-        url = f"https://{mgr.host}:8006/api2/json/nodes/{node}/qemu/{vmid}/config"
+        refused = _cdrom_slot_refused(mgr, node, int(vmid), drive, empty_ok=True)
+        if refused:
+            return refused
+        url = f"{_pve_base(mgr)}/nodes/{node}/qemu/{vmid}/config"
         resp = mgr._api_post(url, data={drive: f'{iso_volid},media=cdrom'})
         if resp.status_code == 200:
             from pegaprox.utils.audit import log_audit
@@ -699,6 +1355,21 @@ def _mount_iso():
         return {'error': f'Mount failed: {resp.text[:200]}'}, 500
     except Exception as e:
         return {'error': str(e)}, 500
+
+
+def _cdrom_slot_refused(mgr, node, vmid, drive, empty_ok):
+    """None when `drive` of the VM is a CD-ROM drive (or free, with empty_ok), else the answer.
+    MK Dec 2026 - the mount and the eject wrote "<iso or none>,media=cdrom" to the slot named
+    without a look at it: on a slot that holds a disk that detached the disk."""
+    raw = _guest_config(mgr, node, 'qemu', vmid)
+    if raw is None:
+        return {'error': 'Cannot read the VM configuration right now - try again shortly'}, 503
+    line = raw.get(drive)
+    if line is None and empty_ok:
+        return None
+    if isinstance(line, str) and 'media=cdrom' in line.split(',')[1:]:
+        return None
+    return {'error': f'{drive} is not a CD-ROM drive of this VM'}, 400
 
 
 def _unmount_iso():
@@ -737,7 +1408,12 @@ def _unmount_iso():
         if not vm:
             return {'error': 'VM not found'}, 404
         node = vm.get('node')
-        url = f"https://{mgr.host}:8006/api2/json/nodes/{node}/qemu/{vmid}/config"
+        if vm.get('type', 'qemu') != 'qemu':
+            return {'error': 'ISO mount only supported for QEMU VMs'}, 400
+        refused = _cdrom_slot_refused(mgr, node, int(vmid), drive, empty_ok=False)
+        if refused:
+            return refused
+        url = f"{_pve_base(mgr)}/nodes/{node}/qemu/{vmid}/config"
         resp = mgr._api_post(url, data={drive: 'none,media=cdrom'})
         if resp.status_code == 200:
             from pegaprox.utils.audit import log_audit
@@ -788,7 +1464,12 @@ def _portal_snapshot_policies():
                 applies = False
                 if pol['target_type'] == 'vm':
                     wanted = {x.strip() for x in (pol['target_value'] or '').split(',') if x.strip()}
-                    applies = bool(wanted & ctx['vmids'])
+                    mine = wanted & ctx['vmids']
+                    applies = bool(mine)
+                    # MK Dec 2026 - of the guests it names, the caller's: the list went out whole, and
+                    # a group's member from another tenant read the VMIDs of the hoster's other
+                    # customers in it (#635)
+                    pol['target_value'] = ','.join(sorted(mine, key=lambda v: (len(v), v)))
                 elif pol['target_type'] == 'tag':
                     applies = (pol['target_value'] or '').strip().lower() in ctx['tags']
                 if applies:
@@ -1091,7 +1772,9 @@ def _create_ct():
     from pegaprox.utils.audit import log_audit
     granted = True
     try:
-        get_db().save_vm_acl(cluster_id, str(new_vmid), {'users': [username]})
+        # MK Dec 2026 - groups=[]: a row left on this id by a guest removed outside PegaProx
+        # keeps its groups on a write without the key, and they would get the new guest (#635)
+        get_db().save_vm_acl(cluster_id, str(new_vmid), {'users': [username], 'groups': []})
     except Exception:
         logging.exception(f'[client_portal] CT {new_vmid}: the ACL grant failed')
         granted = False
@@ -1110,6 +1793,7 @@ def _create_ct():
         return {'error': f'The container was created (CT {new_vmid}), but it could not be added to your '
                          f'account - contact your administrator'}, 500
 
+    _os_forget(cluster_id, new_vmid)
     log_audit(username, 'portal.ct_created',
               f'Client portal: created container "{hostname}" (CT {new_vmid}) on {cluster_id}/{node}')
     return {'success': True, 'vmid': new_vmid, 'cluster_id': cluster_id, 'hostname': hostname}
@@ -1405,6 +2089,10 @@ def _configure_new_vm(mgr, node, cluster_id, new_vmid, form, facts, username):
     if cloned.get('_cicustom_user'):
         # PVE would write that file as the user data, without the login asked for
         return 'the template brings its own Cloud-Init user data'
+    if not cloned.get('cloudinit'):
+        # MK Dec 2026 - the drive was taken off the template after its check: the clone would
+        # boot without the login asked for, and the customer could not get in
+        return 'the template has no Cloud-Init drive any more'
     boot = cloned.get('boot_disk') or facts['boot_disk']
     boot_gb = cloned.get('_boot_gb') or facts['_boot_gb']
     if form['disk'] < boot_gb:
@@ -1448,7 +2136,8 @@ def _configure_new_vm(mgr, node, cluster_id, new_vmid, form, facts, username):
     from pegaprox.core.db import get_db
     err = None
     try:
-        get_db().save_vm_acl(cluster_id, str(new_vmid), {'users': [username]})
+        # the row names the customer and no group, whatever an old row on this id named (#635)
+        get_db().save_vm_acl(cluster_id, str(new_vmid), {'users': [username], 'groups': []})
     except Exception:
         logging.exception(f'[client_portal] VM {new_vmid}: the ACL grant failed')
         err = 'granting access to the VM failed'
@@ -1506,6 +2195,27 @@ def _create_vm():
         return _clone_for_customer(username, tenant_id, vc, form)
     finally:
         _vm_create_slot_free(tenant_id)
+
+
+def _hold_clone_in_doubt(tenant_id, cluster_id, new_vmid, adds, holds):
+    """MK Dec 2026 - the clone's call or its wait failed, so whether it still runs is not known:
+    a call that timed out may have started it, and a clone the wait gave up on may still finish.
+    Its size stays counted as a grow hold on its VMID in place of the two holds the end of the
+    create releases. That goes once the cluster lists no such VMID (PVE refused the clone or
+    removed a failed one), once the VM shows at its full size (it finished after all), or when
+    it runs out. The VMID needs no claim of ours any more: PVE wrote the clone's config before
+    it answered and refuses the ID to anyone else."""
+    from pegaprox.utils import rbac
+    if not holds:
+        return
+    try:
+        with rbac.quota_tenant_lock(tenant_id):
+            rbac.quota_hold(tenant_id, cluster_id, {k: adds[k] for k in ('cores', 'memory_gb', 'disk_gb')},
+                            vmids=[new_vmid], grow=True, base={})
+    except Exception:
+        # the two holds stay then, until they run out: counted too long rather than not at all
+        logging.exception(f'[client_portal] VM {new_vmid}: could not hold the quota of a clone in doubt')
+        del holds[:]
 
 
 def _clone_for_customer(username, tenant_id, vc, form):
@@ -1610,6 +2320,7 @@ def _clone_for_customer(username, tenant_id, vc, form):
                       f'{cluster_id}/{node} ({str(res.get("error"))[:200]}); if the call timed out, check the '
                       f'node for a VM {new_vmid}',
                       cluster=cluster_name, cluster_id=cluster_id)
+            _hold_clone_in_doubt(tenant_id, cluster_id, new_vmid, adds, holds)
             return {'error': 'VM creation failed (cloning the template failed) - contact your administrator'}, 500
         upid = res.get('data')
         if not upid or not mgr._wait_for_task(node, upid, timeout=1800):
@@ -1623,6 +2334,7 @@ def _clone_for_customer(username, tenant_id, vc, form):
                       f'Client portal: cloning template {template} to VM {new_vmid} failed on {cluster_id}/{node}; '
                       f'check the node for a VM {new_vmid} or volumes left behind',
                       cluster=cluster_name, cluster_id=cluster_id)
+            _hold_clone_in_doubt(tenant_id, cluster_id, new_vmid, adds, holds)
             return {'error': 'VM creation failed (cloning the template failed) - contact your administrator'}, 500
 
         if holds:
@@ -1662,6 +2374,7 @@ def _clone_for_customer(username, tenant_id, vc, form):
             rbac.quota_release(tok)
         target_vmid.release(vmid_owner)
 
+    _os_forget(cluster_id, new_vmid)
     log_audit(username, 'portal.vm_created',
               f'Client portal: created VM "{hostname}" (VM {new_vmid}) from template {template} on {cluster_id}/{node}',
               cluster=cluster_name, cluster_id=cluster_id)
@@ -1780,32 +2493,49 @@ def _destroy_guest():
         except Exception:
             pass
 
+    _os_forget(cluster_id, vmid_int)
     from pegaprox.utils.audit import log_audit
     log_audit(username, 'portal.guest_destroyed',
               f'Client portal: destroyed {vm_type} {vmid_int} ("{live_name}") on {cluster_id}/{node}')
     return {'success': True, 'vmid': vmid_int}
 
 
+# MK Dec 2026 - the plugin dispatcher (api/plugins.py) hands GET, POST, PUT and DELETE alike to
+# a handler, and the app's CSRF check (Origin / X-Requested-With) looks at the writing methods
+# only. A route here that changes something answers POST and nothing else, so a link or an
+# image on another site cannot reach it with the customer's session.
+def _post_only(handler):
+    @functools.wraps(handler)
+    def guarded():
+        if request.method != 'POST':
+            return {'error': 'Method not allowed', 'code': 'METHOD_NOT_ALLOWED'}, 405, {'Allow': 'POST'}
+        return handler()
+    return guarded
+
+
 def register(app):
     """Register plugin routes"""
     register_plugin_route('client_portal', 'config', _get_portal_config)
-    register_plugin_route('client_portal', 'my-vms', _get_my_vms)
+    register_plugin_route('client_portal', 'my-vms', _my_vms_route)
+    # the server page: a guest's details and its graphs, read-only, vm.view on the guest
+    register_plugin_route('client_portal', 'vm/details', _vm_details)
+    register_plugin_route('client_portal', 'vm/rrd', _vm_rrd)
     register_plugin_route('client_portal', 'ct/create-options', _ct_create_options)
-    register_plugin_route('client_portal', 'ct/create', _create_ct)
+    register_plugin_route('client_portal', 'ct/create', _post_only(_create_ct))
     register_plugin_route('client_portal', 'vm/create-options', _vm_create_options)
-    register_plugin_route('client_portal', 'vm/create', _create_vm)
+    register_plugin_route('client_portal', 'vm/create', _post_only(_create_vm))
     register_plugin_route('client_portal', 'vm/destroy-options', _destroy_options)
-    register_plugin_route('client_portal', 'vm/destroy', _destroy_guest)
-    register_plugin_route('client_portal', 'vm/power', _vm_power)
+    register_plugin_route('client_portal', 'vm/destroy', _post_only(_destroy_guest))
+    register_plugin_route('client_portal', 'vm/power', _post_only(_vm_power))
     register_plugin_route('client_portal', 'vm/console', _vm_console)
     register_plugin_route('client_portal', 'vm/snapshots', _vm_snapshots)
-    register_plugin_route('client_portal', 'vm/snapshot-rollback', _vm_snapshot_rollback)
-    register_plugin_route('client_portal', 'vm/snapshot-delete', _vm_snapshot_delete)
-    register_plugin_route('client_portal', 'account/change-password', _change_password)
+    register_plugin_route('client_portal', 'vm/snapshot-rollback', _post_only(_vm_snapshot_rollback))
+    register_plugin_route('client_portal', 'vm/snapshot-delete', _post_only(_vm_snapshot_delete))
+    register_plugin_route('client_portal', 'account/change-password', _post_only(_change_password))
     # ISO mount for portal customers
     register_plugin_route('client_portal', 'vm/isos', _list_allowed_isos)
-    register_plugin_route('client_portal', 'vm/iso-mount', _mount_iso)
-    register_plugin_route('client_portal', 'vm/iso-unmount', _unmount_iso)
+    register_plugin_route('client_portal', 'vm/iso-mount', _post_only(_mount_iso))
+    register_plugin_route('client_portal', 'vm/iso-unmount', _post_only(_unmount_iso))
     # NS May 2026 — read-only view of snapshot policies that affect the
     # caller's VMs, plus latest run history. Lets customers see "yes my DB
     # gets snapshotted hourly" without any management surface.

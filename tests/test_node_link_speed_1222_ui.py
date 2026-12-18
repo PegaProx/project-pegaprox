@@ -9,8 +9,8 @@ with its reason and a Retry, never as "Unknown"; another node starts unread.
 
 The classic node dialog (NodeModal of web/src/node_modals.js) reads .../netstats when its Network
 tab opens, for the counters, and does so as before; the card of an interface shows the speed
-beside its type now. Modern and Cloud share the dialog; Classic Corporate opens it too (Actions >
-Node Settings of a node page) and gets none of it there either.
+beside its type now. Modern and Cloud share the dialog. Classic Corporate is gone from Testing
+(a layout of corporate is Corporate Redesigned now), so no test here holds its pages unchanged.
 
 The fake answers are in the shape of pegaprox/core/manager.py get_node_netstats and of the node
 network of the other rounds. PEGAPROX_CR_BUNDLE=<file> serves another bundle (the counterproof
@@ -329,18 +329,6 @@ def test_runtime_the_column_stays_narrow_at_1280(open_app):
     _no_errors(app)
 
 
-def test_runtime_classic_corporate_shows_no_speed_column(open_app):
-    app = open_app(layout='corporate')
-    page = app.page
-    _open_network(page, redesigned=False)
-    page.get_by_text('vmbr0.20', exact=True).first.wait_for(timeout=8000)
-    page.wait_for_timeout(300)
-    assert page.locator('[data-cr-nn-speed-read], [data-cr-nn-speed]').count() == 0
-    table = page.locator('.corp-datagrid').filter(has=page.get_by_text('vmbr0', exact=True))
-    assert table.locator('thead th').count() == 7 and 'Link speed' not in table.inner_text()
-    assert app.server.reads(NETSTATS) == 0
-    _no_errors(app)
-
 
 # --- the classic node dialog ---------------------------------------------------------------------
 
@@ -399,20 +387,6 @@ def test_runtime_the_dialog_without_counters_shows_no_speed(open_app):
     assert page.locator('[data-nic-speed]').count() == 0
     _no_errors(app)
 
-
-def test_runtime_classic_corporate_shows_no_speed_in_the_dialog(open_app):
-    """Classic Corporate opens the node dialog from a node page: Actions > Node Settings."""
-    app = open_app(layout='corporate')
-    page = app.page
-    _open_network(page, redesigned=False)
-    page.get_by_text('vmbr0.20', exact=True).first.wait_for(timeout=8000)
-    page.locator('button', has_text=_exact('Actions')).first.click()
-    page.get_by_text('Node Settings', exact=True).first.click()
-    cards = _in_dialog_network(page)
-    page.wait_for_timeout(300)
-    assert app.server.reads(NETSTATS) == 1
-    assert cards.count() == 0
-    _no_errors(app)
 
 
 def test_rules_what_is_shown_is_what_was_read_for_this_node():

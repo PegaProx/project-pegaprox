@@ -209,3 +209,82 @@ def test_xcpng_asks_the_running_sshd_the_same_way():
 ], ids=['10 classical only', '10 with ML-KEM', '10 with sntrup', '9.2 classical only', '7.4', 'no ssh answer'])
 def test_the_check_fails_a_daemon_that_could_offer_a_hybrid_and_does_not(tmp_path, kex, offered, verdict):
     assert _check(tmp_path, kex, offered) == verdict
+
+
+# MK Dec 2026 - the check answers for the login that runs it: a Match block can turn
+# HostbasedAuthentication on for exactly that address while the global section says no
+
+@pytest.mark.skipif(not os.path.exists('/usr/sbin/sshd') or not shutil.which('ssh-keygen'),
+                    reason='needs an OpenSSH sshd to read the configuration')
+@pytest.mark.parametrize('connection, verdict', [
+    ('10.9.8.7 50022 10.0.0.1 22', 'FAIL'),
+    ('10.1.1.1 50022 10.0.0.1 22', 'OK'),
+    (None, 'OK'),
+], ids=['the matched login', 'another login', 'no ssh session'])
+def test_the_check_reads_the_daemon_in_the_context_of_its_own_login(tmp_path, connection, verdict):
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(tmp_path / 'hk')], check=True,
+                   capture_output=True)
+    cfg = tmp_path / 'sshd_config'
+    cfg.write_text(f'HostKey {tmp_path}/hk\nHostbasedAuthentication no\n'
+                   'Match Address 10.9.8.7\n  HostbasedAuthentication yes\n')
+    if subprocess.run(['/usr/sbin/sshd', '-T', '-f', str(cfg)], capture_output=True).returncode:
+        pytest.skip('this sshd -T does not run here')
+    check = CHECK.replace('/usr/sbin/sshd -T', f'/usr/sbin/sshd -f {shlex.quote(str(cfg))} -T') \
+                 .replace('|| sshd -T', f'|| /usr/sbin/sshd -f {shlex.quote(str(cfg))} -T')
+    env = {k: v for k, v in os.environ.items() if k != 'SSH_CONNECTION'}
+    if connection:
+        env['SSH_CONNECTION'] = connection
+    p = subprocess.run(['bash', '-c', check], capture_output=True, text=True, timeout=30, env=env)
+    assert p.stdout.strip() == verdict, (p.stdout, p.stderr)
+
+
+# --- an sshd that does not restart (MK Dec 2026) ------------------------------------------------
+
+def _restart_fails_once(d, tmp_path):
+    """systemctl: the first restart fails, the ones after it work"""
+    mark = tmp_path / 'restarted-once'
+    _stub(d, 'systemctl', f"""\
+        #!/bin/bash
+        echo "$*" >> {shlex.quote(str(tmp_path / 'systemctl.log'))}
+        [ -e {shlex.quote(str(mark))} ] && exit 0
+        [ "$2" = ssh ] && touch {shlex.quote(str(mark))}
+        exit 1
+        """)
+
+
+@pytest.mark.parametrize('control', ['ssh_crypto', 'sshd_hardening'])
+def test_an_sshd_that_does_not_restart_gets_its_old_config_back_and_the_apply_fails(tmp_path, control):
+    """The file was renamed into place and the restart failed: sshd ran the old config while
+    the check, which reads the file, said OK. The old file goes back and the apply fails."""
+    etc = tmp_path / 'etc_ssh'
+    etc.mkdir()
+    before = 'Include /etc/ssh/sshd_config.d/*.conf\nKexAlgorithms curve25519-sha256\nPermitRootLogin yes\n'
+    (etc / 'sshd_config').write_text(before)
+    d = _bin(tmp_path, OPENSSH_10)
+    _restart_fails_once(d, tmp_path)
+    script = PegaProxManager.CIS_CHECKS[control]['apply']
+    p = subprocess.run(['bash', '-c', script.replace('/etc/ssh/', shlex.quote(f'{etc}/'))], capture_output=True,
+                       text=True, timeout=30, env=dict(os.environ, PATH=f'{d}:{os.environ["PATH"]}'))
+    assert p.returncode == 1 and 'DONE' not in p.stdout, (p.stdout, p.stderr)
+    assert 'the previous config is back and sshd runs with it' in p.stdout
+    assert (etc / 'sshd_config').read_text() == before
+    raw = p.stdout + '\n---PEGAPROX-APPLY-EXIT:1---\nOK\n---PEGAPROX-END---\n'
+    res = PegaProxManager._hardening_apply_result(raw)
+    assert res['success'] is False and res['exit_code'] == 1
+
+
+def test_an_xcpng_sshd_that_does_not_restart_gets_its_old_config_back_and_the_apply_fails(tmp_path):
+    """The same on an XCP-ng host: its apply counts DONE as applied, so a restart that failed
+    read as a hardened sshd while it ran the old config."""
+    etc = tmp_path / 'etc_ssh'
+    etc.mkdir()
+    before = 'KexAlgorithms curve25519-sha256\nPermitRootLogin yes\n'
+    (etc / 'sshd_config').write_text(before)
+    d = _bin(tmp_path, OPENSSH_10)
+    _restart_fails_once(d, tmp_path)
+    script = XcpngManager._CIS_CHECKS['ssh_crypto']['apply']
+    p = subprocess.run(['bash', '-c', script.replace('/etc/ssh/', shlex.quote(f'{etc}/'))], capture_output=True,
+                       text=True, timeout=30, env=dict(os.environ, PATH=f'{d}:{os.environ["PATH"]}'))
+    assert p.returncode == 1 and 'DONE' not in p.stdout, (p.stdout, p.stderr)
+    assert 'the previous config is back and sshd runs with it' in p.stdout
+    assert (etc / 'sshd_config').read_text() == before

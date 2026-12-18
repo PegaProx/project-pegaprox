@@ -39,7 +39,7 @@ CORE = ('monitoring', 'guests', 'power', 'migration', 'consoles', 'snapshots', '
         'storage', 'disks', 'create', 'clone', 'backups', 'networks', 'pools')
 # What a feature adds, in the order the recipe offers them
 OPTIONAL = ('uploads', 'nodeConfig', 'nodePower', 'syslog', 'sdn', 'mappings', 'replication', 'haConfig',
-            'remoteMigration')
+            'remoteMigration', 'esxiWindows')
 
 # What a role cannot give, and the features behind each
 NOT_BY_ROLE = (
@@ -76,10 +76,13 @@ CAPABILITIES = (
     ('fileRestoreVm', ('backups', 'agent'), ()),
     ('fileRestoreCt', ('backups',), ('ssh',)),
     ('esxiMigration', ('create', 'disks'), ('ssh_password',)),
+    # MK Dec 2026 (#1445) - the automatic preparation of a Windows guest and its two-stage boot
+    ('esxiWindows', ('create', 'disks', 'agent', 'esxiWindows'), ('ssh_password',)),
 )
 
 PVE_RELEASES = (8, 9)
-# the guest agent read: VM.Monitor up to PVE 8, VM.GuestAgent.Audit from PVE 9 on
+# the guest agent read: VM.Monitor up to PVE 8, VM.GuestAgent.Audit from PVE 9 on. The other
+# agent entries name PVE 9's privilege first and fall back to it, PVE 8 has VM.Monitor for all
 _AGENT_PRIV = {8: 'VM.Monitor', 9: 'VM.GuestAgent.Audit'}
 
 # what goes into the commands: no quote, space or shell character can pass

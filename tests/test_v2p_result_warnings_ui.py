@@ -148,7 +148,12 @@ def test_runtime_the_warning_is_in_the_result_of_the_run(open_app, layout):
     page = app.page
     page.get_by_text('esx01').first.click()
     page.get_by_text('legacy01').first.wait_for(timeout=8000)
-    page.locator('button', has_text='Tasks & Events').first.click()
+    # the page of Corporate Redesigned (which 'corporate' opens since 1.6) has the runs in its Migrations tab
+    cr = page.locator('[data-esxi-tab="migrations"]').count() > 0
+    if cr:
+        page.locator('[data-esxi-tab="migrations"]').click()
+    else:
+        page.locator('button', has_text='Tasks & Events').first.click()
 
     # the row of the run that left something undone says so, the clean one does not
     page.get_by_text('Warnings: 1').first.wait_for(timeout=8000)
@@ -165,22 +170,27 @@ def test_runtime_the_warning_is_in_the_result_of_the_run(open_app, layout):
     assert text.startswith('Warnings'), text
     assert WARNING in text, text
     _looks_like_a_warning(block)
-    done = page.get_by_text('Completed! VMID: 100').first
+    done = page.get_by_text('VM 100 on ' if cr else 'Completed! VMID: 100').first
     assert done.is_visible()
     assert done.bounding_box()['y'] < block.bounding_box()['y']
     _shot(page, f'{layout}-tasks.png')
 
     # the clean run opens without a warning block
     page.get_by_text('quiet01').first.click()
-    page.get_by_text('(m2)').first.wait_for(timeout=8000)
+    (page.locator('[data-cr-esxi-run="m2"]') if cr else page.get_by_text('(m2)')).first.wait_for(timeout=8000)
     page.wait_for_timeout(300)
     assert _visible(page, 'div[data-v2p-warnings]') == []
 
-    # the card on the VM's Migration tab, where a run is started, shows it as well
-    page.locator('button', has_text='Virtual Machines').first.click()
-    page.get_by_text('legacy01').first.click()
-    page.locator('button', has_text=re.compile(r'^\s*Migration\s*$')).first.click()
-    page.get_by_text('Active Migrations').first.wait_for(timeout=8000)
+    # the card on the VM's Migration tab, where a run is started, shows it as well; on the page of
+    # Corporate Redesigned the panel of the guest has its runs
+    if cr:
+        page.locator('[data-esxi-tab="guests"]').click()
+        page.locator('[data-esxi-guest="vm-1"]').click()
+    else:
+        page.locator('button', has_text='Virtual Machines').first.click()
+        page.get_by_text('legacy01').first.click()
+        page.locator('button', has_text=re.compile(r'^\s*Migration\s*$')).first.click()
+    page.get_by_text('Migrations of this guest').first.wait_for(timeout=8000)
     lines = _visible(page, 'div[data-v2p-warnings]')
     assert lines == [WARNING], lines
     _looks_like_a_warning(page.locator('div[data-v2p-warnings]').first, background=False)

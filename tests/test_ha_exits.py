@@ -771,6 +771,8 @@ AUTOMATIONS = {
     # the metrics history and the guest list (an API GET), nothing else
     ('pegaprox/api/helpers.py', '_report_start'): (1, 'read'),
     ('pegaprox/api/multi_sdn.py', 'start_scanner'): (1, 'confirm'),
+    # the watch of the cross-cluster EVPN spans: vtysh reads in ha.reading() and the alerts (#1154)
+    ('pegaprox/api/multi_sdn_checks.py', 'start_watch'): (1, 'read'),
     ('pegaprox/api/realtime.py', 'update_sse_subscription'): (1, 'read'),
     ('pegaprox/api/reports.py', '<module>'): (2, 'read'),
     ('pegaprox/api/schedules.py', 'start_scheduler'): (1, 'confirm'),
@@ -946,8 +948,9 @@ AUTOMATIONS = {
     # version, status and ca of the helper, in ha.reading() (READ_SITES)
     ('pegaprox/core/qnetd.py', 'kick_refresh'): (1, 'read'),
     # the deadline of one SSH command: it closes that channel of this process (the login,
-    # while the exec request is still unanswered), nothing is sent to anyone
-    ('pegaprox/core/nodejobs.py', 'exec_bounded'): (1, 'local'),
+    # while the exec request is still unanswered), nothing is sent to anyone; and the reader
+    # of its stderr beside stdout, on the same channel
+    ('pegaprox/core/nodejobs.py', 'exec_bounded'): (2, 'local'),
     ('pegaprox/core/v2p.py', '_ssh_pipe_transfer'): (1, 'read'),
     # verify=full: the md5 of the ESXi source file and of the node's copy side by side; the
     # node side runs on ha.carry, with the mark of the job it checks for
@@ -961,6 +964,9 @@ AUTOMATIONS = {
     ('pegaprox/utils/realtime.py', 'push_immediate_update'): (1, 'read'),
     ('pegaprox/utils/vnc_polling.py', 'VncPollSession.__init__'): (1, 'console'),
     ('pegaprox/utils/vnc_polling.py', '_start_reaper_once'): (1, 'console'),
+    # MK Dec 2026 - a polling console ended from outside (its session ended, or its next console
+    # needs the place) is dropped in a greenlet: the console registry is held there
+    ('pegaprox/utils/vnc_polling.py', 'end_later'): (1, 'console'),
     ('pegaprox/utils/vnc_tunnel.py', 'TunnelEndpoint.__init__'): (1, 'console'),
     ('pegaprox/utils/vnc_tunnel.py', '_echo_server'): (1, 'console'),
     ('pegaprox/utils/vnc_tunnel.py', '<module>'): (3, 'console'),
@@ -1321,6 +1327,9 @@ READ_SITES = [
     ('pegaprox/core/ocfs2_bundle.py', 'collect', {'open_shells': 1, 'per_node': 1}),
     # the disk timeouts inside a guest, read through its agent by a fixed script that writes nothing
     ('pegaprox/core/ocfs2_guest_timeouts.py', '_start_exec', {'_api_post': 1}),
+    # the EVPN checks of a node: ping, a TCP connect closed at once, one datagram and vtysh
+    # show commands, from a request and from the watch of the verified spans (#1154)
+    ('pegaprox/api/multi_sdn_checks.py', '_node_read', {'_pve_node_exec': 1}),
 ]
 
 

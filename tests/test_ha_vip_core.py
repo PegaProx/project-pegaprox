@@ -1412,8 +1412,8 @@ def _release_inside_the_note(monkeypatch):
     real = ha_vip._note_set
     fired = []
 
-    def note_set(fam, entry, addr=None):
-        real(fam, entry, addr)
+    def note_set(fam, entry, addr=None, **kw):
+        real(fam, entry, addr, **kw)
         if entry is not None and not fired:
             # a step down right after the note went to disk, before the add
             fired.append(True)

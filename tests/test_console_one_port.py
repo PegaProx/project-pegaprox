@@ -579,6 +579,32 @@ def test_a_legacy_port_takes_no_plain_get(upgrade):
     assert status[0].startswith('404') and reached == []
 
 
+def test_a_legacy_port_with_tls_answers_plain_http_with_its_404_not_a_redirect():
+    """MK Dec 2026 - the plain branch of the TLS check sent the 301 of the main port (and an
+    ACME token) before the request ever reached the console filter."""
+    import inspect
+    import socket
+    import pegaprox.app as app_mod
+    for path in ('/', '/.well-known/acme-challenge/abc', '/api/clusters/c/nodes/pve1/shellws'):
+        ours, theirs = socket.socketpair()
+        try:
+            theirs.sendall(f'GET {path} HTTP/1.1\r\nHost: pp.example.com:5001\r\n\r\n'.encode())
+            app_mod._refuse_plain_http(ours)
+            got = theirs.recv(4096)
+        finally:
+            theirs.close()
+        assert got.startswith(b'HTTP/1.1 404 '), (path, got)
+        assert b'only answers consoles' in got and b'location' not in got.lower(), got
+    # the listeners of the legacy ports take that branch, the main port keeps its redirect
+    src = inspect.getsource(app_mod._start_gevent_server)
+    legacy = src[src.index('if legacy_console_ports_on():'):src.index('legacy_servers.append')]
+    assert 'consoles_only=True' in legacy
+    assert 'consoles_only' not in src[:src.index('if legacy_console_ports_on():')].split(
+        'http_server = DualProtocolWSGIServer(', 1)[1]
+    handler = src[src.index('def _handle_http_redirect'):src.index('# Server args')]
+    assert 'if self._consoles_only:' in handler and '_refuse_plain_http(client_socket)' in handler
+
+
 def test_a_legacy_port_notes_a_client_once(caplog):
     import pegaprox.app as app_mod
     wrapped = app_mod._ConsolePathsOnly(lambda e, s: [b''], 5002)
@@ -666,6 +692,27 @@ def test_consoles_of_an_account_past_its_cap_hang_up_the_oldest(held, socks, mon
     assert a.hung_up(), 'the oldest console of the account is still open past the cap'
     assert not b.hung_up() and not c.hung_up()
     assert rtu.consoles_open() == 2
+
+
+def test_a_console_that_cannot_be_hung_up_stays_counted_and_its_replacement_stays_in_the_pool(
+        held, socks, monkeypatch):
+    """MK Dec 2026 - the oldest console left the count before its hang-up, which reached no
+    socket: it went on relaying, and the replacement left the request pool as well."""
+    monkeypatch.setattr(rtu, 'MAX_CONSOLES_PER_USER', 2)
+    monkeypatch.setattr(rtu, 'MAX_CONSOLES', 100)
+    left = []
+    monkeypatch.setattr(rtu, '_leave_request_pool', lambda: left.append(1))
+    a, b, c = socks(), socks(), socks()
+    assert _hold('alice', a, True, sid='s1') and _hold('alice', b, True, sid='s1')
+    assert len(left) == 2
+    a.sock.close()                  # its socket can no longer be reached from here
+    assert _hold('alice', c, True, sid='s1')
+    assert rtu.consoles_open() == 3, 'a console that could not be hung up left the count'
+    assert len(left) == 2, 'the replacement left the request pool though the old one relays on'
+    # a session that ends keeps it counted the same way, and lets go of the others
+    rtu.end_session_channels('alice', sids=['s1'])
+    assert b.hung_up() and c.hung_up()
+    assert rtu.consoles_open() == 1
 
 
 def test_consoles_do_not_count_against_the_socket_cap(held, socks, monkeypatch):

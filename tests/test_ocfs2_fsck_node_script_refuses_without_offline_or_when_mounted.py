@@ -324,3 +324,33 @@ def test_the_result_is_made_0644_on_its_descriptor_not_by_its_name(node):
     chmods = node.called('chmod')
     assert [c for c in chmods if '.ocfs2-fsck-' in c] == [], chmods
     assert chmods.count('0644 /proc/self/fd/3') == 2, chmods
+
+
+def test_a_log_that_could_not_be_opened_again_does_not_read_as_a_repair(node):
+    # MK Dec 2026 - the log is taken away right after the running result is in place, as a
+    # filesystem gone read-only takes it: fsck still runs through the descriptor opened for
+    # the header, and no exit 1 of a command that never ran reads as errors fixed
+    node.f(f'etc/pegaprox/ocfs2/{STOREID}.conf', store_conf_v2(mode='repair'))
+    log, result = node.path(LOG), node.path(RESULT)
+    stub(node.bin, 'mv', f'''\
+        "{node.real}/mv" "$@" || exit
+        for a; do last=$a; done
+        if [ "$last" = "{result}" ] && grep -q '^STATE=running$' "$last"; then
+            rm -f "{log}" && mkdir "{log}"
+        fi
+    ''')
+    out = _fsck(node)
+    assert node.called('fsck.ocfs2') == [f'-f -y {DEV}'], out.stdout
+    r = _result(node)
+    assert r['STATE'] == 'done' and r['RC'] == '0' and 'fixed errors' not in out.stdout
+
+
+def test_a_result_that_cannot_be_written_at_the_end_fails_the_unit(node):
+    # MK Dec 2026 - PegaProx reads the result, not the unit: a clean fsck whose end it cannot
+    # read must not leave the unit looking as if all went well
+    node.rec('fsck.ocfs2', f'chmod 0777 "{node.path("var/lib/pegaprox-ocfs2")}"\n')
+    out = _fsck(node)
+    assert node.called('fsck.ocfs2') == [f'-f -n {DEV}']
+    assert out.returncode == 1 and 'is clean' in out.stdout, out.stdout
+    assert 'PegaProx cannot tell how fsck ended' in out.stdout
+    assert _result(node)['STATE'] == 'running'

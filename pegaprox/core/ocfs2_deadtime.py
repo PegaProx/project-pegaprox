@@ -170,6 +170,9 @@ def _check(res, gen, want, cfs_old, cfs_new):
     for n, r in res.items():
         if r.get('ok') and r.get('online'):
             if _runs_new(r, gen, cfs_new):
+                # MK Dec 2026 - it runs the new one, but its next boot reads /etc/default/o2cb
+                if r.get('o2cb_defaults') != want:
+                    bad[n] = 'runs the new threshold, but /etc/default/o2cb is not the new one'
                 continue
             bad[n] = ('came up meanwhile with the old threshold' if r.get('configfs') == cfs_old else
                       'runs the domain otherwise than PegaProx has it')
@@ -232,9 +235,12 @@ def run_dead_time(run, plan):
 
         step = 'database'
         run.check(step)
-        ocfs2_state.set_dead_time(d['name'], run.cluster_id, threshold=threshold, mode=mode,
-                                  expect_threshold=d['threshold'],
-                                  basis=ocfs2_eval.dead_time_basis(plan.facts['dead_time']))
+        if not ocfs2_state.set_dead_time(d['name'], run.cluster_id, threshold=threshold, mode=mode,
+                                         expect_threshold=d['threshold'],
+                                         basis=ocfs2_eval.dead_time_basis(plan.facts['dead_time'])):
+            # MK Dec 2026 - the row is gone (a teardown): nothing was kept, the trail decides
+            # what is still safe to take back
+            raise nodejobs.StepFailed(step, 'The domain is gone from the database; the dead time was not kept')
         run.log(step, 'ok', f'The domain keeps the {mode} dead time, {ocfs2_eval.dead_time(threshold)} s')
         # kept: from here the domain comes up with the new threshold, nothing is taken back
         trail.undo = []

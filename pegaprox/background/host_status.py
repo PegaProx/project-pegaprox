@@ -24,10 +24,11 @@ file or changes anything: /proc, the size of three file systems, the limit of th
 descriptors and two dictionaries of this process.
 
 Only the loop reads the host, and it runs on a thread of its own that the hub of gevent
-does not schedule. The sizes of the three file systems and of the database are taken on a
-helper thread that is waited for no longer than SIZES_WAIT seconds: a mount that hangs
-costs those values and a warning, and neither the loop nor a request nor the hub. A
-request and a scrape hand out what the loop recorded and read nothing themselves.
+does not schedule. The sizes of the three file systems and of the database are each taken
+on a helper thread of its own that is waited for no longer than SIZES_WAIT seconds: a mount
+that hangs costs the values of its place and a warning, and neither the loop nor a request
+nor the hub, nor the other places. A request and a scrape hand out what the loop recorded
+and read nothing themselves.
 
 The loop and its helper touch nothing of gevent, like the watchdog of core/ha.py: they
 wait on locks gevent did not patch (_Event), count the registries of the live feed without
@@ -152,7 +153,7 @@ _history = collections.deque(maxlen=KEEP)
 _before = None        # the cpu counters of the last sample, for the percent since then
 _stop = _Event()
 _running = False      # whether the loop runs, said by the one who starts it and by the loop
-_sizes_out = False    # a helper of the sizes is still out in a file system that hangs: none is started beside it
+_sizes_out = set()    # the reads of the sizes whose helper is still out in a file system that hangs: none is started again for them
 _unread = set()       # the files and the helpers that could not be read, each said once
 
 
@@ -237,11 +238,14 @@ def _memory(text):
 
 
 def _uptime(text):
-    """The seconds since the host booted, from the first number of /proc/uptime."""
+    """The seconds since the host booted, the first number of /proc/uptime with its fraction.
+    MK Dec 2026 - the uptime of the process is worked out from it before either is cut to
+    whole seconds: cut first, 100.90 less a start at 30.50 made 69 seconds out of 70."""
     try:
-        return int(float((text or '').split()[0]))
-    except (ValueError, OverflowError, IndexError):    # inf, no number, nothing
+        up = float((text or '').split()[0])
+    except (ValueError, IndexError):    # no number, nothing
         return None
+    return up if up == up and up not in (float('inf'), float('-inf')) else None
 
 
 def _status(text):
@@ -332,9 +336,26 @@ def paths():
     return {'config': constants.CONFIG_DIR, 'database': database, 'logs': constants.LOG_DIR}
 
 
+def _database_place(place):
+    """The directory SQLite writes the database to: where a link named as the database file
+    leads, as _db_bytes sizes it. MK Dec 2026 - the parent of the link showed the free space
+    of the volume the link is on, while the database fills another. Asked on the helper of
+    the read, as the link may lead onto a mount that hangs; a place that is not the
+    database's own directory is left as it is."""
+    try:
+        path = _db.get_db().db_path
+        if (os.path.dirname(path) or os.curdir) == place:
+            return os.path.dirname(os.path.realpath(path)) or os.curdir
+    except Exception as e:
+        _say_unread('the path of the database', e)
+    return place
+
+
 def _db_bytes():
     """The bytes of the database file and of its write-ahead log, where there is one. None
-    where the file itself cannot be looked at: a size nobody read is no 0."""
+    where the file itself cannot be looked at, and where the log is there and nobody can
+    size it: a size nobody read is no 0. Only a log that is not there adds nothing. The log
+    is sought beside the file a link leads to, where SQLite puts it."""
     try:
         path = _db.get_db().db_path
     except Exception as e:
@@ -346,9 +367,12 @@ def _db_bytes():
         _say_unread('the database file', e)
         return None
     try:
-        size += os.path.getsize(path + '-wal')
-    except OSError:    # no write-ahead log at this moment
+        size += os.path.getsize(os.path.realpath(path) + '-wal')
+    except FileNotFoundError:    # no write-ahead log at this moment
         pass
+    except OSError as e:         # one that is there and nobody can size: the whole is unknown
+        _say_unread('the write-ahead log of the database', e)
+        return None
     return size
 
 
@@ -420,38 +444,54 @@ def _safe_file(parse, path):
     return _safe(reader)
 
 
-def _sizes(where):
-    """The sizes of the three file systems and of the database, {field: value}, read on a
-    helper thread that is waited for no longer than SIZES_WAIT: a mount that hangs costs
-    these values and not the loop, and while its helper is still out none is started.
-    Said with a warning, once until it answers."""
-    global _sizes_out
-    if _sizes_out:
-        return {}
-    out, done = {}, _Event()
+# MK Dec 2026 (#1133) - what the sizes read, each on a helper thread of its own: its name, the
+# fields it fills and what it is called when it is said
+_SIZE_READS = tuple((place, (f'disk_total_{place}', f'disk_free_{place}'), f'the {place} file system')
+                    for place in PLACES) + (('db_bytes', ('db_bytes',), 'the database file'),)
 
-    def take():
-        global _sizes_out
+
+def _sizes(where):
+    """The sizes of the three file systems and of the database, {field: value}, each read on
+    a helper thread of its own. The reads start together and are waited for no longer than
+    SIZES_WAIT seconds, all of them: a mount that hangs costs the values of its place and
+    not the loop, nor the other places, and while its helper is still out none is started
+    again for it. Said when its time ran out, once for each read until it answers."""
+    out, waiting = {}, []
+    end = _clock() + SIZES_WAIT    # one time for all: a slow one leaves the rest what is left of it
+    for name, fields, said in _SIZE_READS:
+        if name in _sizes_out:
+            continue                 # its helper of the sample before is still out there
+        done, box = _Event(), {}
+
+        def read_size(name=name, fields=fields, box=box, done=done):
+            try:
+                if name == 'db_bytes':
+                    box['value'] = {fields[0]: _safe(_db_bytes)}
+                else:
+                    place = where.get(name)
+                    if name == 'database' and place is not None:
+                        place = _database_place(place)
+                    box['value'] = dict(zip(fields, _safe(_usage, place) or (None, None)))
+            finally:
+                _sizes_out.discard(name)
+                done.set()
+        _sizes_out.add(name)
         try:
-            for place in PLACES:
-                out[f'disk_total_{place}'], out[f'disk_free_{place}'] = \
-                    _safe(_usage, where.get(place)) or (None, None)
-            out['db_bytes'] = _safe(_db_bytes)
-        finally:
-            _sizes_out = False
-            done.set()
-    _sizes_out = True
-    try:
-        start_new_thread = _original('_thread', 'start_new_thread', _thread.start_new_thread)
-        start_new_thread(take, ())
-    except Exception as e:
-        _sizes_out = False
-        _say_unread('the sizes of the file systems', e)
-        return {}
-    if not done.wait(SIZES_WAIT):
-        _say(f"the size of a file system took more than {SIZES_WAIT} s, a mount that hangs? "
-             "Its values are left out until it answers")
-        return {}
+            start_new_thread = _original('_thread', 'start_new_thread', _thread.start_new_thread)
+            start_new_thread(read_size, ())
+        except Exception as e:
+            _sizes_out.discard(name)
+            _say_unread(f'the size of {said}', e)
+            continue
+        waiting.append((said, box, done))
+    for said, box, done in waiting:
+        # MK Dec 2026 (#1133) - the helpers started together, so what is left of the time is
+        # what each of them had
+        if done.wait(max(0.0, end - _clock())):
+            out.update(box['value'])
+        else:
+            _say(f"the size of {said} took more than {SIZES_WAIT} s, a mount that hangs? "
+                 "It is left out of the samples until it answers")
     return out
 
 
@@ -482,7 +522,7 @@ def read(before=None):
     sizes = _safe(_sizes, where) or {}
     for field in SIZE_FIELDS:
         sample[field] = sizes.get(field)
-    sample['uptime'] = uptime
+    sample['uptime'] = int(uptime) if uptime is not None else None
     ticks = _safe(_ticks_per_second)
     run = uptime - started / ticks if uptime is not None and started is not None and ticks else None
     sample['process_uptime'] = int(run) if run is not None and run >= 0 else None

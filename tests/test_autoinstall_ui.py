@@ -24,7 +24,7 @@ CLOUD = os.path.join(ROOT, 'web', 'src', 'cloud.js')
 VM_MODALS = os.path.join(ROOT, 'web', 'src', 'vm_modals.js')
 
 # Guests: All Guests, the guest table of every cluster
-FLAGS = ['Topology', 'Worldmap', 'XHM', 'MultiSdn', 'Guests', 'AutoInstall']
+FLAGS = ['Topology', 'Worldmap', 'XHM', 'MultiSdn', 'Guests', 'EsxiRuns', 'AutoInstall']
 
 
 def _read(path):

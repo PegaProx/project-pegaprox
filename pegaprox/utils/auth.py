@@ -707,24 +707,30 @@ def load_sessions():
     
     try:
         db = get_db()
-        active_sessions = db.get_all_sessions()
-        
+        loaded = db.get_all_sessions()
         # Clean up expired sessions
         timeout = get_session_timeout()
         now = time.time()
-        expired = [sid for sid, sess in active_sessions.items() 
+        expired = [sid for sid, sess in loaded.items()
                    if now - sess.get('last_activity', 0) > timeout]
         for sid in expired:
-            del active_sessions[sid]
-            db.delete_session(sid)
-        
-        logging.info(f"Loaded {len(active_sessions)} sessions from SQLite")
-        
+            del loaded[sid]
     except Exception as e:
         # MK Dec 2026 - no session then, and everyone signs in again. This used to read
         # sessions.enc or sessions.json, which the move to SQLite left in place: the
         # sessions of back then, a revoked one included, came back with no expiry pruned
         logging.error(f"Failed to load sessions from database: {e} - starting without sessions")
+        return
+    active_sessions = loaded
+    logging.info(f"Loaded {len(active_sessions)} sessions from SQLite")
+    # MK Dec 2026 - the rows of the expired ones are cleanup only: they are out of memory
+    # above, and a failed delete leaves the loaded sessions working (it said none were)
+    try:
+        for sid in expired:
+            db.delete_session(sid)
+    except Exception as e:
+        logging.warning(f"Loaded {len(active_sessions)} sessions; removing the {len(expired)} expired "
+                        f"ones from the database failed: {e} - they are not used")
 
 def create_session(username: str, role: str, remember: bool = False) -> str:
     """Create a new session for a user

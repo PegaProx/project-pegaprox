@@ -78,6 +78,9 @@ ISSUES = (
      'seen': ('7.0.6-2-pve', '7.0.14-26-pve'),
      'fixed': {}},
 )
+# MK Dec 2026 - issues the default layout does not keep the guests clear of (a write the guest
+# flushed is lost on any preallocation but full): their note names the datastores and the way out
+ADVICE_ISSUES = ('dio_fill_crash_loss',)
 ISSUE_ID_RE = re.compile(r'^[a-z][a-z0-9_]{2,40}\Z')
 ISSUE_TEXT_MAX = 400
 
@@ -171,6 +174,9 @@ def _check_lists():
         if e['id'] in ids:
             raise ValueError(f"the issue {e['id']} is listed twice")
         ids.add(e['id'])
+    for i in ADVICE_ISSUES:
+        if i not in ids:
+            raise ValueError(f'the issue {i} to advise on is not listed')
 
 
 def series(release):
@@ -320,8 +326,9 @@ def _newest(installed):
 def next_boot(boot):
     """{'kernel' str|None, 'source' ('next-boot-pin' | 'pin' | 'grub' | 'newest' | 'unknown'),
     'candidates' [release]} of a probe's boot section. In the order the boot tools use:
-    proxmox-boot-tool's one-time pin, its pin, GRUB's default (and with 'saved' the
-    environment's next_entry, then saved_entry), else the newest installed kernel.
+    proxmox-boot-tool's one-time pin, its pin, the environment's next_entry (GRUB boots it once
+    whatever GRUB_DEFAULT says), GRUB's default (with 'saved' the environment's saved_entry),
+    else the newest installed kernel.
 
     When this cannot be told - a pin or entry naming a kernel that is not installed, a GRUB
     entry by number - kernel is None and candidates holds every installed kernel: each of
@@ -345,11 +352,16 @@ def next_boot(boot):
         return pick(boot['nextpin'], 'next-boot-pin')
     if boot.get('pin'):
         return pick(boot['pin'], 'pin')
+    env = boot.get('grubenv') or {}
     dflt = boot.get('grubdefault')
+    # MK Dec 2026 - the grub.cfg of Debian sets default to next_entry before it looks at
+    # GRUB_DEFAULT: a one-time entry boots with GRUB_DEFAULT=0 as well
+    if env.get('next_entry'):
+        dflt = env['next_entry']
+    elif dflt == 'saved':
+        # no saved entry: GRUB boots its entry 0, the newest
+        dflt = env.get('saved_entry') or ''
     if dflt is not None and dflt != '0':
-        if dflt == 'saved':
-            env = boot.get('grubenv') or {}
-            dflt = env.get('next_entry') or env.get('saved_entry')
         kernel, resolved = _grub_kernel(dflt, installed)
         if not resolved:
             return unknown

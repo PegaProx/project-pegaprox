@@ -52,10 +52,17 @@ def ssh_offers_pq():
 # whose OpenSSH has a post-quantum hybrid (ssh -Q kex of the same package) and offers none of
 # them fails too: a fixed classical list, ours included until Dec 2026, takes away what OpenSSH
 # 10 offers first. The names are spelled out, a group in the regex reads like a handle.
+# MK Dec 2026 - in the context of the login that runs it (-C from SSH_CONNECTION): a Match block
+# can turn HostbasedAuthentication or GSSAPIAuthentication on for exactly that login while the
+# global section says no. All five keys, as OpenSSH 7.4 (XCP-ng 8.2) wants them; an sshd that
+# takes no -C, or a run outside an SSH session, answers for the global section as before
 SSHD_CRYPTO_CHECK = (
     "pq=$(ssh -Q kex 2>/dev/null | grep -c -x -E "
     "'mlkem768x25519-sha256|sntrup761x25519-sha512|sntrup761x25519-sha512@openssh\\.com'); "
-    "{ /usr/sbin/sshd -T 2>/dev/null || sshd -T 2>/dev/null; } | awk -v pq=\"${pq:-0}\" "
+    "ctx=$(echo \"$SSH_CONNECTION\" | awk -v u=\"$(id -un 2>/dev/null)\" "
+    "'NF==4 && u!=\"\"{printf \"-C user=%s,host=%s,addr=%s,laddr=%s,lport=%s\", u, $1, $1, $3, $4}'); "
+    "{ /usr/sbin/sshd -T $ctx 2>/dev/null || sshd -T $ctx 2>/dev/null "
+    "|| /usr/sbin/sshd -T 2>/dev/null || sshd -T 2>/dev/null; } | awk -v pq=\"${pq:-0}\" "
     "'/^ciphers /{seen=1; if ($0 ~ /cbc|arcfour|3des/) bad=1} /^macs /{if ($0 ~ /md5|-96/) bad=1} "
     "/^kexalgorithms /{if (pq > 0 && $0 !~ /mlkem768x25519|sntrup761x25519/) bad=1} "
     "/^gssapiauthentication yes/{bad=1} /^hostbasedauthentication yes/{bad=1} /^ignorerhosts no/{bad=1} "
@@ -119,6 +126,11 @@ _TLS_KEY_SHARES_MAX = 4
 _TLS_BLANKS = ' \t\n\v\f\r'
 # provider names OpenSSL has built in; another one, or one from a module file, may bring groups
 _OWN_PROVIDERS = ('default', 'base', 'legacy', 'fips', 'null')
+# MaxProtocol values of a TLS context and whether they leave TLS 1.3 out (ssl_conf.c); a DTLS
+# one fails on a TLS context and is not here
+_TLS_MAX_VERSIONS = {'None': False, 'SSLv3': True, 'TLSv1': True, 'TLSv1.1': True, 'TLSv1.2': True,
+                     'TLSv1.3': False}
+_TLS_PROTOCOL_NAMES = ('ALL', 'SSLv2', 'SSLv3', 'TLSv1', 'TLSv1.1', 'TLSv1.2', 'TLSv1.3', 'DTLSv1', 'DTLSv1.2')
 
 
 def _groups_refused(value):
@@ -189,7 +201,11 @@ def _conf_module(key):
 
 
 class _Unsound(Exception):
-    """openssl.cnf says something this reader cannot take the way OpenSSL would."""
+    """openssl.cnf says something this reader cannot take the way OpenSSL would.
+
+    MK Dec 2026 - the message names the file and the line, never what is written there: it
+    goes into the startup log and the server settings, and a line OpenSSL refuses can be one
+    that holds a PIN or a password (an engine section)."""
 
     def __init__(self, path, why):
         super().__init__(why)
@@ -230,8 +246,9 @@ def _conf_ws(s, i):
 class _ConfReader:
     def __init__(self, start):
         self.start = start
-        self.sections = {'default': {}}     # name -> {key: (file, value)}, the later key last
+        self.sections = {'default': {}}     # name -> {key: (file, value, line)}, the later key last
         self.section = 'default'
+        self.lineno = 0
         self.files = 0
         self.includedir = None
         self.abspath = False
@@ -272,10 +289,10 @@ class _ConfReader:
                     name = value[j:k]
                 if close:
                     if value[k:k + 1] != close:
-                        raise _Unsound(path, f'a {value[i:i + 2]} without its closing brace')
+                        raise _Unsound(path, f'line {self.lineno} opens a variable it does not close')
                     k += 1
                 if self.lookup(sec, name) is None:
-                    raise _Unsound(path, f'${name} has no value there')
+                    raise _Unsound(path, f'line {self.lineno} names a variable with no value there')
                 i = k
             else:
                 i += 1
@@ -308,6 +325,7 @@ class _ConfReader:
             if line.endswith('\\') and not line.endswith('\\\\') and n + 1 < len(lines):
                 pending = line[:-1]
                 continue
+            self.lineno = n + 1
             self.line(path, _conf_uncomment(line).strip(_CONF_WS), in_dir, depth)
         return True
 
@@ -324,9 +342,9 @@ class _ConfReader:
                 if p < len(s) and ss != p:
                     ss = p
                     continue
-                raise _Unsound(path, f'OpenSSL refuses the line {s[:60]}')
+                raise _Unsound(path, f'OpenSSL refuses line {self.lineno}')
             if '\\' in s[start:end]:
-                raise _Unsound(path, f'the section name {s[start:end]} has an escape')
+                raise _Unsound(path, f'the section name on line {self.lineno} has an escape')
             self.section = s[start:end]
             self.sections.setdefault(self.section, {})
             return
@@ -346,21 +364,21 @@ class _ConfReader:
                 then(path, rest.strip(_CONF_WS), in_dir, depth)
                 return
         if s[p:p + 1] != '=':
-            raise _Unsound(path, f'OpenSSL refuses the line {s[:60]}')
+            raise _Unsound(path, f'OpenSSL refuses line {self.lineno}')
         if '\\' in name or '\\' in sec:
-            raise _Unsound(path, f'the key {name} has an escape')
+            raise _Unsound(path, f'the key on line {self.lineno} has an escape')
         value = s[p + 1:].strip(_CONF_WS)
         self.check_variables(path, value, sec)
         keys = self.sections.setdefault(sec, {})
         keys.pop(name, None)
-        keys[name] = (path, value)
+        keys[name] = (path, value, self.lineno)
 
     def pragma(self, path, rest, in_dir, depth):
         key, colon, val = rest.partition(':')
         key, val = key.strip(_CONF_WS), val.strip(_CONF_WS)
         if not colon or not key or not val or \
                 key in ('abspath', 'dollarid') and val not in ('on', 'true', 'off', 'false'):
-            raise _Unsound(path, f'OpenSSL refuses the pragma {rest[:60]}')
+            raise _Unsound(path, f'OpenSSL refuses the pragma on line {self.lineno}')
         if key == 'includedir':
             self.includedir = val
         elif key in ('abspath', 'dollarid'):
@@ -368,14 +386,14 @@ class _ConfReader:
 
     def include(self, path, target, in_dir, depth):
         if any(c in target for c in '$\\' + _CONF_QUOTES):
-            raise _Unsound(path, f'the .include of {target[:60]} is a path OpenSSL expands')
+            raise _Unsound(path, f'the .include on line {self.lineno} is a path OpenSSL expands')
         # config(5): OPENSSL_CONF_INCLUDE before a relative path, else the includedir pragma,
         # else the working directory; never the directory of the file that includes it
         prefix = os.environ.get('OPENSSL_CONF_INCLUDE') or self.includedir
         if prefix and not os.path.isabs(target):
             target = os.path.join(prefix, target)
         if self.abspath and not os.path.isabs(target):
-            raise _Unsound(path, f'the .include of {target[:60]} is relative where abspath is on')
+            raise _Unsound(path, f'the .include on line {self.lineno} is relative where abspath is on')
         if not target:
             # stat("") finds nothing, and OpenSSL goes on without it
             return
@@ -395,7 +413,7 @@ class _ConfReader:
 
     def plain(self, entry):
         if any(c in entry[1] for c in '$\\' + _CONF_QUOTES):
-            raise _Unsound(entry[0], f'{entry[1][:60]} has quotes, escapes or variables')
+            raise _Unsound(entry[0], f'the value on line {entry[2]} has quotes, escapes or variables')
         return entry[1]
 
     def init_section(self):
@@ -413,7 +431,9 @@ class _ConfReader:
                     return True
         return False
 
-    def groups(self, server=True):
+    def system_default(self):
+        """The commands of the system_default section openssl_conf -> ssl_conf names, in their
+        order, as [(key, entry)]; None where OpenSSL applies none."""
         mods = [v for k, v in self.init_section().items() if _conf_module(k) == 'ssl_conf']
         if not mods:
             return None
@@ -425,8 +445,39 @@ class _ConfReader:
         sysd = ssl_sect.get('system_default')
         if sysd is None:
             return None
+        return list(self.sections[self.plain(sysd)].items())
+
+    def tls13_cut(self):
+        """(file, version) where the system_default commands leave TLS 1.3 out, which
+        X25519MLKEM768 needs: a MaxProtocol below it, or a Protocol list that takes it out
+        (-TLSv1.3, -ALL). None where they do not. MK Dec 2026 - the groups alone said yes
+        with MaxProtocol = TLSv1.2, and the listener only sets a minimum."""
+        cmds = self.system_default()
+        if not cmds:
+            return None
+        by_max = by_protocol = None
+        for k, v in cmds:
+            cmd = k.lower()
+            if cmd == 'maxprotocol':
+                value = self.plain(v)
+                if value not in _TLS_MAX_VERSIONS:
+                    raise _Unsound(v[0], f'line {v[2]} sets a MaxProtocol this reader does not know')
+                by_max = (v[0], value) if _TLS_MAX_VERSIONS[value] else None
+            elif cmd == 'protocol':
+                for item in (t.strip(_CONF_WS) for t in self.plain(v).split(',')):
+                    sign, name = (item[0], item[1:]) if item[:1] in ('+', '-') else ('+', item)
+                    if name not in _TLS_PROTOCOL_NAMES:
+                        raise _Unsound(v[0], f'line {v[2]} names a protocol this reader does not know')
+                    if name in ('TLSv1.3', 'ALL'):
+                        by_protocol = (v[0], 'no TLSv1.3') if sign == '-' else None
+        return by_max or by_protocol
+
+    def groups(self, server=True):
+        cmds = self.system_default()
+        if cmds is None:
+            return None
         # the last command OpenSSL takes; one it refuses leaves the groups before it
-        for k, v in reversed(list(self.sections[self.plain(sysd)].items())):
+        for k, v in reversed(cmds):
             cmd = k.lower()
             if cmd not in ('groups', 'curves', 'ecdhparameters') or (cmd == 'ecdhparameters' and not server):
                 continue
@@ -436,23 +487,18 @@ class _ConfReader:
             why = _groups_refused(value)
             # the names are those of 3.5.9; a newer OpenSSL may have one more
             if why == 'name' and tuple(ssl.OPENSSL_VERSION_INFO[:2]) > (3, 5):
-                raise _Unsound(v[0], f'{value[:60]} names a group OpenSSL 3.5 has not, and {ssl.OPENSSL_VERSION} '
+                raise _Unsound(v[0], f'line {v[2]} names a group OpenSSL 3.5 has not, and {ssl.OPENSSL_VERSION} '
                                      f'may have it')
             if why == 'name' and self.more_providers():
-                raise _Unsound(v[0], f'{value[:60]} names a group OpenSSL has not, and a provider it loads may have it')
+                raise _Unsound(v[0], f'line {v[2]} names a group OpenSSL has not, and a provider it loads may have it')
             if not why:
                 return v[0], value
         return None
 
 
-def _openssl_config_groups(server=True):
-    """(file, value) of the Groups or Curves line that applies to the TLS of the ssl module:
-    the last one OpenSSL takes in the system_default section openssl_conf -> ssl_conf names, in
-    the OpenSSL configuration the module reads (OPENSSL_CONF, else openssl.cnf next to its CA
-    file, and what that includes); for a server context (`server`) an ECDHParameters line of
-    one group as well. None when none applies, and when the file is not there. Such a line
-    replaces the default groups, X25519MLKEM768 with them. Raises _Unsound where the answer
-    cannot be told; nothing else."""
+def _openssl_config_reader():
+    """(start file, a _ConfReader that read it) of the OpenSSL configuration the ssl module
+    reads; (start, None) when the file is not there, None when there is none to look for."""
     start = os.environ.get('OPENSSL_CONF')
     if not start:
         cafile = ssl.get_default_verify_paths().openssl_cafile or ''
@@ -461,11 +507,50 @@ def _openssl_config_groups(server=True):
         return None
     r = _ConfReader(start)
     try:
-        return r.groups(server) if r.read(start) else None
+        return start, (r if r.read(start) else None)
     except _Unsound:
         raise
     except Exception as e:      # a diagnostic: what it does not expect is unknown, never a crash
-        raise _Unsound(start, f'{type(e).__name__}: {e}')
+        raise _Unsound(start, f'the reader stopped on it ({type(e).__name__})')
+
+
+_UNREAD = object()
+
+
+def _openssl_config_tls13_cut(got=_UNREAD):
+    """(file, version) where the OpenSSL configuration leaves TLS 1.3 out (_ConfReader.tls13_cut),
+    None where it does not. Raises _Unsound where that cannot be told. `got`: what
+    _openssl_config_reader() returned, when the caller read it already."""
+    if got is _UNREAD:
+        got = _openssl_config_reader()
+    if not got or got[1] is None:
+        return None
+    try:
+        return got[1].tls13_cut()
+    except _Unsound:
+        raise
+    except Exception as e:
+        raise _Unsound(got[0], f'the reader stopped on it ({type(e).__name__})')
+
+
+def _openssl_config_groups(server=True, got=_UNREAD):
+    """(file, value) of the Groups or Curves line that applies to the TLS of the ssl module:
+    the last one OpenSSL takes in the system_default section openssl_conf -> ssl_conf names, in
+    the OpenSSL configuration the module reads (OPENSSL_CONF, else openssl.cnf next to its CA
+    file, and what that includes); for a server context (`server`) an ECDHParameters line of
+    one group as well. None when none applies, and when the file is not there. Such a line
+    replaces the default groups, X25519MLKEM768 with them. Raises _Unsound where the answer
+    cannot be told; nothing else. `got` as for _openssl_config_tls13_cut."""
+    if got is _UNREAD:
+        got = _openssl_config_reader()
+    if not got or got[1] is None:
+        return None
+    try:
+        return got[1].groups(server)
+    except _Unsound:
+        raise
+    except Exception as e:      # a diagnostic: what it does not expect is unknown, never a crash
+        raise _Unsound(got[0], f'the reader stopped on it ({type(e).__name__})')
 
 
 def _groups_keep_hybrid(value):
@@ -486,10 +571,17 @@ def tls_offers_pq(server=True):
     if not (lib.startswith('OpenSSL ') and tuple(ssl.OPENSSL_VERSION_INFO[:3]) >= (3, 5, 0)):
         return False, f'{lib} has no ML-KEM; it takes OpenSSL 3.5 or newer', ('openssl_old', {'library': lib})
     try:
-        narrowed = _openssl_config_groups(server)
+        # MK Dec 2026 - the configuration is read once for both questions
+        got = _openssl_config_reader()
+        narrowed = _openssl_config_groups(server, got)
+        cut = _openssl_config_tls13_cut(got)
     except _Unsound as e:
         return None, f'whether {e.path} keeps {TLS_GROUP} cannot be told: {e}', \
             ('groups_unknown', {'file': e.path})
+    if cut:
+        path, version = cut
+        return False, f'{path} limits TLS to {version}, and {TLS_GROUP} takes TLS 1.3', \
+            ('tls13_off', {'file': path, 'version': version})
     if narrowed:
         path, value = narrowed
         if not _groups_keep_hybrid(value):

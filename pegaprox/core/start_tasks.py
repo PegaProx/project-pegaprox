@@ -126,16 +126,16 @@ def _cluster_name(mgr, cid):
     return name if isinstance(name, str) and name else cid
 
 
-def _failed(mgr, cid, node, vmid, vm_type, upid, user, status, via):
+def _failed(mgr, cid, node, vmid, vm_type, upid, user, status, via, ip=None):
     refused, text = said(mgr, node, upid, status)
-    return _say(mgr, cid, node, vmid, vm_type, upid, user, refused, text, via)
+    return _say(mgr, cid, node, vmid, vm_type, upid, user, refused, text, via, ip)
 
 
-def _say(mgr, cid, node, vmid, vm_type, upid, user, refused, text, via):
+def _say(mgr, cid, node, vmid, vm_type, upid, user, refused, text, via, ip=None):
     log.warning(f"[START] {vm_type}/{vmid} on {node} did not start ({'refused by the VM start guard' if refused else 'failed'}): "
                 f"{text}")
     try:
-        audit(user, cid, _cluster_name(mgr, cid), node, vmid, vm_type, refused, text, via)
+        audit(user, cid, _cluster_name(mgr, cid), node, vmid, vm_type, refused, text, via, ip=ip)
     except Exception as e:
         log.warning(f"[START] audit of the failed start of {vmid} not written: {e}")
     try:
@@ -174,14 +174,36 @@ def _wait(mgr, node, upid, deadline):
             return None
 
 
-def _launch(upid, target, *args):
+def _request_ip():
+    """The address of the request a start came with, None outside of one (a scheduled start,
+    a recovery): the audit of a start that failed later names where it was asked from."""
+    try:
+        from flask import has_request_context
+        if has_request_context():
+            from pegaprox.utils.audit import get_client_ip
+            return get_client_ip()
+    except Exception:
+        pass
+    return None
+
+
+def _launch(upid, target, *args, cid=None, unmonitored=None):
+    """Run target(*args) in a thread of its own. MK Dec 2026 - a task is told by its cluster
+    and its UPID: two clusters can have nodes of one name and a UPID alike. `unmonitored` is
+    called when the start cannot be followed (too many at once, no thread): it then says so,
+    as no failure."""
+    key = (str(cid or ''), upid)
     with _lock:
-        if upid in _followed:
+        if key in _followed:
             return False
-        if len(_followed) >= FOLLOW_MAX:
-            log.warning(f"[START] {len(_followed)} starts followed already, {upid} is left to the task list")
-            return False
-        _followed.add(upid)
+        full = len(_followed) >= FOLLOW_MAX
+        if not full:
+            _followed.add(key)
+    if full:
+        log.warning(f"[START] {len(_followed)} starts followed already, {upid} is left to the task list")
+        if unmonitored:
+            unmonitored(f'{FOLLOW_MAX} starts are followed already')
+        return False
 
     def run():
         try:
@@ -190,14 +212,29 @@ def _launch(upid, target, *args):
             log.warning(f"[START] following {upid} broke off: {type(e).__name__}: {e}")
         finally:
             with _lock:
-                _followed.discard(upid)
+                _followed.discard(key)
     try:
         threading.Thread(target=run, daemon=True, name=f'start-task-{upid[-24:]}').start()
-    except Exception:
+    except Exception as e:
         with _lock:
-            _followed.discard(upid)
+            _followed.discard(key)
+        if unmonitored:
+            unmonitored(f'no thread to follow it ({type(e).__name__})')
         return False
     return True
+
+
+def _unmonitored(mgr, cid, node, what, upid, user, ip, why):
+    """The audit line of a start Proxmox VE took that PegaProx does not follow: its outcome
+    stands in the task list only, which this says. No failure: nobody saw one."""
+    try:
+        from pegaprox.utils.audit import log_audit
+        log_audit(user or 'system', 'vm.start_unmonitored',
+                  f"{what} on {node} - start taken by Proxmox VE (task {upid}), its outcome is not followed "
+                  f"({why}): see the task list", ip_address=ip, cluster=_cluster_name(mgr, cid), cluster_id=cid,
+                  severity='warning')
+    except Exception as e:
+        log.warning(f"[START] audit of the unfollowed start {upid} not written: {e}")
 
 
 def follow(mgr, cid, node, vmid, vm_type, upid, user, via=''):
@@ -210,14 +247,17 @@ def follow(mgr, cid, node, vmid, vm_type, upid, user, via=''):
         return False
     if mgr is None or not valid_upid(upid) or not validate_hostname(node or '') or vm_type not in ('qemu', 'lxc'):
         return False
-    return _launch(upid, _follow, mgr, cid, node, vmid, vm_type, upid, user, via)
+    ip = _request_ip()
+    return _launch(upid, _follow, mgr, cid, node, vmid, vm_type, upid, user, via, ip, cid=cid,
+                   unmonitored=lambda why: _unmonitored(mgr, cid, node, f"{vm_type.upper()} {vmid}", upid,
+                                                        user, ip, why))
 
 
-def _follow(mgr, cid, node, vmid, vm_type, upid, user, via):
+def _follow(mgr, cid, node, vmid, vm_type, upid, user, via, ip=None):
     status = _wait(mgr, node, upid, WAIT_S)
     if status is None or _ok(status):
         return
-    _failed(mgr, cid, node, vmid, vm_type, upid, user, status, via)
+    _failed(mgr, cid, node, vmid, vm_type, upid, user, status, via, ip)
 
 
 def follow_node(mgr, cid, node, upid, user, guests):
@@ -231,7 +271,9 @@ def follow_node(mgr, cid, node, upid, user, guests):
             kinds[int(v)] = 'lxc' if t == 'lxc' else 'qemu'
         except (TypeError, ValueError):
             continue
-    return _launch(upid, _follow_node, mgr, cid, node, upid, user, kinds)
+    ip = _request_ip()
+    return _launch(upid, _follow_node, mgr, cid, node, upid, user, kinds, ip, cid=cid,
+                   unmonitored=lambda why: _unmonitored(mgr, cid, node, 'the guests', upid, user, ip, why))
 
 
 def _since(upid):
@@ -257,7 +299,7 @@ def _start_task_of(mgr, node, vmid, since):
         return None
 
 
-def _follow_node(mgr, cid, node, upid, user, kinds):
+def _follow_node(mgr, cid, node, upid, user, kinds, ip=None):
     if _wait(mgr, node, upid, NODE_WAIT_S) is None:
         return
     seen = set()
@@ -276,4 +318,4 @@ def _follow_node(mgr, cid, node, upid, user, kinds):
             refused, text = said(mgr, node, own, status)
         else:
             text = _one_line(status)
-        _say(mgr, cid, node, vmid, kinds[vmid], own or upid, user, refused, text, via)
+        _say(mgr, cid, node, vmid, kinds[vmid], own or upid, user, refused, text, via, ip)

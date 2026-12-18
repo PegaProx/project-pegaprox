@@ -114,7 +114,7 @@ def test_runtime_a_guest_name_with_a_double_quote_runs_nothing_and_reads_as_writ
     p = portal(vms=[_vm(DQ)])
 
     assert not p.ran()
-    assert p.page.locator('.vm-meta .font-medium').inner_text() == DQ
+    assert p.page.locator('.vm-list .vm-name').inner_text() == DQ
     start = p.page.locator('.vm-actions button', has_text='Start')
     assert start.evaluate('b => b.getAttributeNames()') == ['class', 'onclick']
 
@@ -137,11 +137,11 @@ def test_runtime_the_iso_dialog_mounts_exactly_the_file_it_lists(portal, volid):
     p = portal(vms=[_vm('web01')],
                isos=[{'volid': volid, 'name': volid.split('/', 1)[1], 'size': 0, 'cluster_id': 'c1'}])
 
-    p.page.locator('.vm-actions button', has_text='ISO').click()
+    p.page.locator('#detail button', has_text='Choose ISO').click()
     p.page.wait_for_selector('text=Mount ISO', timeout=5000)
 
     assert not p.ran()
-    assert p.page.locator('.modal-card .text-sm.font-medium').inner_text() == volid.split('/', 1)[1]
+    assert p.page.locator('.modal-card .iso-name').inner_text() == volid.split('/', 1)[1]
     p.page.get_by_role('button', name='Mount', exact=True).click()
     assert p.sent('/vm/iso-mount') == {'cluster_id': 'c1', 'vmid': 100, 'iso': volid}
     assert not p.ran()
@@ -153,8 +153,9 @@ def test_runtime_the_iso_dialog_mounts_exactly_the_file_it_lists(portal, volid):
 def test_runtime_a_snapshot_button_acts_on_exactly_that_snapshot(portal, button, path, snapname):
     p = portal(vms=[_vm('web01')], snapshots=[{'name': snapname, 'description': '', 'snaptime': 0}])
 
-    p.page.locator('.vm-actions button', has_text='Snapshots').click()
-    p.page.locator(f'button[title="{button}"]').click()
+    # MK Dec 2026 - the snapshots are listed in the detail panel of the selected guest now,
+    # there is no dialog to open first
+    p.page.locator(f'#detail button[title="{button}"]').click()
 
     assert f'"{snapname}"' in p.confirm_text()
     assert not p.ran()
@@ -166,7 +167,7 @@ def test_runtime_a_snapshot_button_acts_on_exactly_that_snapshot(portal, button,
 def test_runtime_a_name_with_quotes_can_be_typed_into_the_destroy_confirmation(portal):
     p = portal(vms=[_vm(REAL)], destroy=True)
 
-    p.page.locator('.vm-actions button', has_text='Destroy').click()
+    p.page.locator('#detail .danger-zone button', has_text='Delete').click()
     field = p.page.locator('#dcn')
     assert field.evaluate('el => el.dataset.name') == REAL
     assert field.get_attribute('placeholder') == REAL
@@ -194,4 +195,4 @@ def test_runtime_the_search_box_keeps_a_typed_quote(portal):
     p.page.locator('#vm-search').press_sequentially('a"b', delay=50)
 
     assert p.page.locator('#vm-search').input_value() == 'a"b'
-    assert p.page.locator('.vm-meta .font-medium').all_inner_texts() == ['a"b']
+    assert p.page.locator('.vm-list .vm-name').all_inner_texts() == ['a"b']

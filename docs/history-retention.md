@@ -41,7 +41,7 @@ What a filled snapshot carries:
 | Part | Filled from the RRD | Left out |
 |---|---|---|
 | Node | CPU and memory in percent, cores, memory size | temperature, hardware health |
-| Cluster totals | CPU and memory, over the filled nodes | the guest counts where the guests are not filled |
+| Cluster totals | CPU and memory, over the filled nodes | the guest counts where the guests are not filled, or only some of them have a point at that time |
 | Guests | type, running, CPU and memory in percent, cores, memory size | the node it ran on (the RRD of a guest does not say) |
 | Storage | | all of it |
 
@@ -122,8 +122,10 @@ drift events before PegaProx serves: about a second for a few hundred thousand e
 
 ## ESXi migrations
 
-Every ESXi migration keeps its whole log. The Tasks & Events tab of the ESXi server shows it
-while the migration runs and after it ended, and **Download log** saves it as a text file. A
+Every ESXi migration keeps its whole log. A click on the migration in the Migrations tab of the
+ESXi host (or in All migrations) opens it on the right with its log, while the migration runs
+and after it ended (in the Modern layout: the Tasks & Events tab of the ESXi host), and
+**Download log** saves it as a text file. A
 migration and its log are written to the database when it starts, every few seconds while it
 runs and when it ends, so ended migrations and their logs are still there after a restart of
 PegaProx. A migration that was running when PegaProx stopped shows as `interrupted`, with a

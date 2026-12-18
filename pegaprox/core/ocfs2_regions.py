@@ -793,7 +793,6 @@ def _remove(run, trail, shells, nodes, cur, uuid, *, dead, step):
                                   + (f". Taken back on {', '.join(where)}" if where and not dead and not back else '')
                                   + (f'. Not taken back: {back}' if back else '')
                                   + (f'. Whether it is still on {n} cannot be told' if dead and touched else ''))
-    gen = ocfs2_state.drop_regions(name, run.cluster_id, [uuid], expect_generation=ocfs2_files.generation(nxt))
     if not dead:
         lun = next(x for x in cur['luns'] if x['uuid'] == uuid)
         entry = _entry_of(lun)
@@ -803,9 +802,14 @@ def _remove(run, trail, shells, nodes, cur, uuid, *, dead, step):
             if bad:
                 raise nodejobs.StepFailed('rollback', f"region {uuid} not back on {'; '.join(bad)}")
             back = _fresh(run, name)
-            ocfs2_state.add_regions(name, run.cluster_id, [entry],
-                                    expect_generation=ocfs2_files.generation(with_regions(back, [entry])))
+            # the row only where the drop took it away
+            if uuid not in _uuids(back):
+                ocfs2_state.add_regions(name, run.cluster_id, [entry],
+                                        expect_generation=ocfs2_files.generation(with_regions(back, [entry])))
+        # MK Dec 2026 - before the database: a drop that fails leaves the nodes without the
+        # region, and the rollback has to put it back there all the same
         trail.add(f'region {uuid} back on {", ".join(done)}', undo)
+    gen = ocfs2_state.drop_regions(name, run.cluster_id, [uuid], expect_generation=ocfs2_files.generation(nxt))
     run.log(step, 'ok', f"Region {uuid} ({wwid}) left {', '.join(done) or 'no running node'}")
     return _fresh(run, name), gen
 
@@ -834,11 +838,20 @@ def _add(run, trail, shells, nodes, cur, entries, left, labels=None, formatted=(
         run.check(step)
         call = ocfs2_steps.region_add(name, part, online=True)
         res = FL._on(shells, nodes, call)
-        again = [n for n, r in res.items() if not r.get('ok')]
-        if again:
-            res.update(FL._on(shells, again, call))
         for n, r in res.items():
             said.setdefault(n, []).extend(x['uuid'] for x in r.get('regions') or () if x.get('added'))
+        again = [n for n, r in res.items() if not r.get('ok')]
+        if again:
+            # MK Dec 2026 - the first try may have added a region and failed after it (or lost its
+            # answer): the second one finds it present. A new region a node has is this job's
+            # either way, and goes again with a rollback
+            new = {e['uuid'] for e in entries}
+            retry = FL._on(shells, again, call)
+            for n, r in retry.items():
+                mine = said.setdefault(n, [])
+                mine.extend(x['uuid'] for x in r.get('regions') or ()
+                            if x.get('uuid') in new and x['uuid'] not in mine)
+            res.update(retry)
         bad = {n: r for n, r in res.items() if not r.get('ok')}
         if bad:
             _undo_adds(run, shells, said, name, left)()
@@ -1253,6 +1266,14 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
     pinned = feasible({'count': len(current), 'dead': dead_u, 'remove': first + rest, 'after': rp['count']},
                       {n: facts[n] for n in running}, mounted_after=mounted_after and bool(running))
     p.add(pinned)
+    # MK Dec 2026 - the new regions come before the old ones leave: the count on the way, not
+    # only the one at the end, has to fit in what o2cb and the SAN unit take
+    peak = len(current) - len(dead_u) - len(first) + len(rp['add'])
+    if rp['add'] and running and peak > ocfs2_state.REGIONS_MAX:
+        p.add(_item('regions_peak_over_cap', 'refusal',
+                    f"The new region(s) come in before {len(rest)} old one(s) leave: the nodes would run {peak} "
+                    f"regions on the way, more than the {ocfs2_state.REGIONS_MAX} they take. Remove a region "
+                    f"first, or add fewer at once."))
     if rp['verdict'] == 'half_on' and not acked and len(rp['halves']) == 2:
         p.add(_item('placement_needs_ack', 'refusal',
                     f"{halves_words(rp['halves'], True)} would each carry {rp['per_array'].get(rp['half_on'])} of "
@@ -2440,6 +2461,9 @@ def _plan_offline(p, d, nodes, probes, online, readable, window=False, storages=
                         'labels': dict(read_labels(d, probes), **{w: former[w]['label'] for w in back},
                                        **{w: f"{d['name']}-hb{k}" for w, k in zip(fmt, index)})}
     p.ctx['evidence'] = evidence
+    # MK Dec 2026 - the placement the admin acknowledged here is kept as the online way keeps it
+    # (_policy reads it from the region plan)
+    p.ctx['region_plan'] = rp
     p.basis['offline'] = [drop, [e['wwid'] for e in adds], {n: _shape(f) for n, f in sorted(readable.items())},
                           targets, {w: former[w] for w in back}, list(zip(fmt, index))]
     p.basis['evidence'] = {w: e['fingerprint'] for w, e in sorted(evidence.items())}
@@ -2873,6 +2897,14 @@ def run_datastore_add(run, plan, shells, d_after):
             trail.roll_back()
         text = left_text(left)
         return f"its heartbeat region change failed: {getattr(e, 'message', str(e))}" + (f' {text}' if text else '')
+    except Exception as e:
+        # the datastore is kept by now: whatever broke off here ends with the region change alone
+        log.error(f"[OCFS2] region change of job {run.id} broke off: {type(e).__name__}: {e}", exc_info=True)
+        run.log('regions', 'failed', f'{type(e).__name__} - see the PegaProx log')
+        if trail.undo:
+            trail.roll_back()
+        text = left_text(left)
+        return f"its heartbeat region change broke off ({type(e).__name__})" + (f' {text}' if text else '')
 
 
 def plan_datastore_delete(p, d, nodes, probes, online, ds, mounted):

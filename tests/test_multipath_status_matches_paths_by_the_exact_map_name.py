@@ -381,7 +381,7 @@ class _ShellRescanClient(_RescanClient):
     """The resize step run in a real bash, against a multipathd that lists `maps` as they
     are given and, like the real one, fails the resize of a name that is no map"""
 
-    def __init__(self, tmp_path, maps, failing=()):
+    def __init__(self, tmp_path, maps, failing=(), show_fails=False):
         super().__init__(maps)
         self.bindir, self.cwd, self.log = tmp_path / 'bin', tmp_path / 'cwd', tmp_path / 'resized'
         self.bindir.mkdir()
@@ -395,7 +395,7 @@ class _ShellRescanClient(_RescanClient):
         self.log.write_text('')
         _stub(self.bindir, 'multipathd', f'''\
             case "$1 $2" in
-              "show maps") cat "{listed}" ;;
+              "show maps") {'exit 1' if show_fails else f'cat "{listed}"'} ;;
               "resize map")
                 printf '%s\\n' "$3" >> "{self.log}"
                 if grep -qxF -- "$3" "{broken}"; then echo fail; exit 1; fi
@@ -439,4 +439,13 @@ def test_a_map_that_fails_to_resize_early_in_the_list_still_reads_as_partial(api
     client = _ShellRescanClient(tmp_path, ''.join(n + '\n' for n in names).encode(), failing=[names[0]])
     actions = _deep_rescan(api, admin, monkeypatch, client)
     assert client.resized() == names
+    assert actions['multipath_resize']['status'] == 'partial'
+
+
+def test_a_map_list_that_could_not_be_read_is_no_resize_that_worked(api, admin, monkeypatch, tmp_path):
+    """MK Dec 2026 - a `show maps` that failed without a word read as a node without maps:
+    nothing resized, and the step said success."""
+    client = _ShellRescanClient(tmp_path, b'36589cfc000000aaa\n', show_fails=True)
+    actions = _deep_rescan(api, admin, monkeypatch, client)
+    assert client.resized() == []
     assert actions['multipath_resize']['status'] == 'partial'

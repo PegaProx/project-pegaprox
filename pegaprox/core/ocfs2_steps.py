@@ -4335,7 +4335,9 @@ def _frame(step, rc, out, err):
     lines = str(out or '').split('\n')
     starts = [i for i, ln in enumerate(lines) if ln.rstrip('\r') == header]
     if not starts:
-        said = nodejobs.short(err, 200)
+        # MK Dec 2026 - this text reaches job logs and API answers: a key or a token the node's
+        # stderr carried goes first, as everywhere else node text is shown
+        said = nodejobs.short(nodejobs.scrub(err), 200)
         return None, None, None, f'the step did not start (exit code {rc})' + (f': {said}' if said else '')
     body = lines[starts[-1] + 1:]
     while body and not body[-1].strip():
@@ -4993,7 +4995,8 @@ FSCK_RUNNING = ('active', 'activating', 'deactivating', 'reloading', 'unknown')
 
 
 def _p_fsck(call, res, got):
-    res.update(free=False, started=False, unit=None, result=None, ours=False, own_errors=None, own_lines=[])
+    res.update(free=False, started=False, unit=None, result=None, ours=False, own_errors=None, own_lines=[],
+               own_unread=False)
     action, sid = call.values['action'], call.values['storeid']
     told, result, empty = collections.Counter(), {}, False
     for v, m in got:
@@ -5022,6 +5025,8 @@ def _p_fsck(call, res, got):
             result[m.group(1)] = m.group(2)
         elif v == 'ownerrs':
             res['own_errors'] = None if m.group(1) == '-' else int(m.group(1))
+            # the log is there and could not be read: no count, which is not 0
+            res['own_unread'] = m.group(1) == '-'
     # each action prints its own lines and none of another's
     mine = {'free': {'free'}, 'start': {'started', 'unit'},
             'status': {'unit', 'result', 'noresult', 'ownerrs', 'ownerr'}}[action]

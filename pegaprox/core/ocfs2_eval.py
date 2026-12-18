@@ -313,9 +313,13 @@ def effective_budget(probes, wwids=None):
             loose.append(f'{node}: multipathd did not tell its polling_interval, {DEFAULT_POLLING} s assumed')
         # {path device: (seconds, what, (why the time to notice a silent path is missing, session) or None)}
         transport, nop_off, nop_untold = {}, set(), set()
+        # MK Dec 2026 - {path device: why its timeout is not known}: a gap only where a map of the
+        # domain runs over that path, never for a session or port that carries none of them
+        untimed = {}
         for sid, s in p['iscsi_sys']['sessions'].items():
             if s['recovery_tmo'] is None and s['devices']:
-                gap(node, f'{node}: recovery_tmo of {sid} could not be read')
+                for dev in s['devices']:
+                    untimed.setdefault(dev, f'{node}: recovery_tmo of {sid} could not be read')
                 continue
             if not s['devices']:
                 continue
@@ -335,12 +339,20 @@ def effective_budget(probes, wwids=None):
             if t is None:
                 t, label = rp['dev_loss_tmo'], f'FC dev_loss_tmo of {rp_name} (fast_io_fail_tmo is off)'
             if t is None and rp['devices']:
-                gap(node, f'{node}: {rp_name} has neither fast_io_fail_tmo nor dev_loss_tmo')
+                for dev in rp['devices']:
+                    untimed.setdefault(dev, f'{node}: {rp_name} has neither fast_io_fail_tmo nor dev_loss_tmo')
                 continue
             for dev in rp['devices']:
                 if t > transport.get(dev, (-1,))[0]:
                     transport[dev] = (t, label, None)
+        told = set()
         for wwid, m in sorted(maps.items()):
+            missing = sorted({untimed[sl['name']] for sl in m['slaves'] if sl['name'] in untimed} - told)
+            if missing or any(sl['name'] in untimed for sl in m['slaves']):
+                for text in missing:
+                    told.add(text)
+                    gap(node, text)
+                continue
             q = mpx['queueing'].get(wwid)
             if q is None:
                 gap(node, f'{node}: multipathd did not say how {wwid} queues')
@@ -995,7 +1007,8 @@ def lun_candidates(nodes, probes, *, storages=(), foreign=None, domain_wwids=(),
         if foreign and wwid in foreign:
             refs.append(item('lun_used_elsewhere', 'refusal', f'{wwid} is in use elsewhere: {foreign[wwid]}.',
                              wwid=wwid))
-        lun['eligible'] = not refs
+        # a warning stays visible, it does not keep the LUN from being picked
+        lun['eligible'] = not refused(refs)
         out.append(lun)
     return out
 
@@ -1248,11 +1261,15 @@ PREALLOC_SAID = {
     'metadata': 'with their qcow2 tables written and the data thin: each image has its full length from the start, '
                 'which keeps the guests clear of the kernel issue of growing images. A first write into empty '
                 'space costs a little more that way, measured on the lab on 06.12.2026 1.2 to 1.4 times thin for '
-                'small writes',
+                'small writes. Until a kernel carries its fix, a write into that empty space can be lost when its '
+                'node crashes although the guest flushed it (kernel_known_issue); guests that must not lose one '
+                'belong on full',
     'falloc': 'with their whole size reserved on the datastore while the array stays thin: the datastore cannot run '
               'full under a guest and each image has its full length from the start. A first write into the '
               'reserved space costs about as much as with metadata, measured on the lab on 06.12.2026 1.3 times '
-              'thin for small writes',
+              'thin for small writes. Until a kernel carries its fix, a write into the reserved space can be lost '
+              'when its node crashes although the guest flushed it (kernel_known_issue); guests that must not lose '
+              'one belong on full',
     'full': 'with their whole size written (thick): the guests only overwrite, which needs no new space and sees '
             'only the short pause after a node crash; the array allocates the whole size unless it detects zeros',
 }
@@ -1866,7 +1883,7 @@ def _whole(value, high=10 ** 12):
         else None
 
 
-def fsck_verdict(res, mode=None, own=None):
+def fsck_verdict(res, mode=None, own=None, own_unread=False):
     """(clean, problems, fixed) of a result an fsck unit left of a run: problems the lines
     fsck.ocfs2 asked about (PROBLEMS), fixed those a repair said yes to (FIXED), None where
     the node scripts did not count them (before bundle 6, or a log that could not be read),
@@ -1877,8 +1894,9 @@ def fsck_verdict(res, mode=None, own=None):
     nothing asked, a repair with exit 0 or 1. Without the counts a check goes by its exit, as
     before. own: the errors fsck.ocfs2 printed of its own in the log of the run
     (ocfs2_probe.FSCK_OWN_ERROR), None where they were not read; a run with any is not clean,
-    whatever it exited with. clean is False for a run refused or stopped, None for one that
-    did not end."""
+    whatever it exited with. own_unread: the log of the run is there but could not be read
+    for them, so a run that ended done is not clean either: that check did not run. clean is
+    False for a run refused or stopped, None for one that did not end."""
     res = res or {}
     rc = _whole(res.get('RC'), 256)
     problems, fixed = _whole(res.get('PROBLEMS'), 10 ** 9), _whole(res.get('FIXED'), 10 ** 9)
@@ -1894,6 +1912,8 @@ def fsck_verdict(res, mode=None, own=None):
         return False, problems, fixed
     if res.get('STATE') != 'done' or rc is None:
         return None, problems, fixed
+    if own_unread:
+        return False, problems, fixed
     if (res.get('MODE') or mode) == 'check':
         return rc == 0 and not problems and not own, problems, fixed
     return rc in (0, 1) and not own, problems, fixed
@@ -1965,16 +1985,20 @@ def offline_of(ds, readable):
            'differs': len(set(holds.values())) > 1 or bool(holds and without),
            'mixed': len(set(holds.values())) > 1,
            'running': running, 'result': None, 'clean': None, 'rc': None, 'problems': None, 'fixed': None,
-           'own_errors': None, 'ended_at': None, 'log': f'/var/log/pegaprox/ocfs2-fsck-{sid}.log', 'unread': unread}
+           'own_errors': None, 'own_unread': False, 'ended_at': None,
+           'log': f'/var/log/pegaprox/ocfs2-fsck-{sid}.log', 'unread': unread}
     at = readable.get(node) if node else None
     if at is not None and (at.get('pp_conf') or {}).get('state') == 'ok':
         res = (at['pp_conf'].get('results') or {}).get(sid)
         # an older run's result says nothing about this hold
         if res and oid and res.get('OFFLINE_ID') == oid:
-            own = (at['pp_conf'].get('own_errors') or {}).get(sid)
-            clean, problems, fixed = fsck_verdict(res, mode, own)
+            counted = at['pp_conf'].get('own_errors') or {}
+            own = counted.get(sid)
+            # MK Dec 2026 - a log the probe found but could not read ("-") is no count of 0
+            unread_own = sid in counted and own is None and res.get('STATE') == 'done'
+            clean, problems, fixed = fsck_verdict(res, mode, own, unread_own)
             out.update(result=res, rc=_whole(res.get('RC'), 256), ended_at=_whole(res.get('END')), clean=clean,
-                       problems=problems, fixed=fixed, own_errors=own)
+                       problems=problems, fixed=fixed, own_errors=own, own_unread=unread_own)
     return out
 
 
@@ -1986,7 +2010,8 @@ def offline_view(off):
             'running': bool(off['running']), 'rc': off['rc'], 'ended_at': off['ended_at'],
             'remount': off['remount'], 'log': off['log'], 'clean': off['clean'], 'differs': off['differs'],
             'id': off['id'], 'problems': off.get('problems'), 'fixed': off.get('fixed'),
-            'own_errors': off.get('own_errors'), 'mixed': bool(off.get('mixed'))}
+            'own_errors': off.get('own_errors'), 'own_unread': bool(off.get('own_unread')),
+            'mixed': bool(off.get('mixed'))}
 
 
 def datastore_held(d, readable, storeid):
@@ -3035,7 +3060,7 @@ def _datastore_health(look):
         held = set(off['on']) if off and off['held'] else set()
         # a node PegaProx took out for maintenance unmounted them on purpose: maint_node_out says so
         held |= _out_for_maintenance(look)
-        filled, df, claimed = False, None, set()
+        df, claimed = None, set()
         for n, p in sorted(readable.items()):
             mt = p['mounts']
             if mt['state'] != 'ok':
@@ -3088,13 +3113,13 @@ def _datastore_health(look):
                 unknown.append(_unknown(n, f'mount of {sid}', f"the check {m['check']}"))
                 continue
             # df of a cluster filesystem reads the same on every node: the first that answers it
-            # speaks for all, whichever node has it unmounted or hanging
-            if not filled:
-                filled = True
-                if not m['size_bytes']:
-                    unknown.append(_unknown(n, f'fill level of {sid}', 'df gave no size'))
-                else:
+            # speaks for all, whichever node has it unmounted or hanging. MK Dec 2026 - one
+            # without a size is named and is no answer: the next node's is taken
+            if df is None:
+                if m['size_bytes']:
                     df = m
+                else:
+                    unknown.append(_unknown(n, f'fill level of {sid}', 'df gave no size'))
             vol = vols.get(vol_uuid) if vol_uuid else None
             # a node with a window on this volume has it in df's used space already
             if vol and isinstance(vol.get('la_win_moves'), int) and vol['la_win_moves'] >= 1:

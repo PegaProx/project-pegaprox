@@ -1001,6 +1001,10 @@ def check_prerequisites():
                 # key by cluster id: two clusters can carry the same name
                 node_ips[f'{cid}:{node_name}'] = check['mgmt_ip']
 
+    # MK Dec 2026 - kept per cluster for the runbook of a span built on them (#1154)
+    from pegaprox.api.multi_sdn_checks import keep_prereqs
+    keep_prereqs(results, errors, request.session.get('user', ''))
+
     ok_count = sum(1 for r in results if all(i['status'] in ('ok', 'warn') for i in r['items']))
     return jsonify({
         'checks': results,
@@ -1084,6 +1088,16 @@ def validate_multi_vnet():
     return jsonify({'ok': reachable and not has_conflicts, 'defn': defn, 'plan': plan})
 
 
+def _name_taken(name, row):
+    """409 for a create whose vnet name is held already. MK Dec 2026 - the record is named
+    by its id only to a caller who may see it, as the list shows it (every member cluster):
+    the name is unique over all tenants, the record of another one's span is not theirs."""
+    body = {'error': f"a cross-cluster vnet named '{name}' already exists"}
+    if _caller_can_access_all(_row_to_dict(row).get('member_clusters', [])):
+        body['existing_id'] = dict(row).get('id')
+    return jsonify(body), 409
+
+
 @bp.route('/api/multi-sdn/vnets', methods=['POST'])
 @require_auth(perms=['sdn.manage', 'admin.settings'])
 def create_multi_vnet():
@@ -1108,10 +1122,9 @@ def create_multi_vnet():
     # the clusters. The check under the name lock after the fan-out was the only one: a
     # second span of that name built its vnet on the members, and then got 409 with nothing
     # recorded of what it built. That one stays for two creates racing the same name.
-    dup = get_db().query_one('SELECT id FROM multi_cluster_vnets WHERE name = ?', (defn['name'],))
+    dup = get_db().query_one('SELECT * FROM multi_cluster_vnets WHERE name = ?', (defn['name'],))
     if dup:
-        return jsonify({'error': f"a cross-cluster vnet named '{defn['name']}' already exists",
-                        'existing_id': dict(dup).get('id')}), 409
+        return _name_taken(defn['name'], dup)
 
     # --- pre-flight: every member must be reachable, SDN-installed, conflict-free.
     # A create must not build a partial/inconsistent span, so bail before writing.
@@ -1176,10 +1189,9 @@ def create_multi_vnet():
     now = datetime.now().isoformat()
     db = get_db()
     with _get_vnet_lock('name:' + defn['name']):
-        dup = db.query_one('SELECT id FROM multi_cluster_vnets WHERE name = ?', (defn['name'],))
+        dup = db.query_one('SELECT * FROM multi_cluster_vnets WHERE name = ?', (defn['name'],))
         if dup:
-            return jsonify({'error': f"a cross-cluster vnet named '{defn['name']}' already exists",
-                            'existing_id': dict(dup).get('id')}), 409
+            return _name_taken(defn['name'], dup)
         db.execute('''
             INSERT INTO multi_cluster_vnets
             (id, name, alias, zone, vni, asn, vrf_vxlan, controller, peers,

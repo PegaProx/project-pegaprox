@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 17
+# PegaProx OCFS2 node bundle 18
 #
 # pegaprox-ocfs2-gate.service: runs after the SAN unit, o2cb and every datastore unit,
 # whatever became of them, and before pve-ha-lrm and pve-guests. It requires nothing: when
@@ -9,7 +9,8 @@
 #                             guest here that cannot run, and the marker
 #                             /var/lib/pegaprox-ocfs2/ocfs2-ha-maint says PegaProx set it
 #   all mounted               with the marker, and the O_DIRECT probe passing on every
-#                             mount, the maintenance is lifted and the marker goes
+#                             mount, the maintenance is lifted; the marker goes once a run
+#                             finds it lifted, each run asks again until then
 #
 # An OCFS2 at a datastore's mountpoint that is not on the datastore's LUN counts as not
 # mounted. A datastore PegaProx took offline (OFFLINE in its .conf: a filesystem check, a
@@ -29,7 +30,12 @@ PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
 export PATH
 QUORUM_WAIT=90
 CONFIRM_WAIT=60
-case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) QUORUM_WAIT=$((10#$PEGAPROX_OCFS2_WAIT)); CONFIRM_WAIT=$QUORUM_WAIT ;; esac
+PROBE_WAIT=20
+CMD_WAIT=30
+case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *)
+    QUORUM_WAIT=$((10#$PEGAPROX_OCFS2_WAIT)); CONFIRM_WAIT=$QUORUM_WAIT
+    PROBE_WAIT=$((QUORUM_WAIT > 5 ? QUORUM_WAIT : 5)); CMD_WAIT=$PROBE_WAIT ;;
+esac
 CONF_DIR=$ROOT/etc/pegaprox/ocfs2
 MARK=$ROOT/var/lib/pegaprox-ocfs2/ocfs2-ha-maint
 
@@ -179,6 +185,14 @@ store_format() {
 
 OUT=
 RC=0
+# NS Dec 2026 - a command runs under timeout, which takes it down with what it started once
+# the time is up: an ha-manager call that went on after the gate stopped waiting could still
+# put the node into HA maintenance without the marker. A function of this script runs as it is
+_run() {
+    local t=$1
+    shift
+    if declare -F -- "$1" > /dev/null; then "$@"; else timeout -k 2 "$t" "$@"; fi
+}
 _bounded() {
     local t=$1 fd line stop end
     shift
@@ -186,7 +200,7 @@ _bounded() {
     end="~~rc$RANDOM$RANDOM"
     # errexit holds in here too: the exit code is caught, or a failing command would end the
     # subshell before the end line and read as one that hangs
-    exec {fd}< <(rc=0; "$@" 2>/dev/null </dev/null || rc=$?; printf '\n%s %s\n' "$end" "$rc")
+    exec {fd}< <(rc=0; _run "$t" "$@" 2>/dev/null </dev/null || rc=$?; printf '\n%s %s\n' "$end" "$rc")
     stop=$((SECONDS + t))
     while [ "$SECONDS" -lt "$stop" ]; do
         IFS= read -r -t "$((stop - SECONDS))" -u "$fd" line || break
@@ -235,6 +249,18 @@ _odirect() {
     if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then return 2; fi
     printf '%-4095s\n' "$tok" | dd of="$f" bs=4096 count=1 iflag=fullblock oflag=direct,dsync,nofollow conv=notrunc status=none &&
         [ "$(dd if="$f" bs=4096 count=1 iflag=direct,nofollow status=none)" = "$(printf '%-4095s' "$tok")" ]
+}
+
+# every probe at once, each answering "<n> <exit>" on a line of its own: a datastore that
+# hangs costs the others nothing, and the gate decides within PROBE_WAIT however many
+# datastores there are (one after the other, 16 that hang took longer than the unit may run)
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_probes() {
+    local i
+    for i in "${!mps[@]}"; do
+        { r=0; _odirect "$ROOT${mps[$i]}/.pegaprox-probe-$NODE" || r=$?; printf '%s %s\n' "$i" "$r"; } &
+    done
+    wait
 }
 
 ha_state() {
@@ -314,10 +340,18 @@ aside=
 [ "${#held[@]}" -eq 0 ] || aside="; held offline on purpose and not counted: ${held[*]}"
 if [ "${#missing[@]}" -eq 0 ]; then
     bad=()
-    for mp in "${mps[@]}"; do
-        _bounded 20 _odirect "$ROOT$mp/.pegaprox-probe-$NODE"
-        [ "$RC" != 2 ] || log "$mp/.pegaprox-probe-$NODE is no regular file; the probe does not write through it"
-        [ "$RC" = 0 ] || bad+=("$mp")
+    declare -A prc=()
+    if [ "${#mps[@]}" -gt 0 ]; then
+        _bounded "$PROBE_WAIT" _probes
+        while read -r i r; do
+            if [[ $i =~ ^[0-9]{1,5}$ && $r =~ ^[0-9]{1,3}$ ]]; then prc[$i]=$r; fi
+        done <<< "$OUT"
+    fi
+    # a probe that has not answered in time hangs
+    for i in "${!mps[@]}"; do
+        r=${prc[$i]:-124}
+        [ "$r" != 2 ] || log "${mps[$i]}/.pegaprox-probe-$NODE is no regular file; the probe does not write through it"
+        [ "$r" = 0 ] || bad+=("${mps[$i]}")
     done
     if [ "${#bad[@]}" -gt 0 ]; then
         log "all datastores are mounted, but O_DIRECT IO fails or hangs on ${bad[*]}"
@@ -328,10 +362,18 @@ if [ "${#missing[@]}" -eq 0 ]; then
         log "all ${#mps[@]} datastores are mounted$aside"
         exit 0
     fi
-    _bounded 30 ha-manager crm-command node-maintenance disable "$NODE"
+    _bounded "$CMD_WAIT" ha-manager crm-command node-maintenance disable "$NODE"
     if [ "$RC" != 0 ]; then
         log "all datastores are mounted, but lifting the HA maintenance failed (exit $RC); the retry timer tries again"
         exit 1
+    fi
+    # NS Dec 2026 - the command only queues the request: the marker, the one way back to it,
+    # goes once a run finds the node out of maintenance, and each run until then asks again.
+    # Nothing waits for it here: the manager may act on it only once pve-ha-lrm runs on this
+    # node, which starts after the gate
+    if ha_state; then
+        log "all ${#mps[@]} datastores are mounted, lifting the HA maintenance of $NODE is requested$aside; the marker goes once the manager shows it lifted"
+        exit 0
     fi
     rm -f -- "$MARK"
     log "all ${#mps[@]} datastores are mounted, HA maintenance lifted$aside"
@@ -399,16 +441,26 @@ if ! marked; then
         exit 1
     fi
 fi
-_bounded 30 ha-manager crm-command node-maintenance enable "$NODE"
-if [ "$RC" != 0 ]; then
-    [ -z "$tmp" ] || rm -f -- "$tmp"
-    log "requesting HA maintenance for $NODE failed (exit $RC); the retry timer tries again"
-    exit 1
-fi
+_bounded "$CMD_WAIT" ha-manager crm-command node-maintenance enable "$NODE"
+# a request that got no answer in time may still have reached the manager: it counts as made,
+# and the marker goes in place so the maintenance it may bring is one the gate lifts
+answered=1
+case $RC in
+    0) ;;
+    124|137|143) answered= ;;
+    *)
+        [ -z "$tmp" ] || rm -f -- "$tmp"
+        log "requesting HA maintenance for $NODE failed (exit $RC); the retry timer tries again"
+        exit 1 ;;
+esac
 if [ -n "$tmp" ] && ! mv -f -T -- "$tmp" "$MARK"; then
     rm -f -- "$tmp"
-    _bounded 30 ha-manager crm-command node-maintenance disable "$NODE"
+    _bounded "$CMD_WAIT" ha-manager crm-command node-maintenance disable "$NODE"
     log "the marker ${MARK#"$ROOT"} could not be put in place; taking the request back ended with exit $RC"
+    exit 1
+fi
+if [ -z "$answered" ]; then
+    log "requesting HA maintenance for $NODE got no answer within ${CMD_WAIT}s; it may still reach the manager, so the marker stays and the retry timer looks again"
     exit 1
 fi
 # until the manager took it the LRM might still start a guest

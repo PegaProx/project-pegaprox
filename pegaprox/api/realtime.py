@@ -496,10 +496,17 @@ def validate_ws_token_api():
             allowed = get_user_clusters(user)
             access_ok = allowed is None or requested_cluster in allowed
             if not access_ok:
-                # VM-ACL fallback (mirrors api/helpers.py check_cluster_access)
+                # VM-ACL fallback (mirrors api/helpers.py check_cluster_access), the rows naming
+                # one of the account's directory groups included
+                from pegaprox.utils.rbac import acl_group_keys_for
                 cluster_acls = load_vm_acls().get(requested_cluster, {}) or {}
+                try:
+                    _gkeys = acl_group_keys_for(cluster_acls.values(), data['user'], user.get('groups', []))
+                except Exception as _ge:
+                    logging.error(f"[WS-TOKEN] directory groups of '{_sl(data['user'])}' unread: {_ge}")
+                    _gkeys = frozenset()
                 for _vmid, acl in cluster_acls.items():
-                    if acl_grants_user(acl, data['user']):
+                    if acl_grants_user(acl, data['user'], _gkeys):
                         access_ok = True
                         break
             if not access_ok:
@@ -1052,6 +1059,11 @@ def test_smtp():
         smtp_settings=smtp_settings
     )
 
+    # MK Dec 2026 - it sends mail with the stored login to an address of the caller's choice
+    from pegaprox.utils.audit import log_audit
+    log_audit(getattr(request, 'session', {}).get('user', 'system'), 'settings.smtp_test',
+              f"Test email to {test_email} via {smtp_host or 'the saved server'}: "
+              f"{'sent' if success else 'failed'}", ip_address=get_client_ip())
     if success:
         return jsonify({'success': True, 'message': f'Test email sent to {test_email}'})
     else:

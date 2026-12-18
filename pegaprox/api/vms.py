@@ -59,18 +59,25 @@ def _held_copy_refusal(cluster_id, vmid, what):
     return jsonify({'error': f"{what} refused. {refused[1]}", 'code': refused[0]}), 409
 
 
+def _config_key_list(value):
+    """The keys of a delete or revert list of a config change, split where Proxmox VE splits
+    it: on commas, semicolons and blanks alike."""
+    return [k for k in re.split(r'[,;\s]+', str(value or '')) if k]
+
+
 def _undoes_the_fence(cfg):
     """The keys of a config change that take the fence off a held copy: onboot on, a NIC
-    line without link_down, or a revert of either."""
+    line without link_down, or a revert of either. MK Dec 2026 - the revert list is split as
+    Proxmox VE splits it, and link_down=1 counts only as an option of its own."""
     bad = []
     for k, v in (cfg or {}).items():
         k = str(k)
         if k == 'onboot' and str(v).strip() not in ('0', '', 'False', 'false'):
             bad.append(k)
-        elif re.fullmatch(r'net[0-9]+', k) and 'link_down=1' not in str(v).replace(' ', ''):
+        elif re.fullmatch(r'net[0-9]+', k) and not any(p.strip() == 'link_down=1' for p in str(v).split(',')):
             bad.append(k)
-        elif k == 'revert' and any(p.strip() == 'onboot' or re.fullmatch(r'net[0-9]+', p.strip())
-                                   for p in str(v).split(',')):
+        elif k == 'revert' and any(p == 'onboot' or re.fullmatch(r'net[0-9]+', p)
+                                   for p in _config_key_list(v)):
             bad.append(k)
     return bad
 
@@ -5383,6 +5390,7 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
                 return _nopick
         _nerr = _authz_restore_node(cluster_id, data.get('target_node') or node, user)
         if _nerr:
+            _let_go_picks()
             return _nerr
 
     # MK Oct 2026 - a clone is a new guest the size of its source: the tenant quota counts it,
@@ -5392,6 +5400,7 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
                                       cluster=manager.config.name,
                                       hold={'cluster_id': cluster_id, 'vmid': newid})
     if _qerr:
+        _let_go_picks()
         return _qerr
 
     if not newid:
@@ -5416,6 +5425,7 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
                                     ci={k: data[k] for k in ocfs2_clone.CI_KEYS if data.get(k)},
                                     user=request.session.get('user', ''), ip=get_client_ip())
         except ocfs2_clone.CloneRefused as e:
+            _let_go_picks()
             return jsonify({'error': e.message, 'code': e.code}), e.status
         # vm.cloned is written by the job once the clone exists: a job that fails made none
         push_immediate_update(cluster_id, delay=0.5)
@@ -5488,6 +5498,7 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
             **({'cloudinit_warning': _ci_warn} if _ci_warn else {}),
         })
     else:
+        _let_go_picks()
         return _manager_failed(result)
 
 
@@ -5892,6 +5903,11 @@ def vnc_poll(cluster_id, node, vm_type, vmid):
       {action: 'send',  poll_id, data_b64}      -> {ok, sent}
       {action: 'recv',  poll_id, max_wait?}     -> {ok, chunks_b64, closed}
       {action: 'close', poll_id}                -> {ok}
+
+    An open counts on the console budgets of the console sockets: 429 (code
+    ACCOUNT_CONSOLES_FULL) when the account holds PEGAPROX_MAX_CONSOLES_PER_USER consoles,
+    503 (code CONSOLES_FULL) when the instance holds PEGAPROX_MAX_CONSOLES, each with the
+    reason and the close_code a console socket gets.
     """
     from pegaprox.utils import vnc_polling as _poll
     body = request.get_json(silent=True) or {}
@@ -5916,6 +5932,33 @@ def vnc_poll(cluster_id, node, vm_type, vmid):
 
     # ───── action: open ─────
     if action == 'open':
+        # MK Dec 2026 - on the budgets of the console sockets, before PVE is asked for anything:
+        # the open made a PVE console that no limit counted, so an account at its console limit
+        # opened as many more as it liked this way. Every way it ends lets go of its place
+        from flask import after_this_request
+        from pegaprox.utils.realtime import hold_console, release_websocket
+        from pegaprox.utils.auth import request_credential
+        poll_id = _poll.new_poll_id()
+        ended, opened = [], []
+
+        def _ended_from_outside():
+            # its session ended, or its next console needs the place
+            ended.append(True)
+            _poll.end_later(poll_id)
+        console_key, room = hold_console(user.get('username') or request.session.get('user', ''),
+                                         _ended_from_outside, sid=request_credential()[0])
+        if console_key is None:
+            reason, close_code = _console_full(room)
+            return jsonify({'error': reason, 'code': 'CONSOLES_FULL' if room is False else 'ACCOUNT_CONSOLES_FULL',
+                            'close_code': close_code}), 503 if room is False else 429
+
+        @after_this_request
+        def _let_go_unless_opened(response):
+            # a session that opened lets go when it ends (VncPollSession.stop)
+            if not opened:
+                release_websocket(console_key)
+            return response
+
         # acquire PVE auth + vncproxy ticket (mirrors the WS handler flow)
         import urllib.request, urllib.parse, json as _json, ssl as _ssl
         import websocket as ws_client
@@ -6034,7 +6077,7 @@ def vnc_poll(cluster_id, node, vm_type, vmid):
                 logging.warning(f"[VncPoll] crypto setup failed ({ce}) — plain mode")
 
         sess = _poll.VncPollSession(
-            poll_id=_poll.new_poll_id(),
+            poll_id=poll_id,
             pve_ws=pve_ws,
             tunnel_endpoint=tunnel_endpoint,
             crypto_session=crypto_session,
@@ -6043,7 +6086,14 @@ def vnc_poll(cluster_id, node, vm_type, vmid):
             vmid=vmid,
             host=host,
         )
+        sess.console_key = console_key
+        opened.append(sess)
         _poll.register(sess)
+        if ended:
+            # ended from outside while PVE was asked
+            _poll.drop(poll_id)
+            return jsonify({'error': 'The console was ended while it opened: its session ended, or a newer '
+                                     'console of it took its place'}), 409
         log_audit(request.session.get('user', 'unknown'), 'vm.console',
                   f'VNC poll session opened: {vm_type}/{vmid} on {node}', cluster=mgr.config.name)
         logging.info(f"[VncPoll] open id={sess.poll_id[:8]} {vm_type}/{vmid}@{node} crypto={'on' if crypto_session else 'off'} tunnel={'on' if tunnel_endpoint else 'off'}")
@@ -6141,7 +6191,7 @@ def _get_vm_config_response(cluster_id, node, vm_type, vmid):
             current = config.get('status')
             state = current.get('status') if isinstance(current, dict) else None
             guest_index.ingest(cluster_id, vm_type, vmid, config.get('raw'),
-                               state if isinstance(state, str) and state else None)
+                               state if isinstance(state, str) and state else None, node)
         if isinstance(config, dict) and not config.get('tags') and not config.get('tag'):
             raw = config.get('raw') if isinstance(config.get('raw'), dict) else {}
             general = config.get('general') if isinstance(config.get('general'), dict) else {}
@@ -7707,8 +7757,7 @@ def _root_only_config_key(manager, node, vmid, vm_type, updates):
     """The first key of a config change only root@pam may make on Proxmox, else None"""
     # PVE splits these lists on commas, semicolons and spaces alike; revert drops a pending
     # change the way delete drops a set one
-    deleted = [k for name in ('delete', 'revert')
-               for k in re.split(r'[,;\s]+', str(updates.get(name) or '')) if k]
+    deleted = [k for name in ('delete', 'revert') for k in _config_key_list(updates.get(name))]
     if vm_type == 'qemu':
         for key in list(updates) + deleted:
             if key in _QEMU_ROOT_KEYS or re.fullmatch(r'parallel[0-9]+', str(key)):
@@ -8330,6 +8379,8 @@ def get_storage_list_api(cluster_id, node):
     Each Proxmox VE storage carries 'formats' ({supported, default}). With ?content=images,
     rootdir, iso, vztmpl, backup, snippets or import only the storages a new volume of that
     content can go to are listed: enabled, active and holding it. Another content is a 400.
+    A list Proxmox VE did not give is a 502, never an empty list: the dialogs say no storage
+    takes the volume only when one was read and none does.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -8351,7 +8402,11 @@ def get_storage_list_api(cluster_id, node):
     if content and content not in STORAGE_CONTENT_TYPES:
         return jsonify({'error': f"content must be one of: {', '.join(STORAGE_CONTENT_TYPES)}"}), 400
     if getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
-        storage = manager.get_storage_list(node, content=content, formats=True)
+        # MK Dec 2026 - strict: an answer that is no list read as "no storage here", and the
+        # create wizard said so with no Retry
+        storage = manager.get_storage_list(node, content=content, formats=True, strict=True)
+        if storage is None:
+            return jsonify({'error': f'The storages of {node} could not be read from Proxmox VE'}), 502
     else:
         storage = manager.get_storage_list(node)
     return jsonify(storage)
@@ -8628,6 +8683,10 @@ def set_cdrom_api(cluster_id, node, vmid):
     result = manager.set_cdrom(node, vmid, iso_path, drive)
     
     if result['success']:
+        # MK Dec 2026 - a CD-ROM change is a config change, audited as its siblings are
+        log_audit(request.session.get('user', 'system'), 'vm.cdrom_changed',
+                  f"QEMU {vmid} - {drive}: " + (f"{iso_path} inserted" if iso_path else 'ejected'),
+                  cluster=getattr(getattr(manager, 'config', None), 'name', cluster_id))
         # NS: Broadcast VM config change via SSE for live UI updates
         try:
             updated_config = manager.get_vm_config(node, vmid, 'qemu')
@@ -8850,7 +8909,10 @@ def create_snapshot_api(cluster_id, node, vm_type, vmid):
         except Exception as e:
             logging.debug(f"snapshot warning of {vmid} skipped: {type(e).__name__}")
             warn = None
-        if warn:
+        # MK Dec 2026 - with its code and params, which the UI says in the language of the page
+        if isinstance(warn, dict):
+            body.update({k: warn[k] for k in ('warning', 'warning_code', 'warning_params') if k in warn})
+        elif warn:
             body['warning'] = warn
         return jsonify(body)
     else:
@@ -9888,11 +9950,7 @@ def _execute_local_replication(job):
 
         logging.info(f"[REPL] Job {job_id}: clone {clone_vmid} created")
         # the guest on the pinned ID is the job's own now, and the next run may replace it
-        if tgt_vmid:
-            try:
-                db.execute('UPDATE cross_cluster_replications SET replica_vmid = ? WHERE id = ?', (clone_vmid, job_id))
-            except Exception as _re:
-                logging.error(f"[REPL] Job {job_id}: could not note replica {clone_vmid}, the next run will refuse it: {_re}")
+        replica_noted = not tgt_vmid or _note_local_replica(db, job_id, clone_vmid)
 
         # 5. migrate clone to target node (if on different node)
         if source_node != target_node:
@@ -9967,6 +10025,15 @@ def _execute_local_replication(job):
 
         # 7. cleanup snapshot on source
         _cleanup_snapshot(mgr, source_node, vmid, vm_type, snap_name)
+        # MK Dec 2026 - a replica the job did not note as its own is no run that went through:
+        # the next run and a teardown refuse it, by the stored ID and nothing else. Asked once
+        # more, else the run says so and the replica stays for the operator to look at
+        if not replica_noted and not _note_local_replica(db, job_id, clone_vmid):
+            _update_repl_status(db, job_id, 'error',
+                                f'The replica VM {clone_vmid} was made, but PegaProx could not store it as '
+                                f'this job\'s: the next run will not replace it. Remove VM {clone_vmid} '
+                                f'on {target_node} once you have checked it, then run the job again')
+            return
         _update_repl_status(db, job_id, 'ok', '')
         logging.info(f"[REPL] Job {job_id}: replication complete")
 
@@ -10351,6 +10418,23 @@ def _xcincr_node_ip(mgr, node):
     return None
 
 
+def _close_each(*sessions):
+    """Close each of the SSH sessions a replication run streams over, the next one also when
+    one raised, then raise the first error. MK Dec 2026 - a failover cuts the transfer off
+    with this (abort_run): a source close that raised left the target session writing, and
+    the cut-off still said done."""
+    first = None
+    for s_ in sessions:
+        if not s_:
+            continue
+        try:
+            s_.close()
+        except Exception as e:
+            first = first or e
+    if first is not None:
+        raise first
+
+
 def _xcincr_ssh(mgr, node, job_id):
     """SSH to a node for the byte relay, or None.
 
@@ -10733,7 +10817,7 @@ def _execute_replication_incremental(job):
                 _update_repl_status(db, job_id, 'error', _step_why)
                 return True
             from pegaprox.background.cross_cluster_replication import on_abort
-            on_abort(job_id, lambda: [s_.close() for s_ in (src_ssh, tgt_ssh) if s_])
+            on_abort(job_id, lambda: _close_each(src_ssh, tgt_ssh))
 
             # 2. decide (re)build + remove a stale replica FIRST so its RBD images
             #    are freed and a seed can recreate them (a seed can't `rbd rm` an
@@ -10842,6 +10926,17 @@ def _execute_replication_incremental(job):
                 pass
 
 
+def _note_local_replica(db, job_id, vmid):
+    """Store vmid as the replica a pinned local job cloned (replica_vmid). False when the
+    database did not take it."""
+    try:
+        db.execute('UPDATE cross_cluster_replications SET replica_vmid = ? WHERE id = ?', (vmid, job_id))
+        return True
+    except Exception as e:
+        logging.error(f"[REPL] Job {job_id}: could not note replica {vmid}, the next run will refuse it: {e}")
+        return False
+
+
 def _next_clone_vmid(mgr, cluster_id):
     """The next free VMID of the cluster for a replication run's clone, None when PVE does
     not say. MK Dec 2026 (#806) - never one a Site Recovery failback under way frees there:
@@ -10849,22 +10944,36 @@ def _next_clone_vmid(mgr, cluster_id):
     and PVE's next free id is exactly that one in between. The clone took it and the guest
     could not come home."""
     url = f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/nextid"
-    resp = mgr._api_get(url)
-    if resp.status_code != 200:
+    # MK Dec 2026 - None, never a raise: the run has made its snapshot by now, and only a None
+    # takes the way that removes it again (a raise left clone_vmid unset, which the cleanup
+    # of the handlers goes by)
+    try:
+        resp = mgr._api_get(url)
+        if resp.status_code != 200:
+            return None
+        first = int(resp.json().get('data'))
+    except Exception as e:
+        logging.warning(f"[XCREPL] next VMID of {cluster_id} not read: {type(e).__name__}: {e}")
         return None
-    first = int(resp.json().get('data'))
     try:
         from pegaprox.background.sr_fence import being_freed
         freed = being_freed(cluster_id)
     except Exception as e:
-        logging.warning(f"[XCREPL] failbacks under way not read, taking PVE's next id: {e}")
-        freed = set()
+        # MK Dec 2026 - unread is not "none": PVE's next id may be the one a failback frees right
+        # now, so the run defers its clone, as for an id PVE did not say
+        logging.warning(f"[XCREPL] failbacks under way of {cluster_id} not read, the clone waits for the next "
+                        f"run: {e}")
+        return None
     cand = first
     for _ in range(64):
         if cand not in freed:
             if cand == first:
                 return cand
-            r = mgr._api_get(url, params={'vmid': cand})
+            try:
+                r = mgr._api_get(url, params={'vmid': cand})
+            except Exception as e:
+                logging.warning(f"[XCREPL] VMID {cand} of {cluster_id} not asked: {type(e).__name__}: {e}")
+                return None
             if r.status_code == 200:
                 return cand
         cand += 1
@@ -12325,9 +12434,17 @@ def _console_authz(user, cluster_id, vmid, vm_type=None, by_session=False):
     # cluster gate (mirrors helpers.check_cluster_access, but no request.session)
     allowed = get_user_clusters(user)
     if allowed is not None and cluster_id not in allowed:
+        # MK Dec 2026 - the one membership test (acl_grants_user), which knows the rows naming
+        # a directory group of the account as well; groups that cannot be read reach
+        # nothing through a group (#635)
+        from pegaprox.utils.rbac import acl_grants_user, acl_group_keys_for
         cluster_acls = load_vm_acls().get(cluster_id, {}) or {}
-        if not any(username in (a.get('users') or []) or '*' in (a.get('users') or [])
-                   for a in cluster_acls.values()):
+        try:
+            gkeys = acl_group_keys_for(cluster_acls.values(), username, user.get('groups', []))
+        except Exception as e:
+            logging.error(f"[CONSOLE] directory groups of '{username}' unread for {cluster_id}: {e}")
+            gkeys = frozenset()
+        if not any(acl_grants_user(a, username, gkeys) for a in cluster_acls.values()):
             return False, 'no cluster access'
     # per-VM gate
     try:
@@ -12437,16 +12554,31 @@ class _RecheckedConsole:
         return getattr(self._ws, name)
 
     def receive(self, timeout=None):
-        data = self._ws.receive(timeout=timeout)
-        if time.monotonic() >= self._due and not self._still_allowed():
-            self._refuse(self._ws)
-            raise ConnectionAbortedError('the account may no longer use this console')
-        return data
+        # MK Dec 2026 - a long wait (the SSH login dialog waits five minutes for its
+        # credentials) goes in reads up to the next check, so an account that lost the
+        # console is hung up on the usual cadence, not once something arrives
+        end = None if timeout is None else time.monotonic() + max(timeout, 0)
+        while True:
+            now = time.monotonic()
+            wait = max(self._due - now, 0.0)
+            if end is not None:
+                wait = min(wait, max(end - now, 0.0))
+            data = self._ws.receive(timeout=wait)
+            if time.monotonic() >= self._due and not self._still_allowed():
+                self._refuse(self._ws)
+                raise ConnectionAbortedError('the account may no longer use this console')
+            if data is not None or (end is not None and time.monotonic() >= end):
+                return data
 
     def _still_allowed(self):
         self._due = time.monotonic() + CONSOLE_REAUTHZ_INTERVAL
         username = (self._auth or {}).get('user')
         try:
+            # MK Dec 2026 - the socket is one request for as long as it is open: what its last
+            # check kept of the account's groups and pool grants is read again, or a member the
+            # directory dropped kept the console of its group's VM (#635)
+            from pegaprox.utils.rbac import forget_request_authz_memos
+            forget_request_authz_memos()
             user = resolve_authz_user(self._auth)
             ok, why = self._decide(user) if user else (None, 'account not readable')
         except Exception as e:
@@ -14575,6 +14707,12 @@ def remote_migrate_vm_api(cluster_id, node, vm_type, vmid):
         upid = result.get('task') or result.get('upid')
         if upid:
             register_task_user(upid, user, cluster_id)
+        # MK Dec 2026 - asked for, not done: the task says how it ends. The endpoint carries
+        # the token secret of the target, only its host goes into the entry
+        log_audit(user, 'vm.remote_migrate_requested',
+                  f"{vm_type.upper()} {vmid} remote migration to {_remote_target_said(data)} requested"
+                  + (', source kept' if not delete_source else '') + (f" (task {upid})" if upid else ''),
+                  cluster=getattr(getattr(manager, 'config', None), 'name', cluster_id))
         
         # NS: Push immediate update for live UI
         push_immediate_update(cluster_id, delay=0.5)
@@ -14738,6 +14876,19 @@ def cross_cluster_preflight_api():
     return jsonify(res)
 
 
+def _remote_target_said(data):
+    """Where a remote migration goes, for the audit: the target pool of an XCP-ng one, the
+    host= of a Proxmox VE endpoint (never the endpoint itself, which holds the token)."""
+    pool = data.get('target_cluster')
+    if isinstance(pool, str) and pool:
+        return f"pool {pool}"
+    for part in str(data.get('target_endpoint') or '').split(','):
+        key, _, value = part.partition('=')
+        if key.strip() == 'host' and value.strip():
+            return value.strip()[:253]
+    return 'another cluster'
+
+
 @bp.route('/api/cross-cluster-migrate', methods=['POST'])
 @require_auth(perms=['vm.migrate'])
 def cross_cluster_migrate_api():
@@ -14812,13 +14963,6 @@ def cross_cluster_migrate_api():
     if not ok:
         return err
 
-    # MK Dec 2026 (#806) - the copy a failed-over guest runs as moves only by its failback, and
-    # the one left at the source not at all
-    from pegaprox.background.sr_fence import move_refusal
-    _moved = move_refusal(source_cluster_id, vmid)
-    if _moved:
-        return jsonify({'error': _moved, 'code': 'SR_FAILED_OVER'}), 409
-
     # NS Aug 2026 (audit re-verify) — object-level authz on the SOURCE VM. Cross-cluster migrate
     # relocates and (delete_source defaults True) DELETES the source guest, yet only had the two
     # cluster gates. The per-node twin remote_migrate_vm_api gates via _require_vm_access; this
@@ -14826,6 +14970,14 @@ def cross_cluster_migrate_api():
     err = _require_vm_access(source_cluster_id, vmid, 'vm.migrate', vm_type)
     if err:
         return err
+
+    # MK Dec 2026 (#806) - the copy a failed-over guest runs as moves only by its failback, and
+    # the one left at the source not at all. After the check of the guest: the refusal names
+    # its plan, which is nothing for a caller who reaches the cluster through another guest
+    from pegaprox.background.sr_fence import move_refusal
+    _moved = move_refusal(source_cluster_id, vmid)
+    if _moved:
+        return jsonify({'error': _moved, 'code': 'SR_FAILED_OVER'}), 409
     # NS Oct 2026 - the target side runs on a token we mint for the target cluster's own
     # account, on any node, storage and bridge the body names. Reaching that cluster through
     # one guest or pool is no standing to place one there, the replication twin refuses it
@@ -15150,23 +15302,9 @@ def get_next_vmid_for_node_api(cluster_id, node):
 
 
 def _next_id_bounds(mgr):
-    """(lower, upper) of the IDs Proxmox VE gives a new guest where its datacenter option next-id
-    enforces a range (upper exclusive), else None; None as well where the options cannot be
-    read, and each candidate is asked as before"""
-    try:
-        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/options")
-        opts = (r.json().get('data') or {}) if r.status_code == 200 else None
-    except Exception:
-        return None
-    nid = opts.get('next-id') if isinstance(opts, dict) else None
-    if isinstance(nid, str):
-        nid = dict(p.strip().split('=', 1) for p in nid.split(',') if '=' in p)
-    if not isinstance(nid, dict) or str(nid.get('enforce', '')).strip().lower() not in ('1', 'true', 'yes', 'on'):
-        return None
-    try:
-        return int(nid.get('lower') or 100), int(nid.get('upper') or 1000000)
-    except (TypeError, ValueError):
-        return 100, 1000000
+    """(lower, upper) of Proxmox VE's enforced next-id range, see target_vmid.next_id_bounds"""
+    from pegaprox.core import target_vmid
+    return target_vmid.next_id_bounds(mgr)
 
 
 # a create or clone without a VM ID holds the one it picked this long: Proxmox VE writes the
@@ -15215,6 +15353,8 @@ def _free_vmid_in_range(manager, cluster_id, start, end, hold=False):
         # the guest list names candidates, Proxmox VE confirms them; without its answer the
         # candidate stands, the create asks again
         if state in ('free', 'unknown'):
+            if hold:
+                _note_pick(cluster_id, vmid, owner)
             return vmid, None
         if hold:
             target_vmid.let_go(cluster_id, vmid, owner)
@@ -15225,6 +15365,25 @@ def _free_vmid_in_range(manager, cluster_id, start, end, hold=False):
         return None, ({'error': f'Proxmox VE takes no VM ID of your range {start}-{end}: {refused}',
                        'range': rng}, 409)
     return None, ({'error': f'No free VM ID in your range {start}-{end}', 'range': rng}, 409)
+
+
+def _note_pick(cluster_id, vmid, owner):
+    """Keep a held pick with the request, for _let_go_picks"""
+    from flask import has_app_context
+    if has_app_context():
+        g.__dict__.setdefault('_vmid_picks', []).append((cluster_id, vmid, owner))
+
+
+def _let_go_picks():
+    """MK Dec 2026 - the VM IDs this request picked and holds (_free_vmid_in_range with hold)
+    are free again: the create or clone was refused before Proxmox VE got it. Kept on an
+    accepted one, whose task may still make the guest."""
+    from flask import has_app_context
+    from pegaprox.core import target_vmid
+    if not has_app_context():
+        return
+    for cid, vmid, owner in g.__dict__.pop('_vmid_picks', None) or ():
+        target_vmid.let_go(cid, vmid, owner)
 
 
 def _range_vmid_for(manager, cluster_id, tenant, field, hold=False):
@@ -15553,17 +15712,21 @@ def _create_call(flight, cluster_id, node, kind, dry_run=False):
 def _create_guest(cluster_id, node, kind):
     refused, flight = _create_preflight(cluster_id, node, kind)
     if refused:
+        _let_go_picks()
         return refused
     refused, held, _chk = _create_quota(flight, cluster_id, hold=True)
     if refused:
+        _let_go_picks()
         return refused
     from pegaprox.utils.rbac import quota_release, quota_hold_update
     refused, result, via_root = _create_call(flight, cluster_id, node, kind)
     if refused:
         quota_release(held)
+        _let_go_picks()
         return refused
     if not result.get('success'):
         quota_release(held)
+        _let_go_picks()
         return jsonify(result), _create_failed_status(result)
 
     config, manager = flight.config, flight.manager

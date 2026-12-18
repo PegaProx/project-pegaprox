@@ -12,7 +12,9 @@ is not paused: one GET of /nodes/<n>/disks/list?skipsmart=1 per online node (at 
 NODES_MAX nodes of a cluster), then one GET of /nodes/<n>/disks/smart per whole disk, in the
 order of the list. FANOUT nodes are read at once and one disk after the other on each. A
 node is read for at most DISK_MAX disks within NODE_BUDGET seconds, and the next pass of the
-node goes on where this one stopped, so a node with slow disks gets each of them in turn.
+node goes on where this one stopped, so a node with slow disks gets each of them in turn. One
+SMART read has REQUEST_MAX seconds; a disk whose answer takes longer is passed over, so it
+does not keep the disks behind it from their turn.
 So a pass costs one SMART request per disk: 200 nodes with 8 disks each are 1600 requests,
 at most 8 at a time. Without skipsmart the list itself would run smartctl on every disk of
 the node, one after the other, outside these bounds, and one disk whose smartctl hangs would
@@ -23,8 +25,8 @@ read can wake a disk from standby, which is why the collector is off
 What a cluster answers is data. An answer is read up to LIST_MAX bytes (the list) or
 SMART_MAX bytes (one disk) and is none past that; a number is looked at up to TEXT_MAX
 characters; the name of a disk is at most KEY_MAX characters and a device path PATH_MAX; a
-node read ends after LIST_WAIT + NODE_BUDGET + REQUEST_MAX seconds, however slowly the
-answer comes, where the loop runs on gevent's hub.
+node read ends after LIST_WAIT + NODE_BUDGET + REQUEST_MAX seconds and one SMART read after
+REQUEST_MAX, however slowly the answer comes, where the loop runs on gevent's hub.
 
 One request gives one sample (parse_smart): the health text, the percent of life left, the
 reallocated and the pending sectors, the media errors, the temperature and the hours run.
@@ -123,7 +125,9 @@ _INT64 = 2 ** 63
 _FIRST_NUMBER = re.compile(r'\d+')
 # 1234 printed as 1,234
 _THOUSANDS = re.compile(r'(?<=\d),(?=\d)')
-_NUMBER = re.compile(r'[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$')
+_INTEGER = re.compile(r'[+-]?\d+')
+# the digits before the point once only: '\d+\.?\d*' could split a run of them two ways
+_NUMBER = re.compile(r'[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$')
 # the labels of smartctl's text for an NVMe or a SAS disk; the first is the line Proxmox VE
 # reads the wear of an SSD from (PVE::Diskmanage::get_smart_data), ignoring the case: a SAS
 # SSD has 'Percentage used endurance indicator'
@@ -175,6 +179,11 @@ def _whole(value):
         if value is None:
             return None
         text = _THOUSANDS.sub('', value)
+        # MK Dec 2026 - whole text goes to int() itself: through float() 9007199254740993 came
+        # back as ...992, and a count near the top of 64 bits as None, where the same number
+        # as JSON is kept exact
+        if _INTEGER.fullmatch(text):
+            return _whole(int(text))
         if not _NUMBER.fullmatch(text):
             return None
         try:
@@ -521,9 +530,11 @@ def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
 
     The disks are taken from the list at `cursor`, round to the first again: a node with
     more disks than one pass reads gets each of them in turn. At most `limit` (DISK_MAX)
-    reads within NODE_BUDGET seconds after the list, and none after `going` says stop. A disk that
-    answers nothing gives no row, nor one whose answer says nothing, nor one of two disks
-    that would go by one name. Never raises."""
+    reads within NODE_BUDGET seconds after the list, each within REQUEST_MAX, and none after
+    `going` says stop. A disk that answers nothing gives no row, nor one whose answer says
+    nothing or does not end within REQUEST_MAX, nor one of two disks that would go by one
+    name. None where `going` says stop before the list is asked for: the node was not read,
+    like one the fan-out gave up before its turn. Never raises."""
     out = {'reads': 0, 'rows': [], 'next': cursor, 'cut': False, 'twin': 0, 'list': False}
     # MK Dec 2026 (#1132) - the whole node read ends after its time, also while an answer
     # still comes in byte by byte
@@ -533,6 +544,10 @@ def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
             timer.start()
         if not getattr(mgr, 'is_connected', False):
             return out
+        # MK Dec 2026 - a node that waited for its place in the fan-out asks first as well:
+        # switched off meanwhile, or its cluster removed, it sends no list either
+        if going and not going():
+            return None
         # MK Dec 2026 (#1132) - skipsmart: without it the list runs smartctl on every disk of
         # the node before it answers, and one that hangs costs the node all its samples
         listed = mgr.get_node_disks(node, max_bytes=LIST_MAX, quiet=True, skipsmart=True)
@@ -565,11 +580,26 @@ def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
                     out['twin'] += 1
                     out['next'] = (start + seen) % len(disks)
                     continue
-                answer = mgr.get_node_disk_smart(node, devpath, max_bytes=SMART_MAX, quiet=True)
+                # MK Dec 2026 - every read has REQUEST_MAX of its own. A disk whose answer
+                # trickles on past it is passed over and has its turn again when the order
+                # comes round: cut only by the node's deadline it would be the first of every
+                # next pass, and the disks behind it never read
+                own = _deadline(REQUEST_MAX)
+                try:
+                    if own is not None:
+                        own.start()
+                    answer = mgr.get_node_disk_smart(node, devpath, max_bytes=SMART_MAX, quiet=True)
+                except _CUT as cut:
+                    if cut is not own:
+                        raise
+                    answer = None
+                finally:
+                    if own is not None:
+                        own.close()
                 out['reads'] += 1
                 # MK Dec 2026 (#1132) - moved on only for a disk that was read to the end: one
                 # whose answer was still coming in when the time ran out is the first of the
-                # next pass
+                # next pass. A read its own REQUEST_MAX cut above counts as read to the end
                 out['next'] = (start + seen) % len(disks)
                 if not isinstance(answer, dict) or not answer:
                     continue

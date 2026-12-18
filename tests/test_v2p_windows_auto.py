@@ -103,10 +103,10 @@ class Win:
                 out = real_node(mgr, n, cmd, timeout, **kw)
                 self.scripts[out[1].strip()] = body
                 return out
-            if cmd.startswith('test -f ') and 'virtio-win.iso' in cmd and 'fedorapeople.org' not in cmd:
+            if cmd.startswith('test -f ') and 'virtio-win.iso' in cmd and pk.VIRTIO_ISO_URL not in cmd:
                 r.log.append(('node', n, cmd))
                 return (0 if self.iso == 'there' else 1), '', ''
-            if 'fedorapeople.org' in cmd:
+            if pk.VIRTIO_ISO_URL in cmd:
                 r.log.append(('node', n, cmd))
                 if self.iso == 'download':
                     self.iso = 'there'
@@ -165,7 +165,7 @@ def test_with_start_after_off_the_two_stage_boot_still_runs_and_the_vm_ends_stop
 def test_a_missing_iso_is_downloaded_first_and_its_sha256_logged(monkeypatch):
     w = Win(monkeypatch, iso='download').go()
     assert w.task.status == 'completed'
-    dl = [c for c in w.cmds() if 'fedorapeople.org' in c]
+    dl = [c for c in w.cmds() if pk.VIRTIO_ISO_URL in c]
     assert len(dl) == 1 and '--proto =https' in dl[0] and ' -k' not in dl[0] and '--insecure' not in dl[0]
     assert any('sha256 ' + 'ab' * 32 in line for line in w.task.log_lines)
     assert w.task._two_stage['state'] == 'switched'
@@ -185,7 +185,7 @@ def test_a_run_that_may_not_install_does_not_download(monkeypatch):
     w = Win(monkeypatch, iso='none', allow_package_install=False)
     monkeypatch.setattr(v2p, '_node_packages_refusal', lambda *a: None)
     w.go()
-    assert not [c for c in w.cmds() if 'fedorapeople.org' in c]
+    assert not [c for c in w.cmds() if pk.VIRTIO_ISO_URL in c]
     assert any('may not download it' in x for x in w.task.warnings)
 
 
@@ -333,7 +333,7 @@ def test_the_package_plan_of_a_windows_run_downloads_the_iso_but_never_needs_it(
     assert plan['virtio_iso'] is False and plan['virtio'] is True
     assert 'virtio_iso' not in dict(pk.package_plan('sshfs_boot', True, '', virtio_iso=True))
     assert 'virtio-win.iso' not in pk.apt_command(['virtio-win.iso', 'curl'])
-    assert 'fedorapeople.org' in pk.missing_message('pve1', [('virtio-win.iso', 'virtio_iso')])
+    assert pk.VIRTIO_ISO_URL in pk.missing_message('pve1', [('virtio-win.iso', 'virtio_iso')])
 
 
 @pytest.mark.parametrize('mode', ['vmkfstools_clone', 'auto'])

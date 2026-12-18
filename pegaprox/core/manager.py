@@ -541,6 +541,10 @@ class UpdateTask:
         self.back_online = False
         # MK Dec 2026 - why an OCFS2 domain held the reboot back (core/ocfs2_maint.py), None when it did not
         self.reboot_held = None
+        # MK Dec 2026 - why a reboot the node needed did not go out, and why the node stayed in
+        # maintenance after the update; None for neither
+        self.reboot_not_sent = None
+        self.maintenance_kept = None
 
     def add_output(self, line: str):
         self.output_lines.append({
@@ -563,8 +567,16 @@ class UpdateTask:
             'error': self.error,
             'packages_upgraded': self.packages_upgraded,
             'reboot_held': self.reboot_held,
+            'reboot_not_sent': self.reboot_not_sent,
+            'maintenance_kept': self.maintenance_kept,
             'duration_seconds': (datetime.now() - self.started_at).total_seconds()
         }
+
+
+class RebootNotSent(Exception):
+    """MK Dec 2026 - the node answered the reboot command with a no: the exec request was
+    refused on a login that stays up, or shutdown ended at once with an error. No reboot is
+    under way, unlike a login that dropped on the way."""
 
 
 # NS 2026-04-24 — When PegaProx SSH'es in as pegaprox@pam (NOPASSWD sudo), every
@@ -1440,6 +1452,49 @@ def guest_tags(value):
         if len(tags) > GUEST_TAGS_MAX:
             raise CreateRefused(f'A guest takes at most {GUEST_TAGS_MAX} tags', 'tags')
     return tags
+
+
+def _ct_volumes_onto(mgr, node, vmid, targetstorage, onto):
+    """The volume keys (rootfs, mpN) of a container that a migration with this target-storage
+    map copies onto one of `onto`: a volume on a storage that is not shared, which the map
+    sends there. None when the config cannot be read. MK Dec 2026"""
+    from pegaprox.background import ocfs2_aio, ocfs2_health
+    from pegaprox.core import ocfs2_fill
+    cfg = ocfs2_fill._config(mgr, node, vmid, 'lxc')
+    if cfg is None:
+        return None
+    listed = ocfs2_health.pve_list(mgr, '/storage', timeout=ocfs2_aio.API_TIMEOUT)
+    shared = {e.get('storage') for e in listed or ()
+              if str(e.get('shared', '0')).strip().lower() in ('1', 'true', 'yes', 'on')}
+    targets = set(onto or ())
+    return [key for key, store, _size in ocfs2_fill._volumes(cfg)
+            if re.fullmatch(r'rootfs|mp[0-9]{1,3}', key) and store not in shared
+            and ocfs2_aio.storage_route(targetstorage, store) in targets]
+
+
+def _said_off(value):
+    """A switch the request set, and set off (a switch left out is not off)"""
+    return value not in (None, '') and _switched_off(value)
+
+
+def _iothread_kept_off(cluster_id, cfg, data):
+    """MK Dec 2026 - iothread=0 on the SCSI disks of a create (vm_create_params' `data`) that
+    land on an OCFS2 datastore and whose request turned the iothread off. The builder leaves an
+    off option out, and ocfs2_aio.native_on_ocfs2 gives a SCSI disk there without one the
+    iothread a create with no word on it gets."""
+    from pegaprox.background import ocfs2_aio
+    disks = _guest_disks_list(cfg)
+    for key, prefix in list((getattr(data, 'fields', None) or {}).items()):
+        value = data.get(key)
+        if not key.startswith('scsi') or not isinstance(value, str) or 'iothread=' in value:
+            continue
+        if prefix == 'disk_':
+            said = cfg.get('disk_iothread')
+        else:
+            m = re.fullmatch(r'additional_disks\[(\d+)\]\.', str(prefix))
+            said = disks[int(m.group(1))].get('iothread', True) if m and int(m.group(1)) < len(disks) else None
+        if _said_off(said) and ocfs2_aio.on_ocfs2(cluster_id, ocfs2_aio.drive_storage(value)):
+            data[key] = value + ',iothread=0'
 
 
 def _guest_placement(cfg, data):
@@ -3294,6 +3349,10 @@ class PegaProxManager:
                 hosts_to_try = warm_hosts
 
             for host in hosts_to_try:
+                # MK Dec 2026 - a pause can land while the login before this one waits for its
+                # answer: no further host is asked after it
+                if self._paused_mid_login():
+                    return False
                 login_password = None
                 if not self._using_api_token:
                     login_password = self.api_password_for(host)
@@ -3327,6 +3386,9 @@ class PegaProxManager:
                         resp = session.get(test_url, headers=headers, timeout=10)
 
                         if resp.status_code == 200:
+                            # nor is an answer that came after it taken as a connection
+                            if self._paused_mid_login():
+                                return False
                             # resolve hostname → IP to avoid repeated DNS lookups (#279)
                             # but only when ssl_verify is off — with ssl on, cert CN needs the hostname
                             if not self._ssl_verify:
@@ -3417,6 +3479,8 @@ class PegaProxManager:
                                 self.is_connected = False
                                 self.connection_error = msg
                                 self.connection_error_code = 'NEEDS_2FA'   # #683 — frontend maps this to a localized message
+                                return False
+                            if self._paused_mid_login():
                                 return False
                             self._ticket = data['ticket']
                             self._csrf_token = data['CSRFPreventionToken']
@@ -3512,6 +3576,15 @@ class PegaProxManager:
             self.is_connected = False
             return False
     
+    def _paused_mid_login(self):
+        """True when the cluster was paused while connect_to_proxmox was on its way, which
+        then leaves it unconnected and drops what a login brought back so far."""
+        if getattr(getattr(self, 'config', None), 'paused', False) is not True:
+            return False
+        self._ticket = self._csrf_token = None
+        self.is_connected = False
+        return True
+
     def _auto_discover_fallback_hosts(self):
         # find other nodes in cluster
         try:
@@ -3558,10 +3631,15 @@ class PegaProxManager:
         except Exception as e:
             self.logger.debug(f"Could not read the cluster id ({type(e).__name__})")
             return
-        if not found or found == getattr(self.config, 'pve_cluster_id', ''):
+        if not found:
             return
-        self.config.pve_cluster_id = found
-        self.logger.info(f"PVE cluster id: {found}")
+        # MK Dec 2026 - what the row holds is told apart from what the config holds: an id
+        # whose write failed is written again at the next connect, not taken as stored
+        if found == getattr(self.config, 'pve_cluster_id', '') and self.__dict__.get('_pve_id_stored') == found:
+            return
+        if found != getattr(self.config, 'pve_cluster_id', ''):
+            self.config.pve_cluster_id = found
+            self.logger.info(f"PVE cluster id: {found}")
         if not ha.is_active():
             # the row is the active instance's, the sync brings its copy
             return
@@ -3569,6 +3647,8 @@ class PegaProxManager:
             get_db().update_cluster(self.id, {'pve_cluster_id': found})
         except Exception as e:
             self.logger.warning(f"Could not store the PVE cluster id: {e}")
+            return
+        self._pve_id_stored = found
 
     def _try_create_api_token(self, session, host, replaces=None, login=None):
         """Auto-create a PVE API token so REST auth survives 2FA being enabled later.
@@ -7633,7 +7713,11 @@ class PegaProxManager:
         except:
             return -1
 
-    def exit_maintenance_mode(self, node_name, who='system', ocfs2='async'):
+    def exit_maintenance_mode(self, node_name, who='system', ocfs2='async', task=None):
+        """MK Dec 2026 - `task`: the maintenance (its MaintenanceTask) this exit is for, the
+        one in place when it is called where not given. A maintenance another task started
+        while this exit waited (the OCFS2 gate, the HA retries) is left alone: no hold is
+        noted for it, its native HA maintenance stays on and its record stays."""
         # NS May 2026 — clear native HA flag *before* clearing the internal state.
         # Old order: del state -> ssh call. If ssh failed (e.g. node still booting
         # ha-services), PVE stayed in maintenance with no PegaProx-side trace.
@@ -7644,7 +7728,17 @@ class PegaProxManager:
                 if isinstance(getattr(self, '_maint_exit_held', None), dict):
                     self._maint_exit_held.pop(node_name, None)
                 return False
-            native = self.nodes_in_maintenance[node_name].native_ha
+            mine = self.nodes_in_maintenance[node_name]
+            if task is not None and mine is not task:
+                self.logger.warning(f"[MAINT] {node_name}: the exit is for a maintenance that ended, "
+                                    f"the one in place now stays")
+                return False
+            native = mine.native_ha
+
+        def _replaced():
+            # another maintenance of the node is in place of this one
+            now = self.nodes_in_maintenance.get(node_name)
+            return now is not None and now is not mine
 
         # MK Dec 2026 - a node of an OCFS2 domain mounts its datastores again before HA may send
         # guests back. 'sync' waits for that, 'async' starts the rejoin job that comes back here
@@ -7654,13 +7748,21 @@ class PegaProxManager:
             self._maint_exit_held = {}
         held = ocfs2_maint.exit_gate(self, node_name, who, ocfs2 if ocfs2 in ocfs2_maint.MODES else 'async')
         if held:
-            self._maint_exit_held[node_name] = held
+            with self.maintenance_lock:
+                if _replaced():
+                    return False
+                self._maint_exit_held[node_name] = held
             self.logger.warning(f"[MAINT] {node_name} stays in maintenance for now: {held}")
             return False
         with self.maintenance_lock:
             if node_name not in self.nodes_in_maintenance:
                 # the rejoin job an earlier exit started took the node out while this one waited
                 return True
+            if _replaced():
+                # another maintenance began while the gate waited: that one is not ours to end
+                self.logger.warning(f"[MAINT] {node_name} went into maintenance again while its exit "
+                                    f"waited; the new maintenance stays")
+                return False
 
         if native:
             ok = False
@@ -7670,6 +7772,8 @@ class PegaProxManager:
             for delay in (0, 10, 20):
                 if delay:
                     time.sleep(delay)
+                if _replaced():
+                    return False
                 try:
                     ok = self._try_disable_native_ha_maintenance(node_name)
                     if ok:
@@ -7693,6 +7797,8 @@ class PegaProxManager:
         # enter_maintenance_mode() persist (guarded by the same lock) cannot slip a stale row
         # in between the pop and the delete (review).
         with self.maintenance_lock:
+            if _replaced():
+                return False
             self.nodes_in_maintenance.pop(node_name, None)
             try:
                 get_db().remove_node_maintenance(self.id, node_name)   # #720 — drop persisted state
@@ -8204,7 +8310,9 @@ class PegaProxManager:
                 # status read does; a slow but live host only costs a switch.
                 self.logger.warning(f"[HA] {host} did not answer the node list "
                                     f"({type(e).__name__}), switching to another host")
-                self._mark_host_failure(host)
+                # the candidate the login went to, as the connect loop asks after it: by DNS
+                # name, host is the address it resolved to (MK Dec 2026)
+                self._mark_host_failure(getattr(self, '_original_host', None) or host)
                 self.session = None
                 self.is_connected = False
                 try:
@@ -9433,8 +9541,10 @@ class PegaProxManager:
             from pegaprox.background.sr_fence import start_refusals
             _sr = start_refusals(self.id, [vmid], confirmed=True).get(int(vmid))
         except Exception as e:
-            _sr = None
+            # MK Dec 2026 - not read is no answer: refused like the moved guests below, and
+            # asked again at the next pass while the node stays down
             self.logger.error(f"[HA] site recovery state of {vmid} not read: {e}")
+            _sr = ('SR_UNREADABLE', f'its site recovery state could not be read ({type(e).__name__})')
         if _sr:
             self._ha_refuse('ha.sr_not_authoritative', f"{vm_type}/{vmid} is not recovered: {_sr[1]}",
                             node=f'{original_node}/{vmid}')
@@ -16167,6 +16277,14 @@ echo "AGENT_INSTALLED_OK"
                     except (ha.GuardRefused, LeaseRefused):
                         # nothing was sent: no reboot to wait for (#625), and no reboot alert
                         raise
+                    except RebootNotSent as e:
+                        # MK Dec 2026 - the node said no: no reboot to wait for, and the update
+                        # says so instead of a reboot sent
+                        self.logger.warning(f"Reboot of {node_name} was not sent: {e}")
+                        task.add_output(f"[ERROR] Reboot not sent / Neustart nicht gesendet: {e}")
+                        task.reboot_issued = False
+                        task.reboot_not_sent = str(e)
+                        raise
                     except Exception as e:
                         self.logger.info(f"Reboot command sent (connection closed as expected): {e}")
                         task.add_output("Reboot command sent / Reboot-Befehl gesendet")
@@ -16227,22 +16345,26 @@ echo "AGENT_INSTALLED_OK"
                         task.completed_at = datetime.now()
                         return
 
-            # Done!
-            task.status = 'completed'
-            task.phase = 'reboot_held' if getattr(task, 'reboot_held', None) else 'done'
-            task.completed_at = datetime.now()
-            task.add_output(f"[OK] Update completed / abgeschlossen!")
-            
-            # Auto-exit maintenance mode after successful update; a reboot an OCFS2 domain held keeps it
+            # Auto-exit maintenance mode after successful update; a reboot an OCFS2 domain held keeps it.
+            # MK Dec 2026 - before the task says completed: a rolling update goes by that word and
+            # starts its own exit then, beside this one while its OCFS2 rejoin still waits
             if node_name in self.nodes_in_maintenance and (task.back_online or not task.reboot_issued) \
                     and not getattr(task, 'reboot_held', None):
+                task.phase = 'exit_maintenance'
                 task.add_output(f"Exiting maintenance mode / Beende Wartungsmodus...")
                 try:
                     if not self.exit_maintenance_mode(node_name, ocfs2='sync'):
                         raise RuntimeError(self._maint_exit_held.get(node_name) or 'the exit did not go through')
                     task.add_output(f"[OK] Maintenance mode exited / Wartungsmodus beendet")
                 except Exception as e:
+                    task.maintenance_kept = str(e) or type(e).__name__
                     task.add_output(f"[WARN] Could not exit maintenance mode / Konnte Wartungsmodus nicht beenden: {e}")
+
+            # Done!
+            task.status = 'completed'
+            task.phase = 'reboot_held' if getattr(task, 'reboot_held', None) else 'done'
+            task.completed_at = datetime.now()
+            task.add_output(f"[OK] Update completed / abgeschlossen!")
             
             self.logger.info(f"[OK] Node update completed for {node_name}")
             
@@ -16274,21 +16396,47 @@ echo "AGENT_INSTALLED_OK"
         # past exec_command, so asked here (#625)
         ha_transport.guard_ssh(node_ip, 'shutdown', cluster_id=getattr(self, 'id', None))
         channel = transport.open_session()
-        channel.get_pty()
-        channel.settimeout(10)
-        if went is not None:
-            went.append('exec')
-        channel.exec_command('shutdown -r now' if is_root else 'sudo shutdown -r now')
-        # Wait briefly for command to be sent
-        time.sleep(3)
-        output = ''
-        # Try to read any output (will fail when connection drops, that's ok)
         try:
-            output = channel.recv(1024).decode()
-        except Exception:
-            pass
-        channel.close()
-        return output.strip()
+            channel.get_pty()
+            channel.settimeout(10)
+            if went is not None:
+                went.append('exec')
+            try:
+                channel.exec_command('shutdown -r now' if is_root else 'sudo shutdown -r now')
+            except Exception as e:
+                # MK Dec 2026 - the server said no to the command while the login stays up:
+                # nothing went out. A login that dropped on the way is a reboot under way, as
+                # far as anyone can tell, and raises as before
+                if getattr(transport, 'is_active', lambda: False)():
+                    if went is not None:
+                        went.clear()
+                    raise RebootNotSent(f'the node refused the command ({type(e).__name__}: {e})') from e
+                raise
+            # Wait briefly for command to be sent
+            time.sleep(3)
+            output = ''
+            # Try to read any output (will fail when connection drops, that's ok)
+            try:
+                output = channel.recv(1024).decode()
+            except Exception:
+                pass
+            # a shutdown that ended at once with an error (sudo said no, no shutdown here) is no
+            # reboot; one that asked for the reboot ends with 0, or the login drops first
+            try:
+                code = channel.recv_exit_status() if channel.exit_status_ready() else None
+            except Exception:
+                code = None
+            if isinstance(code, int) and not isinstance(code, bool) and code not in (0, -1):
+                if went is not None:
+                    went.clear()
+                said = ' '.join(output.split())[:200]
+                raise RebootNotSent(f'shutdown -r now ended with exit status {code}' + (f': {said}' if said else ''))
+            return output.strip()
+        finally:
+            try:
+                channel.close()
+            except Exception:
+                pass
 
     def reboot_node_now(self, node_name):
         """MK Dec 2026 - one node rebooted the way a node update reboots it, for a caller that
@@ -16309,7 +16457,7 @@ echo "AGENT_INSTALLED_OK"
             went = []
             try:
                 self._send_reboot(ssh, node_ip, is_root, went=went)
-            except (ha.GuardRefused, LeaseRefused) as e:
+            except (ha.GuardRefused, LeaseRefused, RebootNotSent) as e:
                 return False, f'the reboot was not sent: {e}'
             except Exception as e:
                 if not went:
@@ -16426,26 +16574,29 @@ echo "AGENT_INSTALLED_OK"
             # based admins, or custom realms). Drop the param and retry once.
             # The non-skiplock force-stop still works for unlocked VMs which
             # is the overwhelming majority of "force stop" use cases.
-            if (resp.status_code != 200
-                    and force and action == 'stop'
-                    and isinstance(data, dict) and 'skiplock' in data
-                    and 'Only root may use this option' in (resp.text or '')):
-                self.logger.warning(
-                    f"[VM] PVE rejected skiplock for {self.config.user!r} "
-                    f"(likely API-token auth or role-restricted user) — retrying force "
-                    f"stop without skiplock. Locked VMs may still need manual unlock."
-                )
-                data.pop('skiplock', None)
-                resp = self._api_post(url, data=data if data else None)
-
-            # the guest list or the version read was older than the guest: PVE refuses the
-            # parameter for an HA resource and a node before 8.2 knows none, both with a 400
-            # that names it. The stop goes again as it went before
-            if (resp.status_code == 400 and 'overrule-shutdown' in data
-                    and 'overrule-shutdown' in (resp.text or '')):
-                self.logger.warning(f"[VM] PVE refused overrule-shutdown for {vm_type}/{vmid}@{node}, "
-                                    f"stopping without it")
-                data.pop('overrule-shutdown', None)
+            # the guest list or the version read was older than the guest: PVE refuses
+            # overrule-shutdown for an HA resource and a node before 8.2 knows none, both with a
+            # 400 that names it. The stop goes again as it went before.
+            # MK Dec 2026 - each of the two goes once PVE names it, in whichever order: it
+            # answers for the first one it refuses only, and a refused overrule-shutdown came
+            # back here with skiplock still in the retry
+            for _ in range(2):
+                if resp.status_code == 200 or not isinstance(data, dict):
+                    break
+                said = resp.text or ''
+                if force and action == 'stop' and 'skiplock' in data and 'Only root may use this option' in said:
+                    self.logger.warning(
+                        f"[VM] PVE rejected skiplock for {self.config.user!r} "
+                        f"(likely API-token auth or role-restricted user) - retrying force "
+                        f"stop without skiplock. Locked VMs may still need manual unlock."
+                    )
+                    data.pop('skiplock', None)
+                elif resp.status_code == 400 and 'overrule-shutdown' in data and 'overrule-shutdown' in said:
+                    self.logger.warning(f"[VM] PVE refused overrule-shutdown for {vm_type}/{vmid}@{node}, "
+                                        f"stopping without it")
+                    data.pop('overrule-shutdown', None)
+                else:
+                    break
                 resp = self._api_post(url, data=data if data else None)
 
             if resp.status_code == 200:
@@ -16689,9 +16840,21 @@ echo "AGENT_INSTALLED_OK"
             # targetstorage is one storage or src:dst pairs, each target counts
             from pegaprox.background import ocfs2_aio
             onto = [s for s in ocfs2_aio.storage_targets(options.get('targetstorage'))
-                    if ocfs2_aio.on_ocfs2(self.id, s)] if vm_type == 'qemu' else []
+                    if ocfs2_aio.on_ocfs2(self.id, s)]
             copied = None
-            if onto:
+            if onto and vm_type != 'qemu':
+                # MK Dec 2026 - the volumes of a container count against the fill limit as a
+                # VM's disks do; the live copy refusal and aio are the VM's alone
+                moved = _ct_volumes_onto(self, node, vmid, options.get('targetstorage'), onto)
+                if moved is None:
+                    return {'success': False, 'error': f'The config of CT {vmid} could not be read; PegaProx '
+                                                       f'migrates no volume of it onto OCFS2 blind'}
+                from pegaprox.core import ocfs2_fill
+                fill = ocfs2_fill.migrate_refusal(self, self.id, node, vmid, vm_type, options.get('targetstorage'),
+                                                  moved)
+                if fill:
+                    return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
+            elif onto:
                 if online:
                     for target in onto:
                         # only the disks the map sends onto this target
@@ -18065,7 +18228,8 @@ echo "AGENT_INSTALLED_OK"
             # with EIO once the qcow2 grows
             from pegaprox.background import ocfs2_aio
             # a VM whose SCSI disks land on an OCFS2 datastore gets VirtIO SCSI single with iothreads
-            # where the caller chose no controller
+            # where the caller chose no controller; one the request turned off stays off
+            _iothread_kept_off(self.id, vm_config, data)
             ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self, controller=not vm_config.get('scsihw'))
             # MK Dec 2026 - no new disk on an OCFS2 datastore at its fill limit, an imported one at
             # the size of its image
@@ -21291,6 +21455,10 @@ echo "AGENT_INSTALLED_OK"
 
                 data = {disk_id: disk_str}
                 from pegaprox.background import ocfs2_aio
+                # MK Dec 2026 - an iothread turned off stays off there: written as 0, not left out
+                if bus_type == 'scsi' and _said_off(disk_config.get('iothread')) \
+                        and ocfs2_aio.on_ocfs2(self.id, storage):
+                    data[disk_id] += ',iothread=0'
                 # on VirtIO SCSI single a SCSI disk on OCFS2 gets its iothread as a create gives it
                 ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self,
                                           scsihw=(current.json().get('data') or {}).get('scsihw'))
@@ -24367,7 +24535,17 @@ SSHEOF
       -e '/^Banner /d' -e '/^# CIS SSH Cryptographic Hardening/d' /etc/ssh/sshd_config
   } > "$NEW" && chown --reference=/etc/ssh/sshd_config -- "$NEW" && chmod --reference=/etc/ssh/sshd_config -- "$NEW" &&
     sshd -t -f "$NEW" 2>/dev/null && mv -f -- "$NEW" /etc/ssh/sshd_config; then
-  systemctl restart sshd
+  # MK Dec 2026 - an sshd that does not restart runs on the old config while the file says the
+  # new one, and the check reads the file: the old file goes back, and the apply fails
+  if ! { systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; }; then
+    cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config
+    if systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; then
+      echo "sshd did not restart with the hardened config: the previous config is back and sshd runs with it"
+    else
+      echo "sshd did not restart with the hardened config: the previous config is back, and sshd did not restart with it either"
+    fi
+    exit 1
+  fi
 else
   rm -f -- "$NEW"
 fi
@@ -24401,7 +24579,16 @@ LoginGraceTime 60
 PermitEmptyPasswords no
 SSHDHEOF
 if sshd -t 2>/dev/null; then
-  systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+  # MK Dec 2026 - as for ssh_crypto: a restart that fails puts the old file back and fails
+  if ! { systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; }; then
+    cp /etc/ssh/sshd_config.bak.cis-sshd /etc/ssh/sshd_config
+    if systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; then
+      echo "sshd did not restart with the hardened config: the previous config is back and sshd runs with it"
+    else
+      echo "sshd did not restart with the hardened config: the previous config is back, and sshd did not restart with it either"
+    fi
+    exit 1
+  fi
 else
   cp /etc/ssh/sshd_config.bak.cis-sshd /etc/ssh/sshd_config
   systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
@@ -25794,6 +25981,14 @@ echo DONE""",
             running = [r for r in resources if r.get('status') == 'running']
             if not running:
                 return
+            # MK Dec 2026 - the list comes by VMID: three guests at the front of a node that never
+            # answer left the same ones behind them out of every sweep. The guests left out last
+            # time go first, those that got no answer last
+            left_before = self.__dict__.get('_sweep_left_out') or set()
+            hung_before = self.__dict__.get('_sweep_hung') or set()
+            running.sort(key=lambda r: 0 if (r.get('node'), r.get('vmid')) in left_before
+                         else 2 if (r.get('node'), r.get('vmid')) in hung_before else 1)
+            left_out, hung = set(), set()
 
             unanswered = []     # one entry per guest call of this sweep that got no answer
             gave_up = set()
@@ -25805,6 +26000,7 @@ echo DONE""",
                     return None
                 # a guest left out keeps what the last sweep found
                 if node in gave_up or self._is_node_blocked(node)[0]:
+                    left_out.add((node, vmid))
                     return None
                 # this guest's own calls without an answer: the shared list grows meanwhile by
                 # the other guests' calls, which say nothing about this one
@@ -25818,6 +26014,7 @@ echo DONE""",
                     disk = self._fetch_qemu_disk_usage(node, vmid) if not mine else {}
                     result = (node, vmid, ips, disk, agent)
                 if mine:
+                    hung.add((node, vmid))
                     unanswered.extend(mine)
                     if unanswered.count(node) >= self.SWEEP_NODE_UNANSWERED and node not in gave_up:
                         gave_up.add(node)
@@ -25830,6 +26027,7 @@ echo DONE""",
             tasks = [lambda r=r: fetch_one(r) for r in running]
             # own pool — this is the one sweep whose size follows the estate, not the nodes
             results = run_concurrent(tasks, timeout=15.0, pool=IP_SWEEP_POOL)
+            self._sweep_left_out, self._sweep_hung = left_out, hung
 
             with self._ip_cache_lock:
                 for result in results:
@@ -25976,14 +26174,24 @@ echo DONE""",
         self.thread.start()
         self.running = True
         self.logger.info(f"Started PegaProx manager for {self.config.name}")
-        
-        # Start HA monitor if enabled
-        if self.config.ha_enabled:
-            self.start_ha_monitor()
 
-        # Start background IP refresh thread
-        self._ip_refresh_thread = threading.Thread(target=self._ip_refresh_loop, daemon=True)
-        self._ip_refresh_thread.start()
+        # MK Dec 2026 - the daemon runs from here on: a start that fails after it stops it
+        # again, or a caller that never got this manager published (a resume, a reconfigure)
+        # left it polling beside the one it retries with
+        try:
+            # Start HA monitor if enabled
+            if self.config.ha_enabled:
+                self.start_ha_monitor()
+
+            # Start background IP refresh thread
+            self._ip_refresh_thread = threading.Thread(target=self._ip_refresh_loop, daemon=True)
+            self._ip_refresh_thread.start()
+        except BaseException:
+            try:
+                self.stop()
+            except Exception:
+                self.logger.exception(f"[{self.config.name}] stopping a manager whose start failed")
+            raise
 
     def _stopping(self) -> bool:
         """stop() was called on this manager. MK Dec 2026 - the balancer asks before each move:
@@ -26032,8 +26240,11 @@ echo DONE""",
         self.ha_enabled = False
         self.running = False
         self.is_connected = False
-        # its pooled connections to the cluster are closed, not left for the collector
-        held, self.session = getattr(self, 'session', None), None
+        # its pooled connections to the cluster are closed, not left for the collector.
+        # MK Dec 2026 - self.session is only the connected flag; the pool is _session_cache
+        self.session = None
+        held = getattr(self, '_session_cache', None)
+        self._session_cache = self._session_auth_key = None
         if held is not None:
             try:
                 held.close()

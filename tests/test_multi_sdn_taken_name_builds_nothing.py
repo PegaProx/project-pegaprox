@@ -64,3 +64,20 @@ def test_a_free_name_is_built_and_recorded(api, seed, members):
     assert sorted(members) == ['cl_a', 'cl_b']
     row = seed.db.query_one('SELECT name FROM multi_cluster_vnets WHERE name = ?', ('evpnA',))
     assert row is not None
+
+
+def test_a_taken_name_of_another_tenants_span_is_refused_without_its_id(api, seed, members):
+    """MK Dec 2026 - the name is unique over every tenant, the record is not: a caller who
+    may not see every member of the span that holds the name gets the 409 without its id."""
+    _record(seed.db, 'evpnA')
+    for cid in ('cl_a', 'cl_x'):
+        api.set_manager(cid, api.make_fake_manager(cid))
+    seed.tenant('t1', ['cl_x'])
+    ops = api.as_user(seed.user('ops', role='user', tenant_id='t1',
+                                permissions=['sdn.manage', 'admin.settings']))
+
+    r = ops.post('/api/multi-sdn/vnets', json=dict(BODY, cluster_ids=['cl_x']))
+
+    assert r.status_code == 409, r.get_data(as_text=True)
+    assert 'existing_id' not in r.get_json() and 'v-held' not in r.get_data(as_text=True)
+    assert members == []

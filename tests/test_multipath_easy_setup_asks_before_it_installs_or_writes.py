@@ -244,7 +244,8 @@ def test_root_with_consent_on_an_unmanaged_node_runs_what_it_always_ran(api, adm
     assert [s.split('\n')[-1] if 'apt-get' in s else s for s in ran if 'mktemp' not in s] == [
         'apt-get update -qq && apt-get install -y multipath-tools 2>&1',
         'systemctl enable multipathd && systemctl restart multipathd && sleep 2 && systemctl is-active multipathd',
-        'multipathd reconfigure && sleep 1 && multipath -ll 2>/dev/null | head -20 || echo "No multipath devices found"',
+        'multipathd reconfigure || exit $?\nsleep 1\nout=$(multipath -ll 2>/dev/null) || exit $?\n'
+        '[ -n "$out" ] || out="No multipath devices found"\nprintf \'%s\\n\' "$out" | head -20',
     ]
     # the file that went down is the generated one, and only its digest is in the command
     conf = body['config_used']
@@ -253,6 +254,29 @@ def test_root_with_consent_on_an_unmanaged_node_runs_what_it_always_ran(api, adm
     write = node.sent('mktemp')[0]
     assert hashlib.sha256(conf.encode()).hexdigest() in write and 'defaults' not in write
     assert got['steps'][1]['backup'] == '/etc/multipath.conf.bak.20261128120000.Qx7KpA'
+
+
+def test_a_scan_that_failed_fails_the_node(api, admin):
+    """MK Dec 2026 - a multipathd reconfigure that failed read as a scan that found nothing,
+    and the scan did not count for the node at all: the answer said multipath was active."""
+    node = FakeNode(scan_rc=1)
+    cluster(api, {'pve1': node})
+    body = _setup(admin)
+    got = _one(body)
+    assert got['steps'][-1]['action'] == 'scan' and got['steps'][-1]['success'] is False
+    assert got['success'] is False and body['success'] is False
+    assert 'the multipath scan failed on pve1 (exit code 1)' in got['error']
+    assert 'now active' not in body['message']
+
+
+def test_a_scan_that_found_no_devices_is_a_scan_that_worked():
+    import subprocess
+    stub = ('multipathd() { return 0; }\nmultipath() { return 0; }\nsleep() { :; }\n')
+    r = subprocess.run(['bash', '-c', stub + dc._MP_SCAN], capture_output=True, text=True)
+    assert (r.returncode, r.stdout) == (0, 'No multipath devices found\n')
+    failed = stub.replace('multipathd() { return 0; }', 'multipathd() { return 1; }')
+    r = subprocess.run(['bash', '-c', failed + dc._MP_SCAN], capture_output=True, text=True)
+    assert r.returncode == 1 and 'No multipath devices found' not in r.stdout
 
 
 # the write script's own exits, all before its rename: 70 mktemp, 72 the file arrived
@@ -448,3 +472,14 @@ def test_a_setup_on_another_cluster_is_not_held_up(api, admin):
     other = dc.nodejobs.Job(dc._MP_SETUPS, 'setup', 'someone', None)
     dc._MP_SETUPS.register(other, [('cluster', 'cluster_2')], dc._mp_setup_busy)
     assert _setup(admin)['success'] is True
+
+
+@pytest.mark.parametrize('raw', ['{"nodes": ["pve1"', 'skipExistingConfig=true', '\x00'])
+def test_a_body_that_is_no_json_is_refused_and_nothing_runs(api, admin, raw):
+    """MK Dec 2026 - read as no body it chose every online node and wrote over existing
+    configs, skipExistingConfig and all; no body at all is still the setup with its defaults."""
+    node = FakeNode(conf=True)
+    m = cluster(api, {'pve1': node})
+    r = admin.post(URL, data=raw, headers={'Content-Type': 'application/json'})
+    assert r.status_code == 400, r.get_data(as_text=True)[:300]
+    assert not m._ssh_connect.called and node.cmds == []
