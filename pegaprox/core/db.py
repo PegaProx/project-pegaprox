@@ -3357,6 +3357,8 @@ class PegaProxDB:
                     subclusters INTEGER NOT NULL DEFAULT 0 CHECK (subclusters IN (0, 1)),
                     overcommit_warn INTEGER DEFAULT NULL CHECK (overcommit_warn IS NULL OR
                         (typeof(overcommit_warn) = 'integer' AND overcommit_warn BETWEEN 100 AND 1000)),
+                    write_barrier INTEGER NOT NULL DEFAULT 0 CHECK (write_barrier IN (0, 1)),
+                    barrier_ack INTEGER NOT NULL DEFAULT 0 CHECK (barrier_ack IN (0, 1)),
                     created_by TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -3368,7 +3370,10 @@ class PegaProxDB:
             # how new disks are allocated, whether guests may discard, the daily trim, the
             # superblock features as the last look read them ('' = not read yet), whether
             # PegaProx makes the new qcow2 disks there itself, with subclusters, and from which
-            # share of its size the virtual disks there make the status warn (NULL: never)
+            # share of its size the virtual disks there make the status warn (NULL: never). MK Dec
+            # 2026 - write_barrier: barrier=1 on its fstab line. A datastore from before has none
+            # on the nodes either (0), and no acknowledgement of that (barrier_ack 0) until an
+            # admin gives one
             have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_datastores)').fetchall()}
             for col, decl in (('preallocation', "TEXT NOT NULL DEFAULT 'off' CHECK (preallocation IN "
                                                 "('off', 'metadata', 'falloc', 'full'))"),
@@ -3380,7 +3385,9 @@ class PegaProxDB:
                               ('subclusters', "INTEGER NOT NULL DEFAULT 0 CHECK (subclusters IN (0, 1))"),
                               ('overcommit_warn', "INTEGER DEFAULT NULL CHECK (overcommit_warn IS NULL OR "
                                                   "(typeof(overcommit_warn) = 'integer' AND overcommit_warn "
-                                                  "BETWEEN 100 AND 1000))")):
+                                                  "BETWEEN 100 AND 1000))"),
+                              ('write_barrier', "INTEGER NOT NULL DEFAULT 0 CHECK (write_barrier IN (0, 1))"),
+                              ('barrier_ack', "INTEGER NOT NULL DEFAULT 0 CHECK (barrier_ack IN (0, 1))")):
                 if col not in have:
                     cursor.execute(f'ALTER TABLE ocfs2_datastores ADD COLUMN {col} {decl}')
             # Every LUN a domain owns, one row each: a datastore's (role datastore, the same

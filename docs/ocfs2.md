@@ -227,12 +227,14 @@ covered by tests with simulated nodes only.
 | Explain during the dead time after a crash, and a support bundle of three nodes (47 s, no password, key or token in it); a bundle 3 minutes after a node came back from a crash read its journal whole (10.8 s) | with PegaProx |
 | A lowered MTU towards the iSCSI portal on one node (`mtu_differs`) | with PegaProx, the route by hand |
 | Guest recovery through an API token: a guest paused on error with the paths of its datastore gone on its node, stopped there and running on another node 12 s after the job started, 92 s before the paths came back, with every acknowledged write | with PegaProx, the path loss by hand |
+| Write barriers: the write cache every map and path reports, one cache flush per `fdatasync` with `barrier=1` and none with `barrier=0`, what that costs, and a live remount switching them on and off on one node | by hand |
 | A config backup restored after the OCFS2 rows of the domain were lost, and the domain taken back from its nodes (Take the nodes' state) with the status as before | with PegaProx |
 | Remove everything: both datastores and the domain removed, every node back to the files, units and packages it had before the domain; the LUNs cleared with `blkdiscard` and a new domain made on them, its fourth region added online on a data LUN | with the node jobs |
 
 **Not run in the lab yet** with this version of PegaProx: removing a node that is up (at
 three nodes only its refusal ran), rolling updates with the package step and the canary,
-the kernel check and the kernel pin guard. The sections on them say so again. Covered by
+the kernel check and the kernel pin guard, and a write barrier remount while guests write.
+The sections on them say so again. Covered by
 tests only since their last change: the warning while the other nodes wait to evict a
 crashed node (the crash in the lab brought no `datastore_hanging`), the size a grow names
 from what every node measured, the stop of the SAN unit and the gate at a removal (a create
@@ -568,12 +570,19 @@ units carry the line `PegaProx OCFS2 node bundle 18`. A file that existed before
 The fstab line of a datastore, as PegaProx writes it:
 
 ```
-/dev/disk/by-id/dm-uuid-mpath-<wwid> /mnt/pve/<storeid> ocfs2 _netdev,noauto,noatime,nointr,errors=remount-ro,localalloc=<mb>,x-systemd.requires=o2cb.service,x-systemd.after=o2cb.service,x-systemd.before=pve-guests.service,x-systemd.before=pve-ha-lrm.service,X-fstrim.notrim 0 0
+/dev/disk/by-id/dm-uuid-mpath-<wwid> /mnt/pve/<storeid> ocfs2 _netdev,noauto,noatime,nointr,errors=remount-ro,localalloc=<mb>,barrier=1,x-systemd.requires=o2cb.service,x-systemd.after=o2cb.service,x-systemd.before=pve-guests.service,x-systemd.before=pve-ha-lrm.service,X-fstrim.notrim 0 0
 ```
 
 `noauto` leaves the mount to its unit, the `before=` options order it ahead of the guests
 at boot and behind them at shutdown, and `X-fstrim.notrim` keeps the node's own fstrim
 timer off the volume ([Discard and the daily trim](#discard-and-the-daily-trim)).
+`barrier=1` sends a cache flush to the LUN with each journal commit and each flush of a
+guest ([Write barriers](#write-barriers)). A datastore without write barriers, such as one
+an earlier version made, has the line without it:
+
+```
+/dev/disk/by-id/dm-uuid-mpath-<wwid> /mnt/pve/<storeid> ocfs2 _netdev,noauto,noatime,nointr,errors=remount-ro,localalloc=<mb>,x-systemd.requires=o2cb.service,x-systemd.after=o2cb.service,x-systemd.before=pve-guests.service,x-systemd.before=pve-ha-lrm.service,X-fstrim.notrim 0 0
+```
 
 On top of the files: `ocfs2.service` masked, `o2cb.service` enabled, ocfs2-tools held with
 apt, and the units enabled. PegaProx notes what was enabled and masked before the first
@@ -1658,7 +1667,8 @@ critical in the status (`preallocation_exposes_writes`), and its datastore row o
 `{"preallocation": "metadata"}`). A change of the preallocation is synchronous and runs no
 job: the route sets the storage in Proxmox VE first and the database second, and answers
 200 (`affects: new disks only`) once both are written; the audit log has it as
-`ocfs2.datastore.options`. Only a change of the daily trim runs a job.
+`ocfs2.datastore.options`. Only a change of the daily trim or of the write barriers
+([Write barriers](#write-barriers)) runs a job.
 
 **Images that still grow.** A new preallocation reaches new disks only. The status compares
 the length of every qcow2 and raw file on a datastore with the virtual size Proxmox VE gives
@@ -1771,6 +1781,84 @@ shrank a guest's qcow2 from 2.03 to 1.03 GiB with its files intact. Space trimme
 space again: a write there waits the dead time on the other nodes after a crash and falls
 under `dio_fill_crash_loss` ([Space allocation](#space-allocation)), which is why guest
 TRIM stays off by default.
+
+### Write barriers
+
+OCFS2 mounts with `barrier=0` unless it is told otherwise. Without barriers neither a journal
+commit nor an `fsync()` or `fdatasync()` sends a cache flush to the LUN, and neither does the
+flush of a guest with `cache=none`. On an array whose LUN reports a volatile write cache, a
+write the guest was told is stable, and the order of the journal, are then not safe from a
+power loss of the array: in the lab a write that `fdatasync` had returned for sat only in
+the RAM of the array for up to about 5 s. Each node tells what the block layer makes of the
+cache of a LUN in `/sys/block/<dev>/queue/write_cache`: `write back` passes the flushes on
+to the array, `write through` drops them, and then barriers cost nothing.
+
+A new datastore gets `barrier=1` on its fstab line: one PegaProx creates, the first one of a
+domain, and one it imports while no node has it mounted. Its plan says what that keeps and
+costs (`write_barrier_planned`). An import of a datastore in use changes no mount and takes
+the barriers over as its mounts run them: off where none of them has `barrier=1`
+(`write_barrier_kept_off`), else on, and a mount without them keeps running that way until
+a remount (`write_barrier_after_import`). A datastore made by an earlier version of PegaProx
+has none until you turn them on.
+
+**What they cost**, measured on the lab SAN on 18.12.2026 (ZFS volumes with `sync=standard`
+and no separate log device, every map and path reporting `write back`, one node writing, 60 s
+per run, twice each):
+
+| Workload | `barrier=0` | `barrier=1` |
+|---|---|---|
+| 4 KiB overwrite, `fdatasync` after each | about 3460 writes/s, p50 0.26 ms | about 1180 writes/s, p50 0.79 ms |
+| 4 KiB into new space, `fdatasync` after each | about 356 writes/s | about 107 writes/s (-70 %) |
+| 1 MiB sequential, `fdatasync` every 64 MiB | about 148 MB/s | about 48 MB/s |
+
+With `barrier=0` `fdatasync` returned after 0.0 ms and sent no flush; with `barrier=1` each
+one sent exactly one flush to the LUN, about 0.5 ms on that array. A writer that never
+flushes pays nothing. ext4 on the same LUN flushes the same by default: the cost is that of
+flushes the array honours, not one of OCFS2. The lab is nested, so take the ratios, not the
+figures; other arrays give other ones.
+
+**The status** names, per datastore, the nodes that have it mounted without `barrier=1`
+while their map of its LUN reports `write back` (`write_barrier_off`, a warning). That
+includes a node whose mount is older than a line with `barrier=1`. A map that reports
+`write through` is no risk and nothing is said; a node whose write cache cannot be read is
+unknown for it. A datastore you keep without barriers gets a note instead
+(`write_barrier_off_acknowledged`). The panel shows the state in the datastore's options
+(**Write barriers**: yes, no, or off and acknowledged).
+
+**Turn them on** with **Write barriers on** in the row's menu or in the datastore options
+(`PUT .../datastores/<storeid>/options` with `{"write_barrier": true}`, `cluster.admin` and
+`storage.config`, with the switch on). It is a job under the claim of the domain (202):
+
+1. the fstab line with `barrier=1` on every node of the domain, on all of them or on none: a
+   node that does not take it fails the job, and the line goes back on the others;
+2. the database row;
+3. a remount of each node that has the datastore mounted, one after the other:
+   `mount -o remount,barrier=1 /mnt/pve/<storeid>`, then the options the kernel runs are read
+   back. Nothing is unmounted and the guests keep running. A node where it is not mounted
+   takes the line at its next mount.
+
+A node whose remount fails is named in the job, which ends `partial`; the fstab line and the
+database keep the new value, that node runs as it was, and the status names it until
+**Write barriers on** once more remounts it (the action is offered while the last look saw a
+node without them). The remount is refused while the last look shows the datastore hanging
+or read-only on a node (`datastore_hanging`, `datastore_read_only`), while it is held
+offline or under fsck, and while another job works on the domain. In the lab a remount
+switched a live mount on and off (exit 0, the same mount, no kernel line); the first one on
+a node took 4 s while it wrote out what the node held, later ones 0.2 to 0.5 s. The job ran
+in the lab through this route on 18.12.2026: on took 2.1 s for three nodes, off 1.6 s, the
+fstab lines and mounts were byte for byte as before after the way back, no kernel line, and a
+guest on the datastore kept running; it did not write while the job ran, so a remount while
+guests write on that node is still untested.
+
+The 202 answer carries the datastore as the job found it and, apart, `pending`: what the job
+sets (`write_barrier`, `barrier_ack`, `space_reclaim`) once it gets that far.
+
+**Keep them off** only with your word: `{"write_barrier": false, "barrier_ack": true}` (the
+box under the choice in the panel). Without `barrier_ack` the route refuses
+(`write_barrier_off_needs_ack`). On a datastore that has barriers that is the same job the
+other way, with `barrier=0`; on one without them it keeps your acknowledgement in the
+database, changes nothing on the nodes, and turns the warning into the note. The audit log
+has both as `ocfs2.datastore.options`.
 
 ### Fast clone
 
@@ -2049,7 +2137,7 @@ reason (its `plan` step) and nothing of it runs.
 | `GET /api/ocfs2/kernels` | Admin role | no | No tenant and no cluster limit |
 | `POST /api/ocfs2/kernels` | Admin role | yes | No tenant and no cluster limit |
 | `DELETE /api/ocfs2/kernels/{kernel}` | Admin role | yes | No tenant and no cluster limit; `?cluster=` removes the check entry of that cluster |
-| `PUT /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/options` | cluster.admin, storage.config | no | Switch, except for `fill_limit` and `overcommit_warn` alone |
+| `PUT /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/options` | cluster.admin, storage.config | no | Switch, except for `fill_limit` and `overcommit_warn` alone; `write_barrier` false needs `barrier_ack` |
 | `POST /api/clusters/{cluster_id}/ocfs2/drive-fix` | cluster.admin | no | Switch |
 | `POST /api/clusters/{cluster_id}/ocfs2/guests-recover` | cluster.admin, vm.migrate | yes | Switch; `vm.migrate`, `vm.stop` and `vm.start` on every guest |
 | `POST /api/clusters/{cluster_id}/ocfs2/vm-guard` | cluster.admin | yes | Switch; `vm.config` on every VM it gives the hookscript |
@@ -2292,6 +2380,8 @@ critical links to its runbook.
 | `vm_start_unguarded` | warning | VMs with disks on the datastores run without the hookscript of the VM start guard, so a start on another node is not refused. The text says for each whether the holder of its node holds its disks, or its node runs node scripts older than node bundle 16 (or ones the last look could not read), where nothing holds them. | **Update node scripts** where they are older, then **Guard VM starts** ([The VM start guard](#the-vm-start-guard)). |
 | `volume_chain_needs_pve9` | warning | A storage with volume chains is offered on a node below Proxmox VE 9. | Update that node, or limit the storage. |
 | `volumes_without_guest` | info | Volumes on the datastores belong to no guest. | Delete them if nobody needs them. |
+| `write_barrier_off` | warning | A datastore is mounted without write barriers on the nodes named, and their map of its LUN reports a volatile write cache (`write back`): a write the guests flushed, and the order of the journal, can be lost with a power loss of the array. Also a node whose mount is older than a line with `barrier=1`. | **Write barriers on** in the datastore options remounts it with `barrier=1`, live; to keep it as it is, acknowledge it there ([Write barriers](#write-barriers)). |
+| `write_barrier_off_acknowledged` | info | The same, for a datastore an admin chose to keep without write barriers. | Nothing, or **Write barriers on** ([Write barriers](#write-barriers)). |
 <!-- /status-codes -->
 
 ## Why a LUN is refused

@@ -124,6 +124,9 @@ TYPED_WRONG = 'typed: what the plan asks you to type, in its order'
 DEFAULT_PREALLOCATION = ocfs2_state.PREALLOC_DEFAULT
 DEFAULT_SNAPSHOT_MODE = 'internal'
 DEFAULT_RECLAIM = 'daily'
+# MK Dec 2026 - a datastore PegaProx makes or takes over gets barrier=1 on its fstab line: a
+# flush of a guest and the order of the journal then outlast a power loss of the array
+DEFAULT_WRITE_BARRIER = True
 # the Proxmox VE every domain node needs before volume chains may become the default of a new
 # datastore; unused while internal snapshots are the default
 CHAIN_DEFAULT_MIN_PVE = (9, 3, 0)
@@ -150,6 +153,23 @@ PREALLOC_TEXT = {
             'recovery pause after a node crash. Making a disk takes about 1.4 s per GiB on the test SAN, and the '
             'array allocates the whole size unless it detects zeros.',
 }
+# what write barriers keep and what they cost, as the lab measured it on 18.12.2026 (ZFS
+# volumes with sync=standard and no separate log device, every map and path "write back").
+# The plans of a new datastore and the datastore options say it; ratios, not promises
+BARRIER_TEXT = (
+    'Write barriers on (barrier=1 on the fstab line): every flush a guest sends and every journal commit '
+    'reach the array as a cache flush, so writes the guests flushed and the order of the journal outlast a '
+    'power loss of the array. That costs what a cache flush costs the array. Measured on the lab SAN on '
+    '18.12.2026, an array with a volatile write cache: a 4 KiB write with a flush after each took three times as '
+    'long (about 3460 against 1180 a second), writes into new space came about 70 % fewer, and a sequential '
+    'writer that flushes every 64 MiB got a third of its speed (148 against 48 MB/s). A writer that never '
+    'flushes pays nothing, ext4 on the same LUN flushes the same by default, and on an array that reports write '
+    'through barriers cost nothing. Other arrays give other figures.')
+# what running without them risks where the array caches: the status, the refusal and the panel say it
+BARRIER_RISK = (
+    'Without write barriers (barrier=0, what OCFS2 mounts with by default) neither the flush of a guest nor a '
+    'journal commit reaches the array as a cache flush: on an array with a volatile write cache a write the '
+    'guest was told is stable, and the order of the journal, can be lost with a power loss of the array.')
 # what a thin disk risks on the kernels the lab ran: the plan says it, and sets thin only on the
 # admin's word (thin_ack)
 THIN_RISK = ('Thin disks grow at their end as their guests write. On the current kernels a growing image with '
@@ -818,8 +838,8 @@ def _plan_domain_create(p, reaches):
                   'stopped): log in the iSCSI targets, find every region LUN')
     p.step('o2cb', 'Write /etc/default/o2cb and domain.conf, systemctl enable --now o2cb on every node')
     p.step('verify', 'Check both file hashes and configfs on every node and every node heartbeating on every region')
-    p.step('datastore', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry, mount {sid} on every node '
-                        f'and probe it with O_DIRECT and io_uring')
+    p.step('datastore', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry (with barrier=1), mount '
+                        f'{sid} on every node and probe it with O_DIRECT and io_uring')
     _reclaim_plan(p, None, sid, reclaim)
     p.step('storage', f'Create the Proxmox VE directory storage {sid} ({mode} snapshots, preallocation {pre_mode})')
     p.step('retry', 'Enable the retry and trim timers, start the heartbeat watch')
@@ -1020,8 +1040,8 @@ def _plan_datastore_create(p, reaches):
     p.step('recheck', f'Check {wwid} again on every node of the domain, right before formatting')
     p.step('mkfs', f'Format {wwid} as {sid}: -b 4K -C 1M -T vmstore -J block64 -N {slots} for the domain {d["name"]}')
     p.step('superblock', 'Read the new filesystem back on every node')
-    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node '
-                    f'(the first PegaProx entry keeps /etc/fstab as {ocfs2_files.FSTAB_ORIG})')
+    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry (with barrier=1) on every '
+                    f'node (the first PegaProx entry keeps /etc/fstab as {ocfs2_files.FSTAB_ORIG})')
     p.step('mount', f'Enable and start pegaprox-ocfs2@{sid} on every node')
     p.step('probe', 'O_DIRECT and io_uring probe on every node')
     _reclaim_plan(p, d, sid, reclaim)
@@ -1063,6 +1083,7 @@ def _plan_datastore_import(p, reaches):
     sbs = _superblocks(p.ctx['mgr'], [n for n in nodes if online.get(n)], wwid)
     sb = _import_items(p, d, nodes, sbs, evidence[wwid]['size_bytes'], kept=kept)
     live = _import_where(p, nodes, probes, wwid, sid, (sb or {}).get('uuid'))
+    barrier = _import_barrier(p, probes, live, sid)
     _mountpoint_free(p, nodes, probes, sid, wwid)
     size = (sb or {}).get('fs_size_bytes')
     slots = (sb or {}).get('slots')
@@ -1079,7 +1100,7 @@ def _plan_datastore_import(p, reaches):
     # an adopted storage keeps its mode unless the plan names another; PVE's own default for
     # qcow2 on a directory is metadata
     had = (str((adopted or {}).get('preallocation') or '').strip() or 'metadata') if adopted is not None else None
-    pre, trim, reclaim = _store_options(p, mode, feats, default=had)
+    pre, trim, reclaim = _store_options(p, mode, feats, default=had, barrier=barrier)
     p.ctx.update(probes=probes, evidence=evidence, storages=storages, nodes=nodes, sb=sb, adopted=adopted, live=live,
                  features=feats, adopted_preallocation=had,
                  adopted_preallocation_set=bool(str((adopted or {}).get('preallocation') or '').strip()))
@@ -1091,8 +1112,9 @@ def _plan_datastore_import(p, reaches):
     p.basis.update(evidence={wwid: evidence[wwid]['fingerprint']},
                    superblocks={n: _sb_print(r) for n, r in sorted(sbs.items())}, live=live)
     p.step('superblock', f'Read the OCFS2 on {wwid} again on every node')
-    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node '
-                    f'(the first PegaProx entry keeps /etc/fstab as {ocfs2_files.FSTAB_ORIG})')
+    p.step('files', f"Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry "
+                    f"({'with' if barrier else 'without'} barrier=1) on every node (the first PegaProx entry keeps "
+                    f"/etc/fstab as {ocfs2_files.FSTAB_ORIG})")
     p.step('mount', f'Enable and start pegaprox-ocfs2@{sid} on every node (a mounted node stays mounted)')
     p.step('probe', 'O_DIRECT probe on every node')
     _reclaim_plan(p, d, sid, reclaim)
@@ -1117,10 +1139,11 @@ def _features_of(sbs, nodes):
     return None
 
 
-def _store_options(p, snapshot_mode, features, default=None):
+def _store_options(p, snapshot_mode, features, default=None, barrier=DEFAULT_WRITE_BARRIER):
     """(preallocation, guest_trim, space_reclaim) of a datastore plan, its refusals and the
     trade-off of the mode chosen. default: the mode when the plan names none (an adopted
-    storage keeps its own)."""
+    storage keeps its own). barrier: its write barriers, what an import finds where it is
+    mounted (_import_barrier), else on."""
     pre = p.params.get('preallocation') or default or DEFAULT_PREALLOCATION
     trim = p.params.get('guest_trim')
     trim = ocfs2_eval.GUEST_TRIM_DEFAULT if trim is None else trim
@@ -1143,7 +1166,42 @@ def _store_options(p, snapshot_mode, features, default=None):
     if reclaim == 'off':
         p.add(_item('space_reclaim_off', 'info', 'No daily trim: what the guests free stays allocated on the array '
                                                  'until the trim is switched on again.'))
+    # a new datastore gets them; the datastore options turn them off, with the admin's word
+    p.facts['write_barrier'] = barrier
+    if barrier:
+        p.add(_item('write_barrier_planned', 'info', BARRIER_TEXT))
     return pre, trim, reclaim
+
+
+def _import_barrier(p, probes, live, sid):
+    """The write barriers an import gives the datastore: on, as every new one, unless it is in
+    use. Then it takes them over as its mounts run them, as it takes over a storage's
+    preallocation: an import changes no mount, and a failed one leaves the fstab line of a
+    datastore in use as it was. With barrier=1 on one of the mounts they are on, and the
+    mounts without keep running that way until a remount; the plan says either."""
+    if not live:
+        return DEFAULT_WRITE_BARRIER
+    mp = ocfs2_files.mountpoint(sid)
+    runs = {}
+    for n in live:
+        mt = (probes.get(n) or {}).get('mounts') or {}
+        m = next((x for x in mt.get('mounts') or () if x.get('target') == mp), None)
+        runs[n] = bool(m and (m.get('options') or {}).get('barrier'))
+    without = [n for n in live if not runs[n]]
+    if not any(runs.values()):
+        p.add(_item('write_barrier_kept_off', 'info',
+                    f"Mounted on {', '.join(live)} without write barriers: the import takes it over as it runs, "
+                    f"with an fstab line without barrier=1, and changes no mount. The status warns where the array "
+                    f"caches writes; Write barriers on in the datastore options then remounts it with barrier=1 "
+                    f"and leaves it mounted."))
+        return False
+    if without:
+        p.add(_item('write_barrier_after_import', 'info',
+                    f"Mounted on {', '.join(without)} without write barriers, which keep that mount: the fstab line "
+                    f"with barrier=1 takes effect there at the next mount, or at once with Write barriers on in the "
+                    f"datastore options, a remount that leaves it mounted. The status names a node that runs it "
+                    f"without them."))
+    return True
 
 
 def _reclaim_plan(p, d, sid, reclaim):
@@ -2455,7 +2513,8 @@ def run_domain_create(run, plan):
 
         # the first datastore: its files and mount after o2cb, its storage last
         row = {'storeid': sid, 'wwid': data, 'fs_uuid': uuids[data], 'size_bytes': fs_size,
-               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM)}
+               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM),
+               'write_barrier': f.get('write_barrier', DEFAULT_WRITE_BARRIER)}
         step = 'datastore'
         run.check(step)
         _mount_all(run, trail, shells, nodes, sid, row, name)
@@ -2481,7 +2540,7 @@ def run_domain_create(run, plan):
                  'cluster_size': DATA_CLUSTER, 'size_bytes': fs_size, 'localalloc_mb': f['localalloc_mb'],
                  'snapshot_mode': f['snapshot_mode'], 'preallocation': pre,
                  'guest_trim': bool(f.get('guest_trim', ocfs2_eval.GUEST_TRIM_DEFAULT)),
-                 'space_reclaim': row['space_reclaim'], 'fs_features': feats}
+                 'space_reclaim': row['space_reclaim'], 'fs_features': feats, 'write_barrier': row['write_barrier']}
         a = plan.ctx['region_arrays'].get(data) or {}
         if a.get('key'):
             store.update(array_key=a['key'], array_source='admin' if p.get('array') else 'probe')
@@ -3036,7 +3095,8 @@ def run_datastore_create(run, plan):
         run.log(step, 'ok', f'Every node reads {uuid} of {d["name"]} ({_gib(fs_size)})')
 
         row = {'storeid': sid, 'wwid': wwid, 'fs_uuid': uuid, 'size_bytes': fs_size,
-               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM)}
+               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM),
+               'write_barrier': f.get('write_barrier', DEFAULT_WRITE_BARRIER)}
         step = 'files'
         run.check(step)
         _mount_all(run, trail, shells, nodes, sid, row, d['name'])
@@ -3057,7 +3117,8 @@ def run_datastore_create(run, plan):
                                      cluster_size=DATA_CLUSTER, size_bytes=fs_size, localalloc_mb=f['localalloc_mb'],
                                      snapshot_mode=mode, preallocation=pre,
                                      guest_trim=bool(f.get('guest_trim', ocfs2_eval.GUEST_TRIM_DEFAULT)),
-                                     space_reclaim=row['space_reclaim'], fs_features=feats, created_by=run.user,
+                                     space_reclaim=row['space_reclaim'], fs_features=feats,
+                                     write_barrier=row['write_barrier'], created_by=run.user,
                                      targets=_new_targets(plan, d))
         run.log(step, 'ok', f'Datastore {sid} kept')
         # MK Dec 2026 - from here the datastore is complete and in the database: nothing of it is
@@ -3105,7 +3166,8 @@ def run_datastore_import(run, plan):
 
         pre = f.get('preallocation') or DEFAULT_PREALLOCATION
         row = {'storeid': sid, 'wwid': wwid, 'fs_uuid': sb['uuid'], 'size_bytes': sb['fs_size_bytes'],
-               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM)}
+               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM),
+               'write_barrier': f.get('write_barrier', DEFAULT_WRITE_BARRIER)}
         # where it is in use, a failure later leaves the datastore as it found it
         live = set(plan.ctx['live']) | {m for x in sbs.values() for m in x.get('mounted_on') or ()}
         step = 'files'
@@ -3143,7 +3205,8 @@ def run_datastore_import(run, plan):
                                      localalloc_mb=f['localalloc_mb'], snapshot_mode=mode, preallocation=pre,
                                      guest_trim=bool(f.get('guest_trim', ocfs2_eval.GUEST_TRIM_DEFAULT)),
                                      space_reclaim=row['space_reclaim'], fs_features=plan.ctx.get('features') or '',
-                                     created_by=run.user, targets=_new_targets(plan, d),
+                                     write_barrier=row['write_barrier'], created_by=run.user,
+                                     targets=_new_targets(plan, d),
                                      adopt=bool(plan.ctx.get('adopt_region')))
         run.log(step, 'ok', f'Datastore {sid} kept')
         _kept(trail, sid)

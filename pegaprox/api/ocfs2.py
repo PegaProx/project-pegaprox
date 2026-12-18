@@ -71,8 +71,10 @@ The data path (core/ocfs2_datapath.py, core/ocfs2_clone.py, background/ocfs2_dri
                                                 guest TRIM, the daily trim (a job), whether
                                                 PegaProx makes new qcow2 disks there itself
                                                 with subclusters (database only;
-                                                core/ocfs2_subclusters.py); cluster.admin and
-                                                storage.config
+                                                core/ocfs2_subclusters.py), the write barriers
+                                                (a job: the fstab line, then a remount on each
+                                                node; off only with barrier_ack); cluster.admin
+                                                and storage.config
   POST .../ocfs2/drive-fix                      discard and the error policy on the listed
                                                 guest disks, as a job
   POST .../ocfs2/guests-recover                 guests of a node that lost part of its SAN,
@@ -395,7 +397,7 @@ def _defaults():
             'aio_autofix': True, 'ha_maintenance': True, 'ha_expected': True, 'pause_on_error': False,
             'dead_time': ocfs2_eval.DEAD_TIME_DEFAULT, 'dead_time_modes': list(ocfs2_eval.DEAD_TIME_MODES),
             'plan_nodes_max': ocfs2_state.PLAN_NODES_MAX, 'slots_spare': ocfs2_flows.SLOTS_SPARE,
-            'subclusters': ocfs2_state.SUBCLUSTERS_DEFAULT}
+            'subclusters': ocfs2_state.SUBCLUSTERS_DEFAULT, 'write_barrier': ocfs2_flows.DEFAULT_WRITE_BARRIER}
 
 
 def _options_of(d):
@@ -454,7 +456,8 @@ def _status_more(cluster_id, views, vmid_ok):
             row = kept.get(ds.get('storeid')) or {}
             ds['snapshot_mode'] = row.get('snapshot_mode')
             ds['options'] = {k: row.get(k) for k in ('preallocation', 'guest_trim', 'space_reclaim', 'fill_limit',
-                                                     'subclusters', 'overcommit_warn')} if row else None
+                                                     'subclusters', 'overcommit_warn', 'write_barrier',
+                                                     'barrier_ack')} if row else None
             if vmid_ok is None:
                 # the LUN under it, cluster.admin only: the array it sits on, its place among
                 # the heartbeat regions (None: it carries none) and whether it may carry one
@@ -1720,24 +1723,31 @@ def ocfs2_kernels_remove(kernel):
 # the data path: datastore options, the drive fix, guest recovery, fast clones
 # ---------------------------------------------------------------------------
 
-_DS_OPTIONS = ('fill_limit', 'preallocation', 'guest_trim', 'space_reclaim', 'subclusters', 'overcommit_warn')
+_DS_OPTIONS = ('fill_limit', 'preallocation', 'guest_trim', 'space_reclaim', 'subclusters', 'overcommit_warn',
+               'write_barrier')
 # what only keeps PegaProx's own operations off a datastore or makes its status warn, and writes
 # nothing anywhere else: taken with the switch off
 _DS_DB_ONLY = frozenset(('fill_limit', 'overcommit_warn'))
+# the admin's word for a risky choice, which goes along with it and is no option of its own
+_DS_ACKS = frozenset(('thin_ack', 'barrier_ack'))
 
 
 def _ds_view(ds):
-    return {'storeid': ds['storeid'], **{k: ds.get(k) for k in _DS_OPTIONS}}
+    return {'storeid': ds['storeid'], **{k: ds.get(k) for k in _DS_OPTIONS}, 'barrier_ack': ds.get('barrier_ack')}
 
 
 def _ds_options_bad(data):
     """None when every option of the body is one this route takes, else the 400 text. thin_ack
-    goes along with preallocation off and is no option of its own."""
-    if data is None or not set(data) - {'thin_ack'} or not set(data) <= set(_DS_OPTIONS) | {'thin_ack'}:
-        return ('fill_limit, preallocation, guest_trim, space_reclaim, subclusters and overcommit_warn, at least one '
-                'of them, and thin_ack with preallocation off')
-    if not isinstance(data.get('thin_ack', False), bool):
-        return 'thin_ack: true or false'
+    goes along with preallocation off, barrier_ack with write_barrier false."""
+    if data is None or not set(data) - _DS_ACKS or not set(data) <= set(_DS_OPTIONS) | _DS_ACKS:
+        return ('fill_limit, preallocation, guest_trim, space_reclaim, subclusters, overcommit_warn and '
+                'write_barrier, at least one of them, thin_ack with preallocation off and barrier_ack with '
+                'write_barrier false')
+    for flag in sorted(_DS_ACKS):
+        if not isinstance(data.get(flag, False), bool):
+            return f'{flag}: true or false'
+    if data.get('barrier_ack') and data.get('write_barrier') is not False:
+        return 'barrier_ack: only with write_barrier false'
     fl = data.get('fill_limit', ocfs2_state.FILL_LIMIT_DEFAULT)
     if type(fl) is not int or not ocfs2_state.FILL_LIMIT_MIN <= fl <= ocfs2_state.FILL_LIMIT_MAX:
         return f'fill_limit: a whole number from {ocfs2_state.FILL_LIMIT_MIN} to {ocfs2_state.FILL_LIMIT_MAX}'
@@ -1748,7 +1758,7 @@ def _ds_options_bad(data):
                 f'{ocfs2_state.OVERCOMMIT_WARN_MAX}')
     if 'preallocation' in data and data['preallocation'] not in ocfs2_state.PREALLOC_MODES:
         return f"preallocation: one of {', '.join(ocfs2_state.PREALLOC_MODES)}"
-    for flag in ('guest_trim', 'subclusters'):
+    for flag in ('guest_trim', 'subclusters', 'write_barrier'):
         if flag in data and not isinstance(data[flag], bool):
             return f'{flag}: true or false'
     if 'space_reclaim' in data and data['space_reclaim'] not in ocfs2_state.RECLAIM_MODES:
@@ -1759,7 +1769,7 @@ def _ds_options_bad(data):
 @bp.route('/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/options', methods=['PUT'])
 @require_auth(perms=['cluster.admin', 'storage.config'])
 def ocfs2_datastore_options(cluster_id, storeid):
-    """The options of a datastore: fill limit and overcommit warning (also while OCFS2 changes are off), how new disks allocate, guest TRIM, the daily trim, subcluster disks"""
+    """The options of a datastore: fill limit and overcommit warning (also while OCFS2 changes are off), how new disks allocate, guest TRIM, the daily trim, subcluster disks, write barriers"""
     if _one(storeid, ocfs2_state.STOREID_RE) is None:
         return _bad('This is not a storage id')
     data = _body()
@@ -1767,6 +1777,7 @@ def ocfs2_datastore_options(cluster_id, storeid):
     if why:
         return _bad(why)
     thin_ack = data.pop('thin_ack', False)
+    barrier_ack = data.pop('barrier_ack', False)
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -1808,12 +1819,22 @@ def ocfs2_datastore_options(cluster_id, storeid):
                 return err
             log.warning(f"[OCFS2] {storeid}: whether its storage drifted from preallocation "
                         f"{data['preallocation']} was not read; the other options go on")
+    if 'write_barrier' in data:
+        changed.pop('write_barrier', None)
+        changed.update(_barrier_change(cluster_id, d, ds, data['write_barrier'], barrier_ack))
+        if changed.get('write_barrier') is False and not barrier_ack:
+            return jsonify({'error': f'{ocfs2_flows.BARRIER_RISK} Keep write barriers on, or send barrier_ack with '
+                                     f'write_barrier false.', 'code': 'write_barrier_off_needs_ack'}), 409
     if not changed:
         return jsonify({'success': True, 'datastore': _ds_view(ds)})
-    if {'preallocation', 'space_reclaim'} & set(changed):
+    if {'preallocation', 'space_reclaim', 'write_barrier'} & set(changed):
         busy = ocfs2_flows._busy_datastore_items(cluster_id, d, ds)
         if busy:
             return jsonify({'error': busy[0]['message'], 'code': busy[0]['code']}), 409
+    if 'write_barrier' in changed:
+        bad = ocfs2_datapath.barrier_refusals(cluster_id, d['name'], storeid)
+        if bad:
+            return jsonify({'error': bad[0]['message'], 'code': bad[0]['code']}), 409
     if 'preallocation' in changed:
         bad = ocfs2_eval.prealloc_refusals(changed['preallocation'], ds['snapshot_mode'], ds.get('fs_features') or None)
         if bad:
@@ -1830,15 +1851,20 @@ def ocfs2_datastore_options(cluster_id, storeid):
     label = getattr(getattr(cluster_managers.get(cluster_id), 'config', None), 'name', None) or cluster_id
     view = None
     # the job first: when its claim is held nothing else changes either
-    if 'space_reclaim' in changed:
+    if {'space_reclaim', 'write_barrier'} & set(changed):
         try:
-            view = ocfs2_datapath.start_datastore_options(cluster_id, d, storeid, changed['space_reclaim'], user, ip)
+            view = ocfs2_datapath.start_datastore_options(cluster_id, d, storeid, changed.get('space_reclaim'), user,
+                                                          ip, barrier=changed.get('write_barrier'))
         except ocfs2_jobs.Refused as e:
             return _refused(e)
     try:
         if 'preallocation' in changed:
             ocfs2_datapath.set_preallocation(mgr, cluster_id, ds, changed['preallocation'], user, ip)
-        rest = {k: changed[k] for k in ('fill_limit', 'guest_trim', 'subclusters', 'overcommit_warn') if k in changed}
+        rest = {k: changed[k] for k in ('fill_limit', 'guest_trim', 'subclusters', 'overcommit_warn')
+                if k in changed}
+        # the word alone, for barriers that are off already: nothing on the nodes changes
+        if 'barrier_ack' in changed and 'write_barrier' not in changed:
+            rest['barrier_ack'] = changed['barrier_ack']
         if rest and not ocfs2_state.update_datastore(cluster_id, storeid, **rest):
             return jsonify({'error': f'{storeid} is gone from the database'}), 404
     except ocfs2_datapath.OptionRefused as e:
@@ -1846,11 +1872,13 @@ def ocfs2_datastore_options(cluster_id, storeid):
         if view:
             body.update(job_id=view['id'], job=view)
         return jsonify(body), e.status
-    said = {k: v for k, v in changed.items() if k != 'space_reclaim'}
+    # the job audits what it does itself
+    said = {k: v for k, v in changed.items() if k not in ('space_reclaim', 'write_barrier')}
     if said:
         log_audit(user, 'ocfs2.datastore.options',
-                  f'OCFS2 datastore {storeid}: ' + ', '.join(f"{k} {'off' if v is None else v}"
-                                                             for k, v in sorted(said.items())),
+                  f'OCFS2 datastore {storeid}: ' + ', '.join(
+                      'write barriers off, acknowledged' if k == 'barrier_ack' else f"{k} {'off' if v is None else v}"
+                      for k, v in sorted(said.items())),
                   ip_address=ip, cluster=label, cluster_id=cluster_id)
     fresh = next((s for s in (ocfs2_state.get_domain(d['name'], cluster_id) or d)['datastores']
                   if s['storeid'] == storeid), ds)
@@ -1858,9 +1886,28 @@ def ocfs2_datastore_options(cluster_id, storeid):
     if {'preallocation', 'subclusters'} & set(changed):
         body['affects'] = 'new disks only'
     if view:
-        body.update(job_id=view['id'], job=view)
+        # MK Dec 2026 - the datastore above is the row as the job found it; what the job sets is
+        # written once it got that far, so the answer names it apart
+        body.update(job_id=view['id'], job=view,
+                    pending={k: changed[k] for k in ('write_barrier', 'barrier_ack', 'space_reclaim') if k in changed})
         return jsonify(body), 202
     return jsonify(body)
+
+
+def _barrier_change(cluster_id, d, ds, want, ack):
+    """What of {write_barrier, barrier_ack} a request for `want` changes. On: a datastore without
+    them, or one whose last look shows a node that has it mounted without them (a mount from
+    before, or one a remount left), which is how the status tells to put that right. Off: a
+    datastore that has them, which the route lets go only with `ack`; for one that has none
+    already, the word alone, kept in the database."""
+    if want:
+        lacking = ocfs2_datapath.barrier_lacking(cluster_id, d['name'], ds['storeid'])
+        if ds.get('write_barrier') and not ds.get('barrier_ack') and not lacking:
+            return {}
+        return {'write_barrier': True}
+    if ds.get('write_barrier'):
+        return {'write_barrier': False}
+    return {'barrier_ack': True} if ack and not ds.get('barrier_ack') else {}
 
 
 @bp.route('/api/clusters/<cluster_id>/ocfs2/drive-fix', methods=['POST'])

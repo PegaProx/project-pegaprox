@@ -8,8 +8,10 @@ with the numbers sysfs gives them), the files PegaProx renders for the domain an
 datastore 'ocfsdata', and stub commands that write each call they get into calls/<name>.
 What the stubs answer comes from small state files a test changes:
 
-  state/mounts         "<mountpoint> <fstype> [<maj:min>]" per line, what findmnt sees; mount adds
-                       (with the numbers of the device its fstab entry names), umount takes
+  state/mounts         "<mountpoint> <fstype> [<maj:min> [<options>]]" per line, what findmnt sees;
+                       mount adds (with the numbers of the device its fstab entry names), umount
+                       takes, mount -o remount,barrier=N sets barrier=1 in the options or takes it out
+  state/remount-noop   present: a remount answers 0 and changes nothing
   state/busy           present: umount says the target is busy, fuser lists a process
   state/units/<u>      "<enabled> <active>" of a unit for systemctl
   state/gone-<u>       present: systemd has no file for the unit (LoadState not-found)
@@ -250,7 +252,15 @@ class ScriptNode(NodeRoot):
         ''')
         self.rec('mount', f'''\
             for a; do mp=$a; done
-            echo "$mp ocfs2 $("{devnum}" "$mp")" >> "{st}/mounts"
+            case "$1 $2" in
+              "-o remount,barrier="[01])
+                [ -e "{st}/remount-noop" ] && exit 0
+                b=${{2#remount,barrier=}}
+                awk -v m="$mp" -v b="$b" '$1 == m {{ o = ($4 == "" ? "rw,noatime" : $4); gsub(/,?barrier=1/, "", o)
+                  if (b == "1") o = o ",barrier=1"; $4 = o }} {{ print }}' "{st}/mounts" > "{st}/mounts.new"
+                mv "{st}/mounts.new" "{st}/mounts" ;;
+              *) echo "$mp ocfs2 $("{devnum}" "$mp")" >> "{st}/mounts" ;;
+            esac
         ''')
         self.rec('umount', f'''\
             for a; do mp=$a; done

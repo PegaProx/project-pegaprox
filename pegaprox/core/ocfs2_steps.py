@@ -43,7 +43,9 @@ after "log "):
   mount       one datastore's unit started or stopped; never umount -l or -f, never a kill:
               a busy mount aborts with the processes that use it. Only the filesystem on
               the map of the LUN the datastore's conf names counts as the datastore; another
-              one at the mountpoint fails the step and stays mounted
+              one at the mountpoint fails the step and stays mounted. Its write barriers
+              switched on a live mount (mount -o remount,barrier=N), which never unmounts;
+              a datastore that is not mounted or mounted read-only is left as it is
   probe       O_DIRECT write and read on a datastore, and the io_uring growth test, which
               reports and never fails the step
   verify      the sha256 of cluster.conf and /etc/default/o2cb, the cluster in configfs as
@@ -1305,8 +1307,9 @@ _end ok 0
 
 _MOUNT = r'''_key() {
   case $1 in
-    ACTION) echo '^(mount|unmount|users)$' ;;
+    ACTION) echo '^(mount|unmount|users|barrier)$' ;;
     STOREID) echo "$RX_STOREID" ;;
+    BARRIER) echo '^[01]$' ;;
     *) return 1 ;;
   esac
 }
@@ -1368,6 +1371,42 @@ if [ "${DOC[ACTION]}" = users ]; then
   _users || rc=$?
   [ "$rc" != 2 ] || _fail "whether processes use $MP cannot be told (fuser exit $RC)"
   if [ "$rc" = 1 ]; then printf 'inuse %s\n' "$ID"; else printf 'idle %s\n' "$ID"; fi
+  _end ok 0
+fi
+# MK Dec 2026 - BAR: 1 when the mount at $MP runs with write barriers (OCFS2 shows barrier=1 only
+# when set), RO: 1 when it is read-only
+BAR=
+RO=
+_mount_opts() {
+  local o
+  o=$(findmnt -rn -o OPTIONS --mountpoint "$MP" 2>/dev/null) || return 1
+  [ -n "$o" ] || return 1
+  BAR=0; RO=0
+  case ",$o," in *,barrier=1,*) BAR=1 ;; esac
+  case ",$o," in *,ro,*) RO=1 ;; esac
+}
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_remount() { mount -o "remount,barrier=$1" "$MP" 2>&1; }
+if [ "${DOC[ACTION]}" = barrier ]; then
+  # the fstab line has the option already: a remount reads it again, and this one says it
+  _need BARRIER
+  want=${DOC[BARRIER]}
+  if ! _mounted "$MP"; then
+    printf 'unmounted %s already\n' "$ID"
+    _end ok 0
+  fi
+  _only_ours
+  _mount_opts || _fail "the mount options of $MP cannot be read"
+  [ "$RO" = 0 ] || _fail "$MP is mounted read-only, as OCFS2 does after an error; its barriers stay as they are"
+  if [ "$BAR" = "$want" ]; then
+    printf 'barrier %s %s already\n' "$ID" "$want"
+    _end ok 0
+  fi
+  _bounded 60 _remount "$want"
+  printf '%s' "$OUT" | _log
+  _mount_opts || _fail "the mount options of $MP cannot be read after the remount (exit $RC)"
+  [ "$BAR" = "$want" ] || _fail "$MP runs with barrier=$BAR after mount -o remount,barrier=$want (exit $RC)"
+  printf 'barrier %s %s\n' "$ID" "$want"
   _end ok 0
 fi
 if [ "${DOC[ACTION]}" = mount ]; then
@@ -3617,6 +3656,16 @@ def unmount(storeid):
     return _call('mount', [('ACTION', 'unmount'), ('STOREID', sid)], 300, {'action': 'unmount', 'storeid': sid})
 
 
+def barrier(storeid, on):
+    """The write barriers of a mounted datastore switched by a remount, as its fstab line has
+    them already; a node where it is not mounted answers so, and its next mount takes the line."""
+    sid = _checked(F.check_storeid, storeid)
+    if not isinstance(on, bool):
+        _err('write barriers are on or off')
+    return _call('mount', [('ACTION', 'barrier'), ('STOREID', sid), ('BARRIER', 1 if on else 0)], 120,
+                 {'action': 'barrier', 'storeid': sid, 'barrier': on})
+
+
 def probe(storeid, io_uring=True):
     sid = _checked(F.check_storeid, storeid)
     return _call('probe', [('STOREID', sid), ('IO_URING', 1 if io_uring else 0)], 120,
@@ -4167,6 +4216,7 @@ _LINES = {
         'busy': re.compile(rf'^busy ({_SID})$'),
         'inuse': re.compile(rf'^inuse ({_SID})$'),
         'idle': re.compile(rf'^idle ({_SID})$'),
+        'barrier': re.compile(rf'^barrier ({_SID}) ([01])( already)?$'),
     },
     'probe': {
         'odirect': re.compile(r'^odirect (ok|failed|hanging)$'),
@@ -4540,11 +4590,16 @@ def _p_units(call, res, got):
 
 
 def _p_mount(call, res, got):
-    res.update(mounted=None, already=False, busy=False, users=[], in_use=None)
+    res.update(mounted=None, already=False, busy=False, users=[], in_use=None, barrier=None)
     sid = call.values['storeid']
     for v, m in got:
-        if v in ('mounted', 'unmounted', 'busy', 'inuse', 'idle') and m.group(1) != sid:
+        if v in ('mounted', 'unmounted', 'busy', 'inuse', 'idle', 'barrier') and m.group(1) != sid:
             raise _Odd('the answer is for another datastore')
+        if v == 'barrier':
+            if call.values['action'] != 'barrier' or res['barrier'] is not None:
+                raise _Odd('the barriers are told only once and only when asked')
+            res['mounted'], res['barrier'], res['already'] = True, m.group(2) == '1', bool(m.group(3))
+            continue
         if v in ('inuse', 'idle'):
             if call.values['action'] != 'users' or res['in_use'] is not None:
                 raise _Odd('who holds the mount is told only once and only when asked')
@@ -4565,6 +4620,10 @@ def _p_mount(call, res, got):
         res['error'] = f'{sid} is busy' + (f': {names}' if names else '')
     if call.values['action'] == 'users':
         res['_complete'] = (res['mounted'] is False and res['already']) or res['in_use'] is not None
+        return
+    if call.values['action'] == 'barrier':
+        # not mounted is done as well: its next mount reads the fstab line
+        res['_complete'] = (res['mounted'] is False and res['already']) or res['barrier'] is call.values['barrier']
         return
     want = call.values['action'] == 'mount'
     res['_complete'] = res['mounted'] is want and not res['busy']
