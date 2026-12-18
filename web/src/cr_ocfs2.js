@@ -3466,9 +3466,6 @@
                             { k: 'trim', label: t('ocfs2DsTrim'), value: t(opts.guest_trim ? 'yes' : 'no') },
                             { k: 'reclaim', label: t('ocfs2ReclaimShort'), value: t(opts.space_reclaim === 'off' ? 'no' : 'yes') },
                             { k: 'sub', label: t('ocfs2SubclustersShort'), value: t(opts.subclusters ? 'yes' : 'no') },
-                            { k: 'barrier', label: t('ocfs2Barrier'),
-                              value: <span data-cr-oc-barrier-row={opts.write_barrier ? 'on' : opts.barrier_ack ? 'ack' : 'off'}>
-                                  {opts.write_barrier ? t('yes') : opts.barrier_ack ? t('ocfs2BarrierOffAcked') : t('no')}</span> },
                             { k: 'pref', label: t('ocfs2RegionPref'), value: pref },
                         ]} />
                         {mine && gate.fill && (
@@ -3481,6 +3478,10 @@
                         <CrNcKv id={`oc-ds-lun-${sid}`} rows={[
                             { k: 'wwid', label: t('ocfs2Wwid'), mono: true, value: typeof ds.wwid === 'string' && ds.wwid ? ds.wwid : null },
                             { k: 'region', label: t('ocfs2Heartbeat'), value: t(region ? 'ocfs2DsRegionYes' : 'ocfs2DsRegionNo') },
+                            // LW Dec 2026 - barriers act on the mounts and what reaches the LUN, not on new disks
+                            { k: 'barrier', label: t('ocfs2Barrier'),
+                              value: <span data-cr-oc-barrier-row={opts.write_barrier ? 'on' : opts.barrier_ack ? 'ack' : 'off'}>
+                                  {opts.write_barrier ? t('yes') : opts.barrier_ack ? t('ocfs2BarrierOffAcked') : t('no')}</span> },
                             others.length > 0 && { k: 'also', label: t('ocfs2DsAlso'), mono: true, value: others.join(', ') },
                             grown > 0 && { k: 'grown', label: t('ocfs2DsGrownRow'), value: <span data-cr-oc-grown={sid}>{crFill(t('ocfs2LunGrown'), { size: crBytes(grown) })}</span>,
                                            note: mine && gate.write && !gate.grow ? (
