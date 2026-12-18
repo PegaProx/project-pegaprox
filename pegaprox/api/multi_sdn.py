@@ -103,9 +103,10 @@ def _require_members_access(cluster_ids, mutating=False):
     return None
 
 
-def _sdn_list(mgr, suffix):
+def _sdn_list(mgr, suffix, strict=False):
     """GET a /cluster/sdn/<suffix> collection → (list, err). 501 => SDN not
-    installed on this cluster (err='sdn_not_installed')."""
+    installed on this cluster (err='sdn_not_installed'). strict hands back `data` as
+    the cluster sent it, so a caller can tell an empty list from a null or a dict."""
     try:
         resp = mgr._api_get(f"{_sdn_base(mgr)}/{suffix}", timeout=10)
     except Exception as e:
@@ -115,9 +116,11 @@ def _sdn_list(mgr, suffix):
     if resp.status_code != 200:
         return None, parse_pve_error(resp.text)
     try:
-        return (resp.json().get('data') or []), None
+        data = resp.json().get('data')
     except Exception as e:
         return None, f"bad response: {e}"
+    # MK Dec 2026 (#1194) - the adoption takes a {} or a null for no list, not for an empty one
+    return (data if strict else (data or [])), None
 
 
 def _sdn_post(mgr, suffix, body):
@@ -597,6 +600,23 @@ def _purge_span_on_cluster(vid, cid, defn):
     return out
 
 
+def _drop_subnets(mgr, name, out):
+    """Delete the subnets of vnet `name` before the vnet itself: Proxmox VE refuses to delete
+    a vnet that still has subnets. MK Dec 2026 (#1194) - what fails is noted in out['errors'];
+    the vnet delete after it then says why it could not go."""
+    subnets, err = _sdn_list(mgr, f"vnets/{name}/subnets")
+    if err:
+        return
+    for sub in subnets if isinstance(subnets, list) else []:
+        sid = str(sub.get('subnet') or '') if isinstance(sub, dict) else ''
+        if not sid:
+            continue
+        # subnet id is "<zone>-<cidr>" and carries a '/', so URL-encode it fully
+        ok, e = _sdn_delete(mgr, f"vnets/{name}/subnets/{quote(sid, safe='')}")
+        if not ok and e and 'does not exist' not in str(e).lower():
+            out['errors'].append(f"subnet {sub.get('cidr') or sid}: {e}")
+
+
 def _teardown_created_on_cluster(cid, defn, created):
     """Delete EXACTLY the objects a just-failed _apply_on_cluster reported it freshly
     created (`created` list of 'controller'/'zone'/'vnet'), in reverse dependency order,
@@ -612,12 +632,16 @@ def _teardown_created_on_cluster(cid, defn, created):
     for label in ('vnet', 'zone', 'controller'):   # reverse dependency order
         if label not in (created or []):
             continue
+        if label == 'vnet':
+            _drop_subnets(mgr, defn['name'], out)
         ok, e = _sdn_delete(mgr, suffix_by[label])
         if ok:
             out['deleted'].append(label)
         elif e and 'does not exist' not in str(e).lower():
             out['errors'].append(f"{label}: {e}")
-    _sdn_apply(mgr)
+    ok, e = _sdn_apply(mgr)
+    if not ok:
+        out['errors'].append(f"apply: {e}")
     return out
 
 
@@ -638,7 +662,7 @@ def _get_vnet_lock(vid):
 
 
 def _purge_vnet_only_on_cluster(cid, defn):
-    """Remove ONLY this vnet (and its subnets, which cascade) from ONE cluster, then
+    """Remove ONLY this vnet (its subnets first, PVE refuses otherwise) from ONE cluster, then
     apply — deliberately NOT the zone/controller, which another cross-cluster span on
     the same cluster may share. Used when a cluster is dropped from a span (#612 P3).
     Never raises."""
@@ -647,12 +671,16 @@ def _purge_vnet_only_on_cluster(cid, defn):
     if reason:
         out['errors'].append(reason)
         return out
+    _drop_subnets(mgr, defn['name'], out)
     ok, e = _sdn_delete(mgr, f"vnets/{defn['name']}")
     if ok:
         out['deleted'].append('vnet')
     elif e and 'does not exist' not in str(e).lower():
         out['errors'].append(f"vnet: {e}")
-    _sdn_apply(mgr)
+    # MK Dec 2026 (#1194) - an apply that failed left the vnet running: said, not swallowed
+    ok, e = _sdn_apply(mgr)
+    if not ok:
+        out['errors'].append(f"apply: {e}")
     return out
 
 

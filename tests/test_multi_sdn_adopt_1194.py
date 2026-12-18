@@ -476,7 +476,8 @@ def _call(client, method, url, **kw):
     try:
         return getattr(client, method)(url, **kw)
     except Exception as e:
-        return types.SimpleNamespace(status_code=500, data=repr(e).encode(), get_json=lambda: {'raised': repr(e)})
+        raised = repr(e)        # e is gone after the except, get_json is called later
+        return types.SimpleNamespace(status_code=500, data=raised.encode(), get_json=lambda: {'raised': raised})
 
 
 @pytest.mark.parametrize('where', ['vnets', 'zones', 'both'], ids=['vnet id', 'zone id', 'the same boolean on two clusters'])
@@ -736,10 +737,14 @@ def test_adopt_refuses_what_is_no_span_and_what_is_taken(api, seed, db):
     assert r.status_code == 409 and r.get_json()['code'] == 'NO_SPAN', r.data[:300]
     assert r.get_json()['clusters'] == {'c1': read_whole()}
     # an id that cannot go into a record
-    for junk in ('v_10', 'v10/x', '', 'v1\n0', '012345678', 'v10;rm', 'v10 x', None, 10, ['v10']):
+    for junk in ('v_10', 'v10/x', '', 'v1\n0', '012345678', 'v10;rm', 'v10 x', None, 10, ['v10'], True):
         assert admin.post(ADOPT, json={'vnet': junk}).status_code == 400, junk
-    r = admin.post(ADOPT, json={'vnet': 'v10', 'cluster_ids': 'c1'})
-    assert r.status_code == 400 and r.get_json()['field'] == 'cluster_ids'
+    # a null is no list of members either, and not all of the span
+    for junk in ('c1', None, {'c1': 1}, [1, 2]):
+        r = admin.post(ADOPT, json={'vnet': 'v10', 'cluster_ids': junk})
+        assert r.status_code == 400 and r.get_json()['field'] == 'cluster_ids', junk
+    # a vnet on no two clusters says which clusters could not be read
+    assert admin.post(ADOPT, json={'vnet': 'v10'}).get_json().get('not_read', 'not said') == {}
     # a span of another vnet is there: asked for all the same, this one is on no two clusters
     other = fabric()
     other['vnets'][0]['vnet'] = 'v11'
@@ -1200,7 +1205,9 @@ def test_a_purge_of_an_adopted_span_takes_the_vnet_and_leaves_the_zone_and_the_c
     r = admin.delete(f'/api/multi-sdn/vnets/{vid}?purge=1')
     assert r.status_code == 200, r.data[:300]
     for fake in fakes.values():
-        assert [url for method, url, _ in fake.writes if method == 'DELETE'] == ['/vnets/v10'], fake.writes
+        # the subnets first: Proxmox VE refuses to delete a vnet that has subnets
+        assert [url for method, url, _ in fake.writes if method == 'DELETE'] == \
+            ['/vnets/v10/subnets/z1-10.10.0.0-24', '/vnets/v10'], fake.writes
     assert all(kept['kept'] == ['zone (adopted)', 'controller (adopted)']
                for kept in r.get_json()['purged'].values()), r.get_json()
     assert _record(db) is None
@@ -1215,8 +1222,34 @@ def test_a_purge_of_an_adopted_span_takes_the_vnet_and_leaves_the_zone_and_the_c
     r = admin.delete('/api/multi-sdn/vnets/abcd1234?purge=1')
     assert r.status_code == 200, r.data[:300]
     assert [url for method, url, _ in fakes['c1'].writes[before:] if method == 'DELETE'] == \
-        ['/vnets/v10', '/zones/z1', '/controllers/fabric'], fakes['c1'].writes[before:]
+        ['/vnets/v10/subnets/z1-10.10.0.0-24', '/vnets/v10', '/zones/z1', '/controllers/fabric'], \
+        fakes['c1'].writes[before:]
     assert _record(db) is None
+
+
+def test_a_purge_says_a_subnet_delete_and_an_apply_that_failed(api, seed, db):
+    """What a cluster refuses on a purge is in the answer for that member: a subnet it does
+    not delete, and an apply that fails, which left the vnet running."""
+    class Refuses(Fake):
+        """Deletes nothing and applies nothing."""
+
+        def _refuse(self, url, **kw):
+            r = _resp(500, None)
+            r.text = 'subnet is in use'
+            return r
+        _api_delete = _api_put = _refuse
+
+    _clusters(api, c1=_one(fabric()), c2=_one(fabric()))
+    admin = api.as_user(seed.user('evadmin', role='admin'))
+    vid = admin.post(ADOPT, json={'vnet': 'v10'}).get_json()['id']
+    api.set_manager('c2', Refuses('c2', *_one(fabric())))
+    r = admin.delete(f'/api/multi-sdn/vnets/{vid}?purge=1')
+    assert r.status_code == 200, r.data[:300]
+    purged = r.get_json()['purged']
+    assert purged['c1']['errors'] == [] and purged['c1']['deleted'] == ['vnet'], purged
+    errors = purged['c2']['errors']
+    assert any(e.startswith('subnet 10.10.0.0/24: ') for e in errors), errors
+    assert any(e.startswith('apply: ') for e in errors), errors
 
 
 def test_a_vnet_asked_for_by_name_is_found_past_the_cap(api, seed):
@@ -1407,8 +1440,10 @@ def test_the_adoption_names_the_clusters_past_its_cap(api, seed, db, monkeypatch
     admin = api.as_user(seed.user('evadmin', role='admin'))
     got = admin.post(ADOPT, json={'vnet': 'v10', 'dry_run': True}).get_json()
     assert got['clusters'] == ['c0', 'c1', 'c2'] and got.get('left_out', 'not said') == ['c3'], got
-    # a member that is named and is not in the span is refused, and told of the cap all the same
-    got = admin.post(ADOPT, json={'vnet': 'v10', 'cluster_ids': ['c0', 'c3']}).get_json()
+    # a member that is named is read before the cap is reached: past it, it was no member
+    got = admin.post(ADOPT, json={'vnet': 'v10', 'cluster_ids': ['c3', 'c0'], 'dry_run': True}).get_json()
+    assert got['clusters'] == ['c0', 'c3'] and got.get('left_out', 'not said') == ['c2'], got
+    got = admin.post(ADOPT, json={'vnet': 'v10', 'cluster_ids': ['c0', 'nowhere']}).get_json()
     assert got['code'] == 'NOT_MEMBERS' and got.get('left_out', 'not said') == ['c3'], got
     r = admin.post(ADOPT, json={'vnet': 'v10'})
     assert r.status_code == 201 and r.get_json().get('left_out', 'not said') == ['c3'], r.data[:300]
@@ -1432,3 +1467,60 @@ def test_what_was_found_before_a_read_failed_is_said_with_the_error(api, seed):
     st = msdn._live_status_on_cluster('c2', ADOPTED)
     assert st['status'] == 'error' and 'the controllers could not be read' in st['error'], st
     assert st['detail'] == 'mtu=1400 (adopted: 1500)', st
+
+
+def test_a_vnet_id_in_two_fabrics_is_said_before_what_differs(api, seed, db):
+    """Of a vnet id in two fabrics, the first span differing between its members hid the
+    other fabric behind SPAN_MISMATCH: which of the two is meant is asked first."""
+    odd = fabric()
+    odd['zones'][0]['mac'] = ''
+    far = fabric()
+    far['zones'][0].update(zone='z9', **{'vrf-vxlan': '109000'})
+    far['vnets'][0]['zone'] = 'z9'
+    _clusters(api, c1=_one(fabric()), c2=_one(odd), c3=_one(far), c4=_one(far))
+    r = api.as_user(seed.user('evadmin', role='admin')).post(ADOPT, json={'vnet': 'v10'})
+    assert r.status_code == 409 and r.get_json()['code'] == 'SPAN_CONFLICT', r.data[:300]
+    assert r.get_json()['elsewhere'] == {'c3': 'z9', 'c4': 'z9'}, r.get_json()
+    assert _record(db) is None
+
+
+def test_a_changed_vrf_vxlan_is_drift(api, seed):
+    """The VRF-VXLAN of the zone is what the discovery groups a fabric by: changed on a
+    member, the member drifts."""
+    same = fabric()
+    same['zones'][0]['exitnodes'] = 'pve2'
+    same['controllers'][0]['peers'] = '10.0.0.3'
+    fakes = _clusters(api, c2=_one(same))
+    assert msdn._live_status_on_cluster('c2', ADOPTED)['status'] == 'in_sync'
+    fakes['c2'].s['zones'][0]['vrf-vxlan'] = '101001'
+    st = msdn._live_status_on_cluster('c2', ADOPTED)
+    assert (st['status'], st['detail']) == ('drift', 'vrf-vxlan=101001 (adopted: 101000)'), st
+
+
+@pytest.mark.parametrize('junk', [{}, True, None], ids=['a dictionary', 'a boolean', 'nothing'])
+def test_subnets_that_are_no_list_are_not_read(api, seed, db, junk):
+    """A cluster that answers no list for the subnets of a vnet: a {} was taken for none, and
+    a true took both routes down. Not read in a discovery and an adoption, and an error, not
+    every subnet gone, in a drift scan."""
+    class Odd(Fake):
+        def _api_get(self, url, **kw):
+            r = super()._api_get(url, **kw)
+            if url.endswith('/vnets/v10/subnets'):
+                r.json.return_value = {'data': junk}
+            return r
+    _clusters(api, c1=_one(fabric()))
+    api.set_manager('c2', Odd('c2', *_one(fabric())))
+    admin = api.as_user(seed.user('evadmin', role='admin'))
+    r = _call(admin, 'get', DISCOVER)
+    assert r.status_code == 200, (r.status_code, r.data[:300])
+    span = r.get_json()['spans'][0]
+    assert span['per_cluster']['c2']['subnets'] is None and not span['adoptable'], span
+    r = _call(admin, 'post', ADOPT, json={'vnet': 'v10'})
+    assert r.status_code == 409 and r.get_json()['code'] == 'SPAN_MISMATCH', (r.status_code, r.data[:300])
+    assert _record(db) is None
+    same = fabric()
+    same['zones'][0]['exitnodes'] = 'pve2'
+    same['controllers'][0]['peers'] = '10.0.0.3'
+    api.set_manager('c2', Odd('c2', *_one(same)))
+    st = msdn._live_status_on_cluster('c2', ADOPTED)
+    assert st['status'] == 'error' and st['error'] == 'the subnets could not be read (the cluster answered no list)', st

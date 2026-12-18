@@ -402,15 +402,18 @@ def _group(live, managed_names):
 # ---------------------------------------------------------------------------
 # the clusters, read
 # ---------------------------------------------------------------------------
-def _readable():
+def _readable(first=()):
     """([cluster ids], [cluster ids left out]): the Proxmox VE clusters the caller may read
-    whole, at most MAX_CLUSTERS of them; one that is not connected is among them and is said
-    as offline. A cluster the caller is confined to is not named at all, here nor in the
-    answer."""
+    whole, at most MAX_CLUSTERS of them, those named in `first` before the others; one that
+    is not connected is among them and is said as offline. A cluster the caller is confined
+    to is not named at all, here nor in the answer."""
     session = getattr(request, 'session', None) or {}
     user = build_authz_user(session.get('user', ''), session)
     clusters, left_out = [], []
-    for cid, mgr in sorted(cluster_managers.items(), key=lambda item: str(item[0])):
+    # MK Dec 2026 (#1194) - the members an adoption names are read before the cap is reached:
+    # past it, a member was no member and the span was NO_SPAN
+    named = set(first or ())
+    for cid, mgr in sorted(cluster_managers.items(), key=lambda item: (item[0] not in named, str(item[0]))):
         if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
             continue
         ok, _err = check_cluster_access(cid)
@@ -437,7 +440,7 @@ LATE = {'status': 'error', 'error': 'not read in time'}
 def _kind(value):
     """What a cluster answered where a list belongs, as a text says it."""
     return {dict: 'a dictionary', str: 'a text', bool: 'a boolean', int: 'a number',
-            float: 'a number'}.get(type(value)) or type(value).__name__
+            float: 'a number', type(None): 'nothing'}.get(type(value)) or type(value).__name__
 
 
 def _read_cluster(cid, only=None, stop_at=None):
@@ -462,7 +465,7 @@ def _read_cluster(cid, only=None, stop_at=None):
     for name in ('controllers', 'zones', 'vnets'):
         if late():
             return dict(LATE)
-        found, err = _sdn_list(mgr, name)
+        found, err = _sdn_list(mgr, name, strict=True)
         if err:
             return {'status': 'sdn_not_installed' if err == 'sdn_not_installed' else 'error', 'error': err}
         if not isinstance(found, list):
@@ -493,10 +496,12 @@ def _read_cluster(cid, only=None, stop_at=None):
             continue
         if late():
             return dict(LATE)
-        found, err = _sdn_list(mgr, f"vnets/{vnet_id}/subnets")
-        too_many = isinstance(found, list) and len(found) > MAX_SUBNETS
-        subnets[vnet_id] = None if err or too_many else found
-        parsed += len(found) if isinstance(found, list) else 0
+        found, err = _sdn_list(mgr, f"vnets/{vnet_id}/subnets", strict=True)
+        # MK Dec 2026 (#1194) - a reply that is no list is subnets not read: a {} was taken for
+        # none, and a true went on to the parsing and took the route down
+        listed = isinstance(found, list) and not err
+        subnets[vnet_id] = found if listed and len(found) <= MAX_SUBNETS else None
+        parsed += len(found) if listed else 0
     return dict(lists, subnets=subnets, subnets_not_read=not_read, objects_not_looked_at=cut)
 
 
@@ -584,8 +589,8 @@ def _definition(span, user):
 
 def differences(mgr, defn, cid, vnet=None):
     """What lives on cluster cid differs from the snapshot of an adopted span, as lines for
-    the detail of the drift scanner: the zone (its options, the controller it names, the
-    exit nodes), the controller (its ASN, its peers) and the subnets; the type of the zone
+    the detail of the drift scanner: the zone (its options, the controller it names, its
+    VRF-VXLAN, the exit nodes), the controller (its ASN, its peers) and the subnets; the type of the zone
     and of the controller, EVPN when it was adopted. ([lines], None) where
     all is as adopted, and where nothing was adopted (a span built here). A zone or a
     controller that is gone is a line of its own, and so is an option that no record keeps,
@@ -608,14 +613,14 @@ def differences(mgr, defn, cid, vnet=None):
     # after the adoption: built again from the record, the vnet would be another one
     if vnet is not None and _unkept(vnet, VNET_UNKEPT):
         not_kept('vnet', _unkept(vnet, VNET_UNKEPT))
-    zones, err = _sdn_list(mgr, 'zones')
+    zones, err = _sdn_list(mgr, 'zones', strict=True)
     zone = None
     # MK Dec 2026 (#1194) - a reply that is no list could not be read: taken for a zone that is
     # gone, it said the wrong thing
     if err or not isinstance(zones, list):
         unreadable.append(f"the zones could not be read ({err or 'the cluster answered no list'})")
     else:
-        zone = next((z for z in zones or [] if isinstance(z, dict) and z.get('zone') == defn.get('zone')), None)
+        zone = next((z for z in zones if isinstance(z, dict) and _text(z.get('zone')) == defn.get('zone')), None)
         if zone is None:
             diffs.append(f"zone {defn.get('zone')}: not on the cluster any more")
     if zone is not None:
@@ -629,6 +634,10 @@ def differences(mgr, defn, cid, vnet=None):
         if _text(zone.get('controller')) != _text(defn.get('controller')):
             diffs.append(f"controller of the zone={_shown(zone.get('controller')) or '-'} "
                          f"(adopted: {defn.get('controller')})")
+        # MK Dec 2026 (#1194) - and so is the VRF-VXLAN, which the discovery groups a fabric by
+        vrf = zone.get('vrf-vxlan') or zone.get('vrfvxlan')
+        if _number(vrf, 1, VNI_MAX) != _number(defn.get('vrf_vxlan'), 1, VNI_MAX):
+            diffs.append(f"vrf-vxlan={_shown(vrf) or '-'} (adopted: {defn.get('vrf_vxlan')})")
         # MK Dec 2026 (#1194) - an EVPN zone under an EVPN controller was adopted: another type is
         # another zone, another controller
         if _text(zone.get('type')) != 'evpn':
@@ -645,13 +654,13 @@ def differences(mgr, defn, cid, vnet=None):
                              f"adopted: {','.join(adopted) or '-'})")
             elif nodes != adopted:
                 diffs.append(f"exit nodes={','.join(nodes) or '-'} (adopted: {','.join(adopted) or '-'})")
-    controllers, err = _sdn_list(mgr, 'controllers')
+    controllers, err = _sdn_list(mgr, 'controllers', strict=True)
     controller = None
     if err or not isinstance(controllers, list):
         unreadable.append(f"the controllers could not be read ({err or 'the cluster answered no list'})")
     else:
-        controller = next((c for c in controllers or []
-                           if isinstance(c, dict) and c.get('controller') == defn.get('controller')), None)
+        controller = next((c for c in controllers
+                           if isinstance(c, dict) and _text(c.get('controller')) == defn.get('controller')), None)
         if controller is None:
             diffs.append(f"controller {defn.get('controller')}: not on the cluster any more")
     if controller is not None:
@@ -670,16 +679,17 @@ def differences(mgr, defn, cid, vnet=None):
                              f"adopted: {','.join(adopted) or '-'})")
             elif peers != adopted:
                 diffs.append(f"peers={','.join(peers) or '-'} (adopted: {','.join(adopted) or '-'})")
-    found, err = _sdn_list(mgr, f"vnets/{defn.get('name')}/subnets")
-    if err:
-        unreadable.append(f"the subnets could not be read ({err})")
+    found, err = _sdn_list(mgr, f"vnets/{defn.get('name')}/subnets", strict=True)
+    if err or not isinstance(found, list):
+        # MK Dec 2026 (#1194) - a {} said every adopted subnet was gone: no list is not read
+        unreadable.append(f"the subnets could not be read ({err or 'the cluster answered no list'})")
     else:
         # MK Dec 2026 (#1194) - no more subnets are looked at than an adoption looks at: a
         # cluster that answers with a million of them cost five seconds on the hub, here
-        if isinstance(found, list) and len(found) > MAX_SUBNETS:
+        if len(found) > MAX_SUBNETS:
             diffs.append(f"subnets: more than {MAX_SUBNETS} on the cluster, not compared")
         else:
-            have = _subnets(found) if isinstance(found, list) else None
+            have = _subnets(found)
             have = set(have) if have is not None else None
             want = set()
             for sub in defn.get('subnets') or []:
@@ -688,9 +698,7 @@ def differences(mgr, defn, cid, vnet=None):
                               _text(sub.get('gateway')), _flag(sub.get('snat'))))
                 except (ValueError, AttributeError, TypeError):
                     pass
-            if not isinstance(found, list):
-                diffs.append(f"subnets: no list of subnets (adopted: {len(want)})")
-            elif have is None:
+            if have is None:
                 # MK Dec 2026 (#1194) - said as what it is: a list with a row that is no subnet
                 diffs.append(f"subnets: a subnet that is no subnet (adopted: {len(want)})")
             elif have != want:
@@ -701,12 +709,11 @@ def differences(mgr, defn, cid, vnet=None):
                 gone = sorted('-' + _subnet_line(subnet) for subnet in want - have)
                 rest = len(extra) + len(gone) - 5
                 diffs.append('subnets: ' + ', '.join((extra + gone)[:5]) + (f' and {rest} more' if rest > 0 else ''))
-            if isinstance(found, list):
-                left_out = _unkept_subnets(found)
-                if left_out:
-                    # MK Dec 2026 (#1194) - the subnet is named with its options, as the adoption names it
-                    diffs.append('subnets: options no record keeps on '
-                                 + ', '.join(f"{entry['cidr']} ({', '.join(entry['options'])})" for entry in left_out))
+            left_out = _unkept_subnets(found)
+            if left_out:
+                # MK Dec 2026 (#1194) - the subnet is named with its options, as the adoption names it
+                diffs.append('subnets: options no record keeps on '
+                             + ', '.join(f"{entry['cidr']} ({', '.join(entry['options'])})" for entry in left_out))
     return diffs, '; '.join(unreadable) or None
 
 
@@ -771,12 +778,14 @@ def adopt():
         # MK Dec 2026 (#1194) - a list, a string or a number is no body of this route: answered
         # as a vnet that is missing, and not as the 500 of a body that has no get
         body = {}
-    vnet = str(body.get('vnet', '') or '').strip()
+    # MK Dec 2026 (#1194) - a true became "True" and a null for cluster_ids all of the span:
+    # the fields are what the route takes, or the request is refused
+    vnet = body.get('vnet').strip() if isinstance(body.get('vnet'), str) else ''
     if not validate_sdn_id(vnet) or not ID8_RE.match(vnet):
         return jsonify({'error': 'vnet must start with a letter and be 1 to 8 letters and digits',
                         'code': 'INVALID_FIELD', 'field': 'vnet'}), 400
     wanted = body.get('cluster_ids')
-    if wanted is not None and (not isinstance(wanted, list) or not all(isinstance(c, str) for c in wanted)):
+    if 'cluster_ids' in body and (not isinstance(wanted, list) or not all(isinstance(c, str) for c in wanted)):
         return jsonify({'error': 'cluster_ids must be a list of cluster ids',
                         'code': 'INVALID_FIELD', 'field': 'cluster_ids'}), 400
     if 'dry_run' in body and not isinstance(body['dry_run'], bool):
@@ -786,7 +795,7 @@ def adopt():
     dry_run = body.get('dry_run') is True
     db = get_db()
     managed = _managed(db)
-    clusters, left_out = _readable()
+    clusters, left_out = _readable(first=wanted or ())
     live, states = _survey(clusters, only=vnet)
     found = _group(live, managed)
     # MK Dec 2026 (#1194) - a cluster that could not be read may hold the vnet: it is no
@@ -795,7 +804,7 @@ def adopt():
     spans = [s for s in found['spans'] if s['vnet'] == vnet]
     if not spans:
         return jsonify({'error': f"vnet '{vnet}' is on no two clusters the caller may read whole",
-                        'code': 'NO_SPAN', 'clusters': states, 'left_out': left_out}), 409
+                        'code': 'NO_SPAN', 'clusters': states, 'not_read': not_read, 'left_out': left_out}), 409
     # of two fabrics with one vnet id, the span the named members are of; else the first
     span = next((s for s in spans if wanted and all(c in s['clusters'] for c in wanted)), spans[0])
     if wanted is not None:
@@ -813,14 +822,15 @@ def adopt():
     user = (getattr(request, 'session', None) or {}).get('user', 'system')
     answer = {'vnet': vnet, 'clusters': span['clusters'], 'mismatches': span['mismatches'],
               'dry_run': dry_run, 'not_read': not_read, 'left_out': left_out}
-    if span['mismatches']:
-        return jsonify(dict(answer, error='the members differ; adopt what is the same on every member',
-                            code='SPAN_MISMATCH')), 409
     if span['elsewhere']:
-        # the same vnet id in two fabrics: which of the two is meant, the members of one say
+        # the same vnet id in two fabrics: which of the two is meant, the members of one say.
+        # MK Dec 2026 (#1194) - asked before the mismatches: a first span that differs hid the other
         return jsonify(dict(answer, elsewhere=span['elsewhere'],
                             error='the vnet id is in two fabrics; name the members of one with cluster_ids',
                             code='SPAN_CONFLICT')), 409
+    if span['mismatches']:
+        return jsonify(dict(answer, error='the members differ; adopt what is the same on every member',
+                            code='SPAN_MISMATCH')), 409
     definition = _definition(span, user)
     taken = db.query_one('SELECT id, member_clusters FROM multi_cluster_vnets WHERE name = ?', (vnet,))
     if taken:
