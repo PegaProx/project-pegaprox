@@ -78,6 +78,9 @@ ISSUES = (
      'seen': ('7.0.6-2-pve', '7.0.14-26-pve'),
      'fixed': {}},
 )
+# MK Dec 2026 - issues the default layout does not keep the guests clear of (a write the guest
+# flushed is lost on any preallocation but full): their note names the datastores and the way out
+ADVICE_ISSUES = ('dio_fill_crash_loss',)
 ISSUE_ID_RE = re.compile(r'^[a-z][a-z0-9_]{2,40}\Z')
 ISSUE_TEXT_MAX = 400
 
@@ -171,6 +174,9 @@ def _check_lists():
         if e['id'] in ids:
             raise ValueError(f"the issue {e['id']} is listed twice")
         ids.add(e['id'])
+    for i in ADVICE_ISSUES:
+        if i not in ids:
+            raise ValueError(f'the issue {i} to advise on is not listed')
 
 
 def series(release):

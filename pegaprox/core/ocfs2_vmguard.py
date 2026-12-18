@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """The VM start guard of the OCFS2 datastores: a VM runs on one node at a time - MK Dec 2026
 
-VMFS keeps a VM on one host with its locks on the disk. On OCFS2, QEMU's own image locks do
-not get that far: they are fcntl locks, and o2cb keeps those on the node that takes them (it
-has no plock op), so a second node starts the same VM on the same images and sees nothing.
+VMFS keeps a VM on one host with its locks on the disk. Proxmox VE keeps it on one node above
+the disk (the config belongs to one node in pmxcfs, HA recovers only after a fence); below
+that, on OCFS2, QEMU's own image locks do not get that far: they are fcntl locks, and o2cb
+keeps those on the node that takes them (it has no plock op), so a start that goes around
+Proxmox VE (a config moved by hand off a node that still runs the guest) writes the same
+images and sees nothing.
 flock(2) goes through the DLM on o2cb and every node sees it. The guard of node bundle 15
 (packaging/ocfs2/ocfs2-vmlock) holds flock -x on each image of a VM on the node that runs it,
 from the hookscript of the VM; a start on another node waits 10 s per image there and is

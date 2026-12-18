@@ -1261,11 +1261,15 @@ PREALLOC_SAID = {
     'metadata': 'with their qcow2 tables written and the data thin: each image has its full length from the start, '
                 'which keeps the guests clear of the kernel issue of growing images. A first write into empty '
                 'space costs a little more that way, measured on the lab on 06.12.2026 1.2 to 1.4 times thin for '
-                'small writes',
+                'small writes. Until a kernel carries its fix, a write into that empty space can be lost when its '
+                'node crashes although the guest flushed it (kernel_known_issue); guests that must not lose one '
+                'belong on full',
     'falloc': 'with their whole size reserved on the datastore while the array stays thin: the datastore cannot run '
               'full under a guest and each image has its full length from the start. A first write into the '
               'reserved space costs about as much as with metadata, measured on the lab on 06.12.2026 1.3 times '
-              'thin for small writes',
+              'thin for small writes. Until a kernel carries its fix, a write into the reserved space can be lost '
+              'when its node crashes although the guest flushed it (kernel_known_issue); guests that must not lose '
+              'one belong on full',
     'full': 'with their whole size written (thick): the guests only overwrite, which needs no new space and sees '
             'only the short pause after a node crash; the array allocates the whole size unless it detects zeros',
 }

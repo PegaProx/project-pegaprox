@@ -135,13 +135,17 @@ PREALLOC_TEXT = {
                 'clear of a kernel issue of growing images. A first write into empty space costs a little more that '
                 'way: measured on the lab on 06.12.2026, 16384 small writes took 17.8 to 19.0 s against 13.6 to 14.8 s '
                 'thin, and 128 KiB clusters with subclusters (the datastore option Subclusters) did not make them '
-                'faster. After a node crash, writes that allocate wait the whole dead time.',
+                'faster. After a node crash, writes that allocate wait the whole dead time, and until a kernel '
+                'carries its fix a write into empty space that the guest flushed can be lost on the node that '
+                'crashed: put guests that must not lose one, databases above all, on Written (full).',
     'off': 'Thin: a disk takes space as its guest writes and grows at the end of the image, the quickest way to new '
            'space on OCFS2. After a node crash, writes that allocate wait the whole dead time.',
     'falloc': 'Reserved (falloc): the datastore sets the whole size of a disk aside at once while the array stays '
               'thin, so the datastore cannot run full under a guest, and the image has its full length. On OCFS2 a '
               'first write into the reserved space costs about as much as with metadata: 18.3 s against 14.1 s thin '
-              'for 16384 small writes (06.12.2026). It still waits the whole dead time after a node crash.',
+              'for 16384 small writes (06.12.2026). It still waits the whole dead time after a node crash, and '
+              'until a kernel carries its fix a write into the reserved space that the guest flushed can be lost on '
+              'the node that crashed.',
     'full': 'Written (full): zeros are written when a disk is made, so the guest only overwrites and sees the short '
             'recovery pause after a node crash. Making a disk takes about 1.4 s per GiB on the test SAN, and the '
             'array allocates the whole size unless it detects zeros.',

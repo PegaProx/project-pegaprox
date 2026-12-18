@@ -330,3 +330,19 @@ def test_a_nic_is_applied_only_when_each_of_its_settings_went_on():
     assert 'if errorlevel 1 set "REGERR=1"' in apply and 'if defined REGERR set "NICERR=!NICERR! old interface"' in apply
     bad = apply[apply.index('if defined NICERR ('):apply.index('"applied":true')]
     assert 'set "NET_OK=0"' in bad and '"applied":false' in bad and 'goto :eof' in bad
+
+
+def test_back_on_esxi_the_service_a_failed_uninstall_disabled_is_turned_on_again():
+    # MK Dec 2026 - Live Mirror boots the guest on Proxmox VE from the source's own disks: the
+    # service the first boot there disabled stayed off on ESXi while the guest counted as restored
+    kvm = _section('tools', 'tools_done')
+    src = _section('source', 'tools_back')
+    on = _section('tools_on', 'network')
+    assert 'set "TOOLS=disabled"' in kvm and '(echo !TOOLS!)>"%W%\\tools.done"' in CMD
+    assert src.index('if exist "%W%\\tools.done" call :tools_on') < src.index('call :network')
+    # only the one the first boot disabled, never one an admin disabled
+    assert on.index('if not "!WAS!"=="disabled" goto :eof') < on.index('sc config VMTools start= auto')
+    assert on.index('sc config VMTools start= auto') < on.index('sc start VMTools') < \
+        on.index('del /q "%W%\\tools.done"')
+    # still off: the recovery stays pending for the next boot
+    assert src.index('if "!TOOLS!"=="disabled" set "STATE=partial"') < src.index('call :report esxi')
