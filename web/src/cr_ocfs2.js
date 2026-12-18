@@ -156,6 +156,13 @@
             // disks that grow at their end, which the current kernels can lose writes of
             preallocation_exposes_writes: 'ocfs2CodePreallocExposes',
             preallocation_off_needs_ack: 'ocfs2CodeThinNeedsAck',
+            // the write barriers of a datastore: the look, the refusal of off without the word, the plans
+            write_barrier_off: 'ocfs2CodeBarrierOff',
+            write_barrier_off_acknowledged: 'ocfs2CodeBarrierOffAck',
+            write_barrier_off_needs_ack: 'ocfs2CodeBarrierNeedsAck',
+            write_barrier_planned: 'ocfs2CodeBarrierPlanned',
+            write_barrier_after_import: 'ocfs2CodeBarrierAfterImport',
+            write_barrier_kept_off: 'ocfs2CodeBarrierKeptOff',
             images_growing: 'ocfs2CodeImagesGrowing',
             snapshots_expose_writes: 'ocfs2CodeSnapshotsExpose',
             kernel_known_issue: 'ocfs2CodeKernelIssue',
@@ -693,10 +700,11 @@
         }
 
         // the same for the options of a datastore: the fill limit a whole number, the overcommit
-        // warning one or null for none, guest TRIM and subclusters a flag, allocation and
-        // reclamation a word
-        const CR_OC_STORE_FIELDS = ['fill_limit', 'preallocation', 'guest_trim', 'space_reclaim', 'subclusters', 'overcommit_warn'];
-        const CR_OC_STORE_FLAGS = ['guest_trim', 'subclusters'];
+        // warning one or null for none, guest TRIM, subclusters and write barriers a flag,
+        // allocation and reclamation a word
+        const CR_OC_STORE_FIELDS = ['fill_limit', 'preallocation', 'guest_trim', 'space_reclaim', 'subclusters', 'overcommit_warn',
+                                    'write_barrier'];
+        const CR_OC_STORE_FLAGS = ['guest_trim', 'subclusters', 'write_barrier'];
         function crOcStoreOptionsBody(edits, stored) {
             const out = {};
             CR_OC_STORE_FIELDS.forEach(k => {
@@ -737,7 +745,17 @@
             return { fill_limit: fill, preallocation: typeof pick('preallocation') === 'string' ? pick('preallocation') : '',
                      guest_trim: pick('guest_trim') === true, space_reclaim: pick('space_reclaim') === 'off' ? 'off' : 'daily',
                      subclusters: pick('subclusters') === true,
-                     overcommit_warn: Number.isInteger(pick('overcommit_warn')) ? pick('overcommit_warn') : null };
+                     overcommit_warn: Number.isInteger(pick('overcommit_warn')) ? pick('overcommit_warn') : null,
+                     // a status from before the option has none: it is no barriers, not an unknown
+                     write_barrier: o.write_barrier === true, barrier_ack: o.barrier_ack === true };
+        }
+
+        // LW Dec 2026 - the nodes the last look saw with the datastore mounted without write barriers
+        // (the view of ocfs2_datapath, cluster.admin only); none where that view is not there
+        function crOcBarrierLacking(s) {
+            const nodes = s && s.barrier && typeof s.barrier === 'object' && s.barrier.nodes && typeof s.barrier.nodes === 'object'
+                ? s.barrier.nodes : {};
+            return Object.keys(nodes).filter(n => CR_OC_NODE_RE.test(n) && nodes[n] && nodes[n].barrier === false).sort();
         }
 
         // the fill level the lock goes by: used plus the local alloc windows held for the nodes
@@ -1958,6 +1976,17 @@
         };
 
         // the admin's word for thin disks: on the current kernels a growing image can lose writes
+        // LW Dec 2026 - the word for a datastore without write barriers, beside the choice: what it risks
+        function CrOcBarrierAck({ on, busy, onChange }) {
+            const { t } = useTranslation();
+            return (
+                <label className="cr-nn-ack cr-oc-ack" data-cr-oc-barrier-ack="">
+                    <input type="checkbox" checked={!!on} disabled={busy} onChange={e => onChange(e.target.checked)} />
+                    <span>{t('ocfs2BarrierAck')}</span>
+                </label>
+            );
+        }
+
         function CrOcThinAck({ on, busy, onChange }) {
             const { t } = useTranslation();
             return (
@@ -2790,10 +2819,11 @@
         // the options of one datastore: its fill limit and overcommit warning (database values,
         // taken with the switch off as well), the space allocation of its new disks, guest TRIM and
         // the daily reclamation (PUT .../options; the reclamation file lives on the nodes, so a
-        // change of it comes back as a job) and whether its LUN may carry a heartbeat region (PUT
+        // change of it comes back as a job), the write barriers (a job too: the fstab line, then a
+        // remount of each node) and whether its LUN may carry a heartbeat region (PUT
         // /luns/<wwid>). Only what was changed here goes out; a save without a job closes the
-        // dialog and the status shows it
-        function CrOcStoreOptionsDialog({ clusterId, d, ds, gate, defaults, onClose, onChanged }) {
+        // dialog and the status shows it. preset: edits it opens with (Write barriers on)
+        function CrOcStoreOptionsDialog({ clusterId, d, ds, gate, defaults, preset, onClose, onChanged }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const s = crOcStore(d, ds);
@@ -2803,11 +2833,12 @@
             const stored = { ...crOcStoredOptions(s), ...committed };
             const storedPref = CR_OC_PREFS.includes(s.region_pref) ? s.region_pref : 'auto';
             const wwid = typeof s.wwid === 'string' && CR_OC_WWID_RE.test(s.wwid) ? s.wwid : '';
-            const [edits, setEdits] = useState({});
+            const [edits, setEdits] = useState(() => (preset && typeof preset === 'object' && preset.write_barrier === true ? { write_barrier: true } : {}));
             const [fill, setFill] = useState(stored.fill_limit == null ? '' : String(stored.fill_limit));
             const [over, setOver] = useState(stored.overcommit_warn == null ? '' : String(stored.overcommit_warn));
             const [pref, setPref] = useState(storedPref);
             const [thinAck, setThinAck] = useState(false);
+            const [barrierAck, setBarrierAck] = useState(false);
             const [busy, setBusy] = useState(false);
             const [why, setWhy] = useState('');
             const [jobId, setJobId] = useState('');
@@ -2827,9 +2858,20 @@
             // a change to thin goes out with the admin's word for it, or not at all
             const thin = body.preallocation === 'off';
             if (thin && thinAck) body.thin_ack = true;
+            // write barriers on once more where the last look saw a node without them: the route
+            // remounts those. Off goes out with the word; a datastore without them takes the word alone
+            const lacking = crOcBarrierLacking(s);
+            const again = gate.config && edits.write_barrier === true && stored.write_barrier === true && lacking.length > 0;
+            if (again) body.write_barrier = true;
+            const barrierOff = draft.write_barrier !== true;
+            const barrierAsk = gate.config && barrierOff && (stored.write_barrier === true || stored.barrier_ack !== true);
+            if (barrierAsk && barrierAck) {
+                body.write_barrier = false;
+                body.barrier_ack = true;
+            }
             const prefChanged = gate.config && wwid !== '' && pref !== storedPref;
             const changed = Object.keys(body).length > 0 || prefChanged;
-            const ackOk = !thin || thinAck;
+            const ackOk = (!thin || thinAck) && !(body.write_barrier === false && body.barrier_ack !== true);
             const chain = s.snapshot_mode === 'volume-chain';
             const modes = CR_OC_PREALLOC.concat(stored.preallocation && !CR_OC_PREALLOC.includes(stored.preallocation) && CR_OC_PREALLOC_WORD[stored.preallocation]
                 ? [stored.preallocation] : []);
@@ -2862,6 +2904,7 @@
                     id = String(r.data.job_id || '');
                     const took = { ...body };
                     delete took.thin_ack;
+                    if (took.write_barrier === true) took.barrier_ack = false;
                     setCommitted(c => ({ ...c, ...took }));
                 }
                 if (prefChanged) {
@@ -2944,6 +2987,22 @@
                                 {thin && <CrOcThinAck on={thinAck} busy={busy} onChange={setThinAck} />}
                                 <CrOcMeans rows={modes.map(m => CR_OC_PREALLOC_WORD[m])} />
                                 <p className="cr-muted">{t('ocfs2PreallocNewOnly')}</p>
+                            </div>
+                            <div className="cr-oc-stack" data-cr-oc-field="write_barrier">
+                                <h4 className="cr-nn-sub">{t('ocfs2Barrier')}</h4>
+                                <label className="cr-nn-ack" title={t('ocfs2BarrierHint')}>
+                                    <input type="checkbox" checked={draft.write_barrier === true} disabled={!gate.config || busy}
+                                        onChange={e => edit('write_barrier', e.target.checked)} data-cr-oc-barrier-box="" />
+                                    <span><span className="cr-strong">{t('ocfs2BarrierOn')}</span><span className="cr-oc-explain">{t('ocfs2BarrierHint')}</span></span>
+                                </label>
+                                {gate.config && draft.write_barrier === true && stored.write_barrier === true && lacking.length > 0 && (
+                                    <label className="cr-nn-ack" data-cr-oc-barrier-again={lacking.join(',')}>
+                                        <input type="checkbox" checked={edits.write_barrier === true} disabled={busy}
+                                            onChange={e => setEdits(x => { const o = { ...x }; if (e.target.checked) o.write_barrier = true; else delete o.write_barrier; return o; })} />
+                                        <span>{crFill(t('ocfs2BarrierAgain'), { nodes: lacking.join(', ') })}</span>
+                                    </label>
+                                )}
+                                {barrierAsk && <CrOcBarrierAck on={barrierAck} busy={busy} onChange={setBarrierAck} />}
                             </div>
                             <div className="cr-oc-stack">
                                 <label className="cr-nn-ack" data-cr-oc-field="subclusters" title={t('ocfs2SubclustersHint')}>
@@ -3141,10 +3200,17 @@
                 : Number.isFinite(ds.used_bytes) && Number.isFinite(ds.size_bytes) ? `${crBytes(ds.used_bytes)} / ${crBytes(ds.size_bytes)}` : undefined;
             // the items CrOcGrowing shows for this storage: thin disks, and images that still grow
             const risk = crOcList(d.items).filter(i => i.storage === sid && (i.code === 'preallocation_exposes_writes' || i.code === 'images_growing'));
+            // a node that runs it without write barriers on an array that caches writes, or the note of
+            // the admin's word for that, and a node the last look saw without the barriers its line has;
+            // the action opens the options with barriers on
+            const barrier = crOcList(d.items).find(i => i.storage === sid && (i.code === 'write_barrier_off' || i.code === 'write_barrier_off_acknowledged')) || null;
+            const lacking = crOcBarrierLacking(ds);
+            const barrierOn = () => onOpen({ kind: 'options', d, ds: raw, preset: { write_barrier: true } });
             const ops = (part) => (crOcPart(part) ? () => onOpen({ kind: 'ops', part, d, ds: raw }) : null);
             const act = (k, when, Icon, label, onClick, danger) => (when && onClick ? { k, icon: <Icon className="w-3.5 h-3.5" />, label, onClick, danger } : null);
             const menu = mine ? [
                 act('options', gate.fill, Icons.Settings, t('ocfs2DsOptions'), () => onOpen({ kind: 'options', d, ds: raw })),
+                act('barrier', gate.config && (!!barrier || (opts.write_barrier === true && lacking.length > 0)), Icons.Shield, t('ocfs2BarrierTurnOn'), barrierOn),
                 act('rescan', gate.grow, Icons.RefreshCw, t('ocfs2Rescan'), ops('CrOcRescanDialog')),
                 act('grow', gate.grow && ds.can_grow === true, Icons.Maximize, t('ocfs2Grow'), ops('CrOcGrowDialog')),
                 act('slots', gate.config, Icons.Layers, t('ocfs2RaiseSlots'), ops('CrOcSlotsDialog')),
@@ -3157,7 +3223,8 @@
             // was not clean only as a release, with storage.config and the password
             const release = !!off && off.clean === false;
             const again = !!off && !off.running && gate.write && (!release || gate.config);
-            return { raw, ds, sid, mounts, missing, fill, opts, prov, provAt, disks, off, region, others, grown, trim, title, risk, menu, release, again };
+            return { raw, ds, sid, mounts, missing, fill, opts, prov, provAt, disks, off, region, others, grown, trim, title, risk, menu, release, again,
+                     barrier, barrierOn };
         }
 
         // the state of a datastore as badges, the worst tone first, else in this order: locked,
@@ -3165,7 +3232,7 @@
         // panel shows the same without them
         const CR_OC_TONE_RANK = { error: 0, warning: 1, info: 2, neutral: 3 };
         function crOcStateBadges(t, v, hooks) {
-            const { fill, prov, off, region, risk, title } = v;
+            const { fill, prov, off, region, risk, title, barrier } = v;
             const growing = risk.find(i => i.code === 'images_growing');
             // the word sits in a span of its own: a narrow cell cuts it with an ellipsis
             const one = (k, word, tone, el) => ({ k, word, tone,
@@ -3183,6 +3250,9 @@
                     </CrBadge>
                 )),
                 off && one('offline', offWord, off.running ? 'info' : 'warning', <CrBadge tone={off.running ? 'info' : 'warning'} title={offWord}>{w(offWord)}</CrBadge>),
+                barrier && barrier.code === 'write_barrier_off' && one('barrier', t('ocfs2BarrierBadge'), 'warning', (
+                    <CrBadge tone="warning" title={t('ocfs2CodeBarrierOff')}>{w(t('ocfs2BarrierBadge'))}</CrBadge>
+                )),
                 prov.over && one('overcommit', t('ocfs2Overcommitted'), overTone, (
                     <CrBadge tone={overTone}
                         title={prov.high ? crFill(t('ocfs2OvercommitHigh'), { warn: prov.warn }) : crFill(t('ocfs2OvercommitTitle'), { pct: prov.pct })}>
@@ -3295,7 +3365,7 @@
         // the options its new disks get, and its LUN
         function CrOcDsPanel({ clusterId, d, v, gate, mine, hints, thin, onOpen, onChanged, onHints }) {
             const { t } = useTranslation();
-            const { ds, sid, mounts, missing, fill, opts, prov, provAt, off, region, others, grown, trim, title, menu, risk } = v;
+            const { ds, sid, mounts, missing, fill, opts, prov, provAt, off, region, others, grown, trim, title, menu, risk, barrier, barrierOn } = v;
             const bytes = (x) => (Number.isFinite(x) ? crBytes(x) : null);
             const unknown = prov.prov == null && prov.count == null;
             const provFull = unknown ? t('ocfs2ProvisionedUnknown')
@@ -3308,7 +3378,7 @@
                 .filter(Boolean).join(' · ');
             const badges = crOcStateBadges(t, v, false);
             // what needs doing as callouts; the LUN's growth and the space returned are rows
-            const upkeep = risk.length > 0 || (!!off && !!off.node && (off.running || off.rc != null));
+            const upkeep = risk.length > 0 || !!barrier || (!!off && !!off.node && (off.running || off.rc != null));
             const reclaim = !trim ? null : trim.result === 'unsupported' ? t('ocfs2ReclaimUnsupported') : opts.space_reclaim === 'off' ? t('ocfs2ReclaimOff')
                 : trim.last_at ? crFill(t('ocfs2ReclaimLastRow'), { at: crFmtDate(trim.last_at) || '?', node: trim.last_by || '?',
                                                                    bytes: Number.isFinite(trim.last_bytes) ? crBytes(trim.last_bytes) : '?' })
@@ -3361,6 +3431,19 @@
                         <CrNcGroup id="oc-ds-upkeep" title={t('ocfs2DsUpkeep')}>
                             <div className="cr-oc-stack">
                                 <CrOcGrowing d={d} sid={sid} may={mine && gate.config} fixing={thin.of(sid)} onFix={() => thin.fix(sid)} />
+                                {barrier && (
+                                    <CrNcState id={`oc-barrier-${sid}`} kind={barrier.code === 'write_barrier_off' ? 'warning' : 'info'} data-cr-oc-barrier={sid}
+                                        data-cr-oc-sev={barrier.severity || ''}>
+                                        <div className="cr-oc-row">
+                                            <span>{crFill(t(barrier.code === 'write_barrier_off' ? 'ocfs2BarrierOffNote' : 'ocfs2BarrierAckNote'), { storeid: sid })}</span>
+                                            {mine && gate.config && (
+                                                <CrButton className="cr-btn-xs" icon={<Icons.Shield />} onClick={barrierOn} data-cr-oc-barrier-on={sid}>
+                                                    {t('ocfs2BarrierTurnOn')}
+                                                </CrButton>
+                                            )}
+                                        </div>
+                                    </CrNcState>
+                                )}
                                 {off && off.running && off.node && (
                                     <CrNcState id={`oc-fsck-${sid}`} kind="info" data-cr-oc-fsck-runs="">
                                         {crFill(t('ocfs2FsckRunning'), { node: off.node, at: crFmtDate(off.since) || '?' })}
@@ -3383,6 +3466,9 @@
                             { k: 'trim', label: t('ocfs2DsTrim'), value: t(opts.guest_trim ? 'yes' : 'no') },
                             { k: 'reclaim', label: t('ocfs2ReclaimShort'), value: t(opts.space_reclaim === 'off' ? 'no' : 'yes') },
                             { k: 'sub', label: t('ocfs2SubclustersShort'), value: t(opts.subclusters ? 'yes' : 'no') },
+                            { k: 'barrier', label: t('ocfs2Barrier'),
+                              value: <span data-cr-oc-barrier-row={opts.write_barrier ? 'on' : opts.barrier_ack ? 'ack' : 'off'}>
+                                  {opts.write_barrier ? t('yes') : opts.barrier_ack ? t('ocfs2BarrierOffAcked') : t('no')}</span> },
                             { k: 'pref', label: t('ocfs2RegionPref'), value: pref },
                         ]} />
                         {mine && gate.fill && (
@@ -4276,7 +4362,8 @@
                         <CrOcRemoveStoreDialog clusterId={clusterId} d={dlg.d} ds={dlg.ds} onOpen={setDlg} onClose={close} onChanged={ended} />
                     )}
                     {dlg && dlg.kind === 'options' && (
-                        <CrOcStoreOptionsDialog clusterId={clusterId} d={dlg.d} ds={dlg.ds} gate={gate} defaults={defaults} onClose={close} onChanged={changed} />
+                        <CrOcStoreOptionsDialog clusterId={clusterId} d={dlg.d} ds={dlg.ds} gate={gate} defaults={defaults} preset={dlg.preset}
+                            onClose={close} onChanged={changed} />
                     )}
                     {dlg && dlg.kind === 'simple' && (
                         <CrOcSimpleDialog clusterId={clusterId} op={dlg.op} form={dlg.form} label={dlg.label} texts={dlg.texts} onClose={close} onChanged={ended} />
