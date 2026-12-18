@@ -104,7 +104,9 @@ _GAWK_ONLY = re.compile(r'\b(strtonum|asorti?|gensub|systime|strftime|mktime|pat
 
 
 def _awk_programs(script):
-    return re.findall(r"awk(?: -[vF] *[^ ']*)* '([^']*)'", script) + [P.LOCKSTATE_AWK]
+    # MK Dec 2026 - an option's value never starts with "-", so each option is read one way only
+    # and a run of them cannot send the match into backtracking
+    return re.findall(r"awk(?: -[vF](?: *[^ '-][^ ']*)?)* '([^']*)'", script) + [P.LOCKSTATE_AWK]
 
 
 def test_the_awk_programs_are_posix_and_take_no_interval_braces():

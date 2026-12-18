@@ -199,7 +199,8 @@ def _reject_bad_node(node):
     even though the SSH commands themselves don't interpolate `node`.
     Non-strings (e.g. a crafted JSON list `{"nodes":[123]}`) are rejected as
     invalid rather than blowing up the regex with a TypeError -> clean 400."""
-    if not isinstance(node, str) or not _NODE_NAME_RE.match(node):
+    # MK Dec 2026 - fullmatch: `$` of match() lets a trailing newline through
+    if not isinstance(node, str) or not _NODE_NAME_RE.fullmatch(node):
         return jsonify({'error': 'Invalid node name'}), 400
     return None, None
 
@@ -1324,6 +1325,10 @@ def get_node_tasks_api(cluster_id, node):
     """Get task history for node, optionally filtered by vmid"""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
+    # MK Dec 2026 - the node goes into the Proxmox VE path of the task list, before the
+    # scoping of the rows below can look at anything
+    bad, code = _reject_bad_node(node)
+    if bad is not None: return bad, code
 
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404

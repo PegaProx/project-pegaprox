@@ -226,6 +226,10 @@ class Pve:
         if url.endswith('/status/start'):
             self.running = True
             return _Resp(f'UPID:pve1:1:2:qmstart:{VMID}:root@pam:')
+        # MK Dec 2026 - a stop ends the VM, as Proxmox VE does: Live Mirror now switches only a
+        # VM it saw stopped. The guest here ignores the ACPI shutdown, as the recording has it
+        if url.endswith('/status/stop'):
+            self.running = False
         return _Resp('UPID:pve1:1:2:create')
 
 

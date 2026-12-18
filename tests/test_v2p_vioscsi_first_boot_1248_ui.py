@@ -15,7 +15,7 @@ import pytest
 
 from test_ha_ui import browser  # noqa: F401 (a fixture)
 from test_esxi_mapping_verify import PLAN_SOURCE, WIZ_PLAN, _pick_target
-from test_v2p_windows_prep_ui import WIN_DRY, _review, _sent, _start_button, _wait_for, wizard_win  # noqa: F401
+from test_v2p_windows_prep_ui import OWN_WIZARD, WIN_DRY, _review, _sent, _start_button, _wait_for, wizard_win  # noqa: F401
 
 RUNBOOK = 'Move a Windows 11 / Server 2025 boot disk to VirtIO SCSI'
 # the words of core/v2p_twostage.guest_refusal, as the route answers them
@@ -65,7 +65,9 @@ def _gone(page):
     return _warning(page).count() == 0
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+# Corporate Redesigned has a wizard of its own: the warning under its controller is tested in
+# test_esxi_wizard_corp_redesigned_ui.py
+@pytest.mark.parametrize('layout', ['modern', pytest.param('corporate-redesigned', marks=pytest.mark.skip(reason=OWN_WIZARD))])
 def test_runtime_the_warning_follows_the_controller_and_the_two_stage_boot(wizard_win, layout):
     app, page = wizard_win(plan=S2025, dry=WIN_DRY, layout=layout)
     _hardware(page)

@@ -1,10 +1,11 @@
-# PegaProx OCFS2 node bundle 17
+# PegaProx OCFS2 node bundle 18
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # Before the gate as well, so the gate runs after every datastore unit without naming one.
 # After blk-availability, so at shutdown it unmounts before blkdeactivate -u would: that one
 # unmounts whatever it finds and does not wait for the guests.
 # The start allows what ocfs2-mount waits one after the other: 120 s for the map, 20 s for
-# the superblock and 120 s for the mount.
+# the superblock, 120 s for the mount and 15 s to take back a mount the offline hold came in
+# under.
 [Unit]
 Description=PegaProx OCFS2 datastore %i
 Requires=o2cb.service
@@ -14,7 +15,7 @@ Before=pve-guests.service pve-ha-lrm.service pegaprox-ocfs2-gate.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-TimeoutStartSec=280
+TimeoutStartSec=295
 TimeoutStopSec=120
 ExecStart=/usr/lib/pegaprox/ocfs2-mount start %i
 ExecStop=/usr/lib/pegaprox/ocfs2-mount stop %i

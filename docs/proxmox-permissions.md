@@ -54,8 +54,21 @@ Optional, each adds to the role:
 | Storage replication jobs | `replication` | `VM.Replicate` |
 | Proxmox HA resources and rules | `haConfig` | `Sys.Console` |
 | Taking in guests from another cluster: cross-cluster migration and replication, Site Recovery | `remoteMigration` | `Sys.Incoming` |
+| Windows guests of an ESXi migration: the automatic preparation and the two-stage boot | `esxiWindows` | `VM.GuestAgent.FileRead`, `VM.GuestAgent.Unrestricted` (PVE 9) |
 
 The role goes on `/` and propagates, so it reaches every guest, storage and node.
+
+The Windows preparation of an ESXi migration (see `esxi-windows-prep.md`) reads the report of
+the guest's first boot through the guest agent (`agent/file-read`), and the two-stage boot asks
+the guest whether the VirtIO SCSI driver is bound (`agent/exec`). Proxmox VE 9 checks
+`VM.GuestAgent.FileRead` (or `VM.GuestAgent.Unrestricted`) for the one and
+`VM.GuestAgent.Unrestricted` for the other on the VM; `VM.GuestAgent.Audit` only answers the
+ping. Proxmox VE 8 checks `VM.Monitor` for every guest agent call, which the role has already.
+Without them the migration still completes, but the boot disk stays on SATA and the static
+addresses of the guest are not checked: the migration log says which privilege Proxmox VE
+refused, and the connection check and the review of a migration with a Windows guest say so
+before the run. `VM.GuestAgent.Unrestricted` lets the account run any command in a guest that
+has the agent; leave `esxiWindows` out where no Windows guest comes from ESXi.
 
 Site Recovery keeps the copy an emergency failover leaves at the source from running again:
 on that cluster it changes the copy's network cards and options, stops it and disables its HA
@@ -71,7 +84,7 @@ privilege added by hand.
 Run on one node as root (PVE 9, every optional feature):
 
 ```
-pveum role add PegaProx --privs "Sys.Audit,VM.Audit,VM.PowerMgmt,VM.Migrate,VM.Console,VM.Snapshot,VM.Snapshot.Rollback,VM.Backup,VM.Allocate,VM.Clone,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.Config.CDROM,VM.Config.HWType,VM.Config.Cloudinit,VM.GuestAgent.Audit,Datastore.Audit,Datastore.AllocateSpace,Datastore.AllocateTemplate,VM.Replicate,SDN.Use,Pool.Audit,Pool.Allocate,Mapping.Audit,Mapping.Use,Mapping.Modify,Sys.PowerMgmt,Sys.Modify,Sys.Syslog,Sys.Console,SDN.Audit,Sys.Incoming"
+pveum role add PegaProx --privs "Sys.Audit,VM.Audit,VM.PowerMgmt,VM.Migrate,VM.Console,VM.Snapshot,VM.Snapshot.Rollback,VM.Backup,VM.Allocate,VM.Clone,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.Config.CDROM,VM.Config.HWType,VM.Config.Cloudinit,VM.GuestAgent.Audit,VM.GuestAgent.FileRead,VM.GuestAgent.Unrestricted,Datastore.Audit,Datastore.AllocateSpace,Datastore.AllocateTemplate,VM.Replicate,SDN.Use,Pool.Audit,Pool.Allocate,Mapping.Audit,Mapping.Use,Mapping.Modify,Sys.PowerMgmt,Sys.Modify,Sys.Syslog,Sys.Console,SDN.Audit,Sys.Incoming"
 pveum user add pegaprox@pve --comment "PegaProx"
 pveum aclmod / --users pegaprox@pve --roles PegaProx
 pveum user token add pegaprox@pve pegaprox --privsep 1 --comment "PegaProx"
@@ -82,8 +95,10 @@ The token keeps privilege separation: it holds what both the user and its own AC
 so both get the role. `pveum user token add` prints the secret once. In PegaProx add the
 cluster with `pegaprox@pve!pegaprox` as user name and the secret as password.
 
-On PVE 8 write `VM.Monitor` instead of `VM.GuestAgent.Audit`. Where the role exists
-already, `pveum role modify PegaProx --privs "..."` sets the list.
+On PVE 8 write `VM.Monitor` instead of `VM.GuestAgent.Audit` and leave out
+`VM.GuestAgent.FileRead` and `VM.GuestAgent.Unrestricted`: PVE 8 does not know them and checks
+`VM.Monitor` for every guest agent call. Where the role exists already,
+`pveum role modify PegaProx --privs "..."` sets the list.
 
 ## With an account and password
 

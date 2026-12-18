@@ -572,6 +572,13 @@ def _unclean_text(out, mode, sid, node):
     if kind == 'done' and mode == 'check' and out.get('problems') and rc in (0, 1):
         return (f"fsck {ocfs2_eval.fsck_said(rc, out['problems'], out.get('fixed'), 'check')}: {sid} stays offline; "
                 f"run a repair, or mount it with release. The log is {log_path} on {node}.")
+    if kind == 'done' and out.get('own_unread') and rc in (0, 1):
+        # MK Dec 2026 - the log could not be read for the errors fsck.ocfs2 prints of its own:
+        # whether that check found none is not known, so nothing is mounted on its word
+        return (f"fsck {ocfs2_eval.fsck_said(rc, out.get('problems'), out.get('fixed'), mode)}, but its log could "
+                f"not be read for errors fsck.ocfs2 printed of its own, so whether {sid} is sound is not told: it "
+                f"stays offline; run Check filesystem on it again, or mount it with release. The log is {log_path} "
+                f"on {node}.")
     if kind == 'done' and out.get('own_errors') and rc in (0, 1):
         # a repair that ends as if all went well, but with an error of fsck.ocfs2 itself: the
         # check that follows tells, and brings it back when it finds nothing
@@ -789,7 +796,8 @@ def _check(run, trail, shells, ds, hold, rollback, mgr=None):
     # MK Dec 2026 - the unit counts only the problems fsck asked about; an error fsck.ocfs2
     # printed of its own (an internal logic failure) the status read from the whole log
     own = st.get('own_errors') if state == 'done' else None
-    clean, problems, fixed = ocfs2_eval.fsck_verdict(res, hold['mode'], own)
+    own_unread = bool(st.get('own_unread')) and state == 'done'
+    clean, problems, fixed = ocfs2_eval.fsck_verdict(res, hold['mode'], own, own_unread)
     clean = bool(clean) and rc in CLEAN_RC.get(res.get('MODE') or hold['mode'], ())
     cosmetic = res.get('COSMETIC')
     if isinstance(cosmetic, str) and cosmetic.isdigit() and int(cosmetic):
@@ -802,7 +810,7 @@ def _check(run, trail, shells, ds, hold, rollback, mgr=None):
         run.log('fsck', 'warning', f"{ocfs2_eval.own_said(own)} besides the problems it asked about: "
                                    f"{'; '.join(named) or 'see its log'}{more}")
     return {'kind': state, 'rc': rc, 'clean': clean, 'result': res, 'problems': problems, 'fixed': fixed,
-            'own_errors': own}
+            'own_errors': own, 'own_unread': own_unread}
 
 
 # ---------------------------------------------------------------------------
@@ -971,28 +979,75 @@ def _start_guests(mgr, guests):
     return bad
 
 
+def _shutdown(mgr, g):
+    """(ok, UPID or None, why) of the shutdown POST of a guest."""
+    try:
+        resp = mgr._api_post(FL._pve_url(mgr, _guest_path(g, 'shutdown')), data={'timeout': GUEST_SHUTDOWN_S},
+                             timeout=FL.API_TIMEOUT)
+    except Exception as e:
+        return False, None, f'no answer ({type(e).__name__})'
+    if resp.status_code != 200:
+        try:
+            from pegaprox.api.helpers import pve_refusal
+            text, _errs = pve_refusal(resp.text, f'HTTP {resp.status_code}')
+        except Exception:
+            text = f'HTTP {resp.status_code}'
+        return False, None, nodejobs.short(text, 300)
+    try:
+        upid = (resp.json() or {}).get('data')
+    except Exception:
+        upid = None
+    return True, upid if isinstance(upid, str) and upid.startswith('UPID:') else None, None
+
+
+def _shutdown_over(mgr, g, upid, until):
+    """Whether the shutdown of a guest can no longer stop it: its task ended, or without a task
+    id it reads anything but running, or `until` (FL._mono: past its own timeout) came. False
+    only for a task still not ended then."""
+    while True:
+        if upid:
+            st, data = ocfs2_health.pve_read(mgr, f"/nodes/{quote(str(g['node']), safe='')}/tasks/"
+                                                  f"{quote(upid, safe='')}/status")
+            if st == 200 and isinstance(data, dict) and data.get('status') == 'stopped':
+                return True
+        elif _status_of(mgr, g) not in ('running', None):
+            return True
+        if FL._mono() >= until:
+            return not upid
+        FL._sleep(GUEST_POLL_S)
+
+
 def _stop_guests(run, trail, mgr, guests):
     """Shut down `guests` through Proxmox VE, GUEST_BATCH at a time, each with GUEST_SHUTDOWN_S
     for its own shutdown, and wait until each reads stopped. HA guests go the same way: the
     API hands their shutdown to HA. Never status/stop. A guest still running at the end of its
     wait fails the step, and the rollback starts every guest this job asked to shut down."""
     run.check('stop')
-    asked = []
+    asked, tasks = [], {}
 
     def back():
+        # MK Dec 2026 - a shutdown Proxmox VE took runs on as a task of its own: a guest that
+        # still reads running here may go down a moment after the rollback, and nothing would
+        # start it again. Each one is waited for first, then started where it does not run
+        unsure = [g['vmid'] for g in asked
+                  if not _shutdown_over(mgr, g, *tasks.get(g['vmid'], (None, FL._mono())))]
         bad = _start_guests(mgr, asked)
-        if bad:
-            raise nodejobs.StepFailed('rollback', 'guests not started again: '
-                                      + '; '.join(f'{v}: {w}' for v, w in bad))
+        said = [f'{v}: {w}' for v, w in bad]
+        said += [f'{v}: its shutdown was not seen to end; check it is running' for v in unsure
+                 if v not in {b[0] for b in bad}]
+        if said:
+            raise nodejobs.StepFailed('rollback', 'guests not started again: ' + '; '.join(said))
     trail.add('guests started again', back)
     todo = sorted(guests, key=lambda x: x['vmid'])
     for k in range(0, len(todo), GUEST_BATCH):
         batch = todo[k:k + GUEST_BATCH]
         for g in batch:
-            ok, why = FL._pve_write(mgr, 'POST', _guest_path(g, 'shutdown'), {'timeout': GUEST_SHUTDOWN_S})
+            ok, upid, why = _shutdown(mgr, g)
             if not ok:
                 raise nodejobs.StepFailed('stop', f"Guest {g['vmid']} could not be shut down: {why}")
             asked.append(g)
+            # the shutdown's own timeout counts from here
+            tasks[g['vmid']] = (upid, FL._mono() + GUEST_STOP_WAIT_S)
         began, left = FL._mono(), list(batch)
         while left:
             left = [g for g in left if _status_of(mgr, g) != 'stopped']
@@ -1154,5 +1209,8 @@ def follow(cid, entry, now=None):
             log.warning(f"[OCFS2] running jobs of {cid} unreadable: {e}")
             return False, None
         log.info(f"[OCFS2] fsck of {ds['storeid']} ended clean (hold {off.get('id')}): mounting it again")
-        return True, FL.start_unattended('datastore-mount', cid, {'storeid': ds['storeid']}, user='system')
+        # MK Dec 2026 - bound to this hold: the plan under the claim mounts only while the nodes
+        # still hold it with remount, never another hold that ended clean meanwhile
+        return True, FL.start_unattended('datastore-mount', cid, {'storeid': ds['storeid'], 'expect_hold': off.get('id')},
+                                         user='system')
     return False, None

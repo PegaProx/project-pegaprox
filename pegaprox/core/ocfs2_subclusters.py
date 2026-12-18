@@ -248,6 +248,22 @@ def _make(place, key, sid, gib, parts, d, ds, storages, picked):
     except ocfs2_steps.StepError as e:
         raise _Fallback('step_refused', str(e))
     res = _run_step(place.mgr, place.node, call)
+    if not res.get('ok') and res.get('status') is None:
+        # MK Dec 2026 - no answer to read: the node may have linked the image before the login
+        # went. The storage says whether it is there now; one there is this attempt's (the name
+        # was free right before), one missing may still come, and nothing is deleted on a guess
+        said = str(res.get('error') or 'no whole answer')
+        try:
+            now = _used_names(place.mgr, place.node, sid, place.vmid)
+        except _Fallback:
+            now = None
+        if now is not None and n in now:
+            log.warning(f"[OCFS2] {name} on {sid} for VM {place.vmid}: the answer was lost ({said}), the image is "
+                        f"there and taken")
+            picked.setdefault(sid, set()).add(n)
+            return f'{sid}:{place.vmid}/{name}'
+        raise _Fallback('step_failed', f'the node gave no answer ({said}); if {sid}:{place.vmid}/{name} shows up '
+                                       f'later, the status lists it as a volume without a guest')
     if not res.get('ok'):
         said = str(res.get('error') or 'no whole answer')
         code = said.split(' ', 1)[0] if res.get('status') == 'refused' else 'step_failed'

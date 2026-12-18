@@ -56,6 +56,9 @@ def _nothing_down_before(monkeypatch):
     monkeypatch.setattr(cl, '_SLA_NOTHING_READ_SINCE', {})
     monkeypatch.setattr(al, '_PASSES', deque(maxlen=5))
     monkeypatch.setattr(al, '_PASSES_UNDER_WAY', [])
+    # and what the last look of each rule found, which holds an open breach while nothing is read
+    monkeypatch.setattr(al, '_sla_found', {})
+    monkeypatch.setattr(al, '_sla_unknown', set())
 
 
 @pytest.fixture
@@ -560,6 +563,26 @@ def test_a_lapsed_outage_fires_again_after_each_cooldown_and_is_never_counted_an
     # one incident, open all along: no resolved note while pbs is down
     assert _one_open_incident(loop), (loop.resolved, _incidents())
     assert cl._SLA_DOWN_SINCE[CID][('pbs', None)] == (NOW + 3600, NOW + end * 3600)
+
+
+def test_an_open_breach_whose_backups_cannot_be_read_stays_open_without_a_resolved_note(db, clock, monkeypatch):
+    """A guest missed its backup and the rule fired; then pbs does not answer for two hours. Nobody
+    knows the SLA is met again: the incident stays open and no resolved note goes out. Once pbs
+    answers with the backups in order, the first look that read them closes it with its note."""
+    _store(300, _sla_rule(notify_resolved=True))
+    pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 30)])
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    loop = _Loop(monkeypatch, clock, mgr, pve)
+
+    def each(s):
+        pve.pbs_fails = 3600 <= s < 3 * 3600
+        if s == 3 * 3600:
+            pve.pbs = [_pbs(100, 2, at=3), _pbs(101, 1, at=3)]
+    loop.run(0, 4, each)
+    assert loop.fired() and loop.fired()[0] == 0 and max(loop.fired()) < 3600, loop.sent
+    assert any('backup SLA unknown' in loop.reasons[s] for s in range(3600, 3 * 3600, 60)), loop.reasons
+    assert len(loop.resolved) == 1 and 3 * 3600 <= loop.resolved[0][0] <= 3 * 3600 + 300, loop.resolved
+    assert len(_incidents()) == 1, _incidents()
 
 
 def test_a_cooldown_lowered_while_a_lapsed_outage_fires_neither_resolves_it_nor_counts_it_anew(db, clock, monkeypatch):

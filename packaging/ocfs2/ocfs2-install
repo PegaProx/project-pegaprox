@@ -471,7 +471,7 @@ if [ "$CHECK" = 0 ]; then
 fi
 
 do_file() {
-    local p=$1 mode=$2 sha=$3 b=$4 t=$ROOT$1 tmp why orig=
+    local p=$1 mode=$2 sha=$3 b=$4 t=$ROOT$1 tmp why otmp orig=
     plain_dirs "$p" || fail "$p lies below a symbolic link"
     [ ! -L "$t" ] || fail "$p is a symbolic link"
     [ ! -e "$t" ] || [ -f "$t" ] || fail "$p is not a regular file"
@@ -501,14 +501,24 @@ do_file() {
         fi
     } 3> "$tmp"
     if [ -n "$why" ]; then rm -f -- "$tmp"; fail "$why"; fi
+    # NS Dec 2026 - the original is copied under a name of its own and renamed once whole, as
+    # the copy of /etc/fstab is: a copy cut short would pass for the original, keep the next
+    # run from taking a whole one and go back over the file at the removal
     if [ -f "$t" ] && [ ! -e "$t.pegaprox-orig" ] && ! managed "$p"; then
-        cp -p -- "$t" "$t.pegaprox-orig" || { rm -f -- "$tmp"; fail "$p could not be kept as $p.pegaprox-orig"; }
+        otmp=$(mktemp "${t%/*}/.pegaprox-orig-XXXXXX") || { rm -f -- "$tmp"; fail "no temporary file next to $p"; }
+        if ! cp -p -- "$t" "$otmp"; then rm -f -- "$tmp" "$otmp"; fail "$p could not be kept as $p.pegaprox-orig"; fi
+        sync -- "$otmp" 2>/dev/null || true
+        mv -f -T -- "$otmp" "$t.pegaprox-orig" || { rm -f -- "$tmp" "$otmp"; fail "$p could not be kept as $p.pegaprox-orig"; }
         orig=" original-kept"
     fi
+    # on the list before the file goes in: a run that stops in between leaves a listed file
+    # that is still the one before (its original kept, where it had one), and the next run
+    # writes it. The other way round the next run found its own file unchanged and never
+    # listed it, and a removal then left it behind as no file of PegaProx's
+    ledger add "$p" || { rm -f -- "$tmp"; fail "the list of what PegaProx wrote could not be updated$LEDGER_WHY"; }
     sync -- "$tmp" 2>/dev/null || true
     mv -f -T -- "$tmp" "$t" || { rm -f -- "$tmp"; fail "$p could not be put in place"; }
     [ "$(sha_of "$t")" = "$sha" ] || fail "$p reads back other than written"
-    ledger add "$p" || fail "the list of what PegaProx wrote could not be updated$LEDGER_WHY"
     CHANGED=$((CHANGED + 1))
     echo "written $p$orig"
 }

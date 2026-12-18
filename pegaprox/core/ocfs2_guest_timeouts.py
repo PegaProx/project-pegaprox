@@ -21,9 +21,10 @@ these timeouts as a margin (180 s on Linux).
   apply()        raises them, never lowers one: on Linux a udev rule for the virtual disks
                  below the value plus such disks there now, on Windows TimeOutValue, which the
                  disk driver reads when it starts. Read back afterwards; only what reads back
-                 counts as done. No command goes into a guest once the call has given up on
-                 it; one that Proxmox VE took and that did not report back as set (no answer,
-                 an agent error, an answer that cannot be read) is said to be unconfirmed
+                 counts as done. No new command goes into a guest once the call has given up
+                 on it; one that Proxmox VE took and that did not report back as set (no answer,
+                 an agent error, an answer that cannot be read) is said to be unconfirmed, and
+                 may still finish after the answer
   items()        the status (ocfs2_eval._ITEM_MODULES): an info item until a check ran for
                  the domain, then a warning naming the guests that read less than recommended
 
@@ -567,6 +568,11 @@ def _read(mgr, base, osname, end):
     disks = parse_linux(out)
     if not disks:
         raise _Skip('no_disks', 'the guest lists no SCSI, SATA or virtio-blk disk')
+    if all(x['kind'] == 'other' for x in disks):
+        # MK Dec 2026 - a disk PegaProx cannot tell (no QEMU HARDDISK, no virtio) is no
+        # "virtio-blk only": nothing here says how long the guest waits
+        raise _Skip('no_disks', 'the guest lists no disk PegaProx can tell: none of QEMU (SCSI or SATA) and none '
+                                'on virtio-blk')
     return disks
 
 
@@ -761,8 +767,9 @@ def apply(mgr, cid, d, vmids, user='', ip=None):
     each audited. {'domain', 'recommended_s', 'done', 'failed' [{vmid, code, reason}],
     'restart_needed', 'unchanged'}: Windows reads TimeOutValue when its disk driver starts;
     unchanged are guests done that waited long enough before. A failed guest of code
-    unconfirmed got the change and did not report back as set; no guest gets one after this
-    returns. Raises CheckError."""
+    unconfirmed got the change and did not report back as set. No new command goes out after
+    this returns, but one the guest agent took already may still finish: such a guest can
+    change after the answer and is to be read again. Raises CheckError."""
     basis = basis_for(cid, d)
     rec = basis['recommended_s']
     found, storages = _domain_guests(mgr, d)
@@ -778,7 +785,8 @@ def apply(mgr, cid, d, vmids, user='', ip=None):
             todo.append(v)
     window = _Window(_mono() + CALL_BUDGET)
     got = _run(mgr, _set_one, todo, found, storages, rec, window)
-    # from here on no guest gets a change: one still on its way when the call gave up is unconfirmed
+    # from here on no new command goes out; one the guest agent took already may still finish, so a
+    # guest whose answer did not come in time is unconfirmed
     sent = window.close()
     done, restart, kept_as, rows = [], [], [], {}
     for v in todo:

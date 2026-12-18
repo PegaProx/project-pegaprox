@@ -8,7 +8,8 @@ one path of two for the rest of the day, and the status said "1 of 1 path(s)". N
 
   * the SAN unit, once the regions are checked, logs in each portal without a session again,
     up to three times within what the region wait left over, waits until multipathd holds
-    the paths that brings, and logs what still has none without failing: the LUNs are there
+    the paths that brings, and logs what still has none without failing: the LUNs are there.
+    A login that came through has the regions checked again on what it brought
   * pegaprox-ocfs2-retry does one round of that while o2cb runs and the SAN unit is enabled
   * the end line of a command that outlives its wait goes nowhere instead of into the
     journal as "printf: write error: Broken pipe" (systemd ignores SIGPIPE for its units)
@@ -62,7 +63,8 @@ def test_a_portal_the_boot_login_missed_is_logged_in_once_the_regions_are_checke
     said = f'logged in to {TARGET} at {P1}, which had no session'
     assert said in out.stdout and out.stdout.index(said) < out.stdout.index('region LUNs of')
     assert 'has no session' not in out.stdout and 'holds no map' not in out.stdout
-    assert node.called('mounted.ocfs2') == ['-d']
+    # the superblocks are read again once that login came through: it can bring a device
+    assert node.called('mounted.ocfs2') == ['-d', '-d']
 
 
 def test_a_new_path_multipathd_does_not_take_is_waited_for_and_named(node):
@@ -195,3 +197,25 @@ def test_the_status_loop_hands_the_domains_targets_to_the_path_items(db):
     ocfs2_state.update_domain(N.CLUSTER, CID, targets=[f'{TARGET}@{P0}', f'{TARGET}@{P1}'])
     (d,) = ocfs2_state.list_domains(CID)
     assert H._managed_target(d)['domain']['targets'] == [f'{TARGET}@{P0}', f'{TARGET}@{P1}']
+
+
+def test_a_copy_of_a_region_lun_a_late_login_brings_stops_the_node(node):
+    # MK Dec 2026 - the region checks read the superblocks before the logins of the portals the
+    # boot missed; a device carrying a region that only such a login brought went to o2cb unseen
+    _fail(node, P1, 1)
+    _path(node)
+    real = os.path.join(node.bin, 'iscsiadm.stub')
+    os.rename(os.path.join(node.bin, 'iscsiadm'), real)
+    with open(os.path.join(node.bin, 'iscsiadm'), 'w') as fh:
+        fh.write(f'''#!/bin/sh
+"{real}" "$@"; rc=$?
+case "$*" in
+  *"{P1}"*--login*) [ "$rc" != 0 ] || echo "/dev/sdz  o2cb   {N.CLUSTER}  G  {N.REGIONS[1]}  {N.CLUSTER}-hb2" > "{node.state}/sb-extra" ;;
+esac
+exit "$rc"
+''')
+    os.chmod(os.path.join(node.bin, 'iscsiadm'), 0o755)
+    out = node.run_file('ocfs2-san', wait=4)
+    assert out.returncode == 1, out.stdout
+    assert f'logged in to {TARGET} at {P1}, which had no session' in out.stdout
+    assert 'also sits on /dev/sdz, which is no path of' in out.stdout and 'all 3 region LUNs' not in out.stdout

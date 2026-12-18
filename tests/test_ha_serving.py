@@ -805,6 +805,11 @@ def _plugin_routes_that_open_a_console():
             if not (isinstance(call, ast.Call) and getattr(call.func, 'id', '') == 'register_plugin_route'):
                 continue
             path, handler = call.args[1], call.args[2]
+            # MK Dec 2026 - a handler the plugin registers through a wrapper of its own (the
+            # portal's _post_only) is followed into the handler it wraps
+            if isinstance(handler, ast.Call) and isinstance(handler.func, ast.Name) \
+                    and handler.func.id in funcs and len(handler.args) == 1:
+                handler = handler.args[0]
             assert isinstance(path, ast.Constant) and isinstance(handler, ast.Name), ast.dump(call)
             if reaches_a_console(handler.id, set()):
                 found.add((init.parent.name, path.value))
@@ -1137,6 +1142,9 @@ LEADER_VIEWS = {
         f'/api/clusters/{CID}/ocfs2/support-bundles/0123456789abcdef/download',
     '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history':
         f'/api/clusters/{CID}/nodes/n1/disks/smart-history?key=serial:d1&hours=48',
+    # the EVPN check after the apply and the runbook: kept where the checks ran (#1154)
+    '/api/multi-sdn/vnets/<vid>/verify': '/api/multi-sdn/vnets/sp1/verify',
+    '/api/multi-sdn/vnets/<vid>/runbook': '/api/multi-sdn/vnets/sp1/runbook',
 }
 ACKS = {
     ('POST', '/api/drift/events/<int:eid>/acknowledge'): '/api/drift/events/7/acknowledge',

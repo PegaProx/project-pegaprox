@@ -468,7 +468,7 @@ def test_the_snippet_starts_the_vm_where_the_guard_is_missing_or_fails(nodes):
     snip = os.path.join(PKG, F.SNIPPET)
     with open(snip) as fh:
         head = fh.read().split('\n')[:3]
-    assert head[:2] == ['#!/bin/bash', '# PegaProx OCFS2 node bundle 17']
+    assert head[:2] == ['#!/bin/bash', '# PegaProx OCFS2 node bundle 18']
     # an older node bundle: no guard at all
     os.unlink(a.path('usr/lib/pegaprox/ocfs2-vmlock'))
     out = a.run_file(F.SNIPPET, '100', 'pre-start')
@@ -529,7 +529,7 @@ def test_a_snippet_that_is_not_the_one_of_the_node_scripts_is_written_again(node
         os.symlink(a.path('etc/keep'), a.path(SNIPPET_AT))
     else:
         # a newer bundle line is no reason to keep it: the node scripts say what runs
-        a.f(SNIPPET_AT, text.replace('node bundle 17', 'node bundle 18'), 0o755)
+        a.f(SNIPPET_AT, text.replace('node bundle 18', 'node bundle 19'), 0o755)
     out = a.vmlock('snippet')
     assert out.returncode == 0 and 'is in place' in out.stdout
     assert not os.path.islink(a.path(SNIPPET_AT)) and a.read(SNIPPET_AT) == text
@@ -550,7 +550,7 @@ def test_no_snippet_into_a_directory_another_user_can_change(nodes):
 def test_the_copy_of_bundle_15_on_a_datastore_goes_once_no_vm_names_it(nodes):
     a, _b = nodes
     with open(os.path.join(PKG, F.SNIPPET)) as fh:
-        old = fh.read().replace('node bundle 17', 'node bundle 15')
+        old = fh.read().replace('node bundle 18', 'node bundle 15')
     a.f(OLD_AT, old, 0o755)
     conf = 'etc/pve/nodes/node2/qemu-server/100.conf'
     a.f(conf, f'cores: 2\nhookscript: ocfsdata:snippets/{F.SNIPPET}\nscsi0: ocfsdata:100/vm-100-disk-0.qcow2\n')
@@ -599,3 +599,70 @@ def test_the_reconcile_runs_at_boot_and_every_minute_and_outlives_nothing_it_sta
         text = fh.read()
     assert '\nWAIT=${PEGAPROX_OCFS2_WAIT:-10}\n' in text and 'START_GRACE=$((WAIT * 6))' in text
     assert subprocess.run(['bash', '-n', os.path.join(PKG, 'ocfs2-vmlock')]).returncode == 0
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root opens an image of mode 000 all the same')
+def test_an_image_that_does_not_open_is_no_image_held(nodes):
+    # MK Dec 2026 - the holder skipped an image it could not open and said it held them all:
+    # the VM then ran with one image no other node could see taken
+    a, _b = nodes
+    os.chmod(a.path(IMAGES[1]), 0)
+    try:
+        out = a.hook('pre-start')
+    finally:
+        os.chmod(a.path(IMAGES[1]), 0o644)
+    assert out.returncode == 3, (out.stdout, out.stderr)
+    assert f'its image(s) {IMAGES[1]} cannot be opened on this node' in out.stderr
+    assert a.holder() is None and all(_free(a.path(p)) for p in IMAGES)
+
+
+def test_a_refusal_stays_one_when_the_other_node_lets_go_right_after_it(nodes):
+    # MK Dec 2026 - the hook looked at the images after the holder refused; an image let go of in
+    # between read as free, and the VM started with nothing held
+    a, b = nodes
+    a.hook('pre-start')
+    a.qemu()
+    b.config()
+    run = os.path.join(b.bin, 'systemd-run.stub')
+    os.rename(os.path.join(b.bin, 'systemd-run'), run)
+    with open(os.path.join(b.bin, 'systemd-run'), 'w') as fh:
+        fh.write(f'''#!/bin/sh
+"{run}" "$@"; rc=$?
+[ "$rc" = 0 ] || kill -KILL "$(cat "{a.run_dir}/pegaprox-ocfs2-vmlock-100.pid")"
+sleep 0.5
+exit "$rc"
+''')
+    os.chmod(os.path.join(b.bin, 'systemd-run'), 0o755)
+    out = b.hook('pre-start')
+    assert out.returncode == 3 and 'another node holds' in out.stderr, (out.stdout, out.stderr)
+    assert all(_free(b.path(p)) for p in IMAGES)
+
+
+def test_images_that_do_not_answer_after_a_holder_failed_refuse_the_start_in_time(nodes):
+    # MK Dec 2026 - the look at the images after a failed holder waited in the start of Proxmox
+    # VE for as long as the lock recovery of a dead node took, and then let the VM start
+    a, _b = nodes
+    a.rec('systemd-run', 'exit 1\n')
+    stub(a.bin, 'flock', 'exec sleep 30\n')
+    t0 = time.monotonic()
+    out = a.hook('pre-start')
+    assert time.monotonic() - t0 < 12
+    assert out.returncode == 3, (out.stdout, out.stderr)
+    assert 'its images did not answer within 5 s; HA tries the start again' in out.stderr
+
+
+def test_a_holder_that_waited_long_for_its_images_still_waits_for_the_qemu(nodes):
+    # MK Dec 2026 - the grace for the QEMU counted from the start of the holder: one that took
+    # longer for its images than the grace let go of them right after it let the start go on
+    a, _b = nodes
+    real = shutil.which('flock')
+    stub(a.bin, 'flock', f'''\
+        case " $* " in *" -w "*) sleep 4 ;; esac
+        exec "{real}" "$@"
+    ''')
+    out = a.hook('pre-start')
+    assert out.returncode == 0, (out.stdout, out.stderr)
+    time.sleep(1.5)
+    a.qemu()
+    time.sleep(1.5)
+    assert a.holder() is not None and all(not _free(a.path(p)) for p in IMAGES)

@@ -194,6 +194,26 @@ def test_a_content_pve_does_not_have_is_a_400(route):
     assert route('?content=disk').status_code == 400
 
 
+@pytest.mark.parametrize('answer', [types.SimpleNamespace(status_code=500, text='', json=lambda: {'data': None}),
+                                    _ok({'not': 'a list'})], ids=['pve-500', 'no-list'])
+def test_a_list_proxmox_did_not_give_is_no_empty_list(api, seed, answer):
+    """MK Dec 2026 - the route answered [] for a list it could not read, and the create wizard
+    said no storage takes the disk, with no Retry. Now 502; a list read empty stays []."""
+    m = api.make_fake_manager(CID)
+    m.is_connected = True
+    m.host, m.api_port = 'pve', 8006
+    m.get_storage_list = types.MethodType(PegaProxManager.get_storage_list, m)
+    m._api_get = lambda url, **kw: answer
+    api.set_manager(CID, m)
+    client = api.as_user(seed.user('root', role='admin'))
+    for q in ('', '?content=images'):
+        r = client.get(f'/api/clusters/{CID}/nodes/n1/storage{q}')
+        assert r.status_code == 502 and 'could not be read' in r.get_json()['error'], (q, r.get_json())
+    m._api_get = lambda url, **kw: _ok([])
+    r = client.get(f'/api/clusters/{CID}/nodes/n1/storage?content=images')
+    assert (r.status_code, r.get_json()) == (200, [])
+
+
 def test_an_xcpng_cluster_lists_as_before(api, seed):
     m = api.make_fake_manager(CID, cluster_type='xcpng', get_storage_list=[{'uuid': 'sr-1'}])
     m.is_connected = True

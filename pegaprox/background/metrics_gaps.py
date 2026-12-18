@@ -22,7 +22,8 @@ hardware health. A filled cluster has its nodes, the cpu and memory totals over 
 storage. Its guests only where the RRD of every guest answered (GUEST_MAX guests at most):
 type, running, cpu, mem, maxmem and maxcpu, with the host empty, as the RRD of a guest does
 not say where it ran. Without them the guest map is empty and the counts are left out, as
-for a poll that could not read the guest list.
+for a poll that could not read the guest list; a slot only some of them have a point in
+keeps those guests and has no counts either.
 
 A cluster or node that was in no snapshot of the day before is new to PegaProx: nothing of
 it was missed, nothing is filled.
@@ -131,7 +132,12 @@ def after_snapshot(snapshot, managers=None):
         # the RRD read here is Proxmox VE's; an XCP-ng pool keeps its own in another shape
         if not on or mgr is None or getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
             continue
-        started.append(_start(Job(cid, mgr, anchor, cd)))
+        try:
+            started.append(_start(Job(cid, mgr, anchor, cd)))
+        except Exception as e:
+            # MK Dec 2026 - not taken as seen: the next snapshot finds it back and asks again
+            logging.warning(f"[metrics] {cid}: the check for missed snapshots did not start: {e}")
+            seen.pop(cid, None)
     _seen.clear()
     _seen.update(seen)
     return started
@@ -145,8 +151,15 @@ def _start(job):
             _waiting[job.cid] = job
             return None
         _waiting[job.cid] = None
-    t = threading.Thread(target=_run, args=(job,), name=f'metrics-gaps-{job.cid}', daemon=True)
-    t.start()
+    try:
+        t = threading.Thread(target=_run, args=(job,), name=f'metrics-gaps-{job.cid}', daemon=True)
+        t.start()
+    except BaseException:
+        # MK Dec 2026 - no thread came up to take the place: kept, every check asked for
+        # later would queue behind a worker that is not there, until a restart
+        with _state:
+            _waiting.pop(job.cid, None)
+        raise
     return t
 
 
@@ -363,8 +376,10 @@ def cluster_at(job, at, nodes, guests):
             g = guest_entry(guests.get(vid), at, kind)
             if g is not None:
                 vms[vid] = g
-        # no guest with a point there: not known, not "none running"
-        if vms:
+        # no guest with a point there: not known, not "none running". MK Dec 2026 - nor where
+        # only some have one: the counts are of every guest or none, as the collector's are;
+        # the guests that have a point are kept
+        if vms and len(vms) == len(job.guests):
             for key, kind, run in (('vms_running', 'qemu', True), ('vms_stopped', 'qemu', False),
                                    ('cts_running', 'lxc', True), ('cts_stopped', 'lxc', False)):
                 totals[key] = sum(1 for g in vms.values() if g['t'] == kind and g['r'] is run)

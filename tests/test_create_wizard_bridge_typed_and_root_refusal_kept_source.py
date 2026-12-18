@@ -50,9 +50,10 @@ def test_the_root_refusal_stays_until_it_is_taken():
     assert 'setSrvErr(rootErr.current && !rootAck ? rootErr.current : null);' in src
     assert "disabled={busy || pv.state !== 'ok' || (!!rootRefused && !rootAck)} data-cr-cw-create=\"\"" in src
     assert "if (busy || pv.state !== 'ok' || (rootRefused && !rootAck)) return;" in src
-    # taken, the refusal is gone for a preview already queued as well (it read the old answer)
-    assert ("onRootAccept: onConfirm && rootRefused && !rootAck ? () => { rootErr.current = null; setRootAck(true); "
-            "setSrvErr(null); } : null,") in src
+    # taken, the refusal is gone for a preview already queued as well (it read the old answer);
+    # not while a create or a preview is under way
+    assert ("onRootAccept: onConfirm && rootRefused && !rootAck && !busy ? () => { rootErr.current = null; "
+            "setRootAck(true); setSrvErr(null); } : null,") in src
     # both ways a refusal comes in (preview and create) keep it and take a former yes back
     assert src.count('rootErr.current = err;') == 2
     assert src.count('setRootAck(false);') == 2

@@ -160,6 +160,7 @@ def db():
     database = dbmod.get_db()
     _reset_rbac_caches()  # start each test with empty process-global caches
     _reset_storage_groups()
+    _forget_storage_looks()
     try:
         yield database
     finally:
@@ -181,6 +182,7 @@ def db():
         dbcrypto._HEAVY_CACHE.clear()
         _metrics_store.forget()
         _reset_storage_groups()
+        _forget_storage_looks()
         _forget_siem_events()
         shutil.rmtree(tmp, ignore_errors=True)
         _reset_rbac_caches()
@@ -468,6 +470,14 @@ def _reset_storage_groups():
         mod._storage_clusters_loaded = True
 
 
+def _forget_storage_looks():
+    """MK Dec 2026 - the /storage list on_ocfs2 read lives a few seconds in a module global
+    (ocfs2_aio._storage_looks): one test's cluster answered the next one's with the same id."""
+    looks = getattr(sys.modules.get('pegaprox.background.ocfs2_aio'), '_storage_looks', None)
+    if looks is not None:
+        looks.clear()
+
+
 def _forget_siem_events():
     """MK Dec 2026 - every audit row goes on the SIEM queue, a module global. A test that
     drives the app through the test client never yields, so the session app's forwarder took
@@ -487,8 +497,9 @@ def _forget_siem_events():
 
 
 def _seed_user(db, username, role='user', tenant_id=DEFAULT_TENANT, enabled=True,
-               portal_only=False, permissions=None, denied=None, tenant_permissions=None):
-    db.save_user(username, {
+               portal_only=False, permissions=None, denied=None, tenant_permissions=None,
+               directory_groups=None):
+    row = {
         'password_salt': 'x',
         'password_hash': 'x',
         'role': role,
@@ -498,7 +509,11 @@ def _seed_user(db, username, role='user', tenant_id=DEFAULT_TENANT, enabled=True
         'permissions': permissions or [],
         'denied_permissions': denied or [],
         'tenant_permissions': tenant_permissions or {},
-    })
+    }
+    if directory_groups is not None:
+        # MK Dec 2026 - a directory account, with the groups its last sign-in stored (#635)
+        row.update(auth_source='ldap', groups=list(directory_groups))
+    db.save_user(username, row)
     # Return the same shape the app hands to rbac. build_authz_user() always sets
     # user['username'] (auth.py:322); get_user() alone does not, so mirror it here
     # or rbac's `username in allowed_users` ACL check would never match.
@@ -511,9 +526,10 @@ def _seed_tenant(db, tenant_id, clusters):
     db.save_tenant(tenant_id, {'name': tenant_id, 'clusters': list(clusters)})
 
 
-def _seed_vm_acl(db, cluster_id, vmid, users, inherit_role=True, permissions=None):
+def _seed_vm_acl(db, cluster_id, vmid, users, inherit_role=True, permissions=None, groups=None):
     db.save_vm_acl(cluster_id, str(vmid), {
         'users': list(users),
+        'groups': list(groups or []),
         'inherit_role': inherit_role,
         'permissions': permissions or [],
     })

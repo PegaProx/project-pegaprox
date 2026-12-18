@@ -90,6 +90,30 @@ def test_every_connect_reads_the_id_and_keeps_it_with_the_cluster(pve, db):  # n
     assert db.get_cluster('c1389')['pve_cluster_id'] == 'anotherclusteridxyz'
 
 
+def test_an_id_whose_write_failed_is_written_at_the_next_connect(pve, db, monkeypatch):  # noqa: F811
+    """MK Dec 2026 - the id stayed on the config after the row refused it, and the next
+    connect found it there and wrote nothing: a restart before another save lost it."""
+    fake = _Pve(CLUSTER_93)
+    srv = pve(fake)
+    db.save_cluster('c1389', {'name': 'target', 'host': '127.0.0.1', 'user': 'root@pam', 'pass': PASSWORD})
+    m = _cluster(srv.port, 'root@pam', PASSWORD)
+    real = db.update_cluster
+
+    def locked(cid, fields):
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(db, 'update_cluster', locked)
+    assert m.connect_to_proxmox(), m.connection_error
+    assert m.config.pve_cluster_id == ID and db.get_cluster('c1389')['pve_cluster_id'] == ''
+
+    monkeypatch.setattr(db, 'update_cluster', real)
+    assert m.connect_to_proxmox()
+    assert db.get_cluster('c1389')['pve_cluster_id'] == ID
+    # once stored, a connect that reads the same id writes nothing more
+    writes = []
+    monkeypatch.setattr(db, 'update_cluster', lambda cid, fields: writes.append(fields))
+    assert m.connect_to_proxmox() and writes == []
+
+
 def test_a_standby_keeps_the_id_and_leaves_the_row_to_the_active(pve, db, monkeypatch):  # noqa: F811
     srv = pve(_Pve(STANDALONE_93))
     db.save_cluster('c1389', {'name': 'target', 'host': '127.0.0.1', 'user': 'root@pam', 'pass': PASSWORD})

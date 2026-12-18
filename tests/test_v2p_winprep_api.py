@@ -146,6 +146,22 @@ def test_the_dry_run_of_the_in_guest_preparation_warns_and_never_blocks(route, p
     assert 'curl' in {it['package'] for it in p['node_packages']['items']}
 
 
+def test_the_dry_run_names_the_esxi_port_it_checked(route, probe, monkeypatch):
+    # MK Dec 2026 - a server on 8443 was checked on 8443 and the warning said 443
+    _windows(route.esxi)
+    route.esxi.port = 8443
+    route.esxi.guest_state = lambda vm_id: {'data': {'power_state': 'POWERED_ON', 'tools_running': True, 'ops_ready': True,
+                                                     'family': 'windowsGuest', 'full_name': 'Windows', 'soap': True}}
+    asked = []
+    monkeypatch.setattr(v2p, '_node_cannot_reach', lambda *a, **k: asked.append(a[3]) or 'no answer within 5s')
+    p = route.post(dry_run=True, esxi_password=None, guest_prep=True).get_json()
+    assert asked == [8443]
+    assert any('cannot reach esx1.lab on port 8443' in w for w in p['warnings']), p['warnings']
+    assert not any('on port 443' in w for w in p['warnings'])
+    gp = p['guest_prep']
+    assert gp['esxi_port'] == 8443 and gp['reaches_esxi'] is False and gp['reaches_esxi_443'] is False
+
+
 # --------------------------------------------------------------------------- the start
 
 def test_a_start_hands_the_login_to_the_task_only_and_the_audit_names_the_preparation(route, audits):

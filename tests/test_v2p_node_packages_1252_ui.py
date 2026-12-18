@@ -63,8 +63,9 @@ def test_the_long_texts_are_translated(lang):
 
 
 def test_the_wizard_and_the_bulk_dialog_send_the_box_and_show_the_list():
-    # one box each, bound to allow_package_install, on by default
-    assert "allow_package_install:true," in DASH
+    # one box each, bound to allow_package_install, on by default (the wizards share their form, esxi_migrate.js)
+    with open(os.path.join(ROOT, 'web', 'src', 'esxi_migrate.js'), encoding='utf-8') as fh:
+        assert "allow_package_install: true," in fh.read()
     assert "allow_package_install: true," in DASH
     assert DASH.count("checked={vmwareMigrateForm.allow_package_install !== false}") == 1
     assert DASH.count("checked={form.allow_package_install !== false}") == 1

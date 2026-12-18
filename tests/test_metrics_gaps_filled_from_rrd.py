@@ -371,6 +371,26 @@ def test_guests_without_a_point_in_a_slot_are_not_known_there_not_stopped(now):
     assert set(_stored(now)[now - 300][CID]['vms']) == {'100', '101', '200'}
 
 
+def test_a_slot_only_some_guests_have_a_point_in_keeps_them_and_leaves_the_counts_out(now):
+    """Every guest's RRD answered, one without a point in the slot (it was made later, or
+    its host was down): the guests with a point are there, the four counts are not. They
+    would count one running and one stopped VM as if that were all of them."""
+    pve = PVE(now)
+    job = gaps.Job(CID, pve, now, _cluster())
+    lo, hi = now - 3600, now
+    nodes = {n: gaps.node_points(pve._points(f'/nodes/{n}/rrddata'), lo, hi) for n in job.nodes}
+    guests = {vid: gaps.guest_points(pve._points(f'/nodes/{g["n"]}/{g["t"]}/{vid}/rrddata'), lo, hi)
+              for vid, g in GUESTS.items()}
+    whole = gaps.cluster_at(job, now - 600, nodes, guests)
+    assert (whole['totals']['vms_running'], whole['totals']['vms_stopped'], whole['totals']['cts_running']) == (1, 1, 1)
+    guests['200'] = []
+    part = gaps.cluster_at(job, now - 600, nodes, guests)
+    assert set(part['vms']) == {'100', '101'} and part['vms']['100'] == whole['vms']['100']
+    for key in ('vms_running', 'vms_stopped', 'cts_running', 'cts_stopped'):
+        assert key not in part['totals'], key
+    assert part['totals']['cpu_total'] == whole['totals']['cpu_total']
+
+
 def test_nothing_older_than_35_minutes_is_filled(now):
     _down(now, until=2 * 3600)                                # down for two hours
     _run(now, PVE(now))
@@ -628,11 +648,75 @@ def test_one_check_per_cluster_at_a_time_and_the_newest_asked_for_after_it(now, 
     assert sorted(ran) == [now, now, now + 600] and gaps._waiting == {}
 
 
+def test_a_check_whose_thread_does_not_start_leaves_its_place_free_and_is_asked_again(now, monkeypatch, caplog):
+    """The thread of a check could not be started once: the cluster's place is not kept for
+    a worker that is not there, and the next snapshot starts the check."""
+    import threading
+    real, fail, ran = threading.Thread, [True], []
+
+    class Thread:
+        def __init__(self, *a, **kw):
+            self._t = real(*a, **kw)
+
+        def start(self):
+            if fail and fail.pop():
+                raise RuntimeError("can't start new thread")
+            self._t.start()
+
+        def join(self, timeout=None):
+            self._t.join(timeout)
+    monkeypatch.setattr(gaps, 'threading', types.SimpleNamespace(Thread=Thread, Lock=threading.Lock))
+    monkeypatch.setattr(gaps, 'fill', lambda job: ran.append(job.anchor))
+    managers = {CID: PVE(now)}
+    assert gaps.after_snapshot(_snapshot(now - 300, **{CID: _cluster()}), managers) == []
+    assert gaps._waiting == {} and CID not in gaps._seen
+    assert 'did not start' in caplog.text
+    first, = gaps.after_snapshot(_snapshot(now, **{CID: _cluster()}), managers)
+    first.join(5)
+    assert ran == [now] and gaps._waiting == {}
+
+
 def test_the_collector_hands_each_saved_snapshot_to_the_check():
     import inspect
     src = inspect.getsource(metrics)
     loop = src[src.index('def metrics_collector_loop'):src.index('def start_metrics_collector')]
     assert loop.index('save_metrics_snapshot(snapshot)') < loop.index('metrics_gaps.after_snapshot(snapshot)')
+
+
+def test_a_snapshot_that_was_not_stored_is_not_the_one_a_cluster_came_back_in(now, started, monkeypatch):
+    """The first poll after an outage could not be written: the cluster still counts as
+    missing, and the next snapshot that is stored starts the check, while the hour of the
+    RRD still holds what was missed. The loop of the collector as the module has it: the
+    test session replaces it with nothing (conftest)."""
+    import inspect
+    src = inspect.getsource(metrics)
+    here = {}
+    exec(compile(src[src.index('def metrics_collector_loop'):src.index('def start_metrics_collector')],
+                 metrics.__file__, 'exec'), metrics.__dict__, here)
+    loop = here['metrics_collector_loop']
+    snaps, store_fails = [], []
+    managers = {CID: PVE(now)}
+    real_after = gaps.after_snapshot
+    monkeypatch.setattr(gaps, 'after_snapshot', lambda snap: real_after(snap, managers))
+    monkeypatch.setattr(metrics, 'collect_metrics_snapshot', lambda: snaps.pop(0))
+
+    def save(snapshot, timestamp, cutoff):
+        metrics._metrics_collector_running = False      # one round of the loop
+        if store_fails.pop(0):
+            raise RuntimeError('database is locked')
+    monkeypatch.setattr(metrics.metrics_store, 'save', save)
+
+    def poll(snapshot, fails):
+        snaps.append(snapshot)
+        store_fails.append(fails)
+        monkeypatch.setattr(metrics, '_metrics_collector_running', True, raising=False)
+        loop()
+
+    poll(_snapshot(now - 900), fails=False)                       # the cluster is away
+    poll(_snapshot(now - 600, **{CID: _cluster()}), fails=True)   # back, and not stored
+    assert started == []
+    poll(_snapshot(now - 300, **{CID: _cluster()}), fails=False)
+    assert started == [(CID, now - 300, ('pve1', 'pve2'))]
 
 
 # --- the readers ------------------------------------------------------------------------------

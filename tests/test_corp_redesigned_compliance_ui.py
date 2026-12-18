@@ -153,8 +153,9 @@ def test_runtime_not_checked_is_never_passed(open_app):
     assert _states(page) == {'fs_modules': 'passed', 'core_dumps': 'failed', 'ssh_perms': 'failed',
                              'mount_options': 'partly', 'journald': 'partly'}
     rows = {r[2]: r for r in _rows(page, 'cmp-controls')}
-    assert rows['core_dumps'][4:7] == ['1', '1', '0'] and rows['core_dumps'][7] == 'Failed on pve1'
-    assert rows['mount_options'][4:7] == ['1', '0', '1'] and rows['mount_options'][7] == 'No result from pve1'
+    # LW Dec 2026 - the compensation column (#728) sits next to the state, the counts follow it
+    assert rows['core_dumps'][5:8] == ['1', '1', '0'] and rows['core_dumps'][8] == 'Failed on pve1'
+    assert rows['mount_options'][5:8] == ['1', '0', '1'] and rows['mount_options'][8] == 'No result from pve1'
     # no evidence column: the answers carry none (the Hardening page shows a node's evidence)
     assert page.locator('[data-cr-table="cmp-controls"] th[data-cr-col="evidence"]').count() == 0
     # the chips: not checked holds the partly checked ones too

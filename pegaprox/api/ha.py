@@ -985,11 +985,16 @@ def remove_member(instance_id):
     except Exception as e:
         logging.warning(f"[HA] could not tell {rec.get('url') or instance_id} it was removed: {e}")
     reached = sum(1 for err in others.values() if err is None)
+    # the witness, which takes its key no more from then on (a later look at the group
+    # tells it again where this does not get through)
+    witness = {'told': ', the witness told', 'unknown': ', the witness runs a release that does not know '
+               'about removed members', 'refused': ', the witness did not take it'}.get(
+        ha.tell_witness_removed(force=True), ', the witness not told yet' if ha.witness() else '')
     log_audit(_user(), 'ha.member_removed',
               f"removed {rec.get('url') or instance_id} from the group "
               f"({'told' if told else 'not told'}"
               f"{', confirmed as shut down for good' if shut_down else ''}, "
-              f"{reached} of {len(others)} other member(s) told, this instance is {ha.role()} now)")
+              f"{reached} of {len(others)} other member(s) told{witness}, this instance is {ha.role()} now)")
     return jsonify({'success': True, 'told': told, 'members': ha.public_status()['members']})
 
 
@@ -1326,6 +1331,11 @@ def set_member_vote(instance_id):
     HA_STANDBY anywhere but on the leader, HA_AUTO_MODE while a switch is pending,
     HA_AUTO_NOT_SHIPPED while this release does not offer automatic failover, 503
     HA_NO_LEASE on a leader without its lease."""
+    # MK Dec 2026 - who votes and who may lead is for this instance's own accounts, as
+    # every other route that decides who leads the group
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     denied = _refuse_confined_admin()
     if denied:
         return denied
@@ -1611,7 +1621,9 @@ def set_vip():
     clears that family; both empty removes the virtual IP), hostname (the DNS name that
     points at it, for the certificate check), announce_s (10 to 600, how often the holder
     announces it again), interfaces ({instance id: name, '' for the one in a subnet with
-    the address}), accept (the codes of the warnings to go ahead with), dry_run (every
+    the address}), accept_warnings (the warnings to go ahead with, each as [{code, member}]
+    with the member it is about, '' for none: the same code about another member is a
+    warning nobody has read), dry_run (every
     check, the live probe of this instance included, and nothing saved), seen ({config,
     interfaces} of the status a form was opened on: 409 HA_VIP_CHANGED when a save came in
     since). Every key is optional; one left out keeps what the group holds.
@@ -1622,7 +1634,7 @@ def set_vip():
     member, 409 HA_AUTO_MODE while a switch to automatic failover is pending, 503
     HA_NO_LEASE on a leader without its lease; 409 HA_VIP_REFUSED with findings when one
     blocks (VIP_IS_MEMBER, VIP_IN_USE, VIP_NOWHERE), 409 HA_VIP_CONFIRM when a warning is
-    not in accept (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER,
+    not in accept_warnings (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER,
     VIP_ARP_FLUX, VIP_NOT_PROBED, VIP_GATEWAYS_UNKNOWN); 409 HA_VIP_CHANGED when another save came in while
     this one was checked, or since the status in seen (nothing changed, check again); 500 when the state could not
     be written (nothing changed)."""
@@ -1652,8 +1664,11 @@ def set_vip():
     base = ha.vip_base(st)
     before = ha_vip.config(st)
     before_ifaces = ha_vip.proposed({}, st)[1]
-    accept = data.get('accept') if isinstance(data.get('accept'), list) else []
-    accept = {c for c in accept if isinstance(c, str)}
+    # MK Dec 2026 - a warning goes ahead by its code and the member it is about: by the code
+    # alone, a peer that lost its readiness after the check rode on the tick given for another
+    reviewed = data.get('accept_warnings') if isinstance(data.get('accept_warnings'), list) else []
+    reviewed = {(w.get('code'), w.get('member') or '') for w in reviewed
+                if isinstance(w, dict) and isinstance(w.get('code'), str) and isinstance(w.get('member') or '', str)}
     # MK Dec 2026 - a form sends what it was opened on: a save another admin made since then
     # is not overwritten with the values the form still shows
     if not dry and isinstance(data.get('seen'), dict) and not ha_vip.seen_is_current(data['seen'], st):
@@ -1670,7 +1685,7 @@ def set_vip():
     if blocks:
         return jsonify({'code': 'HA_VIP_REFUSED', 'error': 'The virtual IP cannot be set like this',
                         'findings': findings}), 409
-    if any(f['level'] == 'warn' and f['code'] not in accept for f in findings):
+    if any(f['level'] == 'warn' and (f['code'], f.get('member') or '') not in reviewed for f in findings):
         return jsonify({'code': 'HA_VIP_CONFIRM', 'error': 'Confirm the warnings first',
                         'findings': findings}), 409
     try:

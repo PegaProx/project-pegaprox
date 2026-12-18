@@ -676,6 +676,72 @@ def test_a_muted_incident_does_not_escalate(cluster, sent, monkeypatch, db):
     assert sent.hooks[-1][1] == ['pager']
 
 
+def test_an_incident_of_a_paused_cluster_does_not_escalate_and_uses_up_no_step(cluster, sent, monkeypatch, db):
+    """A cluster an admin paused sends nothing: its rules are not looked at, and an incident
+    it had before does not escalate. The step is not used up and goes out after the pause."""
+    _rules(monkeypatch, _rule(escalation=[{'after_minutes': 1, 'channels': ['pager']}]))
+    cluster.answer('/cluster/tasks', [_task('U1')])
+    E.check_event_alerts(NOW)
+    db.conn.execute("UPDATE active_alerts SET triggered_at='2020-01-01T00:00:00'")
+    db.conn.commit()
+    cluster.config.paused = True
+    hooks = len(sent.hooks)
+    A.process_alert_lifecycle()
+    assert len(sent.hooks) == hooks and _open(db)[0]['escalation_step'] == 0
+    cluster.config.paused = False
+    A.process_alert_lifecycle()
+    assert sent.hooks[-1][1] == ['pager'] and _open(db)[0]['escalation_step'] == 1
+
+
+def _copy(state='owed', reachable=True, owed_since=NOW - 3600, diverged=False):
+    return {'vmid': 101, 'vm_name': 'web01', 'fence_state': state, 'fence_note': '',
+            'source_diverged': diverged, 'plan_id': 'p1', 'plan_name': 'DR', 'target_name': 'Site B',
+            'reachable': reachable, 'owed_since': owed_since}
+
+
+def test_a_copy_owed_since_an_outage_gets_its_threshold_from_when_the_cluster_answers(monkeypatch):
+    """The failover was an hour ago because the cluster did not answer. Once it answers, the
+    fence has the threshold (10 minutes) to stop the copy before it is reported, and a
+    cluster that goes away again starts that time over. A fence that failed is reported at
+    once."""
+    monkeypatch.setattr(E, '_sr_answering', {})
+    rule = {'threshold': 10}
+    look = lambda at, **row: E._eval_site_recovery(rule, {'sr': [_copy(**row)]}, at, 'c1').firing  # noqa: E731
+    assert look(NOW - 60, reachable=False) == {}
+    assert look(NOW) == {}, 'reported on the first look the cluster answered'
+    assert look(NOW + 599) == {}
+    assert list(look(NOW + 600)) == ['sr:p1:101']
+    assert look(NOW + 660, reachable=False) == {}
+    assert look(NOW + 720) == {}, 'the time it answered before counted on'
+    assert list(look(NOW + 1320)) == ['sr:p1:101']
+    assert list(look(NOW + 1330, state='failed')) == ['sr:p1:101']
+    # a failover while the cluster answers counts from its first look, a moment after it
+    monkeypatch.setattr(E, '_sr_answering', {})
+    assert look(NOW + 2000, owed_since=NOW + 1990) == {}
+    assert list(look(NOW + 2600, owed_since=NOW + 1990)) == ['sr:p1:101']
+
+
+def test_a_copy_confirmed_gone_closes_its_incident_with_the_resolved_notice(cluster, sent, monkeypatch, db):
+    """MK Dec 2026 - the view the rule reads left out a copy confirmed gone, so its open
+    incident closed as one of a guest nobody plans any more: without the resolved notice."""
+    monkeypatch.setattr(E, '_sr_answering', {})
+    _rules(monkeypatch, _rule('site_recovery', threshold=10))
+    db.conn.execute("INSERT INTO site_recovery_plans (id, group_id, name, source_cluster, target_cluster) "
+                    "VALUES ('p1', 'g1', 'DR', 'c1', 'c2')")
+    db.conn.execute("INSERT INTO site_recovery_vms (id, plan_id, vmid, vm_name, failed_over, failed_over_at, "
+                    "fence_state, fence_note) VALUES ('v1', 'p1', 101, 'web01', 'emergency', '2026-12-01T08:00:00', "
+                    "'failed', 'HA did not let go')")
+    db.conn.commit()
+    E.check_event_alerts(NOW)
+    assert [r['object_key'] for r in _open(db)] == ['sr:p1:101'], _open(db)
+    db.conn.execute("UPDATE site_recovery_vms SET fence_state = 'gone', fence_note = '' WHERE id = 'v1'")
+    db.conn.commit()
+    E.check_event_alerts(NOW + 60)
+    assert _open(db) == []
+    assert sent.names()[-1] == 'Resolved: web01 (101)', sent.names()
+    assert 'is gone' in sent.push[-1]['message']
+
+
 def test_a_muted_ceph_rule_says_nothing_when_it_gets_worse(cluster, sent, monkeypatch, db):
     _rules(monkeypatch, _rule('ceph_health'))
     cluster.answer('/cluster/ceph/status', _ceph('HEALTH_WARN'))

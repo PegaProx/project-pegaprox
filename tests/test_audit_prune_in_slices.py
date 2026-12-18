@@ -46,8 +46,8 @@ def test_a_backlog_goes_in_slices_each_signed_and_the_chain_stays_intact(db, mon
         f'one transaction deleted {max(p["pruned_rows"] for p in prunes)} rows'
     assert [p['chain_seq'] for p in prunes] == [4, 8, 10]
     assert [p['row_hash'] for p in prunes] == [hashes[4], hashes[8], hashes[10]]
-    # three slices, then one sync of the WAL for all of them before the anchor is moved
-    assert transactions == [False, False, False, True]
+    # three slices, each synced to disk in the worker before it is told to anyone
+    assert transactions == [True, True, True]
     # every slice's checkpoint reaches the SIEM targets in order, the anchor takes the newest
     assert forwarded == [p['cp_seq'] for p in prunes]
     assert anchored == [prunes[-1]['cp_seq']]
@@ -112,3 +112,30 @@ def test_a_run_up_to_the_one_go_size_is_one_transaction_and_past_it_slices(db, m
     _backdate(db, 7)        # the three rows left and four of the new ones: 7 > 6
     db.prune_audit_log('2021-01-01T00:00:00')
     assert [p['pruned_rows'] for p in _prunes(db)] == [6, 4, 3]
+
+
+def test_each_slice_is_on_disk_and_forwarded_before_the_next_one_starts(db, monkeypatch):
+    """MK Dec 2026 - the SIEM targets heard of every slice at the end only: a process that ended
+    between two slices had deleted and signed the first ones and told nobody."""
+    monkeypatch.setattr(PegaProxDB, '_PRUNE_SLICE', 4, raising=False)
+    monkeypatch.setattr(PegaProxDB, '_PRUNE_PAUSE_S', 0, raising=False)
+    monkeypatch.setattr(PegaProxDB, '_PRUNE_ONE_GO', 0, raising=False)
+    _add(db, 14)
+    _backdate(db, 10)
+    events = []
+    real_sync = dbcrypto.sync_wal
+    monkeypatch.setattr(dbcrypto, 'sync_wal', lambda path: events.append('sync') or real_sync(path))
+    monkeypatch.setattr(PegaProxDB, '_forward_checkpoint', lambda self, c: events.append(('sent', c['cp_seq'])))
+    real_insert = PegaProxDB._insert_checkpoint
+
+    def insert(self, cur, cp):
+        events.append('slice')
+        return real_insert(self, cur, cp)
+    monkeypatch.setattr(PegaProxDB, '_insert_checkpoint', insert)
+
+    db.prune_audit_log('2021-01-01T00:00:00')
+
+    seqs = [p['cp_seq'] for p in _prunes(db)]
+    assert len(seqs) == 3
+    assert events == ['slice', 'sync', ('sent', seqs[0]), 'slice', 'sync', ('sent', seqs[1]),
+                      'slice', 'sync', ('sent', seqs[2])], events

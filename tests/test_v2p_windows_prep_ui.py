@@ -114,9 +114,12 @@ def test_the_markup_uses_classes_the_static_build_has_and_says_everything_throug
 
 def test_the_login_goes_along_with_the_start_only_and_dies_with_the_wizard():
     src = _read('web', 'src', 'dashboard.js')
-    body = _slice(src, 'const buildVmwareMigrateBody = (dryRun) => {', 'const v2pReviewIsCurrent')
-    assert ('if (!body.guest_prep) {\n                    delete body.guest_user;\n'
-            '                    delete body.guest_password;') in body
+    # the request of both wizards is built by the form they share (esxi_migrate.js)
+    assert ('const buildVmwareMigrateBody = (dryRun) => v2pMigrateBody(vmwareMigrateForm, vmwareMigrationPlan, '
+            'v2pNicRows, v2pDiskRows, dryRun);') in src
+    body = _slice(_read('web', 'src', 'esxi_migrate.js'), 'function v2pMigrateBody(', 'function v2pGuestPrepPatch(')
+    assert ('if (!body.guest_prep) {\n                delete body.guest_user;\n'
+            '                delete body.guest_password;') in body
     dry = body[body.index('if (dryRun) {'):]
     assert 'delete body.esxi_password;' in dry and 'delete body.guest_password;' in dry
     # closed, or opened for another guest: the login and the per guest choices go
@@ -241,13 +244,20 @@ def wizard_win(browser):
 
 
 def _open_wizard(page, first=True):
+    # Corporate Redesigned opens the guest in a panel of its ESXi page, with Migrate on top
+    # (tests/test_esxi_page_corp_redesigned_ui.py); Modern has it on the guest's Migration tab
+    cr = page.evaluate("() => document.body.getAttribute('data-corp-variant') === 'redesigned'")
     if first:
         page.get_by_text('esx01').first.click()
         page.get_by_text('legacy01').first.wait_for(timeout=8000)
         page.get_by_text('legacy01').first.click()
-        page.locator('button:visible', has_text='Migration').first.wait_for(timeout=8000)
-        page.locator('button:visible', has_text='Migration').first.click()
-    page.locator('button:visible', has_text='Start Migration Wizard').first.click()
+        if not cr:
+            page.locator('button:visible', has_text='Migration').first.wait_for(timeout=8000)
+            page.locator('button:visible', has_text='Migration').first.click()
+    if cr:
+        page.locator('[data-esxi-vm-migrate]').click()
+    else:
+        page.locator('button:visible', has_text='Start Migration Wizard').first.click()
     page.locator('option', has_text='Select cluster...').first.wait_for(state='attached', timeout=5000)
 
 
@@ -279,7 +289,11 @@ def _sent(app):
     return [b for b in _migrate_bodies(app) if not b.get('dry_run')]
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+# Corporate Redesigned has a wizard of its own, with a Windows step: tests/test_esxi_wizard_corp_redesigned_ui.py
+OWN_WIZARD = 'Corporate Redesigned migrates in a wizard of its own, tested in test_esxi_wizard_corp_redesigned_ui.py'
+
+
+@pytest.mark.parametrize('layout', ['modern', pytest.param('corporate-redesigned', marks=pytest.mark.skip(reason=OWN_WIZARD))])
 def test_runtime_a_windows_guest_gets_the_automatic_path_without_being_asked(wizard_win, layout):
     app, page = wizard_win(layout=layout)
     page.locator('[data-v2p-win]').wait_for(timeout=5000)
@@ -408,7 +422,7 @@ def test_runtime_the_login_in_the_guest_is_optional_sent_with_the_start_only_and
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+@pytest.mark.parametrize('layout', ['modern', pytest.param('corporate-redesigned', marks=pytest.mark.skip(reason=OWN_WIZARD))])
 def test_runtime_the_in_guest_preparation_picks_auto_over_live_clone(wizard_win, layout):
     # LW Nov 2026 - Live Clone copies what stage 1 writes (drivers, guest tools) in the downtime;
     # Auto takes Snapshot-Iterative for it and Live Clone where that cannot run (an explicit
@@ -529,7 +543,10 @@ def test_runtime_the_result_says_where_the_boot_disk_ended_up(tasks_app, layout)
     page = app.page
     page.get_by_text('esx01').first.click()
     page.get_by_text('legacy01').first.wait_for(timeout=8000)
-    page.locator('button', has_text='Tasks & Events').first.click()
+    if layout == 'modern':
+        page.locator('button', has_text='Tasks & Events').first.click()
+    else:
+        page.locator('[data-esxi-tab="migrations"]').click()
     badge = page.locator('span[data-v2p-kept-sata]')
     badge.first.wait_for(timeout=8000)
     assert badge.count() == 1 and badge.first.inner_text().strip() == 'stayed on SATA'
@@ -542,7 +559,8 @@ def test_runtime_the_result_says_where_the_boot_disk_ended_up(tasks_app, layout)
     warn.wait_for(timeout=3000)
     assert SATA_WARNING in warn.inner_text()
     page.get_by_text('winscsi01').first.click()
-    page.get_by_text('(m8)').first.wait_for(timeout=8000)
+    # the log card of Modern names the run in brackets, the redesign opens it in its panel
+    (page.get_by_text('(m8)') if layout == 'modern' else page.locator('[data-cr-esxi-run="m8"]')).first.wait_for(timeout=8000)
     page.locator('[data-v2p-twostage-result]', has_text='Boot disk: scsi0 (VirtIO SCSI)').first.wait_for(timeout=3000)
     page.locator('[data-v2p-winprep-result]', has_text='partly done, tried again at the next boot').first.wait_for(timeout=3000)
     assert not app.errors, app.errors

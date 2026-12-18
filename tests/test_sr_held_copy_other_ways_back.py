@@ -92,6 +92,12 @@ def test_a_rollback_of_the_held_copy_is_refused(two, monkeypatch):
     ({'onboot': 1}, True),
     ({'net0': 'virtio=BC:24:11:00:64:00,bridge=vmbr0'}, True),
     ({'revert': 'net0'}, True),
+    # MK Dec 2026 - split as Proxmox VE splits a revert list, and link_down=1 only as an
+    # option of its own
+    ({'revert': 'cores net0'}, True),
+    ({'revert': 'cores;onboot'}, True),
+    ({'revert': 'cores memory'}, False),
+    ({'net0': 'virtio=BC:24:11:00:00:01,bridge=vmbr0,tag=1,mtu=1500,xlink_down=1'}, True),
     ({'onboot': 0}, False),
     ({'net0': 'virtio=BC:24:11:00:64:00,bridge=vmbr1,link_down=1'}, False),
     ({'description': 'salvaged on Monday'}, False),
@@ -209,3 +215,23 @@ def test_a_nic_asked_for_down_is_added_down():
     sent.clear()
     PegaProxManager.add_network(m, 'n1', 100, 'qemu', {'net_id': 'net1', 'bridge': 'vmbr0'})
     assert 'link_down' not in sent[0]['net1'], sent
+
+
+def test_the_cross_cluster_migration_checks_the_guest_before_it_names_the_plan(two):
+    """MK Dec 2026 - a caller who reaches both clusters through other guests got the refusal
+    of the held copy, with the name of its plan, before the check of the guest itself."""
+    db, a, b, admin, user, seed, api = two
+    seed.tenant('tenant_x', clusters=[])
+    seed.vm_acl('site_a', 101, ['carol'], permissions=['vm.view', 'vm.migrate'])
+    seed.vm_acl('site_b', 555, ['carol'], permissions=['vm.view'])
+    carol = api.as_user(seed.user('carol', role='user', tenant_id='tenant_x'))
+    body = {'source_cluster': 'site_a', 'target_cluster': 'site_b', 'vmid': 100, 'vm_type': 'qemu',
+            'source_node': 'n1', 'target_node': 'n1'}
+
+    r = carol.post('/api/cross-cluster-migrate', json=body)
+
+    assert r.status_code == 403, r.get_json()
+    assert r.get_json().get('code') != 'SR_FAILED_OVER' and 'DR' not in r.get_data(as_text=True)
+    # whoever may migrate the guest is told why it stays, as before
+    r = admin.post('/api/cross-cluster-migrate', json=body)
+    assert r.status_code == 409 and r.get_json()['code'] == 'SR_FAILED_OVER'

@@ -324,3 +324,42 @@ def test_the_unit_can_write_the_trigger_the_kernel_log_and_its_marker():
     for k, v in (('NoNewPrivileges', 'yes'), ('ProtectHome', 'yes'), ('PrivateTmp', 'yes'), ('MemoryMax', '64M'),
                  ('TasksMax', '16')):
         assert u[k] == [v], k
+
+
+def test_an_old_abort_waits_for_the_replay_to_reach_the_unmount_of_its_device(node):
+    # MK Dec 2026 - the service starts again after the datastore was unmounted and mounted anew;
+    # reading the ring buffer takes longer than the time an abort waits once the log is live.
+    # The node booted 120 s ago: every line stamped before that is the replay.
+    # The script runs with QUIET 3 s and HOLD 6 s here (0.5 and 2 shipped): the replay of 7 s
+    # in steps of 0.1 s is longer than HOLD, and no gap of a busy CI runner comes near QUIET.
+    with open(os.path.join(PKG, 'ocfs2-jfence')) as fh:
+        script = fh.read()
+    assert script.count('\nQUIET=0.5\n') == 1 and script.count('\nHOLD=2\n') == 1
+    slow = os.path.join(node.state, 'ocfs2-jfence-slow')
+    with open(slow, 'w') as fh:
+        fh.write(script.replace('\nQUIET=0.5\n', '\nQUIET=3\n').replace('\nHOLD=2\n', '\nHOLD=6\n'))
+    major, minor = node.mm.split(':')
+    fill = '\n'.join(f'sleep 0.1; echo "[{51 + k // 4:5d}.{(k % 4) * 250000:06d}] tg3 0000:01:00.0: link up"'
+                      for k in range(70))
+    node.rec('dmesg', f'''\
+        echo "[   50.000000] Aborting journal on device {node.dm}-553."
+        {fill}
+        echo "[   70.000000] ocfs2: Unmounting device ({major},{minor}) on (node 1)"
+        echo "[   71.000000] ocfs2: Mounting device ({major},{minor}) on (node 1, slot 0) with ordered data mode."
+        sleep 1
+    ''')
+    out = subprocess.run([os.path.join(node.real, 'bash'), slow], capture_output=True, text=True, env=node.env(),
+                         timeout=90)
+    assert out.returncode == 0, (out.stdout, out.stderr)
+    assert _fenced(node) == '' and not os.path.exists(node.path(MARKER)), out.stdout
+
+
+def test_a_marker_whose_writes_failed_is_not_put_in_place(node):
+    # MK Dec 2026 - a write that fails (here: no byte may be written) before a mode change that
+    # works left an empty marker in place; the fence itself still goes on
+    _play(node, _abort(node.dm))
+    out = subprocess.run([os.path.join(node.real, 'bash'), '-c', 'trap "" XFSZ; ulimit -f 0; exec "$0" "$1"',
+                          os.path.join(node.real, 'bash'), os.path.join(PKG, 'ocfs2-jfence')],
+                         capture_output=True, text=True, env=node.env(), timeout=60)
+    assert 'could not be written' in out.stdout and 'SysRq b' in out.stdout, out.stdout
+    assert os.listdir(node.path('var/lib/pegaprox-ocfs2')) == []

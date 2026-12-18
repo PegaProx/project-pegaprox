@@ -150,6 +150,8 @@ class VncPollSession:
         self._buf_cond = threading.Condition(self._buf_lock)
         # #713 — serialise SSL_read (the pump) and SSL_write (send) on the one pve_ws
         self._pve_io_lock = threading.Lock()
+        # MK Dec 2026 - its place on the console budgets (realtime.hold_console), let go in stop()
+        self.console_key = None
         self._pump = gevent.spawn(self._pump_loop)
 
     # ─────────────────────────────────────────────────────────────────
@@ -258,6 +260,17 @@ class VncPollSession:
         except Exception: pass
         with self._buf_cond:
             self._buf_cond.notify_all()
+        # a close, the reaper, a failed send: each ends here, and the console counts no more
+        if self.console_key is not None:
+            from pegaprox.utils.realtime import release_websocket
+            release_websocket(self.console_key)
+            self.console_key = None
+
+
+def end_later(poll_id):
+    """End the session `poll_id` from outside its requests (realtime.HeldConsole): in a greenlet
+    of its own, as the caller holds the console registry."""
+    gevent.spawn(drop, poll_id)
 
 
 # ─────────────────────────────────────────────────────────────────

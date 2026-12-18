@@ -85,7 +85,8 @@ def _used_keys():
 # -- source ------------------------------------------------------------------------------------
 
 def test_the_new_strings_are_their_own_keys():
-    assert len(_used_keys()) == 24, _used_keys()
+    # MK Dec 2026 - 25 with the line of a node its OCFS2 rejoin job takes out of maintenance
+    assert len(_used_keys()) == 25, _used_keys()
 
 
 @pytest.mark.parametrize('lang', LANGS)
@@ -273,6 +274,21 @@ def test_runtime_a_cancel_lists_what_it_could_not_undo(ui, layout):
     assert ('DELETE', ROLLING) in app.server.calls
     assert 'Rolling Update Cancelled' in app.page.locator('body').inner_text()
     _shot(app, f'rolling-cancel-report-{layout}')
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_node_its_ocfs2_rejoin_takes_out_is_named_with_the_job(ui):
+    # MK Dec 2026 - no node page to go to: the rejoin job takes it out once its datastores are back
+    app = ui(layout='modern', cancel_report=[{'kind': 'maintenance', 'node': 'pve1', 'pending': True,
+                                              'job': '0123456789abcdef'}])
+    banner = _paused_banner(app, 'modern')
+    banner.locator('[data-testid="rolling-cancel"]').click()
+    report = app.page.locator('[data-testid="rolling-cancel-report"]')
+    report.wait_for(timeout=8000)
+    text = report.inner_text()
+    assert ('pve1 is still in maintenance and leaves it through the OCFS2 rejoin job 0123456789abcdef once its '
+            'datastores are mounted again') in text
+    assert 'take it out on its node page' not in text
     assert not app.errors, app.errors
 
 

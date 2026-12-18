@@ -101,6 +101,19 @@ def test_a_report_that_never_comes_counts_until_the_agent_answered(lab, monkeypa
     assert any('its first boot task did not report: the downtime is that or more' in ln for ln in t.log_lines)
 
 
+def test_a_partial_report_is_no_network_that_is_back(lab, monkeypatch):
+    # MK Dec 2026 - "Windows is up" and an exact figure for a report that said not every address is back
+    lb = lab()
+    t0 = _guest(lb, monkeypatch, agent_after=120, report_after=400)
+    monkeypatch.setitem(FB, 'state', 'partial')
+    t = _prepared()
+    ts.live_started(lb.pve, t, 'boot', t0 - 60, 'the source stopped')
+    ts.live_wait(t)
+    assert not any(re.search(r'Windows is up \d+s', ln) for ln in t.log_lines), t.log_lines
+    assert any('its first boot task reported partial: not every address is back, the downtime is that or more' in ln
+               for ln in t.log_lines), t.log_lines
+
+
 def test_an_agent_that_never_answers_leaves_the_start_and_says_so(lab, monkeypatch):
     lb = lab()
     t0 = _guest(lb, monkeypatch, agent_after=None)

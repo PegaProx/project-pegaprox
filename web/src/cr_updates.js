@@ -561,10 +561,13 @@
             return { code, node, message: typeof d.message === 'string' ? d.message : '', accept, typed: accept && code === 'ocfs2_domain_small' };
         }
         // the body of the resume that accepts it, or null while the typed name is not the node's
+        // LW Dec 2026 - hold: the node and code of the hold the dialog showed, for the server to hold it
+        // against the pause of the moment; a run held elsewhere since is no hold this accepts
         function crUpdOcfs2Accept(hold, typed) {
             if (!hold || !hold.accept) return null;
-            if (!hold.typed) return { accept_ocfs2_risk: true };
-            return String(typed || '').trim() === hold.node ? { accept_ocfs2_risk: true, typed: [hold.node] } : null;
+            const shown = { node: hold.node, code: hold.code };
+            if (!hold.typed) return { accept_ocfs2_risk: true, hold: shown };
+            return String(typed || '').trim() === hold.node ? { accept_ocfs2_risk: true, typed: [hold.node], hold: shown } : null;
         }
 
         // quorumExtra: what stands next to Continue anyway while the run is held for its quorum
@@ -583,6 +586,10 @@
                     .replace('{expected}', String(d.expected ?? '-')).replace('{needed}', String(d.needed ?? '-'));
             };
             const undone = (item) => {
+                // LW Dec 2026 - pending: the node leaves maintenance through its OCFS2 rejoin job, nothing to do by hand
+                if (item.kind === 'maintenance' && item.pending && item.job) {
+                    return t('rollRunUndoneMaintRejoin').replace('{node}', item.node || '-').replace('{job}', String(item.job));
+                }
                 if (item.kind === 'maintenance') return t('rollRunUndoneMaint').replace('{node}', item.node || '-');
                 if (item.kind === 'ha_rules') return t('rollRunUndoneRules').replace('{rules}', (item.rules || []).join(', '));
                 if (item.kind === 'guests_stay') return t('rollRunUndoneGuests').replace('{count}', item.count || 0).replace('{node}', item.node || '-');

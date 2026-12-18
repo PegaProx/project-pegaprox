@@ -131,8 +131,11 @@ def test_a_part_for_no_route_is_left_out_with_a_warning(api, monkeypatch, caplog
     ((ROUTE, 'GET'), {'description': 'upper case method'}),
     (('api/pegaprox/openapi.json', 'get'), {'description': 'no leading slash'}),
     (ROUTE, {'description': 'not keyed by path and method'}),
+    ((ROUTE, 'get'), {'query': [{'name': 'members'}]}),
+    ((ROUTE, 'get'), {'query': [{'name': 'members', 'schema': {'type': 'string'}},
+                                {'name': 'members', 'schema': {'type': 'integer'}}]}),
 ], ids=['permissions', 'security', 'auth', 'query-in', 'query-name', 'status', 'empty-text', 'answers-list',
-        'description-type', 'empty', 'method-case', 'path', 'key'])
+        'description-type', 'empty', 'method-case', 'path', 'key', 'query-no-schema', 'query-twice'])
 def test_a_part_cannot_set_what_the_route_table_decides(monkeypatch, key, part):
     _extra(monkeypatch, {key: part})
     with pytest.raises(ValueError):
@@ -185,6 +188,23 @@ def test_the_generator_refuses_to_write_with_a_broken_part(api, monkeypatch, tmp
     with pytest.raises(ValueError):
         gen.main(['-o', str(out)])
     assert not out.exists()
+
+
+def test_the_generator_refuses_to_write_with_a_part_for_no_route(api, monkeypatch, tmp_path):
+    """MK Dec 2026 - the served description leaves it out with a warning; the file would have
+    gone out without it while the count said it was in."""
+    monkeypatch.setattr(pegaprox.app, 'create_app', lambda: api.app)
+    _extra(monkeypatch, {(f'{BASE}/nowhere', 'get'): {'description': 'a route that was renamed'}})
+    out = tmp_path / 'openapi.json'
+    with pytest.raises(ValueError, match='nothing serves'):
+        gen.main(['-o', str(out)])
+    assert not out.exists()
+
+
+def test_a_query_parameter_may_share_its_name_with_a_path_parameter(monkeypatch):
+    _extra(monkeypatch, {('/api/clusters/{cluster_id}/pp-test', 'get'): {
+        'query': [{'name': 'cluster_id', 'schema': {'type': 'string'}}]}})
+    assert ('/api/clusters/{cluster_id}/pp-test', 'get') in hand_written_parts()
 
 
 def test_the_generator_writes_the_parts_and_reports_in_english(api, monkeypatch, tmp_path, capsys, committed):

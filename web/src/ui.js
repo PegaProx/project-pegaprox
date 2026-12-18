@@ -1369,15 +1369,19 @@
         // Notification Toast
         // LW: Simple toast - auto-closes after 3s
         // tried 5s but users complained it was too long
-        function Toast({ message, type = 'success', onClose }) {
+        // LW Dec 2026 - sticky: no timer, it goes with its close button only
+        function Toast({ message, type = 'success', onClose, sticky = false }) {
+            const { t } = useTranslation();
             useEffect(() => {
+                if (sticky) return undefined;
                 const timer = setTimeout(onClose, 3000);  // 3000ms = 3s
                 return() => clearTimeout(timer);
-            }, [onClose]);
+            }, [onClose, sticky]);
 
             // NS: ternary hell but it works lol
             return(
-                <div className={`toast-enter flex items-center gap-3 px-4 py-3 rounded-lg border ${
+                <div role={sticky ? 'alert' : undefined} data-toast-sticky={sticky ? '' : undefined} style={sticky ? { maxWidth: 480 } : undefined}
+                    className={`toast-enter flex items-center gap-3 px-4 py-3 rounded-lg border ${
                     type === 'success' 
                         ? 'bg-green-500/10 border-green-500/30 text-green-400' 
                         : type === 'error'
@@ -1386,6 +1390,11 @@
                 }`}>
                     {type === 'success' ? <Icons.Check /> : type === 'error' ? <Icons.X /> : <Icons.Activity />}
                     <span className="text-sm font-medium">{message}</span>
+                    {sticky && (
+                        <button type="button" onClick={onClose} className="shrink-0 opacity-70 hover:opacity-100" aria-label={t('close')} data-toast-close="">
+                            <Icons.X />
+                        </button>
+                    )}
                 </div>
             );
         }

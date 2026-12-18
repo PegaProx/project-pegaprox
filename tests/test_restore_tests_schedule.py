@@ -490,9 +490,10 @@ def test_without_a_confirmed_lease_nothing_is_restored(clusters, monkeypatch, db
 def test_an_instance_that_stopped_being_active_stops_the_run(clusters, monkeypatch, db):
     from pegaprox.core import ha
     clusters['c1'] = _Mgr([_g(100), _g(101)], {'pbs': [_bk(100, 2), _bk(101, 2)]})
-    answers = iter([True, False])
-    monkeypatch.setattr(ha, 'is_active', lambda: next(answers))
     calls = []
+    # active until the first test ran: a second answer taken by anything else that asks
+    # (a background loop of the process) does not move the run on
+    monkeypatch.setattr(ha, 'is_active', lambda: not calls)
     monkeypatch.setattr(bv, 'run_verification', lambda m, p: calls.append(p['vmid']) or {'id': 'x', 'status': 'passed'})
     RT._run_slot(SUNDAY, POLICY)
     assert len(calls) == 1 and recovery.load_state()['last_run']['state'] == 'stopped'

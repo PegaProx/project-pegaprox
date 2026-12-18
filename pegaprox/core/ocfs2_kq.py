@@ -346,6 +346,11 @@ def _plan_qualify(p, reaches):
                                               f"{pre.get('threshold')} % memory.", node))
     variant = 'running' if kernel == running else 'candidate'
     sids = sorted(s['storeid'] for s in d['datastores'])
+    if not sids:
+        # MK Dec 2026 - the checks write and read on a datastore: without one the job would
+        # reboot the node and stop at the first check, the node left in maintenance
+        p.add(_item('kq_no_datastore', 'refusal', 'The domain has no datastore: the kernel check writes and reads '
+                                                  'on one. Add a datastore first.'))
     p.add(_item('kq_support_note', 'info', SUPPORT_NOTE))
     for issue in ocfs2_kernels.issues(kernel):
         p.add(_item('kq_known_issue', 'info', f"{kernel} has a known OCFS2 issue that this check does not test for: "
@@ -851,14 +856,23 @@ class _Qualify:
         self.mark('soak', True, f'{self.soak} minutes without a heartbeat stall, a failed region or a kernel error')
 
     def still_on(self):
-        """The kernel the node runs, read on a login of its own right before the entry is
-        written; another one fails the soak."""
+        """The kernel the node runs and the boot it is in, read right before the entry is
+        written; another kernel or another boot fails the soak. MK Dec 2026 - a reboot into the
+        same kernel after the last soak sample passed on the release alone: the boot that ran the
+        checks did not last the check, and that is no pass. A boot id that cannot be read rates
+        nothing."""
         self.drop(self.node)
         r = self.on(self.node, ocfs2_steps.kernel_read())
         if not r.get('ok'):
             raise nodejobs.StepFailed('finish', f"What {self.node} runs could not be read: {r.get('error')}")
         if r['running'] != self.kernel:
             raise _Failed('soak', f"{self.node} rebooted during the soak: it runs {r['running']} now")
+        _k, boot = self.boot_of()
+        if not self.boot_id or not boot:
+            raise nodejobs.StepFailed('finish', f'Which boot {self.node} is in could not be read: {self.kernel} is '
+                                                f'not rated')
+        if boot != self.boot_id:
+            raise _Failed('soak', f'{self.node} rebooted during the soak: it is in another boot of {self.kernel} now')
 
     def rejoin(self, step):
         """The node back into the domain as the rejoin job brings it: marker off, SAN unit and
@@ -1103,13 +1117,15 @@ def run_qualify(run, plan):
     except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_steps.StepError) as e:
         msg = getattr(e, 'message', str(e))
         q.scratch_back()
-        FL._end(run, q.trail, getattr(e, 'step', step), msg, 'ocfs2.kernel.check', q.what)
-        _after_rollback(q)
+        # MK Dec 2026 - the way out of maintenance under the job's claim, before its row ends: a
+        # job that started once the row had ended met a node this one still changed
+        FL._end(run, q.trail, getattr(e, 'step', step), msg, 'ocfs2.kernel.check', q.what,
+                before_finish=lambda: _after_rollback(q))
     except Exception as e:
         log.error(f"[OCFS2] kernel check {run.id} broke off at {step}: {type(e).__name__}: {e}", exc_info=True)
         q.scratch_back()
-        FL._end(run, q.trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.kernel.check', q.what)
-        _after_rollback(q)
+        FL._end(run, q.trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.kernel.check', q.what,
+                before_finish=lambda: _after_rollback(q))
     finally:
         nodejobs.close_all(q.shells)
 
@@ -1128,8 +1144,9 @@ def _after_rollback(q):
         try:
             if q.mgr.exit_maintenance_mode(q.node, who=q.run.user or 'system', ocfs2='checked'):
                 q.note(out='no')
-                if step == 'maintenance':
-                    q.guests_back()
+                # the guests come back whenever the node is out of maintenance again and the
+                # admin asked for it, after a failed leave, pin or reboot as well
+                q.guests_back()
         except Exception as e:
             log.warning(f"[OCFS2] {q.node} stays in maintenance after its kernel check: {e}")
     q.note(step='stopped')

@@ -198,6 +198,32 @@ def test_a_next_id_range_that_refuses_the_tenant_range_says_so():
     assert pve.asked == [2000]
 
 
+class _Enforcing(Pve):
+    """A cluster whose datacenter option next-id enforces its range, and says so."""
+
+    def _api_get(self, url, **kw):
+        if url.endswith('/cluster/options') and self.enforce:
+            return _Resp({'next-id': {'lower': self.enforce[0], 'upper': self.enforce[1], 'enforce': 1}})
+        return super()._api_get(url, **kw)
+
+
+def test_the_automatic_vmid_is_searched_where_the_tenant_and_the_next_id_range_meet():
+    """MK Dec 2026 - tenant 100-200, Proxmox VE enforcing 150-199: the pick asked about 100,
+    got the range refusal and gave up; past it, 25 tries end before 150."""
+    pve = _Enforcing(taken={150})
+    pve.enforce = (150, 200)
+    got, why = tvmid.allocate(pve, _task(start=100, end=200, strict=True))
+    assert (got, why) == (151, None) and pve.asked == [151]
+
+
+def test_a_tenant_range_the_next_id_range_leaves_nothing_of_is_refused_without_asking():
+    pve = _Enforcing()
+    pve.enforce = (100, 1000)
+    got, why = tvmid.allocate(pve, _task(start=2000, end=2999, strict=True))
+    assert got is None and 'tenant range 2000-2999' in why and 'next-id range is 100-999' in why
+    assert pve.asked == []
+
+
 def test_unreadable_guests_pick_no_vmid_in_a_range():
     pve = Pve()
     pve.listed = 'fail'

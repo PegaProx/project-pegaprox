@@ -296,12 +296,21 @@ def _bond_problems(bond):
 
     members, flt = bond.get('members'), bond.get('filter')
     macs = None
-    if members and flt:
+    # MK Dec 2026 - the type of a key that is there, whatever its value: members = false
+    # next to a filter passed, and the installer, which wants a list, refused the file on
+    # the machine. An empty list or table is fine, the installer reads that as absent
+    shape_errors = []
+    if 'members' in bond and not isinstance(members, list):
+        shape_errors.append('[network.bond] "members" must be a list of at least two MAC addresses')
+    if 'filter' in bond and not (isinstance(flt, dict) and all(isinstance(v, str) for v in flt.values())):
+        shape_errors.append('[network.bond] "filter" must map udev properties to patterns, '
+                            'e.g. filter.ID_NET_NAME = "enp65s0f*"')
+    if shape_errors:
+        errors.extend(shape_errors)
+    elif members and flt:
         errors.append('[network.bond] has both "members" and "filter" - the installer takes one')
     elif flt:
-        if not (isinstance(flt, dict) and all(isinstance(v, str) for v in flt.values())):
-            errors.append('[network.bond] "filter" must map udev properties to patterns, '
-                          'e.g. filter.ID_NET_NAME = "enp65s0f*"')
+        pass        # its shape is checked above; the members are only known on the machine
     elif not isinstance(members, list) or len(members) < 2:
         errors.append('[network.bond] needs "members" (at least two MAC addresses) or a "filter"')
     else:
@@ -1829,12 +1838,17 @@ def serve_answer():
                       _hash_token(callback_token), now, now,
                       'failed' if too_old else 'installing', too_old)
         if existing:
+            # MK Dec 2026 - a refused fetch hands no callback token out, so it keeps the one
+            # an earlier fetch of this machine was given: should that install still be
+            # running after all, its report still lands on the run (NULL keeps the column)
+            update_values = run_values[:5] + (None if too_old else run_values[5],) + run_values[6:]
             c.execute('''UPDATE auto_install_runs
                             SET hostname = ?, product = ?, version = ?,
                                 system_info = ?, client_ip = ?,
-                                callback_token_hash = ?, started_at = ?, updated_at = ?,
+                                callback_token_hash = COALESCE(?, callback_token_hash),
+                                started_at = ?, updated_at = ?,
                                 status = ?, message = ?
-                          WHERE id = ?''', run_values + (existing['id'],))
+                          WHERE id = ?''', update_values + (existing['id'],))
         else:
             c.execute('''INSERT INTO auto_install_runs
                            (hostname, product, version, system_info, client_ip,

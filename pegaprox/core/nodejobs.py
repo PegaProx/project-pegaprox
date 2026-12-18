@@ -168,7 +168,7 @@ def exec_bounded(client, cmd, data, timeout, limit):
     timer = threading.Timer(max(1.0, deadline), cut)
     timer.daemon = True
     timer.start()
-    broke = []
+    broke, fed = [], []
     try:
         try:
             stdin, stdout, stderr = client.exec_command(cmd, timeout=timeout)
@@ -181,14 +181,26 @@ def exec_bounded(client, cmd, data, timeout, limit):
             if data:
                 stdin.write(data)
                 stdin.flush()
-        except (OSError, EOFError):
-            pass                         # the exit status says what happened
+        except (OSError, EOFError) as e:
+            # MK Dec 2026 - a script that got half its input may still exit 0: that is no
+            # answer to what was sent
+            fed.append(e)
         try:
             stdin.channel.shutdown_write()
         except Exception:
             pass
+        # stderr drained beside stdout: both share the channel's window, and a command that
+        # fills it with stderr first would wait for a reader of stderr while this one waits
+        # for the end of stdout, until the deadline
+        box = {}
+        drain = threading.Thread(target=lambda: box.setdefault('err', read_capped(stderr, NODE_ERR_MAX,
+                                                                                  cut=broke)),
+                                 daemon=True, name='node-stderr')
+        drain.start()
         out = read_capped(stdout, limit, cut=broke)
-        err = read_capped(stderr, NODE_ERR_MAX, cut=broke)
+        # the deadline closes the channel, which ends this read as well
+        drain.join(max(1.0, deadline) + 5)
+        err = box.get('err', '')
         rc = stdout.channel.recv_exit_status()
     finally:
         timer.cancel()
@@ -196,6 +208,8 @@ def exec_bounded(client, cmd, data, timeout, limit):
         raise socket.timeout(f'no answer within {timeout} s')
     if broke:
         raise ConnectionError(f'the answer broke off ({type(broke[0]).__name__})')
+    if fed:
+        raise ConnectionError(f'the input did not reach the command ({type(fed[0]).__name__})')
     return rc, out, err
 
 

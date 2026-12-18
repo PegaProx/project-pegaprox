@@ -11,6 +11,7 @@ Qm is qm on the node for one VM (set, delete, config, disk unlink, the sed that 
 unusedN line), Pve the Proxmox API with the guest agent. Both are used by the end-to-end runs of
 test_v2p_windows_auto.py as well.
 """
+import json
 import re
 import shlex
 import time
@@ -460,6 +461,121 @@ def test_a_refused_first_start_is_the_callers_failure_only_when_it_wanted_the_gu
     assert 'scsi30' not in lb.qm.conf
 
 
+class _StuckPve(Pve):
+    """A guest that neither shuts down nor stops once it ran"""
+
+    def _api_post(self, url, data=None, **kw):
+        was = self.running
+        got = super()._api_post(url, data, **kw)
+        if url.endswith(('/status/shutdown', '/status/stop')):
+            self.running = was
+        return got
+
+
+def test_a_vm_that_cannot_be_stopped_keeps_its_disks_and_its_outcome_unresolved(lab):
+    # MK Dec 2026 - the switch went on under a guest that still ran, and start after off said stopped
+    lb = lab(files=FILES)
+    lb.pve = _StuckPve(lb.qm, files=FILES)
+    t = _staged(lb)
+    before = dict(lb.qm.disks())
+    outcome, why = ts.boot(lb.pve, t)
+    assert outcome == 'unknown' and 'could not be stopped' in why
+    assert lb.qm.disks() == before and lb.pve.boots == ['order=sata0']
+    assert t._two_stage['state'] == 'unsettled' and t._two_stage['boot_disk'] == 'sata0'
+    assert any('could not be stopped' in w and 'left as they are' in w for w in t.warnings), t.warnings
+
+
+def test_a_vm_without_an_agent_that_cannot_be_stopped_keeps_its_data_disks_where_they_are(lab):
+    lb = lab(disks=2, agent_boots=())
+    lb.pve = _StuckPve(lb.qm)
+    t = _staged(lb)
+    assert ts.boot(lb.pve, t)[0] == 'unknown'
+    assert lb.qm.disks()['scsi1'] == DATA_VOL and 'sata1' not in lb.qm.disks()
+
+
+def test_a_boot_disk_on_no_drive_after_a_failed_switch_is_not_started(lab):
+    lb = lab(files=FILES)
+    t = _staged(lb)
+    lb.qm.fail = ['--scsi0', '--sata0']
+    assert ts.boot(lb.pve, t) == ('stopped', '')
+    assert lb.pve.boots == ['order=sata0'], 'started without its boot disk'
+    assert BOOT_VOL in [v for k, v in lb.qm.conf.items() if k.startswith('unused')]
+    assert t._two_stage['state'] == 'unattached'
+    assert not any('It stays on sata0' in w for w in t.warnings)
+    assert any('unused disk' in w for w in t.warnings)
+
+
+def test_a_boot_disk_a_failed_delete_took_off_its_drive_is_said(lab):
+    # the delete answered with an error after it had taken the drive away: no step of the move
+    # warned, and the stopped VM had no word on where its boot disk went
+    lb = lab(files=FILES)
+    t = _staged(lb)
+    real = lb.qm.handle
+
+    def handle(cmd):
+        if '--delete sata0' in cmd:
+            real(cmd)
+            return 1, 'qm said something odd'
+        return real(cmd)
+    lb.qm.handle = handle
+    assert ts.boot(lb.pve, t) == ('stopped', '')
+    assert lb.pve.boots == ['order=sata0'], 'started without its boot disk'
+    assert t._two_stage['state'] == 'unattached'
+    assert [w for w in t.warnings if BOOT_VOL in w and 'on no drive' in w], t.warnings
+
+
+def test_a_second_boot_whose_disk_cannot_go_back_is_not_said_to_be_on_sata(lab):
+    lb = lab(files=FILES, agent_boots=(1,))
+    t = _staged(lb)
+    real = lb.qm.handle
+
+    def handle(cmd):
+        # the way back to sata0 is refused once the switch to scsi0 went through
+        if '--sata0' in cmd and lb.qm.conf.get('scsi0', '').startswith(BOOT_VOL) is False and len(lb.pve.boots) == 2:
+            lb.qm.cmds.append(cmd.replace(' 2>&1', ''))
+            return 255, 'qm said no'
+        return real(cmd)
+    lb.qm.handle = handle
+    assert ts.boot(lb.pve, t) == ('stopped', '')
+    assert lb.pve.boots == ['order=sata0', 'order=scsi0'], 'started again from a disk on no drive'
+    assert not any('back on sata0' in w for w in t.warnings)
+    assert t._two_stage['state'] in ('unattached', 'unsettled')
+
+
+def test_a_start_that_may_still_be_under_way_is_not_called_stopped(lab, monkeypatch):
+    lb = lab(agent_boots=())
+    t = _staged(lb)
+    real = v2p._start_target_vm
+    answers = []
+
+    def start(pve_mgr, task, *a, **kw):
+        answers.append(1)
+        if len(answers) == 2:
+            return 'unknown', 'the start task did not end within 300s'
+        return real(pve_mgr, task, *a, **kw)
+    monkeypatch.setattr(v2p, '_start_target_vm', start)
+    assert ts.boot(lb.pve, t) == ('unknown', 'the start task did not end within 300s')
+    assert any('is not known' in w for w in t.warnings)
+
+
+def test_a_data_disk_that_could_not_be_attached_anywhere_keeps_its_unused_line(lab):
+    lb = lab(disks=2, agent_boots=())
+    t = _staged(lb)
+    lb.qm.fail = ['--sata1', '--scsi1']
+    ts.boot(lb.pve, t)
+    assert DATA_VOL in [v for k, v in lb.qm.conf.items() if k.startswith('unused')], lb.qm.conf
+    assert any(DATA_VOL in w and 'Attach it as scsi1 by hand' in w for w in t.warnings), t.warnings
+
+
+def test_a_temporary_disk_that_could_not_be_removed_stays_recorded(lab):
+    lb = lab(files=FILES)
+    t = _staged(lb)
+    lb.qm.fail = ['disk unlink']
+    ts.boot(lb.pve, t)
+    assert t._two_stage['temp'] == 'scsi30'
+    assert any('temporary disk scsi30 could not be removed' in w for w in t.warnings)
+
+
 # --------------------------------------------------------------------------- Live Mirror
 
 def test_live_mirror_skips_it_and_restores_the_controller_and_the_nics(lab):
@@ -522,3 +638,72 @@ def test_virtio_nics_stay_only_when_the_guest_gets_netkvm(lab, staged, prepared,
     assert lb.qm.conf['net0'] == ('virtio=BC:24:11:00:00:01,bridge=vmbr0' if virtio
                                   else 'vmxnet3=BC:24:11:00:00:01,bridge=vmbr0')
     assert any('VirtIO network left out' in w for w in t.warnings) is not virtio
+
+
+def test_each_nic_gets_the_model_its_own_source_nic_had(lab):
+    # MK Dec 2026 - an e1000 and a vmxnet3 of the source both came back as the first one's model
+    from pegaprox.core import v2p_winprep
+    lb = lab()
+    lb.qm.conf['net1'] = 'virtio=BC:24:11:00:00:02,bridge=vmbr1'
+    t = _task(drivers=False)
+    t._nics_switched, t._source_nic_model = True, 'e1000'
+    t._source_nics = [{'pve_model': 'e1000'}, {'pve_model': 'vmxnet3'}]
+    v2p_winprep.after_injection(lb.pve, t)
+    assert lb.qm.conf['net0'] == 'e1000=BC:24:11:00:00:01,bridge=vmbr0'
+    assert lb.qm.conf['net1'] == 'vmxnet3=BC:24:11:00:00:02,bridge=vmbr1'
+    assert t._nics_switched is False and t._net_model == 'vmxnet3'
+    assert not v2p_winprep.uninstall_tools_ok(t), 'a NIC on vmxnet3 keeps the ESXi guest tools'
+
+
+def test_a_nic_that_could_not_be_set_back_keeps_the_fallback_pending(lab):
+    from pegaprox.core import v2p_winprep
+    lb = lab(fail=['--net1'])
+    lb.qm.conf['net1'] = 'virtio=BC:24:11:00:00:02,bridge=vmbr1'
+    t = _task(drivers=False)
+    t._nics_switched, t._source_nic_model = True, 'vmxnet3'
+    v2p_winprep.after_injection(lb.pve, t)
+    assert lb.qm.conf['net0'].startswith('vmxnet3=') and lb.qm.conf['net1'].startswith('virtio=')
+    assert t._nics_switched is True
+    assert any('net1 (vmxnet3) could not be set back' in w for w in t.warnings), t.warnings
+    # a later call does the rest
+    lb.qm.fail = []
+    v2p_winprep.keep_source_nics(lb.pve, t, 'the drivers were not staged')
+    assert lb.qm.conf['net1'].startswith('vmxnet3=') and t._nics_switched is False
+
+
+def test_a_config_that_cannot_be_read_leaves_the_nics_pending(lab):
+    from pegaprox.core import v2p_winprep
+    lb = lab(fail=['qm config'])
+    t = _task(drivers=False)
+    t._nics_switched, t._source_nic_model = True, 'vmxnet3'
+    v2p_winprep.keep_source_nics(lb.pve, t, 'the drivers were not staged')
+    assert t._nics_switched is True and lb.qm.conf['net0'].startswith('virtio=')
+    assert any('config could not be read' in w for w in t.warnings)
+
+
+class _RetryingGuest(Pve):
+    """The first boot task reports partial in the first boot and applied in the second"""
+    PATH = r'C:\ProgramData\KVMMigration\firstboot.json'
+
+    def _api_get(self, url, params=None, **kw):
+        if url.endswith('/agent/file-read') and params['file'] == self.PATH:
+            n = len(self.boots)
+            ok = n >= 2
+            return Resp({'content': json.dumps({
+                'version': 1, 'run': 't1', 'platform': 'kvm', 'state': 'applied' if ok else 'partial', 'boots': n,
+                'tools': 'removed', 'devices': 'removed',
+                'adapters': [{'n': 1, 'ip': '10.0.0.5', 'index': '12', 'by': 'mac', 'applied': ok,
+                              **({} if ok else {'why': 'netsh exit code 1'})}]})})
+        return super()._api_get(url, params, **kw)
+
+
+def test_a_partial_first_boot_is_read_again_after_the_next_boot_and_its_warning_goes(lab):
+    lb = lab()
+    lb.pve = _RetryingGuest(lb.qm)
+    t = _staged(lb)
+    assert ts.boot(lb.pve, t) == ('running', '')
+    from pegaprox.core import v2p_winprep
+    st = v2p_winprep.state(t)
+    assert st['first_boot'] == 'applied' and st['first_boot_boots'] == 2
+    assert not any('could not be put back' in w for w in t.warnings), t.warnings
+    assert any('static IPv4 10.0.0.5 is on interface 12' in ln for ln in t.log_lines)

@@ -1280,7 +1280,7 @@ def test_one_ha_standby_branch_in_the_dashboard_authfetch(dash):
     # the caller's own error toast with the same words replaces the first (review: a
     # dropped copy took a retry's failure off the screen with the first toast's timer)
     toast = _block(dash, 'const addToast = (message, type = ', '};')
-    assert '[...prev.filter(x => x.message !== message || x.type !== type), { id, message, type }]' in toast
+    assert '[...prev.filter(x => x.message !== message || x.type !== type), { id, message, type, sticky }]' in toast
     assert 'prev.some(' not in toast
 
 
@@ -1881,11 +1881,12 @@ def test_esxi_pbs_and_the_add_buttons_stay_on_the_active(dash):
     # the way to the settings of an ESXi server that refuses its password, too (#1142)
     at = dash.index('<button onClick={() => openVmwareEdit(selectedVMware)} data-esxi-error-edit')
     assert "{vmwareError?.code === 'UPSTREAM_AUTH' && isAdmin && !haReadOnly && (" in dash[at - 160:at]
-    for head in ('const vmwarePowerAction = async (vmId, action) => {',
+    # asked: the ESXi page of Corporate Redesigned asked in a dialog of its own, the guard comes first all the same
+    for head in ('const vmwarePowerAction = async (vmId, action, asked = false) => {',
                  'const vmwareSnapshotAction = async (vmId, action, data = {}) => {',
                  'const toggleVMwareDRS = async (vmwId, clusterId, enabled, automation) => {',
                  'const toggleVMwareHA = async (vmwId, clusterId, enabled) => {',
-                 'const handleDeleteVMware = async (vmwId) => {'):
+                 'const handleDeleteVMware = async (vmwId, asked = false) => {'):
         _guarded_before(_block(dash, head, '\n            };'), 'confirm(', 'authFetch(', 'setVmwareActionLoading(')
     # every power button, list and detail, and the HA/DRS switches sit behind the flag
     for call in ("onClick={() => vmwarePowerAction(vm.vm || vm.vm_id || vm.id, 'start')}",
@@ -2130,8 +2131,10 @@ def test_compliance_stays_a_reading_tab_on_a_standby(dash):
     # holds() decides this tab (and the sub tabs of it, with the change plans' request button),
     # whether a standby offers a console on the active, the console entries of a member
     # that opens them itself, whether the Corporate Redesigned dashboard reads the audit trail,
-    # and whether its template sub tab reads the blueprints, the one of Modern too (#1220; writing them asks can())
-    assert len(re.findall(r'\bholds\(', dash)) == 12
+    # and whether its template sub tab reads the blueprints, the one of Modern too (#1220; writing them asks can()),
+    # and what its ESXi page reads: the runs of the host (for every tab, and of every host for All migrations),
+    # the snapshots of a guest and the ESXi events of the audit log
+    assert len(re.findall(r'\bholds\(', dash)) == 16
     assert 'const onActiveItems = (permission, search, disabled = false) => !holds(permission) ? [] : [{' in dash
     assert 'const menuAllows = (i) => !i.perm || (i.console ? holds(i.perm) : can(i.perm));' in dash
     drift = _function(dash, 'DriftTab')
@@ -2291,7 +2294,7 @@ def test_runtime_esxi_and_the_add_buttons_on_a_standby(open_app, role):
     page.wait_for_timeout(300)
     detail = _labels(page)
     assert bool(detail & ESXI_POWER) != standby, sorted(detail & ESXI_POWER)
-    # the more-actions menu (rename, clone, migrate, delete) is in the page, shown on hover
+    # Migrate to Proxmox is a button of the guest's header, rename, clone and delete open from its gear
     assert (page.get_by_text('Migrate to Proxmox').count() == 0) == standby
     page.locator('button', has_text='Snapshots').first.click()
     page.wait_for_timeout(200)
