@@ -58,8 +58,9 @@ else its device path. The name is at most 255 characters.
 - One SMART request per disk per pass, one list per node that runs no smartctl, and one
   request per cluster for its nodes. A cluster lends at most 64 online nodes to a pass, so
   200 nodes with 8 disks each are 1,600 SMART requests in a pass only where no cluster has
-  more than 64 of them; one cluster of 200 nodes reads 64 of them, 512 disks, in a pass and
-  the rest in the next. Each request is one smartctl run on the node.
+  more than 64 of them; one cluster of 200 nodes reads 64 of them, 512 disks, in a pass, and
+  the passes after it go on with the rest: four passes until each of its 200 nodes was read
+  once. Each request is one smartctl run on the node.
 - The ask for the node list of a cluster ends after 15 seconds at the latest, also while an
   answer is still coming in, and costs nothing but its own request. That is the timer of the
   gevent hub; where the sockets do not yield (PEGAPROX_NO_GEVENT), the ask ends after the
