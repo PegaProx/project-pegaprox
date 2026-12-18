@@ -788,7 +788,9 @@ def _datapath():
                        'preallocation or subclusters change)}',
                 '202': 'The daily trim or the write barriers change through a job that writes the reclaim file or '
                        'the fstab line on every node, then remounts each node that has the datastore mounted: '
-                       '{success, datastore, job_id, job}; the job ends partial when a node did not remount',
+                       '{success, datastore, job_id, job, pending}; datastore is the row as the job found it, pending '
+                       'what the job sets (write_barrier, barrier_ack, space_reclaim); the job ends partial when a '
+                       'node did not remount',
                 '400': 'Bad request: not a storage id, or fill_limit, preallocation, guest_trim, space_reclaim, '
                        'subclusters, overcommit_warn and write_barrier of the values listed, at least one of them, '
                        'thin_ack true or false, barrier_ack true or false and only with write_barrier false',

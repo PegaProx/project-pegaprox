@@ -115,6 +115,18 @@ def test_on_writes_the_line_everywhere_then_remounts_each_mounted_node_and_unmou
     assert 'node1: remounted with barrier=1, still mounted' in logs
 
 
+def test_the_answer_names_what_the_job_sets_apart_from_the_row_it_found(world):
+    # MK Dec 2026 - the lab read write_barrier false in the 202 of "on": the row is read before
+    # the job writes it, so what is coming stands apart
+    got = _put(world, {'write_barrier': True})
+    assert got['datastore']['write_barrier'] is False
+    assert got['pending'] == {'write_barrier': True}
+    assert _wait(got['job_id'])['state'] == 'done'
+    got = _put(world, {'write_barrier': False, 'barrier_ack': True})
+    assert got['pending'] == {'write_barrier': False}
+    assert _wait(got['job_id'])['state'] == 'done'
+
+
 def test_the_job_says_what_it_did_in_the_audit(world, monkeypatch):
     seen = []
     from pegaprox.core import ocfs2_flows

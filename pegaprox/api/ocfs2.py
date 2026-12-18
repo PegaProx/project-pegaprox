@@ -1886,7 +1886,10 @@ def ocfs2_datastore_options(cluster_id, storeid):
     if {'preallocation', 'subclusters'} & set(changed):
         body['affects'] = 'new disks only'
     if view:
-        body.update(job_id=view['id'], job=view)
+        # MK Dec 2026 - the datastore above is the row as the job found it; what the job sets is
+        # written once it got that far, so the answer names it apart
+        body.update(job_id=view['id'], job=view,
+                    pending={k: changed[k] for k in ('write_barrier', 'barrier_ack', 'space_reclaim') if k in changed})
         return jsonify(body), 202
     return jsonify(body)
 
