@@ -859,6 +859,11 @@ _NODE_EVENT_NAMES = {'offline': 'DOWN', 'rebooting': 'rebooting for an update'}
 # watcher is long enough, whichever is later, and it says why the node is away.
 _node_reboot_hold = {}   # (cluster_id, node_name) -> (monotonic seconds until the hold is over, seconds waited)
 _REBOOT_HOLD_LONGER = 60   # one round of the watcher (alert_check_loop)
+# the note under which the watcher saw the node away: seen online after that, the node is back
+# from that reboot and the note is spent, also when it was away for fewer rounds than the streak
+_node_reboot_away = {}   # (cluster_id, node_name) -> the note of _node_reboot_hold it was away under
+# the update task writes a note while the watcher takes one; without gevent they are two threads
+_node_reboot_lock = threading.Lock()
 
 
 def note_update_reboot(cluster_id, node, waited):
@@ -867,14 +872,18 @@ def note_update_reboot(cluster_id, node, waited):
     goes away is said to be rebooting for an update and not to be down; after it, a node still
     away is called down with that reason (check_node_status_transitions)."""
     waited = int(waited)
-    _node_reboot_hold[(cluster_id, node)] = (time.monotonic() + waited + _REBOOT_HOLD_LONGER, waited)
+    with _node_reboot_lock:
+        _node_reboot_hold[(cluster_id, node)] = (time.monotonic() + waited + _REBOOT_HOLD_LONGER, waited)
 
 
 def _hold_gone(key, hold):
     """Take the note the watcher read off a node, and only that one: a note that came in
     between stays."""
-    if _node_reboot_hold.get(key) == hold:
-        _node_reboot_hold.pop(key, None)
+    with _node_reboot_lock:
+        if _node_reboot_hold.get(key) == hold:
+            _node_reboot_hold.pop(key, None)
+        if _node_reboot_away.get(key) == hold:
+            _node_reboot_away.pop(key, None)
 
 
 def check_node_status_transitions():
@@ -887,9 +896,6 @@ def check_node_status_transitions():
 
     threshold = int(settings.get('alert_node_status_flap_threshold') or _NODE_OFFLINE_FLAP_THRESHOLD)
     recipients = settings.get('alert_email_recipients') or []
-    # MK Dec 2026 (#1219) - one time for the round: whether the hold of a reboot is over is one
-    # answer for every node
-    now = time.monotonic()
 
     for cluster_id, mgr in list(cluster_managers.items()):
         try:
@@ -907,11 +913,16 @@ def check_node_status_transitions():
             key = (cluster_id, node)
             prev = _node_last_status.get(key)
             # MK Dec 2026 (#1219) - the note of a reboot for an update. While its time lasts a node
-            # that goes away is said to reboot; is the node seen online after that time, the note
-            # is spent
+            # that goes away is said to reboot; is the node seen online after that time, or after
+            # it was seen away under that note, the note is spent. A note that came after the
+            # status was read was not seen away and stays. The clock is read here, after the
+            # status came: a slow read of the cluster does not keep a hold that is over
+            now = time.monotonic()
             hold = _node_reboot_hold.get(key)
             until, waited = hold if hold else (0.0, 0)
-            if status == 'online' and hold and now >= until:
+            if status == 'offline' and hold:
+                _node_reboot_away[key] = hold
+            if status == 'online' and hold and (now >= until or _node_reboot_away.get(key) == hold):
                 _hold_gone(key, hold)
 
             # track streak
@@ -956,7 +967,6 @@ def check_node_status_transitions():
                                          f"Node {node} recovered on cluster {cluster_id}{from_reboot}",
                                          'info', recipients)
                 _node_last_status[key] = 'online'
-                _hold_gone(key, hold)
                 continue
 
             # first time we see this node — seed without firing
