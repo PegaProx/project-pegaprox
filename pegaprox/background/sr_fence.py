@@ -553,6 +553,7 @@ class Copy:
         # taken over by a run of its plan between this pass's read and its first write: the
         # pass leaves the row to that run and writes nothing for it
         self.skip = False
+        self.looked = False       # the row read again before the first write
         self.notes = []
 
     @property
@@ -708,6 +709,21 @@ def _record(copies, what):
     return True
 
 
+def _taken(c):
+    """True when a run of the plan took the guest since the pass read its row (a failback, an
+    undo): read again right before the first write to the copy, once per copy."""
+    if c.row.get('_worker') or c.looked:
+        return False
+    c.looked = True
+    fresh = row(c.row['id'])
+    if not fresh or fresh['sr_phase'] or not fresh['failed_over'] \
+            or fresh['fence_state'] not in (OWED, FAILED, FENCED):
+        c.err = 'a run of the plan took the guest over'
+        c.skip = True
+        return True
+    return False
+
+
 def _cut(c):
     """Step 1: every NIC link_down=1 and onboot 0, in one config write."""
     if not c.ok:
@@ -722,15 +738,8 @@ def _cut(c):
         if not _is_down(line):
             data[k] = link_down(line)
     if data:
-        # read again right before the first write: a run of the plan may have taken the
-        # guest meanwhile (a failback, an undo), and then this pass has nothing to do here
-        if not c.row.get('_worker'):
-            fresh = row(c.row['id'])
-            if not fresh or fresh['sr_phase'] or not fresh['failed_over'] \
-                    or fresh['fence_state'] not in (OWED, FAILED, FENCED):
-                c.err = 'a run of the plan took the guest over'
-                c.skip = True
-                return
+        if _taken(c):
+            return
         try:
             with c.site.node_lock(c.node):
                 c.site.put_config(c.node, c.kind, c.vmid, data,
@@ -748,6 +757,11 @@ def _ha_off(c):
         return
     h = c.ha_entry
     if h and h.get('state') not in ('disabled', 'ignored'):
+        # MK Dec 2026 - a stopped copy gets this write before its config write: a failback that
+        # ended between the pass's read of the rows and its claim had its HA resource disabled
+        # at home, only the config write looked at the row again
+        if _taken(c):
+            return
         try:
             c.site.write('PUT', f'/cluster/ha/resources/{c.sid}', data={'state': 'disabled'},
                          what=f'fencing {c.sid} on {c.site.cid}: HA disabled')
