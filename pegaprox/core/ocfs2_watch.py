@@ -1076,14 +1076,27 @@ def _kernels(look, unknown):
         items.append(E.item('mixed_kernel_series', 'warning',
                             'The nodes run different kernel series (' + ', '.join(f'{n} {s}' for n, s in sorted(known.items()))
                             + '): OCFS2 across mixed kernels was only tried within one series.'))
-    its, issues = _issue_items(nodes)
+    its, issues = _issue_items(nodes, _not_written(look))
     items.extend(its)
     return items, {'list_version': K.LIST_VERSION, 'nodes': nodes, 'issues': issues}
 
 
-def _issue_items(nodes):
-    """One note per known issue the running kernels have, with the nodes that run one. What
-    keeps the guests clear of it is told by the items of the disks, so this never alarms."""
+def _not_written(look):
+    """The storages on the domain's mounts that make disks with new space in them (any
+    preallocation but full), sorted; None when the storages were not read."""
+    if look.storages is None:
+        return None
+    mps = [E._mountpoint(ds) for ds in look.domain.get('datastores') or []]
+    on = E.storages_on_mounts(look.storages, mps)
+    return sorted(sid for sid, v in on.items() if E.storage_prealloc(v['entry']) != 'full')
+
+
+def _issue_items(nodes, not_written=None):
+    """One note per known issue the running kernels have, with the nodes that run one. Where
+    the image layout keeps the guests clear of it the items of the disks say so. An issue of
+    ADVICE_ISSUES loses writes the guest flushed on any layout but full: its note names the
+    storages that make such disks and the way out. A note, not a warning: every domain on these
+    kernels would stay yellow and alert until a fixed kernel ships, with nothing to acknowledge."""
     items, out = [], {}
     for issue in K.ISSUES:
         hit = sorted(n for n, e in nodes.items() if e and issue in K.issues(e['running']))
@@ -1091,12 +1104,21 @@ def _issue_items(nodes):
             continue
         out[issue['id']] = hit
         fixed = sorted(issue['fixed'].values(), key=P._kver_key)
-        items.append(E.item('kernel_known_issue', 'info',
-                            f"{', '.join(hit)} run{'s' if len(hit) == 1 else ''} a kernel with a known OCFS2 issue: "
-                            f"{issue['why']}. "
-                            + (f"Kernels carry its fix from {', '.join(fixed)} on in their series." if fixed else
-                               'No kernel is known to carry a fix yet; one is marked here once it ran in the tests.'),
-                            issue=issue['id'], nodes=hit, kernels=sorted({nodes[n]['running'] for n in hit})))
+        advise = issue['id'] in K.ADVICE_ISSUES and not_written != []
+        text = (f"{', '.join(hit)} run{'s' if len(hit) == 1 else ''} a kernel with a known OCFS2 issue: "
+                f"{issue['why']}. "
+                + (f"Kernels carry its fix from {', '.join(fixed)} on in their series." if fixed else
+                   'No kernel is known to carry a fix yet; one is marked here once it ran in the tests.'))
+        extra = {}
+        if advise:
+            where = (f"the datastores {', '.join(not_written)} make" if not_written else
+                     'the datastores of the domain could not be read; any but full makes')
+            text += (f" Until then {where} disks with new space in them. Put guests that must not lose a write they "
+                     f"flushed, databases above all, on a datastore with preallocation full; Guest TRIM makes their "
+                     f"space new again.")
+            extra['datastores'] = not_written
+        items.append(E.item('kernel_known_issue', 'info', text, issue=issue['id'],
+                            nodes=hit, kernels=sorted({nodes[n]['running'] for n in hit}), **extra))
     return items, out
 
 
