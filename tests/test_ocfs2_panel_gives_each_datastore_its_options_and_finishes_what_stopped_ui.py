@@ -159,12 +159,12 @@ def test_a_datastore_row_reads_its_own_fields_over_what_a_module_keeps_for_it(mo
     # the row's own size wins over the module's
     assert got['s']['size_bytes'] == 100 * GIB and got['s']['region'] == 2 and got['s']['region_pref'] == 'prefer'
     assert got['opts'] == {'fill_limit': 92, 'preallocation': 'falloc', 'guest_trim': True, 'space_reclaim': 'off', 'subclusters': False,
-                           'overcommit_warn': None}
+                           'overcommit_warn': None, 'write_barrier': False, 'barrier_ack': False}
     assert got['fill'] == {'pct': 96.5, 'effective': True, 'locked': True, 'limit': 92, 'reserve': 3 * GIB}
     # without the lock's own figure the meter shows df, and locked is only what the status says
     assert got['plain'] == {'pct': 25, 'effective': False, 'locked': False, 'limit': None, 'reserve': None}
     assert got['bare'] == {'fill_limit': None, 'preallocation': '', 'guest_trim': False, 'space_reclaim': 'daily', 'subclusters': False,
-                           'overcommit_warn': None}
+                           'overcommit_warn': None, 'write_barrier': False, 'barrier_ack': False}
 
 
 # --- the wizard's picks ------------------------------------------------------------------------
@@ -393,7 +393,9 @@ def test_the_row_menu_opens_on_the_page_body_and_closes_on_a_scroll(mod):
     row = _fn(mod, 'crOcStoreView')
     gates = dict(re.findall(r"act\('([a-z]+)', ([^,]+), Icons\.", row))
     assert gates == {'options': 'gate.fill', 'rescan': 'gate.grow', 'grow': 'gate.grow && ds.can_grow === true', 'slots': 'gate.config',
-                     'fsck': 'gate.config && !(off && off.running)', 'evacuate': 'gate.config', 'remove': 'gate.remove'}
+                     'fsck': 'gate.config && !(off && off.running)', 'evacuate': 'gate.config', 'remove': 'gate.remove',
+                     # write barriers on where the look names a node without them
+                     'barrier': 'gate.config && (!!barrier || (opts.write_barrier === true && lacking.length > 0))'}
     assert 'const menu = mine ? [' in row
     # a release of a datastore not checked clean needs storage.config, which its route asks for
     assert 'const again = !!off && !off.running && gate.write && (!release || gate.config);' in row

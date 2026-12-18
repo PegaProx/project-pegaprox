@@ -126,6 +126,9 @@ PREALLOC_DEFAULT = 'metadata'
 RECLAIM_MODES = ('daily', 'off')
 # new qcow2 disks made by PegaProx with 128 KiB clusters and subclusters; off until proven
 SUBCLUSTERS_DEFAULT = False
+# barrier=1 on the fstab line of a datastore: what a row without the word has, as every datastore
+# from before; the jobs that make a new one give it barriers (ocfs2_flows.DEFAULT_WRITE_BARRIER)
+WRITE_BARRIER_DEFAULT = False
 FEATURES_RE = re.compile(r'[a-z0-9 -]{0,512}')
 
 # a node or region change between its first touch of a node and its database step
@@ -698,6 +701,10 @@ def _check_datastore(f):
                               'preallocation')
     if f.get('space_reclaim', 'daily') not in RECLAIM_MODES:
         raise Ocfs2StateError("space_reclaim is 'daily' or 'off'", 'space_reclaim')
+    barrier = _flag(f, 'write_barrier', WRITE_BARRIER_DEFAULT)
+    # the acknowledgement is of running without barriers: a datastore that has them keeps none
+    if _flag(f, 'barrier_ack', False) and barrier:
+        raise Ocfs2StateError('barrier_ack goes with write barriers off', 'barrier_ack')
     return {
         'storeid': _match(f.get('storeid'), STOREID_RE, 'storeid', 'a storage id'),
         'wwid': _match(f.get('wwid'), WWID_RE, 'wwid', 'a WWID'),
@@ -717,6 +724,8 @@ def _check_datastore(f):
         'subclusters': _flag(f, 'subclusters', SUBCLUSTERS_DEFAULT),
         'overcommit_warn': (None if f.get('overcommit_warn') is None else
                             _int(f['overcommit_warn'], 'overcommit_warn', OVERCOMMIT_WARN_MIN, OVERCOMMIT_WARN_MAX)),
+        'write_barrier': barrier,
+        'barrier_ack': _flag(f, 'barrier_ack', False),
         'created_by': _text(f.get('created_by', ''), 'created_by', USER_MAX),
         'created_at': _stamp(f.get('created_at'), 'created_at'),
         'updated_at': _stamp(f.get('updated_at'), 'updated_at'),
@@ -904,7 +913,9 @@ _DOMAIN_FLAGS = ('aio_autofix', 'ha_maintenance', 'ha_expected', 'pause_on_error
 _NODE_COLS = ('node', 'number', 'ip', 'added_at')
 _DATASTORE_COLS = ('storeid', 'wwid', 'fs_uuid', 'slots', 'cluster_size', 'size_bytes', 'localalloc_mb',
                    'fill_limit', 'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'fs_features',
-                   'subclusters', 'overcommit_warn', 'created_by', 'created_at', 'updated_at')
+                   'subclusters', 'overcommit_warn', 'write_barrier', 'barrier_ack', 'created_by', 'created_at',
+                   'updated_at')
+_DATASTORE_FLAGS = ('guest_trim', 'subclusters', 'write_barrier', 'barrier_ack')
 _LUN_COLS = ('wwid', 'uuid', 'role', 'origin', 'former_storeid', 'array_key', 'array_source', 'region_pref',
              'added_at', 'updated_at')
 # what d['regions'] holds of each region, in o2cb's order
@@ -930,8 +941,8 @@ def _domain_out(r, nodes, datastores, luns):
 
 def _datastore_out(r):
     s = {k: r[k] for k in _DATASTORE_COLS}
-    s['guest_trim'] = bool(r['guest_trim'])
-    s['subclusters'] = bool(r['subclusters'])
+    for k in _DATASTORE_FLAGS:
+        s[k] = bool(r[k])
     return s
 
 
@@ -1210,7 +1221,7 @@ def _settle(conn, name, cluster_id, expect_generation=None):
 
 _STORE_ARGS = ('storeid', 'wwid', 'fs_uuid', 'slots', 'cluster_size', 'size_bytes', 'localalloc_mb', 'snapshot_mode',
                'preallocation', 'guest_trim', 'space_reclaim', 'fs_features', 'subclusters', 'fill_limit',
-               'created_by')
+               'write_barrier', 'created_by')
 _STORE_LUN_ARGS = ('array_key', 'array_source', 'region_pref')
 # what a region entry of insert_domain, add_regions and adopt_domain may say
 _ENTRY_KEYS = frozenset(('wwid', 'uuid', 'role', 'origin', 'former_storeid', 'array_key', 'array_source',
@@ -1430,7 +1441,8 @@ def insert_domain_node(domain, node, number, ip):
 def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, size_bytes, localalloc_mb,
                      snapshot_mode, preallocation=PREALLOC_DEFAULT, guest_trim=False, space_reclaim='daily',
                      fs_features='', subclusters=SUBCLUSTERS_DEFAULT, array_key='', array_source='unknown',
-                     region_pref='auto', fill_limit=FILL_LIMIT_DEFAULT, created_by='', targets=None, adopt=False):
+                     region_pref='auto', fill_limit=FILL_LIMIT_DEFAULT, write_barrier=WRITE_BARRIER_DEFAULT,
+                     created_by='', targets=None, adopt=False):
     """A datastore of `domain` and its LUN row, no region. snapshot_mode is what its PVE
     storage was created with and has no default. Refused when the LUN or its volume belongs
     to a domain already; with adopt=True the LUN is a heartbeat LUN of this domain whose
@@ -1443,7 +1455,8 @@ def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, siz
                              'localalloc_mb': localalloc_mb, 'snapshot_mode': snapshot_mode,
                              'preallocation': preallocation, 'guest_trim': guest_trim,
                              'space_reclaim': space_reclaim, 'fs_features': fs_features, 'subclusters': subclusters,
-                             'fill_limit': fill_limit, 'created_by': created_by, 'array_key': array_key,
+                             'fill_limit': fill_limit, 'write_barrier': write_barrier, 'created_by': created_by,
+                             'array_key': array_key,
                              'array_source': array_source, 'region_pref': region_pref}, now)
     if targets is not None:
         targets = json.dumps(_names_list(targets, TARGET_RE, 'targets', TARGETS_MAX, 'iSCSI targets',
@@ -1475,14 +1488,15 @@ def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, siz
 
 
 _DS_UPDATABLE = ('fill_limit', 'size_bytes', 'slots', 'localalloc_mb', 'preallocation', 'guest_trim',
-                 'space_reclaim', 'fs_features', 'subclusters', 'overcommit_warn')
+                 'space_reclaim', 'fs_features', 'subclusters', 'overcommit_warn', 'write_barrier', 'barrier_ack')
 
 
 def update_datastore(cluster_id, storeid, **fields):
     """Change what a job or an option may change of a datastore: its fill limit and overcommit
     warning, the size, slots and local alloc window a grow or slot change leaves, and the
-    allocation, discard, trim, feature and subcluster facts. Checked as a whole row before the
-    write. False when there is no such datastore."""
+    allocation, discard, trim, feature and subcluster facts, the write barriers and the
+    acknowledgement of running without them. Checked as a whole row before the write. False
+    when there is no such datastore."""
     odd = sorted(set(fields) - set(_DS_UPDATABLE))
     if odd:
         raise Ocfs2StateError(f"{', '.join(odd)} cannot be changed this way", odd[0])
@@ -1496,7 +1510,7 @@ def update_datastore(cluster_id, storeid, **fields):
         row.update(fields, updated_at=_now())
         checked = _check_datastore(row)
         sets = {k: checked[k] for k in list(fields) + ['updated_at']}
-        for flag in ('guest_trim', 'subclusters'):
+        for flag in _DATASTORE_FLAGS:
             if flag in sets:
                 sets[flag] = int(sets[flag])
         cols = ', '.join(f'{k} = ?' for k in sets)

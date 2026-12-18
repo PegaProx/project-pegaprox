@@ -58,7 +58,8 @@ def test_a_new_datastore_is_formatted_mounted_probed_and_its_storage_comes_last(
     assert [(c[0], c[2]['KIND'], c[2]['WWID'], c[2]['LABEL'], c[2]['SLOTS']) for c in mkfs] == \
         [('node1', 'data', N.FREE, 'ocfsnew', '11')]
     uuid = env.c.formatted[N.FREE]['uuid']
-    line = F.fstab_line('ocfsnew', N.FREE, 4096)
+    # a new datastore gets write barriers
+    line = F.fstab_line('ocfsnew', N.FREE, 4096, barrier=True)
     for n, node in env.c.nodes.items():
         assert node.mounts.get('ocfsnew') == N.FREE and node.fstab['ocfsnew'] == line
         assert f'UUID={uuid}' in node.files[F.datastore_conf_path('ocfsnew')]

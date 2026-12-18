@@ -750,15 +750,18 @@ _mp_extra() {
       e && /\}/ { e = 0 }' "$f" | head -n 4096
   done
 }
-# every multipath map from sysfs: no command touches the device
+# every multipath map from sysfs: no command touches the device. wcache: whether the block layer
+# passes cache flushes down ("write back") or drops them ("write through"), and FUA
 _blockdev() {
-  local b n u dev sz dm h s st pm p sd ser l x mm dh ac pr
+  local b n u dev sz dm h s st pm p sd ser l x mm dh ac pr fua
   for b in /sys/block/dm-*; do
     _v "$b/dm/uuid"; u=$v
     case $u in mpath-*) ;; *) continue ;; esac
     n=${b##*/}; n=${n//[![:graph:]]/?}
     _v "$b/dev"; dev=$v; _v "$b/size"; sz=$v; _v "$b/queue/discard_max_bytes"; dm=$v
     printf 'map %s %s %s %s %s\n' "$n" "${u#mpath-}" "$dev" "$sz" "$dm"
+    _v "$b/queue/fua"; fua=$v; _t "$b/queue/write_cache"
+    printf 'wcache %s %s %s\n' "$n" "$fua" "$v"
     for h in "$b"/holders/*; do
       [ -e "$h" ] || continue
       h=${h##*/}; printf 'holder %s %s\n' "$n" "${h//[![:graph:]]/?}"
@@ -788,6 +791,8 @@ _blockdev() {
       _v "/sys/block/$s/device/access_state"; ac=$v
       _v "/sys/block/$s/device/preferred_path"; pr=$v
       printf 'alua %s %s %s %s %s %s\n' "$n" "$s" "$sd" "$dh" "$ac" "$pr"
+      _v "/sys/block/$s/queue/fua"; fua=$v; _t "/sys/block/$s/queue/write_cache"
+      printf 'swcache %s %s %s %s\n' "$n" "$s" "$fua" "$v"
     done
   done
   while read -r _ _ mm _; do printf 'mnt %s\n' "${mm//[![:graph:]]/?}"; done < /proc/self/mountinfo
@@ -1996,7 +2001,8 @@ def parse_units(sec):
 
 def mount_options(opts):
     """{'list' [str], 'read_only' bool, 'localalloc_mb' int|None, 'errors' str|None,
-    'heartbeat' str|None, 'cluster_stack' str|None} of a findmnt OPTIONS string."""
+    'heartbeat' str|None, 'cluster_stack' str|None, 'barrier' bool} of a findmnt OPTIONS
+    string. OCFS2 shows barrier=1 only when it is set: without it a mount runs with none."""
     items = [o for o in opts.split(',') if o]
     kv = {}
     for o in items:
@@ -2004,10 +2010,12 @@ def mount_options(opts):
         if sep:
             kv[k] = v
     la = kv.get('localalloc')
+    bar = kv.get('barrier')
     return {'list': items, 'read_only': 'ro' in items,
             'localalloc_mb': int(la) if la and _INT.match(la) else None,
             'errors': kv.get('errors'), 'heartbeat': kv.get('heartbeat'),
-            'cluster_stack': kv.get('cluster_stack')}
+            'cluster_stack': kv.get('cluster_stack'),
+            'barrier': bool(bar and _INT.match(bar) and int(bar) != 0)}
 
 
 @_defaults(mounts=[], more=False)
@@ -2349,16 +2357,19 @@ _ACCESS = re.compile(r'^[a-z/-]{1,32}\Z')
 @_defaults(maps={}, mounted=[], swaps=[])
 def parse_blockdev(sec):
     """maps {wwid: {'dm' dm-N, 'maj_min', 'size_bytes' int|None, 'discard_max_bytes' int|None,
-    'holders' [name], 'slaves' [{'name', 'state', 'provisioning_mode', 'vendor', 'model',
-    'serial', 'dev_t', 'dh_state', 'access_state', 'preferred'}]}} of every multipath map,
-    read from sysfs; mounted [maj:min] of every mount; swaps [device]. dh_state is the
-    device handler ('alua', 'rdac', 'detached'), access_state the ALUA state of the path
-    ('active/optimized', 'active/non-optimized', 'standby', ...), preferred the array's
-    preferred path bit; all None where sysfs has no such file."""
+    'write_cache' str|None, 'fua' int|None, 'holders' [name], 'slaves' [{'name', 'state',
+    'provisioning_mode', 'vendor', 'model', 'serial', 'dev_t', 'dh_state', 'access_state',
+    'preferred', 'write_cache', 'fua'}]}} of every multipath map, read from sysfs; mounted
+    [maj:min] of every mount; swaps [device]. dh_state is the device handler ('alua', 'rdac',
+    'detached'), access_state the ALUA state of the path ('active/optimized',
+    'active/non-optimized', 'standby', ...), preferred the array's preferred path bit;
+    write_cache what the block layer makes of the device's cache ('write back' passes cache
+    flushes down, 'write through' drops them), fua whether it takes FUA writes; all None
+    where sysfs has no such file."""
     lines, bad = _body(sec, parse_blockdev.defaults)
     if bad:
         return bad
-    maps, by_dm, mounted, swaps, done = {}, {}, set(), [], False
+    maps, by_dm, mounted, swaps, done, cached = {}, {}, set(), [], False, set()
     for line in lines:
         if done:
             raise _Odd('after the end')
@@ -2372,7 +2383,8 @@ def parse_blockdev(sec):
             maps[wwid] = by_dm[dm] = {
                 'dm': dm, 'wwid': wwid, 'maj_min': parts[3] if _MAJMIN.match(parts[3]) else None,
                 'size_bytes': sz * 512 if sz is not None else None,
-                'discard_max_bytes': _opt_int(parts[5]), 'holders': [], 'slaves': []}
+                'discard_max_bytes': _opt_int(parts[5]), 'write_cache': None, 'fua': None, 'holders': [],
+                'slaves': []}
         elif kind == 'holder' and len(parts) == 3 and parts[1] in by_dm:
             by_dm[parts[1]]['holders'].append(parts[2][:64])
         elif kind == 'slave' and len(parts) == 5 and parts[1] in by_dm and _BLK.match(parts[2]):
@@ -2380,7 +2392,7 @@ def parse_blockdev(sec):
                 'name': parts[2], 'state': None if parts[3] == '-' else parts[3][:32],
                 'provisioning_mode': None if parts[4] == '-' else parts[4][:32],
                 'vendor': None, 'model': None, 'serial': None, 'dev_t': None, 'dh_state': None,
-                'access_state': None, 'preferred': None})
+                'access_state': None, 'preferred': None, 'write_cache': None, 'fua': None})
         elif kind in ('vendor', 'model', 'serial') and len(parts) >= 4 and parts[1] in by_dm:
             slave = next((s for s in by_dm[parts[1]]['slaves'] if s['name'] == parts[2]), None)
             if slave is None:
@@ -2397,6 +2409,16 @@ def parse_blockdev(sec):
             slave['dh_state'] = None if parts[4] == '-' else parts[4][:16]
             slave['access_state'] = None if parts[5] == '-' else parts[5]
             slave['preferred'] = None if parts[6] == '-' else _int(parts[6], 0, 1)
+        elif kind == 'wcache' and len(parts) >= 4 and parts[1] in by_dm:
+            if parts[1] in cached:
+                raise _Odd('wcache')
+            cached.add(parts[1])
+            by_dm[parts[1]]['write_cache'], by_dm[parts[1]]['fua'] = _write_cache(parts[3:]), _flag01(parts[2])
+        elif kind == 'swcache' and len(parts) >= 5 and parts[1] in by_dm:
+            slave = next((s for s in by_dm[parts[1]]['slaves'] if s['name'] == parts[2]), None)
+            if slave is None:
+                raise _Odd('swcache')
+            slave['write_cache'], slave['fua'] = _write_cache(parts[4:]), _flag01(parts[3])
         elif kind == 'mnt' and len(parts) == 2:
             if _MAJMIN.match(parts[1]):
                 mounted.add(parts[1])
@@ -2409,6 +2431,19 @@ def parse_blockdev(sec):
     if not done:
         raise _Odd('the list did not end')
     return _blank('ok', maps=maps, mounted=sorted(mounted), swaps=swaps)
+
+
+# what sysfs writes into queue/write_cache; anything else is read as not known
+WRITE_CACHES = ('write back', 'write through')
+
+
+def _write_cache(words):
+    text = ' '.join(words).strip()
+    return text if text in WRITE_CACHES else None
+
+
+def _flag01(text):
+    return int(text) if text in ('0', '1') else None
 
 
 # the newest kernel lines _kmsg keeps (tail -n 301, its end line with them). When it kept that

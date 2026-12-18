@@ -297,7 +297,7 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
            fsck_result=None, conf_extra=None, incompat='0xF750', rocompat='0x1', alua=None, fc=None, hbwatch=True,
            trim=True, boot=None, mp_extra=0, mtu=1500, mtu_route=None, pings=None, fs_stats='1', waiters=(),
            lockres=1520, jfence=None, jfence_unit='enabled active', vmlock=None, vmlock_unit='enabled active',
-           override=None):
+           write_cache='write through', override=None):
     """The section bodies of node i (1..3), as lists of lines. The keywords change one
     thing each against the healthy domain; override replaces whole sections.
 
@@ -413,11 +413,13 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     for w in LUNS:
         dm = dm_of(i, w)
         bd.append(f'map {dm} {w} 252:{dm.split("-")[1]} {SIZES[w] // 512} 268435456')
+        # the made-up array drops cache flushes unless a test gives it a volatile cache
+        bd.append(f'wcache {dm} 1 {write_cache}')
         for pth in PATHS[w][:paths]:
             dh, ac, pref = (alua or {}).get(pth, ('alua', 'active/optimized', '0'))
             bd += [f'slave {dm} {pth} running unmap', f'vendor {dm} {pth} {VENDOR} ',
                    f'model {dm} {pth} {MODEL}      ', f'serial {dm} {pth} {serial(w)}',
-                   f'alua {dm} {pth} {MAJMIN[pth]} {dh} {ac} {pref}']
+                   f'alua {dm} {pth} {MAJMIN[pth]} {dh} {ac} {pref}', f'swcache {dm} {pth} 1 {write_cache}']
     bd += ['mnt 0:22', 'mnt 252:2', f'mnt 252:{dmn}' if mounted else 'mnt 0:25', 'swap /dev/dm-1', 'done']
     b['blockdev'] = bd
     b['kmsg'] = KMSG + list(kmsg_extra) + ['~~klog 0']

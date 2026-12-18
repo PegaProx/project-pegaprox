@@ -10,7 +10,8 @@ fails a step on a node with fail[(node, key)] = 'why' (every call) or ['why'] (t
 only), key as calls lists it:
 
   install, mkfs, superblock, region, units:<action>, mount:<storeid>, unmount:<storeid>,
-  probe, verify, apt:<action>, login
+  barrier:<storeid> (the remount that switches its write barriers), probe, verify,
+  apt:<action>, login
 
 answer_lost holds (node, key) of a call the node carries out and whose answer gets lost on the
 way back (exit 124, nothing read), once each.
@@ -100,6 +101,8 @@ class Node:
         self.units = {u: list(v) for u, v in UNITS_BASE.items()}
         self.online = False
         self.mounts = {}               # storeid -> wwid
+        self.barriers = {}             # storeid -> whether its mount here runs with barrier=1
+        self.write_cache = 'write through'  # what the maps of the LUNs report
         self.held, self.held_aside = set(), False
         # what an older PegaProx's stop left in /run, for a node that still has it
         self.held_aside_text = '[Unit]\n'
@@ -134,6 +137,11 @@ class Node:
     def configfs_text(self):
         name, nodes, regions = self.conf()
         return F.configfs_text(name, self.kernel_threshold or self.threshold(), nodes, regions)
+
+    def fstab_barrier(self, sid):
+        """Whether the fstab line of `sid` here has barrier=1, which a mount takes."""
+        fields = self.fstab.get(sid, '').split(' ')
+        return len(fields) > 3 and 'barrier=1' in fields[3].split(',')
 
     def unit_known(self, unit):
         if unit in UNITS_BASE:
@@ -194,7 +202,8 @@ class Node:
         for sid, w in sorted(self.mounts.items()):
             dmn = N.dm_of(self.i, w).split('-')[1]
             uuid = c.formatted[w]['uuid']
-            mounts += [f'mount /mnt/pve/{sid} /dev/mapper/{w} 252:{dmn} {N.DATA_OPTS}', 'check | directory',
+            opts = N.DATA_OPTS + (',barrier=1' if self.barriers.get(sid) else '')
+            mounts += [f'mount /mnt/pve/{sid} /dev/mapper/{w} 252:{dmn} {opts}', 'check | directory',
                        'check |    1B-blocks        Used       Avail', 'check | 107374182400 14600372224 92773810176',
                        'check | ', 'check rc 0']
             text_ = N.fs_state_text(self.i).replace(N.DATA_UUID, uuid).replace(
@@ -212,7 +221,8 @@ class Node:
             o['pp_conf'] += [f'result {sid}'] + [f'kv {k}={v}' for k, v in kv.items()]
             if sid in self.fsck_own:
                 o['pp_conf'].append(f'ownerr {sid} {len(self.fsck_own[sid])}')
-        base = N.bodies(self.i, mounted=False, pkgs={p: None for p in c.missing.get(self.name, ())}, pve=c.pve.get(self.name))
+        base = N.bodies(self.i, mounted=False, pkgs={p: None for p in c.missing.get(self.name, ())}, pve=c.pve.get(self.name),
+                        write_cache=self.write_cache)
         bd = [ln for ln in base['blockdev'] if ln != 'done' and not ln.startswith('mnt 0:25')]
         bd += [f"mnt 252:{N.dm_of(self.i, w).split('-')[1]}" for w in self.mounts.values()] + ['done']
         o['blockdev'] = bd
@@ -389,6 +399,7 @@ class Cluster:
                 node.install(F.manifest(conf, fstab_set={'ocfsdata': line})[0])
                 node.units['pegaprox-ocfs2@ocfsdata.service'] = ['enabled', 'active']
                 node.mounts['ocfsdata'] = N.DATA
+                node.barriers['ocfsdata'] = node.fstab_barrier('ocfsdata')
 
     def wwid_of(self, region):
         return next((w for w, g in self.formatted.items() if g['uuid'] == region), None)
@@ -747,9 +758,22 @@ class FakeShell:
 
     def _mount(self, doc):
         sid, action = doc['STOREID'], doc['ACTION']
-        self.c.calls.append((self.node, f'{action}:{sid}', None))
+        self.c.calls.append((self.node, f'{action}:{sid}', doc.get('BARRIER')))
         n = self.n
         why = self._failed(f'{action}:{sid}')
+        if action == 'barrier':
+            # mount -o remount,barrier=N: the fstab line has it already, the mount stays
+            want = doc['BARRIER'] == '1'
+            if sid not in n.mounts:
+                return self._frame('mount', [f'unmounted {sid} already'])
+            if why:
+                return self._frame('mount', [f'log mount: {why}', f'failed /mnt/pve/{sid} runs with barrier='
+                                             f'{int(n.barriers.get(sid, False))} after mount -o remount,barrier='
+                                             f"{doc['BARRIER']} (exit 32)"], 'failed')
+            if n.barriers.get(sid, False) == want:
+                return self._frame('mount', [f"barrier {sid} {doc['BARRIER']} already"])
+            n.barriers[sid] = want
+            return self._frame('mount', [f"barrier {sid} {doc['BARRIER']}"])
         if action == 'mount':
             if sid in n.mounts:
                 return self._frame('mount', [f'mounted {sid} already'])
@@ -759,6 +783,7 @@ class FakeShell:
             if why or not w or not n.online or w not in self.c.formatted:
                 return self._frame('mount', [f'failed {why or sid + " did not mount"}'], 'failed')
             n.mounts[sid] = w
+            n.barriers[sid] = n.fstab_barrier(sid)
             return self._frame('mount', [f'mounted {sid}'])
         if sid not in n.mounts:
             return self._frame('mount', [f'unmounted {sid} already'])
@@ -770,6 +795,7 @@ class FakeShell:
                 F.datastore_conf_path(sid) in n.files and n.maint_marker is None:
             # ocfs2-retry runs right then: an enabled unit with its conf and no mount gets a restart
             n.mounts[sid] = w
+            n.barriers[sid] = n.fstab_barrier(sid)
         return self._frame('mount', [f'unmounted {sid}'])
 
     def _probe(self, doc):

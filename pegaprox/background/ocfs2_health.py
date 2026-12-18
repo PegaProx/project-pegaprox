@@ -581,7 +581,8 @@ def _managed_target(d, running=None, fence=_ASK, guard=_ASK):
                             'guest_trim': s.get('guest_trim', False),
                             'space_reclaim': s.get('space_reclaim', 'daily'), 'fs_features': s.get('fs_features', ''),
                             'subclusters': s.get('subclusters', False), 'overcommit_warn': s.get('overcommit_warn'),
-                            'created_at': s.get('created_at')}
+                            'write_barrier': s.get('write_barrier', ocfs2_state.WRITE_BARRIER_DEFAULT),
+                            'barrier_ack': s.get('barrier_ack', False), 'created_at': s.get('created_at')}
                            for s in d['datastores']],
         },
     }
