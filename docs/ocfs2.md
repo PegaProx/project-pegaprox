@@ -1217,9 +1217,13 @@ PegaProx keeps a list of OCFS2 issues it works around rather than refuses, with 
 each was seen on (`issues` in `GET /api/ocfs2/kernels`). An issue counts for every kernel
 until a kernel that carries its fix is marked for its series, and only a kernel that ran in
 PegaProx's own tests can be marked. The status names each issue once, with the nodes that
-run an affected kernel (`kernel_known_issue`, info), and the plan of a kernel check says
+run an affected kernel (`kernel_known_issue`), and the plan of a kernel check says
 that the check does not test for it (`kq_known_issue`): a pass rates the kernel, not the
-issue.
+issue. They are notes, never alerts. For most of them the image layout keeps the guests
+clear. `dio_fill_crash_loss` is the exception, since only `full` keeps a write the guest
+flushed: while a datastore of the domain makes disks with new space in them (any
+preallocation but `full`), its note names those datastores and says to put the guests that
+must not lose a write on `full`. The plans of `metadata` and `falloc` say the same.
 
 Four issues are listed, each being reported upstream with a fix, and no kernel is known
 to carry one yet:
@@ -1635,7 +1639,9 @@ on a `falloc` disk, and nothing on a `full` one, which overwrites in place
 writers on the same node commit the journal often and keep the window short; without them
 it is up to the journal's commit interval. Put guests that must not lose a write they
 flushed, databases above all, on `full`; Guest TRIM makes space new again and brings them
-back into the window. A fix is being reported upstream.
+back into the window. The status note of the issue names the datastores that make such
+disks (`kernel_known_issue`). The fix is on ocfs2-devel since 18.12.2026 ("ocfs2: synced
+O_DIRECT writes lost on a node crash").
 
 What avoids the lost growing write, as measured in the lab: an image that has its full length before the guest
 writes. That is qcow2 with `metadata` (it stays thin), `falloc` or `full`, and raw disks,
@@ -2171,7 +2177,7 @@ critical links to its runbook.
 | `journal_fence_not_running` | warning | The journal fence of a node does not run while the switch is on: a node that aborts its journal of a datastore would keep its locks there until someone reboots it. | Restart `pegaprox-ocfs2-jfence.service`, or update node scripts. |
 | `kernel_check_pending` | warning | The kernel check chosen at setup has not run yet, or could not start: refused, more than 2 hours after the setup, or the node it named runs another kernel now. One refused for more than another job or a read that failed is not tried again on its own. | Read why, then start it from the panel. [Kernel checks](#kernel-checks) |
 | `kernel_known_bad` | critical | A node runs a kernel with a known OCFS2 problem, or one that failed its check on this cluster. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates), [Kernel checks](#kernel-checks) |
-| `kernel_known_issue` | info | The nodes run a kernel with a known OCFS2 issue that PegaProx works around; the message names the nodes and whether any kernel carries a fix. | [Known issues of a kernel](#known-issues-of-a-kernel) |
+| `kernel_known_issue` | info | The nodes run a kernel with a known OCFS2 issue that PegaProx works around; the message names the nodes and whether any kernel carries a fix. For `dio_fill_crash_loss` it also names the datastores that make disks with new space in them (any preallocation but `full`). | Put guests that must not lose a write they flushed on `full`; [Known issues of a kernel](#known-issues-of-a-kernel) |
 | `kernel_next_known_bad` | warning | The next boot of a node starts a kernel with a known OCFS2 problem, or one that failed its check on this cluster. | Pin another kernel. [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
 | `kernel_next_untested` | info | The next boot of a node starts a kernel that is neither on the tested list nor checked on this cluster. | Check it before the node reboots: [Kernel checks](#kernel-checks) |
 | `kernel_patch_untested` | info | A node runs a release of a listed series that is not listed itself. | Check that release on this cluster: [Kernel checks](#kernel-checks) |
