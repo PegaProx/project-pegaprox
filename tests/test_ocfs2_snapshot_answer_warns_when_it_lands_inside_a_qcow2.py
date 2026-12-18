@@ -72,6 +72,9 @@ def test_a_qcow2_disk_on_ocfs2_with_internal_snapshots_gets_the_warning(client, 
     assert 'new space at the end of each image again' in w
     assert 'also with metadata preallocation' in w and 'can lose writes' in w
     assert 'Delete the snapshot when it is not needed' in w and 'own preallocated overlay' in w
+    # MK Dec 2026 - and by its code, for the UI to say it in the language of the page
+    assert body['warning_code'] == 'ocfs2_snapshot_in_qcow2'
+    assert body['warning_params'] == {'vmid': 100, 'storages': ['ocfsdata']}
     client.m.create_snapshot.assert_called_once()
 
 
@@ -141,7 +144,8 @@ def test_the_helper_never_raises_and_names_each_storage_once(monkeypatch):
                'virtio0': 'ocfsdata2:100/vm-100-disk-2.qcow2,size=8G'}, storages={})
     monkeypatch.setattr(ocfs2_health, 'pve_read', pve.read)
     w = D.snapshot_warning(object(), CID, 'pve1', 100, 'qemu')
-    assert 'storage(s) ocfsdata, ocfsdata2, which keep' in w
+    assert 'storage(s) ocfsdata, ocfsdata2, which keep' in w['warning']
+    assert w['warning_params'] == {'vmid': 100, 'storages': ['ocfsdata', 'ocfsdata2']}
 
 
 def test_the_description_names_the_warning():

@@ -95,3 +95,21 @@ def test_a_re_configure_onto_it_says_the_same(api, seed, monkeypatch, clusters, 
     else:
         said = json.dumps(body)
         assert 'c1' not in said and 'prod-of-acme' not in said, said
+
+
+def test_a_vm_acl_on_another_tenants_entry_names_nothing_to_a_caller_with_cluster_view(api, seed, pve, clusters):  # noqa: F811
+    """MK Dec 2026 - with cluster.view the cluster list goes by the tenant alone and does not
+    show an entry the caller holds a VM ACL on in another tenant; the 409 named it all the same."""
+    seed.tenant('t1', ['c9'])
+    user = seed.user('ops', role='user', tenant_id='t1',
+                     permissions=['cluster.add', 'cluster.config', 'cluster.view'])
+    seed.vm_acl('c1', 100, ['ops'], permissions=['vm.view'])
+    import pegaprox.utils.rbac as rbac
+    rbac.invalidate_vm_acls_cache()
+    assert [c['id'] for c in api.as_user(user).get('/api/clusters').get_json()] == ['c9']
+
+    r, _fake = _adds(api, pve, user)
+
+    assert r.status_code == 409, r.get_data(as_text=True)
+    said = json.dumps(r.get_json())
+    assert 'existing_cluster' not in r.get_json() and 'c1' not in said and 'prod-of-acme' not in said, said

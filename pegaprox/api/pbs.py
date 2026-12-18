@@ -4299,6 +4299,27 @@ def backup_status_entry(cluster_id):
     return hit[0], hit[1], hit[2] >= _BACKUP_STATUS_TTL
 
 
+def _verified_at(verification):
+    """When the verification of a backup ran: the start time its task id (UPID) carries, as
+    PBS and PVE pass it on, 0 when it carries none. MK Dec 2026 - the creation time of the
+    backup stood in here, so a backup made ten days ago and verified today read as last
+    verified ten days ago."""
+    v = verification if isinstance(verification, dict) else {}
+    for key in ('upid_time', 'time'):
+        t = v.get(key)
+        if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
+            return int(t)
+    parts = str(v.get('upid') or '').split(':')
+    if parts[0] != 'UPID':
+        return 0
+    # PBS: UPID:node:pid:pstart:task_id:starttime:type:id:auth: ; PVE has no task_id field
+    at = 5 if len(parts) >= 10 else 4
+    field = parts[at] if len(parts) > at else ''
+    if len(field) != 8 or any(c not in '0123456789abcdefABCDEF' for c in field):
+        return 0
+    return int(field, 16)
+
+
 def scan_backup_status(cluster_id, cm):
     """Read the newest backup of every guest of a cluster from the snapshot lists of the
     PBS servers linked to it and the vzdump files on its backup storages, cache the
@@ -4376,7 +4397,7 @@ def scan_backup_status(cluster_id, cm):
                 verified_ts = 0
                 v = sn.get('verification') or {}
                 if v.get('state') == 'ok':
-                    verified_ts = v.get('upid_time') or ts
+                    verified_ts = _verified_at(v)
                 try:
                     bumps.append((int(vmid), ts, enc, verified_ts))
                 except (ValueError, TypeError):
@@ -4403,7 +4424,35 @@ def scan_backup_status(cluster_id, cm):
             if not _pbs_ns(e.get('namespace')) and any(_storage_is_this_pbs(e, p) for p in direct):
                 read_direct.add(str(e.get('storage') or ''))
     # a shared storage is read once, by the first node that lists it
-    shared_taken, shared_failed = set(), set()
+    shared_taken, shared_failed = set(), {}
+    # MK Dec 2026 - the nodes that left a shared storage to the one that took it: when that
+    # read fails after they passed it, one of them reads it after the fan-out
+    passed_by = {}
+
+    def _store_bumps(node, store_name):
+        """(vmid, ts, encrypted, verified_ts) of the backups one storage lists on a node,
+        None when it could not be read."""
+        try:
+            cr = cm._api_get(f'https://{cm.host}:{cm.api_port}/api2/json/nodes/{node}/storage/{store_name}/content?content=backup')
+            items = cr.json().get('data', []) if cr.status_code == 200 else None
+        except Exception:
+            items = None
+        if items is None:
+            return None
+        bumps = []
+        for it in items:
+            vmid = it.get('vmid')
+            ts = it.get('ctime') or 0
+            if vmid is None:
+                continue
+            # PVE names a PBS backup's key under 'encrypted' and passes on its verify state
+            v = it.get('verification') or {}
+            verified_ts = _verified_at(v) if isinstance(v, dict) and v.get('state') == 'ok' else 0
+            try:
+                bumps.append((int(vmid), ts, bool(it.get('encrypted') or it.get('encryption')), verified_ts))
+            except (ValueError, TypeError):
+                continue
+        return bumps
 
     def _scan_node(node):
         """Returns list of (vmid, ts, encrypted, verified_ts) tuples for the backup storages one
@@ -4428,31 +4477,17 @@ def scan_backup_status(cluster_id, cm):
             shared = bool(s.get('shared')) or s.get('type') == 'pbs'
             if shared:
                 if store_name in shared_taken:
+                    passed_by.setdefault(store_name, []).append(node)
                     continue
                 shared_taken.add(store_name)
-            try:
-                cr = cm._api_get(f'https://{cm.host}:{cm.api_port}/api2/json/nodes/{node}/storage/{store_name}/content?content=backup')
-                items = cr.json().get('data', []) if cr.status_code == 200 else None
-            except Exception:
-                items = None
-            if items is None:
+            got = _store_bumps(node, store_name)
+            if got is None:
                 if shared:
                     # let a later node try it; nobody did by the end = a partial scan
                     shared_taken.discard(store_name)
-                    shared_failed.add(store_name)
+                    shared_failed.setdefault(store_name, set()).add(node)
                 continue
-            for it in items:
-                vmid = it.get('vmid')
-                ts = it.get('ctime') or 0
-                if vmid is None:
-                    continue
-                # PVE names a PBS backup's key under 'encrypted' and passes on its verify state
-                v = it.get('verification') or {}
-                verified_ts = ts if isinstance(v, dict) and v.get('state') == 'ok' else 0
-                try:
-                    bumps.append((int(vmid), ts, bool(it.get('encrypted') or it.get('encryption')), verified_ts))
-                except (ValueError, TypeError):
-                    continue
+            bumps += got
         return bumps
 
     # PBS-side tasks: one per linked + connected PBS server
@@ -4493,9 +4528,23 @@ def scan_backup_status(cluster_id, cm):
         # Tight timeout: most PBS + healthy-node calls return in <2s. Anything
         # stuck longer contributes None and we move on with partial data.
         results = run_concurrent_dict(tasks, timeout=8)
+        # a shared storage whose read failed after other nodes had passed it: once more
+        # through one of them that has not failed on it
+        again = {}
+        for store_name, failed_on in shared_failed.items():
+            if store_name in shared_taken:
+                continue
+            node = next((n for n in passed_by.get(store_name, []) if n not in failed_on), None)
+            if node:
+                again[f'again:{store_name}'] = (lambda n=node, st=store_name: _store_bumps(n, st))
+        if again:
+            for key, bumps in run_concurrent_dict(again, timeout=8).items():
+                if bumps is not None:
+                    shared_taken.add(key.split(':', 1)[1])
+                    results[key] = bumps
         # a None result = a fan-out task that timed out → the aggregate is partial;
         # don't pin it for the full TTL (see cache note at the top of this route)
-        _scan_complete = all(v is not None for v in results.values()) and shared_failed <= shared_taken
+        _scan_complete = all(v is not None for v in results.values()) and set(shared_failed) <= shared_taken
         for bumps in results.values():
             for (vmid, ts, enc, verified_ts) in (bumps or []):
                 try:
@@ -4714,6 +4763,10 @@ def restore_backup(cluster_id):
                       cluster=cm.config.name)
             return jsonify({'success': True, 'upid': got['upid'], 'mode': mode, 'target_vmid': target_vmid,
                             **({'quota_warning': _qwarn} if _qwarn else {}), **_iwarn})
+        if got.get('code'):
+            # MK Dec 2026 - refused here (the OCFS2 fill limit, always 409), before anything went
+            # to Proxmox VE: its code, and no pve_status of an answer there was none of
+            return jsonify({'error': got['error'], 'code': got['code'], **_iwarn}), 409
         return upstream_failure(got['status'], got['error'], pve_status=got['status'], **_iwarn)
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500

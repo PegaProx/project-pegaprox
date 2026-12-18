@@ -227,15 +227,67 @@ def test_an_answer_that_is_no_login_object_is_refused(api, seed, node, raw):
 
 # --- the dialog's five minutes --------------------------------------------------------------
 
-def test_the_login_dialog_has_five_minutes(api, seed, node):
-    page = _run(api, seed, _Page(_login(username='root', password='pw')))
-    assert page.timeouts[0] == 300
+class _Clock:
+    """The clock of vms, moved on by the page's waits: a receive that gets nothing takes its
+    timeout, as the socket's does. Everything else is the time module."""
+
+    def __init__(self):
+        import time as _time
+        self._time, self.now = _time, 1000.0
+
+    def __getattr__(self, name):
+        return getattr(self._time, name)
+
+    def monotonic(self):
+        return self.now
+
+
+class _WaitingPage(_Page):
+    """The dialog's answer comes `after` seconds after the page opened, never with None."""
+
+    def __init__(self, clock, answer, after=None):
+        super().__init__()
+        self.clock, self.answer, self.after, self.start = clock, answer, after, clock.now
+
+    def receive(self, timeout=None):
+        arrives = None if self.answer is None else self.start + self.after
+        if arrives is not None and arrives <= self.clock.now + (timeout or 0):
+            # it comes within this wait
+            self.timeouts.append(timeout)
+            self.clock.now = max(self.clock.now, arrives)
+            answer, self.answer = self.answer, None
+            return answer
+        if self.answer is None and self.after is not None:
+            # answered: the session goes on, its idle reads take their time as well
+            got = super().receive(timeout)
+            if got is None:
+                self.clock.now += timeout or 0
+            return got
+        self.timeouts.append(timeout)
+        self.clock.now += timeout or 0
+        gevent.sleep(0)
+        return None
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = _Clock()
+    monkeypatch.setattr(vms, 'time', c)
+    return c
+
+
+def test_the_login_dialog_has_five_minutes(api, seed, node, clock):
+    # MK Dec 2026 - the wait goes in reads up to the next look at the account's right
+    page = _run(api, seed, _WaitingPage(clock, _login(username='root', password='pw'), after=290))
     assert len(node.logins) == 1
+    waits = page.timeouts[:-1]
+    assert sum(waits) == pytest.approx(290, abs=31) and max(waits) <= vms.CONSOLE_REAUTHZ_INTERVAL
 
 
-def test_no_answer_within_them_is_a_timeout(api, seed, node):
-    page = _run(api, seed, _Page(None))
-    assert page.timeouts == [300]
+def test_no_answer_within_them_is_a_timeout(api, seed, node, clock):
+    page = _run(api, seed, _WaitingPage(clock, None))
+    assert sum(page.timeouts) == pytest.approx(300)
+    assert max(page.timeouts) <= vms.CONSOLE_REAUTHZ_INTERVAL
     assert page.errors() == ['Login timeout']
     assert node.logins == []
 

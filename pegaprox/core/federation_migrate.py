@@ -214,6 +214,13 @@ def mint_target(cluster_id, data, user, username, sender=''):
         ok, msg = check_tenant_vmid(user.get('tenant_id') or DEFAULT_TENANT_ID, vmid)
         if not ok:
             raise MigrationRefused(403, msg)
+    # MK Dec 2026 - no guest lands on an OCFS2 datastore of this cluster at its fill limit.
+    # Here and not in the relayed route only: a migration this site leads itself mints its
+    # token directly, and a single name sent as a string is the list _names made of it
+    from pegaprox.core import ocfs2_fill
+    fill = ocfs2_fill.refusal(mgr, cluster_id, storages, 'migration')
+    if fill:
+        raise MigrationRefused(409, fill, ocfs2_fill.LOCK_CODE)
     # MK Nov 2026 - a PVE 9.3 source refuses an older target in the task, once the VMID is
     # reserved here: refused before the token when the asking site sent the source's tunnel
     # version, and ours goes back for the source's site to compare (core/migration_tunnel.py)

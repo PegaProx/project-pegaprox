@@ -11,6 +11,9 @@ made-up node, through a real bash:
     datastore's LUN is no mounted datastore
   * a probe that fails keeps the maintenance; no quorum, /etc/pve not mounted or the
     domain's switch off set nothing
+  * the probes of all datastores run side by side within one wait; a maintenance request
+    without an answer in time is ended and keeps its marker, and the marker of a lifted
+    maintenance goes only once a run finds it lifted, each run asking again until then
   * the probe writes into a regular file of its own or makes one, never through a link
     someone put on the volume in its place
   * a datastore whose unit is disabled (being removed) is not missing
@@ -21,11 +24,13 @@ made-up node, through a real bash:
 MK Nov 2026
 """
 import os
+import subprocess
+import time
 
 import pytest
 
-from _ocfs2_node import DATA
-from _ocfs2_scripts import STOREID, ScriptNode
+from _ocfs2_node import DATA, stub
+from _ocfs2_scripts import PKG, STOREID, ScriptNode, store_conf_v2
 
 MP = f'/mnt/pve/{STOREID}'
 MARK = 'var/lib/pegaprox-ocfs2/ocfs2-ha-maint'
@@ -299,3 +304,81 @@ def test_a_datastore_unmounted_after_its_unit_was_disabled_is_left_alone(node):
     out = node.run_file('ocfs2-retry')
     assert out.returncode == 0, out.stdout
     assert [c for c in node.called('systemctl') if c.startswith('restart pegaprox-ocfs2@')] == []
+
+
+# MK Dec 2026 - the manager as the stub has it, with a request that takes its time or one
+# the manager loses
+def _manager(node, enable_after=0, disable_applies=True):
+    on = 's/"node1":"online"/"node1":"maintenance"/'
+    off = 's/"node1":"maintenance"/"node1":"online"/'
+    status = node.path('etc/pve/ha/manager_status')
+    node.rec('ha-manager', f'''\
+        case "$*" in
+          *enable*) sleep {enable_after}; sed -i '{on}' "{status}" ;;
+          *disable*) [ {int(disable_applies)} = 0 ] || sed -i '{off}' "{status}" ;;
+        esac
+    ''')
+
+
+def test_a_request_without_an_answer_keeps_the_marker_and_is_taken_down(node):
+    # an enable that comes through after the gate stopped waiting is one nothing would lift
+    # without the marker; the command is ended with the wait, so it does not come later
+    node.set_mounts([('/etc/pve', 'fuse')])
+    _manager(node, enable_after=8)
+    began = time.monotonic()
+    out = _gate(node)
+    assert out.returncode == 1 and 'got no answer within 5s' in out.stdout, out.stdout
+    assert os.path.exists(node.path(MARK)) and time.monotonic() - began < 8
+    time.sleep(5)
+    assert '"node1":"online"' in _status(node)
+    # the next run asks again, and once it is shown the maintenance stays
+    _manager(node)
+    out = _gate(node)
+    assert out.returncode == 1 and 'asking again' in out.stdout and '"node1":"maintenance"' in _status(node)
+
+
+def test_the_marker_goes_only_once_the_manager_shows_the_maintenance_lifted(node):
+    # disable only queues a request: one the manager loses leaves the node in maintenance, and
+    # without the marker no run would ask again
+    node.set_mounts([('/etc/pve', 'fuse')])
+    _gate(node)
+    node.set_mounts([('/etc/pve', 'fuse'), _mounted(node)])
+    _manager(node, disable_applies=False)
+    out = _gate(node)
+    assert out.returncode == 0 and 'lifting the HA maintenance of node1 is requested' in out.stdout, out.stdout
+    assert os.path.exists(node.path(MARK)) and '"node1":"maintenance"' in _status(node)
+    # the next run asks again, and drops the marker once the maintenance is gone
+    _manager(node)
+    out = _gate(node)
+    assert out.returncode == 0 and 'HA maintenance lifted' in out.stdout
+    assert node.called('ha-manager')[-2:] == ['crm-command node-maintenance disable node1'] * 2
+    assert not os.path.exists(node.path(MARK)) and '"node1":"online"' in _status(node)
+
+
+def test_datastores_whose_probes_hang_are_probed_side_by_side(node):
+    # one after the other, 20 s each, 16 of them took longer than the unit may run before the
+    # gate got to its decision
+    ids = [STOREID, 'ocfsdb', 'ocfsdc']
+    for sid in ids[1:]:
+        node.f(f'etc/pegaprox/ocfs2/{sid}.conf', store_conf_v2(sid, offline=None, oid=None, since=None, mode=None,
+                                                               node=None, remount=None, reenable=None))
+        node.set_unit(f'pegaprox-ocfs2@{sid}.service', 'enabled', 'active')
+    node.set_mounts([('/etc/pve', 'fuse')] + [(f'/mnt/pve/{sid}', 'ocfs2', node.devnum(DATA)) for sid in ids])
+    os.rename(os.path.join(node.bin, 'dd'), os.path.join(node.bin, 'dd.probe'))
+    stub(node.bin, 'dd', f'''\
+        case "$*" in *of=*/mnt/pve/*) sleep 25; exit 1 ;; esac
+        exec "{node.bin}/dd.probe" "$@"
+    ''')
+    # the time to the gate's own exit: a dd that hangs outlives it, as it does on a node
+    log = os.path.join(node.base, 'gate.out')
+    with open(log, 'w') as fh:
+        began = time.monotonic()
+        p = subprocess.Popen([os.path.join(node.real, 'bash'), os.path.join(PKG, 'ocfs2-gate')], stdout=fh,
+                             stderr=subprocess.DEVNULL, env=node.env(PEGAPROX_OCFS2_WAIT='2'))
+        rc = p.wait(timeout=120)
+        took = time.monotonic() - began
+    with open(log) as fh:
+        said = fh.read()
+    assert rc == 1 and 'O_DIRECT IO fails or hangs on' in said, said
+    assert all(f'/mnt/pve/{sid}' in said for sid in ids)
+    assert took < 15, took

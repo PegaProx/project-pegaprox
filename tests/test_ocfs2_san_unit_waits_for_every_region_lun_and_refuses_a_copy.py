@@ -9,7 +9,8 @@
   * a region LUN of another o2cb cluster, one without global heartbeat or one not formatted
     yet stops it; with domain.conf in format 2 so does one carrying another UUID
   * the same region on a device that is neither its map nor a path of it is a copy of the
-    LUN, and o2cb finds regions by UUID: it stops the node
+    LUN, and o2cb finds regions by UUID: it stops the node; so does a superblock list too
+    long to read whole
   * a region in cluster.conf that no LUN of domain.conf carries stops it
   * with format 2 only the LUNs whose region cluster.conf names are waited for: the
     domain.conf of a region change still names a region it drops because its LUN died,
@@ -153,6 +154,16 @@ def test_a_copy_of_a_region_lun_on_another_device_stops_the_node(node, extra, de
     # the map itself and every path of it are the LUN, not a copy
     os.unlink(os.path.join(node.state, 'sb-extra'))
     assert _san(node).returncode == 0
+
+
+def test_a_superblock_list_longer_than_it_reads_stops_the_node(node):
+    # MK Dec 2026 - a list cut at what the unit keeps passed as whole: a copy of a region LUN
+    # past the cut was never looked at. Here 16000 other OCFS2 devices come before the copy
+    rows = ''.join(f'/dev/sdx{i}  o2cb   ppzzzzzzzzzz  G  {i:032X}  other{i}\n' for i in range(16000))
+    with open(os.path.join(node.state, 'sb-extra'), 'w') as fh:
+        fh.write(rows + f'/dev/sdz  o2cb   {CLUSTER}  G  {REGIONS[1]}  {CLUSTER}-hb2\n')
+    out = _san(node)
+    assert out.returncode == 1 and 'fill more than 1 MiB of lines' in out.stdout, out.stdout[-400:]
 
 
 def test_a_copy_of_a_data_region_stops_it_as_well(node):

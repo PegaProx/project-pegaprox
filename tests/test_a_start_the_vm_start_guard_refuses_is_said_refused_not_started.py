@@ -140,7 +140,7 @@ def pve(monkeypatch):
     monkeypatch.setattr(S, '_mono', lambda: clock[0])
     monkeypatch.setattr(S, '_sleep', lambda s: clock.__setitem__(0, clock[0] + s))
 
-    def launch(upid, target, *args):
+    def launch(upid, target, *args, **_kw):
         launched.append(upid)
         target(*args)
         return True
@@ -242,7 +242,67 @@ def test_only_a_task_of_proxmox_ve_is_followed_and_never_twice(pve, monkeypatch)
     started[0]()
     assert S.follow(pve.mgr, CID, 'node1', 101, 'qemu', upid, 'alice') is True
     started[1]()
-    assert upid not in S._followed
+    assert (CID, upid) not in S._followed
+
+
+def test_the_same_task_id_on_two_clusters_is_followed_on_both(pve, monkeypatch):
+    """MK Dec 2026 - a UPID names no cluster: two clusters with a node of one name can give
+    the same one, and the second start was never followed."""
+    monkeypatch.setattr(S, '_launch', REAL_LAUNCH)
+    started = []
+    monkeypatch.setattr(S.threading, 'Thread', lambda target, **kw: types.SimpleNamespace(
+        start=lambda: started.append(target)))
+    upid = 'UPID:node1:1:2:3:qmstart:101:root@pam:'
+    assert S.follow(pve.mgr, 'cluster_a', 'node1', 101, 'qemu', upid, 'alice') is True
+    assert S.follow(pve.mgr, 'cluster_b', 'node1', 101, 'qemu', upid, 'alice') is True
+    assert S.follow(pve.mgr, 'cluster_b', 'node1', 101, 'qemu', upid, 'alice') is False
+    assert {('cluster_a', upid), ('cluster_b', upid)} <= S._followed
+    S._followed.clear()
+
+
+def test_a_start_too_many_to_follow_is_said_unfollowed_not_failed(pve, db, monkeypatch):
+    """At the bound nothing followed the start and nothing said so: a start that failed then
+    went unseen. It is audited as not followed now, and not as failed."""
+    monkeypatch.setattr(S, '_launch', REAL_LAUNCH)
+    monkeypatch.setattr(S, 'FOLLOW_MAX', 1)
+    monkeypatch.setattr(S.threading, 'Thread', lambda target, **kw: types.SimpleNamespace(start=lambda: None))
+    try:
+        assert S.follow(pve.mgr, CID, 'node1', 101, 'qemu', 'UPID:node1:1:2:3:qmstart:101:root@pam:', 'alice')
+        assert S.follow(pve.mgr, CID, 'node1', 102, 'qemu', 'UPID:node1:1:2:4:qmstart:102:root@pam:',
+                        'alice') is False
+    finally:
+        S._followed.clear()
+    (said,) = _audit(db, 'vm.start_unmonitored')
+    assert said[0] == 'alice' and 'QEMU 102 on node1' in said[1] and 'not followed' in said[1]
+    assert _audit(db, 'vm.start_failed') == [] and _audit(db, 'vm.start_refused') == []
+
+
+def test_a_start_without_a_thread_to_follow_it_is_said_unfollowed(pve, db, monkeypatch):
+    monkeypatch.setattr(S, '_launch', REAL_LAUNCH)
+
+    def no_thread(target, **kw):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(S.threading, 'Thread', no_thread)
+    assert S.follow(pve.mgr, CID, 'node1', 101, 'qemu', 'UPID:node1:1:2:3:qmstart:101:root@pam:', 'alice') is False
+    assert S._followed == set()
+    (said,) = _audit(db, 'vm.start_unmonitored')
+    assert 'no thread' in said[1]
+
+
+def test_a_failed_start_from_the_api_names_the_address_it_was_asked_from(api, seed, db, pve, monkeypatch):
+    """The follower runs in a thread of its own, after the request: the address is taken
+    with the request and handed on, or the audit said 'system'."""
+    pve.p.broken[101] = 'start failed: QEMU exited with code 1'
+    later = []
+    monkeypatch.setattr(S, '_launch', lambda upid, target, *args, **kw: later.append((target, args)) or True)
+    assert _start(api, seed, pve).status_code == 200
+    for target, args in later:
+        target(*args)
+    (row,) = [e for e in db.get_audit_log(limit=50, action='vm.start_failed') if e['action'] == 'vm.start_failed']
+    requested = [e for e in db.get_audit_log(limit=50, action='vm.start_requested')
+                 if e['action'] == 'vm.start_requested']
+    assert row['ip_address'] and row['ip_address'] != 'system'
+    assert row['ip_address'] == requested[0]['ip_address']
 
 
 def test_a_task_that_cannot_be_read_is_let_go(pve):
@@ -380,7 +440,8 @@ def recover(db, monkeypatch, pve):
     pve.p.guests[101].update(status='running')
     monkeypatch.setitem(cluster_managers, CID, pve.mgr)
     monkeypatch.setattr(H, '_cache', {(CID, N.CLUSTER): {
-        'datastores': [{'storeid': 'ocfsdata'}],
+        # a fresh look that saw the datastore mounted on every node
+        'checked_at': H._now(), 'datastores': [{'storeid': 'ocfsdata', 'mounted_on': ['node1', 'node2', 'node3']}],
         'items': [{'code': 'paths_failed', 'node': 'node1', 'wwid': N.DATA, 'severity': 'critical'}],
         'views': {}}})
     clock = [1000.0]

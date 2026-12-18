@@ -1000,6 +1000,21 @@ def _guests_vet(cluster_id, key, perms):
     return vet
 
 
+def _vmids_vet(cluster_id, perm):
+    """vet of the one-click fixes: the VMs a fix is about to change, the ones it picked from the
+    status included, each need `perm` for the caller, as a config change of the VM asks it.
+    MK Dec 2026 - a role with cluster.admin but without vm.config on a VM reached its disks
+    through the fix"""
+    user = _caller()
+
+    def vet(vmids):
+        for vmid in sorted(vmids):
+            if not user_can_access_vm(user, cluster_id, int(vmid), perm, 'qemu'):
+                return f'Permission denied: {perm} on VM {vmid}'
+        return None
+    return vet
+
+
 def _typed_storeid(data, storeid):
     # what the plan of a repair or a slot change asks to type, known here without the plan
     if data.get('typed') != [storeid]:
@@ -1266,7 +1281,12 @@ def ocfs2_domain_options(cluster_id):
             return _refused(e)
     changed = {k: data[k] for k in _DB_OPTIONS if k in data and data[k] != d.get(k)}
     if changed:
-        ocfs2_state.update_domain(d['name'], cluster_id, **changed)
+        if not ocfs2_state.update_domain(d['name'], cluster_id, **changed):
+            # MK Dec 2026 - a teardown took the domain away since it was read: nothing was kept
+            body = {'error': 'The OCFS2 domain is gone from the database; nothing was changed'}
+            if view:
+                body.update(job_id=view['id'], job=view)
+            return jsonify(body), 404
         log_audit(_user(), 'ocfs2.domain.options',
                   f"OCFS2 domain {d['name']}: " + ', '.join(f"{_OPTION_TEXT[k]} {'on' if v else 'off'}"
                                                             for k, v in sorted(changed.items())),
@@ -1291,7 +1311,7 @@ def ocfs2_aio_fix(cluster_id):
     # list of guests is refused there, never read as "all"
     guests = data.get('guests')
     try:
-        row = ocfs2_aio.start_fix(cluster_id, guests, _user(), get_client_ip())
+        row = ocfs2_aio.start_fix(cluster_id, guests, _user(), get_client_ip(), vet=_vmids_vet(cluster_id, 'vm.config'))
     except ocfs2_aio.FixRefused as e:
         return _refused(e)
     view = ocfs2_jobs.view(row)
@@ -1317,7 +1337,9 @@ def ocfs2_jobs_list(cluster_id):
     err = _jobs_gate(cluster_id)
     if err:
         return err
-    ocfs2_jobs.sweep()
+    # MK Dec 2026 - only the jobs of this cluster: a read of one cluster does not end the jobs of
+    # another, the status loop sweeps them all
+    ocfs2_jobs.sweep(cluster_id=cluster_id)
     try:
         return jsonify({'jobs': [_with_kq(j) for j in ocfs2_jobs.jobs(cluster_id)]})
     except Exception as e:
@@ -1332,7 +1354,7 @@ def ocfs2_job_get(cluster_id, job_id):
     err = _jobs_gate(cluster_id)
     if err:
         return err
-    ocfs2_jobs.sweep()
+    ocfs2_jobs.sweep(cluster_id=cluster_id)
     view = ocfs2_jobs.job(cluster_id, job_id)
     if view is None:
         return jsonify({'error': 'Job not found'}), 404
@@ -1770,6 +1792,22 @@ def ocfs2_datastore_options(cluster_id, storeid):
         return jsonify({'error': f'{storeid} is no OCFS2 datastore PegaProx manages here'}), 404
     d, ds = found[0]
     changed = {k: v for k, v in data.items() if v != ds.get(k)}
+    if 'preallocation' in data and 'preallocation' not in changed:
+        # MK Dec 2026 - the database has it already, the storage may not: setting it again is
+        # how the status tells to put a drift right. A client that sends every option each time
+        # sends the same preallocation along: a storage that cannot be read then holds back
+        # nothing else, and is the answer only when the preallocation is all there is to do
+        dmgr, err = get_connected_manager(cluster_id)
+        try:
+            if err is None and ocfs2_datapath.preallocation_drifted(dmgr, ds):
+                changed['preallocation'] = data['preallocation']
+        except ocfs2_datapath.OptionRefused as e:
+            err = jsonify({'error': e.message}), e.status
+        if err is not None:
+            if not changed:
+                return err
+            log.warning(f"[OCFS2] {storeid}: whether its storage drifted from preallocation "
+                        f"{data['preallocation']} was not read; the other options go on")
     if not changed:
         return jsonify({'success': True, 'datastore': _ds_view(ds)})
     if {'preallocation', 'space_reclaim'} & set(changed):
@@ -1836,7 +1874,8 @@ def ocfs2_drive_fix_start(cluster_id):
     if err:
         return err
     try:
-        row = ocfs2_drive_fix.start_fix(cluster_id, data.get('guests'), data.get('what'), _user(), get_client_ip())
+        row = ocfs2_drive_fix.start_fix(cluster_id, data.get('guests'), data.get('what'), _user(), get_client_ip(),
+                                        vet=_vmids_vet(cluster_id, 'vm.config'))
     except ocfs2_aio.FixRefused as e:
         return _refused(e)
     view = ocfs2_jobs.view(row)
@@ -2207,7 +2246,8 @@ def ocfs2_kernel_pin_guard(cluster_id):
                         'This cluster has more than one OCFS2 domain in the database'}), 404 if not found else 409
     d = found[0]
     if d.get('kernel_pin_guard', False) != data['enabled']:
-        ocfs2_state.update_domain(d['name'], cluster_id, kernel_pin_guard=data['enabled'])
+        if not ocfs2_state.update_domain(d['name'], cluster_id, kernel_pin_guard=data['enabled']):
+            return jsonify({'error': 'The OCFS2 domain is gone from the database; nothing was changed'}), 404
         mgr = cluster_managers.get(cluster_id)
         label = getattr(getattr(mgr, 'config', None), 'name', None) or cluster_id
         log_audit(_user(), 'ocfs2.domain.kernel_pin_guard',

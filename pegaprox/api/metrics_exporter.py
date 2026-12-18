@@ -1054,13 +1054,16 @@ def prometheus_metrics():
 
     # MK Dec 2026 - the virtual IP of the HA group, this instance's part: one series per
     # address family it is set for. Scraping the virtual IP gives the leader's, scraping each
-    # member shows who holds it
-    try:
-        from pegaprox.core import ha_vip
-        vip = ha_vip.metrics()
-    except Exception as e:
-        logging.debug(f"[metrics] virtual IP failed: {e}")
-        vip = {}
+    # member shows who holds it. That is HA state of this instance like the host series, so
+    # an anonymous scrape metrics_public lets in gets the families and no series
+    vip = {}
+    if access != 'public':
+        try:
+            from pegaprox.core import ha_vip
+            vip = ha_vip.metrics()
+        except Exception as e:
+            logging.debug(f"[metrics] virtual IP failed: {e}")
+            vip = {}
     emit('# HELP pegaprox_ha_vip_held 1 if this instance holds the virtual IP of its HA group')
     emit('# TYPE pegaprox_ha_vip_held gauge')
     for family, (held, _conflict) in sorted(vip.items()):

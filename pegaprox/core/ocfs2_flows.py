@@ -135,13 +135,17 @@ PREALLOC_TEXT = {
                 'clear of a kernel issue of growing images. A first write into empty space costs a little more that '
                 'way: measured on the lab on 06.12.2026, 16384 small writes took 17.8 to 19.0 s against 13.6 to 14.8 s '
                 'thin, and 128 KiB clusters with subclusters (the datastore option Subclusters) did not make them '
-                'faster. After a node crash, writes that allocate wait the whole dead time.',
+                'faster. After a node crash, writes that allocate wait the whole dead time, and until a kernel '
+                'carries its fix a write into empty space that the guest flushed can be lost on the node that '
+                'crashed: put guests that must not lose one, databases above all, on Written (full).',
     'off': 'Thin: a disk takes space as its guest writes and grows at the end of the image, the quickest way to new '
            'space on OCFS2. After a node crash, writes that allocate wait the whole dead time.',
     'falloc': 'Reserved (falloc): the datastore sets the whole size of a disk aside at once while the array stays '
               'thin, so the datastore cannot run full under a guest, and the image has its full length. On OCFS2 a '
               'first write into the reserved space costs about as much as with metadata: 18.3 s against 14.1 s thin '
-              'for 16384 small writes (06.12.2026). It still waits the whole dead time after a node crash.',
+              'for 16384 small writes (06.12.2026). It still waits the whole dead time after a node crash, and '
+              'until a kernel carries its fix a write into the reserved space that the guest flushed can be lost on '
+              'the node that crashed.',
     'full': 'Written (full): zeros are written when a disk is made, so the guest only overwrites and sees the short '
             'recovery pause after a node crash. Making a disk takes about 1.4 s per GiB on the test SAN, and the '
             'array allocates the whole size unless it detects zeros.',
@@ -1355,7 +1359,14 @@ def _references(mgr, reads, nodes, sids, storages):
             got = reads.list(f"/nodes/{quote(n, safe='')}/storage/{quote(sid, safe='')}/content")
             if got is not None:
                 break
-        if got is None and not ocfs2_eval.storage_disabled(entry):
+        if got is None and ocfs2_eval.storage_disabled(entry):
+            # MK Dec 2026 - Proxmox VE lists nothing of a disabled storage: that is no proof
+            # that nothing is left on it (unattached disks, templates, backups)
+            items.append(_item('refs_unreadable', 'refusal',
+                               f'The storage {sid} is disabled in Proxmox VE, which lists no content of a disabled '
+                               f'storage, so whether volumes are left on it cannot be told: enable it and plan '
+                               f'again.'))
+        elif got is None:
             items.append(_item('refs_unreadable', 'refusal', f'The content of the storage {sid} could not be read.'))
         for v in got or ():
             if v.get('content') in ('images', 'rootdir', 'iso', 'vztmpl', 'backup', 'snippets', 'import'):
@@ -1465,6 +1476,16 @@ def _plan_datastore_mount(p, reaches):
     mp = ocfs2_files.mountpoint(sid)
     probes = _probe(p.ctx['mgr'], nodes, online, full=False)
     off = ocfs2_eval.offline_of(ds, {n: pr for n, pr in probes.items() if pr.get('readable')})
+    want = p.params.get('expect_hold')
+    if want is not None:
+        # MK Dec 2026 - the mount PegaProx starts on its own after a clean check: only for the hold
+        # whose check asked for it, while it still asks for the mount
+        p.basis['expect_hold'] = want
+        if not off or not off['held'] or off['id'] != want or off['remount'] is not True:
+            p.add(_item('hold_changed', 'refusal',
+                        f"{sid} is no longer held offline by the check that asked to mount it again (hold {want}): "
+                        f"nothing is mounted on its own; mount it by hand if it should be."))
+            return
     if off is not None and (off['held'] or off['running']):
         _plan_bring_back(p, d, ds, nodes, probes, storages, off, cnodes)
         return
@@ -1571,13 +1592,17 @@ def _plan_bring_back(p, d, ds, nodes, probes, storages, off, cnodes=None):
                f"fsck ended with exit {off['rc']}" if off['rc'] is not None else
                'fsck refused to run' if res.get('STATE') == 'refused' else 'fsck did not end')
         own = off.get('own_errors') if res.get('STATE') == 'done' else None
+        unread_own = bool(off.get('own_unread')) and res.get('STATE') == 'done'
         if own:
             why += f", but {ocfs2_eval.own_said(own)}"
+        elif unread_own:
+            why += ', but its log could not be read for errors fsck.ocfs2 printed of its own'
         # a run cut short is run again as it was; problems a check found want a repair, and a
         # repair that printed errors of its own a check that tells
         again = ('run the check again' if cut and off['mode'] == 'check' else
                  'run the repair again' if cut else
-                 'run a check' if own and off['mode'] == 'repair' else 'run a repair')
+                 'run a check' if (own or unread_own) and off['mode'] == 'repair' else
+                 'run the check again' if unread_own else 'run a repair')
         if p.params.get('release'):
             p.add(_item('fsck_not_clean', 'warning',
                         f'{why} on {off["node"]}: mounting a damaged filesystem can damage it further, and '
@@ -1767,11 +1792,19 @@ class _Leased:
             return 1, '', why
         take = getattr(self._job, 'take_cover', None)
         token = take() if callable(take) else None
+        got = None
         try:
-            return self._shell.run(script, data=data, timeout=timeout, limit=limit)
+            got = self._shell.run(script, data=data, timeout=timeout, limit=limit)
+            return got
         finally:
             if token is not None:
-                self._job.uncover(token)
+                # MK Dec 2026 - past the deadline (124) or with the login gone (255) the command
+                # may run on there: its cover stays until its deadline
+                keep = getattr(self._job, 'keep_cover', None)
+                if (not isinstance(got, (tuple, list)) or not got or got[0] in (124, 255)) and callable(keep):
+                    keep(token)
+                else:
+                    self._job.uncover(token)
 
     def close(self):
         self._shell.close()
@@ -1999,10 +2032,17 @@ def _open(run, mgr, nodes):
     return _leased(run, shells)
 
 
-def _end(run, trail, step, message, action, what, extra=''):
-    """A job that failed at `step`: log it, take back what it did, audit, end the row."""
+def _end(run, trail, step, message, action, what, extra='', before_finish=None):
+    """A job that failed at `step`: log it, take back what it did, audit, end the row.
+    before_finish(): what still has to happen under the job's claim after the rollback."""
     run.log(step, 'failed', message)
     rolled = trail.roll_back() if trail and trail.undo else None
+    if before_finish is not None:
+        try:
+            before_finish()
+        except Exception as e:
+            log.error(f"[OCFS2] job {run.id}: the step after its rollback broke off: {type(e).__name__}: {e}",
+                      exc_info=True)
     kept = ''
     if trail and trail.formatted:
         kept = f" {', '.join(trail.formatted)} now carr{'ies' if len(trail.formatted) == 1 else 'y'} an OCFS2 " \
@@ -3020,6 +3060,9 @@ def run_datastore_create(run, plan):
                                      space_reclaim=row['space_reclaim'], fs_features=feats, created_by=run.user,
                                      targets=_new_targets(plan, d))
         run.log(step, 'ok', f'Datastore {sid} kept')
+        # MK Dec 2026 - from here the datastore is complete and in the database: nothing of it is
+        # taken back, a region change that fails ends the job partial
+        _kept(trail, sid)
         _raise_plan_nodes(run, d, f.get('plan_nodes'))
         failed = _store_regions_run(run, plan, shells, d)
         _audit(run, 'ocfs2.datastore.create', f'{what} created ({slots} slots, {mode} snapshots, '
@@ -3103,6 +3146,7 @@ def run_datastore_import(run, plan):
                                      created_by=run.user, targets=_new_targets(plan, d),
                                      adopt=bool(plan.ctx.get('adopt_region')))
         run.log(step, 'ok', f'Datastore {sid} kept')
+        _kept(trail, sid)
         _raise_plan_nodes(run, d, plan.facts.get('plan_nodes'))
         failed = _store_regions_run(run, plan, shells, d)
         _audit(run, 'ocfs2.datastore.import', f"{what} taken over ({sb['slots']} slots, {mode} snapshots)"
@@ -3222,13 +3266,24 @@ def _raise_plan_nodes(run, d, plan_nodes):
                                   f'for its planned nodes ({type(e).__name__})')
 
 
+def _kept(trail, sid):
+    """The rollback scope of a datastore job ends with its row in the database."""
+    trail.undo = []
+    trail.settled = f'the datastore {sid} is kept'
+
+
 def _store_regions_run(run, plan, shells, d):
     """The region change a datastore plan holds, once its row is in the database; '' when it
-    went through or none was planned, else what failed."""
+    went through or none was planned, else what failed. Never raises: the datastore is kept
+    either way."""
     from pegaprox.core import ocfs2_regions
     if not plan.ctx.get('region_change'):
         return ''
-    after = ocfs2_state.get_domain(d['name'], run.cluster_id)
+    try:
+        after = ocfs2_state.get_domain(d['name'], run.cluster_id)
+    except Exception as e:
+        log.warning(f"[OCFS2] domain {d['name']} unreadable for the region change: {type(e).__name__}: {e}")
+        return f'its heartbeat region change did not run: the domain could not be read again ({type(e).__name__})'
     if after is None:
         return 'its heartbeat region change did not run: the domain is gone from the database'
     return ocfs2_regions.run_datastore_add(run, plan, shells, after)

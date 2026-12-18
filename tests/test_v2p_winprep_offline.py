@@ -85,6 +85,17 @@ def test_a_failed_or_short_download_leaves_nothing_behind(tmp_path, monkeypatch,
     assert pk.parse_ensure(rc, out, ['virtio-win.iso'])[0] == 'FAILED'
 
 
+def test_a_download_that_cannot_take_the_iso_path_is_failed_and_never_moved_into_a_folder(tmp_path, monkeypatch):
+    # a folder named virtio-win.iso: a plain mv puts the file inside it and the path the run
+    # gets is no ISO; the download says FAILED and leaves no temporary file behind
+    box = Box(tmp_path, size=101 * 1024 * 1024)
+    (box.iso / 'virtio-win.iso').mkdir(parents=True)
+    rc, out = box.run(monkeypatch)
+    assert pk.parse_download(out) is None and out.strip().endswith('FAILED virtio-win.iso'), out
+    assert 'could not be moved' in out
+    assert os.listdir(box.iso) == ['virtio-win.iso'] and os.listdir(box.iso / 'virtio-win.iso') == []
+
+
 @pytest.mark.parametrize('sig', [signal.SIGHUP, signal.SIGTERM])
 def test_a_download_cut_off_with_its_session_leaves_nothing_behind(tmp_path, monkeypatch, sig):
     # the SSH session drops, or the node command is ended: the whole process group gets the signal
@@ -234,6 +245,23 @@ def test_the_first_boot_report_of_another_run_is_not_taken(monkeypatch):
     assert wp.work_path(pve, t) == 'D:\\ProgramData\\KVMMigration'
 
 
+@pytest.mark.parametrize('report, after, taken', [
+    ({'state': 'applied'}, 0, True),                 # a staged script of an older build counts no boots
+    ({'state': 'applied', 'boots': 0}, 0, True),
+    ({'state': 'partial', 'boots': 1}, 1, False),    # the re-read after a partial one waits for a later boot
+    ({'state': 'applied', 'boots': 2}, 1, True),
+], ids=['first read without a count', 'first read with 0', 'same boot again', 'a later boot'])
+def test_the_first_read_takes_any_report_of_the_run_and_a_re_read_a_later_boot(monkeypatch, report, after, taken):
+    import time
+    monkeypatch.setattr(time, 'sleep', lambda s: gevent.sleep(0))
+    clock = iter(range(0, 10 ** 6, 5))
+    monkeypatch.setattr(time, 'monotonic', lambda: next(clock))
+    t = _task()
+    pve = _Pve({'D:\\ProgramData\\KVMMigration\\firstboot.json': json.dumps(dict(report, run=str(t.id)))})
+    got = wp.read_first_boot(pve, t, 30, after_boots=after)
+    assert (got is not None) is taken, got
+
+
 def test_a_first_boot_that_could_not_put_an_address_back_is_a_warning():
     t = _task()
     t._winprep = {'state': 'staged', 'work': 'C:\\ProgramData\\KVMMigration'}
@@ -244,6 +272,20 @@ def test_a_first_boot_that_could_not_put_an_address_back_is_a_warning():
     assert any('10.0.0.5 (netsh exit code 1)' in w and 'tries again at the next boot' in w for w in t.warnings)
     assert any('ESXi guest tools could not be uninstalled' in w for w in t.warnings)
     assert any('10.0.1.5 is on interface 9 (matched by order)' in line for line in t.log_lines)
+
+
+def test_a_driver_or_agent_package_the_first_boot_could_not_install_is_a_warning_until_a_later_boot_did():
+    # MK Dec 2026 - the report names the packages; a partial one is read again after the next boot
+    t = _task()
+    t._winprep = {'state': 'staged', 'work': 'C:\\ProgramData\\KVMMigration'}
+    fb = {'run': 't1', 'state': 'partial', 'boots': 1, 'tools': 'removed', 'devices': 'partial',
+          'drivers': 'failed', 'agent': 'installed', 'adapters': []}
+    wp.log_first_boot(_Pve({}), t, fb)
+    assert any('VirtIO driver package could not be installed' in w and 'tries again' in w for w in t.warnings)
+    assert any('old network devices: partial; drivers: failed; guest agent: installed' in ln for ln in t.log_lines)
+    wp.log_first_boot(_Pve({}), t, dict(fb, state='applied', boots=2, drivers='installed', devices='removed'))
+    assert not any('VirtIO driver package' in w for w in t.warnings), t.warnings
+    assert wp.state(t)['first_boot'] == 'applied'
 
 
 def test_the_node_gets_each_source_mac_with_the_mac_of_its_nic_on_proxmox(monkeypatch):

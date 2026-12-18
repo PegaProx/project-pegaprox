@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.5.1-blue" alt="Version"/>
+  <img src="https://img.shields.io/badge/version-1.6.0-blue" alt="Version"/>
   <img src="https://img.shields.io/badge/python-3.10+-green" alt="Python"/>
   <img src="https://img.shields.io/badge/license-AGPL--3.0--License-orange" alt="License"/>
 </p>
@@ -174,7 +174,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 ### Automation & Monitoring
 - ⏰ **Scheduled Tasks** - Automate VM actions (start, stop, snapshot, backup)
 - 📸 **Snapshot Schedules** - Tag-based or VMID-list snapshot policies with retention pruning (hourly / daily / weekly + “keep last N” + “keep N days”)
-- 🔄 **Rolling Node Updates** - Update cluster nodes one by one with automatic evacuation
+- 🔄 **Rolling Node Updates** - Update cluster nodes one by one with automatic evacuation ([docs](docs/rolling-updates.md))
 - 🚨 **Alerts** - Get notified on high CPU, memory, or disk usage
 - 💾 **SMART History** - The SMART values of every disk stored as a history, kept 30 days by default, while an admin has switched the collector on, a pass 15 minutes after the last one ended by default, with a read API ([docs](docs/smart-history.md))
 - 📜 **Audit Logging** - Track all user actions with IP addresses
@@ -195,7 +195,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 🛡️ **CVE Reporting** - Per-cluster severity counts + per-package detail + historical view of when each CVE first appeared.
 
 ### Operations & Deployment
-- ☁️ **Cloud-Init Template Library** - Curated catalog of the supported Ubuntu LTS, Debian, AlmaLinux, Rocky Linux, Fedora and Alpine cloud images (a weekly CI job checks every image URL and flags releases past their end of life) plus admin-defined custom templates. One-click deploy to any cluster (download → import → cloudinit drive → convert to template).
+- ☁️ **Cloud-Init Template Library** - Curated catalog of the supported Ubuntu LTS, Debian, AlmaLinux, Rocky Linux, Fedora and Alpine cloud images (a weekly CI job checks every image URL and flags releases past their end of life) plus admin-defined custom templates. One-click deploy to any cluster (download → import → cloudinit drive → convert to template). Blueprints on top: hardware, Cloud-Init and HA saved once, deployed to any cluster with what a deploy may change and who gets the VM ([docs](docs/blueprints.md)).
 - 🚑 **Site Recovery** - Configure DR plans (boot order, dependencies, replication mappings) and execute controlled failover with audit trail.
 - 📦 **Backup SLA Tracking** - SLA dashboard per cluster + datastore: last-backup age vs configured RPO, integrated with the Alert pipeline.
 - 🔁 **ZFS / Cross-Cluster Replication** - Native PVE replication monitor + cross-cluster replication for clusters without shared storage.

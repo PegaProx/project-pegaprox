@@ -328,6 +328,8 @@ def world(db, monkeypatch):
     from pegaprox.globals import cluster_managers
     db_domain()
     st.save_switch('ocfs2_enabled', True)
+    # a look read the node scripts of every node: without one no node counts as having the snippet
+    monkeypatch.setitem(H._cache, (CID, N.CLUSTER), {'scripts': {n: G.LOCAL_BUNDLE for n in ('node1', 'node2', 'node3')}})
     # 103 still names the copy node bundle 15 put on the datastore, 106 has the hookscript already
     guests = {100: _vm('node1'), 101: _vm('node2', hookscript='local:snippets/backup-hook.pl'),
               102: _vm('node2', status='stopped'), 103: _vm('node3', hookscript=OLD_HS),
@@ -544,7 +546,8 @@ def test_the_copies_pegaprox_follows_and_its_create_ask_for_the_guard(monkeypatc
     from pegaprox.core import v2p, xhm
     assert "ocfs2_vmguard.guard_soon(self.target_cluster, self.proxmox_vmid, 'import')" in \
         open(v2p.__file__, encoding='utf-8').read()
-    assert "ocfs2_vmguard.guard_soon(cid, new_vmid, 'import', mgr=tgt_mgr)" in open(xhm.__file__, encoding='utf-8').read()
+    # MK Dec 2026 - the cross-hypervisor import sets the guard before it starts the VM
+    assert "ocfs2_vmguard.guard_vm(tgt_mgr, cid, new_vmid, 'import')" in open(xhm.__file__, encoding='utf-8').read()
 
 
 def test_a_fast_clone_takes_no_hookscript_through_the_token_and_gets_its_own():

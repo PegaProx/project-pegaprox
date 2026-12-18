@@ -34,7 +34,8 @@ CLOCK_FAIL_S = 60
 
 # What PegaProx asks PVE for and which features stop working without it. One entry
 # per privilege set: any of `privs` on `path` (or propagated from above) is enough.
-# VM.Monitor is the PVE 8 name of the guest agent read, VM.GuestAgent.Audit the PVE 9 one.
+# VM.Monitor is the PVE 8 name of every guest agent call, the VM.GuestAgent.* ones are PVE 9's
+# (PVE 8 does not know them, PVE 9 dropped VM.Monitor): the PVE 9 name comes first.
 # The role recipe of core/pve_access.py is built from this table.
 PRIVILEGE_NEEDS = (
     (('Sys.Audit',), '/', ('monitoring',)),
@@ -56,6 +57,11 @@ PRIVILEGE_NEEDS = (
     (('VM.Config.HWType',), '/vms', ('hardware',)),
     (('VM.Config.Cloudinit',), '/vms', ('hardware',)),
     (('VM.GuestAgent.Audit', 'VM.Monitor'), '/vms', ('agent',)),
+    # MK Dec 2026 (#1445) - the Windows guests of an ESXi migration: the first boot report is read
+    # through agent/file-read, the two-stage boot asks agent/exec whether vioscsi is bound. PVE 9
+    # checks VM.GuestAgent.FileRead (or .Unrestricted) and .Unrestricted for them, PVE 8 VM.Monitor
+    (('VM.GuestAgent.FileRead', 'VM.GuestAgent.Unrestricted', 'VM.Monitor'), '/vms', ('esxiWindows',)),
+    (('VM.GuestAgent.Unrestricted', 'VM.Monitor'), '/vms', ('esxiWindows',)),
     (('Datastore.Audit',), '/storage', ('storage',)),
     (('Datastore.AllocateSpace',), '/storage', ('disks',)),
     (('Datastore.AllocateTemplate',), '/storage', ('uploads',)),

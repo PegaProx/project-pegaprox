@@ -2,7 +2,8 @@
 
 The Client Portal plugin gives the customers of a hoster a page of their own at `/portal`.
 A customer signs in there and sees only the guests granted to them, by a VM ACL row or a
-resource pool. Admins who open it are sent to the dashboard.
+resource pool, to their account or to a directory group they are in. Admins who open it are
+sent to the dashboard.
 
 What customers may do is set in the plugin's `config.json`: in PegaProx under
 **Settings > Plugins** with the *Edit config.json* button of Client Portal, or as the file
@@ -32,9 +33,10 @@ account reaches `/portal` and nothing else. The account needs:
 
 - `plugins.view`, because every call of the portal goes through the plugin API. The built-in
   Viewer and User roles have it.
-- Its guests: a VM ACL row or a resource pool grant that names them, carrying `vm.view` (a
-  row that inherits the account's role has it with Viewer and User) and the rights for what
-  the portal offers there:
+- Its guests: a VM ACL row or a resource pool grant that names them, or a directory group
+  they are in (see [Grant a guest to a directory group](#grant-a-guest-to-a-directory-group)),
+  carrying `vm.view` (a row that inherits the account's role has it with Viewer and User) and
+  the rights for what the portal offers there:
 
 | In the portal | Offered by | Right on the guest |
 |---|---|---|
@@ -51,6 +53,75 @@ account reaches `/portal` and nothing else. The account needs:
 - To create containers or VMs: `vm.clone` in the account's role. The built-in User role has
   it, Viewer does not: a customer with the Viewer role uses the guests they are given and
   creates none. The cluster and quota rules of the two sections below apply as well.
+
+## Grant a guest to a directory group
+
+Where many people share guests, grant them to a group of your directory (LDAP or OIDC)
+instead of account by account. In **Settings > Permissions > VM Permissions**, the row of
+a VM names accounts and, under *Groups with access*, groups: type the name, press Enter or
+**Add group**, and save. **Pool Permissions** does the same for every guest of a resource
+pool, with a group as the subject.
+
+- **Every member gets the guest** with what the row grants: the fixed set of a row that
+  inherits (start, stop, reboot, console, snapshots, config, backup and more), or the row's
+  own permissions. In the portal and in the main interface alike, as an account named on
+  the row does.
+- **Who is a member** is what the account's last sign-in brought from the directory, stored
+  with the account. Someone taken out of the group loses the guest at their next sign-in
+  that brings the directory's whole group list, and every session and console they have open
+  from then on (an open console asks again within 30 seconds). An OIDC sign-in whose group
+  list could not be fetched, or whose provider sends no groups claim, takes nothing away:
+  the account keeps its stored groups until a sign-in that brings the list. A local account
+  is in no group, and PegaProx keeps no groups of its own: the groups are the directory's.
+- **How a name matches**: case does not count. A bare name (`Team-Web`) matches a group DN
+  whose first part is that name (`CN=Team-Web,OU=Groups,DC=corp,DC=local`) and a group path
+  that ends in it (`/Org/Team-Web`, as Keycloak sends it), so two groups of that name in
+  different OUs both match. A full DN matches only that DN. Where one directory holds
+  groups of the same name in different OUs, or serves more than one tenant, name the group
+  by its full DN or path. Each name goes in once, at most 50 per VM.
+- **A group's row confines its members** as a row naming the account does: on that cluster
+  they reach the guests their rows and pool grants name, and not the others their role
+  would show them.
+- **What the account carries still holds**: a permission denied to the account is denied on
+  the guest too, an API token stays inside its own role, and a Portal Only account gets the
+  guest and nothing beyond its grants.
+- **Only an administrator who is not limited to a tenant** grants a VM to a group, and only
+  they change or delete a row that names one: a group carries no tenant, and its members
+  may sit in several. A member from another tenant reaches the granted guest on that
+  cluster and nothing else there.
+- With `allow_destroy` on, every member with `vm.stop` on the guest may delete it, as with
+  a pool grant. Give the row its own permissions without `vm.stop` where the guest is shared.
+
+Through the API, the row's `groups` go with `PUT /api/clusters/<cluster>/vm-acls/<vmid>`
+next to `users`; a write without `groups` keeps the ones the row has, an empty list removes
+them. A save or a delete goes through only while the row is the one it was checked against:
+when another admin changed it in the meantime the answer is `409` with `code: ACL_CHANGED`,
+and nothing was written. A save with `expected`, the row as it was read (`null` for a VM
+without one), goes through only while the row is still that one; the dialog sends the row it
+opened with, so a group another admin took off meanwhile does not come back. `GET /api/users/<name>/vm-access` says for each guest whether it
+came by the account (`via: user`), by a group (`via: group`, with the row's groups that
+matched in `groups`) or by a `*` row (`via: wildcard`); a row that names one of the groups and
+`*` reads `via: group`. An administrator limited to a tenant gets the rows of the guests they
+may look up themselves. The audit log names the groups of a row that is saved, and the
+accounts and groups of a row that is removed. The audit log of a cluster shows a member the
+entries of the guests they may view.
+
+A config backup made before groups existed has rows without `groups`. Restored in merge
+mode, such a row keeps the groups the VM has here; in overwrite mode the table is emptied
+first, so the rows come back without groups.
+
+When the groups of an account cannot be read (its row in the PegaProx database did not
+read), the rows that name a group grant it nothing and confine it on their cluster, as an
+answer the server does not have is no. A row that names the account itself, or `*`, still
+grants. The portal then still lists the guests granted to the account by name on a VM row,
+and its list answer carries `"partial": true` with `"partial_code": "GROUPS_UNREAD"`, so the
+list is not taken for all the customer has. The pool grants of a cluster where a pool is
+granted to a group need the same read: there the pool guests are left out as well, the ones
+granted to the account by name included.
+
+A standby of a PegaProx high availability group refuses the sign-in of a directory user
+whose directory dropped a group that its copy of the account still holds and that a VM row
+or a pool grant names: that copy would keep granting what the group no longer gives.
 
 ## What the customer sees
 
@@ -75,16 +146,28 @@ account reaches `/portal` and nothing else. The account needs:
   guest agent of a VM, the container's own; no loopback and no link-local ones). From those
   the page offers a line to connect: Remote Desktop for a Windows guest, SSH for the others.
   While the guest agent runs, the OS name the guest reports is shown too, as plain text of
-  at most 80 characters.
+  at most 80 characters. A VM whose agent is switched on but does not answer (not installed
+  in the guest, or not running) is not asked again for a minute, so its page does not wait
+  on Proxmox VE each time.
+- **Only the buttons the customer may use**: an action shows where the hoster offers it
+  (`allowed_actions`, `allow_snapshots`, `allow_iso_mount`, `allow_destroy`) and the
+  customer holds its right on that guest (the table above). A customer with the Viewer role
+  sees no power buttons, for example; the console only with `vm.console`.
 - **Graphs** of the guest's CPU, memory, disk and network over the last hour, day, week or
   month, as Proxmox VE averages them.
-- **Eject** for the ISO in an IDE or SATA CD-ROM drive (`allow_iso_mount`). Mounting and
-  ejecting write only a slot that is a CD-ROM drive (or, to mount, a free one); a slot that
-  holds a disk is refused.
+- **Eject** for the ISO in an IDE or SATA CD-ROM drive (`allow_iso_mount`), and for a disc
+  that is no ISO of a storage (the node's own drive, a path of the node): the page says that
+  a disc is in the drive, without its name. Mounting and ejecting write only a slot that is a
+  CD-ROM drive (or, to mount, a free one); a slot that holds a disk is refused. The
+  Cloud-Init drive is never offered.
 - **Delete** (`allow_destroy`) removes the guest with its disks and snapshots. Backups made
   of it stay where they are.
 
-Details and graphs need `vm.view` on the guest, through its VM ACL row or a pool grant.
+Details and graphs need `vm.view` on the guest, through its VM ACL row or a pool grant
+(to the account or to one of its groups).
+Everything that changes a guest or the account (a create, a power action, a snapshot
+rollback or delete, a delete, an ISO mount or eject, a password change) answers `POST` only,
+any other method gets `405`.
 They show nothing beyond the fields above: the guest's config also holds the
 Cloud-Init password, SSH keys, hook scripts, extra arguments, the description and the
 network lines, and none of that leaves PegaProx. Device passthrough and bind mounts of a
@@ -164,6 +247,8 @@ the form loads is listed anyway; the create refuses it until it can be read.)
 - It has a Cloud-Init drive, and a boot disk with a `size=` in its config.
 - It brings no Cloud-Init user data of its own (`cicustom` with `user=`): PVE would use it
   in place of the login the customer asked for. Vendor, network and meta snippets are fine.
+  These two are asked of the clone's own config again after the clone: a clone without a
+  Cloud-Init drive, or with such user data, is deleted again.
 - Its sockets alone fit `max_cores`, and its boot disk plus its other disks fit
   `max_disk_gb`. A template with data disks gets the boot disk only up to what they leave.
 - **It is yours.** No VM ACL row names it, it lies in no tenant's VMID range
@@ -234,10 +319,16 @@ Every portal VM create leaves an audit line: `portal.vm_created` when it worked,
 `portal.vm_create_failed` with the reason when not. Both also show in the task bar of the
 cluster, a failed one as failed.
 
-- A VM whose configuration, resize or ACL grant fails is deleted again.
+- A VM whose configuration, resize or ACL grant fails is deleted again. If that delete fails
+  too, the VM stays on the node without an owner: the customer is told to contact you, and
+  the `portal.vm_create_failed` line names its VMID and says that removing it failed. Look
+  at the VM there and remove it yourself.
 - A clone that fails is left to Proxmox VE, which removes a failed clone itself. If
   PegaProx stopped waiting for it (after 30 minutes) it may still finish; the audit line
-  names the VMID to look at.
+  names the VMID to look at. Until that is settled the tenant quota counts the size asked
+  for on that VMID: while Proxmox VE lists the VMID below that size, what is missing counts,
+  and the count ends once the VM shows at its size, once no guest has that VMID any more,
+  or after 6 hours.
 
 ### What the form refuses
 

@@ -261,6 +261,8 @@ def load_plugin(app, plugin_id):
 # stops its own with an optional stop_background_tasks(); one without it is not started a
 # second time while its first loops run.
 _bg_running = set()
+# why the last start_background_tasks() of a plugin raised, until one succeeds
+_bg_start_errors = {}
 
 
 def start_plugin_background(plugin_id, mod):
@@ -277,10 +279,40 @@ def start_plugin_background(plugin_id, mod):
     try:
         mod.start_background_tasks()
         logging.info(f"[PLUGINS] Background tasks started for {plugin_id}")
+        _bg_start_errors.pop(plugin_id, None)
         return True
     except Exception as e:
         logging.error(f"[PLUGINS] Background task failed for {plugin_id}: {e}")
+        _bg_start_errors[plugin_id] = str(e)[:300]
+        _release_failed_start(plugin_id, mod)
         return False
+
+
+def _release_failed_start(plugin_id, mod):
+    """MK Dec 2026 - a start that raised left the plugin marked as running, with no loops
+    and nothing that could ever clear the mark (a plugin without a stop hook keeps it for
+    good): every reload and enable refused it until a restart. A plugin with a stop hook
+    gets it called first, for whatever its start got going before the error, and keeps
+    the mark when that fails too - the next unload tries the stop again. Without a stop
+    hook there is nothing to clean up with, so the mark goes and the next reload retries."""
+    stop = getattr(mod, 'stop_background_tasks', None)
+    if callable(stop):
+        try:
+            stop()
+        except Exception as e:
+            logging.error(f"[PLUGINS] cleaning up the failed start of {plugin_id} failed: {e}")
+            return
+    else:
+        logging.warning(f"[PLUGINS] {plugin_id}: a loop its start began before the error, if any, "
+                        f"keeps running (it has no stop_background_tasks)")
+    with _plugin_lock:
+        _bg_running.discard(plugin_id)
+
+
+def _bg_start_warning(plugin_id):
+    """The reason the last background start of `plugin_id` failed, for the route's answer."""
+    err = _bg_start_errors.get(plugin_id)
+    return f'The plugin loaded, but its background tasks failed to start: {err}' if err else ''
 
 
 def stop_plugin_background(plugin_id, mod):
@@ -529,9 +561,10 @@ def reload_plugin(plugin_id):
 
     if ok:
         mod = _loaded_plugins.get(plugin_id)
-        if mod:
-            start_plugin_background(plugin_id, mod)
-        return jsonify({'success': True})
+        result = {'success': True}
+        if mod and not start_plugin_background(plugin_id, mod) and _bg_start_warning(plugin_id):
+            result['warning'] = _bg_start_warning(plugin_id)
+        return jsonify(result)
     return jsonify({'success': False, 'error': err}), 500
 
 
@@ -555,9 +588,10 @@ def enable_plugin(plugin_id):
     if ok:
         # start background tasks (not a second time for a plugin that was loaded already)
         mod = _loaded_plugins.get(plugin_id)
-        if mod:
-            start_plugin_background(plugin_id, mod)
-        return jsonify({'success': True, 'message': f'Plugin {plugin_id} enabled and loaded.'})
+        result = {'success': True, 'message': f'Plugin {plugin_id} enabled and loaded.'}
+        if mod and not start_plugin_background(plugin_id, mod) and _bg_start_warning(plugin_id):
+            result['warning'] = _bg_start_warning(plugin_id)
+        return jsonify(result)
     else:
         return jsonify({'success': False, 'error': err}), 500
 

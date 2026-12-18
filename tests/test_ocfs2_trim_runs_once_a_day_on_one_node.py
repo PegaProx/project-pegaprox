@@ -379,3 +379,56 @@ def test_a_state_directory_another_user_can_change_takes_no_state_and_no_link_is
     assert not os.path.exists(state)
     assert ('/var/lib/pegaprox-ocfs2/ocfs2-trim or a directory above it can be changed by another user than root; '
             f'the state of {STOREID} is not written there') in out.stdout
+
+
+def _second(node, sid='ocfsdb'):
+    # MK Dec 2026 - a second datastore, not mounted on this node: enough to see where it comes
+    node.f(f'etc/pegaprox/ocfs2/{sid}.conf', store_conf_v2(sid, offline=None, oid=None, since=None, mode=None,
+                                                           node=None, remount=None, reenable=None))
+
+
+@pytest.mark.parametrize('day, first', [(NOW, 'ocfsdb'), (NOW + 86400, STOREID)])
+def test_the_datastores_take_turns_at_going_first(node, day, first):
+    # one after the other in a fixed order, the last ones of a night that slow arrays filled
+    # never had their turn
+    _second(node)
+    stub(node.bin, 'date', f'echo {day}\n')
+    out = _trim(node)
+    assert out.returncode == 0, out.stdout
+    said = [ln.split(': ')[1] for ln in out.stdout.splitlines() if ln.split(': ')[1:2]]
+    assert said[0] == first and set(said) == {STOREID, 'ocfsdb'}, out.stdout
+
+
+def test_a_held_datastore_is_not_trimmed(node):
+    # PegaProx writes the hold before it unmounts: a trim begun in between kept the volume busy
+    node.f(f'etc/pegaprox/ocfs2/{STOREID}.conf', store_conf_v2())
+    out = _trim(node)
+    assert out.returncode == 0 and f'{STOREID}: offline' in out.stdout, out.stdout
+    assert node.called('fstrim') == [] and _state(node)['RESULT'] == 'offline'
+
+
+def test_a_hold_that_comes_during_a_pass_ends_it_before_the_next_part(node):
+    held = os.path.join(node.base, 'held.conf')
+    with open(held, 'w') as fh:
+        fh.write(store_conf_v2())
+    node.rec('fstrim', f'''\
+        for a; do mp=$a; done
+        cp "{held}" "{node.path(f'etc/pegaprox/ocfs2/{STOREID}.conf')}"
+        echo "$mp: 1 GiB (1073741824 bytes) trimmed"
+    ''')
+    out = _trim(node)
+    assert out.returncode == 0, out.stdout
+    assert node.called('fstrim') == PARTS[:1]
+    s = _state(node)
+    assert s['RESULT'] == 'offline' and s['DONE'] == '1' and not os.path.exists(node.path(STAMP))
+
+
+def test_a_note_that_cannot_be_taken_off_fails_no_other_datastore(node):
+    # MK Dec 2026 - with set -e a failed removal ended the whole run before this datastore's
+    # state and before every datastore after it
+    _second(node, 'ocfszz')
+    os.makedirs(node.path(f'mnt/pve/{STOREID}/.pegaprox-trim.open/x'))
+    stub(node.bin, 'date', f'echo {NOW + 86400}\n')
+    out = _trim(node)
+    assert out.returncode == 0 and 'could not be taken off' in out.stdout, out.stdout
+    assert _state(node)['RESULT'] == 'trimmed' and 'ocfszz: not-mounted' in out.stdout

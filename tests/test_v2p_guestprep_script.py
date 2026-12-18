@@ -80,13 +80,63 @@ def test_the_guest_tools_are_found_through_the_service_folder_not_their_name():
     assert 'DisplayName' not in find
 
 
-def test_stage_two_releases_the_address_before_the_uninstall_and_then_marks_the_release():
+def test_stage_two_records_the_release_first_then_releases_the_address_before_the_uninstall():
+    # MK Dec 2026 - released.flag is what the first boot task back on ESXi goes by: written
+    # after the release, a failed write left a released guest nothing would put back
     s2 = _fn('Invoke-Stage2')
+    flag = s2.index("$flag = Join-Path $WorkDir 'released.flag'")
+    check = s2.index("$recorded = (([IO.File]::ReadAllText($flag)) -eq 'released')")
+    gate = s2.index('if ($recorded) {')
     rel = s2.index('Clear-StaticIPv4')
     unin = s2.index('Uninstall-GuestTools')
     reg = s2.index('Clear-InterfaceRegistry')
-    flag = s2.index("'released.flag'")
-    assert rel < unin < reg < flag < s2.index('shutdown.exe')
+    assert flag < check < gate < rel < unin < reg < s2.index('shutdown.exe')
+    # without the record nothing destructive runs, the guest still shuts down for the copy
+    other = s2[s2.index('} else {', gate):s2.index("if (-not $Shutdown)")]
+    assert 'Clear-StaticIPv4' not in other and 'Uninstall-GuestTools' not in other
+
+
+def test_a_shutdown_that_was_refused_is_asked_again_and_else_fails_the_run():
+    s2 = _fn('Invoke-Stage2')
+    after = s2[s2.index("$rc = Invoke-Native 'shutdown.exe'"):]
+    assert '@(0, 1190) -notcontains $rc' in after and 'Stop-Computer -Force -ErrorAction Stop' in after
+    assert after.index("Write-Status 'failed'") < after.index('throw (') < after.index('Remove-PegaTask $TASK_PREPARE')
+    assert "Invoke-Native 'shutdown.exe' @('/s', '/t', '5', '/f', '/d', 'p:4:1') | Out-Null" not in s2
+
+
+def test_an_adapter_counts_as_released_only_when_windows_said_so():
+    clear = _fn('Clear-StaticIPv4')
+    assert '$code = [int]$r.ReturnValue' in clear and '@(0, 1) -notcontains $code' in clear
+    assert clear.index('@(0, 1) -notcontains $code') < clear.index('$n++')
+    assert "throw ('{0} adapter(s) released, still static: {1}'" in clear
+
+
+def test_a_go_first_seen_after_the_deadline_is_not_taken():
+    run = _fn('Invoke-Run')
+    loop = run[run.index('while ($true) {'):run.index('if ($why) {')]
+    assert loop.index('Test-Path -LiteralPath $abort') < loop.index('(Get-Date) -ge $deadline') < \
+        loop.index('Test-Path -LiteralPath $go')
+
+
+def test_the_san_policy_of_a_guest_that_stays_on_esxi_goes_back():
+    s1 = _fn('Invoke-Stage1')
+    step = s1[s1.index("'data disks online on the new controller'"):]
+    assert step.index("'sanpolicy.txt'") < step.index("SetValue('SanPolicy', 1")
+    assert "if ($null -eq $was) { $text = 'none' }" in step
+    back = _fn('Restore-SanPolicy')
+    assert "@('none', '1', '2', '3', '4') -notcontains $was" in back and "DeleteValue('SanPolicy', $false)" in back
+    run = _fn('Invoke-Run')
+    for part in (run[run.index('} catch {'):run.index("Write-Status 'ready'")],
+                 run[run.index('if ($why) {'):run.index("Write-Status 'stage2'")]):
+        assert 'Restore-SanPolicy' in part
+    assert 'Restore-SanPolicy' in _fn('Invoke-Manual')
+    # and back on ESXi after a switchover the first boot task does it
+    cmd = (ROOT / 'pegaprox' / 'core' / 'v2p_firstboot.cmd').read_text(encoding='ascii')
+    src = cmd[cmd.index('\n:source'):cmd.index('\n:tools_back')]
+    assert 'if exist "%W%\\sanpolicy.txt" call :san_back' in src
+    san = cmd[cmd.index('\n:san_back'):cmd.index('\n:network')]
+    assert 'for %%v in (none 1 2 3 4) do if "!SANWAS!"=="%%v" set "SANOK=1"' in san
+    assert san.index('if not defined SANOK goto :eof') < san.index('reg add "!PK!" /v SanPolicy /t REG_DWORD')
 
 
 def test_the_run_waits_for_go_or_abort_within_its_deadline():
@@ -118,7 +168,7 @@ def test_the_files_the_node_trusts_belong_to_the_administrators():
     s1, s2 = _fn('Invoke-Stage1'), _fn('Invoke-Stage2')
     assert s1.index("Write-JsonFile (Join-Path $WorkDir 'netconfig.json')") < \
         s1.index("Set-AdminOwner (Join-Path $WorkDir 'netconfig.json')")
-    assert s2.index("'released.flag'), 'released'") < s2.index("Set-AdminOwner (Join-Path $WorkDir 'released.flag')")
+    assert s2.index("[IO.File]::WriteAllText($flag, 'released'") < s2.index('Set-AdminOwner $flag')
     own = _fn('Set-AdminOwner')
     assert "'/setowner', ('*' + $SID_ADMINS)" in own and 'throw' in own
 

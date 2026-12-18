@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 17
+# PegaProx OCFS2 node bundle 18
 #
 # pegaprox-ocfs2-jfence.service: fences this node once JBD2 aborted its journal of an OCFS2
 # cluster mount, as o2cb fences a node whose heartbeat failed. The kernel panics a cluster
@@ -15,7 +15,9 @@
 # and a local mount (heartbeat=none) holds no cluster lock. A line is looked at once no new
 # one came for half a second, or 2 s after it, so a line from before the start counts only
 # while no "ocfs2: Mounting device" or "Unmounting device" of that device came after it, and
-# only while the device is still mounted that way.
+# only while the device is still mounted that way. The 2 s run only once the replay of the
+# ring buffer is over (a line stamped after the start came): until then an abort waits for
+# the replay to end, however long reading it takes.
 #
 # Then, in this order: a line to the journal and one to the kernel log, the marker
 # /var/lib/pegaprox-ocfs2/ocfs2-jfence.marker (written whole and flushed, so the status of
@@ -180,10 +182,11 @@ put_marker() {
     if [[ $wwid =~ $WWID_RX ]]; then wwid=${BASH_REMATCH[1]}; else wwid=; fi
     if [[ $MP =~ $STOREID_RX ]]; then sid=${BASH_REMATCH[1]}; fi
     tmp=$(mktemp "$DIR/.jfence.XXXXXX" 2>/dev/null) || { log "no temporary file in ${DIR#"$ROOT"}; no marker"; return 0; }
+    # every write has to go through, not only the last command: a marker cut short is no marker
     if {
-        printf 'FORMAT=1\nAT=%s\nBOOT=%s\nDEVICE=%s\nJOURNAL=%s\n' "$(date +%s)" "$boot" "$1" "$2"
-        printf 'MOUNTPOINT=%s\nSTOREID=%s\nWWID=%s\nMETHOD=%s\n' "${MP//[![:graph:]]/?}" "$sid" "$wwid" "$HOW"
-        chmod 0644 /proc/self/fd/1
+        printf 'FORMAT=1\nAT=%s\nBOOT=%s\nDEVICE=%s\nJOURNAL=%s\n' "$(date +%s)" "$boot" "$1" "$2" &&
+            printf 'MOUNTPOINT=%s\nSTOREID=%s\nWWID=%s\nMETHOD=%s\n' "${MP//[![:graph:]]/?}" "$sid" "$wwid" "$HOW" &&
+            chmod 0644 /proc/self/fd/1
     } > "$tmp" 2>/dev/null && flush "$tmp" && mv -f -- "$tmp" "$MARKER" && flush "$DIR"; then
         return 0
     fi
@@ -248,9 +251,20 @@ judge() {
 # or HOLD seconds passed: a mount or unmount of the device that follows takes it back out
 declare -A WAIT=() SEEN=()
 SINCE=0
+# NS Dec 2026 - the kernel's clock at the start: what dmesg -w prints stamped before it is the
+# ring buffer it replays first. Bash can take longer than HOLD to read through that, and an
+# abort settled halfway would not see the unmount and the mount of its device further on,
+# and fence a node that runs its datastore anew. So HOLD counts only from the first line
+# stamped after the start (LIVE); until then an abort waits for the replay to go quiet
+START=0
+up=
+IFS=' ' read -r up _ 2>/dev/null < "$ROOT/proc/uptime" || true
+if [[ $up =~ ^([0-9]{1,10})(\.[0-9]*)?$ ]]; then START=$((10#${BASH_REMATCH[1]})); fi
+LIVE=
 take() {
     local msg=$1 stamp=- dev ino d
     if [[ $msg =~ $STAMP_RX ]]; then stamp=${BASH_REMATCH[1]}; fi
+    if [ -z "$LIVE" ] && { [ "$stamp" = - ] || [ "$((10#${stamp%%.*}))" -ge "$START" ]; }; then LIVE=1; fi
     while [[ $msg =~ $PREFIX_RX ]]; do msg=${BASH_REMATCH[1]}; done
     if [[ $msg =~ $ABORT_RX ]]; then
         dev=${BASH_REMATCH[1]}; ino=${BASH_REMATCH[2]}
@@ -289,7 +303,7 @@ while :; do
     if IFS= read -r -t "$QUIET" -u "$fd" line; then
         case $line in '~~end '*) rc=${line#'~~end '}; break ;; esac
         take "$line"
-        if [ "${#WAIT[@]}" -gt 0 ] && [ $((SECONDS - SINCE)) -ge "$HOLD" ]; then settle; fi
+        if [ "${#WAIT[@]}" -gt 0 ] && [ -n "$LIVE" ] && [ $((SECONDS - SINCE)) -ge "$HOLD" ]; then settle; fi
     elif [ $? -gt 128 ]; then
         [ "${#WAIT[@]}" -eq 0 ] || settle
     else

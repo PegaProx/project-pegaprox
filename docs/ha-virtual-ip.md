@@ -188,9 +188,13 @@ What is only said: `VIP_PORTS_DIFFER`, `VIP_NOT_LISTENING`, `VIP_CERT`, `VIP_DNS
 The same over the API (an admin's browser session and the password; an API token cannot
 set it): `PUT /api/ha/vip` with `{"enabled": true, "v4": "192.0.2.100", "v6": "",
 "hostname": "pegaprox.example.com", "announce_s": 60, "interfaces": {"<instance id>":
-"ens18"}, "accept": [], "dry_run": false, "user_password": "..."}`; every key but
+"ens18"}, "accept_warnings": [], "dry_run": false, "user_password": "..."}`; every key but
 `user_password` is optional, and one left out keeps what the group holds (a dry run needs
-no password, and a sign-in through OIDC within the last 10 minutes stands in for it). A
+no password, and a sign-in through OIDC within the last 10 minutes stands in for it).
+`accept_warnings` names each warning you confirm with the member it is about, as the check
+answered it: `[{"code": "VIP_NOT_EVERYWHERE", "member": "<instance id>"}]` (`""` for a
+warning about no member). The same code about another member is a warning you have not
+read, and the save is refused with 409 `HA_VIP_CONFIRM` and the findings of now. A
 save that another admin's save overtook while it was checked is refused with 409
 `HA_VIP_CHANGED`: check again.
 

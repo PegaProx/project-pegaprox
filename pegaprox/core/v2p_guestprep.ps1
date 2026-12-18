@@ -539,6 +539,15 @@ function Invoke-Stage1($Cfg, [int]$Build) {
         $k = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\partmgr\Parameters')
         try {
             $was = $k.GetValue('SanPolicy')
+            # MK Dec 2026 - the value it had goes into sanpolicy.txt first: a migration called off
+            # puts it back (Restore-SanPolicy), and so does the first boot task back on ESXi. A
+            # file of an earlier run that never got that far already holds the value of before
+            $keep = Join-Path $WorkDir 'sanpolicy.txt'
+            if (-not (Test-Path -LiteralPath $keep)) {
+                if ($null -eq $was) { $text = 'none' } else { $text = [string][int]$was }
+                [IO.File]::WriteAllText($keep, $text, $script:Utf8)
+                try { Set-AdminOwner $keep } catch { Write-Log ('sanpolicy.txt: {0}' -f $_.Exception.Message) }
+            }
             $k.SetValue('SanPolicy', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
         } finally { $k.Close() }
         if ($null -eq $was) { 'SAN policy OnlineAll (was the default of the edition)' } else { 'SAN policy OnlineAll (was {0})' -f $was }
@@ -571,6 +580,25 @@ function Invoke-Stage1($Cfg, [int]$Build) {
     } | Out-Null
 }
 
+# MK Dec 2026 - the SAN policy stage 1 changed for the new controller, back as it was: the
+# guest stays on ESXi (called off, or stage 1 failed)
+function Restore-SanPolicy {
+    $keep = Join-Path $WorkDir 'sanpolicy.txt'
+    if (-not (Test-Path -LiteralPath $keep)) { return }
+    $was = ([IO.File]::ReadAllText($keep)).Trim()
+    if (@('none', '1', '2', '3', '4') -notcontains $was) {
+        Write-Log ('sanpolicy.txt holds {0}, the SAN policy is left as it is' -f $was)
+        return
+    }
+    $k = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\partmgr\Parameters')
+    try {
+        if ($was -eq 'none') { $k.DeleteValue('SanPolicy', $false) }
+        else { $k.SetValue('SanPolicy', [int]$was, [Microsoft.Win32.RegistryValueKind]::DWord) }
+    } finally { $k.Close() }
+    Remove-Item -LiteralPath $keep -Force
+    Write-Log ('SAN policy back to {0}' -f $was)
+}
+
 # ---------------------------------------------------------------------------- stage 2
 
 function Find-AdapterConfig([string]$Mac) {
@@ -585,22 +613,38 @@ function Read-SavedAdapters {
     return ,@(Get-JsonProp $j 'adapters' | Where-Object { $null -ne $_ })
 }
 
+# MK Dec 2026 - an adapter counts as released only when EnableDHCP said so (0, or 1: done at the
+# restart the shutdown brings); the others are named and the step fails (best effort, stage 2
+# goes on: the first boot clears the old interface on Proxmox VE, and back on ESXi it puts the
+# saved address on again either way)
 function Clear-StaticIPv4($Saved) {
     $n = 0
+    $left = @()
     foreach ($a in @($Saved)) {
         if ($a.dhcp) { continue }
         $c = Find-AdapterConfig $a.mac
         if (-not $c) { Write-Log ('    no adapter with MAC {0} any more' -f $a.mac); continue }
         $r = $c.EnableDHCP()
-        Write-Log ('    {0}: DHCP on (result {1})' -f $a.mac, $r.ReturnValue)
+        $code = [int]$r.ReturnValue
+        Write-Log ('    {0}: DHCP on (result {1})' -f $a.mac, $code)
+        if (@(0, 1) -notcontains $code) {
+            $left += ('{0} (EnableDHCP {1})' -f $a.mac, $code)
+            continue
+        }
         $r = $c.SetDNSServerSearchOrder()
+        if (@(0, 1) -notcontains [int]$r.ReturnValue) {
+            Write-Log ('    {0}: its DNS servers were not cleared (result {1})' -f $a.mac, $r.ReturnValue)
+        }
         foreach ($g in @($a.gateway)) {
             if ($g -and [string]$g.ip -match $IPV4_RE) {
-                Invoke-Native 'route.exe' @('delete', '0.0.0.0', 'mask', '0.0.0.0', [string]$g.ip) | Out-Null
+                # DHCP on takes the static gateways away as a rule; a route left over is said
+                $rc = Invoke-Native 'route.exe' @('delete', '0.0.0.0', 'mask', '0.0.0.0', [string]$g.ip)
+                if ($rc -ne 0) { Write-Log ('    {0}: route delete {1}: exit code {2}' -f $a.mac, $g.ip, $rc) }
             }
         }
         $n++
     }
+    if ($left.Count) { throw ('{0} adapter(s) released, still static: {1}' -f $n, ($left -join ', ')) }
     '{0} adapter(s) released' -f $n
 }
 
@@ -636,23 +680,46 @@ function Clear-InterfaceRegistry($Saved) {
 
 function Invoke-Stage2([bool]$Shutdown) {
     $saved = Read-SavedAdapters
-    # the address goes first, while the adapter still has its driver: the uninstall of the
-    # ESXi guest tools takes the vmxnet3 driver and with it the adapter
-    Invoke-Step 'release the static IPv4' { Clear-StaticIPv4 $saved } -BestEffort | Out-Null
-    Invoke-Step 'uninstall the ESXi guest tools' { Uninstall-GuestTools } -BestEffort | Out-Null
-    Invoke-Step 'registry pass of the saved interfaces' { Clear-InterfaceRegistry $saved } -BestEffort | Out-Null
-    # the first boot task on ESXi (a migration given up) puts the guest back only after this
+    # MK Dec 2026 - the record of the release comes before the release: the first boot task back
+    # on ESXi (a migration given up) puts the guest back only when it finds released.flag, and
+    # what it does there is safe to repeat. Written after the release, a write that failed left
+    # a released guest that nothing would put back. Without it nothing is released here: the
+    # first boot on Proxmox VE clears the old interface and the guest tools on its own
+    $flag = Join-Path $WorkDir 'released.flag'
+    $recorded = $false
     try {
-        [IO.File]::WriteAllText((Join-Path $WorkDir 'released.flag'), 'released', $script:Utf8)
-        Set-AdminOwner (Join-Path $WorkDir 'released.flag')
+        [IO.File]::WriteAllText($flag, 'released', $script:Utf8)
+        Set-AdminOwner $flag
+        $recorded = (([IO.File]::ReadAllText($flag)) -eq 'released')
     } catch { Write-Log ('released.flag: {0}' -f $_.Exception.Message) }
+    if ($recorded) {
+        # the address goes first, while the adapter still has its driver: the uninstall of the
+        # ESXi guest tools takes the vmxnet3 driver and with it the adapter
+        Invoke-Step 'release the static IPv4' { Clear-StaticIPv4 $saved } -BestEffort | Out-Null
+        Invoke-Step 'uninstall the ESXi guest tools' { Uninstall-GuestTools } -BestEffort | Out-Null
+        Invoke-Step 'registry pass of the saved interfaces' { Clear-InterfaceRegistry $saved } -BestEffort | Out-Null
+    } else {
+        Add-Step 'record the release' $false 'released.flag could not be written'
+        Write-Log 'released.flag could not be written: the static IPv4 and the ESXi guest tools stay as they are, the first boot on Proxmox VE takes care of both'
+    }
     if (-not $Shutdown) {
         Write-Log 'not shut down (-NoShutdown): shut the guest down, migrate it, and do not power it on again on ESXi'
         return
     }
     Write-Log 'shutting down; migrate the guest now, do not power it on again on ESXi'
     # a full shutdown, not the hybrid one: the offline steps after it want a clean NTFS
-    Invoke-Native 'shutdown.exe' @('/s', '/t', '5', '/f', '/d', 'p:4:1') | Out-Null
+    $rc = Invoke-Native 'shutdown.exe' @('/s', '/t', '5', '/f', '/d', 'p:4:1')
+    # MK Dec 2026 - a native exit code never stops the script by itself: 1190 is a shutdown
+    # already on its way, anything else is asked once more and else said, the task stays
+    if (@(0, 1190) -notcontains $rc) {
+        Write-Log ('shutdown.exe exit code {0}, asking Windows once more' -f $rc)
+        try {
+            Stop-Computer -Force -ErrorAction Stop
+        } catch {
+            Write-Status 'failed' ('the guest could not shut itself down (shutdown.exe exit code {0}: {1})' -f $rc, $_.Exception.Message)
+            throw ('the guest could not shut itself down (shutdown.exe exit code {0})' -f $rc)
+        }
+    }
     Remove-PegaTask $TASK_PREPARE
 }
 
@@ -708,6 +775,7 @@ function Invoke-Run {
     } catch {
         Write-Log ('stage 1 failed: {0}. Nothing destructive ran, the guest stays as it is on ESXi' -f $_.Exception.Message)
         Write-Status 'failed' $_.Exception.Message
+        try { Restore-SanPolicy } catch { Write-Log ('SAN policy: {0}' -f $_.Exception.Message) }
         Remove-PegaTask $TASK_FIRSTBOOT
         Remove-PegaTask $TASK_PREPARE
         exit 1
@@ -720,12 +788,14 @@ function Invoke-Run {
     $why = ''
     while ($true) {
         if (Test-Path -LiteralPath $abort) { $why = 'PegaProx called the switchover off'; break }
-        if (Test-Path -LiteralPath $go) { break }
+        # MK Dec 2026 - the deadline before the go: a go.flag first seen after it is one too late
         if ((Get-Date) -ge $deadline) { $why = ('no switchover within {0}s' -f $cfg.go_wait_seconds); break }
+        if (Test-Path -LiteralPath $go) { break }
         Start-Sleep -Seconds 5
     }
     if ($why) {
         Write-Log ('aborted: {0}. The VirtIO drivers and guest tools stay installed, harmless on ESXi' -f $why)
+        try { Restore-SanPolicy } catch { Write-Log ('SAN policy: {0}' -f $_.Exception.Message) }
         Write-Status 'aborted' $why
         Remove-PegaTask $TASK_FIRSTBOOT
         Remove-PegaTask $TASK_PREPARE
@@ -839,7 +909,12 @@ function Invoke-Manual {
         Copy-Item -LiteralPath $agent -Destination (Join-Path $WorkDir 'qemu-ga-x86_64.msi') -Force
         $cfg.agent_msi = 'qemu-ga-x86_64.msi'
     }
-    Invoke-Stage1 $cfg $build
+    try {
+        Invoke-Stage1 $cfg $build
+    } catch {
+        try { Restore-SanPolicy } catch { Write-Log ('SAN policy: {0}' -f $_.Exception.Message) }
+        throw
+    }
     Invoke-Stage2 (-not $NoShutdown)
 }
 

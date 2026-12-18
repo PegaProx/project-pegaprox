@@ -188,6 +188,35 @@ def test_runtime_extra_disks_show_the_slot_the_server_gives_them(cr_app):
     assert rows['sata1'] == 'nfs-vm:32,format=qcow2,discard=on', rows
 
 
+def test_runtime_ssd_emulation_is_offered_off_virtio_block_only(cr_app):
+    # Proxmox VE has no ssd on virtioN and refuses the whole drive with it: the switch goes away on
+    # VirtIO Block and a ticked one is not sent, for the first disk and an added one alike
+    app = cr_app()
+    page = open_cr(app)
+    _pick_iso(page)
+    to_step(page, 'disks')
+    field(page, 'disk_ssd').check(force=True)
+    field(page, 'disk_type').select_option('virtio')
+    assert field(page, 'disk_ssd').count() == 0
+    page.locator(f'{DIALOG} [data-cr-cw-add="disk"]').click()
+    field(page, 'additional_disks[0].ssd').check(force=True)
+    field(page, 'additional_disks[0].type').select_option('virtio')
+    assert field(page, 'additional_disks[0].ssd').count() == 0
+    # on SATA the switch is there and a ticked one goes out
+    page.locator(f'{DIALOG} [data-cr-cw-add="disk"]').click()
+    field(page, 'additional_disks[1].type').select_option('sata')
+    field(page, 'additional_disks[1].ssd').check(force=True)
+    rows = _confirm(page)
+    body = previews(app)[-1]
+    assert body['disk_type'] == 'virtio' and body['disk_ssd'] is False, body
+    virtio, sata = body['additional_disks']
+    assert virtio['type'] == 'virtio' and virtio['ssd'] is False, body
+    assert sata['type'] == 'sata' and sata['ssd'] is True, body
+    assert 'ssd' not in rows['virtio0'] and 'ssd' not in rows['virtio1'], rows
+    assert [v for k, v in rows.items() if k.startswith('sata') and 'ssd=1' in v], rows
+    assert not app.errors, app.errors
+
+
 def test_runtime_an_imported_disk_lists_disk_images_only_and_takes_their_size(cr_app):
     app = cr_app()
     page = open_cr(app)

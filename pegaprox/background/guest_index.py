@@ -192,9 +192,11 @@ def parse_config(vm_type, cfg):
         if m and vm_type == 'qemu':
             ips.extend((f'net{m.group(1)}', ip) for ip in _addresses(value, ('ip', 'ip6')))
     notes = cfg.get('description')
+    # MK Dec 2026 (#1225) - the Notes column says so where the index kept only the start
+    cut = isinstance(notes, str) and len(notes) > NOTES_MAX
     notes = notes[:NOTES_MAX] if isinstance(notes, str) else ''
     disks, partial = _volumes(vm_type, cfg)
-    return {'macs': macs, 'ips': ips, 'notes': notes, 'notes_lc': notes.lower(),
+    return {'macs': macs, 'ips': ips, 'notes': notes, 'notes_lc': notes.lower(), 'notes_cut': cut,
             'disks': disks, 'disks_partial': partial}
 
 
@@ -288,6 +290,26 @@ def same_guest(entry, name):
     return not known or not name or known == name
 
 
+def notes_of(entry, row, listed_at=None):
+    """(state, notes, cut) of the guest a row of the resource list shows, for the Notes
+    column of the guest lists. 'ok' with the notes as the index last read them, '' where the
+    guest has none, and cut True where they were longer than NOTES_MAX. 'pending' with None
+    where the index holds no read of the config yet (never asked, only failed reads) or one
+    it would not hand out for this row (stands_for, against `listed_at`, the moment the list
+    of the row came): read from a guest of another name, or of none where this one has a
+    name, before the guest last started, in another state or on another node. That is how a
+    VMID that went to a new guest shows, and the refresher reads such a guest again first.
+    MK Dec 2026 (#1225) - the rule the disk export hands out a list by, so the notes of the
+    guest that had the id before never reach whoever may see the new one, and 'not read
+    yet' is never shown as 'no notes'. A stopped guest made anew on the id outside PegaProx,
+    on the same node and under the same name, keeps the old notes until it is read again,
+    as it keeps the old disks."""
+    entry = entry or {}
+    if 'read' not in entry or not stands_for(entry, row, listed_at):
+        return 'pending', None, False
+    return 'ok', entry.get('notes') or '', bool(entry.get('notes_cut'))
+
+
 def listed_name(vm_type, vmid, name):
     """The name the guest list goes by for a guest, lower case and without the spaces at
     its ends: the one its config sets, or where it sets none 'VM 101' or 'CT102', which
@@ -337,7 +359,18 @@ def stands_for(entry, row, listed_at=None):
     row = row if isinstance(row, dict) else {}
     return (lists_as(entry, row.get('type'), row.get('vmid'), row.get('name'))
             and not ran_before(entry, row.get('uptime'), listed_at)
-            and not other_state(entry, row.get('status')))
+            and not other_state(entry, row.get('status'))
+            and not other_node(entry, row.get('node')))
+
+
+def other_node(entry, node):
+    """True when the config of the entry was read on another node than the one the
+    resource list shows the guest on. MK Dec 2026 - a move within RESTART_SLACK of the read
+    passes the uptime check, and so does a guest made anew on the id on another node. An
+    entry that does not know its node (a config read elsewhere) says nothing."""
+    seen = (entry or {}).get('node')
+    now = str(node or '').strip()
+    return bool(seen and now and seen != now)
 
 
 def other_state(entry, status):
@@ -353,11 +386,12 @@ def other_state(entry, status):
     return now == 'stopped' if not seen else seen.strip().lower() != now
 
 
-def ingest(cluster_id, vm_type, vmid, cfg, status=None):
+def ingest(cluster_id, vm_type, vmid, cfg, status=None, node=None):
     """Take a guest config that was read anyway. `status` is the state the resource list
     showed for the guest at the read (running, stopped): a guest in another state now is
-    not trusted with this entry (other_state). Never raises: a caller reads configs for
-    something else and must not fail over the index."""
+    not trusted with this entry (other_state). `node` is the node the config was read on
+    (other_node). Never raises: a caller reads configs for something else and must not
+    fail over the index."""
     try:
         if vm_type not in ('qemu', 'lxc') or not isinstance(cfg, dict):
             return
@@ -366,6 +400,8 @@ def ingest(cluster_id, vm_type, vmid, cfg, status=None):
         entry['at'] = entry['read'] = time.monotonic()
         if status:
             entry['status'] = status
+        if isinstance(node, str) and node.strip():
+            entry['node'] = node.strip()
         with _lock:
             _index.setdefault(cluster_id, {})[(vm_type, int(vmid))] = entry
     except Exception as e:
@@ -521,8 +557,12 @@ def _read_config(mgr, cluster_id, key, node, asked=None, status=None):
         resp = mgr._api_get(url, timeout=READ_TIMEOUT)
         answered = True
         if resp is not None and getattr(resp, 'status_code', 0) == 200:
-            ingest(cluster_id, vm_type, vmid, resp.json().get('data') or {}, status)
-            return True
+            # MK Dec 2026 - a 200 without a config (data null) is no read of a guest with
+            # no volumes: it goes as a failed one, and the list the entry had stays
+            data = resp.json().get('data')
+            if isinstance(data, dict):
+                ingest(cluster_id, vm_type, vmid, data, status, node)
+                return True
     except Exception as e:
         logging.debug(f"[guest-index] {cluster_id}/{vm_type}/{vmid}: {e}")
     finally:

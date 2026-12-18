@@ -671,10 +671,18 @@ def check_cluster_access(cluster_id):
     if allowed is not None and cluster_id not in allowed:
         # #248: check VM ACLs as fallback — users with VM-level access can reach the cluster
         username = request.session.get('user', '')
-        from pegaprox.utils.rbac import load_vm_acls, acl_grants_user
+        from pegaprox.utils.rbac import load_vm_acls, acl_grants_user, acl_group_keys_for
         cluster_acls = load_vm_acls().get(cluster_id, {})
+        # MK Dec 2026 - a row naming one of their directory groups as well. Groups that
+        # cannot be read reach nothing; the rows naming the account still do (#635)
+        try:
+            gkeys = acl_group_keys_for(cluster_acls.values(), username,
+                                       user.get('groups', []) if isinstance(user, dict) else [])
+        except Exception as e:
+            logging.error(f"[VM-ACL] directory groups of '{username}' unread for {cluster_id}: {e}")
+            gkeys = frozenset()
         for vmid, acl in cluster_acls.items():
-            if acl_grants_user(acl, username):
+            if acl_grants_user(acl, username, gkeys):
                 return True, None
         # #555: pool fallback — any pool grant in THIS cluster lets the user reach it
         # (per-VM gating still runs downstream via user_can_access_vm)
@@ -726,7 +734,7 @@ def caller_is_scoped(user, cluster_id):
     treated a portal user as a cluster-wide operator and handed back the whole cluster. Centralised
     here so the rule can't drift between call sites again."""
     from pegaprox.utils.rbac import (get_user_clusters, user_has_any_pool_access, get_vm_acls,
-                                     acls_unavailable, acl_grants_user)
+                                     acls_unavailable, acl_grants_user, acl_group_keys_for)
     if not user:
         return True   # unknown identity → treat as confined (fail closed)
     if acts_as_admin(user):
@@ -747,10 +755,14 @@ def caller_is_scoped(user, cluster_id):
             # snapshot - which would walk past this loop and report "not confined".
             # Same answer as the except below: cannot tell, so treat as confined.
             return True
-        for _vmid, acl in (_acls.get(cluster_id, {}) or {}).items():
+        _rows = _acls.get(cluster_id, {}) or {}
+        # MK Dec 2026 - a row naming one of their directory groups confines them too; a failed
+        # read of the groups raises into the except below: confined (#635)
+        _gkeys = acl_group_keys_for(_rows.values(), username, user.get('groups', []))
+        for _vmid, acl in _rows.items():
             # the wildcard counts here too: a user whose only reach is a '*' row is
             # still confined to that row's VM, not a cluster-wide operator
-            if acl_grants_user(acl, username):
+            if acl_grants_user(acl, username, _gkeys):
                 return True
     except Exception:
         return True
@@ -1813,7 +1825,7 @@ def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
     and that is still in it gets one more try, and the negative affinity rules come back on.
     A node someone else put into maintenance is left alone. Returns what stays undone, for
     the log and the answer of a cancel: [{'kind': 'maintenance', 'node'}, {'kind': 'ha_rules',
-    'rules'}]."""
+    'rules'}]; a node an OCFS2 rejoin job takes out later is there with pending and job."""
     from pegaprox.core import rolling_runs
     state = rolling_runs.current(mgr) or {}
     try:
@@ -1850,6 +1862,9 @@ def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
             elif job:
                 # the job takes it out once its datastores are mounted again
                 rolling_runs.change(mgr, log=f"{nn}: maintenance ends through the OCFS2 rejoin job {job}")
+                # MK Dec 2026 - still in maintenance until then, and the report of a cancel
+                # is kept: a rejoin that fails later writes only its own job row
+                undone.append({'kind': 'maintenance', 'node': nn, 'pending': True, 'job': job})
             else:
                 rolling_runs.change(mgr, add={'failed_nodes': {'node': nn, 'error': 'Stuck in maintenance after rolling update'}},
                                     log=f"✗ {nn} STILL stuck - run `ha-manager crm-command node-maintenance "

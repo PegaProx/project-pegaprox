@@ -663,11 +663,34 @@ def _over_limit(stats):
     full = sorted((s for s in stats if s.get('usable') and (s.get('ocfs2') or {}).get('locked')),
                   key=lambda s: s['usage_percent'], reverse=True)
     for src in full:
-        others = [s for s in stats if s.get('usable') and ocfs2_fill.target_ok(s)
-                  and s['usage_percent'] < src['usage_percent']]
+        others = _shed_targets(stats, src)
         if others:
-            return src, min(others, key=lambda s: s['usage_percent'])
+            return src, others[0]
     return None, None
+
+
+def _shed_targets(stats, src, like=None):
+    """The members a disk off `src`, a member over its OCFS2 fill limit, may go to: usable,
+    taking disks and emptier than it, the emptiest first. With `like` (the target _over_limit
+    gave) only those whose guests are the same as for that one (_local_node)."""
+    from pegaprox.core import ocfs2_fill
+    out = sorted((s for s in stats if s.get('usable') and ocfs2_fill.target_ok(s)
+                  and s['usage_percent'] < src['usage_percent']), key=lambda s: s['usage_percent'])
+    if like is not None:
+        out = [s for s in out if _local_node(src, s) == _local_node(src, like)]
+    return out
+
+
+def _shed_target(source, targets, disk_size):
+    """MK Dec 2026 - the emptiest of `targets` that a disk of disk_size bytes off `source`
+    fits on and leaves emptier than the source (_sheds_to), and that its own OCFS2 limit lets
+    take it; None when none does. The emptiest member may have less room than a fuller but
+    larger one: only trying that one left the disk where it was."""
+    from pegaprox.core import ocfs2_fill
+    for t in targets:
+        if ocfs2_fill.balance_allows(t, max(int(disk_size or 0), 0)) and _sheds_to(source, t, disk_size):
+            return t
+    return None
 
 
 def _level_after(member, adds):
@@ -1107,8 +1130,10 @@ def get_storage_cluster_status(cluster_id, sc_id):
         imbalance, source_storage, target_storage = _spread(storage_stats)
         # MK Dec 2026 - an OCFS2 member over its fill limit sheds disks whatever the spread says
         over, to = _over_limit(storage_stats)
+        shed_to = []
         if over is not None:
             source_storage, target_storage = over, to
+            shed_to = _shed_targets(storage_stats, over, like=to)
         
         # Generate recommendations if imbalance exceeds threshold
         recommendations = []
@@ -1224,12 +1249,15 @@ def get_storage_cluster_status(cluster_id, sc_id):
                         from pegaprox.core import ocfs2_fill
                         read = ocfs2_fill.size_of(value)
                         disk_size = read or 0
+                        dest = target_storage
+                        if over is not None:
+                            # off a member over its limit: to the emptiest member it fits on and
+                            # leaves the emptier of the two; none for a disk without a size to tell
+                            dest = _shed_target(source_storage, shed_to, read)
+                            if dest is None:
+                                continue
                         # a move that would take an OCFS2 target past its fill limit is no recommendation
-                        if not ocfs2_fill.balance_allows(target_storage, disk_size):
-                            continue
-                        # nor one off a member over its limit that does not fit, has no size to tell,
-                        # or leaves the target the fuller of the two
-                        if over is not None and not _sheds_to(source_storage, target_storage, read):
+                        elif not ocfs2_fill.balance_allows(target_storage, disk_size):
                             continue
                         
                         rec = {
@@ -1240,12 +1268,12 @@ def get_storage_cluster_status(cluster_id, sc_id):
                             'vm_status': vm_status,
                             'disk': key,
                             'source': source_storage['storage'],
-                            'target': target_storage['storage'],
+                            'target': dest['storage'],
                             'disk_size': disk_size,
                             'movable': True,
                             'reason': (f"Over its OCFS2 fill limit: {source_storage['storage']} "
-                                       f"({source_storage['usage_percent']}%) → {target_storage['storage']}" if over
-                                       else f"Balance: {source_storage['storage']} ({source_storage['usage_percent']}%) → {target_storage['storage']} ({target_storage['usage_percent']}%)")
+                                       f"({source_storage['usage_percent']}%) → {dest['storage']}" if over
+                                       else f"Balance: {source_storage['storage']} ({source_storage['usage_percent']}%) → {dest['storage']} ({dest['usage_percent']}%)")
                         }
                         if vm_type == 'lxc' and vm_status == 'running':
                             rec.update(movable=False, blocked='ct_running', blocked_reason=CT_RUNNING_REASON)
@@ -1596,8 +1624,10 @@ def run_auto_storage_balance():
                         # MK Dec 2026 - an OCFS2 member over its fill limit sheds one disk per check,
                         # whatever the spread (core/ocfs2_fill.py)
                         over, to = _over_limit(storage_stats)
+                        shed_to = []
                         if over is not None:
                             source, target = over, to
+                            shed_to = _shed_targets(storage_stats, over, like=to)
                         if imbalance is None:
                             # said once, not at every check of the group
                             if active_key not in _unbalanceable_groups:
@@ -1802,23 +1832,28 @@ def run_auto_storage_balance():
                                     # nothing that takes an OCFS2 target past its fill limit, read right
                                     # before the move; an unknown level skips this disk, not the loop
                                     from pegaprox.core import ocfs2_fill
-                                    if not ocfs2_fill.balance_allows(target, ocfs2_fill.size_of(value) or 0):
-                                        continue
-                                    # off a member over its limit, only what fits and leaves the target
-                                    # the emptier of the two; a disk without a size to tell stays
-                                    if over is not None and not _sheds_to(source, target, ocfs2_fill.size_of(value)):
+                                    dest, dest_storage = target, target_storage
+                                    if over is not None:
+                                        # off a member over its limit, to the emptiest member it fits on
+                                        # and leaves the emptier of the two; a disk without a size to
+                                        # tell stays
+                                        dest = _shed_target(source, shed_to, ocfs2_fill.size_of(value))
+                                        if dest is None:
+                                            continue
+                                        dest_storage = dest['storage']
+                                    elif not ocfs2_fill.balance_allows(target, ocfs2_fill.size_of(value) or 0):
                                         continue
                                     fill = ocfs2_fill.drives_refusal(manager, cluster_id, vm_node, vmid, vm_type,
-                                                                     {key: target_storage})
+                                                                     {key: dest_storage})
                                     if fill:
                                         logging.info(f"Auto-balance: {key} of VM {vmid} stays: {fill}")
                                         continue
                                     # a running drive on io_uring is not copied onto OCFS2 (core of it in
                                     # background/ocfs2_aio.py); the next guest may go instead
-                                    onto_ocfs2 = vm_type == 'qemu' and ocfs2_aio.on_ocfs2(cluster_id, target_storage)
+                                    onto_ocfs2 = vm_type == 'qemu' and ocfs2_aio.on_ocfs2(cluster_id, dest_storage)
                                     if onto_ocfs2:
                                         refusal = ocfs2_aio.live_copy_refusal(manager, cluster_id, vm_node, vmid,
-                                                                              target_storage, [key])
+                                                                              dest_storage, [key])
                                         if refusal:
                                             logging.info(f"Auto-balance: {key} of VM {vmid} stays: {refusal}")
                                             continue
@@ -1827,19 +1862,19 @@ def run_auto_storage_balance():
                                     if not _api_rate_limiter.acquire(cluster_id, timeout=5):
                                         break
                                     
-                                    move_path, move_data = _move_call(vm_type, vm_node, vmid, key, target_storage)
+                                    move_path, move_data = _move_call(vm_type, vm_node, vmid, key, dest_storage)
                                     move_url = f"https://{host}:{port}/api2/json{move_path}"
 
                                     # it deletes the source: not from a leader that lost its lease (#625)
-                                    if not ha.confirm_step(f'moving {key} of {vmid} to {target_storage}'):
+                                    if not ha.confirm_step(f'moving {key} of {vmid} to {dest_storage}'):
                                         break
                                     move_response = manager._create_session().post(move_url, data=move_data, timeout=10)
                                     
                                     if move_response.status_code == 200:
                                         guest = _guest_word(vm_type, vmid)
-                                        logging.info(f"Auto-balance: Migrated {key} of {guest} from {source_storage} to {target_storage}")
+                                        logging.info(f"Auto-balance: Migrated {key} of {guest} from {source_storage} to {dest_storage}")
                                         log_audit('system', 'storage_balancing.auto_migrate',
-                                                 f"Auto-migrated {key} of {guest} from {source_storage} to {target_storage}")
+                                                 f"Auto-migrated {key} of {guest} from {source_storage} to {dest_storage}")
 
                                         # Track migration
                                         with _migration_lock:
@@ -2447,10 +2482,12 @@ def rescan_storage(cluster_id, storage_id):
                                     # read line by line: a map name never goes through word
                                     # splitting or a glob of the shell. The whole list first,
                                     # as a lone "ok" is no map but multipathd's empty answer.
-                                    # Every map counts, not only the last one of the loop
+                                    # Every map counts, not only the last one of the loop.
+                                    # MK Dec 2026 - and a list that could not be read is a
+                                    # failed resize, not a node without maps
                                     stdin, stdout, stderr = ssh.exec_command(
                                         'if command -v multipathd >/dev/null 2>&1; then '
-                                        '  maps=$(multipathd show maps raw format "%n" 2>/dev/null); '
+                                        '  maps=$(multipathd show maps raw format "%n" 2>/dev/null) || exit $?; '
                                         '  [ "$maps" != ok ] || maps=; '
                                         '  printf "%s\\n" "$maps" | { rc=0; while IFS= read -r map; do '
                                         '    [ -n "$map" ] || continue; '

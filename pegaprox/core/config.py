@@ -108,10 +108,13 @@ def _load_config_legacy():
     return {}
 
 
-def save_config():
+def save_config(only=None):
     """Save configuration to SQLite database
     
     SQLite instead of JSON now
+
+    MK Dec 2026 - `only`: one cluster id, whose row alone is written, and a row that cannot
+    be written raises instead of being logged (save_cluster_row)
     """
     # MK Sep 2026 (#625) - on a standby the clusters rows are the active's, and this
     # writes every running manager's in-memory config back over them. The fallback
@@ -120,7 +123,11 @@ def save_config():
     # answers 304 until it changes something itself.
     if not ha.is_active():
         logging.debug("save_config on a standby - the clusters rows are the active instance's")
+        if only is not None:
+            raise RuntimeError("the clusters rows are the active instance's")
         return False
+    if only is not None and only not in cluster_managers:
+        raise LookupError(f'no cluster {only}')
     if not cluster_managers:
         logging.warning("save_config called with no clusters - skipping")
         return False
@@ -129,6 +136,8 @@ def save_config():
         db = get_db()
 
         for cluster_id, manager in cluster_managers.items():
+            if only is not None and cluster_id != only:
+                continue
             # an ESXi host registered for XHM lives in vmware_servers. Saved here it would
             # come back at the next start as a Proxmox manager pointed at the ESXi host.
             if getattr(manager, 'cluster_type', None) == 'esxi':
@@ -195,6 +204,8 @@ def save_config():
                 db.save_cluster(cluster_id, cluster_data)
             except Exception as e:
                 logging.error(f"Error saving cluster {cluster_id}: {e}")
+                if only is not None:
+                    raise
                 continue
         
         logging.debug(f"Saved {len(cluster_managers)} clusters to SQLite")
@@ -202,7 +213,16 @@ def save_config():
         
     except Exception as e:
         logging.error(f"Failed to save config to database: {e}")
+        if only is not None:
+            raise
         return False
+
+
+def save_cluster_row(cluster_id):
+    """MK Dec 2026 - the row of one cluster as its manager holds it now, written or raised.
+    save_config logs a row that fails and goes on with the others: a pause or a resume has
+    to know its own row was stored, or the next start undoes what the answer said."""
+    save_config(only=cluster_id)
 
 
 # old version, keep for reference

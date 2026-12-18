@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 17
+# PegaProx OCFS2 node bundle 18
 #
 # The VM start guard: a VM whose disks lie on a PegaProx OCFS2 datastore runs on one node at
 # a time, as VMFS keeps a VM on one host with its on-disk locks. QEMU locks its images with
@@ -12,8 +12,11 @@
 #   hook <vmid> <phase>    what the hookscript snippet runs. pre-start starts
 #                          the holder as the transient unit pegaprox-ocfs2-vmlock-<vmid> and
 #                          waits until it holds every image, 10 s per image at most. Where
-#                          another node holds one, the start is refused: exit 3, which the
-#                          snippet makes the 1 that stops Proxmox VE (HA tries again). The
+#                          another node holds one, or one is there and does not open, the
+#                          start is refused: exit 3, which the snippet makes the 1 that stops
+#                          Proxmox VE (HA tries again). A holder that fails without its
+#                          reason leaves the images to a look of 10 s at most: one another
+#                          node holds, or no answer, refuses the start as well. The
 #                          target of a live migration (PVE_MIGRATED_FROM) gets a holder that
 #                          follows: it never holds the migration up and takes the images once
 #                          the config is on this node and the source let go of them. post-stop
@@ -21,7 +24,8 @@
 #                          datastore, is left alone.
 #   hold <vmid> take|follow|adopt
 #                          the holder itself. It ends once the QEMU of the VM is gone on two
-#                          looks in a row after it ran, or did not come up within 60 s. It
+#                          looks in a row after it ran, or did not come up within 60 s of
+#                          the holder letting the start go on. It
 #                          reads the disks again every 30 s, takes a new one without waiting
 #                          and lets go of one the VM no longer has.
 #   reconcile              pegaprox-ocfs2-vmlock.timer, at boot and every minute: an adopt
@@ -63,6 +67,8 @@ case $WAIT in ''|*[!0-9]*|0) WAIT=10 ;; esac
 TICK=1
 RESCAN=$((WAIT * 3))
 START_GRACE=$((WAIT * 6))
+# what the hook gives its own look at the images once the holder failed without its reason
+PROBE_WAIT=$((WAIT > 5 ? WAIT : 5))
 
 SELF=/usr/lib/pegaprox/ocfs2-vmlock
 SNIPPET=pegaprox-ocfs2-vmlock.sh
@@ -220,7 +226,7 @@ unit_of() { printf 'pegaprox-ocfs2-vmlock-%s.service' "$1"; }
 
 # --- the holder --------------------------------------------------------------------------
 
-declare -A FD=() BUSY=() NOTED=()
+declare -A FD=() BUSY=() NOTED=() BAD=()
 VMID=
 MODE=
 STATE=waiting
@@ -229,12 +235,21 @@ HELD=
 HERE=
 LAST=
 
-# flock -x on the image $1 (a node path), waiting up to $2 s; 0 once it is held
+# flock -x on the image $1 (a node path), waiting up to $2 s; 0 once it is held, 1 while another
+# node holds it (BUSY), 2 when it is there and cannot be opened (BAD). One that is not there
+# yet counts as held: Proxmox VE makes some at the start itself (a cloud-init drive), and the
+# next look takes it. A link is never opened
 take() {
     local img=$1 fd
     [ -z "${FD[$img]:-}" ] || return 0
     if [ ! -f "$ROOT$img" ] || [ -L "$ROOT$img" ]; then return 0; fi
-    exec {fd}< "$ROOT$img" || return 1
+    # NS Dec 2026 - an image that does not open is no image held: it is noted apart from one
+    # another node holds, so the holder never says it holds every image without it
+    if ! exec {fd}< "$ROOT$img"; then
+        BAD[$img]=1
+        return 2
+    fi 2>/dev/null
+    unset 'BAD[$img]'
     if [ "$2" -gt 0 ]; then
         if flock -x -w "$2" "$fd" 2>/dev/null; then FD[$img]=$fd; unset 'BUSY[$img]' 'NOTED[$img]'; return 0; fi
     elif flock -x -n "$fd" 2>/dev/null; then
@@ -248,7 +263,7 @@ take() {
 let_go() {
     local img=$1 fd=${FD[$1]:-}
     if [ -n "$fd" ]; then exec {fd}<&-; fi
-    unset 'FD[$img]' 'BUSY[$img]' 'NOTED[$img]'
+    unset 'FD[$img]' 'BUSY[$img]' 'NOTED[$img]' 'BAD[$img]'
 }
 
 # an image another node holds while the VM runs here: once per image, loud
@@ -306,15 +321,17 @@ rescan() {
     for img in "${now[@]}"; do
         [ -n "$img" ] || continue
         want[$img]=1
-        if [ -z "${FD[$img]:-}" ] && ! take "$img" 0 && [ "$STATE" = holding ]; then conflict "$img"; fi
+        if [ -z "${FD[$img]:-}" ] && ! take "$img" 0 && [ "$STATE" = holding ] && [ -n "${BUSY[$img]:-}" ]; then
+            conflict "$img"
+        fi
     done
-    for img in "${!FD[@]}" "${!BUSY[@]}"; do
+    for img in "${!FD[@]}" "${!BUSY[@]}" "${!BAD[@]}"; do
         [ -n "${want[$img]:-}" ] || let_go "$img"
     done
 }
 
 hold() {
-    local img gone=0 ran=0 next now NAP
+    local img gone=0 ran=0 next now NAP grace
     local -a imgs=()
     VMID=$1 MODE=$2
     [[ $VMID =~ $VMID_RX ]] || { echo "usage: ocfs2-vmlock hold <vmid> take|follow|adopt"; exit 2; }
@@ -345,6 +362,16 @@ hold() {
             log "VM $VMID: another node holds $said; its start is refused"
             exit 3
         fi
+        if [ "${#BAD[@]}" -gt 0 ]; then
+            local said=''
+            for img in "${imgs[@]}"; do
+                [ -z "${BAD[$img]:-}" ] || said+="${said:+, }$(safe "$img")"
+            done
+            put "$VMID.refused" "VM $VMID was not started: its image(s) $said cannot be opened on this node, so the guard cannot hold them. Look at the datastore and its paths; HA tries the start again.
+" || true
+            log "VM $VMID: $said cannot be opened; its start is refused"
+            exit 3
+        fi
         STATE=holding
         HELD=$(date +%s)
         write_state
@@ -356,7 +383,7 @@ hold() {
             mapfile -t imgs < <(disks_of "$VMID" || true)
             for img in "${imgs[@]}"; do
                 [ -n "$img" ] || continue
-                take "$img" 0 || conflict "$img"
+                take "$img" 0 || [ -z "${BUSY[$img]:-}" ] || conflict "$img"
             done
             STATE=holding
             HELD=$(date +%s)
@@ -365,6 +392,9 @@ hold() {
         write_state
     fi
     next=$((SECONDS + RESCAN))
+    # NS Dec 2026 - the QEMU comes only once this holder let the start go on: its time counts from
+    # here, not from the start of the holder, which may have waited out every image before
+    grace=$((SECONDS + START_GRACE))
     while :; do
         read -r -t "$TICK" -u "$NAP" _ || true
         if qemu_runs "$VMID"; then
@@ -372,7 +402,7 @@ hold() {
         else
             gone=$((gone + 1))
             if [ "$ran" = 1 ] && [ "$gone" -ge 2 ]; then break; fi
-            if [ "$ran" = 0 ] && [ "$SECONDS" -ge "$START_GRACE" ]; then break; fi
+            if [ "$ran" = 0 ] && [ "$SECONDS" -ge "$grace" ]; then break; fi
         fi
         if [ "$STATE" = waiting ]; then
             # the follower: once the config is here, every image as soon as the source lets go
@@ -384,14 +414,14 @@ hold() {
                     [ -n "$img" ] || continue
                     take "$img" 0 || true
                 done
-                if [ "${#BUSY[@]}" -eq 0 ]; then
+                if [ "${#BUSY[@]}" -eq 0 ] && [ "${#BAD[@]}" -eq 0 ]; then
                     STATE=holding
                     HELD=$now
                     log "VM $VMID: ${#FD[@]} image(s) held on this node after its migration"
                 fi
             fi
-        elif [ "${#BUSY[@]}" -gt 0 ]; then
-            for img in "${!BUSY[@]}"; do take "$img" 0 || true; done
+        elif [ "${#BUSY[@]}" -gt 0 ] || [ "${#BAD[@]}" -gt 0 ]; then
+            for img in "${!BUSY[@]}" "${!BAD[@]}"; do take "$img" 0 || true; done
         fi
         if [ "$SECONDS" -ge "$next" ]; then
             next=$((SECONDS + RESCAN))
@@ -428,7 +458,7 @@ start_holder() {
 }
 
 hook() {
-    local vmid=${1:-} phase=${2:-} unit mode conf out rc=0 img busy=''
+    local vmid=${1:-} phase=${2:-} unit mode conf out rc=0 img busy='' fd line end answered=''
     local -a imgs=()
     [[ $vmid =~ $VMID_RX ]] || exit 0
     case $phase in pre-start|post-stop) ;; *) exit 0 ;; esac
@@ -462,18 +492,33 @@ hook() {
         fi
         exit 0
     fi
-    # the holder refused, or did not get going: the images tell which, whether or not it
-    # could leave its reason in the state directory
-    for img in "${imgs[@]}"; do
-        if ! free "$img"; then busy+="${busy:+, }$(safe "$img")"; fi
-    done
-    if [ -n "$busy" ]; then
-        if [ -f "$DIR/$vmid.refused" ] && [ ! -L "$DIR/$vmid.refused" ]; then
-            printf 'pegaprox-ocfs2-vmlock: %s\n' "$(head -c 2048 -- "$DIR/$vmid.refused")" >&2
-        else
-            printf 'pegaprox-ocfs2-vmlock: VM %s was not started: another node holds %s\n' "$vmid" "$busy" >&2
-        fi
+    # NS Dec 2026 - the holder's own refusal stays one: an image let go of since then is no
+    # start that goes on with nothing held, HA's next try takes it
+    if [ -f "$DIR/$vmid.refused" ] && [ ! -L "$DIR/$vmid.refused" ]; then
+        printf 'pegaprox-ocfs2-vmlock: %s\n' "$(head -c 2048 -- "$DIR/$vmid.refused")" >&2
         rm -f -- "$DIR/$vmid.refused"
+        exit 3
+    fi
+    # the holder did not get going, or left no reason: the images tell, within PROBE_WAIT. A
+    # look at storage that stands still (the lock recovery after a node died) is not waited out
+    # here, in the start of Proxmox VE: that start is refused, and HA tries again
+    exec {fd}< <(exec 2>/dev/null; for img in "${imgs[@]}"; do free "$img" || printf 'busy %s\n' "$img"; done; echo all)
+    end=$((SECONDS + PROBE_WAIT))
+    while [ "$SECONDS" -lt "$end" ]; do
+        IFS= read -r -t "$((end - SECONDS))" -u "$fd" line || break
+        case $line in
+            all) answered=1; break ;;
+            'busy '*) busy+="${busy:+, }$(safe "${line#busy }")" ;;
+        esac
+    done
+    exec {fd}<&-
+    if [ -n "$busy" ]; then
+        printf 'pegaprox-ocfs2-vmlock: VM %s was not started: another node holds %s\n' "$vmid" "$busy" >&2
+        exit 3
+    fi
+    if [ -z "$answered" ]; then
+        printf 'pegaprox-ocfs2-vmlock: VM %s was not started: its holder did not start (exit %s), and its images did not answer within %s s; HA tries the start again\n' \
+            "$vmid" "$rc" "$PROBE_WAIT" >&2
         exit 3
     fi
     rm -f -- "$DIR/$vmid.refused"

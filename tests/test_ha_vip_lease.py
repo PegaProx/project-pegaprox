@@ -90,7 +90,8 @@ class VipGroup:
         body = dict({'enabled': True, 'v4': VIP, 'user_password': ADMIN_PW}, **more)
         r = self.a.put('a', '/api/ha/vip', body)
         if r.status_code == 409 and r.get_json().get('code') == 'HA_VIP_CONFIRM':
-            body['accept'] = sorted({f['code'] for f in r.get_json()['findings'] if f['level'] == 'warn'})
+            body['accept_warnings'] = [{'code': f['code'], 'member': f['member'] or ''}
+                                       for f in r.get_json()['findings'] if f['level'] == 'warn']
             r = self.a.put('a', '/api/ha/vip', body)
         assert r.status_code == 200, r.data
         for n in self.a.members:

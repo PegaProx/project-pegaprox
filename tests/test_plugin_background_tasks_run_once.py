@@ -88,3 +88,81 @@ def test_a_plugin_with_a_stop_hook_is_stopped_before_it_starts_again(plugin):
     assert len(plugin.probe.stops) == 3
     plugin.post(pid, 'enable')
     assert (len(plugin.probe.starts), len(plugin.probe.stops)) == (4, 3)
+
+
+# MK Dec 2026 - a start that raises leaves no mark that blocks the next try
+
+FLAKY = '''
+import sys
+probe = sys.modules[%r]
+
+def register(app):
+    pass
+
+def start_background_tasks():
+    probe.starts.append(1)
+    if len(probe.starts) == 1:
+        raise RuntimeError('the mail server is not reachable yet')
+''' % PROBE
+
+FLAKY_STOP = '''
+def stop_background_tasks():
+    probe.stops.append(1)
+    if getattr(probe, 'stop_fails', 0):
+        probe.stop_fails -= 1
+        raise RuntimeError('stop failed')
+'''
+
+
+def _make_flaky(plugin, pid, stoppable):
+    plugin.make(pid, stoppable=False)
+    folder = plugins_mod.PLUGINS_DIR
+    with open(f'{folder}/{pid}/__init__.py', 'w') as fh:
+        fh.write(FLAKY + (FLAKY_STOP if stoppable else ''))
+    return pid
+
+
+@pytest.fixture
+def admin(api, seed):
+    return api.as_user(seed.user('root', role='admin'))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_start_errors(monkeypatch):
+    monkeypatch.setattr(plugins_mod, '_bg_start_errors', {}, raising=False)
+
+
+def test_a_failed_start_without_a_stop_hook_is_retried_by_a_reload(plugin, admin):
+    pid = _make_flaky(plugin, 'pp_bg_flaky_plain', stoppable=False)
+    r = admin.post(f'/api/plugins/{pid}/enable', json={})
+    assert r.status_code == 200 and r.get_json()['success'] is True
+    assert 'background tasks failed to start' in r.get_json().get('warning', '')
+    assert pid not in plugins_mod._bg_running
+
+    r = admin.post(f'/api/plugins/{pid}/reload', json={})
+    assert r.status_code == 200 and 'warning' not in r.get_json(), r.get_json()
+    assert len(plugin.probe.starts) == 2 and pid in plugins_mod._bg_running
+    # running now: the guard against a second copy holds again
+    plugin.post(pid, 'reload')
+    assert len(plugin.probe.starts) == 2
+
+
+def test_a_failed_start_with_a_stop_hook_is_cleaned_up_and_retried(plugin, admin):
+    pid = _make_flaky(plugin, 'pp_bg_flaky_stoppable', stoppable=True)
+    plugin.post(pid, 'enable')
+    # whatever the start got going before it raised was stopped
+    assert (len(plugin.probe.starts), len(plugin.probe.stops)) == (1, 1)
+    plugin.post(pid, 'reload')
+    assert (len(plugin.probe.starts), len(plugin.probe.stops)) == (2, 1)
+    assert pid in plugins_mod._bg_running
+
+
+def test_a_failed_cleanup_keeps_the_mark_until_a_stop_works(plugin, admin):
+    pid = _make_flaky(plugin, 'pp_bg_flaky_stuck', stoppable=True)
+    plugin.probe.stop_fails = 1
+    plugin.post(pid, 'enable')
+    assert pid in plugins_mod._bg_running
+    # the reload stops it first (this time it works), then starts it again
+    plugin.post(pid, 'reload')
+    assert (len(plugin.probe.starts), len(plugin.probe.stops)) == (2, 2)
+    assert pid in plugins_mod._bg_running

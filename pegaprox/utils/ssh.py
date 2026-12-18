@@ -619,6 +619,10 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
             except: pass
             if isinstance(e, refused_here):
                 raise
+            if one_login:
+                # MK Dec 2026 - the host took the password: a command that failed after that
+                # sends no second login through sshpass
+                return 1, '', f'SSH command on {user}@{host} failed after the login: {e}'
             raise Exception(f'Paramiko exec failed: {e}')
 
     except refused_here:

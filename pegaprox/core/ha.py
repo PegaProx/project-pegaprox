@@ -258,6 +258,11 @@ LEADER_ONLY_READS = frozenset((
     # MK Dec 2026 (#1132) - only the active collects the SMART samples, and the table is
     # one of this host's: a standby's own is empty and would read as a disk without history
     '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history',
+    # MK Dec 2026 - the EVPN checks a standby forwards run on the active and are kept there,
+    # with the watch's reads: the check after the apply and the runbook that lists them. A
+    # standby's own copy is from when it acted, if at all, and would read as the last check (#1154)
+    '/api/multi-sdn/vnets/<vid>/verify',
+    '/api/multi-sdn/vnets/<vid>/runbook',
 ))
 # The task lists of an XCP-ng pool. PegaProx follows the XAPI tasks it started itself, in
 # the process that started them (core/xcpng.py _active_tasks), so a member lists none of
@@ -359,6 +364,8 @@ CONSOLE_WRITES = frozenset((
 # neither list is not synced; tests/test_ha_core.py fails until it is placed.
 SYNC_TABLES = (
     'server_settings', 'users', 'user_folders', 'user_favorites', 'api_tokens',
+    # the columns each account shows in the guest lists (#1225)
+    'user_list_columns',
     'webauthn_credentials', 'custom_roles', 'tenants', 'vm_acls', 'pool_permissions',
     'clusters', 'cluster_groups', 'node_maintenance', 'balancing_excluded_vms',
     'balancing_excluded_pools', 'affinity_rules', 'vm_tags', 'alerts', 'cluster_alerts',
@@ -393,6 +400,8 @@ SYNC_TABLES = (
     'qnetd_hosts', 'qnetd_attachments',
     # the custom node hardening profiles, picks of the built-in controls
     'hardening_profiles',
+    # the compensating controls of the compliance dashboard, every version of each (#728)
+    'compliance_compensations',
     # VM blueprints: a library image or a PVE template plus hardware and Cloud-Init, and
     # the template each cluster deploys one from (#1220)
     'vm_blueprints', 'blueprint_templates',
@@ -432,6 +441,9 @@ LOCAL_TABLES = (
     # the ESXi migrations this instance ran and their logs: a run lives in the process that
     # started it, and a standby reads them from the active (#1278)
     'v2p_migration_runs', 'v2p_migration_log',
+    # the last EVPN prerequisite, underlay and after-apply checks this host ran; the spans
+    # it watches are in pegaprox_kv (#1154)
+    'multi_sdn_check_results',
 )
 
 # server_settings keys that describe this host, not the deployment

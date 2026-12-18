@@ -6334,6 +6334,10 @@
                             setConnectionStatus('refused');
                         });
                         let rfbInstance;
+                        // LW Dec 2026 - the RFB password is the ticket of the vncproxy session the socket
+                        // reaches: the polling fallback opens a session of its own (console?stable=1),
+                        // so it answers with that one's ticket, the WebSocket with the first
+                        let rfbPassword = vncPassword;
                         if (stableHandle && window.connectVnc) {
                             // MK Apr 2026 — fetch the polling-fallback ticket LAZILY (only if the
                             // WS leg actually fails). Pre-fetching a second console ticket up
@@ -6345,6 +6349,8 @@
                             const pollUrl = `${API_URL}/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/vnc-poll`;
                             const forcePolling = window.localStorage &&
                                                  window.localStorage.getItem('pegaprox-vnc-force-polling') === '1';
+                            let pollTicket = '';
+                            let transport = 'ws';
                             const fetchPollHandle = async () => {
                                 const pr = await fetch(
                                     `${API_URL}/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/console?stable=1`,
@@ -6353,6 +6359,7 @@
                                 if (!pr.ok) throw new Error('console ticket http=' + pr.status);
                                 const pj = await pr.json();
                                 if (!pj.success || !pj.stable) throw new Error('no stable handle in response');
+                                pollTicket = typeof pj.ticket === 'string' ? pj.ticket : '';
                                 return {
                                     ...pj.stable,
                                     pve_ticket: pj.ticket,
@@ -6367,8 +6374,9 @@
                                 getPollHandle: fetchPollHandle,
                                 wsTimeoutMs: 4000,
                                 forcePolling,
-                                onTransport: (t) => console.log('VNC: transport=' + t),
+                                onTransport: (t) => { transport = t; console.log('VNC: transport=' + t); },
                             });
+                            if (transport === 'poll' && pollTicket) rfbPassword = pollTicket;
                             // LW Nov 2026 - closed while it was connecting (the polling fallback takes
                             // seconds): the cleanup found no RFB to end, so the console stayed open
                             // behind the closed window, holding its PVE session
@@ -6382,7 +6390,7 @@
                             });
                             watchRefusal(secureSock);
                             rfbInstance = new window.RFB(canvasRef.current, secureSock, {
-                                credentials: { password: vncPassword }
+                                credentials: { password: rfbPassword }
                             });
                         } else {
                             // what noVNC does with a URL (new WebSocket(url) and attach), here so
@@ -6444,7 +6452,7 @@
                         // handle credentials request
                         rfbInstance.addEventListener('credentialsrequired', () => {
                             console.log('VNC: Credentials required, sending...');
-                            rfbInstance.sendCredentials({ password: vncPassword });
+                            rfbInstance.sendCredentials({ password: rfbPassword });
                         });
 
                         // clipboard sync from remote VM
