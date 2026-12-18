@@ -53,7 +53,7 @@ class Watch:
         monkeypatch.setattr(alerts, 'time', types.SimpleNamespace(monotonic=lambda: self.now))
         monkeypatch.setattr(alerts, 'load_server_settings', lambda: dict(settings or {}))
         monkeypatch.setattr(alerts, '_emit_node_status_event', lambda *args: self.said.append(args))
-        for name in ('_node_last_status', '_node_offline_streak', '_node_reboot_hold'):
+        for name in ('_node_last_status', '_node_offline_streak', '_node_reboot_hold', '_node_reboot_away'):
             monkeypatch.setattr(alerts, name, {}, raising=False)
         self.look()    # the first round only remembers the nodes
 
@@ -272,6 +272,67 @@ def test_a_node_back_from_its_reboot_that_goes_away_again_is_paged_like_any_node
         'a node that failed after its update was said to reboot for it again'
 
 
+def test_a_node_back_before_the_threshold_that_fails_while_the_note_lasts_is_paged(watch):
+    """The reboot was quick: away for fewer rounds than the streak, and back. That spends the
+    note, and the node that fails after it, while the time of the update would still last,
+    is a node that is down and not one more reboot."""
+    _note('c1', 'pve1', 1800)
+    watch.away('pve1')
+    watch.round(2)
+    watch.back('pve1')
+    watch.round()
+    assert watch.sent() == [] and alerts._node_reboot_hold == {}, 'the note outlives the quick reboot'
+    watch.away('pve1')
+    watch.round(3)
+    assert watch.sent() == [DOWN], 'a node that failed after a quick reboot was said to reboot for it'
+
+
+def test_a_note_that_comes_after_the_status_was_read_outlives_the_recovery_before_it(watch, monkeypatch):
+    """The round reads the status of the cluster, and before it gets to the note of the node
+    the update after has noted its own reboot: the node seen online in that read is back from
+    the reboot before, and the note of the next reboot stays."""
+    _note('c1', 'pve1', 600)
+    watch.away('pve1')
+    watch.round(3)
+    watch.back('pve1')
+    nodes = watch.clusters['c1']
+
+    def status_and_then_the_next_reboot():
+        read = {node: dict(said) for node, said in nodes.items()}
+        _note('c1', 'pve1', 1800)
+        return read
+    monkeypatch.setattr(alerts, 'cluster_managers', {'c1': types.SimpleNamespace(
+        is_connected=True, get_node_status=status_and_then_the_next_reboot)})
+    watch.now += ROUND
+    alerts.check_node_status_transitions()
+    assert watch.sent() == [_reboot(600), FROM_REBOOT]
+    fresh = alerts._node_reboot_hold.get(('c1', 'pve1'))
+    assert fresh is not None and fresh[1] == 1800, 'the recovery of the reboot before took the note of the next one'
+    watch.away('pve1')
+    watch.round(3)
+    assert watch.sent() == [_reboot(600), FROM_REBOOT, _reboot(1800)], 'paged although its update was told of'
+
+
+def test_a_status_that_comes_after_the_time_of_the_update_is_judged_by_the_clock_then(watch, monkeypatch):
+    """A cluster that answers slowly: the round began before the time of the update was over,
+    and the status of the node came after it. The node is judged by the clock of its status."""
+    _note('c1', 'pve1', 600)
+    due = watch.now + 600 + ROUND
+    watch.away('pve1')
+    watch.round(3)
+    assert watch.sent() == [_reboot(600)]
+    nodes = watch.clusters['c1']
+
+    def slow_status():
+        watch.now = due + 1          # the read took the round past the time of the update
+        return {node: dict(said) for node, said in nodes.items()}
+    monkeypatch.setattr(alerts, 'cluster_managers', {'c1': types.SimpleNamespace(
+        is_connected=True, get_node_status=slow_status)})
+    watch.now = due - 5
+    alerts.check_node_status_transitions()
+    assert watch.sent() == [_reboot(600), LATE], 'the DOWN waited for another round'
+
+
 @pytest.mark.parametrize('round_takes_the_note', ['seen online after the time of the note',
                                                  'back from its reboot'])
 def test_a_note_that_comes_in_while_a_round_takes_the_old_one_stays(watch, monkeypatch,
@@ -477,6 +538,66 @@ def test_nothing_is_told_of_a_reboot_whose_command_did_not_reach_the_node(monkey
     assert task.status == 'failed' and task.reboot_issued is False, task.error
     assert notes == []
 
+
+def test_nothing_is_told_of_a_reboot_whose_check_before_it_failed(monkeypatch):
+    """`id -u` on the node raises: the task takes it as a reboot under way, as it did, and
+    waits for the node; but no command went out, so nothing holds the alert of the node."""
+    monkeypatch.setattr(mgrmod, 'time', _FastTime())
+    monkeypatch.setattr(mgrmod, '_read_capped', lambda s, *a, **k: '0')
+    notes = _told(monkeypatch)
+    m = _updating_manager(True)
+    m.id = 'c1'
+    connects = []
+
+    def connect(ip, **kw):
+        connects.append(ip)
+        ssh = _ssh()
+        if len(connects) > 1:
+            ssh.exec_command.side_effect = OSError('Socket is closed')
+        return ssh
+    m._ssh_connect = connect
+    task = UpdateTask('blade1', reboot=True)
+    PegaProxManager._perform_node_update(m, 'blade1', task)
+    assert len(connects) == 2 and task.reboot_issued is True, task.error
+    assert notes == [], 'the watcher was told of a reboot that was never sent'
+
+
+@pytest.mark.parametrize('drops', [False, True], ids=['the command is answered', 'the login drops with it'])
+def test_the_watcher_is_told_before_the_rolling_update_says_the_node_reboots(monkeypatch, drops):
+    """The rolling update says that a node reboots through its channels, which may take a
+    while: the watcher holds the node from before that, also when the login drops as the
+    command goes out."""
+    monkeypatch.setattr(mgrmod, 'time', _FastTime())
+    monkeypatch.setattr(mgrmod, '_read_capped', lambda s, *a, **k: '0')
+    order = []
+    monkeypatch.setattr(alerts, 'note_update_reboot', lambda *args: order.append('told'), raising=False)
+    monkeypatch.setattr(alerts, 'emit_rolling_update_reboot_event', lambda *a, **kw: order.append('said'))
+    m = _updating_manager(True)
+    m.id = 'c1'
+    m._rolling_update = {'status': 'running', 'current_node': 'blade1', 'reboot_timeout': 900}
+    if drops:
+        def send(ssh, ip, is_root, went=None):
+            went.append('exec')
+            raise EOFError('the login dropped')
+        m._send_reboot = send
+    PegaProxManager._perform_node_update(m, 'blade1', UpdateTask('blade1', reboot=True))
+    assert order == ['told', 'said'], order
+
+
+def test_an_xcpng_host_is_told_of_before_the_rolling_update_says_it_reboots(monkeypatch):
+    from pegaprox.core import xcpng
+    monkeypatch.setattr(xcpng.time, 'sleep', lambda s: gevent.sleep(0))    # yields to the hub
+    order = []
+    monkeypatch.setattr(alerts, 'note_update_reboot', lambda *args: order.append('told'), raising=False)
+    monkeypatch.setattr(alerts, 'emit_rolling_update_reboot_event', lambda *a, **kw: order.append('said'))
+    out = types.SimpleNamespace(read=lambda *a: b'', channel=types.SimpleNamespace(recv_exit_status=lambda: 0))
+    ssh = types.SimpleNamespace(exec_command=lambda cmd, timeout=None: (None, out, out), close=lambda: None)
+    mgr = types.SimpleNamespace(id='x1', _rolling_update={'status': 'running', 'current_node': 'h1',
+                                                          'reboot_timeout': 900},
+                                _get_host_ip=lambda n: '10.0.0.9', _ssh_connect=lambda ip: ssh,
+                                _wait_for_host_online=lambda n, timeout=300: True)
+    xcpng.XcpngManager._perform_node_update(mgr, 'h1', ModelUpdateTask('h1', True))
+    assert order == ['told', 'said'], order
 
 @pytest.mark.parametrize('rolling, expected, waits', [
     ({'status': 'running', 'current_node': 'h1', 'reboot_timeout': 1800}, 1800, [1800]),
