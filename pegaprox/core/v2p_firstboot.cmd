@@ -278,10 +278,15 @@ set "NET_OK=1"
 if exist "%W%\firstboot.nics" del /q "%W%\firstboot.nics" >nul 2>&1
 if exist "%W%\sanpolicy.txt" call :san_back
 sc query VMTools >nul 2>&1
-if errorlevel 1 call :tools_back
+if errorlevel 1 (
+    call :tools_back
+) else (
+    if exist "%W%\tools.done" call :tools_on
+)
 if not "%KM_NICS%"=="0" call :network
 set "STATE=restored"
 if "!NET_OK!"=="0" set "STATE=partial"
+if "!TOOLS!"=="disabled" set "STATE=partial"
 rem MK Dec 2026 - the guest tools are part of what comes back: without them the recovery stays
 rem pending for the next boot, the network alone does not end it
 sc query VMTools >nul 2>&1
@@ -369,6 +374,27 @@ if "!SANWAS!"=="none" (
 set "MSG=step SAN policy: back to !SANWAS!, reg exit code !RC!"
 call :log
 if "!RC!"=="0" del /q "%W%\sanpolicy.txt" >nul 2>&1
+goto :eof
+
+:tools_on
+rem MK Dec 2026 - Live Mirror boots the guest on Proxmox VE from these very disks: a first boot
+rem there whose uninstall failed disabled the service of the guest tools and said so in
+rem tools.done. Only that one is turned on again, a service an admin disabled stays as it is
+set "WAS="
+set /p WAS=<"%W%\tools.done"
+if not "!WAS!"=="disabled" goto :eof
+sc config VMTools start= auto >nul 2>&1
+if errorlevel 1 (
+    set "TOOLS=disabled"
+    set "MSG=step ESXi guest tools: their service, disabled by the first boot on Proxmox VE, could not be turned on again"
+    call :log
+    goto :eof
+)
+sc start VMTools >nul 2>&1
+del /q "%W%\tools.done" >nul 2>&1
+set "TOOLS=enabled"
+set "MSG=step ESXi guest tools: their service, disabled by the first boot on Proxmox VE, is on again"
+call :log
 goto :eof
 
 :network
