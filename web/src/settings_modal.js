@@ -3159,12 +3159,18 @@
             // an answer that comes for a pool that was left since is dropped
             const poolOfPerms = useRef(null);
             poolOfPerms.current = selectedPool;
+            // true while the permissions of the picked pool could not be read: the panel must
+            // not say that the pool has none
+            const [poolPermsUnread, setPoolPermsUnread] = useState(false);
             const [showAddVmToPool, setShowAddVmToPool] = useState(null); // pool_id when open
             // LW Dec 2026 (#1244) - the dialog that adds VMs to a pool: which are ticked (their
             // ids as text), what is searched for, and why a VM could not be added last time
             const [poolPick, setPoolPick] = useState([]);
             const [poolPickSearch, setPoolPickSearch] = useState('');
             const [poolPickFailed, setPoolPickFailed] = useState({});
+            // counts the openings of the dialog: an add that ends after the dialog was opened
+            // again, for another pool, leaves the ticks of that one alone
+            const poolPickSession = useRef(0);
             
             const [filterDate, setFilterDate] = useState('');
             const [snapshotsSubTab, setSnapshotsTab] = useState('overview');
@@ -3829,6 +3835,11 @@
                 if (!pool || typeof pool !== 'object') return false;
                 const id = pool.poolid;
                 if (!(typeof id === 'string' && id)) return false;
+                // the manager draws the members too: a list of objects with a number or a text
+                // where it reads their id, type, vmid and name
+                if (pool.members != null && !(Array.isArray(pool.members) && pool.members.every(m =>
+                    m && typeof m === 'object'
+                    && ['id', 'type', 'vmid', 'name'].every(k => m[k] == null || ['string', 'number'].includes(typeof m[k]))))) return false;
                 return ['vms', 'comment'].every(k => pool[k] == null || ['string', 'number'].includes(typeof pool[k]));
             };
 
@@ -3891,12 +3902,16 @@
                         if (poolListCluster.current !== clusterId || poolOfPerms.current !== poolId) return;
                         setPoolPermissions(held ? held.filter(poolPermRow) : []);
                         setAvailablePoolPerms(giveable ? giveable.filter(text => typeof text === 'string') : []);
+                        // a row left out is a permission the panel does not show
+                        setPoolPermsUnread(!held || !giveable || held.some(perm => !poolPermRow(perm)));
                     } else {
                         // LW Dec 2026 (#1244) - a read the server refused says so, as with the pools
                         console.warn('The permissions of the pool did not come:', r.status);
+                        if (poolListCluster.current === clusterId && poolOfPerms.current === poolId) setPoolPermsUnread(true);
                     }
                 } catch(e) {
                     console.error('Failed to fetch pool permissions:', e);
+                    if (poolListCluster.current === clusterId && poolOfPerms.current === poolId) setPoolPermsUnread(true);
                 }
             };
             
@@ -4106,6 +4121,8 @@
                 // LW Dec 2026 (#1244) - by the id of the VM, over an object without a prototype: an id
                 // that happens to be the name of a member of Object shows no reason before one was given
                 const failed = Object.create(null);
+                const session = poolPickSession.current;
+                const cluster = selectedPoolCluster;
                 setPoolManagerLoading(true);
                 try {
                     for (const vm of vms) {
@@ -4117,9 +4134,11 @@
                                 headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
                                 body: JSON.stringify({ vmid: vm.vmid })
                             });
-                            // an answer that is no JSON object says nothing but its status
+                            // an answer that is no JSON object says nothing but its status, and
+                            // the route confirms an add with success: a 2xx without it (a proxy
+                            // in front that answered by itself) is no add
                             const data = (await r.json().catch(() => null)) || {};
-                            if (!r.ok) why = data.error || `HTTP ${r.status}`;
+                            if (!r.ok || data.success !== true) why = data.error || `HTTP ${r.status}`;
                         } catch(e) {
                             why = t('poolPickNoAnswer') || 'the server did not answer';
                         }
@@ -4128,8 +4147,12 @@
                 } finally {
                     setPoolManagerLoading(false);
                 }
-                setPoolPickFailed(failed);
-                setPoolPick(Object.keys(failed));
+                // what was refused is ticked again in the dialog that asked for it, and in no
+                // other: not after it was opened anew or the cluster was picked anew meanwhile
+                if (poolPickSession.current === session && poolListCluster.current === cluster) {
+                    setPoolPickFailed(failed);
+                    setPoolPick(Object.keys(failed));
+                }
                 // the pool and the list without a pool are read again a moment on, as the add of
                 // one VM gave the cluster: what was refused is still there to be seen
                 setTimeout(() => {
@@ -4148,8 +4171,11 @@
             const poolPickSet = new Set(poolPick);
             const poolPicked = vmsWithoutPool.filter(vm => poolPickSet.has(poolPickId(vm)));
             const poolShown = vmsWithoutPool.filter(vm => poolPickMatches(vm, poolPickSearch));
+            // a selection that takes some of those shown, and not all, is neither: "All that match" says so
+            const poolShownPicked = poolShown.filter(vm => poolPickSet.has(poolPickId(vm))).length;
             // the dialog opens empty for a pool: nothing ticked, nothing searched
             const openAddVmToPool = (poolId) => {
+                poolPickSession.current += 1;
                 setPoolPick([]);
                 setPoolPickSearch('');
                 setPoolPickFailed(Object.create(null));
@@ -7171,6 +7197,7 @@
                                                         setSelectedPoolCluster(e.target.value);
                                                         setSelectedPool(null);
                                                         setPoolPermissions([]);
+                                                        setPoolPermsUnread(false);
                                                         setPools([]);
                                                         setVmsWithoutPool([]);
                                                         if (e.target.value) fetchPools(e.target.value);
@@ -7217,6 +7244,7 @@
                                                                     // LW Dec 2026 (#1244) - the permissions of the pool picked now, and none of the pool
                                                                     // picked before while they come, or for good when they do not come
                                                                     setPoolPermissions([]);
+                                                                    setPoolPermsUnread(false);
                                                                     fetchPoolPermissions(selectedPoolCluster, pool.poolid);
                                                                 }}
                                                                 className={`w-full text-left px-3 py-2 rounded-lg text-sm transition-colors ${
@@ -7265,6 +7293,13 @@
                                                 )}
                                             </div>
                                             
+                                            {/* LW Dec 2026 (#1244) - a read that failed, or left rows out, is said: the panel
+                                                does not claim that the pool has no permissions */}
+                                            {selectedPool && poolPermsUnread && (
+                                                <div className="mb-2 p-3 rounded-lg bg-yellow-500/10 text-sm text-yellow-400" data-pool-perms-unread="">
+                                                    {t('poolPermsUnread') || 'The permissions of this pool could not be read in full: some may not be shown.'}
+                                                </div>
+                                            )}
                                             {selectedPool ? (
                                                 poolPermissions.length > 0 ? (
                                                     <div className="space-y-2 max-h-80 overflow-y-auto">
@@ -7310,7 +7345,7 @@
                                                             </div>
                                                         ))}
                                                     </div>
-                                                ) : (
+                                                ) : poolPermsUnread ? null : (
                                                     <div className="text-center py-8 text-gray-500">
                                                         {t('noPoolPerms') || 'No permissions configured for this pool'}
                                                     </div>
@@ -7693,8 +7728,9 @@
                                     {/* LW Dec 2026 (#1244) - the VMs are ticked and added together, and the list is searched */}
                                     {showAddVmToPool && (
                                         <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[60]">
-                                            <div className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg max-h-[70vh] flex flex-col" data-pool-pick-dialog={showAddVmToPool}>
-                                                <h3 className="text-lg font-semibold text-white mb-4 flex items-center gap-2">
+                                            <div className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg max-h-[70vh] flex flex-col" data-pool-pick-dialog={showAddVmToPool}
+                                                role="dialog" aria-modal="true" aria-labelledby="pool-pick-title">
+                                                <h3 id="pool-pick-title" className="text-lg font-semibold text-white mb-4 flex items-center gap-2">
                                                     <Icons.Plus />
                                                     {t('addVmToPool') || 'Add VM to Pool'}: {showAddVmToPool}
                                                 </h3>
@@ -7710,6 +7746,7 @@
                                                             <p className="text-sm text-gray-400">{t('poolPickHint') || 'Tick the VMs to add to this pool; several go in one step.'}</p>
                                                             <input
                                                                 type="text"
+                                                                autoFocus
                                                                 value={poolPickSearch}
                                                                 onChange={e => setPoolPickSearch(e.target.value)}
                                                                 placeholder={t('poolPickSearch') || 'Search by ID or name'}
@@ -7723,7 +7760,8 @@
                                                                     <input
                                                                         type="checkbox"
                                                                         checked={poolShown.length > 0 && poolShown.every(vm => poolPickSet.has(poolPickId(vm)))}
-                                                                        disabled={poolShown.length === 0}
+                                                                        ref={el => { if (el) el.indeterminate = poolShownPicked > 0 && poolShownPicked < poolShown.length; }}
+                                                                        disabled={poolManagerLoading || poolShown.length === 0}
                                                                         onChange={e => setPoolPick(e.target.checked
                                                                             ? [...poolPick, ...poolShown.map(poolPickId).filter(id => !poolPickSet.has(id))]
                                                                             : poolPick.filter(id => !poolShown.some(vm => poolPickId(vm) === id)))}
@@ -7755,6 +7793,7 @@
                                                                             <input
                                                                                 type="checkbox"
                                                                                 checked={picked}
+                                                                                disabled={poolManagerLoading}
                                                                                 onChange={() => setPoolPick(picked ? poolPick.filter(x => x !== id) : [...poolPick, id])}
                                                                                 data-pool-pick-box={id}
                                                                             />
