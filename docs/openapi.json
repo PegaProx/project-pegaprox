@@ -52071,6 +52071,128 @@
         ]
       }
     },
+    "/api/multi-sdn/discover": {
+      "get": {
+        "operationId": "multi_sdn_adopt.discover_get",
+        "tags": [
+          "multi_sdn_adopt"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The EVPN fabrics of the clusters the caller may read whole, side by side.",
+        "description": "Answers spans (a vnet on two clusters or more, with what each member holds and what\ndiffers between the members), conflicts (a zone id in two fabrics, a vnet id in two\nfabrics, a vnet under two tags), local_only (a vnet in an EVPN zone on one cluster that\nspans nowhere), zones_without_vnet, clusters (per cluster whether it could be read, and\nhow many of its vnets had their subnets left out, and how many of its controllers,\nzones and vnets were past the cap of what is looked at) and left_out (the ids of the\nclusters that were not read, past the cap). The subnets of at most 200 vnets of a cluster are\nread in one look, in order; the other vnets are in the answer with their subnets said as\nnot read, which makes them not adoptable in this look (the adoption reads the subnets of\nits vnet itself). With vnet=<id> the answer is about that vnet alone, its subnets read on\nevery cluster that holds it, found wherever it is among more than 1000 vnets. Asks\nnothing of a cluster but reads: a cluster that is not connected is offline, one that\ndoes not answer within 60 seconds is an error, and the whole read ends after 90 seconds.\nA cluster the caller is confined to is named nowhere.",
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage"
+        ],
+        "parameters": [
+          {
+            "name": "vnet",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "the vnet to look at alone, a letter and then up to seven letters and digits: the answer is about it, with its subnets read on every cluster that holds it. Without it a look reads the subnets of 200 vnets of a cluster at most and says the rest as not read"
+          }
+        ]
+      }
+    },
+    "/api/multi-sdn/adopt": {
+      "post": {
+        "operationId": "multi_sdn_adopt.adopt_post",
+        "tags": [
+          "multi_sdn_adopt"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "201": {
+            "description": "Adopted: the record of the vnet as it is stored, applied and in sync on every member. not_read says, per cluster, why a cluster the caller may read could not be read: it is no member, and the span may have more. left_out names the clusters past the cap, which were not read at all"
+          },
+          "400": {
+            "description": "INVALID_FIELD: vnet, cluster_ids or dry_run is not what the route takes; the field is named"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the caller may not change a member of the span"
+          },
+          "409": {
+            "description": "NO_SPAN, NOT_MEMBERS, SPAN_MISMATCH, SPAN_CONFLICT or DUPLICATE: the code says which, with the mismatches, the members that are missing or where else the vnet id is"
+          }
+        },
+        "summary": "Write the record of a span that is on two clusters or more, as the clusters hold it.",
+        "description": "Body: vnet (the vnet id), cluster_ids (optional: the members to adopt, two at least, a\npart of the span) and dry_run (optional, true or false: what would be written, and\nnothing is). Reads the clusters again and writes nothing to a cluster: the record comes\nin as applied and in sync on every member, with the definition taken from what the\nmembers hold, and the adoption is audited. A cluster that could not be read may hold\nthe vnet and is no member: the answer says which ones in not_read, that nobody takes\nthe span for whole, and names in left_out the clusters past the cap, which were not read\nat all. Answers 400 INVALID_FIELD (vnet, cluster_ids, dry_run); 409 NO_SPAN (the vnet is on no two clusters the caller may read whole),\nNOT_MEMBERS, SPAN_MISMATCH (with the mismatches), SPAN_CONFLICT (the vnet id is in two\nfabrics; the members of one may be named with cluster_ids) and DUPLICATE (a\ncross-cluster vnet of that name exists; in a dry run too); 403 where the caller may not\nchange a member.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "vnet"
+                ],
+                "properties": {
+                  "vnet": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z][A-Za-z0-9]{0,7}$",
+                    "description": "the vnet id: a letter and then up to seven letters and digits"
+                  },
+                  "cluster_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 2,
+                    "description": "the members to adopt, a part of the span; left out: all of it"
+                  },
+                  "dry_run": {
+                    "type": "boolean",
+                    "description": "what would be written, and nothing is"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "sdn.manage",
+          "admin.settings"
+        ]
+      }
+    },
     "/api/multi-sdn/vnets": {
       "get": {
         "operationId": "multi_sdn.list_multi_vnets_get",
@@ -52214,7 +52336,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Remove the aggregate record. Default only forgets our bookkeeping and leaves the SDN objects on the clusters intact; ?purge=1 ALSO tears the vnet/zone/ controller down on every member (delete fan-out + apply).",
+        "summary": "Remove the aggregate record. Default only forgets our bookkeeping and leaves the SDN objects on the clusters intact; ?purge=1 ALSO tears the vnet/zone/ controller down on every member (delete fan-out + apply). Of a span that was adopted (api/multi_sdn_adopt.py) the vnet alone: its zone and its controller were not built here, and vnets no record knows may be in the zone.",
         "parameters": [
           {
             "name": "vid",

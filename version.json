@@ -135,6 +135,8 @@
     "pegaprox/api/insights.py",
     "pegaprox/api/metrics_exporter.py",
     "pegaprox/api/multi_sdn.py",
+    "pegaprox/api/multi_sdn_adopt.py",
+    "pegaprox/api/multi_sdn_adopt_openapi.py",
     "pegaprox/api/multi_sdn_checks.py",
     "pegaprox/api/nodes.py",
     "pegaprox/api/ocfs2.py",

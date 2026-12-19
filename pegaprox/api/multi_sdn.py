@@ -103,9 +103,10 @@ def _require_members_access(cluster_ids, mutating=False):
     return None
 
 
-def _sdn_list(mgr, suffix):
+def _sdn_list(mgr, suffix, strict=False):
     """GET a /cluster/sdn/<suffix> collection → (list, err). 501 => SDN not
-    installed on this cluster (err='sdn_not_installed')."""
+    installed on this cluster (err='sdn_not_installed'). strict hands back `data` as
+    the cluster sent it, so a caller can tell an empty list from a null or a dict."""
     try:
         resp = mgr._api_get(f"{_sdn_base(mgr)}/{suffix}", timeout=10)
     except Exception as e:
@@ -115,9 +116,11 @@ def _sdn_list(mgr, suffix):
     if resp.status_code != 200:
         return None, parse_pve_error(resp.text)
     try:
-        return (resp.json().get('data') or []), None
+        data = resp.json().get('data')
     except Exception as e:
         return None, f"bad response: {e}"
+    # MK Dec 2026 (#1194) - the adoption takes a {} or a null for no list, not for an empty one
+    return (data if strict else (data or [])), None
 
 
 def _sdn_post(mgr, suffix, body):
@@ -262,16 +265,75 @@ def _validate_definition(body):
     return defn, None
 
 
-def _controller_body(defn):
+def _member_of(defn, cid):
+    """What was adopted on cluster cid, kept with the definition of an adopted span
+    (api/multi_sdn_adopt.py): {exitnodes, peers}. {} for a span built here, and for a
+    member that was not adopted; what each member holds is its own, and a rebuild from the
+    definition keeps it."""
+    members = defn.get('members') if defn.get('adopted') and isinstance(defn, dict) else None
+    member = members.get(cid) if isinstance(members, dict) else None
+    return member if isinstance(member, dict) else {}
+
+
+# MK Dec 2026 (#1194) - what a snapshot may hold: a node name, an address, a MAC, an MTU.
+# The snapshot is the record's and nobody edits it by hand, but it goes into the body of a
+# request to a cluster all the same, so it is looked at before it does
+_SNAP_NODE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,62}$')
+_SNAP_MAC_RE = re.compile(r'^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$')
+
+
+def _snapshot_peers(member):
+    """The peers of an adopted member as the body of a controller takes them, or None where
+    the snapshot holds no list of addresses."""
+    peers = member.get('peers') if member else None
+    if not isinstance(peers, list) or not peers:
+        return None
+    try:
+        return [str(ipaddress.ip_address(str(peer))) for peer in peers]
+    except ValueError:
+        return None
+
+
+def _snapshot_exits(member):
+    """The exit nodes of an adopted member as the body of a zone takes them, or None where
+    the snapshot holds no list of node names."""
+    exits = member.get('exitnodes') if member else None
+    if not isinstance(exits, list) or not exits:
+        return None
+    return exits if all(isinstance(e, str) and _SNAP_NODE_RE.match(e) for e in exits) else None
+
+
+def _snapshot_mtu(options):
+    """The MTU of an adopted zone, or None where the snapshot holds none a record can keep."""
+    mtu = options.get('mtu')
+    if isinstance(mtu, bool) or not isinstance(mtu, (int, str)) or not re.fullmatch(r'\d{4,5}', str(mtu).strip()):
+        return None
+    return int(mtu) if 1280 <= int(mtu) <= 65516 else None
+
+
+# MK Dec 2026 (#1194) - the options that are one member's own come from its snapshot
+def _controller_body(defn, cid=None):
     b = {'controller': defn['controller'], 'type': 'evpn', 'asn': defn['asn']}
-    if defn['peers']:
-        b['peers'] = ','.join(defn['peers'])
+    peers = _snapshot_peers(_member_of(defn, cid)) or defn['peers']
+    if peers:
+        b['peers'] = ','.join(peers)
     return b
 
 
-def _zone_body(defn):
-    return {'zone': defn['zone'], 'type': 'evpn',
-            'controller': defn['controller'], 'vrf-vxlan': defn['vrf_vxlan']}
+def _zone_body(defn, cid=None):
+    b = {'zone': defn['zone'], 'type': 'evpn',
+         'controller': defn['controller'], 'vrf-vxlan': defn['vrf_vxlan']}
+    options = defn.get('zone_options') if defn.get('adopted') and isinstance(defn.get('zone_options'), dict) else {}
+    # MK Dec 2026 (#1194) - the gateway MAC and the MTU of the zone, as they were adopted
+    if isinstance(options.get('mac'), str) and _SNAP_MAC_RE.match(options['mac']):
+        b['mac'] = options['mac']
+    mtu = _snapshot_mtu(options)
+    if mtu is not None:
+        b['mtu'] = mtu
+    exits = _snapshot_exits(_member_of(defn, cid))
+    if exits:
+        b['exitnodes'] = ','.join(exits)
+    return b
 
 
 def _vnet_body(defn):
@@ -376,7 +438,7 @@ def _apply_on_cluster(cid, defn):
     if have_ctrl:
         _step('controller (exists)', True)
     else:
-        ok, e = _sdn_post(mgr, 'controllers', _controller_body(defn))
+        ok, e = _sdn_post(mgr, 'controllers', _controller_body(defn, cid))
         if not _step('controller', ok, e):
             result['error'] = f"controller: {e}"
             return result
@@ -386,7 +448,7 @@ def _apply_on_cluster(cid, defn):
     if have_zone:
         _step('zone (exists)', True)
     else:
-        ok, e = _sdn_post(mgr, 'zones', _zone_body(defn))
+        ok, e = _sdn_post(mgr, 'zones', _zone_body(defn, cid))
         if not _step('zone', ok, e):
             result['error'] = f"zone: {e}"
             return result
@@ -538,6 +600,23 @@ def _purge_span_on_cluster(vid, cid, defn):
     return out
 
 
+def _drop_subnets(mgr, name, out):
+    """Delete the subnets of vnet `name` before the vnet itself: Proxmox VE refuses to delete
+    a vnet that still has subnets. MK Dec 2026 (#1194) - what fails is noted in out['errors'];
+    the vnet delete after it then says why it could not go."""
+    subnets, err = _sdn_list(mgr, f"vnets/{name}/subnets")
+    if err:
+        return
+    for sub in subnets if isinstance(subnets, list) else []:
+        sid = str(sub.get('subnet') or '') if isinstance(sub, dict) else ''
+        if not sid:
+            continue
+        # subnet id is "<zone>-<cidr>" and carries a '/', so URL-encode it fully
+        ok, e = _sdn_delete(mgr, f"vnets/{name}/subnets/{quote(sid, safe='')}")
+        if not ok and e and 'does not exist' not in str(e).lower():
+            out['errors'].append(f"subnet {sub.get('cidr') or sid}: {e}")
+
+
 def _teardown_created_on_cluster(cid, defn, created):
     """Delete EXACTLY the objects a just-failed _apply_on_cluster reported it freshly
     created (`created` list of 'controller'/'zone'/'vnet'), in reverse dependency order,
@@ -553,12 +632,16 @@ def _teardown_created_on_cluster(cid, defn, created):
     for label in ('vnet', 'zone', 'controller'):   # reverse dependency order
         if label not in (created or []):
             continue
+        if label == 'vnet':
+            _drop_subnets(mgr, defn['name'], out)
         ok, e = _sdn_delete(mgr, suffix_by[label])
         if ok:
             out['deleted'].append(label)
         elif e and 'does not exist' not in str(e).lower():
             out['errors'].append(f"{label}: {e}")
-    _sdn_apply(mgr)
+    ok, e = _sdn_apply(mgr)
+    if not ok:
+        out['errors'].append(f"apply: {e}")
     return out
 
 
@@ -579,7 +662,7 @@ def _get_vnet_lock(vid):
 
 
 def _purge_vnet_only_on_cluster(cid, defn):
-    """Remove ONLY this vnet (and its subnets, which cascade) from ONE cluster, then
+    """Remove ONLY this vnet (its subnets first, PVE refuses otherwise) from ONE cluster, then
     apply — deliberately NOT the zone/controller, which another cross-cluster span on
     the same cluster may share. Used when a cluster is dropped from a span (#612 P3).
     Never raises."""
@@ -588,12 +671,28 @@ def _purge_vnet_only_on_cluster(cid, defn):
     if reason:
         out['errors'].append(reason)
         return out
+    _drop_subnets(mgr, defn['name'], out)
     ok, e = _sdn_delete(mgr, f"vnets/{defn['name']}")
     if ok:
         out['deleted'].append('vnet')
     elif e and 'does not exist' not in str(e).lower():
         out['errors'].append(f"vnet: {e}")
-    _sdn_apply(mgr)
+    # MK Dec 2026 (#1194) - an apply that failed left the vnet running: said, not swallowed
+    ok, e = _sdn_apply(mgr)
+    if not ok:
+        out['errors'].append(f"apply: {e}")
+    return out
+
+
+def _purge_adopted_on_cluster(cid, defn):
+    """Remove an ADOPTED span from ONE cluster on a purge: the vnet with its subnets, and
+    not the zone or the controller. On a member of the adoption those were not built through
+    PegaProx and may carry vnets no record knows, so what the records say of sharing says
+    nothing of them. On a member added after the adoption they were built here and are left
+    all the same: the record does not say which member is which, and a zone and a controller
+    without a vnet are no harm. Never raises."""
+    out = _purge_vnet_only_on_cluster(cid, defn)
+    out['kept'] = ['zone (adopted)', 'controller (adopted)']
     return out
 
 
@@ -633,6 +732,19 @@ def _live_status_on_cluster(cid, defn):
         diffs.append(f"tag={v.get('tag')}≠{defn.get('vni')}")
     if str(v.get('alias') or '') != str(defn.get('alias') or ''):
         diffs.append(f"alias='{v.get('alias')}'≠'{defn.get('alias')}'")
+    if defn.get('adopted'):
+        # MK Dec 2026 (#1194) - a span that was adopted is compared with its snapshot too:
+        # the options of the zone, the peers and the subnets, each as that member holds them
+        from pegaprox.api.multi_sdn_adopt import differences
+        lines, unreadable = differences(mgr, defn, cid, vnet=v)
+        diffs += lines
+        if unreadable:
+            # MK Dec 2026 (#1194) - not compared is not alike: said as an error, as a vnet
+            # that could not be read is, and not as in sync. What was found before the read
+            # failed is said with it
+            st['error'] = unreadable
+            st['detail'] = '; '.join(diffs)
+            return st
     st['status'] = 'drift' if diffs else 'in_sync'
     st['detail'] = '; '.join(diffs)
     return st
@@ -1266,7 +1378,9 @@ def reapply_multi_vnet(vid):
 def delete_multi_vnet(vid):
     """Remove the aggregate record. Default only forgets our bookkeeping and leaves
     the SDN objects on the clusters intact; ?purge=1 ALSO tears the vnet/zone/
-    controller down on every member (delete fan-out + apply)."""
+    controller down on every member (delete fan-out + apply). Of a span that was
+    adopted (api/multi_sdn_adopt.py) the vnet alone: its zone and its controller
+    were not built here, and vnets no record knows may be in the zone."""
     db = get_db()
     row = db.query_one('SELECT * FROM multi_cluster_vnets WHERE id = ?', (vid,))
     if not row:
@@ -1280,7 +1394,11 @@ def delete_multi_vnet(vid):
     purged = {}
     if purge:
         defn = rec.get('desired_state') or {}
-        if defn:
+        if defn.get('adopted'):
+            # MK Dec 2026 (#1194) - a zone and a controller that were adopted were not built
+            # here, and vnets no record knows may be in the zone: the purge takes the vnet
+            purged = {c: _purge_adopted_on_cluster(c, defn) for c in members}
+        elif defn:
             # SECURITY (pentest 2026-07-25): purge the vnet on every member, but only
             # tear down that member's zone/controller when no OTHER span on the same
             # cluster still shares them — otherwise a full-delete purge would collapse
@@ -1478,6 +1596,9 @@ def _persist_members(db, vid, defn, new_members, per_cluster, user):
     (kept honest), and per_cluster_status; refresh the rollup + updated_at."""
     new_defn = dict(defn)
     new_defn['member_clusters'] = new_members
+    # MK Dec 2026 (#1194) - the snapshot of a member that left goes with it
+    if isinstance(new_defn.get('members'), dict):
+        new_defn['members'] = {c: m for c, m in new_defn['members'].items() if c in new_members}
     now = datetime.now().isoformat()
     db.execute('UPDATE multi_cluster_vnets SET member_clusters = ?, desired_state = ?, '
                'per_cluster_status = ?, status = ?, updated_at = ? WHERE id = ?',
