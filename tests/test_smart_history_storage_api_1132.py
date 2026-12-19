@@ -51,10 +51,24 @@ def _mod():
     return smart_history
 
 
+def _cluster(db, cid):
+    """The row of a cluster: a sample lands in the table only while the row of its cluster
+    is there, so that no history of a removed one waits for a cluster of the same id."""
+    if db.query_one('SELECT 1 FROM clusters WHERE id = ?', (cid,)) is None:
+        db.execute("INSERT OR IGNORE INTO clusters (id, name, host, user, pass_encrypted) "
+                   "VALUES (?, ?, '10.0.0.1', 'root@pam', 'x')", (cid, cid))
+
+
 def _add(db):
+    """db.add_smart_samples, with the row of every cluster it is asked for: a sample lands in
+    the table only while the row of its cluster is there."""
     add = getattr(db, 'add_smart_samples', None)
     assert add, 'the database has no add_smart_samples()'
-    return add
+
+    def storing(cluster_id, node, rows):
+        _cluster(db, cluster_id)
+        return add(cluster_id, node, rows)
+    return storing
 
 
 def _history(db):
@@ -128,11 +142,11 @@ def test_samples_are_stored_and_read_oldest_first(db):
     add, history = _add(db), _history(db)
     assert add('c1', 'n1', [_row('serial:d2', 50, '/dev/sdb', wearout=None, reallocated=1, pending=2,
                                  media_errors=3, temperature=40, hours=9),
-                            _row('serial:d1', 300), _row('serial:d1', 100), _row('serial:d1', 200)]) is None
+                            _row('serial:d1', 300), _row('serial:d1', 100), _row('serial:d1', 200)]) == 4
     add('c1', 'n2', [_row('serial:d1', 150)])
     add('c2', 'n1', [_row('serial:d1', 160)])
-    # nothing to store is no statement
-    assert add('c1', 'n1', []) is None
+    # nothing to store is no statement, and nothing stored
+    assert add('c1', 'n1', []) == 0
 
     rows = history('c1', 'n1', 'serial:d1', 0)
     assert [r['ts'] for r in rows] == [100, 200, 300]
@@ -304,15 +318,50 @@ def test_the_retention_deletes_an_hour_at_a_time(db, monkeypatch):
     assert len(breaths) == 72
 
 
+def test_a_sample_lands_only_while_its_cluster_is_there(db):
+    """The row of the cluster is looked at in the statement that stores, where no read of
+    the collector can lie between the look and the insert: a cluster removed while its nodes
+    were being read keeps no history, which a cluster added later under the same id would
+    inherit. What was stored is the answer, so that nobody counts what landed nowhere."""
+    add, history = db.add_smart_samples, _history(db)
+    rows = [_row('serial:d1', NOW), _row('serial:d2', NOW, '/dev/sdb')]
+    assert add('gone', 'n1', rows) == 0 and history('gone', 'n1', 'serial:d1', 0) == []
+    _cluster(db, 'c1')
+    assert add('c1', 'n1', rows) == 2
+    assert len(history('c1', 'n1', 'serial:d1', 0)) == 1 and len(history('c1', 'n1', 'serial:d2', 0)) == 1
+    # gone in between: the next sample lands nowhere, the ones before stay
+    db.execute("DELETE FROM clusters WHERE id = 'c1'")
+    assert add('c1', 'n1', [_row('serial:d1', NOW + 60)]) == 0
+    assert [r['ts'] for r in history('c1', 'n1', 'serial:d1', 0)] == [NOW]
+
+
+def test_a_database_without_the_table_still_loses_its_cluster(db):
+    """The table is made at the start of PegaProx, and a database that could not make it logs
+    that and runs on. A cluster of it can be deleted all the same."""
+    _cluster(db, 'c1')
+    _cluster(db, 'c2')
+    db.execute('DROP TABLE smart_history')
+    try:
+        gone = db.delete_cluster('c1')
+    except Exception as e:                 # noqa: BLE001 - the failure is said by the assertion
+        gone = e
+    assert gone is None, f'a cluster cannot be deleted without the table: {gone!r}'
+    assert db.query_one("SELECT id FROM clusters WHERE id = 'c1'") is None
+    assert db.query_one("SELECT id FROM clusters WHERE id = 'c2'") is not None
+
+
 # --- what the table refuses and what it looks at --------------------------------------------
 
 def _lands(db, node, row):
+    """Whether the table took the row: one row stored, and no error. A call that returns 0
+    without one stored nothing all the same, as the schema may refuse a row silently."""
+    _cluster(db, 'c1')
     try:
-        db.add_smart_samples('c1', node, [row])
+        stored = db.add_smart_samples('c1', node, [row])
     except Exception as e:
         assert type(e).__name__ == 'IntegrityError', e
         return False
-    return True
+    return stored == 1
 
 
 def test_the_table_takes_no_name_longer_than_it_keeps(db):
@@ -974,7 +1023,7 @@ def test_a_deleted_cluster_drops_its_history_over_the_index_of_the_cluster(db):
     lookups = [sql for sql in statements if 'SELECT rowid FROM smart_history WHERE cluster_id =' in sql]
     assert len(lookups) == 2, statements
     plan = ' '.join(r['detail'] for r in db.query(
-        'EXPLAIN QUERY PLAN SELECT rowid FROM smart_history WHERE cluster_id = ? LIMIT 2000', ('c1',)))
+        'EXPLAIN QUERY PLAN SELECT rowid FROM smart_history WHERE cluster_id = ? LIMIT ?', ('c1', 2000)))
     assert ('idx_smart_history_disk' in plan or 'idx_smart_history_path' in plan) and 'SCAN' not in plan, plan
 
 

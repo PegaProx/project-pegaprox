@@ -22999,11 +22999,18 @@ echo "AGENT_INSTALLED_OK"
     
     # MK Dec 2026 (#1132) - an answer read in full, at most max_bytes; None past the cap or
     # when it breaks off. For a caller that asks on its own, without a user waiting for it
-    def _json_within(self, response, max_bytes):
+    def _json_within(self, response, max_bytes, max_seconds=None):
         try:
             chunks, size = [], 0
+            # MK Dec 2026 (#1132) - the clock is looked at between two pieces of the answer: a
+            # timer ends a read that comes in byte by byte only where the sockets yield, which
+            # they do not without gevent. Past max_seconds the answer is none, a socket
+            # timeout later at the most
+            end = None if max_seconds is None else time.monotonic() + max_seconds
             try:
                 for chunk in response.iter_content(65536):
+                    if end is not None and time.monotonic() > end:
+                        return None
                     size += len(chunk)
                     if size > max_bytes:
                         return None
@@ -23015,17 +23022,57 @@ echo "AGENT_INSTALLED_OK"
             self.logger.debug(f"Answer not read within {max_bytes} bytes: {e}")
             return None
 
+    # MK Dec 2026 (#1132) - the node list of a cluster for a caller that asks on its own
+    def get_node_roster(self, max_bytes: int, quiet: bool = False,
+                        max_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """Get the nodes of the cluster, {node name: its entry}, for a caller that asks on its
+        own (the SMART history collector): the answer is read streamed up to max_bytes and
+        for at most max_seconds seconds, directly through the session, so it is no sample of
+        the cluster's API latency, says nothing about the cluster being connected and never
+        logs in again. {} is a cluster that is connected and holds no node. None where nothing
+        was read: a cluster that is not connected or paused, one that does not answer, one
+        that answers another status than 200, more than max_bytes, or anything but a list. The
+        two must not look the same, for the collector keeps the place of the nodes of a cluster
+        whose list it could not read."""
+        if not self.is_connected:
+            return None
+        if getattr(getattr(self, 'config', None), 'paused', False) is True:
+            # MK Dec 2026 (#1132) - a cluster in maintenance is asked for nothing, whoever calls
+            return None
+        try:
+            url = f"https://{self.host}:{self.api_port}/api2/json/nodes"
+            response = self._create_session().get(url, timeout=self.api_timeout, stream=True)
+            if response.status_code != 200:
+                response.close()
+                return None
+            body = self._json_within(response, max_bytes, max_seconds)
+            data = body.get('data') if isinstance(body, dict) else None
+            if not isinstance(data, list):
+                return None
+            return {node['node']: node for node in data
+                    if isinstance(node, dict) and isinstance(node.get('node'), str) and node['node']}
+        except Exception as e:
+            self.logger.log(logging.DEBUG if quiet else logging.ERROR, f"Error getting nodes: {e}")
+            return None
+
+    # MK Dec 2026 (#1132) - the disk list of a node for a caller that asks on its own
     def get_node_disks(self, node: str, max_bytes: int = 0, quiet: bool = False,
-                       skipsmart: bool = False) -> List[Dict]:
+                       skipsmart: bool = False, max_seconds: Optional[float] = None) -> Optional[List[Dict]]:
         """Get physical disks on node. With max_bytes (a read of the SMART history collector)
-        the answer is read streamed up to that many bytes and past the cap it is none; the
-        request goes out directly, so it is no sample of the cluster's API latency and says
-        nothing about the cluster being connected. A failed call is logged at debug level
-        when quiet is set. skipsmart asks Proxmox VE for the list without running smartctl on
-        every disk: health is UNKNOWN and wearout N/A then."""
+        the answer is read streamed up to that many bytes, and with max_seconds for at most
+        that many seconds; the request goes out directly, so
+        it is no sample of the cluster's API latency and says nothing about the cluster being
+        connected. On that read none means that the list was not read: a failed call, another
+        status, an answer past the cap or cut off, anything but a list of the API. [] is a
+        list that was read and holds no disk. The collector goes on with a node whose list it
+        could not read where its last pass stopped, so the two must not look the same; an
+        empty list for both read the first disks of a long node again and again. Without
+        max_bytes all is as before: [] where nothing was read. A failed call is logged at
+        debug level when quiet is set. skipsmart asks Proxmox VE for the list without running
+        smartctl on every disk: health is UNKNOWN and wearout N/A then."""
         if not self.is_connected:
             if not self.connect_to_proxmox():
-                return []
+                return None if max_bytes else []
         
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/disks/list"
@@ -23037,18 +23084,19 @@ echo "AGENT_INSTALLED_OK"
                 # MK Dec 2026 (#1132) - a streamed answer nobody reads holds its connection
                 if max_bytes:
                     response.close()
-                return []
+                return None if max_bytes else []
             if not max_bytes:
                 return response.json().get('data', [])
-            body = self._json_within(response, max_bytes)
+            body = self._json_within(response, max_bytes, max_seconds)
             data = body.get('data') if isinstance(body, dict) else None
-            return [disk for disk in data if isinstance(disk, dict)] if isinstance(data, list) else []
+            return [disk for disk in data if isinstance(disk, dict)] if isinstance(data, list) else None
         except Exception as e:
             self.logger.log(logging.DEBUG if quiet else logging.ERROR, f"Error getting disks: {e}")
-            return []
+            return None if max_bytes else []
     
-    def get_node_disk_smart(self, node: str, disk: str, max_bytes: int = 0, quiet: bool = False) -> Dict[str, Any]:
-        """Get SMART data for a disk. max_bytes and quiet as in get_node_disks."""
+    def get_node_disk_smart(self, node: str, disk: str, max_bytes: int = 0, quiet: bool = False,
+                            max_seconds: Optional[float] = None) -> Dict[str, Any]:
+        """Get SMART data for a disk. max_bytes, max_seconds and quiet as in get_node_disks."""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {}
@@ -23064,7 +23112,7 @@ echo "AGENT_INSTALLED_OK"
                 return {}
             if not max_bytes:
                 return response.json().get('data', {})
-            body = self._json_within(response, max_bytes)
+            body = self._json_within(response, max_bytes, max_seconds)
             data = body.get('data') if isinstance(body, dict) else None
             return data if isinstance(data, dict) else {}
         except Exception as e:
