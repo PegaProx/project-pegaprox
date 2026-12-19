@@ -126,9 +126,16 @@ at a time. On each node it:
 5. writes the key into its own keyring and a signed deb822 source (`trixie main` of
    `https://cetrafs.com/apt-registry`); never an unsigned one;
 6. installs the headers of the running kernel when they are missing (`headers-missing`
-   when apt has none), then `cetrafs-dkms`, `cetrafs-tools` and `pve-storage-cetrafs`;
+   when apt has none) and gcc when the node has no compiler (dkms only recommends one), then
+   `cetrafs-dkms`, `cetrafs-tools` and `pve-storage-cetrafs`, without recommends;
 7. checks that DKMS built cetrafs for the running kernel (`dkms-build-failed` otherwise)
-   and that the plugin file is there, and restarts pvedaemon and pveproxy.
+   and that the plugin file is there, and restarts pvedaemon and pveproxy in place (a
+   reload, as Proxmox VE's own updates do, so running tasks of the node go on).
+
+When the DKMS build fails, the package is left half-configured, and every later apt run of
+the node would stop on it. So the install removes `cetrafs-dkms` again (the tools and the
+plugin stay) and sends the first error lines of the build's `make.log` with
+`dkms-build-failed`. Fix the cause and install again.
 
 It does not load the module. The mount of a storage loads it. Every install is in the
 audit log with the repository and the key fingerprint. A global admin can install from
@@ -155,7 +162,7 @@ What could not be read is listed under `unknown` and never counts as fine. The i
 | `cetrafs_kernel_unsupported` | critical | a node of a storage runs a kernel outside 7.0 to 7.3 |
 | `cetrafs_next_kernel_unsupported` | warning | a node of a storage boots a kernel next that is outside 7.0 to 7.3 (`reason` `outside_range`) or that DKMS has not built cetrafs for (`not_built`) |
 | `cetrafs_module_missing` | critical | a node of a storage has the module neither loaded nor built for its running kernel |
-| `cetrafs_plugin_missing` | warning | a node of the cluster has no plugin |
+| `cetrafs_plugin_missing` | warning | a node of a storage has no plugin (a node outside every storage's node list needs none) |
 | `cetrafs_mount_stopped` | critical | a mount says `fenced: yes`; `reason` is what its `stopped:` line names (lease, fenced, error, device_gone, corruption, manual) |
 | `cetrafs_corruptions` | critical | a mount counts corruptions above 0 |
 
