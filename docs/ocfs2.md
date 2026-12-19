@@ -1225,8 +1225,8 @@ flushed: while a datastore of the domain makes disks with new space in them (any
 preallocation but `full`), its note names those datastores and says to put the guests that
 must not lose a write on `full`. The plans of `metadata` and `falloc` say the same.
 
-Four issues are listed, each being reported upstream with a fix, and no kernel is known
-to carry one yet:
+Five issues are listed. The first four are being reported upstream with a fix, the fifth is
+fixed upstream, and no kernel is known to carry one of the fixes yet:
 
 - `dio_growth_stale`: a direct write that grows a file can be lost, and the cluster it
   allocates can show old data of a deleted file. Seen on 7.0.2-6, 7.0.14-26 and 7.0.14-30.
@@ -1243,6 +1243,13 @@ to carry one yet:
   failed, so one more failed region can fence a node while most of its regions run. Seen
   on 7.0.6-2 and 7.0.14-26. The region a repair takes back in the same job clears the
   mark, and so does a reboot of the node.
+- `suballoc_reclaim_deadlock`: a delete that empties a group of an inode or extent allocator
+  hands it back to the global bitmap inside its transaction and waits there for the bitmap
+  lock, while the journal commit and the writers wait for it. The other nodes then wait for
+  the bitmap too, and the datastore hangs on every node (`datastore_hanging`,
+  `lock_wait_long`) until the hung nodes are rebooted. Seen on 7.0.2-6 and 7.0.14-30, within
+  seconds of two nodes deleting at once; `localalloc` does not keep clear of it. Fixed
+  upstream by 107451a4d732, which is in none of these kernels.
 
 ### The plan refuses
 
