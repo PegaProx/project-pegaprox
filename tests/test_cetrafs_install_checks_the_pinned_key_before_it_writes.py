@@ -156,7 +156,9 @@ _STUBS = {
         if [ -n "${FAKE_HALF:-}" ] && [ "$p" = "$FAKE_HALF" ]; then echo 'install ok half-configured'; exit 0; fi
         [ "${FAKE_DPKG:-}" = installed ] && { echo 'install ok installed'; exit 0; }
         exit 1'''),
-    'dkms': 'exit 0',
+    'dkms': '[ -n "${FAKE_BUILT:-}" ] && echo "cetrafs/0.11.1, $FAKE_KERNEL, x86_64: installed"; exit 0',
+    # a compiler on the path, whatever the host has; the test without one leaves it out
+    'gcc': 'exit 0',
     'curl': textwrap.dedent('''\
         echo "curl $*" >> "$CALLS"
         while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
@@ -207,12 +209,13 @@ def stubbed(tmp_path):
     calls.write_text('')
 
     def run(kernel='7.0.14-26-pve', colons=f'pub:-:4096:1:38911A78339C4A37:::::::scESC::::::23::0:\\nfpr:::::::::{FPR}:\\n',
-            script=None, **fake):
-        env = dict(os.environ, PATH=f'{bindir}:{os.environ.get("PATH", "/usr/bin:/bin")}', FAKE_KERNEL=kernel,
+            script=None, path=None, **fake):
+        env = dict(os.environ, PATH=f'{bindir}:{path or os.environ.get("PATH", "/usr/bin:/bin")}', FAKE_KERNEL=kernel,
                    FAKE_COLONS=colons, CALLS=str(calls), **{f'FAKE_{k.upper()}': v for k, v in fake.items()})
         r = subprocess.run(['bash', '-c', script or cetrafs.install_script()], capture_output=True, text=True,
                            env=env, timeout=60)
         return r, calls.read_text()
+    run.bindir = bindir
     return run
 
 
@@ -270,6 +273,79 @@ def test_a_dkms_build_that_fails_in_the_postinst_is_named_so(stubbed):
     assert r.returncode == 6
     # the packages came in: their source stays for the next try
     assert not [ln for ln in calls.splitlines() if ln.startswith('rm ') and cetrafs.SOURCE_FILE in ln]
+
+
+def _without_a_compiler(tmp_path, bindir):
+    # the host's own tools, every C compiler left out: a node that never had gcc
+    sysbin = tmp_path / 'sysbin'
+    sysbin.mkdir()
+    cc = re.compile(r'(.*-)?(gcc|cc|c89|c99|clang)(-[0-9.]+)?$')
+    for d in ('/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'):
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            if cc.fullmatch(name) or (sysbin / name).exists():
+                continue
+            src = os.path.join(d, name)
+            if os.path.isfile(src) and os.access(src, os.X_OK):
+                (sysbin / name).symlink_to(src)
+    (bindir / 'gcc').unlink()
+    return str(sysbin)
+
+
+def test_a_node_without_gcc_gets_it_before_the_dkms_build_and_stops_when_apt_cannot(stubbed, tmp_path):
+    # dkms only recommends a compiler and the install takes no recommends: a node without gcc
+    # failed its build at the first file ("gcc: not found")
+    r, calls = stubbed(path=_without_a_compiler(tmp_path, stubbed.bindir))
+    lines = calls.splitlines()
+    gcc = [i for i, ln in enumerate(lines) if ln.startswith('apt-get install') and ln.split()[-1] == 'gcc']
+    pkgs = [i for i, ln in enumerate(lines) if ln.startswith('apt-get install') and 'cetrafs-dkms' in ln]
+    assert gcc and '--no-install-recommends' in lines[gcc[0]], calls
+    # the stub installs nothing, so there is still no compiler: stop before the packages
+    assert r.stdout.strip().splitlines()[-1] == 'PP_ERR apt-install-failed gcc', r.stdout
+    assert r.returncode == 5 and not pkgs
+    removed = [ln for ln in lines if ln.startswith('rm ') and 'pp-cetrafs-' not in ln]
+    assert any(cetrafs.SOURCE_FILE in ln for ln in removed), calls
+
+
+def test_a_node_with_a_compiler_is_not_given_another(stubbed):
+    r, calls = stubbed(half='cetrafs-dkms')
+    assert not [ln for ln in calls.splitlines() if ln.startswith('apt-get install') and ln.split()[-1] == 'gcc']
+
+
+def test_a_failed_build_takes_cetrafs_dkms_out_again_so_apt_keeps_working(stubbed):
+    # half-configured, the package would stop every later apt run of the node on its postinst
+    r, calls = stubbed(half='cetrafs-dkms')
+    lines = calls.splitlines()
+    rm = [i for i, ln in enumerate(lines) if ln.startswith('apt-get remove') and ln.split()[-1] == 'cetrafs-dkms']
+    pkgs = [i for i, ln in enumerate(lines) if ln.startswith('apt-get install') and 'cetrafs-dkms' in ln]
+    assert rm and pkgs and pkgs[0] < rm[0], calls
+    # only that package: the tools, the plugin and the source stay for the next try
+    assert not [ln for ln in lines if ln.startswith('apt-get remove') and 'cetrafs-tools' in ln]
+    assert not [ln for ln in lines if ln.startswith('apt-get purge')]
+    assert r.stdout.strip().splitlines()[-1] == 'PP_ERR dkms-build-failed 7.0.14-26-pve', r.stdout
+
+
+def test_the_first_errors_of_the_build_log_go_with_a_failed_build(script):
+    # the end of make.log only says that make gave up; the first error says why
+    body = script[_at(script, '_mlog() {'):]
+    body = body[:body.index('\n}\n')]
+    assert "grep -m 6 -E 'error:|not found|fatal'" in body and "sed 's/^/apt: /'" in body
+    out = 'apt: /bin/sh: 1: gcc: not found\nPP_ERR dkms-build-failed 7.0.14-30-pve\n'
+    assert cetrafs.install_result(6, out)['log'] == ['/bin/sh: 1: gcc: not found']
+
+
+def test_a_good_install_reloads_the_daemons_in_place_and_never_restarts_them(stubbed, tmp_path):
+    # pvedaemon and pveproxy run with KillMode=control-group: a restart would end the node's
+    # running tasks (a migration, a backup) with them
+    plugin = tmp_path / 'CetraFSPlugin.pm'
+    plugin.write_text('1;\n')
+    text = cetrafs.install_script(force=True).replace(cetrafs.PLUGIN_FILE, str(plugin))
+    r, calls = stubbed(script=text, dpkg='installed', built='1')
+    last = r.stdout.strip().splitlines()[-1]
+    assert last.startswith('PP_OK installed ') and last.endswith(' 7.0.14-26-pve') and r.returncode == 0, r.stdout
+    sysd = [ln for ln in calls.splitlines() if ln.startswith('systemctl ')]
+    assert sysd == ['systemctl reload-or-try-restart pvedaemon pveproxy'], calls
 
 
 def test_the_end_of_the_apt_log_goes_with_the_error():

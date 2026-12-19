@@ -352,6 +352,16 @@ def test_a_node_without_the_plugin_is_a_warning_once_cetrafs_is_in_use():
     assert it['node'] == 'n2' and it['severity'] == 'warning'
 
 
+def test_a_node_no_cetrafs_storage_is_for_needs_no_plugin():
+    # the storage names n1 only: Proxmox VE on n2 skipping its section is what that asks for
+    only_n1 = dict(STORAGE, nodes='n1')
+    res = cetrafs.evaluate(NODES, {'n1': facts(), 'n2': facts(answer(plugin='no'), 'n2')}, [only_n1])
+    assert not [i for i in res['items'] if i['code'] == 'cetrafs_plugin_missing']
+    # the same node is named again once the storage is for every node
+    res = cetrafs.evaluate(NODES, {'n1': facts(), 'n2': facts(answer(plugin='no'), 'n2')}, [STORAGE])
+    assert [i['node'] for i in res['items'] if i['code'] == 'cetrafs_plugin_missing'] == ['n2']
+
+
 def test_a_fenced_mount_is_critical_with_its_reason_and_storage():
     out = answer(info=['dm-3 fenced yes', 'dm-3 stopped lease', 'dm-3 corruptions 0'])
     res = cetrafs.evaluate(NODES, {'n1': facts(out), 'n2': facts(node='n2')}, [STORAGE])

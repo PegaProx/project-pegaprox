@@ -282,22 +282,43 @@ if ! _installed "$hdr"; then
     || { _undo; _tail; echo "PP_ERR headers-install-failed $hdr"; exit 5; }
 fi
 
+# dkms only recommends a compiler, and recommends stay out here (cetrafs-dkms would pull
+# proxmox-default-headers, the headers of another kernel): without gcc the build stops at its
+# first file
+if ! command -v gcc >/dev/null 2>&1; then
+  apt-get install -y --no-install-recommends gcc >>"$tmp/apt.log" 2>&1
+  command -v gcc >/dev/null 2>&1 || { _undo; _tail; echo 'PP_ERR apt-install-failed gcc'; exit 5; }
+fi
+
+# the first errors of the build say why, its last lines only that make gave up
+_mlog() {
+  m=$(ls -t /var/lib/dkms/cetrafs/*/build/make.log 2>/dev/null | head -n 1)
+  [ -n "$m" ] || return 0
+  { grep -m 6 -E 'error:|not found|fatal' "$m" || tail -n 6 "$m"; } 2>/dev/null \
+    | cut -c1-200 | tr -cd '[:print:]\n' | sed 's/^/apt: /'
+}
+
 # the DKMS build runs in the postinst of cetrafs-dkms; the checks below tell what came of it.
-# A build that fails there leaves the package half-configured, which is the build's failure
+# A build that fails there leaves the package half-configured, and every later apt run of the
+# node would stop on it: it goes again, the tools and the plugin stay for the next try
 apt-get install -y --no-install-recommends $PKGS >>"$tmp/apt.log" 2>&1
 for p in $PKGS; do
   _installed "$p" && continue
-  _tail
   if [ "$p" = cetrafs-dkms ] && dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -qE 'half-configured|unpacked'; then
+    _mlog
+    apt-get remove -y cetrafs-dkms >>"$tmp/apt.log" 2>&1 || true
     echo "PP_ERR dkms-build-failed $kr"; exit 6
   fi
+  _tail
   echo "PP_ERR apt-install-failed $p"; exit 5
 done
 _built "$kr" || { _tail; echo "PP_ERR dkms-build-failed $kr"; exit 6; }
 [ -f "$PLUGIN" ] || { echo 'PP_ERR plugin-missing'; exit 6; }
 
-# PVE loads the storage plugins at start
-systemctl restart pvedaemon pveproxy >/dev/null 2>&1 || true
+# PVE loads the storage plugins at start. A reload restarts the daemon in place, the way
+# pve-manager's own trigger does; a restart would stop the whole unit (KillMode=control-group),
+# tasks of the node such as a migration or a backup with it
+systemctl reload-or-try-restart pvedaemon pveproxy >/dev/null 2>&1 || true
 echo "PP_OK installed $(_version cetrafs-dkms) $kr"
 """
 
@@ -784,7 +805,9 @@ def evaluate(cluster_nodes, facts, storages):
         sids = by_node.get(n) or []
         if sids:
             _node_items(n, f, sids, items, unk)
-        if in_use:
+        # a node no cetrafs storage is for needs no plugin: Proxmox VE skipping the section
+        # there is what the storage's node list asks for
+        if in_use and sids:
             if f.get('plugin') is False:
                 items.append(item('cetrafs_plugin_missing', node=n,
                                   text=f'{n} has no cetrafs storage plugin: Proxmox VE there skips the cetrafs '
