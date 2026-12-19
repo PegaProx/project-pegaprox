@@ -258,6 +258,7 @@ REFUSED = [
     '/iso-sync/status',
     '/iso-sync/last-result',
     '/storage/starlvm/status',
+    '/storage/cetrafs/status',
     '/datacenter/ceph',
     # n1 runs one of their guests: the refusal is about Ceph, not about the node
     '/nodes/n1/ceph/status',

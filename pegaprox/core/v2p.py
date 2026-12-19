@@ -3863,8 +3863,8 @@ def _inject_virtio_drivers(pve_mgr, task):
         "      RBD=\"$BLK\"\n"
         "    fi\n"
         "    ;;\n"
-        # File-based (qcow2 / raw on dir/NFS/CIFS/cephfs/glusterfs/btrfs) — qemu-nbd
-        "  dir|nfs|cifs|cephfs|glusterfs|btrfs)\n"
+        # File-based (qcow2 / raw on dir/NFS/CIFS/cephfs/glusterfs/btrfs/cetrafs) - qemu-nbd
+        "  dir|nfs|cifs|cephfs|glusterfs|btrfs|cetrafs)\n"
         "    [ -f \"$VOL\" ] || { echo \"NOT_A_FILE: $VOL\"; exit 2; }\n"
         "    command -v qemu-nbd >/dev/null || { echo 'qemu-nbd missing'; exit 2; }\n"
         "    modprobe nbd max_part=16 2>/dev/null||true\n"
@@ -6014,8 +6014,8 @@ def _pve_storage_type(pve_mgr, node, storage):
 _ALLOC_NAMES = 64
 # the storages whose volumes are files: the name carries the format, the volume id the VMID folder
 # btrfs keeps its images as files too (storage:<vmid>/vm-N-disk-M.raw) and refuses a name
-# without the suffix
-_FILE_STORAGE_TYPES = ('dir', 'nfs', 'cifs', 'glusterfs', 'btrfs', 'pbs')
+# without the suffix. cetrafs (experimental plugin) is a directory storage on a shared LUN
+_FILE_STORAGE_TYPES = ('dir', 'nfs', 'cifs', 'glusterfs', 'btrfs', 'pbs', 'cetrafs')
 
 
 def _taken_disk_numbers(pve_mgr, node, storage, vmid):
@@ -6266,7 +6266,7 @@ def _pvesm_alloc_named(pve_mgr, node, storage, storage_type, vmid, disk_index, s
             # and let the next attempt (or the failure path) handle it.
             if rc == 0:
                 logging.warning(f"[V2P] pvesm path failed for {vol_id}: {dev_path[:100]}")
-                if storage_type in ('dir', 'nfs', 'cifs', 'glusterfs'):
+                if storage_type in ('dir', 'nfs', 'cifs', 'glusterfs', 'cetrafs'):
                     derived, kind = f"/mnt/pve/{storage}/images/{vmid}/{fn_raw}", '-f'
                 elif storage_type in ('lvmthin', 'lvm'):
                     derived, kind = f"/dev/{storage}/{stem}", '-b'

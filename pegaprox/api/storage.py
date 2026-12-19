@@ -2006,6 +2006,18 @@ def create_storage(cluster_id):
             if missing:
                 return jsonify({'error': f'Missing required fields for {storage_type}: {", ".join(missing)}'}), 400
         
+        # MK Dec 2026 - cetrafs (third-party plugin, highly experimental in PegaProx): the LUN
+        # directly or as a volume of an iscsi storage, exactly one of the two, the device by a
+        # stable path, and only once the caller acknowledged what it is. The ack is ours and
+        # never reaches PVE; neither does shared, which the plugin has no option for (always on)
+        if storage_type == 'cetrafs':
+            from pegaprox.core.cetrafs import create_refusal
+            refused = create_refusal(data)
+            if refused:
+                status, msg, code = refused
+                return jsonify({'error': msg, 'error_code': code}), status
+            data = {k: v for k, v in data.items() if k not in ('experimental_ack', 'shared')}
+
         # Build Proxmox-compatible request data
         # Proxmox expects form-data, and 'type' must be included
         pve_data = {}
