@@ -1645,7 +1645,7 @@
                                 <thead><tr><th>{t('cloud.colName') || 'Name'}</th><th>{t('cloud.colType') || 'Type'}</th><th>{t('cloud.colContent') || 'Content'}</th><th>{t('cloud.colTarget') || 'Target'}</th><th>{t('cloud.colShared') || 'Shared'}</th><th>{t('cloud.colState') || 'State'}</th></tr></thead>
                                 <tbody>{list.map((s, i) => (<tr className="cloud-table-row cloud-table-row-static" key={s.storage || i}>
                                     <td><span className="cloud-table-name"><span className="cloud-table-name-icon"><Icons.HardDrive /></span>{s.storage || '—'}</span></td>
-                                    <td className="cloud-table-mono">{s.type || '—'}</td>
+                                    <td className="cloud-table-mono">{s.type || '-'}{s.type === 'cetrafs' && <> <span className="cloud-chip cloud-chip-soft" data-cloud-cetra="">{t('cetraBadge') || 'Experimental'}</span></>}</td>
                                     <td className="cloud-cell-muted">{s.content || '—'}</td>
                                     <td className="cloud-table-mono">{s.path || s.export || s.target || s.pool || s.server || '—'}</td>
                                     <td>{(Number(s.shared) === 1 || s.shared === true) ? <span className="cloud-chip cloud-chip-soft">Shared</span> : <span className="cloud-cell-muted">local</span>}</td>

@@ -743,8 +743,9 @@
         // and writes stay in DatacenterTab and come in as props. A datastore of an OCFS2 domain
         // PegaProx manages is removed in the OCFS2 view; one whose state is not read yet waits for it.
 
-        const CR_DC_SHARED_TYPES = ['nfs', 'cifs', 'rbd', 'cephfs', 'iscsi', 'pbs', 'starlvm'];
-        const crDcWhere = (s) => s.path || s.server || s.pool || s.portal || s.export || '';
+        const CR_DC_SHARED_TYPES = ['nfs', 'cifs', 'rbd', 'cephfs', 'iscsi', 'pbs', 'starlvm', 'cetrafs'];
+        const crDcWhere = (s) => s.path || s.server || s.pool || s.portal || s.export
+            || (s.type === 'cetrafs' && (s['cetrafs-device'] || s.base)) || '';
         const crDcNodeList = (s) => (s.nodes ? String(s.nodes).split(',').map(n => n.trim()).filter(Boolean) : []);
 
         function CrDcStorage({ rows, managed, unread, onRefresh, onAdd, onEdit, onDelete, onOpenOcfs2 }) {
@@ -758,6 +759,7 @@
                       <span className="cr-dc-stor-name">
                           <span className="cr-strong">{s.storage}</span>
                           {managed(s.storage) && <CrBadge tone="info" dot={false}>OCFS2</CrBadge>}
+                          {s.type === 'cetrafs' && <span data-cr-cetra-badge=""><CrBadge tone="warning" dot={false}>{t('cetraBadge')}</CrBadge></span>}
                       </span>
                   ) },
                 { key: 'type', label: t('type'), width: 80, mono: true, render: s => s.type },
@@ -830,6 +832,133 @@
                             <CrButton variant="ghost" className="cr-btn-xs" icon={<Icons.Layers />} onClick={onOpenOcfs2}>{t('crDcStorOcfs2Open')}</CrButton>
                         </p>
                     )}
+                </section>
+            );
+        }
+
+        // LW Dec 2026 - cetrafs (highly experimental) on Datacenter > Storage: what every node has of
+        // it, read with the button only, since the read logs in to every node. The cells and texts
+        // are DatacenterTab's (cetraCells, cetraItemText in datacenter.js); without cluster.admin the
+        // answer has flags in place of kernels and devices and the rows open nothing
+        function CrDcCetrafs({ st }) {
+            const { t } = useTranslation();
+            const [open, setOpen] = useState({});
+            const data = st.data;
+            const details = !!(data && data.details);
+            const rows = cetraNodeRows(data);
+            const items = data && Array.isArray(data.items) ? data.items : [];
+            const unknown = data && Array.isArray(data.unknown) ? data.unknown : [];
+            const stores = data && Array.isArray(data.storages) ? data.storages : [];
+            const state = data && CETRA_STATE[data.state];
+            const loading = st.state === 'loading';
+            const cell = (k) => (n) => {
+                if (!n.readable) return k === 'kernel' ? <span className="cr-tone-text cr-tone-warning" title={n.error || undefined}>{t('cetraNotReadable')}</span> : <span className="cr-muted">-</span>;
+                const [text, tone] = cetraCells(n, t)[k];
+                return tone === 'neutral' ? <span className="cr-muted" data-cr-cetra-cell={k}>{text}</span>
+                    : <span data-cr-cetra-cell={k}><CrBadge tone={tone}>{text}</CrBadge></span>;
+            };
+            const opens = (n) => details && n.readable && Array.isArray(n.mounts) && n.mounts.length > 0;
+            const columns = [
+                { key: 'name', label: t('node'), width: 120, mono: true, render: n => n.name },
+                { key: 'kernel', label: t('cetraColKernel'), width: 150, mono: details, sortable: false, render: cell('kernel') },
+                { key: 'next', label: t('cetraColNext'), width: 150, mono: details, sortable: false, hidden: !details, render: cell('next') },
+                { key: 'module', label: t('cetraColModule'), width: 150, sortable: false, render: cell('module') },
+                { key: 'plugin', label: t('cetraColPlugin'), width: 80, sortable: false, render: cell('plugin') },
+                { key: 'pkgs', label: t('cetraColPackages'), width: 90, sortable: false, render: cell('pkgs') },
+                { key: 'mounts', label: t('cetraColMounts'), flex: true, min: 110, sortable: false, render: cell('mounts') },
+                { key: 'chev', label: '', menuLabel: t('cetraColMounts'), width: 36, sortable: false, resizable: false,
+                  render: n => (opens(n) ? <span className="cr-dc-mp-chev" aria-hidden="true">{open[n.name] ? <Icons.ChevronUp /> : <Icons.ChevronDown />}</span> : null) },
+            ];
+            const detail = (n) => {
+                const dk = n.dkms || {};
+                const pr = n.params || {};
+                const pk = n.packages || {};
+                return (
+                    <div className="cr-dc-mp-detail" data-cr-cetra-detail={n.name}>
+                        <table className="corp-datagrid cr-table cr-nn-table" aria-label={`${t('cetraColMounts')} ${n.name}`}>
+                            <thead>
+                                <tr><th>{t('cetraDevice')}</th><th>{t('cetraColTarget')}</th><th>{t('status')}</th><th className="cr-right">{t('cetraColCorrupt')}</th></tr>
+                            </thead>
+                            <tbody>
+                                {n.mounts.map((m, i) => {
+                                    const [text, tone] = cetraMountState(m, t);
+                                    return (
+                                        <tr key={`${m.target}-${i}`} data-cr-cetra-mount={m.target}>
+                                            <td className="cr-mono">{m.device || '-'}</td>
+                                            <td className="cr-mono">{m.target}</td>
+                                            <td><CrBadge tone={tone}>{text}</CrBadge></td>
+                                            <td className={`cr-right${(m.corruptions || 0) > 0 ? ' cr-tone-text cr-tone-error' : ''}`}>{m.corruptions == null ? '-' : m.corruptions}</td>
+                                        </tr>
+                                    );
+                                })}
+                            </tbody>
+                        </table>
+                        <p className="cr-muted cr-dc-cetra-facts">
+                            {[`${t('cetraDkmsRunning')}: ${dk.running === true ? t('yes') : dk.running === false ? t('no') : '-'}`,
+                              `${t('cetraDkmsNext')}: ${dk.next === true ? t('yes') : dk.next === false ? t('no') : '-'}`,
+                              pr.stale_secs != null || pr.hb_interval_secs != null ? crFill(t('cetraTimers'), { stale: pr.stale_secs ?? '-', hb: pr.hb_interval_secs ?? '-' }) : null,
+                              ...CETRA_PACKAGES.map(p => `${p} ${(pk[p] || {}).version || t('cetraPkgMissing')}`),
+                              (pk['pve-storage-cetrafs-ui'] || {}).installed ? `${t('cetraUiPkg')}: pve-storage-cetrafs-ui ${pk['pve-storage-cetrafs-ui'].version || ''}` : null,
+                            ].filter(Boolean).join(' \u00b7 ')}
+                        </p>
+                    </div>
+                );
+            };
+            return (
+                <section className="cr-panel cr-dc-mp-panel" data-cr-dc-cetrafs="" aria-label={t('cetraStatusTitle')}>
+                    <header className="cr-panel-header">
+                        <div className="cr-dc-mp-titleline">
+                            <h3 className="cr-panel-title">{t('cetraStatusTitle')}</h3>
+                            <CrBadge tone="warning" dot={false}>{t('cetraBadge')}</CrBadge>
+                            {state && <span data-cr-cetra-state={data.state}><CrBadge tone={state[1]}>{t(state[0])}</CrBadge></span>}
+                            <span className="cr-table-sub cr-dc-mp-desc" title={t('cetraStatusDesc')}>{t('cetraStatusDesc')}</span>
+                        </div>
+                        <div className="cr-panel-actions">
+                            <CrButton icon={loading ? <span className="cr-spinner" /> : <Icons.RefreshCw />} onClick={st.read} disabled={loading}
+                                data-cr-cetra-read="">{t('cetraRead')}</CrButton>
+                        </div>
+                    </header>
+                    <div className="cr-dc-mp-body">
+                        {!data ? (loading ? <CrNcState id="dc-cetra" kind="loading">{t('cetraReading')}</CrNcState>
+                            : st.state === 'error' ? <CrNcState id="dc-cetra" kind="error" onRetry={st.read}>{st.err}</CrNcState>
+                                : <CrNcState id="dc-cetra" kind="info">{t('cetraNotRead')}</CrNcState>) : (
+                            <div className="cr-dc-mp">
+                                {st.state === 'error' && <CrNcState id="dc-cetra-stale" kind="warning">{st.err}</CrNcState>}
+                                {items.length > 0 && (
+                                    <ul className="cr-dc-cetra-items" data-cr-cetra-items="">
+                                        {items.map((it, i) => {
+                                            const [text, more] = cetraItemText(it, t);
+                                            const tone = CETRA_SEV[it.severity] || 'info';
+                                            return (
+                                                <li key={`${it.code}-${it.node || ''}-${i}`} data-cr-cetra-item={it.code}>
+                                                    <CrBadge tone={tone}>{t(it.severity)}</CrBadge>
+                                                    <span>{text}</span>
+                                                    {more && <span className="cr-mono cr-muted">{more}</span>}
+                                                </li>
+                                            );
+                                        })}
+                                    </ul>
+                                )}
+                                {unknown.length > 0 && (
+                                    <CrNcState id="dc-cetra-unknown" kind="warning">
+                                        <span className="cr-strong">{t('cetraUnknownTitle')}:</span>{' '}
+                                        {unknown.map(u => cetraUnknownText(u, t) + (details && u.why ? ` (${u.why})` : '')).join('; ')}
+                                    </CrNcState>
+                                )}
+                                <CrTable id="dc-cetra-nodes" columns={columns} rows={rows} rowKey={n => n.name} rowHeight={30}
+                                    columnMenu={false} ariaLabel={t('cetraStatusTitle')}
+                                    onRowClick={n => { if (opens(n)) setOpen(o => ({ ...o, [n.name]: !o[n.name] })); }}
+                                    expanded={open} renderExpanded={detail} />
+                                {stores.length > 0 && (
+                                    <p className="cr-sb-fine" data-cr-cetra-storages="">
+                                        {t('cetraStoragesTitle')}:{' '}
+                                        {stores.map(s => `${s.storage}${s.disabled ? ` (${t('disabled')})` : ''}${s.source === 'storage.cfg' ? ` (${t('cetraOnlyInCfg')})` : ''}`).join(', ')}
+                                    </p>
+                                )}
+                                {!details && <p className="cr-sb-fine" data-cr-cetra-public="">{t('cetraPublicNote')}</p>}
+                            </div>
+                        )}
+                    </div>
                 </section>
             );
         }

@@ -2747,7 +2747,7 @@
                 const storageType = storageList.find(s => s.storage === storageName)?.type;
                 if (!storageType) return ['raw', 'qcow2'];
                 switch (storageType) {
-                    case 'dir': case 'nfs': case 'cifs': case 'glusterfs': case 'btrfs':
+                    case 'dir': case 'nfs': case 'cifs': case 'glusterfs': case 'btrfs': case 'cetrafs':
                         return ['raw', 'qcow2'];
                     case 'lvm': case 'lvmthin':
                     case 'zfspool': case 'zfs': case 'rbd': case 'iscsi': case 'iscsidirect':
@@ -7447,6 +7447,9 @@
                         return ['qcow2', 'raw', 'vmdk'];
                     case 'btrfs':
                         return ['raw', 'qcow2'];
+                    // LW Dec 2026 - the cetrafs plugin keeps qcow2 and raw images, qcow2 for the snapshots
+                    case 'cetrafs':
+                        return ['qcow2', 'raw'];
                     case 'lvm': case 'lvmthin':
                         // PVE 9.1+ added qcow2 on LVM(-thin) — list it first so it's the
                         // default for snapshot-friendly setups.
