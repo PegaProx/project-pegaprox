@@ -681,12 +681,18 @@ def _operations():
                 '503': 'This is a standby instance',
             }},
         (f'{nodes}/maintenance', 'put'): {
+            # MK Dec 2026 (#1216) - how many guests of the node move at once while it is evacuated
             'requestBody': dict(_json({
                 'enable': {'type': 'boolean'},
+                'evacuation_parallel': {'type': ['integer', 'null'], 'minimum': 1, 'maximum': 5,
+                                        'description': 'how many guests of the node move at once while it is '
+                                                       'evacuated, a whole number from 1 to 5 (default: 1, one '
+                                                       'after another, also for null; Proxmox only)'},
                 'accept_small_domain': dict(typed_node, description='the node name: a node of an OCFS2 domain '
                                                                      'below three nodes goes into maintenance '
                                                                      'all the same')}), required=False),
             'responses': {
+                '400': 'Bad request: evacuation_parallel is not a whole number from 1 to 5',
                 '202': 'Leaving maintenance: the node mounts its OCFS2 datastores again first {message, job_id, code '
                        'OCFS2_REJOIN_STARTED}; the job takes it out of maintenance once it is through',
                 '409': 'The OCFS2 domain of the node cannot spare it now (code OCFS2_MAINTENANCE_REFUSED, reason: the '

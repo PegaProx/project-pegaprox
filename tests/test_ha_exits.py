@@ -929,6 +929,9 @@ AUTOMATIONS = {
     ('pegaprox/core/ha.py', 'start_loop'): (1, 'lease'),
     ('pegaprox/core/ha.py', '_lease_call_spawn'): (2, 'lease'),
     ('pegaprox/core/manager.py', 'PegaProxManager.enter_maintenance_mode'): (1, 'job'),
+    # the guests of an evacuation that move several at a time (#1216): one greenlet per guest,
+    # each started on ha.carry(one), with what the evacuation may send
+    ('pegaprox/core/manager.py', 'PegaProxManager._evacuate_together'): (1, 'carry'),
     ('pegaprox/core/manager.py', 'PegaProxManager.start_ha_monitor'): (4, 'job'),
     ('pegaprox/core/manager.py', 'PegaProxManager.stop_ha_monitor'): (1, 'job'),
     ('pegaprox/core/manager.py', 'PegaProxManager._ha_trigger_recovery'): (1, 'confirm'),

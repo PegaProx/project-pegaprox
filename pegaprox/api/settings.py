@@ -31,7 +31,7 @@ from pegaprox.api.helpers import (
     load_server_settings, save_server_settings, check_cluster_access,
     get_login_settings, get_session_timeout, safe_error,
     acme_dns_config_from_settings, require_unconfined, apply_ui_lock, ui_lock,
-    evacuation_options, evacuation_options_said, rolling_options_intro, rolling_node_templates,
+    evacuation_options, evacuation_options_said, evacuation_at_once, rolling_options_intro, rolling_node_templates,
     rolling_moved_templates, rolling_rules_give_way, rolling_rules_back_on, rolling_in_maintenance,
     rolling_moved_guests, rolling_wind_down, rolling_guests_left_moved, UI_LANGUAGE_LOCKS,
 )
@@ -6235,6 +6235,8 @@ def start_rolling_update(cluster_id):
       instead of skipping them (default: False); the disks are copied over the network
     - migrate_templates: bool - Move the node's templates with it, offline (default: False, Proxmox only)
     - relax_anti_affinity: bool - Let negative affinity rules give way during the run (default: False, Proxmox only)
+    - evacuation_parallel: int - How many guests of a node move at once while it is evacuated, a
+      whole number from 1 to 5 (default: 1, one after another; Proxmox only; a schedule has no field for it)
     - ocfs2_packages: bool - Update the held OCFS2 packages of a node while it is out of its domain
       (default: False, Proxmox only)
     - ceph_health_gate: str - 'off', 'degraded' or 'strict': hold the run when Ceph does not
@@ -6294,8 +6296,14 @@ def start_rolling_update(cluster_id):
         evacuation_timeout = _rolling_seconds(data, 'evacuation_timeout', 1800)
         update_timeout = _rolling_seconds(data, 'update_timeout', 900)
         reboot_timeout = _rolling_seconds(data, 'reboot_timeout', 600)
+        # MK Dec 2026 (#1216) - how many guests of a node move at once while it is evacuated
+        evacuation_parallel = evacuation_at_once(mgr, data)
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
+    # MK Dec 2026 (#1216) - a run that moves nobody says no number and hands none over, as the
+    # maintenance route does
+    if skip_evacuation:
+        evacuation_parallel = 1
     # MK Sep 2026 - node.reboot is a permission this product defines, ships in the
     # tenant-admin template and enforced in exactly no route, so an operator who built a
     # role with node.update and deliberately withheld node.reboot still got their nodes
@@ -6371,6 +6379,7 @@ def start_rolling_update(cluster_id):
             'evacuation_timeout': evacuation_timeout,
             'update_timeout': update_timeout,
             'reboot_timeout': reboot_timeout,
+            'evacuation_parallel': evacuation_parallel,
             'notify_channels': notify_channels,  # #716, for the end of a run that outlived a restart
             'nodes': nodes_to_update,
             'current_index': 0,
@@ -6391,7 +6400,7 @@ def start_rolling_update(cluster_id):
     
     log_audit(usr, 'node.rolling_update_started',
               f"Rolling update of {len(nodes_to_update)} node(s) started"
-              + evacuation_options_said(migrate_templates, relax_anti_affinity),
+              + evacuation_options_said(migrate_templates, relax_anti_affinity, evacuation_parallel),
               cluster=mgr.config.name)
 
     _launch_rolling_update(mgr, cluster_id, usr)
@@ -6448,6 +6457,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
     evacuation_timeout = int(state.get('evacuation_timeout') or 1800)
     update_timeout = int(state.get('update_timeout') or 900)
     reboot_timeout = int(state.get('reboot_timeout') or 600)
+    # MK Dec 2026 (#1216) - as the run was started; a schedule, or a run from before, says 1
+    evacuation_parallel = int(state.get('evacuation_parallel') or 1)
     notify_channels = list(state.get('notify_channels') or [])
     is_xcpng = getattr(mgr, 'cluster_type', 'proxmox') == 'xcpng'
 
@@ -6785,6 +6796,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                             skip_evacuation=skip_evacuation,
                             allow_local_disks=allow_local_disks,  # NS #330
                             **({'migrate_templates': True} if migrate_templates else {}),  # #763
+                            # MK Dec 2026 (#1216) - handed over only when more than one was asked for
+                            **({'evacuation_parallel': evacuation_parallel} if evacuation_parallel > 1 else {}),
                         )
                         break
                 _log(f"OCFS2 domain of {node_name}: {second['message']}")
