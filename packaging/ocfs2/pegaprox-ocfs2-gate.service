@@ -1,4 +1,4 @@
-# PegaProx OCFS2 node bundle 18
+# PegaProx OCFS2 node bundle 19
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # Ordering only: a failed SAN unit, o2cb or datastore unit must not keep the gate from running.
 # The gate probes every datastore side by side within 20 s, so 300 s hold however many there are.

@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 18
+# PegaProx OCFS2 node bundle 19
 #
 # pegaprox-ocfs2-trim.service, from its timer once a night on every node of the domain:
 # returns the free space of each datastore to the array with fstrim. One fstrim trims the
@@ -422,6 +422,13 @@ trim_one() {
         return 0
     fi
     if [ "$RC" != 0 ]; then
+        # NS Dec 2026 - a pass the time limit cut keeps what it did: the next night begins after
+        # the parts it trimmed, not on the part of the UTC day again, or the end of a large
+        # volume would never come round
+        if [ "$RC" = 124 ] && [ "$done_parts" -gt 0 ] &&
+                ! put_note "$nextf" "$(printf 'FORMAT=1\nNEXT=%s\nPARTS=%s\n' "$(( (first + done_parts) % parts ))" "$parts")"; then
+            log "$id: where the next night begins could not be noted on $mp"
+        fi
         exec {lk}>&-
         case $RC in
             124) ERROR="fstrim did not end within ${TRIM_FOR}s" ;;
