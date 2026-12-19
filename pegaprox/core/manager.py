@@ -16197,6 +16197,25 @@ echo "AGENT_INSTALLED_OK"
                 
                 # Reconnect for reboot command
                 reboot_asked_at = time.monotonic()
+                # MK Dec 2026 (#1219) - an entry once the reboot command goes out (_send_reboot): an
+                # error before it (id -u, needrestart, no channel) sent nothing to tell the watcher of
+                went = []
+
+                def _tell_the_watcher():
+                    # PegaProx sent this reboot: the watcher of the node status is told how long
+                    # this update waits for the node, and pages the node as down only after that.
+                    # Told before the rolling update says the node reboots, whose webhooks may
+                    # take longer than the watcher needs to see the node away
+                    rolling = getattr(self, '_rolling_update', None) or {}
+                    in_run = rolling.get('status') == 'running' and rolling.get('current_node') == node_name
+                    try:
+                        from pegaprox.background.alerts import note_update_reboot
+                        note_update_reboot(self.id, node_name,
+                                          int((rolling.get('reboot_timeout') if in_run else None) or 600))
+                    except Exception as alert_error:
+                        self.logger.debug(
+                            f"Could not tell the node watcher of the update reboot of {node_name}: {alert_error}")
+
                 failure = {}
                 ssh = self._ssh_connect(node_ip, failure=failure)
                 # JB Nov 2026 - no connection means no reboot, and the wait below sees the node online and calls it done:
@@ -16252,11 +16271,12 @@ echo "AGENT_INSTALLED_OK"
                             self.logger.info(f"Sending reboot command to {node_name} (root={is_root})")
                             task.add_output(f"Running as {'root' if is_root else 'non-root user'}")
                             
-                            output = self._send_reboot(ssh, node_ip, is_root)
+                            output = self._send_reboot(ssh, node_ip, is_root, went=went)
                             if output:
                                 task.add_output(f"Reboot output: {output}")
                             task.add_output("Reboot command sent / Reboot-Befehl gesendet")
                             task.reboot_issued = True   # #715 — let the RU loop skip the offline-wait
+                            _tell_the_watcher()
                             # A rolling update may elect not to reboot a fully patched node.
                             # Notify only after this node's reboot command was actually issued,
                             # rather than when the run merely has include_reboot enabled.
@@ -16289,6 +16309,10 @@ echo "AGENT_INSTALLED_OK"
                         self.logger.info(f"Reboot command sent (connection closed as expected): {e}")
                         task.add_output("Reboot command sent / Reboot-Befehl gesendet")
                         task.reboot_issued = True   # #715 — assume reboot on a dropped connection (safe: wait)
+                        # the watcher only once the command went out: a login that dropped before
+                        # it was no reboot, and a node away then is paged as down
+                        if went:
+                            _tell_the_watcher()
                         if ((getattr(self, '_rolling_update', None) or {}).get('status') == 'running'
                                 and not getattr(task, 'rolling_reboot_alert_emitted', False)):
                             try:
