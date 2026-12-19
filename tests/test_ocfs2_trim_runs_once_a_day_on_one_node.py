@@ -311,6 +311,26 @@ def test_a_slow_part_ends_the_run_as_slow_and_stamps_the_night(node):
     assert node.called('fstrim')[1:] == list(reversed(PARTS))
 
 
+def test_a_pass_the_time_limit_cut_notes_where_the_next_night_begins(node):
+    # MK Dec 2026 - parts under SLOW_PART that still add up past TRIM_FOR (4 s here instead of
+    # 7200): the pass failed and noted nothing, so the next night began on the part of its UTC day
+    # again and the end of a large volume never came round
+    with open(os.path.join(node.state, 'fstrim-sleep'), 'w') as fh:
+        fh.write('2\n')
+    res = _patched(node, 'TRIM_FOR=7200\n', 'TRIM_FOR=4\n')
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert node.called('fstrim') == PARTS[:1]
+    s = _state(node)
+    assert s['RESULT'] == 'failed' and s['ERROR'] == 'fstrim did not end within 4s', s
+    assert (s['PARTS'], s['FIRST'], s['DONE']) == ('2', '2', '1')
+    # the part it trimmed is behind the next night: it begins with the other one
+    assert node.read(NEXT) == 'FORMAT=1\nNEXT=0\nPARTS=2\n'
+    stub(node.bin, 'date', f'echo {NOW + 2 * 86400}\n')
+    os.unlink(os.path.join(node.state, 'fstrim-sleep'))
+    assert _trim(node).returncode == 0
+    assert node.called('fstrim')[1:] == list(reversed(PARTS))
+
+
 # --- a pass a slow part ended holds the others back for the rest of that night only ------------
 OPEN = f'mnt/pve/{STOREID}/.pegaprox-trim.open'
 
