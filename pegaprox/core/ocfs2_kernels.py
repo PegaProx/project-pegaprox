@@ -33,7 +33,7 @@ import re
 from pegaprox.core import ocfs2_probe
 
 # bumped with every change of SHIPPED, BAD or ISSUES, so a status can say which list it used
-LIST_VERSION = '2026-12-06'
+LIST_VERSION = '2026-12-19'
 
 # what a test run covers; an entry needs at least the first three
 CHECKS = ('mount', 'reboot', 'crash', 'path_loss', 'mixed_kernels', 'fence')
@@ -76,6 +76,14 @@ ISSUES = (
             'a node while most of its regions run; the region PegaProx takes back in the same job clears the mark, and '
             'so does a reboot of the node',
      'seen': ('7.0.6-2-pve', '7.0.14-26-pve'),
+     'fixed': {}},
+    {'id': 'suballoc_reclaim_deadlock',
+     'title': 'deleting files can hang a datastore on every node',
+     'why': 'a delete that empties a group of an inode or extent allocator hands it back to the global bitmap inside '
+            'its transaction and waits there for the bitmap lock, while the journal commit and the writers wait for '
+            'it; the other nodes then wait for the bitmap too. Only a reboot of the hung nodes ends it, localalloc '
+            'does not help; fixed upstream by 107451a4d732',
+     'seen': ('7.0.2-6-pve', '7.0.14-30-pve'),
      'fixed': {}},
 )
 # MK Dec 2026 - issues the default layout does not keep the guests clear of (a write the guest

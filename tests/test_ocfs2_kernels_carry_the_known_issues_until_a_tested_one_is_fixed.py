@@ -129,6 +129,16 @@ def test_the_heartbeat_issues_of_the_lab_are_listed_with_their_kernels():
     assert all(by[x]['fixed'] == {} for x in by)
 
 
+def test_the_allocator_deadlock_of_the_lab_is_listed_with_its_kernels():
+    # reproduced on the two nodes that deleted at once; the third (7.0.14-26) only waited behind them
+    by = {i['id']: i for i in K.ISSUES}
+    it = by['suballoc_reclaim_deadlock']
+    assert it['seen'] == ('7.0.2-6-pve', '7.0.14-30-pve') and it['fixed'] == {}
+    assert '107451a4d732' in it['why'] and 'localalloc does not help' in it['why']
+    # a kernel of the list has it until a tested release of its series is marked fixed
+    assert 'suballoc_reclaim_deadlock' in [i['id'] for i in K.issues('7.0.14-26-pve')]
+
+
 def test_the_kernel_list_carries_the_issues():
     rows = K.issue_list()
     (it,) = [r for r in rows if r['id'] == ID]
