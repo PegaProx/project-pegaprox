@@ -6760,7 +6760,8 @@ class PegaProxManager:
         return None
 
     def enter_maintenance_mode(self, node_name, skip_evacuation=False, allow_local_disks=False,
-                               migrate_templates=False, relax_anti_affinity=False, who='system'):
+                               migrate_templates=False, relax_anti_affinity=False, who='system',
+                               evacuation_parallel=1):
         # NS: tries native HA first, falls back to our own evacuation logic
         # NS Apr 2026 (#330): allow_local_disks opts the evacuator into
         # --with-local-disks migration for local-storage VMs. Off by default
@@ -6774,6 +6775,7 @@ class PegaProxManager:
             task.allow_local_disks = bool(allow_local_disks)
             task.migrate_templates = bool(migrate_templates)   # #763
             task.relax_anti_affinity = bool(relax_anti_affinity) and not skip_evacuation   # #954
+            task.evacuation_parallel = self._evacuation_at_once(evacuation_parallel)   # MK Dec 2026 (#1216)
             # its evacuation stops once a cancel or an exit takes it off the node, even one
             # that lands before the thread has started
             task._registered = True
@@ -7410,121 +7412,39 @@ class PegaProxManager:
             node_vms.sort(key=lambda x: x.get('mem', 0))
             placement = self._evacuation_placement(list(nodes))
 
+            # MK Dec 2026 (#1216) - how many guests move at once. One is the drain as it always
+            # was. The first half of a move holds the lock, so the target of a guest is picked
+            # one guest at a time however many are moving; the migration itself waits outside
+            # it, and the others run meanwhile
+            lock = threading.RLock()
+
+            def one(vm):
+                """MK Dec 2026 (#1216) - one guest from its target to what came of its move.
+                True once the evacuation was called off."""
+                # MK Dec 2026 (#1216) - the look the loop always took at the top of every turn: a
+                # cancel or an exit of maintenance takes the task off the node, and nothing more
+                # is read, picked or moved for it
+                if self._evacuation_called_off(node_name, task):
+                    return True
+                plan = self._evacuation_target(node_name, task, vm, placement, lock)
+                if plan is None:
+                    return False
+                if plan.get('called_off'):
+                    return True
+                return self._evacuation_move(node_name, task, vm, plan)
+
             # JB Nov 2026 - a cancel or an exit of maintenance takes the task off the node. This thread went on moving every
             # guest off a node that was no longer in maintenance
-            for vm in node_vms:
-                if self._evacuation_called_off(node_name, task):
-                    return
-                vm_name = vm.get('name', 'unnamed')
-                vmid = vm.get('vmid')
-
-                task.current_vm = {'vmid': vmid, 'name': vm_name}
-
-                # NS: #78 — check if VM is still on this node before migrating.
-                # PVE HA might have already moved it while we were busy with other VMs
-                try:
-                    current_vms = self.get_vm_resources()
-                    still_here = any(
-                        v.get('vmid') == vmid and v.get('node') == node_name
-                        for v in current_vms
-                    )
-                    if not still_here:
-                        self.logger.info(f"[OK] {vm_name} ({vmid}) already migrated (HA or manual), skipping")
-                        task.migrated_vms += 1
-                        task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
-                        continue
-                except:
-                    pass  # if check fails, try migrating anyway
-
-                # Find best target node (#426: honour a plb_pin tag for this guest,
-                # #647: and only nodes its HA rule and its storages allow)
-                # Sep 2026 - here the pin *ranks* the targets, it does not veto the
-                # drain. A guest pinned to two nodes goes to its other pinned node;
-                # only when no pinned node can take it does it go elsewhere, because
-                # the alternative is leaving it on a node that is about to reboot.
-                # proxlb_pins_strict brings the old veto back for operators whose
-                # pins are hard constraints (licensing, passthrough, local disks).
-                allowed = self._evacuation_allowed_nodes(vm, placement)
-                pin_mode = 'strict' if getattr(self.config, 'proxlb_pins_strict', False) else 'prefer'
-                target_node = self.get_best_target_node(exclude_nodes=[node_name], vmid=vmid,
-                                                        allowed_nodes=allowed, pin_mode=pin_mode)
-
-                if not target_node:
-                    self.logger.error(f"[ERROR] No available target node for {vm_name}")
-                    err = ('No target node available' if allowed is None
-                           else 'No target node its HA rule and storage allow')
-                    if pin_mode == 'strict':
-                        try:
-                            _sp = self._derive_proxlb_tag_rules()['pins'].get(int(vmid))
-                        except Exception:
-                            _sp = None
-                        if _sp:
-                            err = (f"No target node available - pinned to {', '.join(sorted(_sp))} "
-                                   f"and proxlb_pins_strict is on")
-                    task.failed_vms.append({'vmid': vmid, 'name': vm_name, 'error': err})
-                    task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
-                    continue
-
-                # An off-pin placement is worth surfacing on the task, not just in
-                # the log: these are exactly the guests pin reconciliation will
-                # want to move back once the node is out of maintenance.
-                off_pin = None
-                try:
-                    _pin = self._derive_proxlb_tag_rules()['pins'].get(int(vmid))
-                except Exception:
-                    _pin = None
-                if _pin and target_node not in _pin:
-                    off_pin = {'vmid': vmid, 'name': vm_name, 'target': target_node,
-                               'pinned_nodes': sorted(_pin)}
-                    self.logger.warning(
-                        f"[PROXLB] {vm_name} ({vmid}) is pinned to {', '.join(sorted(_pin))}, none "
-                        f"of which can take it - evacuating to {target_node} instead")
-
-                # NS Apr 2026 (#330): when the user opted into local-disk evacuation,
-                # probe storage type here and tag the dict so migrate_vm emits
-                # --with-local-disks. Pre-flight check keeps the migrate path honest.
-                if getattr(task, 'allow_local_disks', False):
-                    try:
-                        stor_type = self.check_vm_storage_type(node_name, vmid, vm.get('type'))
-                    except Exception as e:
-                        stor_type = None
-                        self.logger.debug(f"[MAINT] storage type probe for {vmid} failed: {e}")
-                    if stor_type == 'local':
-                        vm['_has_local_disks'] = True
-                        self.logger.info(
-                            f"[MAINT] {vm_name} ({vmid}) has local disks -- migrating with "
-                            "--with-local-disks (this can take a while on big VMs)"
-                        )
-
-                # picking the target takes reads: an exit meanwhile starts no further move
-                if self._evacuation_called_off(node_name, task):
-                    return
-                self.logger.info(f"[SYNC] Evacuating {vm_name} (VMID: {vmid}) to {target_node}")
-
-                # MK: #78 — use longer timeout for evacuations. Local storage
-                # migrations with large disks can easily take 30+ min
-                success = self.migrate_vm(vm, target_node, dry_run=False, wait_timeout=1800)
-
-                if success:
-                    task.migrated_vms += 1
-                    if off_pin:
-                        task.off_pin_vms.append(off_pin)
-                    self.logger.info(f"[OK] Evacuated {vm_name} to {target_node} ({task.migrated_vms}/{task.total_vms})")
-                elif vm.get('hastate') and getattr(task, 'native_ha', False):
-                    # #1395 - Proxmox HA refused the node we asked for (a node affinity rule, say),
-                    # and with the node in HA maintenance its CRM moves the guest off by itself a
-                    # little later. It stays pending through the wait below and fails only if it
-                    # is still here after it
-                    task.left_to_ha.append({'vmid': vmid, 'name': vm_name})
-                    self.logger.info(f"[MAINT] {vm_name} ({vmid}) was not taken to {target_node}, "
-                                     f"Proxmox HA moves it off {node_name} itself")
-                    continue
-                else:
-                    task.failed_vms.append({'vmid': vmid, 'name': vm_name, 'error': 'Migration failed'})
-                    self.logger.error(f"[ERROR] Failed to evacuate {vm_name}")
-
-                task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
-
+            called_off = False
+            if self._evacuation_at_once(getattr(task, 'evacuation_parallel', 1)) > 1:
+                called_off = self._evacuate_together(node_name, task, node_vms, one)
+            else:
+                for vm in node_vms:
+                    if one(vm):
+                        called_off = True
+                        break
+            if called_off:
+                return
             task.current_vm = None
 
             # #78: verify node is actually empty — PVE HA or parallel migrations
@@ -7612,6 +7532,230 @@ class PegaProxManager:
             task.status = 'failed'
             task.error = str(e)
     
+    def _evacuation_target(self, node_name, task, vm, placement, lock):
+        """MK Dec 2026 (#1216) - the first half of one guest's move in an evacuation: whether it
+        is still here, and where it goes. Under the lock, so that the reads of the target
+        choice see one guest at a time however many guests move at once. {'target', 'off_pin'}
+        for a guest to move; None for one that needs no move, gone already (counted as moved)
+        or without a target (counted as failed); {'called_off': True} once the evacuation was
+        called off while the guest waited for the lock."""
+        vm_name = vm.get('name', 'unnamed')
+        vmid = vm.get('vmid')
+
+        with lock:
+            # a guest that waited here while the target of another was picked: called off
+            # meanwhile, nothing more is read or counted for it
+            if self._evacuation_called_off(node_name, task):
+                return {'called_off': True}
+            task.current_vm = {'vmid': vmid, 'name': vm_name}
+
+            # NS: #78 - check if VM is still on this node before migrating.
+            # PVE HA might have already moved it while we were busy with other VMs
+            try:
+                current_vms = self.get_vm_resources()
+                still_here = any(
+                    v.get('vmid') == vmid and v.get('node') == node_name
+                    for v in current_vms
+                )
+                if not still_here:
+                    self.logger.info(f"[OK] {vm_name} ({vmid}) already migrated (HA or manual), skipping")
+                    task.migrated_vms += 1
+                    task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
+                    return None
+            except:
+                pass  # if check fails, try migrating anyway
+
+            # Find best target node (#426: honour a plb_pin tag for this guest,
+            # #647: and only nodes its HA rule and its storages allow)
+            # Sep 2026 - here the pin *ranks* the targets, it does not veto the
+            # drain. A guest pinned to two nodes goes to its other pinned node;
+            # only when no pinned node can take it does it go elsewhere, because
+            # the alternative is leaving it on a node that is about to reboot.
+            # proxlb_pins_strict brings the old veto back for operators whose
+            # pins are hard constraints (licensing, passthrough, local disks).
+            allowed = self._evacuation_allowed_nodes(vm, placement)
+            pin_mode = 'strict' if getattr(self.config, 'proxlb_pins_strict', False) else 'prefer'
+            target_node = self.get_best_target_node(exclude_nodes=[node_name], vmid=vmid,
+                                                    allowed_nodes=allowed, pin_mode=pin_mode)
+
+            if not target_node:
+                self.logger.error(f"[ERROR] No available target node for {vm_name}")
+                err = ('No target node available' if allowed is None
+                       else 'No target node its HA rule and storage allow')
+                if pin_mode == 'strict':
+                    try:
+                        _sp = self._derive_proxlb_tag_rules()['pins'].get(int(vmid))
+                    except Exception:
+                        _sp = None
+                    if _sp:
+                        err = (f"No target node available - pinned to {', '.join(sorted(_sp))} "
+                               f"and proxlb_pins_strict is on")
+                task.failed_vms.append({'vmid': vmid, 'name': vm_name, 'error': err})
+                task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
+                return None
+
+            # An off-pin placement is worth surfacing on the task, not just in
+            # the log: these are exactly the guests pin reconciliation will
+            # want to move back once the node is out of maintenance.
+            off_pin = None
+            try:
+                _pin = self._derive_proxlb_tag_rules()['pins'].get(int(vmid))
+            except Exception:
+                _pin = None
+            if _pin and target_node not in _pin:
+                off_pin = {'vmid': vmid, 'name': vm_name, 'target': target_node,
+                           'pinned_nodes': sorted(_pin)}
+                self.logger.warning(
+                    f"[PROXLB] {vm_name} ({vmid}) is pinned to {', '.join(sorted(_pin))}, none "
+                    f"of which can take it - evacuating to {target_node} instead")
+
+            # NS Apr 2026 (#330): when the user opted into local-disk evacuation,
+            # probe storage type here and tag the dict so migrate_vm emits
+            # --with-local-disks. Pre-flight check keeps the migrate path honest.
+            if getattr(task, 'allow_local_disks', False):
+                try:
+                    stor_type = self.check_vm_storage_type(node_name, vmid, vm.get('type'))
+                except Exception as e:
+                    stor_type = None
+                    self.logger.debug(f"[MAINT] storage type probe for {vmid} failed: {e}")
+                if stor_type == 'local':
+                    vm['_has_local_disks'] = True
+                    self.logger.info(
+                        f"[MAINT] {vm_name} ({vmid}) has local disks -- migrating with "
+                        "--with-local-disks (this can take a while on big VMs)"
+                    )
+
+            return {'target': target_node, 'off_pin': off_pin}
+
+    def _evacuation_move(self, node_name, task, vm, plan):
+        """MK Dec 2026 (#1216) - the second half of one guest's move in an evacuation: the
+        migration and what came of it. Neither waits on the hub inside the bookkeeping: the
+        task is written statement by statement, each done before another greenlet runs, so
+        the lock of the first half is not needed here. With several guests moving at once
+        current_vm is the one that began last. True once the evacuation was called off,
+        before anything was sent."""
+        vm_name = vm.get('name', 'unnamed')
+        vmid = vm.get('vmid')
+        target_node, off_pin = plan['target'], plan['off_pin']
+
+        # picking the target takes reads: an exit meanwhile starts no further move
+        if self._evacuation_called_off(node_name, task):
+            return True
+        task.current_vm = {'vmid': vmid, 'name': vm_name}
+        self.logger.info(f"[SYNC] Evacuating {vm_name} (VMID: {vmid}) to {target_node}")
+
+        # MK: #78 - use longer timeout for evacuations. Local storage
+        # migrations with large disks can easily take 30+ min
+        success = self.migrate_vm(vm, target_node, dry_run=False, wait_timeout=1800)
+
+        if success:
+            task.migrated_vms += 1
+            if off_pin:
+                task.off_pin_vms.append(off_pin)
+            self.logger.info(f"[OK] Evacuated {vm_name} to {target_node} ({task.migrated_vms}/{task.total_vms})")
+        elif vm.get('hastate') and getattr(task, 'native_ha', False):
+            # #1395 - Proxmox HA refused the node we asked for (a node affinity rule, say),
+            # and with the node in HA maintenance its CRM moves the guest off by itself a
+            # little later. It stays pending through the wait below and fails only if it
+            # is still here after it
+            task.left_to_ha.append({'vmid': vmid, 'name': vm_name})
+            self.logger.info(f"[MAINT] {vm_name} ({vmid}) was not taken to {target_node}, "
+                             f"Proxmox HA moves it off {node_name} itself")
+            return False
+        else:
+            task.failed_vms.append({'vmid': vmid, 'name': vm_name, 'error': 'Migration failed'})
+            self.logger.error(f"[ERROR] Failed to evacuate {vm_name}")
+
+        task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
+        return False
+
+    def _evacuation_at_once(self, asked):
+        """MK Dec 2026 (#1216) - how many guests of a node move at once: the number asked for,
+        held to 1 .. the bound of the bulk migration. Anything that is no such number is 1:
+        the guests move one after another."""
+        from pegaprox.core import bulk_migrate
+        try:
+            asked = int(asked)
+        except (TypeError, ValueError):
+            return 1
+        return max(1, min(bulk_migrate.PARALLEL_MAX, asked))
+
+    def _evacuate_together(self, node_name, task, node_vms, one):
+        """MK Dec 2026 (#1216) - the guests of a node move several at a time. Each guest's move
+        is a greenlet of its own, started on what this evacuation may send in an automatic
+        group, as the tasks of a fan-out are; at most as many are on their way as the task asks
+        for, and the next guest starts only when a move is done and nothing came of the ones
+        before. A migration waits on the hub, so the others run meanwhile; the first half of
+        a move, which picks the target, holds the lock, one guest at a time
+        (_evacuation_target). Not run_per_node: that fan-out is for reads with a deadline, and
+        its own comment keeps evacuations out of it. What a move says is what the loop says
+        when the guests move one after another: True once the evacuation was called off; then
+        no next guest is started, and the moves under way end as theirs. An exception in a
+        move ends the evacuation as it does there, once the moves under way are done. Without
+        gevent the guests move one after another, and the log says so. True when the
+        evacuation was called off."""
+        at_once = self._evacuation_at_once(getattr(task, 'evacuation_parallel', 1))
+        # a process that runs without gevent (PEGAPROX_NO_GEVENT=1, or none installed) waits in
+        # native threads: a greenlet that waits there holds up the others, and the lock of the
+        # target choice does not tell two greenlets of one thread apart
+        if not (GEVENT_AVAILABLE and GEVENT_PATCHED):
+            self.logger.warning(f"[MAINT] {at_once} guests at once were asked "
+                                f"for {node_name}, and this process runs with no gevent: the guests move "
+                                f"one after another")
+            for vm in node_vms:
+                if one(vm):
+                    return True
+            return False
+        from gevent import joinall, spawn, wait
+        running, raised = [], []
+
+        def guarded(vm):
+            """MK Dec 2026 (#1216) - the move of one guest in its greenlet. An exception comes
+            into raised: left to end its greenlet, gevent prints its traceback before the
+            evacuation has said what came of it"""
+            try:
+                return one(vm)
+            except Exception as e:
+                raised.append(e)
+                return False
+
+        carried = ha.carry(guarded)
+        called_off = False
+
+        def settled():
+            """MK Dec 2026 (#1216) - what the moves that are done came to, each read once: a
+            move that is done leaves running, so a node with many guests is not read over
+            and over."""
+            nonlocal called_off, running
+            still = []
+            for g in running:
+                if g.ready():
+                    called_off = bool(g.get()) or called_off
+                else:
+                    still.append(g)
+            running = still
+            return called_off
+
+        for vm in node_vms:
+            # MK Dec 2026 (#1216) - as many on their way as asked for, no more: the next starts
+            # when one of them is done
+            settled()
+            if len(running) >= at_once:
+                wait(running, count=1)
+                settled()
+            if raised or called_off:
+                break
+            running.append(spawn(carried, vm))
+        joinall(running)
+        settled()
+        if raised:
+            # the first error fails the evacuation, as with one guest at a time; one more
+            # move that raised meanwhile is said here, not lost
+            for e in raised[1:]:
+                self.logger.error(f"[MAINT] Another move of the evacuation of {node_name} failed too: {e}")
+            raise raised[0]
+        return called_off
+
     def _maintenance_ready(self, node_name, task, status):
         """MK Dec 2026 - the end of an evacuation: a node of an OCFS2 domain leaves the domain
         first (core/ocfs2_maint.py), then the task takes the status a rolling update waits for.
@@ -16197,6 +16341,25 @@ echo "AGENT_INSTALLED_OK"
                 
                 # Reconnect for reboot command
                 reboot_asked_at = time.monotonic()
+                # MK Dec 2026 (#1219) - an entry once the reboot command goes out (_send_reboot): an
+                # error before it (id -u, needrestart, no channel) sent nothing to tell the watcher of
+                went = []
+
+                def _tell_the_watcher():
+                    # PegaProx sent this reboot: the watcher of the node status is told how long
+                    # this update waits for the node, and pages the node as down only after that.
+                    # Told before the rolling update says the node reboots, whose webhooks may
+                    # take longer than the watcher needs to see the node away
+                    rolling = getattr(self, '_rolling_update', None) or {}
+                    in_run = rolling.get('status') == 'running' and rolling.get('current_node') == node_name
+                    try:
+                        from pegaprox.background.alerts import note_update_reboot
+                        note_update_reboot(self.id, node_name,
+                                          int((rolling.get('reboot_timeout') if in_run else None) or 600))
+                    except Exception as alert_error:
+                        self.logger.debug(
+                            f"Could not tell the node watcher of the update reboot of {node_name}: {alert_error}")
+
                 failure = {}
                 ssh = self._ssh_connect(node_ip, failure=failure)
                 # JB Nov 2026 - no connection means no reboot, and the wait below sees the node online and calls it done:
@@ -16252,11 +16415,12 @@ echo "AGENT_INSTALLED_OK"
                             self.logger.info(f"Sending reboot command to {node_name} (root={is_root})")
                             task.add_output(f"Running as {'root' if is_root else 'non-root user'}")
                             
-                            output = self._send_reboot(ssh, node_ip, is_root)
+                            output = self._send_reboot(ssh, node_ip, is_root, went=went)
                             if output:
                                 task.add_output(f"Reboot output: {output}")
                             task.add_output("Reboot command sent / Reboot-Befehl gesendet")
                             task.reboot_issued = True   # #715 — let the RU loop skip the offline-wait
+                            _tell_the_watcher()
                             # A rolling update may elect not to reboot a fully patched node.
                             # Notify only after this node's reboot command was actually issued,
                             # rather than when the run merely has include_reboot enabled.
@@ -16289,6 +16453,10 @@ echo "AGENT_INSTALLED_OK"
                         self.logger.info(f"Reboot command sent (connection closed as expected): {e}")
                         task.add_output("Reboot command sent / Reboot-Befehl gesendet")
                         task.reboot_issued = True   # #715 — assume reboot on a dropped connection (safe: wait)
+                        # the watcher only once the command went out: a login that dropped before
+                        # it was no reboot, and a node away then is paged as down
+                        if went:
+                            _tell_the_watcher()
                         if ((getattr(self, '_rolling_update', None) or {}).get('status') == 'running'
                                 and not getattr(task, 'rolling_reboot_alert_emitted', False)):
                             try:
@@ -22831,11 +22999,18 @@ echo "AGENT_INSTALLED_OK"
     
     # MK Dec 2026 (#1132) - an answer read in full, at most max_bytes; None past the cap or
     # when it breaks off. For a caller that asks on its own, without a user waiting for it
-    def _json_within(self, response, max_bytes):
+    def _json_within(self, response, max_bytes, max_seconds=None):
         try:
             chunks, size = [], 0
+            # MK Dec 2026 (#1132) - the clock is looked at between two pieces of the answer: a
+            # timer ends a read that comes in byte by byte only where the sockets yield, which
+            # they do not without gevent. Past max_seconds the answer is none, a socket
+            # timeout later at the most
+            end = None if max_seconds is None else time.monotonic() + max_seconds
             try:
                 for chunk in response.iter_content(65536):
+                    if end is not None and time.monotonic() > end:
+                        return None
                     size += len(chunk)
                     if size > max_bytes:
                         return None
@@ -22847,17 +23022,57 @@ echo "AGENT_INSTALLED_OK"
             self.logger.debug(f"Answer not read within {max_bytes} bytes: {e}")
             return None
 
+    # MK Dec 2026 (#1132) - the node list of a cluster for a caller that asks on its own
+    def get_node_roster(self, max_bytes: int, quiet: bool = False,
+                        max_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """Get the nodes of the cluster, {node name: its entry}, for a caller that asks on its
+        own (the SMART history collector): the answer is read streamed up to max_bytes and
+        for at most max_seconds seconds, directly through the session, so it is no sample of
+        the cluster's API latency, says nothing about the cluster being connected and never
+        logs in again. {} is a cluster that is connected and holds no node. None where nothing
+        was read: a cluster that is not connected or paused, one that does not answer, one
+        that answers another status than 200, more than max_bytes, or anything but a list. The
+        two must not look the same, for the collector keeps the place of the nodes of a cluster
+        whose list it could not read."""
+        if not self.is_connected:
+            return None
+        if getattr(getattr(self, 'config', None), 'paused', False) is True:
+            # MK Dec 2026 (#1132) - a cluster in maintenance is asked for nothing, whoever calls
+            return None
+        try:
+            url = f"https://{self.host}:{self.api_port}/api2/json/nodes"
+            response = self._create_session().get(url, timeout=self.api_timeout, stream=True)
+            if response.status_code != 200:
+                response.close()
+                return None
+            body = self._json_within(response, max_bytes, max_seconds)
+            data = body.get('data') if isinstance(body, dict) else None
+            if not isinstance(data, list):
+                return None
+            return {node['node']: node for node in data
+                    if isinstance(node, dict) and isinstance(node.get('node'), str) and node['node']}
+        except Exception as e:
+            self.logger.log(logging.DEBUG if quiet else logging.ERROR, f"Error getting nodes: {e}")
+            return None
+
+    # MK Dec 2026 (#1132) - the disk list of a node for a caller that asks on its own
     def get_node_disks(self, node: str, max_bytes: int = 0, quiet: bool = False,
-                       skipsmart: bool = False) -> List[Dict]:
+                       skipsmart: bool = False, max_seconds: Optional[float] = None) -> Optional[List[Dict]]:
         """Get physical disks on node. With max_bytes (a read of the SMART history collector)
-        the answer is read streamed up to that many bytes and past the cap it is none; the
-        request goes out directly, so it is no sample of the cluster's API latency and says
-        nothing about the cluster being connected. A failed call is logged at debug level
-        when quiet is set. skipsmart asks Proxmox VE for the list without running smartctl on
-        every disk: health is UNKNOWN and wearout N/A then."""
+        the answer is read streamed up to that many bytes, and with max_seconds for at most
+        that many seconds; the request goes out directly, so
+        it is no sample of the cluster's API latency and says nothing about the cluster being
+        connected. On that read none means that the list was not read: a failed call, another
+        status, an answer past the cap or cut off, anything but a list of the API. [] is a
+        list that was read and holds no disk. The collector goes on with a node whose list it
+        could not read where its last pass stopped, so the two must not look the same; an
+        empty list for both read the first disks of a long node again and again. Without
+        max_bytes all is as before: [] where nothing was read. A failed call is logged at
+        debug level when quiet is set. skipsmart asks Proxmox VE for the list without running
+        smartctl on every disk: health is UNKNOWN and wearout N/A then."""
         if not self.is_connected:
             if not self.connect_to_proxmox():
-                return []
+                return None if max_bytes else []
         
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/disks/list"
@@ -22869,18 +23084,19 @@ echo "AGENT_INSTALLED_OK"
                 # MK Dec 2026 (#1132) - a streamed answer nobody reads holds its connection
                 if max_bytes:
                     response.close()
-                return []
+                return None if max_bytes else []
             if not max_bytes:
                 return response.json().get('data', [])
-            body = self._json_within(response, max_bytes)
+            body = self._json_within(response, max_bytes, max_seconds)
             data = body.get('data') if isinstance(body, dict) else None
-            return [disk for disk in data if isinstance(disk, dict)] if isinstance(data, list) else []
+            return [disk for disk in data if isinstance(disk, dict)] if isinstance(data, list) else None
         except Exception as e:
             self.logger.log(logging.DEBUG if quiet else logging.ERROR, f"Error getting disks: {e}")
-            return []
+            return None if max_bytes else []
     
-    def get_node_disk_smart(self, node: str, disk: str, max_bytes: int = 0, quiet: bool = False) -> Dict[str, Any]:
-        """Get SMART data for a disk. max_bytes and quiet as in get_node_disks."""
+    def get_node_disk_smart(self, node: str, disk: str, max_bytes: int = 0, quiet: bool = False,
+                            max_seconds: Optional[float] = None) -> Dict[str, Any]:
+        """Get SMART data for a disk. max_bytes, max_seconds and quiet as in get_node_disks."""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {}
@@ -22896,7 +23112,7 @@ echo "AGENT_INSTALLED_OK"
                 return {}
             if not max_bytes:
                 return response.json().get('data', {})
-            body = self._json_within(response, max_bytes)
+            body = self._json_within(response, max_bytes, max_seconds)
             data = body.get('data') if isinstance(body, dict) else None
             return data if isinstance(data, dict) else {}
         except Exception as e:

@@ -5459,19 +5459,24 @@ class PegaProxDB:
     def add_smart_samples(self, cluster_id, node, rows):
         """rows: [(disk, devpath, ts, health, wearout, reallocated, pending, media_errors,
         temperature, hours)], one transaction. The numbers are ints or None; None health and
-        devpath are stored as ''."""
+        devpath are stored as ''. How many rows were stored is the answer: a row lands only
+        while the row of its cluster is there, so a cluster removed while its nodes were being
+        read keeps no history, which a later cluster of the same id would inherit."""
         if not rows:
-            return
+            return 0
         cursor = self.conn.cursor()
         try:
+            # MK Dec 2026 (#1132) - the look at the cluster is in the statement, where no read of
+            # the collector can lie between it and the insert
             cursor.executemany(
                 'INSERT INTO smart_history (cluster_id, node, disk, devpath, ts, health, wearout, '
                 'reallocated, pending, media_errors, temperature, hours) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM clusters WHERE id = ?)',
                 [(cluster_id, node, disk, devpath or '', ts, health or '', wearout, reallocated,
-                  pending, media_errors, temperature, hours)
+                  pending, media_errors, temperature, hours, cluster_id)
                  for disk, devpath, ts, health, wearout, reallocated, pending, media_errors,
                  temperature, hours in rows])
+            stored = cursor.rowcount
             # the commit inside: one that fails leaves the batch open just the same
             self.conn.commit()
         except Exception:
@@ -5479,6 +5484,7 @@ class PegaProxDB:
             # open transaction, where the next commit of anyone would land them
             self.conn.rollback()
             raise
+        return stored
 
     def smart_history(self, cluster_id, node, disk, since, limit=2000, until=None):
         """The newest `limit` samples of one disk with ts >= since, and <= until where given,

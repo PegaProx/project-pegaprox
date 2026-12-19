@@ -50,6 +50,8 @@ def register_blueprints(app):
     from pegaprox.api.dr_drill import bp as dr_drill_bp
     from pegaprox.api.multi_sdn import bp as multi_sdn_bp, start_scanner as start_multi_sdn_scanner
     from pegaprox.api.multi_sdn_checks import bp as multi_sdn_checks_bp, start_watch as start_evpn_watch
+    # MK Dec 2026 (#1194) - a fabric that exists already: discovered and adopted
+    from pegaprox.api.multi_sdn_adopt import bp as multi_sdn_adopt_bp
     from pegaprox.api.auto_install import bp as auto_install_bp
     from pegaprox.api.ha import bp as ha_bp
     from pegaprox.api.federation import bp as federation_bp
@@ -101,6 +103,7 @@ def register_blueprints(app):
     app.register_blueprint(dr_drill_bp)
     app.register_blueprint(multi_sdn_bp)
     app.register_blueprint(multi_sdn_checks_bp)
+    app.register_blueprint(multi_sdn_adopt_bp)
     app.register_blueprint(auto_install_bp)
     app.register_blueprint(ha_bp)
     app.register_blueprint(federation_bp)

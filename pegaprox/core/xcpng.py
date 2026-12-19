@@ -3745,6 +3745,18 @@ class XcpngManager:
                 # MK Oct 2026 - the rolling update waits for a node only when its task says it
                 # rebooted (#715); without these an XCP-ng host still booting was passed by
                 task.reboot_issued = True
+                # MK Dec 2026 (#1219) - PegaProx sent this reboot: the watcher of the node status is told
+                # how long this update waits for the host, and pages the host as down only after that.
+                # Told before the rolling update says the host reboots, whose webhooks may take a while
+                rolling = getattr(self, '_rolling_update', None) or {}
+                in_run = rolling.get('status') == 'running' and rolling.get('current_node') == node_name
+                try:
+                    from pegaprox.background.alerts import note_update_reboot
+                    note_update_reboot(self.id, node_name,
+                                      int((rolling.get('reboot_timeout') if in_run else None) or 300))
+                except Exception as alert_error:
+                    self.logger.debug(
+                        f"Could not tell the node watcher of the update reboot of {node_name}: {alert_error}")
                 if (getattr(self, '_rolling_update', None) or {}).get('status') == 'running':
                     try:
                         from pegaprox.background.alerts import emit_rolling_update_reboot_event

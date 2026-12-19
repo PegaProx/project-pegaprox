@@ -489,7 +489,7 @@ def answers(mgr, timeout=PROBE_TIMEOUT):
         # a connection made is an answer: a TLS handshake that fails or a proxy that hangs
         # after it is a host that is up; no connection at all is one that is away
         try:
-            requests.get(f"https://{bracket(h)}:{port}/api2/json/version", timeout=timeout, verify=False,
+            requests.get(f"https://{bracket(h)}:{port}/api2/json/version", timeout=timeout,
                          allow_redirects=False)
             return True
         except requests.exceptions.SSLError:
