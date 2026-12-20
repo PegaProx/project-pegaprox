@@ -409,7 +409,12 @@ storage types. Veeam Backup & Replication 13.2 ran in the lab against a cetrafs 
 mounted with `nofilelock` and given to Proxmox VE as a directory storage: it backed up a
 running VM in HotAdd mode and restored it as a new VM onto the same storage. The restored
 image read back the same from another node, and the thin image stayed thin (129 MiB of
-4 GiB, before and after). Commvault was not run, and neither vendor confirms cetrafs.
+4 GiB, before and after). A snapshot-based backup the way Commvault's agent takes it was
+simulated on the same storage, with snapshots inside the qcow2 and as a volume chain: a
+Proxmox VE snapshot of the running VM while its guest wrote on, the disk as of the snapshot
+read on the VM's node and on another node, the snapshot deleted with the VM running. The
+read held the old data, the VM kept its new data, and `qemu-img check` found nothing.
+Commvault itself was not run, and neither vendor confirms cetrafs.
 A storage of the upstream plugin's type `cetrafs` would be refused by both
 as a custom storage type.
 
@@ -479,7 +484,8 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   in both snapshot modes: snapshots of a running VM, delete while running, rollback,
   `vzdump` in snapshot mode, live migration with a snapshot;
 - Veeam Backup & Replication 13.2 on that directory storage: a backup of a running VM and a
-  full restore to a new VM.
+  full restore to a new VM; a snapshot-based backup as Commvault's agent takes it,
+  simulated in both snapshot modes.
 
 Not run on real nodes yet: the datastore routes of this version (the conf, the unit, the
 node scripts, add and remove), the start of a unit after a crash, and a guest with HA on a
