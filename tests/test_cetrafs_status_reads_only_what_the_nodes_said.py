@@ -4,7 +4,9 @@ is read, and the items that come of it.
 A key the script did not print is unknown, never fine: a missing module line must not read as
 "the module is there", and a cut answer must not read as a node with fewer mounts than it has.
 The kernel range is 7.0 to 7.3, as DKMS builds it; what a node boots next comes from the OCFS2
-probe's own reader.
+probe's own reader. A datastore of PegaProx is a directory storage whose id and path the conf
+of a node names; a storage of the upstream plugin type is reported and nothing more. A node
+nobody could read says nothing worse than unknown.
 
 MK Dec 2026
 """
@@ -14,49 +16,27 @@ import subprocess
 import pytest
 
 from pegaprox.core import cetrafs, ocfs2_probe
+from _cetrafs_fakes import DEV, KERNEL, MODVER, PLUGIN_STORAGE, SHIP, SID, STORAGE, UUID, answer, conf_line, facts
 
-KERNEL = '7.0.14-26-pve'
+__all__ = ['KERNEL', 'answer']
 
-
-def answer(drop=(), extra=(), **over):
-    """A status answer as the script prints it for a node with everything in place."""
-    single = {
-        'pve': '9', 'kernel': KERNEL, 'pkg.cetrafs-dkms': '0.11.1', 'pkg.cetrafs-tools': '0.11.1',
-        'pkg.pve-storage-cetrafs': '0.4.2', 'pkg.pve-storage-cetrafs-ui': '-', 'source': 'pegaprox',
-        'keyring': 'yes', 'plugin': 'yes', 'dkms_rc': '0', 'module': 'yes', 'module_version': '0.11.1',
-        'param.stale_secs': '120', 'param.hb_interval_secs': '15', 'mounts_rc': '0', 'cfg_rc': '0', 'boot_rc': '0',
-    }
-    multi = {
-        'dkms': [f'cetrafs/0.11.1, {KERNEL}, x86_64: installed'],
-        'mount': ['dm-3 /mnt/pve/san1'],
-        'info_rc': ['dm-3 0'],
-        'info': ['dm-3 fenced no', 'dm-3 stopped no', 'dm-3 corruptions 0'],
-        'cfg': ['san1'],
-        'boot': [f'running {KERNEL}', 'nextpin -', f'pin {KERNEL}', 'grubdefault 0', 'grubenv - -',
-                 f'kernel {KERNEL} 1 -', 'done'],
-    }
-    for k, v in over.items():
-        k = k.replace('__', '.').replace('_dash_', '-')
-        (multi if isinstance(v, list) else single)[k] = v
-    lines = [cetrafs.HEADER]
-    lines += [f'{k}={v}' for k, v in single.items() if k not in drop]
-    for k, vals in multi.items():
-        if k not in drop:
-            lines += [f'{k}={v}' for v in vals]
-    lines += list(extra)
-    lines.append(cetrafs.SENTINEL)
-    return '\n'.join(lines) + '\n'
-
-
-def facts(out=None, node='n1'):
-    return cetrafs.node_facts(node, answer() if out is None else out)
-
-
-STORAGE = {'storage': 'san1', 'type': 'cetrafs', 'cetrafs-device': '/dev/mapper/san1', 'path': '/mnt/pve/san1'}
+NODES = {'n1': True, 'n2': True}
 
 
 def codes(res):
     return sorted((i['code'], i['node']) for i in res['items'])
+
+
+def items(res, code):
+    return [i for i in res['items'] if i['code'] == code]
+
+
+def both(**over):
+    return {'n1': facts(**over), 'n2': facts(node='n2')}
+
+
+def ev(fs=None, storages=None, ship=SHIP, nodes=NODES):
+    return cetrafs.evaluate(nodes, both() if fs is None else fs, [STORAGE] if storages is None else storages, ship)
 
 
 # --- the kernel range ------------------------------------------------------------------------
@@ -85,21 +65,24 @@ def test_a_node_with_everything_in_place_reads_whole():
     f = facts()
     assert f['readable'] and f['pve_major'] == 9 and f['kernel'] == KERNEL and f['kernel_supported']
     assert f['packages']['cetrafs-dkms'] == {'installed': True, 'version': '0.11.1'}
-    assert f['packages']['pve-storage-cetrafs-ui'] == {'installed': False, 'version': None}
-    assert f['plugin'] is True and f['keyring'] is True and f['apt_source'] == 'pegaprox'
-    assert f['module'] == {'loaded': True, 'version': '0.11.1'}
+    assert f['packages']['pve-storage-cetrafs'] == {'installed': False, 'version': None}
+    assert f['plugin'] is False and f['keyring'] is True and f['apt_source'] == 'pegaprox'
+    assert f['module'] == {'loaded': True, 'version': MODVER, 'file': True, 'file_version': MODVER}
     assert f['params'] == {'stale_secs': 120, 'hb_interval_secs': 15}
     assert f['dkms']['running'] is True
     assert f['next_kernel'] == KERNEL and f['next_kernel_source'] == 'pin'
-    assert f['mounts'] == [{'device': 'dm-3', 'target': '/mnt/pve/san1', 'fenced': False, 'stopped': 'no',
+    assert f['mounts'] == [{'device': 'dm-3', 'target': f'/mnt/pve/{SID}', 'fenced': False, 'stopped': 'none',
                             'corruptions': 0}]
-    assert f['storage_cfg'] == ['san1']
+    assert f['bundle'] == {'present': True, 'version': SHIP['version'], 'sha256': SHIP['sha256']}
+    assert f['confs'] == {SID: {'storage': SID, 'device': DEV, 'uuid': UUID, 'mountpoint': f'/mnt/pve/{SID}'}}
+    assert f['units'] == {SID: {'active': 'active', 'enabled': 'enabled'}}
+    assert f['watching'] is False
+    assert f['storage_cfg'] == []
 
 
 def test_an_answer_without_its_end_line_is_no_answer():
     cut = answer().replace(cetrafs.SENTINEL + '\n', '')
-    f = facts(cut)
-    assert f == {'node': 'n1', 'readable': False, 'error': 'the answer did not come to its end'}
+    assert facts(cut) == {'node': 'n1', 'readable': False, 'error': 'the answer did not come to its end'}
 
 
 def test_an_answer_without_its_header_is_no_answer():
@@ -109,29 +92,34 @@ def test_an_answer_without_its_header_is_no_answer():
 
 
 def test_a_banner_before_the_header_is_not_part_of_the_answer():
-    f = facts('module=no\nplugin=no\n' + answer())
-    assert f['readable'] and f['plugin'] is True and f['module']['loaded'] is True
+    f = facts('module=no\nplugin=yes\n' + answer())
+    assert f['readable'] and f['plugin'] is False and f['module']['loaded'] is True
 
 
 def test_garbage_and_unknown_keys_are_left_out():
-    f = facts(answer(extra=['garbage', '=yes', 'no key here', 'evil=rm -rf /', 'Plugin=no', 'module yes',
-                            '\x1b[31mplugin=no']))
-    assert f['readable'] and f['plugin'] is True and f['module']['loaded'] is True
+    f = facts(answer(extra=['garbage', '=yes', 'no key here', 'evil=rm -rf /', 'Plugin=yes', 'module yes',
+                            '\x1b[31mplugin=yes']))
+    assert f['readable'] and f['plugin'] is False and f['module']['loaded'] is True
 
 
 def test_a_key_said_twice_is_unknown():
-    f = facts(answer(extra=['plugin=no', 'kernel=6.8.12-4-pve']))
-    assert f['plugin'] is None
+    f = facts(answer(extra=['plugin=yes', 'kernel=6.8.12-4-pve', 'watching=yes']))
+    assert f['plugin'] is None and f['watching'] is None
     assert f['kernel'] is None and f['kernel_supported'] is None
 
 
 @pytest.mark.parametrize('key,field', [
     ('plugin', lambda f: f['plugin']),
     ('module', lambda f: f['module']['loaded']),
+    ('module_file', lambda f: f['module']['file']),
     ('kernel', lambda f: f['kernel_supported']),
     ('keyring', lambda f: f['keyring']),
     ('source', lambda f: f['apt_source']),
     ('pve', lambda f: f['pve_major']),
+    ('bundle', lambda f: f['bundle']),
+    ('confs_rc', lambda f: f['confs']),
+    ('units_rc', lambda f: f['units']),
+    ('watching', lambda f: f['watching']),
 ])
 def test_a_missing_key_is_unknown_never_fine(key, field):
     assert field(facts(answer(drop=(key,)))) is None
@@ -160,10 +148,30 @@ def test_a_mount_whose_info_could_not_be_read_is_unknown():
 
 
 def test_the_storage_cfg_ids_are_kept_only_when_they_are_ids():
-    f = facts(answer(cfg=['san1', 'bad id', '../x', 'san2']))
-    assert f['storage_cfg'] == ['san1', 'san2']
+    f = facts(answer(cfg=['old1', 'bad id', '../x', 'old2']))
+    assert f['storage_cfg'] == ['old1', 'old2']
     assert facts(answer(cfg_rc='absent', cfg=[]))['storage_cfg'] == []
     assert facts(answer(cfg_rc='124'))['storage_cfg'] is None
+
+
+def test_a_conf_line_out_of_shape_keeps_only_what_has_its_form():
+    f = facts(answer(conf=[conf_line(), conf_line('san2', device='/dev/sdb', uuid='nope'), 'bad id x y z w',
+                           'san3 only three fields']))
+    assert f['confs']['san2'] == {'storage': 'san2', 'device': None, 'uuid': None, 'mountpoint': '/mnt/pve/san2'}
+    assert sorted(f['confs']) == [SID, 'san2']
+    assert facts(answer(confs_more='yes'))['confs'] is None
+    assert facts(answer(conf=[conf_line(f's{i:02d}') for i in range(65)]))['confs'] is None
+
+
+def test_units_are_read_by_their_unit_name_only():
+    f = facts(answer(conf=[conf_line(), conf_line('san2')],
+                     unit=[f'pegaprox-cetrafs@{SID}.service activating enabled', 'sshd.service active enabled',
+                           'pegaprox-cetrafs@san2.service weird enabled']))
+    assert f['units'] == {SID: {'active': 'activating', 'enabled': 'enabled'},
+                          'san2': {'active': None, 'enabled': 'enabled'}}
+    assert facts(answer(units_rc='124'))['units'] is None
+    # a node without confs asks systemd nothing
+    assert facts(answer(conf=[], unit=[], drop=('units_rc',)))['units'] == {}
 
 
 # --- dkms and info lines ---------------------------------------------------------------------
@@ -202,40 +210,42 @@ def test_the_three_info_lines_are_read_and_nothing_else():
 
 
 def test_an_info_line_said_twice_otherwise_is_unknown():
-    got = cetrafs.parse_info(['dm-3 fenced no', 'dm-3 fenced yes'])
-    assert got['dm-3']['fenced'] is None
-    # and stays so, a third line does not bring one of the two back
-    got = cetrafs.parse_info(['dm-3 fenced no', 'dm-3 fenced yes', 'dm-3 fenced no'])
-    assert got['dm-3']['fenced'] is None
+    assert cetrafs.parse_info(['dm-3 fenced no', 'dm-3 fenced yes'])['dm-3']['fenced'] is None
+    assert cetrafs.parse_info(['dm-3 fenced no', 'dm-3 fenced yes', 'dm-3 fenced no'])['dm-3']['fenced'] is None
 
 
 def test_a_bind_mount_of_a_stopped_volume_still_reads_as_stopped():
-    # findmnt lists a bind of /mnt/pve/<id> (an LXC mount point) as a row of its own with the
-    # same MAJ:MIN, so an older node answer names the device twice with the same values
     got = cetrafs.parse_info(['dm-6 fenced yes', 'dm-6 stopped lease', 'dm-6 corruptions 0',
                               'dm-6 fenced yes', 'dm-6 stopped lease', 'dm-6 corruptions 0'])
     assert got['dm-6'] == {'fenced': True, 'stopped': 'lease', 'corruptions': 0}
-    rows = [('dm-6', '/mnt/pve/san1'), ('dm-6', '/var/lib/lxc/101/rootfs/data')]
+    rows = [('dm-6', f'/mnt/pve/{SID}'), ('dm-6', '/var/lib/lxc/101/rootfs/data')]
     f = facts(answer(mount=[f'{d} {t}' for d, t in rows], info_rc=['dm-6 0'],
                      info=['dm-6 fenced yes', 'dm-6 stopped lease', 'dm-6 corruptions 0']))
     assert [(m['target'], m['fenced'], m['stopped']) for m in f['mounts']] == [
-        ('/mnt/pve/san1', True, 'lease'), ('/var/lib/lxc/101/rootfs/data', True, 'lease')]
+        (f'/mnt/pve/{SID}', True, 'lease'), ('/var/lib/lxc/101/rootfs/data', True, 'lease')]
 
 
 def test_the_status_script_reads_the_info_of_a_device_once():
     s = cetrafs.STATUS_SCRIPT
-    loop = s[s.index('findmnt -rn -t cetrafs'):s.index('storage.cfg itself')]
+    loop = s[s.index('findmnt -rn -t cetrafs'):s.index("PegaProx's own")]
     assert 'seen' in loop and loop.index('_p mount') < loop.index('seen') < loop.index('/proc/fs/cetrafs/')
 
 
-def test_dkms_that_did_not_answer_leaves_the_module_unknown():
-    f = facts(answer(dkms_rc='124', module='no'))
+def test_dkms_that_did_not_answer_and_no_modinfo_leave_the_module_unknown():
+    f = facts(answer(dkms_rc='124', module='no', drop=('module_file',)))
     assert f['dkms']['readable'] is False and f['dkms']['running'] is None
+    assert cetrafs.module_ready(f) is None
 
 
-def test_without_dkms_there_is_no_module_for_any_kernel():
-    f = facts(answer(dkms_rc='absent', dkms=[], module='no'))
+def test_without_dkms_or_a_module_file_there_is_no_module_for_any_kernel():
+    f = facts(answer(dkms_rc='absent', dkms=[], module='no', module_file='-'))
     assert f['dkms']['tool'] is False and f['dkms']['running'] is False
+    assert cetrafs.module_ready(f) is False
+
+
+def test_a_module_installed_by_hand_without_dkms_counts():
+    f = facts(answer(dkms_rc='absent', dkms=[], module='no', module_file='0.11.1'))
+    assert cetrafs.module_ready(f) is True and cetrafs.running_version(f) == '0.11.1'
 
 
 # --- the next kernel, through the OCFS2 reader ---------------------------------------------
@@ -259,71 +269,90 @@ def test_a_boot_section_that_did_not_end_leaves_the_next_kernel_unknown():
     assert facts(answer(boot_rc='124'))['next_kernel'] is None
 
 
-# --- the items --------------------------------------------------------------------------------
+# --- what a datastore is ----------------------------------------------------------------------
 
-NODES = {'n1': True, 'n2': True}
+def test_a_healthy_datastore_says_ok_with_the_experimental_note_alone():
+    res = ev()
+    assert res['state'] == 'ok', res
+    assert codes(res) == [('cetrafs_experimental', None)]
+    d = res['datastores'][0]
+    assert (d['storage'], d['path'], d['device'], d['uuid'], d['snapshot_mode'], d['confs_on']) == \
+        (SID, f'/mnt/pve/{SID}', DEV, UUID, 'qcow2', ['n1', 'n2'])
 
 
 def test_a_cluster_without_cetrafs_has_no_items_and_says_unused():
-    bare = answer(**{'pkg__cetrafs_dash_dkms': '-', 'pkg__cetrafs_dash_tools': '-',
-                     'pkg__pve_dash_storage_dash_cetrafs': '-'}, plugin='no', module='no', dkms_rc='absent',
-                  dkms=[], mounts_rc='1', mount=[], info=[], info_rc=[], cfg=[])
-    res = cetrafs.evaluate(NODES, {'n1': facts(bare), 'n2': facts(bare, 'n2')}, [])
+    bare = dict(pkg__cetrafs_dash_dkms='-', pkg__cetrafs_dash_tools='-', module='no', module_file='-',
+                dkms_rc='absent', dkms=[], mounts_rc='1', mount=[], info=[], info_rc=[], conf=[], unit=[],
+                bundle='none')
+    res = ev({'n1': facts(**bare), 'n2': facts(node='n2', **bare)}, storages=[])
     assert res['state'] == 'unused' and res['items'] == [] and res['unknown'] == []
 
 
-def test_a_healthy_storage_says_ok_with_the_experimental_note_alone():
-    res = cetrafs.evaluate(NODES, {'n1': facts(), 'n2': facts(node='n2')}, [STORAGE])
-    assert res['state'] == 'ok'
-    assert codes(res) == [('cetrafs_experimental', None)]
+def test_a_directory_storage_no_conf_names_is_no_datastore():
+    plain = {'storage': 'nas', 'type': 'dir', 'path': '/mnt/pve/nas', 'shared': 1}
+    other = dict(STORAGE, path='/srv/elsewhere')
+    res = ev(storages=[plain, other])
+    assert res['datastores'] == []
+    # what the confs name without a storage of that id and path is an orphan
+    assert res['orphans'] == [{'storage': SID, 'nodes': ['n1', 'n2']}]
 
 
-def test_a_node_nobody_could_read_makes_the_state_unknown_never_ok():
-    res = cetrafs.evaluate(NODES, {'n1': facts(), 'n2': cetrafs.unreadable('n2', 'no login')}, [STORAGE])
-    assert res['state'] == 'unknown'
-    assert {'node': 'n2', 'what': 'node', 'why': 'no login'} in res['unknown']
-    # and a node with no answer at all
-    res = cetrafs.evaluate(NODES, {'n1': facts()}, [STORAGE])
-    assert res['state'] == 'unknown'
+def test_volume_chain_and_the_preallocation_come_from_the_storage():
+    res = ev(storages=[dict(STORAGE, **{'snapshot-as-volume-chain': '1', 'preallocation': 'off'})])
+    assert res['datastores'][0]['snapshot_mode'] == 'volume-chain'
+    assert res['datastores'][0]['preallocation'] == 'off'
 
 
-def test_a_kernel_outside_the_range_on_a_node_of_the_storage_is_critical():
-    res = cetrafs.evaluate(NODES, {'n1': facts(answer(kernel='6.8.12-4-pve', dkms=[])), 'n2': facts(node='n2')},
-                           [STORAGE])
-    assert ('cetrafs_kernel_unsupported', 'n1') in codes(res)
-    it = next(i for i in res['items'] if i['code'] == 'cetrafs_kernel_unsupported')
-    assert it['severity'] == 'critical' and it['args']['kernel'] == '6.8.12-4-pve' and it['args']['storages'] == ['san1']
+def test_a_storage_of_the_plugin_type_is_reported_as_info_and_held_to_nothing():
+    fs = {'n1': facts(kernel='6.8.12-4-pve', module='no', module_file='-', dkms=[], conf=[], unit=[]),
+          'n2': facts(node='n2', conf=[], unit=[])}
+    res = ev(fs, storages=[PLUGIN_STORAGE])
+    assert [(i['code'], i['storage'], i['severity']) for i in res['items'] if i['code'] != 'cetrafs_experimental'] \
+        == [('cetrafs_plugin_storage', 'old1', 'info')]
+    assert 'Veeam and Commvault' in items(res, 'cetrafs_plugin_storage')[0]['text']
+    assert res['datastores'] == [] and res['state'] == 'ok'
+
+
+def test_a_plugin_storage_only_storage_cfg_names_is_reported_too():
+    res = ev({'n1': facts(cfg=['old2']), 'n2': facts(node='n2')})
+    got = items(res, 'cetrafs_plugin_storage')
+    assert [(i['storage'], i['args']['source']) for i in got] == [('old2', 'storage.cfg')]
+
+
+# --- the items of a datastore node -------------------------------------------------------------
+
+def test_a_kernel_outside_the_range_on_a_node_of_the_datastore_is_critical():
+    res = ev(both(kernel='6.8.12-4-pve', dkms=[]))
+    it = items(res, 'cetrafs_kernel_unsupported')[0]
+    assert it['node'] == 'n1' and it['severity'] == 'critical' and it['args']['storages'] == [SID]
     assert res['state'] == 'critical'
 
 
-def test_a_node_outside_the_nodes_of_the_storage_is_not_held_to_it():
+def test_a_node_outside_the_nodes_of_the_datastore_is_not_held_to_it():
     st = dict(STORAGE, nodes='n2')
-    res = cetrafs.evaluate(NODES, {'n1': facts(answer(kernel='6.8.12-4-pve', module='no', dkms=[])),
-                                   'n2': facts(node='n2')}, [st])
-    assert ('cetrafs_kernel_unsupported', 'n1') not in codes(res)
-    assert ('cetrafs_module_missing', 'n1') not in codes(res)
+    fs = {'n1': facts(kernel='6.8.12-4-pve', module='no', module_file='-', dkms=[], bundle='none', conf=[], unit=[],
+                      mount=[], info=[], info_rc=[]),
+          'n2': facts(node='n2')}
+    res = ev(fs, storages=[st])
+    assert [c for c, n in codes(res) if n == 'n1'] == []
 
 
-def test_a_disabled_storage_holds_no_node():
-    st = dict(STORAGE, disable=1)
-    res = cetrafs.evaluate(NODES, {'n1': facts(answer(kernel='6.8.12-4-pve')), 'n2': facts(node='n2')}, [st])
-    assert 'cetrafs_kernel_unsupported' not in [c for c, _ in codes(res)]
+def test_a_disabled_datastore_holds_no_node():
+    res = ev(both(kernel='6.8.12-4-pve', mount=[], info=[], info_rc=[]), storages=[dict(STORAGE, disable=1)])
+    assert [c for c, _n in codes(res)] == ['cetrafs_experimental']
 
 
-def test_no_module_loaded_and_none_built_for_the_running_kernel_is_critical():
-    out = answer(module='no', dkms=['cetrafs/0.11.1, 7.0.6-2-pve, x86_64: installed'])
-    res = cetrafs.evaluate(NODES, {'n1': facts(out), 'n2': facts(node='n2')}, [STORAGE])
+def test_no_module_loaded_built_or_found_for_the_running_kernel_is_critical():
+    res = ev(both(module='no', module_file='-', dkms=['cetrafs/0.11.1, 7.0.6-2-pve, x86_64: installed']))
     assert ('cetrafs_module_missing', 'n1') in codes(res)
 
 
 def test_a_loaded_module_is_there_even_without_a_dkms_line():
-    res = cetrafs.evaluate(NODES, {'n1': facts(answer(dkms=[])), 'n2': facts(node='n2')}, [STORAGE])
-    assert 'cetrafs_module_missing' not in [c for c, _ in codes(res)]
+    assert 'cetrafs_module_missing' not in [c for c, _ in codes(ev(both(dkms=[])))]
 
 
 def test_a_module_nobody_could_tell_about_is_unknown_not_missing():
-    out = answer(drop=('module',), dkms_rc='124')
-    res = cetrafs.evaluate(NODES, {'n1': facts(out), 'n2': facts(node='n2')}, [STORAGE])
+    res = ev(both(drop=('module', 'module_file'), dkms_rc='124'))
     assert 'cetrafs_module_missing' not in [c for c, _ in codes(res)]
     assert any(u['node'] == 'n1' and u['what'] == 'module' for u in res['unknown'])
     assert res['state'] == 'unknown'
@@ -332,101 +361,169 @@ def test_a_module_nobody_could_tell_about_is_unknown_not_missing():
 def test_a_next_kernel_outside_the_range_is_a_warning():
     boot = [f'running {KERNEL}', 'nextpin -', 'pin -', 'grubdefault 0', 'grubenv - -',
             f'kernel {KERNEL} 1 -', 'kernel 7.4.1-1-pve 1 ?', 'done']
-    res = cetrafs.evaluate(NODES, {'n1': facts(answer(boot=boot)), 'n2': facts(node='n2')}, [STORAGE])
-    it = next(i for i in res['items'] if i['code'] == 'cetrafs_next_kernel_unsupported')
+    it = items(ev(both(boot=boot)), 'cetrafs_next_kernel_unsupported')[0]
     assert it['severity'] == 'warning' and it['args']['reason'] == 'outside_range' and it['node'] == 'n1'
-    assert res['state'] == 'warning'
 
 
 def test_a_next_kernel_dkms_did_not_build_for_is_a_warning_too():
     boot = [f'running {KERNEL}', 'nextpin -', 'pin -', 'grubdefault 0', 'grubenv - -',
             f'kernel {KERNEL} 1 -', 'kernel 7.1.2-1-pve 1 ?', 'done']
-    res = cetrafs.evaluate(NODES, {'n1': facts(answer(boot=boot)), 'n2': facts(node='n2')}, [STORAGE])
-    it = next(i for i in res['items'] if i['code'] == 'cetrafs_next_kernel_unsupported')
-    assert it['args'] == {'kernel': '7.1.2-1-pve', 'reason': 'not_built', 'storages': ['san1']}
+    it = items(ev(both(boot=boot)), 'cetrafs_next_kernel_unsupported')[0]
+    assert it['args'] == {'kernel': '7.1.2-1-pve', 'reason': 'not_built', 'storages': [SID]}
 
 
-def test_a_node_without_the_plugin_is_a_warning_once_cetrafs_is_in_use():
-    res = cetrafs.evaluate(NODES, {'n1': facts(), 'n2': facts(answer(plugin='no'), 'n2')}, [STORAGE])
-    it = next(i for i in res['items'] if i['code'] == 'cetrafs_plugin_missing')
-    assert it['node'] == 'n2' and it['severity'] == 'warning'
+def test_nodes_of_one_datastore_on_different_module_versions_are_a_warning():
+    res = ev(both(module_version='0.10.2+src.1', module_file='0.10.2+src.1'))
+    it = items(res, 'cetrafs_version_mixed')
+    assert len(it) == 1 and it[0]['storage'] == SID and it[0]['severity'] == 'warning'
+    assert it[0]['args']['versions'] == {'n1': '0.10.2+src.1', 'n2': MODVER}
+    assert 'gets no updates' in it[0]['text']
+    assert items(ev(), 'cetrafs_version_mixed') == []
 
 
-def test_a_node_no_cetrafs_storage_is_for_needs_no_plugin():
-    # the storage names n1 only: Proxmox VE on n2 skipping its section is what that asks for
-    only_n1 = dict(STORAGE, nodes='n1')
-    res = cetrafs.evaluate(NODES, {'n1': facts(), 'n2': facts(answer(plugin='no'), 'n2')}, [only_n1])
-    assert not [i for i in res['items'] if i['code'] == 'cetrafs_plugin_missing']
-    # the same node is named again once the storage is for every node
-    res = cetrafs.evaluate(NODES, {'n1': facts(), 'n2': facts(answer(plugin='no'), 'n2')}, [STORAGE])
-    assert [i['node'] for i in res['items'] if i['code'] == 'cetrafs_plugin_missing'] == ['n2']
+def test_the_version_of_a_node_is_the_loaded_one_before_the_file():
+    # an update put a new file in, the old module runs until it is unloaded
+    assert cetrafs.running_version(facts(module_file='0.12.0')) == MODVER
+    assert cetrafs.running_version(facts(module='no', module_file='0.12.0')) == '0.12.0'
+
+
+def test_a_node_whose_unit_failed_has_no_mount_and_that_is_critical():
+    res = ev(both(mount=[], info=[], info_rc=[], unit=[f'pegaprox-cetrafs@{SID}.service failed enabled']))
+    it = items(res, 'cetrafs_mount_missing')[0]
+    assert (it['node'], it['storage'], it['severity']) == ('n1', SID, 'critical')
+    assert it['args'] == {'reason': 'unit_failed', 'unit': 'failed'}
+    assert 'unit failed' in it['text'] and 'journalctl -u pegaprox-cetrafs@san1' in it['text']
+
+
+def test_a_unit_that_is_not_running_is_said_with_its_state():
+    res = ev(both(mount=[], info=[], info_rc=[], unit=[f'pegaprox-cetrafs@{SID}.service inactive disabled']))
+    it = items(res, 'cetrafs_mount_missing')[0]
+    assert it['args'] == {'reason': 'not_mounted', 'unit': 'inactive'} and 'inactive and disabled' in it['text']
+
+
+def test_a_node_of_the_datastore_without_its_conf_is_named():
+    res = ev(both(conf=[], unit=[], mount=[], info=[], info_rc=[]))
+    it = items(res, 'cetrafs_mount_missing')[0]
+    assert it['node'] == 'n1' and it['args']['reason'] == 'no_conf' and 'add it again' in it['text']
+
+
+def test_a_unit_that_starts_while_the_module_watches_its_row_is_waiting_not_missing():
+    res = ev(both(mount=[], info=[], info_rc=[], watching='yes',
+                  unit=[f'pegaprox-cetrafs@{SID}.service activating enabled']))
+    assert items(res, 'cetrafs_mount_missing') == []
+    it = items(res, 'cetrafs_mount_waiting')[0]
+    assert it['severity'] == 'warning' and it['args'] == {'reason': 'registration', 'unit': 'activating'}
+    assert '2 minutes' in it['text'] and res['state'] == 'warning'
+
+
+def test_a_unit_that_starts_before_any_watch_waits_for_its_device():
+    res = ev(both(mount=[], info=[], info_rc=[], unit=[f'pegaprox-cetrafs@{SID}.service activating enabled']))
+    assert items(res, 'cetrafs_mount_waiting')[0]['args']['reason'] == 'starting'
+
+
+def test_a_unit_state_nobody_could_read_is_unknown_not_missing():
+    res = ev(both(mount=[], info=[], info_rc=[], units_rc='124'))
+    assert items(res, 'cetrafs_mount_missing') == []
+    assert {'node': 'n1', 'what': 'unit', 'why': f'the state of the unit of {SID} could not be read'} in res['unknown']
+
+
+@pytest.mark.parametrize('over,reason', [
+    (dict(bundle='none'), 'missing'),
+    (dict(bundle_file=[f'{cetrafs.MOUNT_SCRIPT} no', f'{cetrafs.UNIT_FILE} yes']), 'missing'),
+    (dict(bundle=f"{SHIP['version'] + 1} {SHIP['sha256']}"), 'version'),
+    (dict(bundle=f"{SHIP['version']} {'0' * 64}"), 'changed'),
+])
+def test_node_scripts_missing_of_another_version_or_changed_are_a_warning(over, reason):
+    it = items(ev(both(**over)), 'cetrafs_scripts_outdated')
+    assert [(i['node'], i['args']['reason']) for i in it] == [('n1', reason)]
+    assert it[0]['severity'] == 'warning' and it[0]['args']['want'] == SHIP['version']
+
+
+def test_the_shipped_bundle_that_cannot_be_read_is_unknown_not_outdated():
+    res = ev(ship=None)
+    assert items(res, 'cetrafs_scripts_outdated') == []
+    assert any(u['what'] == 'bundle' and u['node'] is None for u in res['unknown'])
 
 
 def test_a_fenced_mount_is_critical_with_its_reason_and_storage():
-    out = answer(info=['dm-3 fenced yes', 'dm-3 stopped lease', 'dm-3 corruptions 0'])
-    res = cetrafs.evaluate(NODES, {'n1': facts(out), 'n2': facts(node='n2')}, [STORAGE])
-    it = next(i for i in res['items'] if i['code'] == 'cetrafs_mount_stopped')
-    assert it['severity'] == 'critical' and it['storage'] == 'san1' and it['args']['reason'] == 'lease'
+    it = items(ev(both(info=['dm-3 fenced yes', 'dm-3 stopped lease', 'dm-3 corruptions 0'])),
+               'cetrafs_mount_stopped')[0]
+    assert it['severity'] == 'critical' and it['storage'] == SID and it['args']['reason'] == 'lease'
 
 
 def test_a_stop_reason_nobody_knows_is_said_as_unknown():
-    out = answer(info=['dm-3 fenced yes', 'dm-3 stopped whatever', 'dm-3 corruptions 0'])
-    res = cetrafs.evaluate(NODES, {'n1': facts(out), 'n2': facts(node='n2')}, [STORAGE])
-    assert next(i for i in res['items'] if i['code'] == 'cetrafs_mount_stopped')['args']['reason'] == 'unknown'
+    it = items(ev(both(info=['dm-3 fenced yes', 'dm-3 stopped whatever', 'dm-3 corruptions 0'])),
+               'cetrafs_mount_stopped')[0]
+    assert it['args']['reason'] == 'unknown'
 
 
 def test_corruptions_above_zero_are_critical():
-    out = answer(info=['dm-3 fenced no', 'dm-3 stopped no', 'dm-3 corruptions 3'])
-    res = cetrafs.evaluate(NODES, {'n1': facts(out), 'n2': facts(node='n2')}, [STORAGE])
-    it = next(i for i in res['items'] if i['code'] == 'cetrafs_corruptions')
-    assert it['args']['count'] == 3 and it['storage'] == 'san1' and res['state'] == 'critical'
+    res = ev(both(info=['dm-3 fenced no', 'dm-3 stopped none', 'dm-3 corruptions 3']))
+    it = items(res, 'cetrafs_corruptions')[0]
+    assert it['args']['count'] == 3 and it['storage'] == SID and res['state'] == 'critical'
 
 
-def test_a_storage_only_storage_cfg_names_counts_on_every_node():
-    """The API node has no plugin, so PVE leaves the section out of its list; the nodes'
-    storage.cfg still names it, and its nodes are held to it."""
-    res = cetrafs.evaluate(NODES, {'n1': facts(answer(kernel='6.8.12-4-pve')), 'n2': facts(node='n2')}, [])
-    assert [s['storage'] for s in res['storages']] == ['san1'] and res['storages'][0]['source'] == 'storage.cfg'
-    assert ('cetrafs_kernel_unsupported', 'n1') in codes(res)
+# --- what could not be read ------------------------------------------------------------------
+
+def test_a_node_nobody_could_read_makes_the_state_unknown_and_says_nothing_worse():
+    res = ev({'n1': facts(), 'n2': cetrafs.unreadable('n2', 'no login')})
+    assert res['state'] == 'unknown'
+    assert {'node': 'n2', 'what': 'node', 'why': 'no login'} in res['unknown']
+    assert [n for _c, n in codes(res) if n == 'n2'] == []
+    # and a node with no answer at all
+    assert ev({'n1': facts()})['state'] == 'unknown'
 
 
 def test_a_storage_list_that_could_not_be_read_is_unknown():
-    res = cetrafs.evaluate(NODES, {'n1': facts(), 'n2': facts(node='n2')}, None)
+    res = cetrafs.evaluate(NODES, both(), None, SHIP)
     assert any(u['what'] == 'storages' for u in res['unknown'])
-    assert res['state'] == 'unknown'
+    assert res['state'] == 'unknown' and res['orphans'] == []
+
+
+def test_confs_that_could_not_be_read_are_unknown():
+    res = ev({'n1': facts(confs_rc='1'), 'n2': facts(node='n2')})
+    assert any(u['node'] == 'n1' and u['what'] == 'confs' for u in res['unknown'])
+    assert items(res, 'cetrafs_mount_missing') == []
 
 
 def test_the_experimental_note_comes_once():
-    res = cetrafs.evaluate(NODES, {'n1': facts(), 'n2': facts(node='n2')}, [STORAGE, dict(STORAGE, storage='san2')])
+    res = ev(storages=[STORAGE, dict(STORAGE, storage='san2', path='/mnt/pve/san2')])
     assert [i['code'] for i in res['items']].count('cetrafs_experimental') == 1
 
 
 def test_every_code_has_its_severity_and_a_public_text():
     assert set(cetrafs.ITEMS) == set(cetrafs.PUBLIC_TEXT)
     assert set(cetrafs.ITEMS.values()) <= {'info', 'warning', 'critical'}
+    assert 'cetrafs_plugin_missing' not in cetrafs.ITEMS
 
 
-def test_the_public_view_names_no_kernel_device_path_or_error():
-    out = answer(kernel='6.8.12-4-pve', info=['dm-3 fenced yes', 'dm-3 stopped lease', 'dm-3 corruptions 1'])
+def test_the_public_view_names_no_kernel_device_path_version_or_error():
+    out = answer(kernel='6.8.12-4-pve', module_version='0.10.2', info=['dm-3 fenced yes', 'dm-3 stopped lease',
+                                                                      'dm-3 corruptions 1'])
     fs = {'n1': facts(out), 'n2': cetrafs.unreadable('n2', 'login refused by 10.0.0.2')}
-    res = cetrafs.evaluate(NODES, fs, [STORAGE])
-    pub = cetrafs.public_view(dict(res, nodes=fs))
+    res = ev(fs, storages=[STORAGE, PLUGIN_STORAGE])
+    pub = cetrafs.public_view(dict(res, nodes=fs, bundle=SHIP))
     text = repr(pub)
-    for secret in ('6.8.12', 'dm-3', '/mnt/pve', '/dev/mapper', '0.11.1', '10.0.0.2', 'login refused'):
+    for secret in ('6.8.12', 'dm-3', '/mnt/pve', '/dev/', '0.11.1', '0.10.2', '10.0.0.2', 'login refused', UUID,
+                   SHIP['sha256']):
         assert secret not in text, secret
-    assert pub['details'] is False
+    assert pub['details'] is False and pub['bundle'] == {'version': SHIP['version']}
     assert {i['code'] for i in pub['items']} >= {'cetrafs_kernel_unsupported', 'cetrafs_mount_stopped',
-                                                 'cetrafs_corruptions'}
+                                                 'cetrafs_corruptions', 'cetrafs_plugin_storage'}
     assert pub['nodes']['n2'] == {'readable': False}
+    assert pub['nodes']['n1']['datastores'] == [SID] and pub['nodes']['n1']['bundle_current'] is True
+    assert pub['datastores'] == [{'storage': SID, 'nodes': None, 'disabled': False, 'snapshot_mode': 'qcow2',
+                                  'preallocation': 'metadata'}]
 
 
 # --- the script itself ------------------------------------------------------------------------
 
-def test_the_status_script_never_reads_the_device():
+def test_the_status_script_never_reads_the_device_or_changes_anything():
     s = cetrafs.STATUS_SCRIPT
-    for word in ('dd ', 'blkid', 'wipefs', 'hexdump', 'od ', 'cat /dev', '< /dev/', 'modprobe', 'caw-probe'):
+    for word in ('dd ', 'blkid', 'wipefs', 'hexdump', 'od ', 'cat /dev', '< /dev/', 'modprobe', 'caw-probe',
+                 'udevadm', 'systemctl start', 'systemctl stop', 'systemctl enable', 'mount -', 'umount'):
         assert word not in s, word
-    assert '/proc/fs/cetrafs/$d/info' in s
+    assert '/proc/fs/cetrafs/$d/info' in s and 'systemctl show -p Id,ActiveState,UnitFileState' in s
 
 
 @pytest.mark.skipif(shutil.which('bash') is None, reason='no bash')
@@ -436,4 +533,4 @@ def test_the_status_script_runs_here_and_its_answer_reads_whole():
     assert r.returncode == 0, r.stderr[-400:]
     f = cetrafs.node_facts('here', r.stdout)
     assert f['readable'], f
-    assert f['kernel'] is not None
+    assert f['kernel'] is not None and f['confs'] is not None

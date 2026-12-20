@@ -1,7 +1,8 @@
 """The cetrafs routes (api/cetrafs.py) through the whole app: who may call them, that a confined
-caller is refused before any login, that they are Proxmox-only, that the install and the CAW
-check do nothing without experimental_ack, and that another repository or key is the global
-admin's alone.
+caller is refused before any login, that they are Proxmox-only, that the install, the node
+scripts, the CAW check and the datastore add do nothing without experimental_ack, that another
+repository or key is the global admin's alone, and that a datastore add and remove run their
+flow (core/cetrafs_flows.py) on the cluster's nodes and its API.
 
 Four identities, as every gate needs them: the admin; an operator whose tenant owns the
 cluster (unconfined, no grant); a settings delegate, a custom role with admin.settings and
@@ -16,11 +17,12 @@ import pytest
 
 import pegaprox.api.cetrafs as cetrafs_api
 from pegaprox.core import cetrafs
+from _cetrafs_fakes import DEV as LUN, KERNEL, STORAGE, FakeCluster, answer
 
 CID = 'cluster_1'
 BASE = f'/api/clusters/{CID}/storage/cetrafs'
-KERNEL = '7.0.14-26-pve'
 ACK = {'experimental_ack': True}
+BUNDLED = 'written /usr/lib/pegaprox/cetrafs-mount\nPP_OK bundle 3\n'
 
 
 def _resp(status, data):
@@ -31,18 +33,7 @@ def _resp(status, data):
 
 
 def status_answer(**over):
-    single = {'pve': '9', 'kernel': KERNEL, 'pkg.cetrafs-dkms': '0.11.1', 'pkg.cetrafs-tools': '0.11.1',
-              'pkg.pve-storage-cetrafs': '0.4.2', 'pkg.pve-storage-cetrafs-ui': '-', 'source': 'pegaprox',
-              'keyring': 'yes', 'plugin': 'yes', 'dkms_rc': '0', 'module': 'yes', 'module_version': '0.11.1',
-              'param.stale_secs': '120', 'param.hb_interval_secs': '15', 'mounts_rc': '0', 'cfg_rc': '0',
-              'boot_rc': '0'}
-    single.update(over)
-    lines = [cetrafs.HEADER] + [f'{k}={v}' for k, v in single.items()]
-    lines += [f'dkms=cetrafs/0.11.1, {KERNEL}, x86_64: installed', 'mount=dm-3 /mnt/pve/san1', 'info_rc=dm-3 0',
-              'info=dm-3 fenced no', 'info=dm-3 stopped no', 'info=dm-3 corruptions 0', 'cfg=san1',
-              f'boot=running {KERNEL}', 'boot=nextpin -', f'boot=pin {KERNEL}', 'boot=grubdefault 0',
-              'boot=grubenv - -', f'boot=kernel {KERNEL} 1 -', 'boot=done', cetrafs.SENTINEL]
-    return '\n'.join(lines) + '\n'
+    return answer(**over)
 
 
 class FakeShell:
@@ -75,9 +66,7 @@ def mgr(api):
     m.is_connected = True
     m.host, m.api_port = '192.0.2.10', 8006
     m.config.name = CID
-    storages = [{'storage': 'san1', 'type': 'cetrafs', 'cetrafs-device': '/dev/mapper/san1', 'path': '/mnt/pve/san1',
-                 'content': 'images'},
-                {'storage': 'local', 'type': 'dir', 'path': '/var/lib/vz'}]
+    storages = [STORAGE, {'storage': 'local', 'type': 'dir', 'path': '/var/lib/vz'}]
 
     def get(url, **kw):
         if url.endswith('/api2/json/nodes'):
@@ -127,7 +116,8 @@ def test_the_admin_reads_the_status_with_every_detail(who, mgr, book):
     assert body['nodes']['n3'] == {'node': 'n3', 'readable': False, 'error': 'n3 is not online in Proxmox VE'}
     assert sorted(book['opened']) == ['n1', 'n2']
     assert sorted(book['closed']) == ['n1', 'n2']
-    assert [s['storage'] for s in body['storages']] == ['san1']
+    assert [s['storage'] for s in body['datastores']] == ['san1']
+    assert body['bundle'] == cetrafs.shipped()
     assert [i['code'] for i in body['items']] == ['cetrafs_experimental']
 
 
@@ -139,7 +129,7 @@ def test_a_viewer_of_the_cluster_reads_codes_and_fixed_texts_only(who, mgr, book
     assert body['details'] is False
     assert 'cetrafs_kernel_unsupported' in [i['code'] for i in body['items']]
     text = r.get_data(as_text=True)
-    for secret in ('6.8.12', '0.11.1', '/dev/mapper', '/mnt/pve', 'dm-3'):
+    for secret in ('6.8.12', '0.11.1', '/dev/', '/mnt/pve', 'dm-3', cetrafs.shipped()['sha256']):
         assert secret not in text, secret
 
 
@@ -165,7 +155,7 @@ def test_the_status_is_proxmox_only(who, api, book):
 
 
 def test_a_node_that_answers_garbage_is_unknown(who, mgr, book):
-    book['answer'] = lambda node, script, data: (0, 'Welcome!\nplugin=yes\n', '') if node == 'n2' else \
+    book['answer'] = lambda node, script, data: (0, 'Welcome!\nmodule=yes\n', '') if node == 'n2' else \
         (0, status_answer(), '')
     body = who['admin'].get(f'{BASE}/status').get_json()
     assert body['nodes']['n2']['readable'] is False
@@ -173,9 +163,10 @@ def test_a_node_that_answers_garbage_is_unknown(who, mgr, book):
 
 
 def test_a_node_that_does_not_finish_is_unknown(who, mgr, book):
-    book['answer'] = lambda node, script, data: (124, '', 'no answer within 60 s')
+    book['answer'] = lambda node, script, data: (124, '', 'no answer')
     body = who['admin'].get(f'{BASE}/status').get_json()
-    assert body['nodes']['n1'] == {'node': 'n1', 'readable': False, 'error': 'no answer within 60 s'}
+    assert body['nodes']['n1'] == {'node': 'n1', 'readable': False,
+                                   'error': f'no answer within {cetrafs.STATUS_TIMEOUT} s'}
 
 
 def test_the_status_script_is_the_read_only_one(who, mgr, book):
@@ -192,6 +183,8 @@ def test_a_second_read_of_the_same_cluster_waits(who, mgr, book):
 # --- the install ------------------------------------------------------------------------------
 
 def _installed(node, script, data):
+    if script == cetrafs.BUNDLE_SCRIPT:
+        return 0, BUNDLED, ''
     return 0, f'PP_OK installed 0.11.1 {KERNEL}\n', ''
 
 
@@ -209,9 +202,32 @@ def test_the_admin_installs_on_every_online_node(who, mgr, book):
     assert r.status_code == 200, r.data
     body = r.get_json()
     assert body['success'] and body['installed'] == 2 and body['total'] == 2
-    assert sorted(book['opened']) == ['n1', 'n2']
+    assert sorted(set(book['opened'])) == ['n1', 'n2']
     script = book['runs'][0]['script']
     assert f'KEY_FPR={cetrafs.KEY_FINGERPRINT}\n' in script and 'trusted=yes' not in script
+    # then the node scripts, the manifest on stdin
+    for n in ('n1', 'n2'):
+        runs = [r for r in book['runs'] if r['node'] == n]
+        assert [r['script'] for r in runs] == [script, cetrafs.BUNDLE_SCRIPT]
+        assert runs[1]['data'] == cetrafs.bundle_manifest()
+    assert {r['node']: r['bundle']['ok'] for r in body['results']} == {'n1': True, 'n2': True}
+    assert body['bundle'] == cetrafs.shipped()
+
+
+def test_a_node_whose_install_failed_gets_no_node_scripts(who, mgr, book):
+    book['answer'] = lambda node, script, data: (3, 'PP_ERR kernel-unsupported 6.8.12-4-pve\n', '')
+    who['admin'].post(f'{BASE}/install', json=ACK)
+    assert {r['script'] for r in book['runs']} != set() and cetrafs.BUNDLE_SCRIPT not in {r['script'] for r in
+                                                                                       book['runs']}
+
+
+def test_packages_in_without_the_node_scripts_is_no_success(who, mgr, book):
+    book['answer'] = lambda node, script, data: (5, 'PP_ERR write-failed /usr/lib/pegaprox/cetrafs-mount\n', '') \
+        if script == cetrafs.BUNDLE_SCRIPT else (0, f'PP_OK installed 0.11.1 {KERNEL}\n', '')
+    body = who['admin'].post(f'{BASE}/install', json=ACK).get_json()
+    assert not body['success'] and body['installed'] == 0
+    assert {r['error_code'] for r in body['results']} == {'bundle-failed'}
+    assert all(r['bundle']['error_code'] == 'write-failed' for r in body['results'])
 
 
 def test_an_offline_node_named_is_reported_not_logged_in_to(who, mgr, book):
@@ -219,7 +235,7 @@ def test_an_offline_node_named_is_reported_not_logged_in_to(who, mgr, book):
     body = who['admin'].post(f'{BASE}/install', json=dict(ACK, nodes=['n1', 'n3'])).get_json()
     by = {r['node']: r for r in body['results']}
     assert by['n1']['success'] and by['n3']['error_code'] == 'offline'
-    assert book['opened'] == ['n1']
+    assert set(book['opened']) == {'n1'}
 
 
 def test_a_node_the_cluster_does_not_list_is_refused(who, mgr, book):
@@ -395,9 +411,16 @@ def test_no_login_is_a_502_with_the_reason(who, mgr, monkeypatch):
 def test_the_routes_ask_for_what_the_guide_says(api):
     rules = {r.rule: r.endpoint for r in api.app.url_map.iter_rules() if '/storage/cetrafs/' in r.rule}
     auth = {rule: api.app.view_functions[ep]._pp_auth for rule, ep in rules.items()}
-    assert auth['/api/clusters/<cluster_id>/storage/cetrafs/status']['perms'] == ['storage.view']
-    assert auth['/api/clusters/<cluster_id>/storage/cetrafs/install']['perms'] == ['admin.settings']
-    assert auth['/api/clusters/<cluster_id>/storage/cetrafs/caw-probe']['perms'] == ['admin.settings']
+    assert auth == {
+        '/api/clusters/<cluster_id>/storage/cetrafs/status': {'roles': [], 'perms': ['storage.view']},
+        '/api/clusters/<cluster_id>/storage/cetrafs/install': {'roles': [], 'perms': ['admin.settings']},
+        '/api/clusters/<cluster_id>/storage/cetrafs/scripts': {'roles': [], 'perms': ['admin.settings']},
+        '/api/clusters/<cluster_id>/storage/cetrafs/caw-probe': {'roles': [], 'perms': ['admin.settings']},
+        '/api/clusters/<cluster_id>/storage/cetrafs/datastores': {'roles': [],
+                                                                  'perms': ['admin.settings', 'storage.create']},
+        '/api/clusters/<cluster_id>/storage/cetrafs/datastores/<storage_id>': {
+            'roles': [], 'perms': ['admin.settings', 'storage.delete']},
+    }
 
 
 # --- an install the fan-out gave up on ---------------------------------------------------------
@@ -446,4 +469,174 @@ def test_an_online_node_left_out_by_the_budget_is_not_started(who, mgr, book, mo
     r = who['admin'].post(f'{BASE}/install', json=dict(ACK, nodes=['n1', 'n2']))
     by = {x['node']: x for x in r.get_json()['results']}
     assert by['n2']['error_code'] == 'not_started' and 'nothing ran' in by['n2']['error']
-    assert book['opened'] == ['n1']
+    assert set(book['opened']) == {'n1'}
+
+
+# --- the node scripts ------------------------------------------------------------------------
+
+def test_the_node_scripts_go_out_only_with_the_acknowledgement_and_admin_settings(who, mgr, book):
+    assert who['admin'].post(f'{BASE}/scripts', json={}).get_json()['error_code'] == 'cetrafs_experimental_needs_ack'
+    for kind in ('operator', 'viewer'):
+        assert who[kind].post(f'{BASE}/scripts', json=ACK).status_code == 403, kind
+    r = who['confined'].post(f'{BASE}/scripts', json=ACK)
+    assert r.status_code == 403 and 'whole cluster' in r.get_json()['error']
+    assert book['opened'] == []
+
+
+def test_the_node_scripts_reach_every_online_node_with_the_manifest_on_stdin(who, mgr, book, monkeypatch):
+    seen = []
+    monkeypatch.setattr(cetrafs_api, 'log_audit', lambda *a, **kw: seen.append(a))
+    book['answer'] = lambda node, script, data: (0, BUNDLED, '')
+    r = who['delegate'].post(f'{BASE}/scripts', json=ACK)
+    assert r.status_code == 200, r.data
+    body = r.get_json()
+    assert body['success'] and body['updated'] == 2 and body['bundle'] == cetrafs.shipped()
+    assert {(x['node'], x['changed']) for x in body['results']} == {('n1', 3), ('n2', 3)}
+    assert {(x['script'], x['data']) for x in book['runs']} == {(cetrafs.BUNDLE_SCRIPT, cetrafs.bundle_manifest())}
+    assert seen and seen[0][1] == 'storage.cetrafs_scripts'
+
+
+def test_a_node_the_scripts_did_not_reach_says_why(who, mgr, book):
+    book['answer'] = lambda node, script, data: (3, 'PP_ERR link-refused /etc/systemd/system/x\n', '') \
+        if node == 'n2' else (0, BUNDLED, '')
+    body = who['admin'].post(f'{BASE}/scripts', json=dict(ACK, nodes=['n1', 'n2', 'n3'])).get_json()
+    by = {x['node']: x for x in body['results']}
+    assert by['n1']['ok'] and by['n2']['error_code'] == 'link-refused' and by['n3']['error_code'] == 'offline'
+    assert not body['success']
+
+
+# --- the datastores --------------------------------------------------------------------------
+
+@pytest.fixture
+def cluster(api, book, monkeypatch):
+    """The fake manager answering from a FakeCluster, and the node logins going to its nodes."""
+    cl = FakeCluster(nodes=('n1', 'n2', 'n3'), offline=('n3',))
+    m = api.make_fake_manager(CID)
+    m.is_connected = True
+    m.host, m.api_port = '192.0.2.10', 8006
+    m.config.name = CID
+    m._api_get.side_effect = cl._get
+    m._api_post.side_effect = lambda url, **kw: cl._write('POST', url, kw)
+    m._api_put.side_effect = lambda url, **kw: cl._write('PUT', url, kw)
+    m._api_delete.side_effect = lambda url, **kw: cl._write('DELETE', url, kw)
+    cl.mgr = m
+    api.set_manager(CID, m)
+
+    def answer_(node, script, data):
+        got, _why = cl.run(node, [(script, data, 60)])
+        rc, out = got[0]
+        return rc, out, ''
+    book['answer'] = answer_
+    return cl
+
+
+DS = {'storage': 'cetra1', 'device': LUN}
+
+
+def test_a_datastore_add_without_the_acknowledgement_does_nothing(who, cluster, book):
+    for body in (DS, dict(DS, experimental_ack='true')):
+        r = who['admin'].post(f'{BASE}/datastores', json=body)
+        assert r.status_code == 409 and r.get_json()['error_code'] == 'cetrafs_experimental_needs_ack'
+    assert book['opened'] == [] and cluster.pve() == []
+
+
+def test_a_datastore_add_wants_admin_settings_and_storage_create(who, cluster, book):
+    for kind in ('operator', 'viewer', 'delegate', 'confined'):
+        assert who[kind].post(f'{BASE}/datastores', json=dict(ACK, **DS)).status_code == 403, kind
+    assert book['opened'] == [] and cluster.pve() == []
+
+
+def test_a_confined_caller_with_both_permissions_is_refused_before_any_login(api, seed, who, cluster, book):
+    u = seed.user('cleo', role='user', tenant_id='t_elsewhere',
+                  permissions=['admin.settings', 'storage.create', 'storage.delete'])
+    seed.vm_acl(CID, 101, users=['cleo'])
+    cleo = api.as_user(u)
+    r = cleo.post(f'{BASE}/datastores', json=dict(ACK, **DS))
+    assert r.status_code == 403 and 'whole cluster' in r.get_json()['error'], r.data
+    cluster.with_datastore('cetra1', nodes=['n1', 'n2'])
+    r = cleo.delete(f'{BASE}/datastores/cetra1')
+    assert r.status_code == 403 and 'whole cluster' in r.get_json()['error'], r.data
+    assert book['opened'] == [] and cluster.pve() == []
+
+
+def test_a_bad_value_is_refused_before_any_login(who, cluster, book):
+    for extra in ({'device': '/dev/sdb'}, {'storage': 'bundle'}, {'snapshot_mode': 'volume-chain',
+                                                                 'preallocation': 'full'}):
+        r = who['admin'].post(f'{BASE}/datastores', json=dict(ACK, **dict(DS, **extra)))
+        assert r.status_code == 400 and r.get_json()['error_code'] == 'cetrafs_bad_request', extra
+    assert book['opened'] == []
+
+
+def test_the_admin_adds_a_datastore_on_the_online_nodes_and_it_is_audited(who, cluster, book, monkeypatch):
+    seen = []
+    monkeypatch.setattr(cetrafs_api, 'log_audit', lambda *a, **kw: seen.append((a, kw)))
+    r = who['admin'].post(f'{BASE}/datastores', json=dict(ACK, **DS))
+    assert r.status_code == 200, r.data
+    body = r.get_json()
+    assert body['success'] and body['nodes'] == ['n1', 'n2'] and body['experimental'] is True
+    post = cluster.pve('POST')[0][3]
+    assert post['type'] == 'dir' and post['nodes'] == 'n1,n2' and 'experimental_ack' not in post
+    (user, action, details), kw = seen[0]
+    assert action == 'storage.cetrafs_datastore_add' and 'cetra1' in details and LUN in details
+    assert kw['cluster_id'] == CID
+    # the status reads it as a datastore of PegaProx now
+    st = who['admin'].get(f'{BASE}/status').get_json()
+    assert [d['storage'] for d in st['datastores']] == ['cetra1']
+
+
+def test_a_refused_add_answers_with_the_refusals_of_each_node(who, cluster, book):
+    cluster.check_facts['n2'] = {'fstype': '-', 'uuid': '-'}
+    r = who['admin'].post(f'{BASE}/datastores', json=dict(ACK, **DS))
+    assert r.status_code == 409 and r.get_json()['error_code'] == 'cetrafs_precheck_failed'
+    assert [(x['node'], x['code']) for x in r.get_json()['refusals']] == [('n2', 'not_cetrafs')]
+    assert cluster.pve() == []
+
+
+def test_a_datastore_remove_wants_admin_settings_and_storage_delete(who, cluster, book):
+    cluster.with_datastore('cetra1', nodes=['n1', 'n2'])
+    for kind in ('operator', 'viewer', 'delegate'):
+        assert who[kind].delete(f'{BASE}/datastores/cetra1').status_code == 403, kind
+    assert who['confined'].delete(f'{BASE}/datastores/cetra1').status_code == 403
+    assert book['opened'] == [] and cluster.pve() == []
+
+
+def test_the_admin_removes_a_datastore_nothing_uses(who, cluster, book, monkeypatch):
+    seen = []
+    monkeypatch.setattr(cetrafs_api, 'log_audit', lambda *a, **kw: seen.append(a))
+    cluster.with_datastore('cetra1', nodes=['n1', 'n2'])
+    r = who['admin'].delete(f'{BASE}/datastores/cetra1')
+    assert r.status_code == 200, r.data
+    assert r.get_json()['success'] and not any(s['storage'] == 'cetra1' for s in cluster.storages)
+    assert seen[0][1] == 'storage.cetrafs_datastore_remove'
+
+
+def test_a_storage_of_the_plugin_type_is_not_removed_through_the_cetrafs_route(who, cluster, book):
+    cluster.storages.append({'storage': 'old1', 'type': 'cetrafs', 'path': '/mnt/pve/old1'})
+    r = who['admin'].delete(f'{BASE}/datastores/old1')
+    assert r.status_code == 409 and r.get_json()['error_code'] == 'cetrafs_plugin_storage'
+    assert cluster.pve() == [] and book['opened'] == []
+
+
+@pytest.mark.parametrize('sid', ['bundle', 'a', 'x;id', 'x' * 70])
+def test_a_storage_id_the_remove_does_not_take_is_refused(who, cluster, book, sid):
+    r = who['admin'].delete(f'{BASE}/datastores/{sid}')
+    assert r.status_code == 400 and book['opened'] == []
+
+
+def test_one_datastore_change_per_cluster_at_a_time(who, cluster, book):
+    with cetrafs_api._OneAtATime(CID, 'datastore'):
+        r = who['admin'].post(f'{BASE}/datastores', json=dict(ACK, **DS))
+        assert r.status_code == 409 and r.get_json()['error_code'] == 'cetrafs_datastore_busy'
+        r = who['admin'].delete(f'{BASE}/datastores/cetra1')
+        assert r.status_code == 409 and r.get_json()['error_code'] == 'cetrafs_datastore_busy'
+    assert book['opened'] == []
+
+
+def test_the_datastore_routes_are_proxmox_only(who, api, book):
+    m = api.make_fake_manager(CID, cluster_type='xcpng')
+    m.is_connected = True
+    api.set_manager(CID, m)
+    assert who['admin'].post(f'{BASE}/datastores', json=dict(ACK, **DS)).status_code == 400
+    assert who['admin'].delete(f'{BASE}/datastores/cetra1').status_code == 400
+    assert who['admin'].post(f'{BASE}/scripts', json=ACK).status_code == 400
+    assert book['opened'] == []

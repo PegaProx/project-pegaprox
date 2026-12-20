@@ -1,8 +1,9 @@
-"""A cetrafs storage is shared file storage wherever PegaProx tells storage types apart, as
-NFS and CephFS are: the HA classification of a guest's volumes, the shared filesystems the
-storage heartbeat may use (cetrafs last, it is experimental), the snapshots an offline
-migration takes along, the backup listings read once for the cluster, and the ESXi migration's
-naming of file volumes.
+"""A cetrafs datastore of PegaProx is a shared directory storage, which PegaProx takes as shared
+file storage already. A storage of the upstream plugin type cetrafs, made outside PegaProx, is
+shared file storage too wherever PegaProx tells storage types apart, as NFS and CephFS are: the
+HA classification of a guest's volumes, the shared filesystems the storage heartbeat may use
+(cetrafs last, it is experimental), the snapshots an offline migration takes along, the backup
+listings read once for the cluster, and the ESXi migration's naming of file volumes.
 
 MK Dec 2026
 """
@@ -98,3 +99,15 @@ def test_the_backups_on_a_cetrafs_storage_are_listed_once_for_the_cluster(monkey
 
 def test_the_esxi_migration_names_cetrafs_volumes_as_files():
     assert 'cetrafs' in v2p._FILE_STORAGE_TYPES
+
+
+def test_a_datastore_of_pegaprox_is_a_shared_directory_storage_ha_and_migrations_take_as_shared():
+    from _cetrafs_fakes import STORAGE
+    from pegaprox.core import cetrafs
+    body = cetrafs.storage_body('san1', ['n1', 'n2'], 'qcow2', 'metadata')
+    assert body['type'] == 'dir' and body['shared'] == 1
+    assert PegaProxManager._ha_storage_shared(dict(STORAGE))
+    storages = {'san1': dict(STORAGE)}
+    assert PegaProxManager._ha_volume_class({'scsi0': 'san1:100/vm-100-disk-0.qcow2,size=32G'}, 'qemu',
+                                            storages) == 'shared'
+    assert preflight.snapshot_family('dir', 'qcow2', 'qemu') == 'qcow2'

@@ -1,28 +1,42 @@
 # -*- coding: utf-8 -*-
-"""cetrafs, a shared-disk filesystem for Proxmox VE through its own storage plugin - MK Dec 2026
+"""cetrafs, a shared-disk filesystem, as datastores PegaProx mounts itself - MK Dec 2026
 
 Highly experimental in PegaProx and not recommended for production use (docs/cetrafs.md).
 The nodes of a volume coordinate through atomic SCSI COMPARE AND WRITE on the LUN alone; the
-kernel module is out of tree and DKMS builds it for kernels 7.0 to 7.3 only. The plugin
-(storage type `cetrafs`) is always shared and always mounts with nofilelock.
+kernel module is out of tree and DKMS builds it for kernels 7.0 to 7.3 only.
+
+PegaProx mounts a cetrafs volume the way it mounts its OCFS2 datastores: a unit per datastore
+on each node of it (pegaprox-cetrafs@<storeid>, from the node bundle in packaging/cetrafs),
+and Proxmox VE sees a plain directory storage on the mount (is_mountpoint, shared). No storage
+plugin: backup tools that refuse custom storage types see a directory storage, and a node
+waits for its own unclean registration in that unit instead of in pvestatd. Storages of the
+upstream plugin's type `cetrafs` made outside PegaProx are only reported, never written.
 
 Everything here is pure: the node scripts, how their answers are read, the checks of what a
-caller sends and the status items. Nothing logs in to a node; the routes (api/cetrafs.py) do.
+caller sends and the status items. Nothing logs in to a node; the routes (api/cetrafs.py) and
+the datastore flows (core/cetrafs_flows.py) do.
 
-Three scripts:
+The scripts:
 
   STATUS   reads only, as root: packages, apt source and keyring, dkms, the module and its
-           parameters, the plugin file, the mounts with the three lines of each one's
-           /proc/fs/cetrafs/<dev>/info (never the device: with queue_if_no_path a read of it
-           can hang), the cetrafs sections of storage.cfg and, through the OCFS2 probe's own
-           reader, what the node boots next. key=value lines between a header and an end
-           line; parse_status() reads them strictly.
-  INSTALL  the signed apt source with the pinned key, the headers, the three packages. The
-           key's fingerprint is checked before anything is written. No modprobe.
+           parameters, the mounts with the three lines of each one's /proc/fs/cetrafs/<dev>/info
+           (never the device: with queue_if_no_path a read of it can hang), the node bundle's
+           stamp, the datastore confs and the state of their units, whether the module watches
+           a row of this node, the cetrafs sections of storage.cfg and, through the OCFS2
+           probe's own reader, what the node boots next. key=value lines between a header and
+           an end line; parse_answer() reads them strictly.
+  INSTALL  the signed apt source with the pinned key, the headers, cetrafs-dkms and
+           cetrafs-tools. The key's fingerprint is checked before anything is written. No
+           modprobe. The route sends the node bundle right after it (BUNDLE).
+  BUNDLE   writes the node bundle from a manifest on stdin, to its fixed paths only.
+  NODE     one datastore on one node: check, up, start, stop, drop (stdin says which).
   CAW      modprobe cetrafs when it is not loaded, then caw-probe.cetra on one device. The
            device comes on stdin.
 """
 
+import base64
+import hashlib
+import os
 import re
 import shlex
 
@@ -37,63 +51,110 @@ PVE_MIN = 9
 KERNEL_MIN = (7, 0)
 KERNEL_MAX = (7, 3)
 
-PACKAGES = ('cetrafs-dkms', 'cetrafs-tools', 'pve-storage-cetrafs')
-# patches pve-manager's index.html.tpl: PegaProx never installs it, the status only reads it
+PACKAGES = ('cetrafs-dkms', 'cetrafs-tools')
+# the upstream storage plugin and the package that patches pve-manager's index.html.tpl for
+# it: PegaProx installs neither, the status only reads whether a node has them
+PLUGIN_PACKAGE = 'pve-storage-cetrafs'
 UI_PACKAGE = 'pve-storage-cetrafs-ui'
+READ_PACKAGES = PACKAGES + (PLUGIN_PACKAGE, UI_PACKAGE)
 PLUGIN_FILE = '/usr/share/perl5/PVE/Storage/Custom/CetraFSPlugin.pm'
 KEYRING = '/etc/apt/keyrings/pegaprox-cetrafs.gpg'
 SOURCE_FILE = '/etc/apt/sources.list.d/pegaprox-cetrafs.sources'
 
-STATUS_TIMEOUT = 60
-STATUS_OUT_MAX = 128 * 1024
+STATUS_TIMEOUT = 90
+STATUS_OUT_MAX = 256 * 1024
 INSTALL_TIMEOUT = 900
 CAW_TIMEOUT = 200
 CAW_LINES_MAX = 40
 CAW_LINE_MAX = 300
+BUNDLE_TIMEOUT = 60
+CHECK_TIMEOUT = 60
+# the unit's start allows 300 s (device wait and the module's watch of an unclean row)
+UP_TIMEOUT = 360
+STOP_TIMEOUT = 180
+DROP_TIMEOUT = 60
 
 HEADER = '~~pp-cetrafs 1'
 SENTINEL = '~~end pp-cetrafs'
+
+# the node bundle and the datastores
+CONF_DIR = '/etc/pegaprox/cetrafs'
+BUNDLE_CONF = CONF_DIR + '/bundle.conf'
+MOUNT_BASE = '/mnt/pve'
+MOUNT_SCRIPT = '/usr/lib/pegaprox/cetrafs-mount'
+UNIT_FILE = '/etc/systemd/system/pegaprox-cetrafs@.service'
+# the shipped bundle: file in packaging/cetrafs, its path on the node, its mode there
+BUNDLE_FILES = (
+    ('cetrafs-mount', MOUNT_SCRIPT, 0o755),
+    ('pegaprox-cetrafs@.service', UNIT_FILE, 0o644),
+)
+BUNDLE_FORMAT = 1
+CONF_FORMAT = 1
+CONF_HEADER = '# Managed by PegaProx: written by its cetrafs datastore routes, do not edit.'
+BUNDLE_HEADER = '# Managed by PegaProx: the cetrafs node bundle installed here, do not edit.'
+BUNDLE_FILE_MAX = 64 * 1024
+# a datastore cannot have this name: its .conf would be the bundle stamp
+RESERVED_STOREIDS = ('bundle',)
+SNAPSHOT_MODES = ('qcow2', 'volume-chain')
+SNAPSHOT_DEFAULT = 'qcow2'
+PREALLOC_MODES = ('off', 'metadata', 'falloc', 'full')
+# each image with its full length from the start, as Proxmox VE makes qcow2 on a directory
+PREALLOC_DEFAULT = 'metadata'
+CONFS_MAX = 64
 
 ITEMS = {
     'cetrafs_experimental': 'info',
     'cetrafs_kernel_unsupported': 'critical',
     'cetrafs_next_kernel_unsupported': 'warning',
     'cetrafs_module_missing': 'critical',
-    'cetrafs_plugin_missing': 'warning',
+    'cetrafs_version_mixed': 'warning',
+    'cetrafs_mount_missing': 'critical',
+    'cetrafs_mount_waiting': 'warning',
+    'cetrafs_scripts_outdated': 'warning',
     'cetrafs_mount_stopped': 'critical',
     'cetrafs_corruptions': 'critical',
+    'cetrafs_plugin_storage': 'info',
 }
 # what a caller without cluster.admin reads instead of the text, which names kernels and devices
 PUBLIC_TEXT = {
     'cetrafs_experimental': 'cetrafs is highly experimental in PegaProx and not recommended for production use.',
-    'cetrafs_kernel_unsupported': 'A node of a cetrafs storage runs a kernel cetrafs is not built for.',
-    'cetrafs_next_kernel_unsupported': 'A node of a cetrafs storage boots a kernel next that has no cetrafs module.',
-    'cetrafs_module_missing': 'A node of a cetrafs storage has no cetrafs module for its running kernel.',
-    'cetrafs_plugin_missing': 'A node has no cetrafs storage plugin.',
+    'cetrafs_kernel_unsupported': 'A node of a cetrafs datastore runs a kernel cetrafs is not built for.',
+    'cetrafs_next_kernel_unsupported': 'A node of a cetrafs datastore boots a kernel next that has no cetrafs module.',
+    'cetrafs_module_missing': 'A node of a cetrafs datastore has no cetrafs module for its running kernel.',
+    'cetrafs_version_mixed': 'The nodes of a cetrafs datastore run different cetrafs module versions.',
+    'cetrafs_mount_missing': 'A node of a cetrafs datastore has not mounted it.',
+    'cetrafs_mount_waiting': 'A node of a cetrafs datastore is still mounting it; it mounts within about 2 minutes.',
+    'cetrafs_scripts_outdated': 'A node of a cetrafs datastore has no node scripts of this PegaProx version.',
     'cetrafs_mount_stopped': 'A cetrafs mount has stopped; every I/O on it fails.',
     'cetrafs_corruptions': 'cetrafs found damaged metadata on a volume.',
+    'cetrafs_plugin_storage': 'A storage of the upstream cetrafs plugin type is configured; PegaProx does not '
+                              'manage it.',
 }
 _RANK = {'critical': 3, 'warning': 2, 'info': 0}
 
 # the reasons a stopped mount names in its info (the plugin's own table)
 STOP_REASONS = ('lease', 'fenced', 'error', 'device_gone', 'corruption', 'manual')
 
-# A device has to be named the same on every node and across boots. The plugin refuses
-# /dev/sdX and /dev/dm-N as well; this is stricter: by-id links of a LUN or a multipath
-# map, or a device-mapper name, and a charset nothing in a shell reads twice
+# A device has to be named the same on every node and across boots: by-id links of a LUN or
+# a multipath map, or a device-mapper name, and a charset nothing in a shell reads twice.
+# /dev/sdX and /dev/dm-N differ between nodes and boots
 _DEV_BYID = re.compile(r'/dev/disk/by-id/(?:wwn-|scsi-|dm-uuid-mpath-|dm-name-)[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}')
 _DEV_MAPPER = re.compile(r'/dev/mapper/[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}')
-# a volume of a PVE iscsi storage, e.g. san:0.0.1.scsi-36001405...
-_BASE = re.compile(r'[A-Za-z][A-Za-z0-9._-]{0,63}:[A-Za-z0-9][A-Za-z0-9._:-]{0,199}')
 _FPR = re.compile(r'[0-9A-F]{40}')
 # what reaches the install script; api/cetrafs.py runs the SSRF guard on top
 _URL = re.compile(r'https?://[A-Za-z0-9._~:/-]{1,290}')
 _KREL = re.compile(r'[0-9][A-Za-z0-9.+_~-]{0,63}')
 _STORAGE_ID = re.compile(r'[A-Za-z][A-Za-z0-9._-]{0,99}')
+# a datastore: what PVE takes as a storage id and a unit instance and a file name take as well
+# the storage id format of Proxmox VE: lower case only
+STOREID_RE = re.compile(r'[a-z][a-z0-9_.-]{0,62}[a-z0-9]')
+UUID_RE = re.compile(r'[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
 _NODE = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,62}')
 _PKG_VERSION = re.compile(r'[A-Za-z0-9.+:~_-]{1,64}')
 _DEVNAME = re.compile(r'[A-Za-z0-9._:-]{1,64}')
 _INT = re.compile(r'[0-9]{1,9}')
+_SHA = re.compile(r'[0-9a-f]{64}')
+_TRUE = ('1', 'yes', 'true', 'on')
 
 
 # ---------------------------------------------------------------------------
@@ -113,10 +174,17 @@ def check_device(value):
     return value
 
 
-def check_base(value):
-    """A volume of a PVE iscsi storage ('<storage>:<lun volume>'), or ValueError."""
-    if not isinstance(value, str) or not _BASE.fullmatch(value) or '..' in value:
-        raise ValueError("base is the volume of an iscsi storage, '<storage>:<volume>'")
+def check_storeid(value):
+    """A datastore id PVE, systemd and the conf file name all take, or ValueError."""
+    if not isinstance(value, str) or not STOREID_RE.fullmatch(value) or value in RESERVED_STOREIDS:
+        raise ValueError('the storage id starts with a letter, ends with a letter or digit, has 2 to 64 of '
+                         'letters, digits, ".", "_" and "-", and is not "bundle"')
+    return value
+
+
+def check_uuid(value):
+    if not isinstance(value, str) or not UUID_RE.fullmatch(value):
+        raise ValueError('a cetrafs volume UUID is 8-4-4-4-12 hex digits')
     return value
 
 
@@ -133,23 +201,78 @@ def ack_given(body):
     return isinstance(body, dict) and body.get('experimental_ack') is True
 
 
-def create_refusal(body):
-    """(status, error, code) that refuses a storage create of type cetrafs, or None. Exactly one
-    of cetrafs-device and base, the device through check_device(), and the acknowledgement."""
+def add_params(body):
+    """({storage, device, nodes (list or None), snapshot_mode, preallocation}, None) of the body
+    of a datastore add, or (None, (status, error, code)). nodes left out is None: the flow
+    takes every online node that has the module for its running kernel."""
     if not ack_given(body):
-        return 409, ('cetrafs is highly experimental in PegaProx and not recommended for production use; '
-                     'send experimental_ack: true to add the storage anyway'), 'cetrafs_experimental_needs_ack'
-    dev, base = body.get('cetrafs-device'), body.get('base')
-    if bool(dev) == bool(base):
-        return 400, "a cetrafs storage needs exactly one of 'cetrafs-device' or 'base'", 'cetrafs_source'
+        return None, (409, 'cetrafs is highly experimental in PegaProx and not recommended for production use; '
+                           'send experimental_ack: true to add the datastore anyway', 'cetrafs_experimental_needs_ack')
+
+    def bad(msg):
+        return None, (400, msg, 'cetrafs_bad_request')
     try:
-        if dev:
-            check_device(dev)
-        else:
-            check_base(base)
+        sid = check_storeid(body.get('storage'))
+        dev = check_device(body.get('device'))
     except ValueError as e:
-        return 400, str(e), 'cetrafs_source'
-    return None
+        return bad(str(e))
+    nodes = body.get('nodes')
+    if nodes is not None:
+        if not isinstance(nodes, list) or not nodes or len(nodes) > 512 or \
+                not all(isinstance(n, str) and _NODE.fullmatch(n) for n in nodes):
+            return bad('nodes is a list of node names')
+        nodes = sorted(set(nodes))
+    mode = body.get('snapshot_mode', SNAPSHOT_DEFAULT)
+    if mode not in SNAPSHOT_MODES:
+        return bad('snapshot_mode is qcow2 (snapshots inside the qcow2) or volume-chain')
+    pre = body.get('preallocation', PREALLOC_DEFAULT)
+    if pre not in PREALLOC_MODES:
+        return bad('preallocation is one of ' + ', '.join(PREALLOC_MODES))
+    # PVE makes each overlay of a volume chain with the storage's preallocation, so every
+    # snapshot would reserve the whole virtual size once more
+    if mode == 'volume-chain' and pre in ('falloc', 'full'):
+        return bad(f'preallocation {pre} does not go with volume-chain snapshots: each snapshot would reserve '
+                   f'the whole disk again; take metadata or off')
+    return {'storage': sid, 'device': dev, 'nodes': nodes, 'snapshot_mode': mode, 'preallocation': pre}, None
+
+
+def mountpoint(sid):
+    return f'{MOUNT_BASE}/{check_storeid(sid)}'
+
+
+def unit_name(sid):
+    return f'pegaprox-cetrafs@{check_storeid(sid)}.service'
+
+
+def conf_path(sid):
+    return f'{CONF_DIR}/{check_storeid(sid)}.conf'
+
+
+def datastore_conf(sid, device, uuid):
+    """/etc/pegaprox/cetrafs/<sid>.conf, the text cetrafs-mount reads, byte for byte."""
+    sid, device, uuid = check_storeid(sid), check_device(device), check_uuid(uuid)
+    return '\n'.join([CONF_HEADER, f'FORMAT={CONF_FORMAT}', f'STORAGE={sid}', f'DEVICE={device}', f'UUID={uuid}',
+                      f'MOUNTPOINT={mountpoint(sid)}']) + '\n'
+
+
+def storage_body(sid, nodes, snapshot_mode, preallocation):
+    """The body of the PVE storage create: a shared directory storage on the mount, qcow2, the
+    nodes of the datastore. snapshot-as-volume-chain only when that mode was asked for."""
+    if snapshot_mode not in SNAPSHOT_MODES or preallocation not in PREALLOC_MODES:
+        raise ValueError('snapshot mode or preallocation unknown')
+    if not nodes or not all(isinstance(n, str) and _NODE.fullmatch(n) for n in nodes):
+        raise ValueError('a datastore needs its nodes')
+    body = {'storage': check_storeid(sid), 'type': 'dir', 'path': mountpoint(sid), 'content': 'images',
+            'is_mountpoint': 'yes', 'shared': 1, 'preallocation': preallocation, 'format': 'qcow2',
+            'nodes': ','.join(sorted(set(nodes)))}
+    if snapshot_mode == 'volume-chain':
+        body['snapshot-as-volume-chain'] = 1
+    return body
+
+
+def snapshot_mode_of(entry):
+    v = str((entry or {}).get('snapshot-as-volume-chain', '0')).strip().lower()
+    return 'volume-chain' if v in _TRUE else 'qcow2'
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +299,187 @@ def kernel_supported(release):
 
 
 # ---------------------------------------------------------------------------
+# the node bundle
+# ---------------------------------------------------------------------------
+
+class BundleError(ValueError):
+    """The node bundle of this install cannot be read: a file missing, too large, not ASCII,
+    without its version line, or with another version than the rest."""
+
+
+_VERSION_LINE = re.compile(r'^(?:#|//) PegaProx cetrafs node bundle ([0-9]{1,6})$', re.M)
+
+
+def packaging_dir():
+    """packaging/cetrafs of this install, found as ocfs2_files.packaging_dir() finds its own:
+    next to the pegaprox package in a checkout, in /usr/lib/pegaprox/packaging from the deb,
+    /usr/libexec/pegaprox/packaging from the rpm, /app/packaging in the image."""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                        'packaging', 'cetrafs')
+
+
+def _sha256(data):
+    return hashlib.sha256(data if isinstance(data, bytes) else data.encode('utf-8')).hexdigest()
+
+
+def bundle():
+    """{'version': int, 'sha256': hex, 'files': [{'path', 'mode', 'sha256', 'data' (bytes)}]}
+    of the node scripts and units this PegaProx ships. BundleError when one is missing, lacks
+    its version line within its first three lines or carries another version than the rest."""
+    files, versions = [], set()
+    for src, path, mode in BUNDLE_FILES:
+        try:
+            with open(os.path.join(packaging_dir(), src), 'rb') as fh:
+                data = fh.read(BUNDLE_FILE_MAX + 1)
+        except OSError:
+            raise BundleError(f'packaging/cetrafs/{src} is not part of this install')
+        if len(data) > BUNDLE_FILE_MAX:
+            raise BundleError(f'packaging/cetrafs/{src} is larger than a node script is')
+        try:
+            text = data.decode('ascii')
+        except UnicodeDecodeError:
+            raise BundleError(f'packaging/cetrafs/{src} is not plain ASCII')
+        m = _VERSION_LINE.search('\n'.join(text.split('\n')[:3]))
+        if not m:
+            raise BundleError(f'packaging/cetrafs/{src} has no version line')
+        versions.add(int(m.group(1)))
+        files.append({'path': path, 'mode': mode, 'sha256': _sha256(data), 'data': data})
+    if len(versions) != 1:
+        raise BundleError('the shipped cetrafs node scripts carry different versions: '
+                          + ', '.join(map(str, sorted(versions))))
+    files.sort(key=lambda f: f['path'])
+    digest = _sha256(''.join(f"{f['path']} {f['mode']:04o} {f['sha256']}\n" for f in files))
+    return {'version': versions.pop(), 'sha256': digest, 'files': files}
+
+
+def shipped():
+    """{'version', 'sha256'} of the bundle this PegaProx ships, None when it cannot be read."""
+    try:
+        b = bundle()
+    except BundleError:
+        return None
+    return {'version': b['version'], 'sha256': b['sha256']}
+
+
+def bundle_stamp(b=None):
+    """/etc/pegaprox/cetrafs/bundle.conf: the version and sha256 of the bundle written with
+    it, which the status script reads."""
+    b = b or bundle()
+    return '\n'.join([BUNDLE_HEADER, f'FORMAT={BUNDLE_FORMAT}', f"VERSION={b['version']}",
+                      f"SHA256={b['sha256']}"]) + '\n'
+
+
+def bundle_manifest(b=None):
+    """The stdin of BUNDLE_SCRIPT: every file of the bundle, the stamp last."""
+    b = b or bundle()
+    records = [(f['path'], f['mode'], f['data']) for f in b['files']]
+    records.append((BUNDLE_CONF, 0o644, bundle_stamp(b).encode('ascii')))
+    lines = [f'pegaprox-cetrafs-bundle {BUNDLE_FORMAT}']
+    for path, mode, data in records:
+        lines.append(f"file {path} {mode:04o} {_sha256(data)} {base64.b64encode(data).decode('ascii')}")
+    lines.append(f'end {len(records)}')
+    return '\n'.join(lines) + '\n'
+
+
+# the writer of the bundle. The paths and modes it takes are its own list, the same as
+# BUNDLE_FILES and the stamp; every record is checked before the first file is written, a
+# file goes to a temporary name next to its place and is renamed over the old one, and the
+# stamp comes last, after systemd read a changed unit file
+BUNDLE_SCRIPT = r"""set -uo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root; nothing on a node sets it
+ROOT=${PEGAPROX_CETRAFS_ROOT:-}
+STAMP=__BUNDLE_CONF__
+UNIT=__UNIT_FILE__
+_err() { echo "PP_ERR $1"; exit "${2:-3}"; }
+IFS= read -r head || _err no-manifest
+[ "$head" = 'pegaprox-cetrafs-bundle __FORMAT__' ] || _err manifest-format
+tmp=$(mktemp -d /tmp/pp-cetrafs-bundle-XXXXXXXX) || _err no-temp-dir 4
+trap 'rm -rf "$tmp"' EXIT
+n=0; end=
+paths=(); modes=()
+while IFS= read -r line; do
+  case $line in
+    'end '*) end=${line#end }; break ;;
+    'file '*) ;;
+    *) _err manifest-format ;;
+  esac
+  read -r _f p m s b x <<< "$line"
+  [ -z "${x:-}" ] || _err manifest-format
+  case "$p $m" in
+    '__MOUNT_SCRIPT__ 0755'|"$UNIT 0644"|"$STAMP 0644") ;;
+    *) _err path-refused ;;
+  esac
+  [[ $s =~ ^[0-9a-f]{64}$ ]] || _err manifest-format
+  n=$((n + 1))
+  [ "$n" -le 3 ] || _err manifest-format
+  printf '%s' "$b" | base64 -d > "$tmp/$n" 2>/dev/null || _err manifest-format
+  got=$(sha256sum < "$tmp/$n") || _err manifest-format
+  [ "${got%% *}" = "$s" ] || _err checksum
+  paths+=("$p"); modes+=("$m")
+done
+if [ "$n" -eq 0 ] || [ "$end" != "$n" ]; then _err manifest-cut; fi
+[ "${paths[$((n - 1))]}" = "$STAMP" ] || _err manifest-format
+changed=0; reload=0
+_put() {
+  local i=$1 p=$2 m=$3 t d w
+  t=$ROOT$p; d=${t%/*}
+  if [ -L "$t" ] || [ -L "$d" ]; then _err "link-refused $p"; fi
+  install -d -m 0755 "$d" || _err "write-failed $p" 5
+  if [ -f "$t" ] && cmp -s "$tmp/$i" "$t" && [ "$(stat -c %a "$t" 2>/dev/null)" = "${m#0}" ]; then
+    echo "unchanged $p"
+    return 0
+  fi
+  w=$(mktemp "$d/.pp-cetrafs.XXXXXXXX") || _err "write-failed $p" 5
+  if ! cat "$tmp/$i" > "$w" || ! chmod "$m" "$w"; then rm -f "$w"; _err "write-failed $p" 5; fi
+  if [ "$(id -u)" = 0 ]; then chown 0:0 "$w" || { rm -f "$w"; _err "write-failed $p" 5; }; fi
+  mv -f "$w" "$t" || { rm -f "$w"; _err "write-failed $p" 5; }
+  echo "written $p"
+  changed=$((changed + 1))
+  [ "$p" != "$UNIT" ] || reload=1
+}
+for ((i = 1; i < n; i++)); do _put "$i" "${paths[$((i - 1))]}" "${modes[$((i - 1))]}"; done
+if [ "$reload" = 1 ]; then
+  systemctl daemon-reload >/dev/null 2>&1 || _err daemon-reload-failed 5
+fi
+_put "$n" "$STAMP" 0644
+echo "PP_OK bundle $changed"
+"""
+for _k, _v in (('BUNDLE_CONF', BUNDLE_CONF), ('UNIT_FILE', UNIT_FILE), ('MOUNT_SCRIPT', MOUNT_SCRIPT),
+               ('FORMAT', str(BUNDLE_FORMAT))):
+    BUNDLE_SCRIPT = BUNDLE_SCRIPT.replace(f'__{_k}__', _v)
+
+_BUNDLE_ERRORS = {
+    'no-manifest': 'no manifest reached the node',
+    'manifest-format': 'the manifest is not one this writer reads',
+    'manifest-cut': 'the manifest did not come to its end',
+    'path-refused': 'the manifest names a path the writer does not write',
+    'checksum': 'a file of the bundle did not arrive as it was sent',
+    'link-refused': 'a file of the bundle or its directory is a symbolic link on the node',
+    'write-failed': 'a file of the bundle could not be written',
+    'daemon-reload-failed': 'systemd did not reload its units',
+    'no-temp-dir': 'no temporary directory on the node',
+}
+
+
+def bundle_result(rc, out, b=None):
+    """{'ok', 'version', 'changed', 'error_code', 'error'} of the writer's answer."""
+    lines = [ln.strip() for ln in str(out or '').splitlines() if ln.startswith(('PP_OK ', 'PP_ERR '))]
+    last = lines[-1].split() if lines else []
+    res = {'ok': False, 'version': None, 'changed': None, 'error_code': None, 'error': None}
+    if rc == 0 and len(last) == 3 and last[:2] == ['PP_OK', 'bundle'] and _int(last[2]) is not None:
+        res.update(ok=True, changed=_int(last[2]), version=(b or {}).get('version'))
+        return res
+    if len(last) >= 2 and last[0] == 'PP_ERR' and last[1] in _BUNDLE_ERRORS:
+        res.update(error_code=last[1], error=_BUNDLE_ERRORS[last[1]])
+        return res
+    res.update(error_code='unexpected', error='the node did not answer in time' if rc in (124, 255)
+               else f'the bundle writer ended with exit code {rc} and no result')
+    return res
+
+
+# ---------------------------------------------------------------------------
 # the install script
 # ---------------------------------------------------------------------------
 
@@ -188,8 +492,7 @@ FORCE=__FORCE__
 SUITE=__SUITE__
 KEYRING=__KEYRING__
 SRC=__SOURCE_FILE__
-PLUGIN=__PLUGIN_FILE__
-PKGS='__PACKAGES__'
+PKGS=(__PACKAGES__)
 
 _installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
 _version() { dpkg-query -W -f='${Version}' "$1" 2>/dev/null || echo '?'; }
@@ -212,14 +515,14 @@ case $kr in
 esac
 
 all=1
-for p in $PKGS; do _installed "$p" || all=0; done
-if [ "$FORCE" != 1 ] && [ "$all" = 1 ] && [ -f "$PLUGIN" ] && _built "$kr"; then
+for p in "${PKGS[@]}"; do _installed "$p" || all=0; done
+if [ "$FORCE" != 1 ] && [ "$all" = 1 ] && _built "$kr"; then
   echo "PP_OK already_installed $(_version cetrafs-dkms) $kr"; exit 0
 fi
 
 # the same repository under another Signed-By stops every apt-get update of the node
 for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-  [ -f "$f" ] && [ "$f" != "$SRC" ] || continue
+  if [ ! -f "$f" ] || [ "$f" = "$SRC" ]; then continue; fi
   if grep -qiE '^[^#]*cetrafs' "$f" 2>/dev/null; then echo "PP_ERR other-source ${f##*/}"; exit 3; fi
 done
 
@@ -292,7 +595,8 @@ fi
 
 # the first errors of the build say why, its last lines only that make gave up
 _mlog() {
-  m=$(ls -t /var/lib/dkms/cetrafs/*/build/make.log 2>/dev/null | head -n 1)
+  m=$(find /var/lib/dkms/cetrafs -path '*/build/make.log' -printf '%T@ %p\n' 2>/dev/null | sort -rn \
+      | head -n 1 | cut -d' ' -f2-)
   [ -n "$m" ] || return 0
   { grep -m 6 -E 'error:|not found|fatal' "$m" || tail -n 6 "$m"; } 2>/dev/null \
     | cut -c1-200 | tr -cd '[:print:]\n' | sed 's/^/apt: /'
@@ -300,9 +604,9 @@ _mlog() {
 
 # the DKMS build runs in the postinst of cetrafs-dkms; the checks below tell what came of it.
 # A build that fails there leaves the package half-configured, and every later apt run of the
-# node would stop on it: it goes again, the tools and the plugin stay for the next try
-apt-get install -y --no-install-recommends $PKGS >>"$tmp/apt.log" 2>&1
-for p in $PKGS; do
+# node would stop on it: it goes again, the tools stay for the next try
+apt-get install -y --no-install-recommends "${PKGS[@]}" >>"$tmp/apt.log" 2>&1
+for p in "${PKGS[@]}"; do
   _installed "$p" && continue
   if [ "$p" = cetrafs-dkms ] && dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -qE 'half-configured|unpacked'; then
     _mlog
@@ -313,12 +617,6 @@ for p in $PKGS; do
   echo "PP_ERR apt-install-failed $p"; exit 5
 done
 _built "$kr" || { _tail; echo "PP_ERR dkms-build-failed $kr"; exit 6; }
-[ -f "$PLUGIN" ] || { echo 'PP_ERR plugin-missing'; exit 6; }
-
-# PVE loads the storage plugins at start. A reload restarts the daemon in place, the way
-# pve-manager's own trigger does; a restart would stop the whole unit (KillMode=control-group),
-# tasks of the node such as a migration or a backup with it
-systemctl reload-or-try-restart pvedaemon pveproxy >/dev/null 2>&1 || true
 echo "PP_OK installed $(_version cetrafs-dkms) $kr"
 """
 
@@ -335,8 +633,7 @@ def install_script(repo_url=REPO_DEFAULT, key_url=KEY_DEFAULT, fingerprint=KEY_F
     values = {
         'REPO_URL': shlex.quote(repo_url), 'KEY_URL': shlex.quote(key_url), 'KEY_FPR': fpr,
         'FORCE': '1' if force is True else '0', 'SUITE': SUITE, 'KEYRING': KEYRING,
-        'SOURCE_FILE': SOURCE_FILE, 'PLUGIN_FILE': PLUGIN_FILE, 'PACKAGES': ' '.join(PACKAGES),
-        'PVE_MIN': str(PVE_MIN),
+        'SOURCE_FILE': SOURCE_FILE, 'PACKAGES': ' '.join(PACKAGES), 'PVE_MIN': str(PVE_MIN),
     }
     text = INSTALL_SCRIPT
     for key, val in values.items():
@@ -367,7 +664,6 @@ _INSTALL_ERRORS = {
     'headers-install-failed': 'the kernel headers could not be installed',
     'apt-install-failed': 'apt-get install failed',
     'dkms-build-failed': 'DKMS did not build cetrafs for the running kernel',
-    'plugin-missing': 'the storage plugin file is missing after the install',
     'no-temp-dir': 'no temporary directory on the node',
 }
 
@@ -455,6 +751,9 @@ if [ -d /sys/module/cetrafs ]; then
 else
   _p module no
 fi
+# the module the running kernel would load, built by DKMS or put there by hand
+v=$(timeout 10 modinfo -F version cetrafs 2>/dev/null | head -n 1)
+_p module_file "${v:--}"
 # the info of a mount answers without device I/O; the device itself is never read here
 o=$(timeout 10 findmnt -rn -t cetrafs -o MAJ:MIN,TARGET 2>/dev/null); rc=$?
 _p mounts_rc "$rc"
@@ -472,7 +771,60 @@ while read -r mm tgt; do
   _p info_rc "$d $?"
   while IFS=': ' read -r k v; do [ -n "$k" ] && _p info "$d $k ${v%% *}"; done <<< "$i"
 done <<< "$o"
-# a node without the plugin skips these sections: storage.cfg itself still names them
+# PegaProx's own: the stamp of the node bundle, the datastore confs and their units
+if [ -f __BUNDLE_CONF__ ]; then
+  bv=$(sed -n 's/^VERSION=//p' __BUNDLE_CONF__ 2>/dev/null | head -n 1)
+  bs=$(sed -n 's/^SHA256=//p' __BUNDLE_CONF__ 2>/dev/null | head -n 1)
+  _p bundle "${bv:--} ${bs:--}"
+else
+  _p bundle none
+fi
+for f in __BUNDLE_PATHS__; do
+  if [ -f "$f" ]; then _p bundle_file "$f yes"; else _p bundle_file "$f no"; fi
+done
+ids=()
+if [ -d __CONF_DIR__ ]; then
+  for f in __CONF_DIR__/*.conf; do
+    [ -f "$f" ] || continue
+    id=${f##*/}; id=${id%.conf}
+    [ "$id" != bundle ] || continue
+    [[ $id =~ ^[a-z][a-z0-9_.-]{0,62}[a-z0-9]$ ]] || continue
+    if [ "${#ids[@]}" -ge __CONFS_MAX__ ]; then _p confs_more yes; break; fi
+    ids+=("$id")
+    c=()
+    for k in STORAGE DEVICE UUID MOUNTPOINT; do
+      v=$(sed -n "s/^$k=//p" "$f" 2>/dev/null | head -n 1); v=${v//[![:graph:]]/?}
+      c+=("${v:--}")
+    done
+    _p conf "$id ${c[*]}"
+  done
+fi
+_p confs_rc 0
+if [ "${#ids[@]}" -gt 0 ]; then
+  us=(); for id in "${ids[@]}"; do us+=("pegaprox-cetrafs@$id.service"); done
+  o=$(timeout 15 systemctl show -p Id,ActiveState,UnitFileState -- "${us[@]}" 2>/dev/null); rc=$?
+  _p units_rc "$rc"
+  id=; a=; e=
+  while IFS= read -r l; do
+    case $l in
+      Id=*) id=${l#Id=} ;;
+      ActiveState=*) a=${l#ActiveState=} ;;
+      UnitFileState=*) e=${l#UnitFileState=} ;;
+      '') [ -z "$id" ] || _p unit "$id ${a:--} ${e:--}"; id=; a=; e= ;;
+    esac
+  done <<< "$o"$'\n'
+fi
+# a mount of a volume this node left uncleanly waits while the module watches its row; the
+# last of these kernel lines says whether that is still going on
+k=$(timeout 10 dmesg 2>/dev/null); rc=$?
+if [ "$rc" = 0 ]; then
+  l=$(printf '%s\n' "$k" | grep -E 'cetrafs.*(watching it [0-9]+ ?s|re-attached|mounted OK|mount success|unmounted)' | tail -n 1)
+  case $l in *'watching it'*) _p watching yes ;; *) _p watching no ;; esac
+else
+  _p watching -
+fi
+# the cetrafs sections of the upstream plugin: a node without it skips them, storage.cfg
+# itself still names them
 if [ -r /etc/pve/storage.cfg ]; then
   o=$(timeout 5 sed -n 's/^cetrafs:[[:space:]]*//p' /etc/pve/storage.cfg 2>/dev/null); rc=$?
   _p cfg_rc "$rc"
@@ -492,8 +844,10 @@ while IFS= read -r l; do [ -n "$l" ] && _p boot "$l"; done < <(printf '%s\n' "$o
 
 def _status_script():
     text = _STATUS_BODY
-    for key, val in (('HEADER', HEADER), ('ALL_PACKAGES', ' '.join(PACKAGES + (UI_PACKAGE,))),
-                     ('SOURCE_FILE', SOURCE_FILE), ('KEYRING', KEYRING), ('PLUGIN_FILE', PLUGIN_FILE)):
+    for key, val in (('HEADER', HEADER), ('ALL_PACKAGES', ' '.join(READ_PACKAGES)),
+                     ('SOURCE_FILE', SOURCE_FILE), ('KEYRING', KEYRING), ('PLUGIN_FILE', PLUGIN_FILE),
+                     ('BUNDLE_CONF', BUNDLE_CONF), ('CONF_DIR', CONF_DIR), ('CONFS_MAX', str(CONFS_MAX)),
+                     ('BUNDLE_PATHS', ' '.join(p for _s, p, _m in BUNDLE_FILES))):
         text = text.replace(f'__{key}__', val)
     if BOOT_FUNCTION:
         text = BOOT_FUNCTION + text + _STATUS_BOOT
@@ -502,11 +856,13 @@ def _status_script():
 
 STATUS_SCRIPT = _status_script()
 
-_SINGLE = frozenset({'pve', 'kernel', 'source', 'keyring', 'plugin', 'module', 'module_version', 'dkms_rc',
-                     'mounts_rc', 'cfg_rc', 'boot_rc', 'param.stale_secs', 'param.hb_interval_secs'}
-                    | {f'pkg.{p}' for p in PACKAGES + (UI_PACKAGE,)})
-_MULTI = frozenset(('dkms', 'mount', 'info', 'info_rc', 'cfg', 'boot'))
-_MULTI_MAX = {'dkms': 64, 'mount': 64, 'info': 192, 'info_rc': 64, 'cfg': 64, 'boot': 80}
+_SINGLE = frozenset({'pve', 'kernel', 'source', 'keyring', 'plugin', 'module', 'module_version', 'module_file',
+                     'dkms_rc', 'mounts_rc', 'cfg_rc', 'boot_rc', 'param.stale_secs', 'param.hb_interval_secs',
+                     'bundle', 'confs_rc', 'confs_more', 'units_rc', 'watching'}
+                    | {f'pkg.{p}' for p in READ_PACKAGES})
+_MULTI = frozenset(('dkms', 'mount', 'info', 'info_rc', 'cfg', 'boot', 'bundle_file', 'conf', 'unit'))
+_MULTI_MAX = {'dkms': 64, 'mount': 64, 'info': 192, 'info_rc': 64, 'cfg': 64, 'boot': 80, 'bundle_file': 8,
+              'conf': CONFS_MAX, 'unit': CONFS_MAX}
 _KEY = re.compile(r'[a-z][a-z0-9_.-]{0,47}')
 
 
@@ -655,6 +1011,69 @@ def _boot(multi, single):
     return ocfs2_kernels.next_boot(ocfs2_probe.parse_boot(sec))
 
 
+def _bundle(single, multi):
+    """{'present', 'version', 'sha256'} of the stamp and the files, None when not said."""
+    stamp, files = single.get('bundle'), multi.get('bundle_file')
+    if stamp is None or files is None:
+        return None
+    have = {}
+    for ln in files:
+        path, _sp, flag = ln.rpartition(' ')
+        have[path] = _flag(flag)
+    if any(have.get(p) is None for _s, p, _m in BUNDLE_FILES):
+        return None
+    if stamp == 'none':
+        return {'present': False, 'version': None, 'sha256': None}
+    ver, _sp, sha = stamp.partition(' ')
+    present = all(have[p] for _s, p, _m in BUNDLE_FILES)
+    return {'present': present, 'version': _int(ver, 999999), 'sha256': sha if _SHA.fullmatch(sha) else None}
+
+
+def _confs(single, multi):
+    """{storeid: {'storage', 'device', 'uuid', 'mountpoint'}} of the datastore confs, None
+    when they could not be read. A value the conf does not carry in its form is None."""
+    if _int(single.get('confs_rc')) != 0 or multi.get('conf') is None or single.get('confs_more') == 'yes':
+        return None
+    out = {}
+    for ln in multi['conf']:
+        parts = ln.split(' ')
+        if len(parts) != 5 or not STOREID_RE.fullmatch(parts[0]) or parts[0] in out:
+            continue
+        sid, st, dev, uuid, mp = parts
+        try:
+            dev = check_device(dev)
+        except ValueError:
+            dev = None
+        out[sid] = {'storage': st if STOREID_RE.fullmatch(st) else None, 'device': dev,
+                    'uuid': uuid if UUID_RE.fullmatch(uuid) else None,
+                    'mountpoint': mp if re.fullmatch(r'/mnt/pve/[A-Za-z0-9_.-]{1,64}', mp) else None}
+    return out
+
+
+_UNIT_ID = re.compile(r'pegaprox-cetrafs@([a-z][a-z0-9_.-]{0,62}[a-z0-9])\.service')
+_ACTIVE = ('active', 'activating', 'deactivating', 'inactive', 'failed', 'reloading', 'maintenance', 'refreshing')
+
+
+def _units(single, multi, confs):
+    """{storeid: {'active', 'enabled'}} of the units of the confs, None when not read."""
+    if confs is None:
+        return None
+    if not confs:
+        return {}
+    if _int(single.get('units_rc')) != 0 or multi.get('unit') is None:
+        return None
+    out = {}
+    for ln in multi['unit']:
+        parts = ln.split(' ')
+        m = _UNIT_ID.fullmatch(parts[0]) if len(parts) == 3 else None
+        if not m:
+            continue
+        act = parts[1] if parts[1] in _ACTIVE else None
+        en = parts[2] if re.fullmatch(r'[a-z-]{1,32}', parts[2]) else None
+        out[m.group(1)] = {'active': act, 'enabled': en}
+    return out
+
+
 def unreadable(node, error):
     return {'node': node, 'readable': False, 'error': error}
 
@@ -682,6 +1101,8 @@ def node_facts(node, out):
         cfg = sorted({c for c in multi['cfg'] if _STORAGE_ID.fullmatch(c)})
     mod = _flag(single.get('module'))
     mv = single.get('module_version')
+    mf = single.get('module_file')
+    confs = _confs(single, multi)
     return {
         'node': node, 'readable': True, 'error': None,
         'pve_major': _int(single.get('pve'), 99),
@@ -690,7 +1111,7 @@ def node_facts(node, out):
         'next_kernel': nxt,
         'next_kernel_source': nb.get('source') or 'unknown',
         'next_kernel_supported': kernel_supported(nxt),
-        'packages': {p: _package(single.get(f'pkg.{p}')) for p in PACKAGES + (UI_PACKAGE,)},
+        'packages': {p: _package(single.get(f'pkg.{p}')) for p in READ_PACKAGES},
         'apt_source': single.get('source') if single.get('source') in ('pegaprox', 'other', 'none') else None,
         'keyring': _flag(single.get('keyring')),
         'plugin': _flag(single.get('plugin')),
@@ -704,14 +1125,48 @@ def node_facts(node, out):
         'module': {
             'loaded': mod,
             'version': mv if mod and isinstance(mv, str) and _PKG_VERSION.fullmatch(mv) else None,
+            # what modinfo finds for the running kernel: '-' is none, a missing line unknown
+            'file': None if mf is None else mf != '-',
+            'file_version': mf if isinstance(mf, str) and mf != '-' and _PKG_VERSION.fullmatch(mf) else None,
         },
         'params': {
             'stale_secs': _int(single.get('param.stale_secs')) if mod else None,
             'hb_interval_secs': _int(single.get('param.hb_interval_secs')) if mod else None,
         },
         'mounts': _mounts(multi, single),
+        'bundle': _bundle(single, multi),
+        'confs': confs,
+        'units': _units(single, multi, confs),
+        'watching': _flag(single.get('watching')),
         'storage_cfg': cfg,
     }
+
+
+def module_ready(f):
+    """True when the node has a cetrafs module for its running kernel (loaded, built by DKMS or
+    one modinfo finds), False when it has none, None when that could not be told."""
+    if not isinstance(f, dict) or not f.get('readable'):
+        return None
+    mod, built = f.get('module') or {}, (f.get('dkms') or {}).get('running')
+    if mod.get('loaded') is True or built is True or mod.get('file') is True:
+        return True
+    if mod.get('loaded') is False and built is False and mod.get('file') is False:
+        return False
+    return None
+
+
+def running_version(f):
+    """The version of the module the node runs, or would load: None when not known."""
+    mod = (f or {}).get('module') or {}
+    return mod.get('version') if mod.get('loaded') else mod.get('file_version')
+
+
+def bundle_current(f, ship):
+    """True when the node has the bundle PegaProx ships, False when not, None when unknown."""
+    b = (f or {}).get('bundle')
+    if b is None or ship is None:
+        return None
+    return bool(b['present'] and b['version'] == ship['version'] and b['sha256'] == ship['sha256'])
 
 
 # ---------------------------------------------------------------------------
@@ -723,20 +1178,53 @@ def _norm(path):
     return p or '/'
 
 
-def storage_entry(e):
-    """The parts of a PVE storage entry of type cetrafs the status reads, None for another."""
+def _nodes_of(entry):
+    nodes = sorted({n.strip() for n in str(entry.get('nodes') or '').split(',') if n.strip()})
+    return nodes or None
+
+
+def _disabled(entry):
+    return str(entry.get('disable', '0')).strip().lower() in _TRUE
+
+
+def plugin_entry(e):
+    """A PVE storage of the upstream plugin's type, the parts the status reports, None for another."""
     if not isinstance(e, dict) or e.get('type') != 'cetrafs' or not _STORAGE_ID.fullmatch(str(e.get('storage') or '')):
         return None
     sid = e['storage']
-    nodes = sorted({n.strip() for n in str(e.get('nodes') or '').split(',') if n.strip()})
     return {
         'storage': sid,
-        'device': e.get('cetrafs-device') if isinstance(e.get('cetrafs-device'), str) else None,
-        'base': e.get('base') if isinstance(e.get('base'), str) else None,
         'path': e.get('path') if isinstance(e.get('path'), str) and e['path'].startswith('/') else f'/mnt/pve/{sid}',
-        'nodes': nodes or None,
-        'disabled': str(e.get('disable', '0')).strip() in ('1', 'true', 'yes', 'on'),
+        'nodes': _nodes_of(e),
+        'disabled': _disabled(e),
         'source': 'api',
+    }
+
+
+def datastore_entry(e, named):
+    """The PegaProx datastore a PVE storage entry is, None when it is none: a directory storage
+    whose id and path a conf on some node names. named {storeid: [(node, conf)]}."""
+    if not isinstance(e, dict) or e.get('type') != 'dir':
+        return None
+    sid = e.get('storage')
+    if not isinstance(sid, str) or not STOREID_RE.fullmatch(sid) or sid in RESERVED_STOREIDS:
+        return None
+    path = _norm(e.get('path'))
+    match = [(n, c) for n, c in named.get(sid) or () if c.get('storage') == sid and c.get('mountpoint') == path]
+    if path != f'{MOUNT_BASE}/{sid}' or not match:
+        return None
+    devices = sorted({c['device'] for _n, c in match if c.get('device')})
+    uuids = sorted({c['uuid'] for _n, c in match if c.get('uuid')})
+    return {
+        'storage': sid,
+        'path': path,
+        'nodes': _nodes_of(e),
+        'disabled': _disabled(e),
+        'device': devices[0] if len(devices) == 1 else None,
+        'uuid': uuids[0] if len(uuids) == 1 else None,
+        'snapshot_mode': snapshot_mode_of(e),
+        'preallocation': str(e.get('preallocation') or '').strip() or PREALLOC_DEFAULT,
+        'confs_on': sorted({n for n, _c in match}),
     }
 
 
@@ -748,18 +1236,22 @@ def _in_use(f):
     if not f.get('readable'):
         return False
     pk = f.get('packages') or {}
-    return bool(f.get('plugin') or (f.get('module') or {}).get('loaded')
-                or any((pk.get(p) or {}).get('installed') for p in PACKAGES))
+    return bool(f.get('plugin') or (f.get('module') or {}).get('loaded') or f.get('confs')
+                or any((pk.get(p) or {}).get('installed') for p in PACKAGES + (PLUGIN_PACKAGE,)))
 
 
-def evaluate(cluster_nodes, facts, storages):
-    """{'state', 'in_use', 'items', 'unknown', 'storages'} of a cluster.
+def evaluate(cluster_nodes, facts, storages, ship=None):
+    """{'state', 'in_use', 'items', 'unknown', 'datastores', 'plugin_storages', 'orphans'} of a
+    cluster.
 
     cluster_nodes {node: online}, facts {node: node_facts()} (a node left out is unknown),
-    storages the PVE storage entries of type cetrafs, None when the list could not be read.
-    A storage that only the storage.cfg of a node names (PVE skips a type it has no plugin
-    for, so the API may not list it) counts too, on every node. What could not be read goes
-    into unknown and never counts as fine: state is 'ok' only when everything was read."""
+    storages every PVE storage entry the cluster API lists, None when the list could not be
+    read, ship what shipped() says of the bundle of this PegaProx. A datastore is a directory
+    storage that the conf of a node names with its id and path. A storage of type cetrafs
+    (the upstream plugin) is reported, from the API and from the storage.cfg of the nodes,
+    which names it where PVE skips a type it has no plugin for. What could not be read goes
+    into unknown and never counts as fine: state is 'ok' only when everything was read, and
+    a node nobody read says nothing worse than unknown."""
     unknown, items = [], []
 
     def unk(node, what, why):
@@ -768,53 +1260,79 @@ def evaluate(cluster_nodes, facts, storages):
             unknown.append(e)
 
     nodes = sorted(cluster_nodes or {})
-    known = {}
-    if storages is None:
-        unk(None, 'storages', 'Proxmox VE did not list the storages')
-    for e in storages or ():
-        s = storage_entry(e)
-        if s:
-            known[s['storage']] = s
+    readable = {}
     for n in nodes:
         f = facts.get(n)
         if not f or not f.get('readable'):
             unk(n, 'node', (f or {}).get('error') or 'no answer')
+        else:
+            readable[n] = f
+    if storages is None:
+        unk(None, 'storages', 'Proxmox VE did not list the storages')
+    named = {}
+    for n, f in readable.items():
+        if f.get('confs') is None:
+            unk(n, 'confs', 'the cetrafs datastore confs could not be read')
             continue
+        for sid, c in f['confs'].items():
+            named.setdefault(sid, []).append((n, c))
+    datastores, plugin = [], {}
+    for e in storages or ():
+        d = datastore_entry(e, named)
+        if d:
+            datastores.append(d)
+        p = plugin_entry(e)
+        if p:
+            plugin[p['storage']] = p
+    for n, f in readable.items():
         if f.get('storage_cfg') is None:
             unk(n, 'storage.cfg', 'the cetrafs sections of storage.cfg could not be read')
         for sid in f.get('storage_cfg') or ():
-            if sid not in known:
-                known[sid] = {'storage': sid, 'device': None, 'base': None, 'path': f'/mnt/pve/{sid}',
-                              'nodes': None, 'disabled': False, 'source': 'storage.cfg'}
-    used = sorted(known.values(), key=lambda s: s['storage'])
-    by_node = {}
-    for s in used:
-        if s['disabled']:
-            continue
-        for n in (s['nodes'] or nodes):
-            if n in cluster_nodes:
-                by_node.setdefault(n, []).append(s['storage'])
-    in_use = bool(used) or any(_in_use(f) for f in facts.values() if isinstance(f, dict))
+            if sid not in plugin:
+                plugin[sid] = {'storage': sid, 'path': f'/mnt/pve/{sid}', 'nodes': None, 'disabled': False,
+                               'source': 'storage.cfg'}
+    datastores.sort(key=lambda d: d['storage'])
+    plugin_storages = sorted(plugin.values(), key=lambda s: s['storage'])
+    ours = {d['storage'] for d in datastores}
+    orphans = [] if storages is None else [
+        {'storage': sid, 'nodes': sorted({n for n, _c in got})} for sid, got in sorted(named.items())
+        if sid not in ours]
+    in_use = bool(datastores or plugin_storages or orphans) or any(_in_use(f) for f in readable.values())
     if in_use:
         items.append(item('cetrafs_experimental', text=PUBLIC_TEXT['cetrafs_experimental']))
+    for p in plugin_storages:
+        items.append(item('cetrafs_plugin_storage', storage=p['storage'],
+                          text=f"{p['storage']} is a storage of the upstream cetrafs plugin type. PegaProx does not "
+                               f"manage it, and Veeam and Commvault do not back up VMs on custom storage types; a "
+                               f"cetrafs datastore of PegaProx is a directory storage instead.",
+                          source=p['source']))
+    if datastores and ship is None:
+        unk(None, 'bundle', 'the cetrafs node bundle of this PegaProx could not be read')
 
-    for n in nodes:
-        f = facts.get(n) or {}
-        if not f.get('readable'):
+    by_node = {}
+    for d in datastores:
+        if d['disabled']:
             continue
-        sids = by_node.get(n) or []
-        if sids:
+        for n in (d['nodes'] or nodes):
+            if n in cluster_nodes:
+                by_node.setdefault(n, []).append(d)
+    paths = {_norm(s['path']): s['storage'] for s in plugin_storages}
+    paths.update({d['path']: d['storage'] for d in datastores})
+    for n in nodes:
+        f = readable.get(n)
+        if f is None:
+            continue
+        ds = by_node.get(n) or []
+        if ds:
+            sids = [d['storage'] for d in ds]
             _node_items(n, f, sids, items, unk)
-        # a node no cetrafs storage is for needs no plugin: Proxmox VE skipping the section
-        # there is what the storage's node list asks for
-        if in_use and sids:
-            if f.get('plugin') is False:
-                items.append(item('cetrafs_plugin_missing', node=n,
-                                  text=f'{n} has no cetrafs storage plugin: Proxmox VE there skips the cetrafs '
-                                       f'sections of storage.cfg.', storages=sids))
-            elif f.get('plugin') is None:
-                unk(n, 'plugin', 'whether the storage plugin is installed could not be read')
-        _mount_items(n, f, used, items, unk)
+            _bundle_items(n, f, sids, ship, items, unk)
+            for d in ds:
+                _datastore_items(n, f, d, items, unk)
+        _mount_items(n, f, paths, items, unk)
+    for d in datastores:
+        if not d['disabled']:
+            _version_items(d, [n for n in (d['nodes'] or nodes) if n in readable], readable, items)
 
     worst = max((_RANK[i['severity']] for i in items), default=0)
     if worst == 3:
@@ -825,7 +1343,8 @@ def evaluate(cluster_nodes, facts, storages):
         state = 'unknown'
     else:
         state = 'ok' if in_use else 'unused'
-    return {'state': state, 'in_use': in_use, 'items': items, 'unknown': unknown, 'storages': used}
+    return {'state': state, 'in_use': in_use, 'items': items, 'unknown': unknown, 'datastores': datastores,
+            'plugin_storages': plugin_storages, 'orphans': orphans}
 
 
 def _node_items(n, f, sids, items, unk):
@@ -836,15 +1355,12 @@ def _node_items(n, f, sids, items, unk):
                                f'mount {names}.', kernel=kern, storages=sids))
     elif f.get('kernel_supported') is None:
         unk(n, 'kernel', 'the running kernel could not be read')
-    loaded = (f.get('module') or {}).get('loaded')
-    built = (f.get('dkms') or {}).get('running')
-    if loaded is True or built is True:
-        pass
-    elif loaded is False and built is False:
+    ready = module_ready(f)
+    if ready is False:
         items.append(item('cetrafs_module_missing', node=n,
                           text=f'{n} has no cetrafs module for its running kernel {kern}: it cannot mount {names}.',
                           kernel=kern, storages=sids))
-    else:
+    elif ready is None:
         unk(n, 'module', 'whether a cetrafs module exists for the running kernel could not be read')
     nxt = f.get('next_kernel')
     if nxt and nxt != kern:
@@ -861,12 +1377,93 @@ def _node_items(n, f, sids, items, unk):
                               kernel=nxt, reason='not_built', storages=sids))
 
 
-def _mount_items(n, f, used, items, unk):
+def _bundle_items(n, f, sids, ship, items, unk):
+    b = f.get('bundle')
+    if b is None:
+        unk(n, 'bundle', 'the cetrafs node scripts of the node could not be read')
+        return
+    if ship is None:
+        return
+    names = ', '.join(sids)
+    if not b['present']:
+        items.append(item('cetrafs_scripts_outdated', node=n,
+                          text=f'{n} has no cetrafs node scripts of PegaProx (or not all of them): its unit cannot '
+                               f'mount {names} at the next boot. Update the node scripts.',
+                          reason='missing', have=None, want=ship['version'], storages=sids))
+    elif b['version'] != ship['version']:
+        items.append(item('cetrafs_scripts_outdated', node=n,
+                          text=f"{n} has the cetrafs node scripts of bundle {b['version']}, this PegaProx ships "
+                               f"{ship['version']}. Update the node scripts.",
+                          reason='version', have=b['version'], want=ship['version'], storages=sids))
+    elif b['sha256'] != ship['sha256']:
+        items.append(item('cetrafs_scripts_outdated', node=n,
+                          text=f"{n} has cetrafs node scripts of bundle {b['version']} that differ from the ones "
+                               f"this PegaProx ships. Update the node scripts.",
+                          reason='changed', have=b['version'], want=ship['version'], storages=sids))
+
+
+def _datastore_items(n, f, d, items, unk):
+    """Whether the node has mounted the datastore, or is still at it."""
+    sid, confs = d['storage'], f.get('confs')
+    if confs is None:
+        return
+    c = confs.get(sid)
+    if not c or c.get('storage') != sid or c.get('mountpoint') != d['path']:
+        items.append(item('cetrafs_mount_missing', storage=sid, node=n,
+                          text=f'{n} is a node of {sid} in Proxmox VE but has no cetrafs conf for it: PegaProx did not '
+                               f'set the datastore up there. Remove the datastore and add it again with this node.',
+                          reason='no_conf', unit=None))
+        return
+    mounts = f.get('mounts')
+    if mounts is None:
+        return
+    if any(_norm(m.get('target')) == d['path'] for m in mounts):
+        return
+    units = f.get('units')
+    u = units.get(sid) if units is not None else None
+    if u is None or u.get('active') is None:
+        unk(n, 'unit', f'the state of the unit of {sid} could not be read')
+        return
+    if u['active'] == 'activating':
+        reg = f.get('watching') is True
+        items.append(item('cetrafs_mount_waiting', storage=sid, node=n,
+                          text=(f'{n} is still mounting {sid}: this node left the volume uncleanly, and the module '
+                                f'watches its row for 2 minutes before it mounts; guests on {sid} start after that.'
+                                if reg else
+                                f'{n} is still mounting {sid}: its unit waits for the device; it mounts within '
+                                f'about 2 minutes or fails.'),
+                          reason='registration' if reg else 'starting', unit='activating'))
+        return
+    failed = u['active'] == 'failed'
+    off = f" and {u['enabled']}" if u.get('enabled') and u['enabled'] != 'enabled' else ''
+    items.append(item('cetrafs_mount_missing', storage=sid, node=n,
+                      text=(f'{sid} is not mounted on {n}: its unit failed (journalctl -u pegaprox-cetrafs@{sid} '
+                            f'says why); guests there cannot use the datastore.' if failed else
+                            f"{sid} is not mounted on {n} and its unit is {u['active']}{off}: guests there cannot "
+                            f"use the datastore."),
+                      reason='unit_failed' if failed else 'not_mounted', unit=u['active']))
+
+
+def _version_items(d, dnodes, readable, items):
+    vers = {}
+    for n in dnodes:
+        v = running_version(readable[n])
+        if v:
+            vers[n] = v
+    if len(set(vers.values())) > 1:
+        listed = ', '.join(f'{n} {v}' for n, v in sorted(vers.items()))
+        items.append(item('cetrafs_version_mixed', storage=d['storage'],
+                          text=f"The nodes of {d['storage']} run different cetrafs module versions ({listed}). Bring "
+                               f"them to one version; a node installed by hand without the apt source gets no "
+                               f"updates.",
+                          versions=dict(sorted(vers.items())), nodes=sorted(vers)))
+
+
+def _mount_items(n, f, paths, items, unk):
     mounts = f.get('mounts')
     if mounts is None:
         unk(n, 'mounts', 'the cetrafs mounts could not be read')
         return
-    paths = {_norm(s['path']): s['storage'] for s in used}
     for m in mounts:
         sid = paths.get(_norm(m.get('target')))
         dev = m.get('device')
@@ -889,13 +1486,14 @@ def _mount_items(n, f, used, items, unk):
 # what a caller without cluster.admin sees
 # ---------------------------------------------------------------------------
 
-_PUBLIC_ARGS = ('reason', 'count', 'storages')
+_PUBLIC_ARGS = ('reason', 'count', 'storages', 'unit', 'nodes', 'source')
 
 
 def public_view(answer):
     """The status without kernels, versions, devices, paths or errors: codes, nodes,
     storages and fixed texts, as the OCFS2 status gives such a caller."""
     nodes = {}
+    ship = answer.get('bundle')
     for n, f in (answer.get('nodes') or {}).items():
         if not f.get('readable'):
             nodes[n] = {'readable': False}
@@ -903,10 +1501,13 @@ def public_view(answer):
         pk = f.get('packages') or {}
         nodes[n] = {
             'readable': True,
-            'packages': {p: (pk.get(p) or {}).get('installed') for p in PACKAGES},
+            'packages': {p: (pk.get(p) or {}).get('installed') for p in READ_PACKAGES},
             'plugin': f.get('plugin'),
             'module_loaded': (f.get('module') or {}).get('loaded'),
+            'module_ready': module_ready(f),
             'kernel_supported': f.get('kernel_supported'),
+            'bundle_current': bundle_current(f, ship),
+            'datastores': None if f.get('confs') is None else sorted(f['confs']),
             'mounts': None if f.get('mounts') is None else len(f['mounts']),
         }
     return {
@@ -918,11 +1519,225 @@ def public_view(answer):
                    'args': {k: v for k, v in (i.get('args') or {}).items() if k in _PUBLIC_ARGS}}
                   for i in answer.get('items') or ()],
         'unknown': [{'node': u.get('node'), 'what': u.get('what')} for u in answer.get('unknown') or ()],
-        'storages': [{'storage': s['storage'], 'nodes': s.get('nodes'), 'disabled': s.get('disabled'),
-                      'source': s.get('source')} for s in answer.get('storages') or ()],
+        'datastores': [{'storage': d['storage'], 'nodes': d.get('nodes'), 'disabled': d.get('disabled'),
+                        'snapshot_mode': d.get('snapshot_mode'), 'preallocation': d.get('preallocation')}
+                       for d in answer.get('datastores') or ()],
+        'plugin_storages': [{'storage': s['storage'], 'nodes': s.get('nodes'), 'disabled': s.get('disabled'),
+                             'source': s.get('source')} for s in answer.get('plugin_storages') or ()],
+        'orphans': [{'storage': o['storage'], 'nodes': o.get('nodes')} for o in answer.get('orphans') or ()],
+        'bundle': None if not ship else {'version': ship.get('version')},
         'nodes': nodes,
         'details': False,
     }
+
+
+# ---------------------------------------------------------------------------
+# one datastore on one node
+# ---------------------------------------------------------------------------
+
+# stdin: "<action> <storeid>", then for check the device, for up the conf text. Every answer
+# ends in one PP_OK or PP_ERR line; check says what it found in key=value lines before it,
+# a failed start the last lines of the unit's journal ("log: "), a busy stop who holds the
+# mount ("holder: ")
+NODE_SCRIPT = r"""set -uo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root and its own commands first; nothing on a node sets these
+ROOT=${PEGAPROX_CETRAFS_ROOT:-}
+PATH=${PEGAPROX_CETRAFS_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+STOREID_RX='^[a-z][a-z0-9_.-]{0,62}[a-z0-9]$'
+DEVICE_RX='^/dev/(disk/by-id/(wwn-|scsi-|dm-uuid-mpath-|dm-name-)[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}|mapper/[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})$'
+UUID_RX='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+_err() { echo "PP_ERR $1"; exit "${2:-3}"; }
+_p() { local v=${2//[![:print:]]/?}; printf '%s=%s\n' "$1" "${v:0:300}"; }
+IFS=' ' read -r ACTION ID REST || _err no-request
+[ -z "${REST:-}" ] || _err no-request
+if ! [[ ${ID:-} =~ $STOREID_RX ]] || [ "$ID" = bundle ]; then _err bad-id; fi
+UNIT="pegaprox-cetrafs@$ID.service"
+MP=/mnt/pve/$ID
+DIR=$ROOT__CONF_DIR__
+CONF=$DIR/$ID.conf
+MOUNT=$ROOT__MOUNT_SCRIPT__
+
+is_block() { [ "$(stat -L -c %F -- "$1" 2>/dev/null)" = 'block special file' ]; }
+fstype_at() { findmnt -rn -o FSTYPE --mountpoint "$MP" 2>/dev/null | head -n 1; }
+journal() {
+  timeout 10 journalctl -b -u "$UNIT" -n 12 -o cat --no-pager 2>/dev/null | cut -c1-300 \
+    | tr -cd '[:print:]\n' | sed 's/^/log: /'
+}
+holders() {
+  timeout -k 2 15 fuser -vm "$MP" 2>&1 | head -n 20 | cut -c1-200 | tr -cd '[:print:]\n' | sed 's/^/holder: /'
+}
+mounted() { [ "$(fstype_at)" = cetrafs ]; }
+props() { timeout 10 udevadm info --query=property --name="$1" 2>/dev/null; }
+
+do_check() {
+  local dev d pr fs uu l
+  IFS= read -r dev || dev=
+  if ! [[ $dev =~ $DEVICE_RX ]] || [[ $dev == *..* ]] || [ "$dev" = /dev/mapper/control ]; then _err device-path; fi
+  d=
+  if [ -e "$ROOT$dev" ]; then d=$(readlink -f -- "$ROOT$dev"); fi
+  if [ -n "$d" ] && is_block "$d"; then
+    _p device yes
+    _p kname "${d##*/}"
+    pr=$(props "${d#"$ROOT"}")
+    if ! printf '%s\n' "$pr" | grep -q '^ID_FS_TYPE='; then
+      # udev names a cetrafs volume once cetrafs-tools is there; a device it saw before gets one more look
+      timeout 15 udevadm trigger --action=change -- "${d#"$ROOT"}" >/dev/null 2>&1 || true
+      timeout 25 udevadm settle -t 20 >/dev/null 2>&1 || true
+      pr=$(props "${d#"$ROOT"}")
+    fi
+    fs=$(printf '%s\n' "$pr" | sed -n 's/^ID_FS_TYPE=//p' | head -n 1)
+    uu=$(printf '%s\n' "$pr" | sed -n 's/^ID_FS_UUID=//p' | head -n 1)
+    _p fstype "${fs:--}"
+    _p uuid "${uu:--}"
+    if [[ $uu =~ $UUID_RX ]] && [ -e "$ROOT/dev/disk/by-uuid/$uu" ]; then
+      l=$(readlink -f -- "$ROOT/dev/disk/by-uuid/$uu")
+      if [ "$l" = "$d" ]; then _p link same; else _p link other; fi
+    else
+      _p link none
+    fi
+    # mounted anywhere on this node: a source of the mount table that ends at the same device
+    # node (a multipath map is listed by its /dev/mapper name)
+    l=
+    while read -r src tgt; do
+      case $src in /dev/*) ;; *) continue ;; esac
+      if [ "$(readlink -f -- "$ROOT$src" 2>/dev/null)" = "$d" ]; then l=$tgt; break; fi
+    done < <(timeout 10 findmnt -rn -o SOURCE,TARGET 2>/dev/null)
+    _p used_at "${l:--}"
+  else
+    _p device no
+  fi
+  l=$(fstype_at); _p mp "${l:--}"
+  if [ -e "$CONF" ]; then _p conf yes; else _p conf no; fi
+  l=$(timeout 10 systemctl is-active "$UNIT" 2>/dev/null); _p unit "${l:--}"
+  echo 'PP_OK check'
+}
+
+do_up() {
+  local text line k v seen=' ' tmp
+  text=$(head -c 4096)
+  while IFS= read -r line; do
+    case $line in ''|'#'*) continue ;; esac
+    k=${line%%=*}; v=${line#*=}
+    case $seen in *" $k "*) _err conf-invalid ;; esac
+    seen="$seen$k "
+    case $k in
+      FORMAT) [ "$v" = 1 ] || _err conf-invalid ;;
+      STORAGE) [ "$v" = "$ID" ] || _err conf-invalid ;;
+      DEVICE) if ! [[ $v =~ $DEVICE_RX ]] || [[ $v == *..* ]] || [ "$v" = /dev/mapper/control ]; then _err conf-invalid; fi ;;
+      UUID) [[ $v =~ $UUID_RX ]] || _err conf-invalid ;;
+      MOUNTPOINT) [ "$v" = "$MP" ] || _err conf-invalid ;;
+      *) _err conf-invalid ;;
+    esac
+  done <<< "$text"
+  [ "$seen" = ' FORMAT STORAGE DEVICE UUID MOUNTPOINT ' ] || _err conf-invalid
+  [ -x "$MOUNT" ] || _err bundle-missing
+  if [ -L "$DIR" ] || [ -L "$CONF" ]; then _err conf-dir; fi
+  install -d -m 0755 "$DIR" || _err conf-dir 5
+  tmp=$(mktemp "$DIR/.$ID.XXXXXXXX") || _err write-failed 5
+  if ! printf '%s\n' "$text" > "$tmp" || ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$CONF"; then
+    rm -f "$tmp"; _err write-failed 5
+  fi
+  systemctl enable "$UNIT" >/dev/null 2>&1 || { journal; _err enable-failed 5; }
+  do_start
+}
+
+do_start() {
+  local rc=0
+  [ -f "$CONF" ] || _err conf-missing
+  timeout 330 systemctl start "$UNIT" >/dev/null 2>&1 || rc=$?
+  if mounted; then echo "PP_OK mounted"; return 0; fi
+  journal
+  _err "start-failed $rc" 5
+}
+
+do_stop() {
+  timeout 150 systemctl stop "$UNIT" >/dev/null 2>&1 || true
+  # a stop the mount refused leaves the unit failed, and systemd runs no ExecStop for a failed
+  # unit again: once nothing holds the mount any more, the same unmount runs from here, still
+  # without -l or -f
+  if mounted && [ "$(timeout 10 systemctl is-active "$UNIT" 2>/dev/null)" != active ]; then
+    timeout 150 "$MOUNT" stop "$ID" >/dev/null 2>&1 || true
+    timeout 30 systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
+  fi
+  if mounted; then holders; _err still-mounted 5; fi
+  echo 'PP_OK stopped'
+}
+
+do_drop() {
+  if mounted; then holders; _err mounted 5; fi
+  timeout 30 systemctl disable "$UNIT" >/dev/null 2>&1 || true
+  timeout 30 systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
+  if [ "$(timeout 10 systemctl is-enabled "$UNIT" 2>/dev/null)" = enabled ]; then _err disable-failed 5; fi
+  rm -f -- "$CONF" || _err write-failed 5
+  echo 'PP_OK dropped'
+}
+
+case ${ACTION:-} in
+  check) do_check ;;
+  up) do_up ;;
+  start) do_start ;;
+  stop) do_stop ;;
+  drop) do_drop ;;
+  *) _err no-request ;;
+esac
+""".replace('__CONF_DIR__', CONF_DIR).replace('__MOUNT_SCRIPT__', MOUNT_SCRIPT)
+
+NODE_ACTIONS = ('check', 'up', 'start', 'stop', 'drop')
+_NODE_ERRORS = {
+    'no-request': 'the node got no request it knows',
+    'bad-id': 'the node refused the datastore id',
+    'device-path': 'the node refused the device path',
+    'conf-invalid': 'the node refused the datastore conf',
+    'bundle-missing': 'the node has no cetrafs node scripts of PegaProx: update the node scripts first',
+    'conf-dir': '/etc/pegaprox/cetrafs is a symbolic link or cannot be made',
+    'write-failed': 'the datastore conf could not be written',
+    'enable-failed': 'the unit of the datastore could not be enabled',
+    'conf-missing': 'the node has no conf for the datastore',
+    'start-failed': 'the unit of the datastore did not mount it',
+    'still-mounted': 'the datastore stays mounted: something on the node still uses it',
+    'mounted': 'the datastore is still mounted on the node',
+    'disable-failed': 'the unit of the datastore could not be disabled',
+}
+_CHECK_KEYS = ('device', 'kname', 'fstype', 'uuid', 'link', 'used_at', 'mp', 'conf', 'unit')
+
+
+def node_request(action, sid, payload=''):
+    """The stdin of NODE_SCRIPT for one action on one datastore."""
+    if action not in NODE_ACTIONS:
+        raise ValueError(f'{action} is no action of the node script')
+    first = f'{action} {check_storeid(sid)}\n'
+    if action == 'check':
+        return first + check_device(payload) + '\n'
+    if action == 'up':
+        return first + payload
+    return first
+
+
+def node_result(rc, out):
+    """{'ok', 'result', 'error_code', 'error', 'facts', 'log', 'holders'} of a NODE_SCRIPT answer:
+    the last PP_ line counts, the key=value lines of a check are its facts."""
+    raw = [ln.rstrip('\r') for ln in str(out or '').splitlines()]
+    res = {'ok': False, 'result': None, 'error_code': None, 'error': None, 'facts': {},
+           'log': [ln[5:].strip()[:300] for ln in raw if ln.startswith('log: ')][-12:],
+           'holders': [ln[8:].strip()[:200] for ln in raw if ln.startswith('holder: ')][:20]}
+    for ln in raw:
+        k, sep, v = ln.partition('=')
+        if sep and k in _CHECK_KEYS and k not in res['facts']:
+            res['facts'][k] = v
+    pp = [ln.split() for ln in raw if ln.startswith(('PP_OK ', 'PP_ERR '))]
+    last = pp[-1] if pp else []
+    if rc == 0 and len(last) == 2 and last[0] == 'PP_OK' and last[1] in ('check', 'mounted', 'stopped', 'dropped'):
+        res.update(ok=True, result=last[1])
+        return res
+    if len(last) >= 2 and last[0] == 'PP_ERR' and last[1] in _NODE_ERRORS:
+        res.update(error_code=last[1], error=_NODE_ERRORS[last[1]])
+        return res
+    res.update(error_code='unexpected', error='the node did not answer in time' if rc in (124, 255)
+               else f'the node script ended with exit code {rc} and no result')
+    return res
 
 
 # ---------------------------------------------------------------------------

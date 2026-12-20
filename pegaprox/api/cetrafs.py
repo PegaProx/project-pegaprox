@@ -1,15 +1,26 @@
 # -*- coding: utf-8 -*-
-"""cetrafs storages, highly experimental in PegaProx: the routes (core/cetrafs.py) - MK Dec 2026
+"""cetrafs datastores, highly experimental in PegaProx: the routes (core/cetrafs.py,
+core/cetrafs_flows.py) - MK Dec 2026
 
-  GET  .../storage/cetrafs/status      what every node has of cetrafs (packages, DKMS, module,
-                                       plugin, mounts and their info) and the status items;
-                                       storage.view, the kernels, versions, devices and errors
-                                       for a caller with cluster.admin only
-  POST .../storage/cetrafs/install     cetrafs-dkms, cetrafs-tools and pve-storage-cetrafs from
-                                       the signed repository with the pinned key; admin.settings
-                                       as the StarWind plugin install, experimental_ack
-  POST .../storage/cetrafs/caw-probe   whether one LUN offers atomic COMPARE AND WRITE, read on
-                                       one node; admin.settings, experimental_ack
+  GET    .../storage/cetrafs/status        what every node has of cetrafs (packages, DKMS,
+                                           module, node scripts, datastore confs and units,
+                                           mounts and their info) and the status items;
+                                           storage.view, the kernels, versions, devices and
+                                           errors for a caller with cluster.admin only
+  POST   .../storage/cetrafs/install       cetrafs-dkms and cetrafs-tools from the signed
+                                           repository with the pinned key, then the node
+                                           scripts; admin.settings as the StarWind plugin
+                                           install, experimental_ack
+  POST   .../storage/cetrafs/scripts       the node scripts of this PegaProx once more (after
+                                           an update of PegaProx); admin.settings, experimental_ack
+  POST   .../storage/cetrafs/caw-probe     whether one LUN offers atomic COMPARE AND WRITE, read
+                                           on one node; admin.settings, experimental_ack
+  POST   .../storage/cetrafs/datastores    PegaProx mounts a cetrafs LUN on the nodes and adds a
+                                           shared directory storage on it; admin.settings and
+                                           storage.create, experimental_ack
+  DELETE .../storage/cetrafs/datastores/<storage_id>
+                                           the datastore goes again, refused while anything uses
+                                           it; admin.settings and storage.delete
 
 Proxmox VE only, and never for a confined caller: require_unconfined runs before the first
 login. The node logins go through core/nodejobs.py, FANOUT at a time, each with its deadline.
@@ -21,11 +32,11 @@ import threading
 from flask import Blueprint, jsonify, request
 
 from pegaprox.globals import cluster_managers
-from pegaprox.core import cetrafs, nodejobs
+from pegaprox.core import cetrafs, cetrafs_flows, nodejobs
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.auth import require_auth, build_authz_user
 from pegaprox.utils.rbac import acts_as_admin, has_permission
-from pegaprox.api.helpers import check_cluster_access, require_unconfined, get_connected_manager
+from pegaprox.api.helpers import check_cluster_access, require_unconfined, get_connected_manager, safe_error
 # the URL guard of the StarWind install: charset and SSRF check
 from pegaprox.api.nodes import _safe_repo_url
 
@@ -49,8 +60,9 @@ class _Busy(Exception):
 
 
 class _OneAtATime:
-    """One status read, one install and one CAW check per cluster at a time: each logs in to
-    nodes, and two installs would only queue on the dpkg lock of every node."""
+    """One status read, one install, one script update, one CAW check and one datastore change
+    per cluster at a time: each logs in to nodes, and two installs would only queue on the dpkg
+    lock of every node."""
 
     def __init__(self, cluster_id, what):
         self.key = (cluster_id, what)
@@ -72,6 +84,10 @@ def _caller():
     return build_authz_user(request.session.get('user', ''), request.session)
 
 
+def _user_name():
+    return getattr(request, 'session', {}).get('user', 'system')
+
+
 def _gate(cluster_id, user=None):
     """(manager, None) for a cetrafs route, else (None, the answer)."""
     ok, err = check_cluster_access(cluster_id)
@@ -87,12 +103,17 @@ def _gate(cluster_id, user=None):
     if err:
         return None, err
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
-        return None, (jsonify({'error': 'cetrafs is a Proxmox VE storage plugin: Proxmox-only'}), 400)
+        return None, (jsonify({'error': 'cetrafs datastores are Proxmox VE storage: Proxmox-only'}), 400)
     return mgr, None
 
 
 def _needs_ack():
     return jsonify({'error': ACK_TEXT, 'error_code': NEEDS_ACK}), 409
+
+
+def _body():
+    body = request.get_json(silent=True)
+    return body if isinstance(body, dict) else {}
 
 
 def _pve_list(mgr, path):
@@ -127,21 +148,36 @@ def _cluster_nodes(mgr):
     return known, None
 
 
-def _on_node(mgr, node, script, data=None, timeout=60, limit=nodejobs.NODE_OUT_MAX):
+def _runner(mgr):
+    """run(node, steps) for the flows: ([(rc, out)] of every step, None) on one login to the
+    node, or (None, why) without a login. A step is (script, stdin, timeout)."""
+    def run(node, steps):
+        opener = _opener or nodejobs.open_shell
+        try:
+            shell = opener(mgr, node)
+        except nodejobs.NodeError as e:
+            return None, nodejobs.short(str(e), 200)
+        except Exception as e:
+            return None, f'node {node}: {type(e).__name__}'
+        if shell is None:
+            return None, f'node {node}: no SSH login'
+        got = []
+        try:
+            for script, data, timeout in steps:
+                rc, out, _err = shell.run(script, data=data, timeout=timeout, limit=cetrafs.STATUS_OUT_MAX)
+                got.append((rc, out))
+        finally:
+            shell.close()
+        return got, None
+    return run
+
+
+def _on_node(mgr, node, script, data=None, timeout=60):
     """(rc, out, None) of the script as root on the node, or (None, None, why) without a login."""
-    opener = _opener or nodejobs.open_shell
-    try:
-        shell = opener(mgr, node)
-    except nodejobs.NodeError as e:
-        return None, None, nodejobs.short(str(e), 200)
-    except Exception as e:
-        return None, None, f'node {node}: {type(e).__name__}'
-    if shell is None:
-        return None, None, f'node {node}: no SSH login'
-    try:
-        rc, out, _err = shell.run(script, data=data, timeout=timeout, limit=limit)
-    finally:
-        shell.close()
+    got, why = _runner(mgr)(node, [(script, data, timeout)])
+    if why:
+        return None, None, why
+    rc, out = got[0]
     return rc, out, None
 
 
@@ -151,6 +187,32 @@ def _fan_out(nodes, fn, each):
         return {}
     return run_per_node({n: fn for n in nodes}, max_concurrent=nodejobs.FANOUT,
                         timeout=nodejobs.budget(len(nodes), each + 20), whole=True)
+
+
+def _wanted_nodes(body, known):
+    """(nodes, None) of the body's nodes or every online node, or (None, the answer)."""
+    wanted = body.get('nodes')
+    if wanted is None:
+        nodes = sorted(n for n, on in known.items() if on)
+    else:
+        if not isinstance(wanted, list) or not wanted or not all(isinstance(n, str) for n in wanted):
+            return None, (jsonify({'error': 'nodes is a list of node names'}), 400)
+        stray = sorted({n for n in wanted if n not in known})
+        if stray:
+            return None, (jsonify({'error': f"Not nodes of this cluster: {', '.join(stray[:10])}"}), 400)
+        nodes = sorted(set(wanted))
+    if not nodes:
+        return None, (jsonify({'error': 'No online node to send it to'}), 404)
+    return nodes, None
+
+
+def _deliver(shell_run, node, b, manifest):
+    """The bundle writer's answer of one node, through run(node, steps)."""
+    got, why = shell_run(node, [(cetrafs.BUNDLE_SCRIPT, manifest, cetrafs.BUNDLE_TIMEOUT)])
+    if why:
+        return {'ok': False, 'version': None, 'changed': None, 'error_code': 'no_login', 'error': why}
+    rc, out = got[0]
+    return cetrafs.bundle_result(rc, out, b)
 
 
 # ---------------------------------------------------------------------------
@@ -163,21 +225,25 @@ def cetrafs_status(cluster_id):
     """What every node has of cetrafs, and what is wrong with it
 
     cetrafs is highly experimental in PegaProx. One read-only login per online node: the
-    packages cetrafs-dkms, cetrafs-tools and pve-storage-cetrafs, the apt source and keyring,
-    what DKMS built for the running kernel and the one the node boots next, the module and
-    its stale_secs and hb_interval_secs, the plugin file, and per mount the fenced, stopped
-    and corruptions lines of /proc/fs/cetrafs/<dev>/info (the device itself is never read).
-    The storages of type cetrafs come from the cluster API and from the storage.cfg of the
-    nodes, which names them where PVE skips a type it has no plugin for.
+    packages cetrafs-dkms and cetrafs-tools (and whether the upstream plugin is there), the apt
+    source and keyring, what DKMS built for the running kernel and the one the node boots next,
+    the module, its version and its stale_secs and hb_interval_secs, the node scripts of
+    PegaProx (their stamp), the datastore confs and the state of their units, whether the
+    module watches a row of this node after an unclean departure, and per mount the fenced,
+    stopped and corruptions lines of /proc/fs/cetrafs/<dev>/info (the device itself is never
+    read). The datastores are the directory storages of the cluster API whose id and path a
+    node conf names; storages of the upstream plugin type cetrafs come from the API and from
+    the storage.cfg of the nodes, and are reported only.
 
     items: {code, severity, node, storage, text, args} with the codes cetrafs_experimental
-    (info, once whenever cetrafs is there at all), cetrafs_kernel_unsupported (critical: a
-    node of a storage runs a kernel outside 7.0 to 7.3), cetrafs_next_kernel_unsupported
-    (warning: it boots one next that is outside that range, reason outside_range, or that
-    DKMS has not built cetrafs for, reason not_built), cetrafs_module_missing (critical),
-    cetrafs_plugin_missing (warning), cetrafs_mount_stopped (critical, with the reason the
-    info names) and cetrafs_corruptions (critical). What could not be read is listed in
-    unknown and never counts as fine: state is ok only when everything was read.
+    (info, whenever cetrafs is there at all), cetrafs_kernel_unsupported (critical),
+    cetrafs_next_kernel_unsupported (warning, reason outside_range or not_built),
+    cetrafs_module_missing (critical), cetrafs_version_mixed (warning), cetrafs_mount_missing
+    (critical, reason no_conf, unit_failed or not_mounted), cetrafs_mount_waiting (warning,
+    reason registration or starting), cetrafs_scripts_outdated (warning, reason missing,
+    version or changed), cetrafs_mount_stopped (critical), cetrafs_corruptions (critical) and
+    cetrafs_plugin_storage (info). What could not be read is listed in unknown and never counts
+    as fine: state is ok only when everything was read.
 
     Without cluster.admin the answer holds the codes, nodes, storages and fixed texts
     (details false). One read per cluster at a time: 409 cetrafs_read_busy otherwise."""
@@ -190,16 +256,16 @@ def cetrafs_status(cluster_id):
         return err
     try:
         with _OneAtATime(cluster_id, 'status'):
-            listed = _pve_list(mgr, '/storage')
-            storages = None if listed is None else [e for e in listed if e.get('type') == 'cetrafs']
+            storages = _pve_list(mgr, '/storage')
             facts = {n: cetrafs.unreadable(n, f'{n} is not online in Proxmox VE') for n, on in nodes.items() if not on}
             todo = sorted(n for n, on in nodes.items() if on)
+            run = _runner(mgr)
 
             def one(node):
-                rc, out, why = _on_node(mgr, node, cetrafs.STATUS_SCRIPT, timeout=cetrafs.STATUS_TIMEOUT,
-                                        limit=cetrafs.STATUS_OUT_MAX)
+                got, why = run(node, [(cetrafs.STATUS_SCRIPT, None, cetrafs.STATUS_TIMEOUT)])
                 if why:
                     return cetrafs.unreadable(node, why)
+                rc, out = got[0]
                 if rc == 124:
                     return cetrafs.unreadable(node, f'no answer within {cetrafs.STATUS_TIMEOUT} s')
                 if rc != 0:
@@ -212,8 +278,9 @@ def cetrafs_status(cluster_id):
     except _Busy:
         return jsonify({'error': 'Another cetrafs read of this cluster is running; try again once it is done',
                         'error_code': 'cetrafs_read_busy'}), 409
-    res = cetrafs.evaluate(nodes, facts, storages)
-    answer = dict(res, nodes=dict(sorted(facts.items())), experimental=True, details=True)
+    ship = cetrafs.shipped()
+    res = cetrafs.evaluate(nodes, facts, storages, ship)
+    answer = dict(res, nodes=dict(sorted(facts.items())), bundle=ship, experimental=True, details=True)
     if not has_permission(user, 'cluster.admin'):
         answer = cetrafs.public_view(answer)
     return jsonify(answer)
@@ -222,7 +289,7 @@ def cetrafs_status(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/storage/cetrafs/install', methods=['POST'])
 @require_auth(perms=['admin.settings'])  # root apt-install on the nodes, as the StarWind plugin
 def install_cetrafs(cluster_id):
-    """Install cetrafs on the nodes of the cluster over SSH (highly experimental)
+    """Install cetrafs and the node scripts of PegaProx on the nodes over SSH (highly experimental)
 
     Body: {experimental_ack: true (required, else 409 cetrafs_experimental_needs_ack and
     nothing is done), nodes: [names] (default: every online node), force: bool, and for a
@@ -232,15 +299,14 @@ def install_cetrafs(cluster_id):
     Per node: Proxmox VE 9 or later and a running kernel of 7.0 to 7.3, else nothing is
     installed; the signing key over HTTPS, its fingerprint checked against the pinned one
     before any keyring or apt source is written; a signed deb822 source; the kernel headers
-    of the running kernel; cetrafs-dkms, cetrafs-tools and pve-storage-cetrafs, and DKMS must
-    have built cetrafs for the running kernel. pvedaemon and pveproxy restart; the module is
-    not loaded. A node that has it all already answers already_installed."""
+    of the running kernel; cetrafs-dkms and cetrafs-tools, and DKMS must have built cetrafs
+    for the running kernel. No storage plugin and no restart of a Proxmox VE daemon; the
+    module is not loaded. A node that has it all already answers already_installed. Then the
+    node scripts of this PegaProx (bundle), on every node the install succeeded on."""
     mgr, err = _gate(cluster_id)
     if err:
         return err
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        body = {}
+    body = _body()
     if not cetrafs.ack_given(body):
         return _needs_ack()
 
@@ -271,27 +337,25 @@ def install_cetrafs(cluster_id):
         script = cetrafs.install_script(repo_url, key_url, fpr, force)
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
+    try:
+        b = cetrafs.bundle()
+        manifest = cetrafs.bundle_manifest(b)
+    except cetrafs.BundleError as e:
+        return jsonify({'error': safe_error(e, 'The cetrafs node scripts of this PegaProx could not be read'),
+                        'error_code': 'cetrafs_bundle_unreadable'}), 500
 
     known, err = _cluster_nodes(mgr)
     if err:
         return err
-    wanted = body.get('nodes')
-    if wanted is None:
-        nodes = sorted(n for n, on in known.items() if on)
-    else:
-        if not isinstance(wanted, list) or not wanted or not all(isinstance(n, str) for n in wanted):
-            return jsonify({'error': 'nodes is a list of node names'}), 400
-        stray = sorted({n for n in wanted if n not in known})
-        if stray:
-            return jsonify({'error': f"Not nodes of this cluster: {', '.join(stray[:10])}"}), 400
-        nodes = sorted(set(wanted))
-    if not nodes:
-        return jsonify({'error': 'No online node to install on'}), 404
+    nodes, err = _wanted_nodes(body, known)
+    if err:
+        return err
 
     # MK Dec 2026 - the fan-out gives up at its budget but does not stop the installs it
     # started: each node holds its own mark until its script is back, so the next install
     # waits for them, and a node that never got its turn is told apart from one still running
     started = set()
+    run = _runner(mgr)
 
     def one(node):
         if not known.get(node):
@@ -301,13 +365,19 @@ def install_cetrafs(cluster_id):
             _busy.add(mark)
         started.add(node)
         try:
-            rc, out, why = _on_node(mgr, node, script, timeout=cetrafs.INSTALL_TIMEOUT, limit=64 * 1024)
+            rc, out, why = _on_node(mgr, node, script, timeout=cetrafs.INSTALL_TIMEOUT)
+            if why:
+                return {'node': node, 'success': False, 'error_code': 'no_login', 'error': why}
+            res = dict(cetrafs.install_result(rc, out), node=node)
+            if res['success']:
+                res['bundle'] = _deliver(run, node, b, manifest)
+                if not res['bundle']['ok']:
+                    res.update(success=False, error_code='bundle-failed',
+                               error=f"the packages are in, the node scripts not: {res['bundle']['error']}")
+            return res
         finally:
             with _busy_lock:
                 _busy.discard(mark)
-        if why:
-            return {'node': node, 'success': False, 'error_code': 'no_login', 'error': why}
-        return dict(cetrafs.install_result(rc, out), node=node)
 
     try:
         with _OneAtATime(cluster_id, 'install'):
@@ -316,7 +386,7 @@ def install_cetrafs(cluster_id):
             if still:
                 return jsonify({'error': f"An earlier cetrafs install still runs on {', '.join(still[:10])}",
                                 'error_code': 'cetrafs_install_busy', 'nodes': still}), 409
-            got = _fan_out(nodes, one, cetrafs.INSTALL_TIMEOUT)
+            got = _fan_out(nodes, one, cetrafs.INSTALL_TIMEOUT + cetrafs.BUNDLE_TIMEOUT)
     except _Busy:
         return jsonify({'error': 'A cetrafs install on this cluster is running already',
                         'error_code': 'cetrafs_install_busy'}), 409
@@ -332,13 +402,63 @@ def install_cetrafs(cluster_id):
             results.append({'node': n, 'success': False, 'error_code': 'not_started',
                             'error': 'not started in time; nothing ran on the node'})
     done = sum(1 for r in results if r.get('success'))
-    usr = getattr(request, 'session', {}).get('user', 'system')
-    log_audit(usr, 'storage.cetrafs_install',
-              f"cetrafs install (experimental): {done}/{len(nodes)} nodes, repo={repo_url}, key fingerprint={fpr}"
-              f"{', forced' if force else ''}",
+    log_audit(_user_name(), 'storage.cetrafs_install',
+              f"cetrafs install (experimental): {done}/{len(nodes)} nodes, repo={repo_url}, key fingerprint={fpr}, "
+              f"node scripts {b['version']}{', forced' if force else ''}",
               cluster=mgr.config.name, cluster_id=cluster_id)
     return jsonify({'success': done == len(nodes), 'installed': done, 'total': len(nodes),
-                    'results': results, 'experimental': True})
+                    'results': results, 'bundle': {'version': b['version'], 'sha256': b['sha256']},
+                    'experimental': True})
+
+
+@bp.route('/api/clusters/<cluster_id>/storage/cetrafs/scripts', methods=['POST'])
+@require_auth(perms=['admin.settings'])  # root files and a systemd unit on the nodes, as the install
+def update_cetrafs_scripts(cluster_id):
+    """Send the cetrafs node scripts of this PegaProx to the nodes again (highly experimental)
+
+    Body: {experimental_ack: true (required), nodes: [names] (default: every online node)}.
+    Writes /usr/lib/pegaprox/cetrafs-mount, the unit template pegaprox-cetrafs@.service and the
+    stamp /etc/pegaprox/cetrafs/bundle.conf where they differ, reloads systemd when the unit
+    changed, and starts or stops nothing: a mount that runs stays as it is, the next start of
+    its unit uses the new script. Per node ok, changed (files written) or error_code and error."""
+    mgr, err = _gate(cluster_id)
+    if err:
+        return err
+    body = _body()
+    if not cetrafs.ack_given(body):
+        return _needs_ack()
+    try:
+        b = cetrafs.bundle()
+        manifest = cetrafs.bundle_manifest(b)
+    except cetrafs.BundleError as e:
+        return jsonify({'error': safe_error(e, 'The cetrafs node scripts of this PegaProx could not be read'),
+                        'error_code': 'cetrafs_bundle_unreadable'}), 500
+    known, err = _cluster_nodes(mgr)
+    if err:
+        return err
+    nodes, err = _wanted_nodes(body, known)
+    if err:
+        return err
+    run = _runner(mgr)
+
+    def one(node):
+        if not known.get(node):
+            return {'node': node, 'ok': False, 'error_code': 'offline', 'error': 'the node is offline'}
+        return dict(_deliver(run, node, b, manifest), node=node)
+    try:
+        with _OneAtATime(cluster_id, 'scripts'):
+            got = _fan_out(nodes, one, cetrafs.BUNDLE_TIMEOUT)
+    except _Busy:
+        return jsonify({'error': 'The cetrafs node scripts of this cluster are being sent already',
+                        'error_code': 'cetrafs_scripts_busy'}), 409
+    results = [got.get(n) if isinstance(got.get(n), dict) else
+               {'node': n, 'ok': False, 'error_code': 'timeout', 'error': 'no result in time'} for n in nodes]
+    done = sum(1 for r in results if r.get('ok'))
+    log_audit(_user_name(), 'storage.cetrafs_scripts',
+              f"cetrafs node scripts {b['version']} (experimental): {done}/{len(nodes)} nodes",
+              cluster=mgr.config.name, cluster_id=cluster_id)
+    return jsonify({'success': done == len(nodes), 'updated': done, 'total': len(nodes), 'results': results,
+                    'bundle': {'version': b['version'], 'sha256': b['sha256']}, 'experimental': True})
 
 
 @bp.route('/api/clusters/<cluster_id>/storage/cetrafs/caw-probe', methods=['POST'])
@@ -359,9 +479,7 @@ def cetrafs_caw_probe(cluster_id):
     mgr, err = _gate(cluster_id)
     if err:
         return err
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        body = {}
+    body = _body()
     if not cetrafs.ack_given(body):
         return _needs_ack()
     try:
@@ -381,17 +499,112 @@ def cetrafs_caw_probe(cluster_id):
     try:
         with _OneAtATime(cluster_id, 'caw'):
             # the device goes on stdin: no part of it is ever in the script
-            rc, out, why = _on_node(mgr, node, cetrafs.CAW_SCRIPT, data=device + '\n', timeout=cetrafs.CAW_TIMEOUT,
-                                    limit=64 * 1024)
+            rc, out, why = _on_node(mgr, node, cetrafs.CAW_SCRIPT, data=device + '\n', timeout=cetrafs.CAW_TIMEOUT)
     except _Busy:
         return jsonify({'error': 'Another cetrafs CAW check of this cluster is running',
                         'error_code': 'cetrafs_caw_busy'}), 409
     if why:
         return jsonify({'error': why, 'node': node}), 502
     res = cetrafs.caw_result(rc, out)
-    usr = getattr(request, 'session', {}).get('user', 'system')
-    log_audit(usr, 'storage.cetrafs_caw_probe',
+    log_audit(_user_name(), 'storage.cetrafs_caw_probe',
               f"cetrafs CAW check (experimental) of {device} on {node}: {res['caw']}"
               f"{' (' + res['error_code'] + ')' if res['error_code'] else ''}",
               cluster=mgr.config.name, cluster_id=cluster_id)
     return jsonify(dict(res, node=node, device=device, experimental=True))
+
+
+@bp.route('/api/clusters/<cluster_id>/storage/cetrafs/datastores', methods=['POST'])
+# MK Dec 2026 - storage.create for the storage, admin.settings as the CAW check: the mount
+# loads the out-of-tree module on every node of the datastore
+@require_auth(perms=['admin.settings', 'storage.create'])
+def add_cetrafs_datastore(cluster_id):
+    """Add a cetrafs datastore: PegaProx mounts the LUN, Proxmox VE sees a directory storage (highly experimental)
+
+    Body {experimental_ack: true, storage, device, nodes, snapshot_mode, preallocation}:
+    storage the new id; device a stable path of a LUN that holds a cetrafs volume already
+    (PegaProx never formats one); nodes the nodes of the datastore, left out every online node
+    that has the module for its running kernel (the others are named in skipped);
+    snapshot_mode qcow2 (default, snapshots inside the qcow2) or volume-chain; preallocation
+    off, metadata (default), falloc or full, the last two not with volume-chain.
+
+    Checked on every node first: the kernel, the module, the node scripts of this PegaProx,
+    the device with a cetrafs volume of one UUID on all nodes, used nowhere, and the
+    mountpoint free; anything short of that is 409 cetrafs_precheck_failed with refusals and
+    nothing done. Then on each node the conf /etc/pegaprox/cetrafs/<storage>.conf and the unit
+    pegaprox-cetrafs@<storage>, enabled and started (always nofilelock), the first node before
+    the others; then a directory storage on /mnt/pve/<storage> (content images, qcow2,
+    is_mountpoint, shared, the nodes, snapshot-as-volume-chain only for volume-chain), read
+    back. A failure takes back what was done (rollback) and answers 502 cetrafs_add_failed with
+    the step: mount, storage or verify."""
+    mgr, err = _gate(cluster_id)
+    if err:
+        return err
+    body = _body()
+    params, refused = cetrafs.add_params(body)
+    if refused:
+        status, msg, code = refused
+        return jsonify({'error': msg, 'error_code': code}), status
+    known, err = _cluster_nodes(mgr)
+    if err:
+        return err
+    try:
+        with _OneAtATime(cluster_id, 'datastore'):
+            status, answer = cetrafs_flows.add_datastore(mgr, known, params, _runner(mgr), _fan_out, cetrafs.shipped())
+    except _Busy:
+        return jsonify({'error': 'Another cetrafs datastore change of this cluster is running',
+                        'error_code': 'cetrafs_datastore_busy'}), 409
+    except Exception as e:
+        return jsonify({'error': safe_error(e, 'The cetrafs datastore could not be added'),
+                        'error_code': 'cetrafs_add_failed'}), 500
+    sid = params['storage']
+    if answer.get('success'):
+        what = f"added on {', '.join(answer.get('nodes') or [])}"
+    elif answer.get('step'):
+        what = f"failed at step {answer['step']} ({answer.get('error_code')}), rolled back"
+    else:
+        what = f"refused ({answer.get('error_code')})"
+    log_audit(_user_name(), 'storage.cetrafs_datastore_add',
+              f"cetrafs datastore {sid} (experimental) on {params['device']}, {params['snapshot_mode']} snapshots, "
+              f"preallocation {params['preallocation']}: {what}",
+              cluster=mgr.config.name, cluster_id=cluster_id)
+    return jsonify(answer), status
+
+
+@bp.route('/api/clusters/<cluster_id>/storage/cetrafs/datastores/<storage_id>', methods=['DELETE'])
+@require_auth(perms=['admin.settings', 'storage.delete'])
+def remove_cetrafs_datastore(cluster_id, storage_id):
+    """Remove a cetrafs datastore of PegaProx (highly experimental)
+
+    Refused while it is in use (409 cetrafs_in_use with refusals: a volume on it, a guest
+    config or snapshot naming it, a backup job writing to it, an HA resource with a disk on it,
+    or any of these that could not be read), while a node of it cannot be read (409
+    cetrafs_node_unreachable), and for a storage of the upstream plugin type (409
+    cetrafs_plugin_storage, never changed) or a directory storage no conf of PegaProx names
+    (404 cetrafs_not_a_datastore). Then the storage is disabled, the unit stopped on every node
+    with its conf (unmount without -l or -f; a mount that stays busy answers 409 cetrafs_busy
+    with its holders, and the units are started and the storage enabled again), the storage
+    deleted, the units disabled and the confs removed. A conf left on nodes without its storage
+    is cleaned the same way. The LUN and the volume on it stay as they are."""
+    mgr, err = _gate(cluster_id)
+    if err:
+        return err
+    try:
+        sid = cetrafs.check_storeid(storage_id)
+    except ValueError as e:
+        return jsonify({'error': str(e), 'error_code': 'cetrafs_bad_request'}), 400
+    known, err = _cluster_nodes(mgr)
+    if err:
+        return err
+    try:
+        with _OneAtATime(cluster_id, 'datastore'):
+            status, answer = cetrafs_flows.remove_datastore(mgr, known, sid, _runner(mgr), _fan_out)
+    except _Busy:
+        return jsonify({'error': 'Another cetrafs datastore change of this cluster is running',
+                        'error_code': 'cetrafs_datastore_busy'}), 409
+    except Exception as e:
+        return jsonify({'error': safe_error(e, 'The cetrafs datastore could not be removed'),
+                        'error_code': 'cetrafs_remove_failed'}), 500
+    what = 'removed' if answer.get('success') else f"not removed ({answer.get('error_code')})"
+    log_audit(_user_name(), 'storage.cetrafs_datastore_remove', f"cetrafs datastore {sid} (experimental): {what}",
+              cluster=mgr.config.name, cluster_id=cluster_id)
+    return jsonify(answer), status

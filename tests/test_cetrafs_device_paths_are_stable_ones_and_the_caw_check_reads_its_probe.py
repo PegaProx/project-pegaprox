@@ -1,6 +1,6 @@
 """A cetrafs device is named by a path every node and every boot agree on, and nothing in it
-can reach a shell; the CAW check gets the device on stdin and maps the exit of
-caw-probe.cetra to yes, no or unknown.
+can reach a shell: the datastore conf, the node script and the CAW check all take it so. The
+CAW check gets the device on stdin and maps the exit of caw-probe.cetra to yes, no or unknown.
 
 MK Dec 2026
 """
@@ -64,25 +64,11 @@ def test_a_by_id_link_or_a_mapper_name_is_taken(path):
 def test_kernel_names_other_links_and_shell_characters_are_refused(path):
     with pytest.raises(ValueError):
         cetrafs.check_device(path)
-
-
-@pytest.mark.parametrize('base,ok', [
-    ('san-iscsi:0.0.1.scsi-36001405abc', True),
-    ('san:0.0.2.scsi-36001405000000000000000000000a002', True),
-    ('san-iscsi', False),
-    (':0.0.1.scsi-x', False),
-    ('san:0.0.1;id', False),
-    ('san:../x', False),
-    ('1san:0.0.1.scsi-x', False),
-    ('san:0.0.1 scsi', False),
-    (None, False),
-])
-def test_a_base_is_the_volume_of_an_iscsi_storage(base, ok):
-    if ok:
-        assert cetrafs.check_base(base) == base
-    else:
-        with pytest.raises(ValueError):
-            cetrafs.check_base(base)
+    # and so never reach a conf or a request of the node script
+    with pytest.raises(ValueError):
+        cetrafs.datastore_conf('san1', path, '42a939d3-7a86-4e3f-aad4-03e8130999b7')
+    with pytest.raises(ValueError):
+        cetrafs.node_request('check', 'san1', path)
 
 
 # --- the check on the node ------------------------------------------------------------------

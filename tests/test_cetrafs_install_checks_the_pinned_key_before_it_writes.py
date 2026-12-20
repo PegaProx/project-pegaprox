@@ -1,6 +1,6 @@
 """The cetrafs install script (core/cetrafs.py): the pinned key is checked before anything is
-written, the source is a signed one, the UI package and a modprobe never come into it, and
-nothing a caller sends can become a command.
+written, the source is a signed one, the storage plugin, its UI package and a modprobe never
+come into it, no Proxmox VE daemon is touched, and nothing a caller sends can become a command.
 
 The script also runs here with every command that would change the host replaced by a stub
 that only writes down that it was called: the order of what happens is then what bash did,
@@ -67,11 +67,13 @@ def test_the_source_is_signed_and_never_trusted(script):
     assert '[trusted' not in script and 'allow-insecure' not in script.lower()
 
 
-def test_the_ui_package_is_never_installed_and_the_module_never_loaded(script):
-    assert cetrafs.UI_PACKAGE not in script
+def test_the_plugin_and_its_ui_package_are_never_installed_and_the_module_never_loaded(script):
+    assert cetrafs.UI_PACKAGE not in script and cetrafs.PLUGIN_PACKAGE not in script
+    assert 'CetraFSPlugin' not in script and 'PVE/Storage' not in script
     assert 'modprobe' not in script and 'insmod' not in script
-    assert '--no-install-recommends $PKGS' in script
-    assert "PKGS='cetrafs-dkms cetrafs-tools pve-storage-cetrafs'" in script
+    assert '--no-install-recommends "${PKGS[@]}"' in script
+    assert 'PKGS=(cetrafs-dkms cetrafs-tools)' in script
+    assert cetrafs.PACKAGES == ('cetrafs-dkms', 'cetrafs-tools')
 
 
 def test_the_key_comes_over_https_only(script):
@@ -320,7 +322,7 @@ def test_a_failed_build_takes_cetrafs_dkms_out_again_so_apt_keeps_working(stubbe
     rm = [i for i, ln in enumerate(lines) if ln.startswith('apt-get remove') and ln.split()[-1] == 'cetrafs-dkms']
     pkgs = [i for i, ln in enumerate(lines) if ln.startswith('apt-get install') and 'cetrafs-dkms' in ln]
     assert rm and pkgs and pkgs[0] < rm[0], calls
-    # only that package: the tools, the plugin and the source stay for the next try
+    # only that package: the tools and the source stay for the next try
     assert not [ln for ln in lines if ln.startswith('apt-get remove') and 'cetrafs-tools' in ln]
     assert not [ln for ln in lines if ln.startswith('apt-get purge')]
     assert r.stdout.strip().splitlines()[-1] == 'PP_ERR dkms-build-failed 7.0.14-26-pve', r.stdout
@@ -335,17 +337,24 @@ def test_the_first_errors_of_the_build_log_go_with_a_failed_build(script):
     assert cetrafs.install_result(6, out)['log'] == ['/bin/sh: 1: gcc: not found']
 
 
-def test_a_good_install_reloads_the_daemons_in_place_and_never_restarts_them(stubbed, tmp_path):
-    # pvedaemon and pveproxy run with KillMode=control-group: a restart would end the node's
-    # running tasks (a migration, a backup) with them
-    plugin = tmp_path / 'CetraFSPlugin.pm'
-    plugin.write_text('1;\n')
-    text = cetrafs.install_script(force=True).replace(cetrafs.PLUGIN_FILE, str(plugin))
-    r, calls = stubbed(script=text, dpkg='installed', built='1')
+def test_a_good_install_needs_no_plugin_file_and_touches_no_proxmox_daemon(stubbed):
+    # without a storage plugin there is nothing for pvedaemon or pveproxy to load; a restart
+    # would end the node's running tasks (KillMode=control-group)
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1')
     last = r.stdout.strip().splitlines()[-1]
     assert last.startswith('PP_OK installed ') and last.endswith(' 7.0.14-26-pve') and r.returncode == 0, r.stdout
-    sysd = [ln for ln in calls.splitlines() if ln.startswith('systemctl ')]
-    assert sysd == ['systemctl reload-or-try-restart pvedaemon pveproxy'], calls
+    assert not [ln for ln in calls.splitlines() if ln.startswith('systemctl ')], calls
+    installs = [ln for ln in calls.splitlines() if ln.startswith('apt-get install') and 'cetrafs-dkms' in ln]
+    assert installs and all(ln.split()[-2:] == ['cetrafs-dkms', 'cetrafs-tools'] for ln in installs), calls
+    assert cetrafs.PLUGIN_PACKAGE not in calls
+
+
+def test_a_node_that_has_both_packages_and_the_build_is_already_installed_without_a_plugin(stubbed):
+    r, calls = stubbed(dpkg='installed', built='1')
+    last = r.stdout.strip().splitlines()[-1]
+    assert last.startswith('PP_OK already_installed ') and last.endswith(' 7.0.14-26-pve'), r.stdout
+    # nothing fetched, written or installed
+    assert r.returncode == 0 and calls == ''
 
 
 def test_the_end_of_the_apt_log_goes_with_the_error():
