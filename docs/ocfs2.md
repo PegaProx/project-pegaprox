@@ -196,6 +196,7 @@ covered by tests with simulated nodes only.
 | Snapshot pauses inside the qcow2 and as volume chains | with Proxmox VE |
 | Direct writes that grow a file: the lost write and the old data, and which disk layouts avoid it, also on disks Proxmox VE made with `off` (one write lost) and with `metadata` (none) | by hand, with QEMU |
 | io_uring failing on OCFS2 over multipath | with QEMU |
+| Backups: Veeam Backup & Replication 13.2 backing up a running VM and restoring it as a new VM; a snapshot-based backup the way Commvault's agent takes it, simulated (Commvault itself not run), with `aio=native` and, failing, on io_uring | with Veeam; the simulation with Proxmox VE and QEMU |
 | Booting another kernel once with a one-time pin, and back to the pinned one | by hand, on one node |
 | A crashed node removed as dead, that node back with its old files and cleaned up, a node added (once with TCP 7777 blocked, once with PegaProx killed half way and the add finished after the restart) | with the node jobs |
 | A LUN grown on the array, rescanned with the maps resized node by node, and the datastore grown online under writers and under fio on every node; a `tunefs.ocfs2` killed half way, finished by the next Grow, and the filesystem check after a grow; the grow refused with one path down | with the rescan and grow jobs |
@@ -1863,6 +1864,28 @@ elsewhere:
 
 A pending aio change needs a stop and start of the guest. A reboot inside the guest
 applies nothing, and neither does a live migration. Every change is audited per drive.
+
+### Backups
+
+To Proxmox VE a datastore is a directory storage, a type Veeam and Commvault both list as
+supported. In the lab:
+
+- **Veeam Backup & Replication 13.2** (the appliance with its Proxmox VE plugin) backed up a
+  running VM in HotAdd mode and restored it as a new VM onto the datastore. The restored
+  image read back the same from another node and was as thin as the original (137 MiB of
+  4 GiB). Veeam took no Proxmox VE snapshot of the VM.
+- **A snapshot-based backup the way Commvault's agent takes it** was simulated; Commvault
+  itself was not run. A Proxmox VE snapshot of the running VM while its guest wrote on, the
+  disk as of the snapshot read on the VM's node and on another node, the snapshot deleted
+  with the VM running: the read held the old data, the VM kept its new data, and
+  `qemu-img check` found nothing. While such a snapshot exists the image grows past its
+  preallocated length and the status names the VM
+  ([Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain)).
+
+A disk still on io_uring fails a backup snapshot: in the lab the snapshot ended with an I/O
+error (`Direct IO failed, bytes = -5`), and the writes after it did not reach the disk. A
+disk the aio auto-fix changed while its guest ran gets `aio=native` only at the guest's next
+stop and start; do that before its first backup.
 
 ## Day-to-day operation
 
