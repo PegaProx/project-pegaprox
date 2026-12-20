@@ -405,8 +405,12 @@ Backups of the guests on a cetrafs datastore through Proxmox VE, `vzdump` in sna
 ran in the lab; a backup to Proxmox Backup Server goes through the same `vzdump` run.
 
 Veeam and Commvault see a directory storage. That type is on both vendors' lists of supported
-storage types; neither was run against a cetrafs datastore here, and neither vendor
-confirms cetrafs. A storage of the upstream plugin's type `cetrafs` would be refused by both
+storage types. Veeam Backup & Replication 13.2 ran in the lab against a cetrafs volume
+mounted with `nofilelock` and given to Proxmox VE as a directory storage: it backed up a
+running VM in HotAdd mode and restored it as a new VM onto the same storage. The restored
+image read back the same from another node, and the thin image stayed thin (129 MiB of
+4 GiB, before and after). Commvault was not run, and neither vendor confirms cetrafs.
+A storage of the upstream plugin's type `cetrafs` would be refused by both
 as a custom storage type.
 
 ## Storages of the upstream plugin
@@ -473,7 +477,9 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   waits 120 s for its own row before it mounts again);
 - cetrafs mounted by hand with `nofilelock` and given to Proxmox VE as a directory storage,
   in both snapshot modes: snapshots of a running VM, delete while running, rollback,
-  `vzdump` in snapshot mode, live migration with a snapshot.
+  `vzdump` in snapshot mode, live migration with a snapshot;
+- Veeam Backup & Replication 13.2 on that directory storage: a backup of a running VM and a
+  full restore to a new VM.
 
 Not run on real nodes yet: the datastore routes of this version (the conf, the unit, the
 node scripts, add and remove), the start of a unit after a crash, and a guest with HA on a
