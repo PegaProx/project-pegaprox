@@ -1,20 +1,25 @@
-# cetrafs storages (highly experimental)
+# cetrafs datastores (highly experimental)
 
 > **Highly experimental.** cetrafs support in PegaProx is highly experimental and **not
 > recommended for production use**. cetrafs itself is young, has one author, and its kernel
-> module is built out of tree. PegaProx has not run any of what this page describes on real
-> nodes yet ([Not run in the lab yet](#not-run-in-the-lab-yet)). Keep backups of everything
-> on a cetrafs storage on other storage.
+> module is built out of tree. The install, the CAW check and cetrafs as a directory storage
+> ran on lab nodes; the datastore routes of this version have not
+> ([Tested in the lab](#tested-in-the-lab)). Keep backups of everything on a cetrafs
+> datastore on other storage.
 
 ## Contents
 
 - [What cetrafs is](#what-cetrafs-is)
 - [Requirements](#requirements)
+- [How PegaProx mounts it](#how-pegaprox-mounts-it)
 - [What PegaProx does](#what-pegaprox-does)
+- [Snapshots](#snapshots)
+- [Backups](#backups)
+- [Storages of the upstream plugin](#storages-of-the-upstream-plugin)
 - [What PegaProx does not do in this version](#what-pegaprox-does-not-do-in-this-version)
 - [Guest disks and aio](#guest-disks-and-aio)
 - [Live migration and a guest started twice](#live-migration-and-a-guest-started-twice)
-- [Not run in the lab yet](#not-run-in-the-lab-yet)
+- [Tested in the lab](#tested-in-the-lab)
 - [Next to OCFS2](#next-to-ocfs2)
 
 ## What cetrafs is
@@ -25,32 +30,27 @@ iSCSI or Fibre Channel LUN at the same time. The nodes agree on who owns what th
 SCSI COMPARE AND WRITE (CAW) on the LUN itself: there is no lock manager and no network
 between the nodes for the filesystem.
 
-It comes in three packages from its own signed apt repository:
+PegaProx installs two packages from its own signed apt repository:
 
 | Package | What it holds |
 |---|---|
 | `cetrafs-dkms` | the kernel module as source, built by DKMS for each kernel |
-| `cetrafs-tools` | `mkfs.cetra`, `fsck.cetra`, `growfs.cetra`, `caw-probe.cetra` and the other tools |
-| `pve-storage-cetrafs` | the Proxmox VE storage plugin: the storage type `cetrafs` |
+| `cetrafs-tools` | `mkfs.cetra`, `fsck.cetra`, `growfs.cetra`, `caw-probe.cetra`, the other tools and a udev rule that names cetrafs volumes in `/dev/disk/by-uuid` |
 
-The plugin marks every cetrafs storage as shared and always mounts it with the option
-`nofilelock` (see [Live migration](#live-migration-and-a-guest-started-twice)). Each
-storage is one LUN, given either as a device path (`cetrafs-device`) or as a LUN of a
-Proxmox VE iSCSI storage (`base`). It holds qcow2 and raw images, so snapshots of qcow2
-disks work as on a directory storage.
-
-A fourth package, `pve-storage-cetrafs-ui`, adds the type to the Proxmox VE web interface
-by patching `index.html.tpl` of pve-manager. PegaProx never installs it; the status shows
-whether a node has it.
+The repository also has a Proxmox VE storage plugin, `pve-storage-cetrafs` (the storage type
+`cetrafs`), and `pve-storage-cetrafs-ui`, which patches the Proxmox VE web interface for it.
+PegaProx installs neither: it mounts the volume itself and Proxmox VE sees a directory
+storage ([How PegaProx mounts it](#how-pegaprox-mounts-it)). The status shows whether a node
+has them.
 
 ## Requirements
 
 **Proxmox VE 9.** The suite of the repository is trixie, the Debian 13 that Proxmox VE 9
 is built on.
 
-**A kernel of 7.0 to 7.3 on every node of the storage.** DKMS builds the module only for
+**A kernel of 7.0 to 7.3 on every node of the datastore.** DKMS builds the module only for
 these kernels and skips every other one. A node that boots another kernel has no cetrafs
-and cannot mount the storage. Keep the running kernel pinned until DKMS has built cetrafs
+and cannot mount the datastore. Keep the running kernel pinned until DKMS has built cetrafs
 for the next one:
 
 ```
@@ -61,6 +61,9 @@ dkms status -m cetrafs        # installed for the new kernel? then move the pin
 DKMS can only build for a kernel whose headers are installed. PegaProx installs the
 headers of the running kernel; for the kernels that come with updates, the package
 `proxmox-default-headers` follows the default kernel.
+
+**A cetrafs volume on the LUN.** PegaProx does not format: run `mkfs.cetra <device>` by hand
+first ([What PegaProx does not do](#what-pegaprox-does-not-do-in-this-version)).
 
 **Atomic COMPARE AND WRITE on the LUN** for more than one node. A device without it can
 only be mounted by one node at a time, and the mount itself enforces that. Check a LUN
@@ -87,11 +90,42 @@ that has the module loaded; nothing checks the timers for you.
 **Stable device paths.** Every node has to see the LUN under the same path:
 `/dev/disk/by-id/wwn-...`, `scsi-...`, `dm-uuid-mpath-...`, `dm-name-...` or
 `/dev/mapper/<name>`. Kernel names such as `/dev/sdX` or `/dev/dm-N` differ between nodes
-and boots; PegaProx refuses them, and so does the plugin.
+and boots; PegaProx refuses them. With dm-multipath, give the path of the multipath map:
+the udev rule names a cetrafs volume on the map, never on one of its paths.
 
-**The plugin on every node.** A node without `pve-storage-cetrafs` skips the cetrafs
-sections of `storage.cfg` (`unsupported type 'cetrafs'`) and cannot use the storage.
-Install it on all nodes before you add a storage.
+## How PegaProx mounts it
+
+PegaProx mounts a cetrafs volume the way it mounts its OCFS2 datastores. On each node of a
+datastore:
+
+- `/etc/pegaprox/cetrafs/<storage>.conf` names the datastore: `FORMAT`, `STORAGE` (its id),
+  `DEVICE` (the stable path), `UUID` (the cetrafs volume) and `MOUNTPOINT`
+  (`/mnt/pve/<storage>`). PegaProx writes it; nothing else does.
+- The unit `pegaprox-cetrafs@<storage>.service` runs `/usr/lib/pegaprox/cetrafs-mount start
+  <storage>` at boot, after iSCSI, multipath and pmxcfs and before the guests and HA start.
+  It checks the conf strictly, waits up to 120 s for the device, mounts only when the
+  volume's link in `/dev/disk/by-uuid` points at the same block device as `DEVICE` (a copy of
+  the LUN, or a path outside multipath, carries the same UUID), loads the module and mounts
+  with `-o nofilelock`, always: the module refuses a cluster whose nodes mount with
+  different lock modes. A mount that is there already counts as done.
+- After an unclean departure (a crash, a power loss) the module watches the row of the
+  volume this node held for 120 s before it mounts, to be sure no other machine uses it. The
+  unit waits for that (its start allows 300 s); `pvestatd` does not, so the status of the
+  node and of its guests goes on meanwhile. Guests on the datastore start after it.
+- The stop unmounts without `-l` or `-f` and never kills a process: a mount that stays busy
+  is left mounted, and the processes that hold it go to the journal of the unit.
+
+Proxmox VE sees a directory storage on `/mnt/pve/<storage>`: content images, format qcow2,
+`is_mountpoint yes` (Proxmox VE writes nothing there while it is not mounted), shared, and
+the nodes of the datastore. Nodes without a cetrafs storage plugin have nothing to skip in
+`storage.cfg`.
+
+The script and the unit template are the **node scripts** of PegaProx, one version for both
+(`# PegaProx cetrafs node bundle <n>`). The install sends them, and so does **Update node
+scripts** (`POST .../storage/cetrafs/scripts`) after an update of PegaProx; each node keeps
+the version and checksum it got in `/etc/pegaprox/cetrafs/bundle.conf`, which the status
+compares with what this PegaProx ships (`cetrafs_scripts_outdated`). A mount that runs keeps
+running on an update; the next start of its unit uses the new script.
 
 ## What PegaProx does
 
@@ -102,12 +136,15 @@ confined to pools or single guests.
 |---|---|
 | `GET /api/clusters/{cluster_id}/storage/cetrafs/status` | `storage.view`; kernels, versions, devices and errors only with `cluster.admin` |
 | `POST /api/clusters/{cluster_id}/storage/cetrafs/install` | `admin.settings`; another repository or key only for a global admin |
+| `POST /api/clusters/{cluster_id}/storage/cetrafs/scripts` | `admin.settings` |
 | `POST /api/clusters/{cluster_id}/storage/cetrafs/caw-probe` | `admin.settings` |
-| `POST /api/clusters/{cluster_id}/datacenter/storage` with type `cetrafs` | `storage.create` |
+| `POST /api/clusters/{cluster_id}/storage/cetrafs/datastores` | `admin.settings` and `storage.create` |
+| `DELETE /api/clusters/{cluster_id}/storage/cetrafs/datastores/{storage_id}` | `admin.settings` and `storage.delete` |
 
-The install, the CAW check and the storage create all want `experimental_ack: true` in
-their body. Without it they answer 409 with `error_code` `cetrafs_experimental_needs_ack`
-and do nothing.
+The install, the node scripts, the CAW check and the datastore add all want
+`experimental_ack: true` in their body. Without it they answer 409 with `error_code`
+`cetrafs_experimental_needs_ack` and do nothing. The storage create of the datacenter
+refuses the type `cetrafs` with 400 `cetrafs_use_datastores`.
 
 ### Install
 
@@ -116,8 +153,8 @@ at a time. On each node it:
 
 1. refuses a node that is not Proxmox VE 9 or later, or whose running kernel is not 7.0 to
    7.3: nothing is installed there (`kernel-unsupported`);
-2. answers `already_installed` when the three packages are there, the plugin file is in
-   place and DKMS built cetrafs for the running kernel (unless `force` is set);
+2. answers `already_installed` when both packages are there and DKMS built cetrafs for the
+   running kernel (unless `force` is set);
 3. refuses when another apt source names cetrafs already (two sources of one repository
    with different keys stop every `apt-get update` of the node): remove it first;
 4. fetches the signing key over HTTPS and checks that it is exactly one key with the pinned
@@ -127,47 +164,29 @@ at a time. On each node it:
    `https://cetrafs.com/apt-registry`); never an unsigned one;
 6. installs the headers of the running kernel when they are missing (`headers-missing`
    when apt has none) and gcc when the node has no compiler (dkms only recommends one), then
-   `cetrafs-dkms`, `cetrafs-tools` and `pve-storage-cetrafs`, without recommends;
-7. checks that DKMS built cetrafs for the running kernel (`dkms-build-failed` otherwise)
-   and that the plugin file is there, and restarts pvedaemon and pveproxy in place (a
-   reload, as Proxmox VE's own updates do, so running tasks of the node go on).
+   `cetrafs-dkms` and `cetrafs-tools`, without recommends;
+7. checks that DKMS built cetrafs for the running kernel (`dkms-build-failed` otherwise);
+8. sends the node scripts ([How PegaProx mounts it](#how-pegaprox-mounts-it)); a node whose
+   packages went in but whose scripts did not answers `bundle-failed`.
 
-When the DKMS build fails, the package is left half-configured, and every later apt run of
-the node would stop on it. So the install removes `cetrafs-dkms` again (the tools and the
-plugin stay) and sends the first error lines of the build's `make.log` with
+No Proxmox VE daemon is reloaded or restarted: without a storage plugin there is nothing for
+them to load. When the DKMS build fails, the package is left half-configured, and every
+later apt run of the node would stop on it. So the install removes `cetrafs-dkms` again
+(the tools stay) and sends the first error lines of the build's `make.log` with
 `dkms-build-failed`. Fix the cause and install again.
 
-It does not load the module. The mount of a storage loads it. Every install is in the
+It does not load the module. The mount of a datastore loads it. Every install is in the
 audit log with the repository and the key fingerprint. A global admin can install from
 another repository (a mirror) or with another key; a key of its own needs its fingerprint
-(`key_fingerprint`, 40 hex digits).
+(`key_fingerprint`, 40 hex digits). A node without internet answers `key-fetch-failed`: such
+a node needs a mirror it reaches.
 
-### Status
+### Node scripts
 
-One read-only login per online node, at most 8 at a time and one read per cluster at a
-time. It reads the packages, the apt source and keyring, `dkms status -m cetrafs`, whether
-the module is loaded with its version and `stale_secs` and `hb_interval_secs`, the plugin
-file, what the node boots next (the same reader as the OCFS2 kernel checks), and per
-cetrafs mount the `fenced`, `stopped` and `corruptions` lines of
-`/proc/fs/cetrafs/<dev>/info`. It never reads the device itself: with `queue_if_no_path`
-such a read can hang. The cetrafs storages come from the cluster API and from
-`storage.cfg` on the nodes, which still names a storage the API leaves out when its node
-has no plugin.
-
-What could not be read is listed under `unknown` and never counts as fine. The items:
-
-| Code | Severity | When |
-|---|---|---|
-| `cetrafs_experimental` | info | cetrafs is there at all: a storage, a package or the plugin on a node |
-| `cetrafs_kernel_unsupported` | critical | a node of a storage runs a kernel outside 7.0 to 7.3 |
-| `cetrafs_next_kernel_unsupported` | warning | a node of a storage boots a kernel next that is outside 7.0 to 7.3 (`reason` `outside_range`) or that DKMS has not built cetrafs for (`not_built`) |
-| `cetrafs_module_missing` | critical | a node of a storage has the module neither loaded nor built for its running kernel |
-| `cetrafs_plugin_missing` | warning | a node of a storage has no plugin (a node outside every storage's node list needs none) |
-| `cetrafs_mount_stopped` | critical | a mount says `fenced: yes`; `reason` is what its `stopped:` line names (lease, fenced, error, device_gone, corruption, manual) |
-| `cetrafs_corruptions` | critical | a mount counts corruptions above 0 |
-
-The nodes of a storage are the ones its `nodes` option names, or all of them. A disabled
-storage counts for no node.
+`POST .../storage/cetrafs/scripts` sends the node scripts of this PegaProx to every online
+node, or to the nodes you list. It writes only `/usr/lib/pegaprox/cetrafs-mount`,
+`/etc/systemd/system/pegaprox-cetrafs@.service` and the stamp, each where it differs, never
+through a symbolic link, reloads systemd when the unit changed and starts or stops nothing.
 
 ### CAW check
 
@@ -179,19 +198,86 @@ probe. The answer is `caw` `yes` (several nodes may mount it), `no` (one node on
 the probe's own lines. Nothing is written to the device. Because this loads an out-of-tree
 module into the kernel of the node, it wants `admin.settings`.
 
-### Add the storage
+### Add a datastore
 
-The storage create of the datacenter takes type `cetrafs` with exactly one of
-`cetrafs-device` (a stable path as above) and `base` (a LUN of an iSCSI storage,
-`<storage>:<volume>`), plus `experimental_ack: true`. `path` is optional
-(`/mnt/pve/<storage>` by default), as are `options`, `nodes` and `content`. The
-acknowledgement stays with PegaProx and never reaches Proxmox VE; `shared` is left out,
-since the plugin marks the storage shared itself.
+The body: `storage` (the new id), `device` (a stable path of the LUN), `nodes` (left out:
+every online node that has the module for its running kernel; the others are named in
+`skipped`), `snapshot_mode` (`qcow2` or `volume-chain`, see [Snapshots](#snapshots)),
+`preallocation` (`metadata` by default, or `off`, `falloc`, `full`; the last two not with
+`volume-chain`) and `experimental_ack: true`.
 
-PegaProx treats a cetrafs storage as shared file storage, like NFS or CephFS: for HA, for
-migrations and their checks (qcow2 snapshots go along), for the backup listings and for
-the ESXi migration. For the heartbeat files of PegaProx HA it takes a cetrafs storage
-only when there is no other shared filesystem.
+1. Proxmox VE must not have a storage of that id (`cetrafs_storage_exists`), and every node
+   named must be online (`cetrafs_node_offline`).
+2. Every node is checked: a kernel of 7.0 to 7.3, the module for it, the node scripts of this
+   PegaProx, the device, a cetrafs volume on it whose `/dev/disk/by-uuid` link points at that
+   very device, the same volume UUID on every node, the device mounted nowhere, the
+   mountpoint free and no conf of that id left. Anything short of that answers 409
+   `cetrafs_precheck_failed` with `refusals` (a code and a text per node) and nothing is
+   done.
+3. The conf and the unit on the first node, enabled and started; once it mounted, on the
+   others. Each mount is checked.
+4. The directory storage in Proxmox VE (as in [How PegaProx mounts it](#how-pegaprox-mounts-it),
+   `snapshot-as-volume-chain 1` only for `volume-chain`), read back.
+
+A step that fails takes back what was done before it (the storage, the units, the confs)
+and answers 502 `cetrafs_add_failed` with the `step` (`mount`, `storage` or `verify`), the
+answer of each node and what the rollback could not take back. The node list of a datastore
+does not change afterwards: to give it another node, remove the datastore and add it again.
+
+### Remove a datastore
+
+The remove is refused while anything uses the storage (409 `cetrafs_in_use`): a volume on
+it, a guest config or snapshot that names it, a backup job that writes to it, an HA
+resource with a disk on it, or any of these that could not be read. Proxmox VE lists no
+content of a datastore that is mounted on no node; for such a one only the guests, backup jobs
+and HA resources count (`content_checked` false), and its images stay on the LUN. It is also
+refused while a node of the datastore cannot be read (409 `cetrafs_node_unreachable`). Then:
+
+1. the storage is disabled in Proxmox VE;
+2. the unit is stopped on every node with a conf of it; a mount that stays busy answers 409
+   `cetrafs_busy` with the processes that hold it, and every unit is started and the
+   storage enabled again;
+3. the storage is deleted;
+4. the units are disabled and the confs removed.
+
+A conf left on nodes without its storage (a remove that broke off at its last step) shows
+under `orphans` in the status, and a remove of the same id cleans it. The LUN and the volume
+on it stay as they are. A directory storage that no conf of PegaProx names is never touched
+(404 `cetrafs_not_a_datastore`), nor is a storage of the plugin type (409
+`cetrafs_plugin_storage`).
+
+### Status
+
+One read-only login per online node, at most 8 at a time and one read per cluster at a
+time. It reads the packages, the apt source and keyring, `dkms status -m cetrafs`, whether
+the module is loaded with its version and `stale_secs` and `hb_interval_secs`, the module a
+`modprobe` would load, the stamp of the node scripts, the datastore confs and the state of
+their units, whether the kernel log says the module watches a row of this node, what the
+node boots next (the same reader as the OCFS2 kernel checks), and per cetrafs mount the
+`fenced`, `stopped` and `corruptions` lines of `/proc/fs/cetrafs/<dev>/info`. It never reads
+the device itself: with `queue_if_no_path` such a read can hang. The datastores are the
+directory storages whose id and path a conf names; storages of the plugin type come from the
+cluster API and from `storage.cfg` on the nodes.
+
+What could not be read is listed under `unknown` and never counts as fine; a node that could
+not be read says nothing worse than that. The items:
+
+| Code | Severity | When |
+|---|---|---|
+| `cetrafs_experimental` | info | cetrafs is there at all: a datastore, a package, a conf or the module on a node |
+| `cetrafs_kernel_unsupported` | critical | a node of a datastore runs a kernel outside 7.0 to 7.3 |
+| `cetrafs_next_kernel_unsupported` | warning | a node of a datastore boots a kernel next that is outside 7.0 to 7.3 (`reason` `outside_range`) or that DKMS has not built cetrafs for (`not_built`) |
+| `cetrafs_module_missing` | critical | a node of a datastore has no module for its running kernel: none loaded, none built by DKMS, none `modinfo` finds |
+| `cetrafs_version_mixed` | warning | the nodes of one datastore run different module versions; a node installed by hand without the apt source gets no updates |
+| `cetrafs_mount_missing` | critical | a node of an enabled datastore has not mounted it and is not waiting: its unit failed (`reason` `unit_failed`), is not running (`not_mounted`), or the node has no conf of it (`no_conf`) |
+| `cetrafs_mount_waiting` | warning | the unit is still starting: the module watches the row of this node after an unclean departure (`reason` `registration`), or the unit waits for the device (`starting`); it mounts within about 2 minutes |
+| `cetrafs_scripts_outdated` | warning | the node scripts of a node of a datastore are missing (`reason` `missing`), of another version (`version`) or changed (`changed`): update the node scripts |
+| `cetrafs_mount_stopped` | critical | a mount says `fenced: yes`; `reason` is what its `stopped:` line names (lease, fenced, error, device_gone, corruption, manual) |
+| `cetrafs_corruptions` | critical | a mount counts corruptions above 0 |
+| `cetrafs_plugin_storage` | info | a storage of the upstream plugin type `cetrafs`: PegaProx does not manage it, see [Storages of the upstream plugin](#storages-of-the-upstream-plugin) |
+
+The nodes of a datastore are the ones its `nodes` option names, or all of them. A disabled
+datastore counts for no node.
 
 ### Error codes
 
@@ -219,8 +305,8 @@ script:
 | `headers-install-failed` | The kernel headers could not be installed. |
 | `apt-install-failed` | Apt-get install failed. |
 | `dkms-build-failed` | DKMS did not build cetrafs for the running kernel. |
-| `plugin-missing` | The storage plugin file is missing after the install. |
 | `no-temp-dir` | No temporary directory on the node. |
+| `bundle-failed` | The packages went in, the node scripts did not; `bundle` says why. |
 
 And from PegaProx itself, for a node it got no script answer from:
 
@@ -232,6 +318,19 @@ And from PegaProx itself, for a node it got no script answer from:
 | `not_started` | The time budget ran out before the node had its turn; nothing ran there. |
 | `unexpected` | The script ended without a result line; `error` gives its exit code. |
 
+The node scripts answer per node with `ok`, `changed` (files written) or one of these:
+
+| `error_code` | Meaning |
+|---|---|
+| `no-manifest` | No manifest reached the node. |
+| `manifest-format` | The manifest is not one the writer reads. |
+| `manifest-cut` | The manifest did not come to its end. |
+| `path-refused` | The manifest names a path the writer does not write. |
+| `checksum` | A file did not arrive as it was sent. |
+| `link-refused` | A file or its directory is a symbolic link on the node. |
+| `write-failed` | A file could not be written. |
+| `daemon-reload-failed` | Systemd did not reload its units. |
+
 The CAW check answers one of these when it could not run the probe:
 
 | `error_code` | Meaning |
@@ -242,29 +341,105 @@ The CAW check answers one of these when it could not run the probe:
 | `tools-missing` | Caw-probe.cetra is not installed on the node (cetrafs-tools). |
 | `module-missing` | The cetrafs module could not be loaded on the node. |
 
+A datastore add that refuses names per node one of these `refusals` codes:
+
+| Code | Meaning |
+|---|---|
+| `node_unreadable` | The node could not be read. |
+| `kernel_unsupported` | The node runs a kernel outside 7.0 to 7.3. |
+| `module_missing` | The node has no module for its running kernel: install cetrafs there first. |
+| `scripts_outdated` | The node does not have the node scripts of this PegaProx: update them first. |
+| `check_failed` | The device check did not run on the node. |
+| `device_missing` | The node has no block device at that path. |
+| `not_cetrafs` | The device holds no cetrafs volume: format it with mkfs.cetra by hand first. |
+| `uuid_elsewhere` | The volume's UUID link points at another device, or there is none. |
+| `uuid_differs` | The nodes see different volumes at that path. |
+| `device_in_use` | The device is mounted on the node already. |
+| `mountpoint_busy` | Something is mounted on the mountpoint already. |
+| `conf_exists` | A conf of that id is left on the node: remove the datastore of that id first. |
+
+The node steps of an add or a remove answer, in `results` and `rollback`, one of these when
+they fail:
+
+| `error_code` | Meaning |
+|---|---|
+| `bad-id` | The node refused the datastore id. |
+| `conf-invalid` | The node refused the datastore conf. |
+| `bundle-missing` | The node has no node scripts of PegaProx. |
+| `conf-dir` | The directory `/etc/pegaprox/cetrafs` is a symbolic link or cannot be made. |
+| `enable-failed` | The unit could not be enabled. |
+| `conf-missing` | The node has no conf of the datastore. |
+| `start-failed` | The unit did not mount the datastore; `log` has the last lines of its journal. |
+| `still-mounted` | The datastore stays mounted: something on the node uses it; `holders` names it. |
+| `mounted` | The datastore is still mounted on the node. |
+| `disable-failed` | The unit could not be disabled. |
+| `no-request` | The node got no request it knows. |
+
 Every route answers 409 with `cetrafs_experimental_needs_ack` where it needs the
 acknowledgement and did not get it, and 409 with `cetrafs_read_busy`,
-`cetrafs_install_busy` or `cetrafs_caw_busy` while the same kind of run is going on for the
-cluster. An install also waits for the nodes an earlier one still runs on, and names them
-in `nodes`.
+`cetrafs_install_busy`, `cetrafs_scripts_busy`, `cetrafs_caw_busy` or
+`cetrafs_datastore_busy` while the same kind of run is going on for the cluster. An install
+also waits for the nodes an earlier one still runs on, and names them in `nodes`. The add
+answers `cetrafs_bad_request`, `cetrafs_storage_exists`, `cetrafs_node_offline`,
+`cetrafs_no_node`, `cetrafs_precheck_failed`, `cetrafs_bundle_unreadable`,
+`cetrafs_pve_unreadable` or `cetrafs_add_failed`; the remove `cetrafs_not_a_datastore`,
+`cetrafs_plugin_storage`, `cetrafs_node_unreachable`, `cetrafs_in_use`, `cetrafs_busy` or
+`cetrafs_remove_failed`.
+
+## Snapshots
+
+A datastore holds qcow2 images, in one of two snapshot modes:
+
+- `qcow2` (the default): Proxmox VE keeps a snapshot inside the qcow2 file of the disk.
+- `volume-chain` (opt-in): `snapshot-as-volume-chain 1`, a snapshot renames the image and
+  puts a new overlay on top of it. Proxmox VE makes each overlay with the preallocation of the
+  storage, so `falloc` and `full` are refused with it: each snapshot would reserve the whole
+  disk again.
+
+Both worked in the lab on a running VM: taking a snapshot, deleting it while the VM runs,
+rolling back, and a live migration with a snapshot.
+
+## Backups
+
+Backups of the guests on a cetrafs datastore through Proxmox VE, `vzdump` in snapshot mode,
+ran in the lab; a backup to Proxmox Backup Server goes through the same `vzdump` run.
+
+Veeam and Commvault see a directory storage. That type is on both vendors' lists of supported
+storage types; neither was run against a cetrafs datastore here, and neither vendor
+confirms cetrafs. A storage of the upstream plugin's type `cetrafs` would be refused by both
+as a custom storage type.
+
+## Storages of the upstream plugin
+
+A storage of the type `cetrafs`, made with `pve-storage-cetrafs` outside PegaProx, is
+reported (`cetrafs_plugin_storage`) and never changed: PegaProx does not add one, does not
+remove one and writes no conf for one. Nodes without the plugin skip its section of
+`storage.cfg` (`unsupported type 'cetrafs'`), and its node waits for an unclean registration
+in `pvestatd`. To move to a datastore of PegaProx: stop the guests on it, remove that storage
+in Proxmox VE, and add the same LUN as a datastore; the volume and its images stay as they
+are.
 
 ## What PegaProx does not do in this version
 
 - **Format a LUN.** Run `mkfs.cetra <device>` by hand, on one node, with the LUN mounted
   nowhere. It destroys what is on the device. Before you run it, check on every node that
   the path names the same LUN: the WWID in `/dev/disk/by-id` or in `multipath -ll` must be
-  the one of the LUN you mean.
+  the one of the LUN you mean. `-M` sets how many nodes can ever write to the volume, and a
+  volume needs at least one block group (1 GiB) per writing node.
 - **Grow** a volume (`growfs.cetra`), **check or repair** one (`fsck.cetra`), defragment
   or relabel it.
+- **Change the nodes** of a datastore: remove it and add it again.
+- **Install from a peer node** for nodes without internet.
 - **Move** datastores or guests from OCFS2 to cetrafs. The two have nothing in common on
   the disk.
 - Check the path failure timers, set `stale_secs`, or change the aio of guest disks.
-- List guest disks with `aio=threads` on a cetrafs storage.
-- Guard a VM start the way the OCFS2 VM start guard does.
+- List guest disks with `aio=threads` on a cetrafs datastore.
+- Guard a VM start the way the OCFS2 VM start guard does
+  ([Live migration](#live-migration-and-a-guest-started-twice)).
 
 ## Guest disks and aio
 
-Give disks on a cetrafs storage `aio=io_uring` (the Proxmox VE default) or `aio=native`,
+Give disks on a cetrafs datastore `aio=io_uring` (the Proxmox VE default) or `aio=native`,
 never `aio=threads`. With threads QEMU writes a disk out of order, and its image ends up
 with about one extent per MiB written. Reads are no slower for it, but such an image
 reaches the extent limit of a file at roughly 170 to 240 GiB, and writes that allocate
@@ -272,31 +447,38 @@ fail from then on.
 
 ## Live migration and a guest started twice
 
-The plugin mounts every cetrafs storage with `nofilelock`. Without it cetrafs lets only one
-node at a time open an image for writing, and a live migration fails: the target opens the
-image while the source still has it open. With `nofilelock` cetrafs no longer keeps a
-second node off an image, and the byte-range locks QEMU takes on its images stay on their
-own node.
+Every node mounts with `nofilelock`. Without it cetrafs lets only one node at a time open an
+image for writing, and a live migration fails: the target opens the image while the source
+still has it open. With `nofilelock`, cetrafs no longer keeps a second node off an image:
+byte-range locks (fcntl) stay on their own node, and QEMU on Proxmox VE takes no image lock
+of its own on any storage.
 
 So what keeps two nodes from running the same guest is Proxmox VE: a guest's config
 belongs to one node, and only that node starts it; HA moves the config only after the node
-is fenced. cetrafs does not. This is how it should work; it has not been confirmed in the
-lab yet.
+is fenced. cetrafs does not.
 
-## Not run in the lab yet
+There is no VM start guard for cetrafs as there is for OCFS2. `flock` is the one lock that
+does reach every node under `nofilelock`, and it is mandatory there: while one node holds
+it, every other node fails to open the file at all. A guard on the running node would also
+keep the target of every live migration from opening the image.
 
-None of this has run on real nodes with PegaProx so far:
+## Tested in the lab
 
-- the install on Proxmox VE 9 nodes, the DKMS build and every refusal of the install
-  script (a wrong fingerprint, missing headers, another source)
-- the status against real `dkms status` lines, a real `/proc/fs/cetrafs/<dev>/info` and a
-  stopped or fenced mount
-- the CAW check on an array with and without COMPARE AND WRITE
-- a storage added through PegaProx, with `cetrafs-device` and with `base`
-- live migration, HA recovery and a guest that must not start twice
-- PegaProx HA heartbeat files on a cetrafs storage
-- path loss and the timers above
-- a reboot into a new kernel, with and without a DKMS build for it
+On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI LUN:
+
+- the install with its gcc and half-configured cases, the key check, a node without
+  internet (`key-fetch-failed`), the CAW check and the status script against real nodes;
+- two nodes on one volume: coherent data and metadata across nodes at each open, live
+  migration, the crash of a node (the survivor takes its share over; the crashed node
+  waits 120 s for its own row before it mounts again);
+- cetrafs mounted by hand with `nofilelock` and given to Proxmox VE as a directory storage,
+  in both snapshot modes: snapshots of a running VM, delete while running, rollback,
+  `vzdump` in snapshot mode, live migration with a snapshot.
+
+Not run on real nodes yet: the datastore routes of this version (the conf, the unit, the
+node scripts, add and remove), the start of a unit after a crash, and a guest with HA on a
+datastore. Not measured: taking over a file the crashed node had open, two long-lived
+buffered openers on two nodes, path loss and the timers above, a reboot into a new kernel.
 
 ## Next to OCFS2
 
@@ -307,8 +489,9 @@ What PegaProx does with each, in this version:
 | State in PegaProx | highly experimental, not for production | off by default, see [the OCFS2 guide](ocfs2.md) |
 | How the nodes coordinate | atomic COMPARE AND WRITE on the LUN | o2cb: a lock manager over the network and a disk heartbeat |
 | Kernel module | out of tree, built by DKMS for 7.0 to 7.3 | in the Proxmox VE kernel |
-| Storage in Proxmox VE | type `cetrafs` from its own plugin | a directory storage on a mount the node units of PegaProx keep |
+| Storage in Proxmox VE | a directory storage on a mount the node units of PegaProx keep | the same |
 | Nodes | as many as the volume was made for | 3 to 8 nodes per domain |
 | Format, grow, check | by hand | planned jobs in PegaProx |
 | Status | read on demand | a background look every 5 minutes |
+| VM start guard | none (flock would stop live migrations) | on by default |
 | aio of guest disks | io_uring or native, never threads | native (threads where the cache mode is not a direct one): io_uring fails there over multipath |

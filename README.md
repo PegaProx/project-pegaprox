@@ -142,7 +142,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - ⚖️ **Load Balancing** - Automatic VM distribution across nodes
 - 🔁 **High Availability** - Restart the guests of a failed node elsewhere, with fencing, a self-fence agent and only guests whose volumes are on shared storage
 - 🗄️ **OCFS2 Shared Datastores (off by default)** - Shared datastores on whole iSCSI or Fibre Channel LUNs over dm-multipath for 3 to 8 Proxmox VE nodes per domain: planned, set up, grown, checked and removed from PegaProx, mounted at boot before HA and the guests, watched with runbooks for path, array and node failures, and with io_uring disks switched to aio=native ([docs](docs/ocfs2.md))
-- 🧪 **cetrafs Storage Plugin (highly experimental, not for production)** - The third-party cetrafs plugin installed on the nodes from its signed repository with the pinned key, a COMPARE AND WRITE check of a LUN, the storage added, and a status of what every node has of it; formatting stays by hand ([docs](docs/cetrafs.md))
+- 🧪 **cetrafs Datastores (highly experimental, not for production)** - cetrafs installed on the nodes from its signed repository with the pinned key, a COMPARE AND WRITE check of a LUN, PegaProx mounting the volume on the nodes with its own units so Proxmox VE sees a shared directory storage, and a status of what every node has of it; formatting stays by hand ([docs](docs/cetrafs.md))
 - 📍 **Affinity Rules** - Keep VMs together or apart on hosts (QEMU + LXC)
 
 ### XCP-ng Integration (Tech Preview)

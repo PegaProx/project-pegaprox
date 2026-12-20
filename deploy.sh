@@ -204,6 +204,11 @@ main() {
                 mkdir -p "$INSTALL_DIR/packaging/ocfs2"
                 cp "$SCRIPT_DIR/packaging/ocfs2/"* "$INSTALL_DIR/packaging/ocfs2/"
             fi
+            # the cetrafs node scripts PegaProx sends to the nodes of a cetrafs datastore
+            if [ -d "$SCRIPT_DIR/packaging/cetrafs" ]; then
+                mkdir -p "$INSTALL_DIR/packaging/cetrafs"
+                cp "$SCRIPT_DIR/packaging/cetrafs/"* "$INSTALL_DIR/packaging/cetrafs/"
+            fi
             # NS Oct 2026 (#1134): the plugins never came along from a checkout. A re-run
             # replaces their code and keeps each plugin's config.json
             if [ -d "$SCRIPT_DIR/plugins" ] && [ -f "$SCRIPT_DIR/packaging/plugins/sync_plugins.py" ]; then

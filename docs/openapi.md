@@ -64,7 +64,7 @@ Python next to the routes, not in the JSON:
 |---|---|
 | `pegaprox/api/ocfs2_openapi.py` | the OCFS2 datastores (`/api/clusters/{cluster_id}/ocfs2/...`), plus the answers an OCFS2 domain adds to storage delete and the firewall options |
 | `pegaprox/api/create_openapi.py` | the VM and container create and their previews (`/api/clusters/{cluster_id}/nodes/{node}/qemu`, `.../lxc`, `.../qemu/preview`, `.../lxc/preview`): every body field with its range, and every answer; the `vmid` query of the node's `nextid` and the `members` query of the pool list |
-| `pegaprox/api/cetrafs_openapi.py` | the experimental cetrafs plugin (`/api/clusters/{cluster_id}/storage/cetrafs/status`, `.../install`, `.../caw-probe`): the bodies and every answer, plus the 400 and 409 a cetrafs storage adds to the storage create of the datacenter |
+| `pegaprox/api/cetrafs_openapi.py` | the experimental cetrafs datastores (`/api/clusters/{cluster_id}/storage/cetrafs/status`, `.../install`, `.../scripts`, `.../caw-probe`, `.../datastores`, `.../datastores/{storage_id}`): the bodies and every answer, plus the 400 the storage create of the datacenter gives for the plugin type cetrafs |
 
 Each module has a `parts()` function that returns, per path and method, up to
 four things: the query parameters, the request body, the answers (status and
