@@ -6689,6 +6689,12 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cetra-items li > .cr-badge { flex: 0 0 auto; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cetra-items li > .cr-mono { font-size: 11px; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cetra-facts { overflow-wrap: anywhere; }
+        /* LW Dec 2026 - the cetrafs datastores, the node scripts and what an add or a remove answered */
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cetra-scripts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; font-size: 12px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cetra-out-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1 1 auto; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cetra-out-list li { align-items: flex-start; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cetra-log-wrap { display: flex; flex-direction: column; gap: 2px; flex: 1 0 100%; min-width: 0; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-cetra-log { margin: 0; padding: 6px 8px; max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 11px; color: var(--cr-text-primary); background: var(--cr-bg-sunken); border: 1px solid var(--cr-border-secondary); border-radius: 3px; }
 
         /* LW Nov 2026 - the OCFS2 datastores of Datacenter > Storage (cr_ocfs2.js) */
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-domain { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
