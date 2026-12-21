@@ -6106,11 +6106,9 @@ def _pvesm_alloc_named(pve_mgr, node, storage, storage_type, vmid, disk_index, s
     if storage_type in _FILE_STORAGE_TYPES:
         # File-based storage needs extension
         fn_raw = f"vm-{vmid}-disk-{disk_index}.raw"
-        fn_qcow = f"vm-{vmid}-disk-{disk_index}.qcow2"
     else:
         # Block-based storage (lvmthin, zfspool, rbd, iscsi, etc)
         fn_raw = f"vm-{vmid}-disk-{disk_index}"
-        fn_qcow = fn_raw
     stem = f"vm-{vmid}-disk-{disk_index}"
 
     def _volid(fn):
@@ -6128,16 +6126,16 @@ def _pvesm_alloc_named(pve_mgr, node, storage, storage_type, vmid, disk_index, s
     # without --format may hand back a .qcow2 volume that the raw dd then writes over.
     # the storage can come from a per-disk choice now; checked against the node's list at the
     # API, quoted here all the same
+    # MK Dec 2026 - no qcow2 on a file storage either: every copy after this writes the disk raw,
+    # so a .qcow2 file got raw bytes and the guest a disk it could not open ("Image is not in
+    # qcow2 format"), the same as #816 on LVM. The raw names carry the .raw suffix such a
+    # storage asks for; one that refuses raw gets nothing and says why.
     q_st = shlex.quote(str(storage))
     alloc_attempts = [
         f"pvesm alloc {q_st} {vmid} {fn_raw} {size_gb}G --format raw 2>&1",
         f"pvesm alloc {q_st} {vmid} {fn_raw} {size_kb} --format raw 2>&1",
         f"pvesm alloc {q_st} {vmid} {fn_raw} {size_mb}M --format raw 2>&1",
     ]
-    if fn_qcow != fn_raw:
-        # last resort: qcow2 for dir/nfs storage that requires a file extension.
-        # Never on block storage, that is the same qcow2-on-LVM volume again.
-        alloc_attempts.append(f"pvesm alloc {q_st} {vmid} {fn_qcow} {size_gb}G --format qcow2 2>&1")
     
     last_error = ''
     for attempt_no, attempt_cmd in enumerate(alloc_attempts):

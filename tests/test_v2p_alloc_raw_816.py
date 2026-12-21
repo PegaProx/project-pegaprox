@@ -85,9 +85,18 @@ def test_block_storage_attempts_all_ask_for_raw(monkeypatch):
     assert fake.volumes == {}
 
 
-def test_file_storage_keeps_qcow2_as_the_last_attempt(monkeypatch):
+def test_file_storage_that_refuses_raw_gets_no_qcow2_either(monkeypatch):
+    # every copy writes the disk raw: raw bytes in a .qcow2 file are a disk the guest cannot open,
+    # the same as on LVM. The storage's refusal goes to the task log instead
     fake = _FakeNode(kind='dir', default_fmt='raw', raw_ok=False)
+    vol, path, errbuf = _run(monkeypatch, fake)
+    assert (vol, path) == (None, None) and errbuf and errbuf[0]
+    assert fake.allocs and all('--format raw' in cmd and 'vm-117-disk-0.raw' in cmd for cmd in fake.allocs), fake.allocs
+    assert fake.volumes == {}
+
+
+def test_file_storage_gets_its_raw_volume_with_the_suffix(monkeypatch):
+    fake = _FakeNode(kind='dir', default_fmt='qcow2')
     vol, path, _ = _run(monkeypatch, fake)
-    assert all('--format raw' in cmd and 'vm-117-disk-0.raw' in cmd for cmd in fake.allocs[:-1])
-    assert '--format qcow2' in fake.allocs[-1] and 'vm-117-disk-0.qcow2' in fake.allocs[-1]
-    assert vol == f'{STOR}:vm-117-disk-0.qcow2'
+    assert vol == f'{STOR}:vm-117-disk-0.raw' and fake.volumes[vol] == 'raw', (vol, fake.volumes)
+    assert all('--format raw' in cmd for cmd in fake.allocs)
