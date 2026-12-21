@@ -59,11 +59,13 @@ dkms status -m cetrafs        # installed for the new kernel? then move the pin
 ```
 
 DKMS can only build for a kernel whose headers are installed. PegaProx installs the
-headers of the running kernel. For the kernels that come with updates, install
-`proxmox-default-headers` on every node of a datastore: it follows the default kernel, so an
-update brings the headers of a new kernel in the same run, and DKMS builds cetrafs as the
-kernel is set up. Headers installed after their kernel build nothing: the headers package of
-Proxmox VE runs no DKMS hook. Build it then by hand:
+headers of the running kernel and `proxmox-default-headers`, which follow the default
+kernel: an update brings the headers of a new kernel in the same apt run, and DKMS builds
+cetrafs while the kernel is set up, before the reboot. A node that has cetrafs already gets
+them when you install again with `force` ([Install](#install)). Headers installed after
+their kernel build nothing: the headers package of Proxmox VE runs no DKMS hook. The install
+builds the newest kernel of the node then, when it is newer than the running one. Any other
+kernel you build by hand:
 
 ```
 apt install proxmox-headers-<kernel>
@@ -167,7 +169,8 @@ at a time. On each node it:
 1. refuses a node that is not Proxmox VE 9 or later, or whose running kernel is not 7.0 to
    7.3: nothing is installed there (`kernel-unsupported`);
 2. answers `already_installed` when both packages are there and DKMS built cetrafs for the
-   running kernel (unless `force` is set);
+   running kernel (unless `force` is set); it fetches and installs nothing then, says
+   whether `proxmox-default-headers` are there and builds the newest kernel (step 9);
 3. refuses when another apt source names cetrafs already (two sources of one repository
    with different keys stop every `apt-get update` of the node): remove it first;
 4. fetches the signing key over HTTPS and checks that it is exactly one key with the pinned
@@ -179,8 +182,20 @@ at a time. On each node it:
    when apt has none) and gcc when the node has no compiler (dkms only recommends one), then
    `cetrafs-dkms` and `cetrafs-tools`, without recommends;
 7. checks that DKMS built cetrafs for the running kernel (`dkms-build-failed` otherwise);
-8. sends the node scripts ([How PegaProx mounts it](#how-pegaprox-mounts-it)); a node whose
-   packages went in but whose scripts did not answers `bundle-failed`.
+8. installs `proxmox-default-headers`, without recommends, when apt offers them;
+9. builds cetrafs for the newest kernel of the node when it is newer than the running one,
+   has its headers and no build yet (at most 300 s);
+10. sends the node scripts ([How PegaProx mounts it](#how-pegaprox-mounts-it)); a node whose
+    packages went in but whose scripts did not answers `bundle-failed`.
+
+Steps 8 and 9 come after the build for the running kernel and never fail the install. The
+result of each node says what came of them, and the dialog shows it under the node:
+
+| Field | Values |
+|---|---|
+| `default_headers` | `present`, `installed`, `unavailable` (apt has none), `failed`; `missing` on a node that answered `already_installed`: install again with `force` |
+| `built_also` | the newest kernel, built in step 9 |
+| `not_built` | the newest kernel DKMS did not build: it boots without the datastore until it is built |
 
 No Proxmox VE daemon is reloaded or restarted: without a storage plugin there is nothing for
 them to load. When the DKMS build fails, the package is left half-configured, and every
@@ -528,6 +543,9 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   `cetrafs_mount_missing`; the headers installed afterwards built nothing until `dkms
   autoinstall -k`, then the unit mounted at once; with the module built, the unit mounted
   9.4 s after the next boot;
+- a kernel and its headers in one apt run (an older kernel than the running one, so the
+  boot default stayed): apt set up the headers first, and the kernel's own setup built and
+  installed cetrafs for it, before any reboot;
 - cetrafs mounted by hand with `nofilelock` and given to Proxmox VE as a directory storage,
   in both snapshot modes: snapshots of a running VM, delete while running, rollback,
   `vzdump` in snapshot mode, live migration with a snapshot;
@@ -537,7 +555,7 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
 
 Not run in the lab yet: the add and remove from the Add Storage dialog itself (the routes
 ran), the path timers of dm-multipath and Fibre Channel (the lab cut one iSCSI path), a
-kernel update that brings its headers in the same apt run.
+kernel update through the meta packages (the lab run named the kernel and its headers).
 
 ## Next to OCFS2
 
