@@ -27,7 +27,7 @@ import pytest
 from pegaprox.core import cetrafs
 from _cetrafs_fakes import KERNEL, SHIP, UUID, answer, conf_line
 from test_cetrafs_add_storage_warns_installs_checks_and_shows_the_status_ui import (
-    ADDED, NEW, _add_button, _boot, _dir, _fill_form, _no_raw_keys, _open_dialog, _storage, _unit)
+    ADDED, CAW_YES, NEW, _add_button, _boot, _dir, _fill_form, _no_raw_keys, _open_dialog, _storage, _unit)
 from test_corp_redesigned_datacenter_ui import C1, LAYOUT, _DcServer, _open_dc
 from test_corp_redesigned_guard_ui import DETERMINISTIC, FIXED, _GuardApp
 
@@ -330,7 +330,8 @@ def test_runtime_the_entry_waits_for_a_datastore_and_says_experimental(open_app)
 def test_runtime_an_added_datastore_brings_the_entry(open_app):
     # the storage list read after an add reads the list of the entry again
     empty = {'datastores': [], 'plugin_storages': [], 'experimental': True}
-    app = open_app(extra={('GET', LIST_PATH): (200, empty), ('POST', LIST_PATH): (200, ADDED)})
+    # the guided add checks the typed path first
+    app = open_app(extra={('GET', LIST_PATH): (200, empty), ('POST', LIST_PATH): (200, ADDED), ('POST', f'{CX}/caw-probe'): (200, CAW_YES)})
     page = _storage(app)
     page.wait_for_timeout(400)
     assert _entry(page).count() == 0

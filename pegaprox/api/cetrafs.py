@@ -29,6 +29,13 @@ core/cetrafs_flows.py) - MK Dec 2026
                                            mounts a datastore again on one node after cetrafs
                                            stopped its mount there or its unit failed;
                                            admin.settings, experimental_ack
+  GET    .../storage/cetrafs/luns          the LUNs the nodes see, with the stable path PegaProx
+                                           picks and what keeps each from a cetrafs volume, for
+                                           the guided add; cluster.admin as the OCFS2 LUN list
+  POST   .../storage/cetrafs/luns/<wwid>/format
+                                           mkfs.cetra on one empty LUN, with the guards of the
+                                           OCFS2 format; admin.settings, experimental_ack and the
+                                           WWID typed
 
 Proxmox VE only, and never for a confined caller: require_unconfined runs before the first
 login. The node logins go through core/nodejobs.py, FANOUT at a time, each with its deadline.
@@ -44,8 +51,8 @@ from pegaprox.core import cetrafs, cetrafs_flows, cetrafs_state, nodejobs
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.auth import require_auth, build_authz_user
 from pegaprox.utils.rbac import acts_as_admin, has_permission
-from pegaprox.api.helpers import (check_cluster_access, require_unconfined, get_connected_manager, safe_error,
-                                  scope_vm_rows)
+from pegaprox.api.helpers import (caller_is_scoped, check_cluster_access, require_unconfined, get_connected_manager,
+                                  safe_error, scope_vm_rows)
 # the URL guard of the StarWind install: charset and SSRF check
 from pegaprox.api.nodes import _safe_repo_url
 
@@ -260,7 +267,7 @@ def _row_warning(answer, ok, sid, gone=False):
 
 def _runner(mgr):
     """run(node, steps) for the flows: ([(rc, out)] of every step, None) on one login to the
-    node, or (None, why) without a login. A step is (script, stdin, timeout)."""
+    node, or (None, why) without a login. A step is (script, stdin, timeout[, output cap])."""
     def run(node, steps):
         opener = _opener or nodejobs.open_shell
         try:
@@ -273,8 +280,11 @@ def _runner(mgr):
             return None, f'node {node}: no SSH login'
         got = []
         try:
-            for script, data, timeout in steps:
-                rc, out, _err = shell.run(script, data=data, timeout=timeout, limit=cetrafs.STATUS_OUT_MAX)
+            # a step may name its own output cap: the LUN read of a node with many LUNs is longer
+            for step in steps:
+                script, data, timeout = step[:3]
+                limit = step[3] if len(step) > 3 else cetrafs.STATUS_OUT_MAX
+                rc, out, _err = shell.run(script, data=data, timeout=timeout, limit=limit)
                 got.append((rc, out))
         finally:
             shell.close()
@@ -679,8 +689,9 @@ def add_cetrafs_datastore(cluster_id):
 
     Body {experimental_ack: true, storage, device, nodes, snapshot_mode, preallocation}:
     storage the new id; device a stable path of a LUN that holds a cetrafs volume already
-    (PegaProx never formats one); nodes the nodes of the datastore, left out every online node
-    that has the module for its running kernel (the others are named in skipped);
+    (POST .../luns/<wwid>/format makes one on an empty LUN); nodes the nodes of the datastore,
+    left out every online node that has the module for its running kernel (the others are
+    named in skipped);
     snapshot_mode qcow2 (default, snapshots inside the qcow2) or volume-chain; preallocation
     off, metadata (default), falloc or full, the last two not with volume-chain.
 
@@ -945,4 +956,166 @@ def restart_cetrafs_datastore(cluster_id, storage_id):
         what = f"refused ({answer.get('error_code')})"
     log_audit(_user_name(), 'storage.cetrafs_datastore_restart', f"cetrafs datastore {sid} (experimental) on {node}: "
                                                                  f"{what}", cluster=mgr.config.name, cluster_id=cluster_id)
+    return jsonify(answer), status
+
+
+# MK Dec 2026 - the guided add: the LUNs the nodes see, and the format of an empty one
+
+def _reach(user):
+    """reaches(cluster id): whether the caller sees that whole cluster, asked once per id (as
+    the OCFS2 LUN list asks it): another cluster that uses a LUN is named only then."""
+    seen = {}
+
+    def reaches(cid):
+        if cid not in seen:
+            try:
+                seen[cid] = not caller_is_scoped(user, cid)
+            except Exception:
+                seen[cid] = False
+        return seen[cid]
+    return reaches
+
+
+def _node_query(raw):
+    """(sorted names, None) of ?nodes=, (None, None) without it, (None, why) for a bad one."""
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str) or len(raw) > 512 * 64:
+        return None, 'nodes: too long'
+    parts = raw.split(',')
+    if parts == ['']:
+        return None, 'nodes: none given'
+    if len(parts) > 512:
+        return None, 'nodes: at most 512'
+    for p in parts:
+        if not cetrafs._NODE.fullmatch(p):
+            return None, f'nodes: {p[:40]!r} is not a node name'
+    if len(set(parts)) != len(parts):
+        return None, 'nodes: a node is listed twice'
+    return sorted(parts), None
+
+
+@bp.route('/api/clusters/<cluster_id>/storage/cetrafs/luns', methods=['GET'])
+# cluster.admin as the OCFS2 LUN list: the SAN of every node, read with a login on each
+@require_auth(perms=['cluster.admin'])
+def cetrafs_luns(cluster_id):
+    """The LUNs the nodes see, and whether each can take a cetrafs datastore (highly experimental)
+
+    ?nodes=a,b (default: every online node). One read-only login per node, 8 at a time: the
+    multipath maps and the SCSI disks (a LUN without multipath is one disk per path), their
+    by-id links, holders, partitions, mounts, swap and LVM PVs, the signatures of each (wipefs
+    -n, blkid -p, cetrafs_id), the OCFS2 heartbeat regions and the datastore confs of PegaProx.
+    Per LUN: wwid, size (bytes), vendor, model, path (the stable path PegaProx picks: the
+    dm-uuid-mpath link of a multipath map, else the wwn or scsi link, the same on every node),
+    multipath, seen_on, state (cetrafs: a volume no datastore of PegaProx uses, ready to add;
+    empty: no signature on any node, it can be formatted; blocked), uuid and label of the
+    volume, max_writers (one 1 GiB block group per writing node, 64 at most), reasons and
+    warnings ({code, node, text}). Sorted cetrafs, empty, blocked, the largest first.
+    truncated: a node's list or the answer was cut. One read per cluster at a time: 409
+    cetrafs_read_busy."""
+    user = _caller()
+    mgr, err = _gate(cluster_id, user=user)
+    if err:
+        return err
+    wanted, why = _node_query(request.args.get('nodes'))
+    if why:
+        return jsonify({'error': why, 'error_code': 'cetrafs_bad_request'}), 400
+    known, err = _cluster_nodes(mgr)
+    if err:
+        return err
+    if wanted is None:
+        nodes = sorted(n for n, on in known.items() if on)
+        if not nodes:
+            return jsonify({'error': 'Proxmox VE lists no node of this cluster as online',
+                            'error_code': 'cetrafs_no_node'}), 409
+    else:
+        stray = [n for n in wanted if n not in known]
+        if stray:
+            return jsonify({'error': f"Not nodes of this cluster: {', '.join(stray[:10])}",
+                            'error_code': 'cetrafs_bad_request'}), 400
+        nodes = wanted
+    try:
+        with _OneAtATime(cluster_id, 'luns'):
+            status, answer = cetrafs_flows.list_luns(cluster_id, mgr, known, nodes, _runner(mgr), _fan_out,
+                                                     _reach(user))
+    except _Busy:
+        return jsonify({'error': 'Another cetrafs LUN read of this cluster is running; try again once it is done',
+                        'error_code': 'cetrafs_read_busy'}), 409
+    except Exception as e:
+        log.warning(f"[cetrafs] LUN list of {cluster_id}: {e}")
+        return jsonify({'error': safe_error(e, 'The LUNs could not be listed')}), 500
+    return jsonify(answer), status
+
+
+@bp.route('/api/clusters/<cluster_id>/storage/cetrafs/luns/<wwid>/format', methods=['POST'])
+# admin.settings as the datastore add: the module and the tools of an out-of-tree filesystem, and
+# a format destroys what is on the LUN
+@require_auth(perms=['admin.settings'])
+def format_cetrafs_lun(cluster_id, wwid):
+    """Format an empty LUN with mkfs.cetra (highly experimental)
+
+    Body {nodes: [the nodes the LUN was picked for], label (optional, 1 to 32 of A-Z a-z 0-9 _ .
+    -), experimental_ack: true, confirm: the WWID, typed}. Under the datastore mark of the cluster,
+    as the add (409 cetrafs_datastore_busy). Every picked node is online (409
+    cetrafs_node_offline) and read again right before: the LUN has to read empty on each (409
+    cetrafs_lun_not_empty, cetrafs_lun_in_use, cetrafs_lun_unseen or cetrafs_lun_changed, with
+    reasons). Then on the first of them: the WWID behind the path, the size, the first and last 16
+    MiB zero, no holder, partition, mount, swap, LVM PV, signature or OCFS2 heartbeat region on it
+    or a path of it, then mkfs.cetra <path> -M <m> -n and mkfs.cetra <path> -M <m> [-L label],
+    never -f, stdin /dev/null; m is the number of nodes of the cluster, 2 to 64. Then the volume
+    is read back on every picked node. 200 {success, wwid, path, uuid, node, max_writers,
+    zone_groups, block_groups, log}; 502 cetrafs_format_failed with the step (check, dry, mkfs or
+    read), formatted (true, false, or null when mkfs.cetra may have written) and log."""
+    user = _caller()
+    mgr, err = _gate(cluster_id, user=user)
+    if err:
+        return err
+    params, refused = cetrafs.format_params(wwid, _body())
+    if refused:
+        status, msg, code = refused
+        return jsonify({'error': msg, 'error_code': code}), status
+    known, err = _cluster_nodes(mgr)
+    if err:
+        return err
+    stray = [n for n in params['nodes'] if n not in known]
+    if stray:
+        return jsonify({'error': f"Not nodes of this cluster: {', '.join(stray[:10])}",
+                        'error_code': 'cetrafs_bad_request'}), 400
+    off = [n for n in params['nodes'] if not known[n]]
+    if off:
+        return jsonify({'error': f"Not online in Proxmox VE: {', '.join(off[:10])}", 'error_code': 'cetrafs_node_offline',
+                        'nodes': off}), 409
+    def audit(what):
+        log_audit(_user_name(), 'storage.cetrafs_format', f"cetrafs format (experimental) of LUN {wwid}: {what}",
+                  cluster=mgr.config.name, cluster_id=cluster_id)
+    try:
+        with _OneAtATime(cluster_id, 'datastore'):
+            late = _still_working(cluster_id)
+            if late:
+                audit('refused (cetrafs_datastore_busy, a late node step)')
+                return _late_answer(late)
+            # no datastore id to put in _changing: the mark alone keeps a generic storage delete or
+            # change waiting (StorageChange), and a late mkfs keeps it through _tracked
+            status, answer = cetrafs_flows.format_lun(cluster_id, mgr, known, params,
+                                                      _tracked(cluster_id, _runner(mgr)), _fan_out, _reach(user))
+    except _Busy:
+        audit('refused (cetrafs_datastore_busy)')
+        return jsonify({'error': 'Another cetrafs datastore change or a storage change of this cluster is running',
+                        'error_code': 'cetrafs_datastore_busy'}), 409
+    except Exception as e:
+        log.warning(f"[cetrafs] format of {wwid} on {cluster_id}: {e}")
+        # it may have broken off after mkfs.cetra ran: said so, the LUN is read again before a next try
+        audit(f'broke off ({type(e).__name__}), formatted: unknown')
+        return jsonify({'success': False, 'wwid': wwid, 'error': safe_error(e, 'The LUN could not be formatted'),
+                        'error_code': 'cetrafs_format_failed', 'step': 'check', 'formatted': None, 'log': []}), 500
+    if answer.get('success'):
+        what = f"formatted on {answer.get('node')}, volume {answer.get('uuid')}"
+    elif answer.get('step'):
+        done = {True: 'yes', False: 'no'}.get(answer.get('formatted'), 'unknown')
+        what = f"failed at step {answer['step']} ({answer.get('error_code')}), formatted: {done}"
+    else:
+        what = f"refused ({answer.get('error_code')})"
+    log_audit(_user_name(), 'storage.cetrafs_format',
+              f"cetrafs format (experimental) of LUN {wwid}" + (f" at {answer['path']}" if answer.get('path') else '')
+              + f": {what}", cluster=mgr.config.name, cluster_id=cluster_id)
     return jsonify(answer), status

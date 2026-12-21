@@ -131,8 +131,9 @@ def parts():
                 'storage': {'type': 'string', 'pattern': '^[a-z][a-z0-9_.-]{0,62}[a-z0-9]$',
                             'description': 'the id of the new directory storage, not bundle and not one Proxmox VE '
                                            'has'},
-                'device': dict(_DEVICE, description='a stable path of a LUN that holds a cetrafs volume already; '
-                                                    'PegaProx never formats one'),
+                'device': dict(_DEVICE, description='a stable path of a LUN that holds a cetrafs volume already: '
+                                                    'the path the LUN list names (POST .../luns/{wwid}/format makes '
+                                                    'a volume on an empty LUN)'),
                 'nodes': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1,
                           'description': 'the nodes of the datastore, all online; left out: every online node that '
                                          'has the cetrafs module for its running kernel'},
@@ -225,6 +226,62 @@ def parts():
                 '500': 'The restart broke off (error_code cetrafs_restart_failed)',
                 '502': 'Proxmox VE did not list the nodes, or a step failed: {success false, error_code '
                        'cetrafs_restart_failed, step (stop or start), error, holders (what keeps a mount busy)}',
+                '503': _OFFLINE_503 + ', or the datastores PegaProx keeps could not be read (error_code '
+                                      'cetrafs_rows_unreadable)',
+            },
+        },
+        # MK Dec 2026 - the guided add: the LUNs the nodes see, and the format of an empty one
+        (f'{BASE}/luns', 'get'): {
+            'query': [{'name': 'nodes', 'required': False, 'schema': {'type': 'string'},
+                       'description': 'the nodes to read, separated by commas; left out: every online node'}],
+            'responses': {
+                '200': '{nodes: {node: {readable, error}}, luns: [{wwid, size (bytes), vendor, model, path (the stable '
+                       'path PegaProx picks: /dev/disk/by-id/dm-uuid-mpath-<wwid> for a multipath map, else the wwn or '
+                       'scsi link, the same on every node), multipath, seen_on, state (cetrafs: a volume no datastore '
+                       'of PegaProx uses, ready to add; empty: no signature on any node, it can be formatted; blocked), '
+                       'uuid, label, max_writers (one 1 GiB block group per writing node, 64 at most), reasons and '
+                       'warnings: [{code, node, text}]}], truncated (a node\'s list or the answer was cut), '
+                       'experimental}; sorted cetrafs, empty, blocked, the largest first. Reasons: '
+                       + ', '.join(cetrafs.LUN_REASONS) + '. Warnings: ' + ', '.join(cetrafs.LUN_WARNINGS),
+                '400': 'A node list the route does not take or a node the cluster does not list (error_code '
+                       'cetrafs_bad_request), or not a Proxmox VE cluster',
+                '403': _DENIED_403,
+                '404': _GONE_404,
+                '409': 'Proxmox VE lists no node as online (error_code cetrafs_no_node), or another LUN read of this '
+                       'cluster runs (cetrafs_read_busy)',
+                '502': _NODES_502 + ', or the storages (error_code cetrafs_pve_unreadable)',
+                '503': _OFFLINE_503 + ', or the datastores PegaProx keeps or the OCFS2 domains could not be read '
+                                      '(error_code cetrafs_rows_unreadable)',
+            },
+        },
+        (f'{BASE}/luns/{{wwid}}/format', 'post'): {
+            'requestBody': _json({
+                'experimental_ack': _ACK,
+                'nodes': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1,
+                          'description': 'the nodes the LUN was picked for, all online; each is read again, and the '
+                                         'LUN has to read empty on every one'},
+                'label': {'type': 'string', 'pattern': '^[A-Za-z0-9_.-]{1,32}$',
+                          'description': 'the label of the new volume (mkfs.cetra -L); left out: none'},
+                'confirm': {'type': 'string', 'description': 'the WWID of the LUN, typed exactly as the list shows it'},
+            }, required=('experimental_ack', 'nodes', 'confirm')),
+            'responses': {
+                '200': '{success, wwid, path, uuid (the new volume), node (where mkfs.cetra ran), max_writers, '
+                       'zone_groups, block_groups (as the dry run counts them), log, warnings (a node whose udev names '
+                       'the volume on another device)}',
+                '400': 'A WWID, node list, label or confirm the route does not take, or a node the cluster does not '
+                       'list (error_code cetrafs_bad_request), or not a Proxmox VE cluster',
+                '403': _DENIED_403,
+                '404': _GONE_404,
+                '409': _ACK_409 + '; cetrafs_node_offline; cetrafs_lun_unseen, cetrafs_lun_in_use, '
+                                  'cetrafs_lun_not_empty, cetrafs_lun_unread, cetrafs_lun_unfit or '
+                                  'cetrafs_lun_changed (with reasons [{code, node, text}]: '
+                                  'the LUN does not read empty on every picked node now, nothing formatted); or '
+                                  'cetrafs_datastore_busy (another change runs, or steps of an earlier one are not '
+                                  'back on the nodes it names)',
+                '500': 'The format broke off, or its script could not be built (error_code cetrafs_format_failed)',
+                '502': 'Proxmox VE did not list the nodes or the storages (cetrafs_pve_unreadable), or a step failed: '
+                       '{success false, error_code cetrafs_format_failed, step (check, dry, mkfs or read), formatted '
+                       '(true, false, or null when mkfs.cetra may have written), error, log (30 lines at most)}',
                 '503': _OFFLINE_503 + ', or the datastores PegaProx keeps could not be read (error_code '
                                       'cetrafs_rows_unreadable)',
             },
