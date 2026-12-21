@@ -75,6 +75,30 @@ apt install proxmox-headers-<kernel>
 dkms autoinstall -k <kernel>
 ```
 
+**Multipath.** A datastore on a dm-multipath map takes its
+`/dev/disk/by-id/dm-uuid-mpath-<wwid>` path. How a dead SAN looks to the guests depends on how
+long the map queues once no path is left (`no_path_retry` times `polling_interval`):
+
+- an outage shorter than the queue: the I/O only waits and goes on without an error;
+- an outage longer than the queue: the I/O fails from the end of the queue on. cetrafs keeps
+  the mount below the lease and goes on once a path is back, but the guests saw the errors;
+- an outage past the lease (105 s with the defaults) stops the mount whatever the map does.
+
+So let the map of the LUN queue just below the lease, for example 90 s with a `multipaths`
+entry for its WWID:
+
+```
+multipaths {
+    multipath {
+        wwid "<the wwid of the LUN>"
+        no_path_retry 18        # 18 x polling_interval 5 s = 90 s
+    }
+}
+```
+
+The status shows a map with paths down (`cetrafs_paths_degraded`) and one with none left
+(`cetrafs_paths_down`); during the queue the mount also reads as `cetrafs_mount_hung`.
+
 **A cetrafs volume on the LUN.** PegaProx does not format: run `mkfs.cetra <device>` by hand
 first ([What PegaProx does not do](#what-pegaprox-does-not-do-in-this-version)).
 
@@ -163,6 +187,14 @@ The install, the node scripts, the CAW check and the datastore add all want
 `experimental_ack: true` in their body. Without it they answer 409 with `error_code`
 `cetrafs_experimental_needs_ack` and do nothing. The storage create of the datacenter
 refuses the type `cetrafs` with 400 `cetrafs_use_datastores`.
+
+### In which layout
+
+Everything of cetrafs is in Datacenter > Storage of the Corporate Redesigned layout: the
+install, the CAW check, the add, the status and the remove. The Modern layout has the dialog
+(install, CAW check, add) and the status, but no remove: its delete of a datastore says to
+remove it in Corporate Redesigned. The Cloud layout (a preview) only marks a storage of the
+plugin type in its list; the dialog, the status and the remove come to it later.
 
 ### Install
 
@@ -310,7 +342,10 @@ node boots next (the same reader as the OCFS2 kernel checks), and per cetrafs mo
 the device itself. The module reads a block of the device for that info, though, so while
 the I/O of the device hangs (a path that is down and queues) the read hangs with it: the
 status gives it 5 s, then reports `cetrafs_mount_hung` for that mount and reads the rest of
-the node as usual. The datastores are the
+the node as usual. For a mount on a dm-multipath map it reads how many of the map's paths
+work from the map's status in the kernel (`dmsetup status`, no I/O on the device): with no
+path left the I/O of the mount waits while the map queues and then fails, and cetrafs itself
+still says `fenced: no` and `stopped: none` (lab). The datastores are the
 directory storages whose id and path a conf names; storages of the plugin type come from the
 cluster API and from `storage.cfg` on the nodes.
 
@@ -328,6 +363,8 @@ not be read says nothing worse than that. The items:
 | `cetrafs_mount_waiting` | warning | the unit is still starting: the module watches the row of this node after an unclean departure (`reason` `registration`), or the unit waits for the device (`starting`); it mounts within about 2 minutes |
 | `cetrafs_scripts_outdated` | warning | the node scripts of a node of a datastore are missing (`reason` `missing`), of another version (`version`) or changed (`changed`): update the node scripts |
 | `cetrafs_mount_stopped` | critical | a mount says `fenced: yes`; `reason` is what its `stopped:` line names (lease, fenced, error, device_gone, corruption, manual); it stays stopped until its unit is restarted, with the guests of that node stopped first |
+| `cetrafs_paths_down` | critical | no path of the multipath map under a mount works: its I/O waits while the map queues (`no_path_retry`) and then fails, although cetrafs still calls the mount fine; past the lease of the node the mount stops itself |
+| `cetrafs_paths_degraded` | warning | some, not all, paths of the multipath map under a mount are down: one failure more and its I/O waits or fails |
 | `cetrafs_mount_hung` | critical | the info of a mount did not answer within 5 s, or its read was ended by the timeout there: the module waits for I/O on its device, a path to the LUN is down and queues; its guests stand still, and past the lease of the node (`stale_secs` less `hb_interval_secs`, 105 s with the defaults) the mount stops itself |
 | `cetrafs_corruptions` | critical | a mount counts corruptions above 0 |
 | `cetrafs_plugin_storage` | info | a storage of the upstream plugin type `cetrafs`: PegaProx does not manage it, see [Storages of the upstream plugin](#storages-of-the-upstream-plugin) |
@@ -579,6 +616,18 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   `cetrafs_mount_missing`; the headers installed afterwards built nothing until `dkms
   autoinstall -k`, then the unit mounted at once; with the module built, the unit mounted
   9.4 s after the next boot;
+- dm-multipath over the LUN's two iSCSI sessions on two nodes, a path taken away by the SCSI
+  state of its device (OCFS2 on the same sessions untouched):
+  - one of two paths down for 60 s: the map went on the other path within a second; 195
+    writes, none failed, the longest took 0.03 s;
+  - both down for 75 s with the default 30 s of queueing: the first write failed after 30 s,
+    and 98 writes failed in all. The mount stayed (`fenced: no`, `stopped: none`), and writes
+    went on 5 s after the paths came back;
+  - the same with 90 s of queueing: no write failed, the longest waited 81 s;
+  - the status said `cetrafs_mount_hung` while the I/O queued, and the paths are read from the
+    map since. `fsck.cetra` found the volume clean afterwards;
+  - the dialog in the Modern layout on the map: the install with `force` held the default
+    headers of a node behind the repository, and the CAW check and the add ran;
 - a kernel and its headers in one apt run (an older kernel than the running one, so the
   boot default stayed): apt set up the headers first, and the kernel's own setup built and
   installed cetrafs for it, before any reboot;
@@ -597,9 +646,8 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   full restore to a new VM; a snapshot-based backup as Commvault's agent takes it,
   simulated in both snapshot modes.
 
-Not run in the lab yet: the path timers of dm-multipath and Fibre Channel (the lab cut one
-iSCSI path), a kernel update through the meta packages (the lab run named the kernel and its
-headers).
+Not run in the lab yet: Fibre Channel (the lab has no FC), a kernel update through the meta
+packages (the lab run named the kernel and its headers).
 
 ## Next to OCFS2
 

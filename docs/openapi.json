@@ -64665,7 +64665,7 @@
         ],
         "responses": {
           "200": {
-            "description": "state (ok, unused, unknown, warning or critical), in_use, items, unknown, datastores, plugin_storages, orphans, bundle (the node scripts this PegaProx ships) and nodes; details false and no kernels, versions, devices, paths or errors without cluster.admin. Item codes: cetrafs_experimental (info), cetrafs_kernel_unsupported (critical), cetrafs_next_kernel_unsupported (warning), cetrafs_module_missing (critical), cetrafs_version_mixed (warning), cetrafs_mount_missing (critical), cetrafs_mount_waiting (warning), cetrafs_scripts_outdated (warning), cetrafs_mount_stopped (critical), cetrafs_mount_hung (critical), cetrafs_corruptions (critical), cetrafs_plugin_storage (info)"
+            "description": "state (ok, unused, unknown, warning or critical), in_use, items, unknown, datastores, plugin_storages, orphans, bundle (the node scripts this PegaProx ships) and nodes; details false and no kernels, versions, devices, paths or errors without cluster.admin. Item codes: cetrafs_experimental (info), cetrafs_kernel_unsupported (critical), cetrafs_next_kernel_unsupported (warning), cetrafs_module_missing (critical), cetrafs_version_mixed (warning), cetrafs_mount_missing (critical), cetrafs_mount_waiting (warning), cetrafs_scripts_outdated (warning), cetrafs_mount_stopped (critical), cetrafs_mount_hung (critical), cetrafs_paths_down (critical), cetrafs_paths_degraded (warning), cetrafs_corruptions (critical), cetrafs_plugin_storage (info)"
           },
           "400": {
             "description": "Not a Proxmox VE cluster"
