@@ -87,6 +87,11 @@ nodes took its share. `no_path_retry fail` is no way out either: a moment withou
 then stops the mount. The status shows `stale_secs` and `hb_interval_secs` of every node
 that has the module loaded; nothing checks the timers for you.
 
+A mount that stopped stays stopped when the path comes back: every I/O on it fails, and the
+guests of that node lose what they had not flushed, as in a crash. Stop those guests, then
+restart the unit of the datastore (`systemctl restart pegaprox-cetrafs@<storage>`): it
+mounts again after the 120 s the module watches the row of the node.
+
 **Stable device paths.** Every node has to see the LUN under the same path:
 `/dev/disk/by-id/wwn-...`, `scsi-...`, `dm-uuid-mpath-...`, `dm-name-...` or
 `/dev/mapper/<name>`. Kernel names such as `/dev/sdX` or `/dev/dm-N` differ between nodes
@@ -256,7 +261,10 @@ the module is loaded with its version and `stale_secs` and `hb_interval_secs`, t
 their units, whether the kernel log says the module watches a row of this node, what the
 node boots next (the same reader as the OCFS2 kernel checks), and per cetrafs mount the
 `fenced`, `stopped` and `corruptions` lines of `/proc/fs/cetrafs/<dev>/info`. It never reads
-the device itself: with `queue_if_no_path` such a read can hang. The datastores are the
+the device itself. The module reads a block of the device for that info, though, so while
+the I/O of the device hangs (a path that is down and queues) the read hangs with it: the
+status gives it 5 s, then lists the mount under `unknown` as waiting for I/O on its device
+and reads the rest of the node as usual. The datastores are the
 directory storages whose id and path a conf names; storages of the plugin type come from the
 cluster API and from `storage.cfg` on the nodes.
 
@@ -273,7 +281,7 @@ not be read says nothing worse than that. The items:
 | `cetrafs_mount_missing` | critical | a node of an enabled datastore has not mounted it and is not waiting: its unit failed (`reason` `unit_failed`), is not running (`not_mounted`), or the node has no conf of it (`no_conf`) |
 | `cetrafs_mount_waiting` | warning | the unit is still starting: the module watches the row of this node after an unclean departure (`reason` `registration`), or the unit waits for the device (`starting`); it mounts within about 2 minutes |
 | `cetrafs_scripts_outdated` | warning | the node scripts of a node of a datastore are missing (`reason` `missing`), of another version (`version`) or changed (`changed`): update the node scripts |
-| `cetrafs_mount_stopped` | critical | a mount says `fenced: yes`; `reason` is what its `stopped:` line names (lease, fenced, error, device_gone, corruption, manual) |
+| `cetrafs_mount_stopped` | critical | a mount says `fenced: yes`; `reason` is what its `stopped:` line names (lease, fenced, error, device_gone, corruption, manual); it stays stopped until its unit is restarted, with the guests of that node stopped first |
 | `cetrafs_corruptions` | critical | a mount counts corruptions above 0 |
 | `cetrafs_plugin_storage` | info | a storage of the upstream plugin type `cetrafs`: PegaProx does not manage it, see [Storages of the upstream plugin](#storages-of-the-upstream-plugin) |
 
@@ -494,6 +502,16 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   returned before the fence, and on the other node (135 s after the crash, after the
   cetrafs fence) when it stayed out; none of the guest's writes was lost, flushed or not,
   and `fsck.cetra` found the volume clean afterwards, with leaked blocks;
+- the path of one node cut (one iSCSI path, no multipath) with a guest writing: with
+  `replacement_timeout` 5 s the first I/O error, 6 s after the cut, stopped the mount
+  (`stopped: error`) and it stayed stopped when the path came back after 25 s; with the I/O
+  queued, a stall of 30 s was ridden out (the guest's write waited, nothing was lost, no
+  other node acted); a stall past the lease stopped the mount 106 s after the last renewal
+  (`stopped: lease`), a write after that failed at once, and the last I/O of the node
+  reached the LUN 23 s before the other node took its share over; what the guest had
+  flushed was all there, what it wrote after its last flush read as zeros once the node had
+  mounted again; the other node wrote on without an error; the status said
+  `cetrafs_mount_stopped` with the reason, and during the stall the mount under `unknown`;
 - cetrafs mounted by hand with `nofilelock` and given to Proxmox VE as a directory storage,
   in both snapshot modes: snapshots of a running VM, delete while running, rollback,
   `vzdump` in snapshot mode, live migration with a snapshot;
@@ -502,7 +520,8 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   simulated in both snapshot modes.
 
 Not run in the lab yet: the add and remove from the Add Storage dialog itself (the routes
-ran), path loss and the timers above, a reboot into a new kernel.
+ran), the path timers of dm-multipath and Fibre Channel (the lab cut one iSCSI path), a
+reboot into a new kernel.
 
 ## Next to OCFS2
 
