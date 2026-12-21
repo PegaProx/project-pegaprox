@@ -449,6 +449,9 @@ _put() {
   [ "$p" != "$UNIT" ] || reload=1
 }
 for ((i = 1; i < n; i++)); do _put "$i" "${paths[$((i - 1))]}" "${modes[$((i - 1))]}"; done
+# a stamp that is not this bundle's yet: an earlier run may have written the unit and stopped
+# before its reload, and with the same bytes now _put above would not ask for one
+if [ "$reload" = 0 ] && ! cmp -s "$tmp/$n" "$ROOT$STAMP"; then reload=1; fi
 if [ "$reload" = 1 ]; then
   systemctl daemon-reload >/dev/null 2>&1 || _err daemon-reload-failed 5
 fi
@@ -498,6 +501,7 @@ REPO_URL=__REPO_URL__
 KEY_URL=__KEY_URL__
 KEY_FPR=__KEY_FPR__
 FORCE=__FORCE__
+KEEP=__KEEP__
 SUITE=__SUITE__
 KEYRING=__KEYRING__
 SRC=__SOURCE_FILE__
@@ -505,6 +509,7 @@ PKGS=(__PACKAGES__)
 DEFAULT_HEADERS=__DEFAULT_HEADERS__
 BOOT_DIR=/boot
 MODULES_DIR=/lib/modules
+START=$(date +%s)
 
 _installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
 _version() { dpkg-query -W -f='${Version}' "$1" 2>/dev/null || echo '?'; }
@@ -516,17 +521,26 @@ _built() {
 _cand() { apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ { print $2; exit }'; }
 
 # the newest kernel, the one the node boots next unless a pin says otherwise, gets its build
-# when it is newer than the running one and its headers came after it: the headers of Proxmox VE run no DKMS hook, and the postinst
-# of a DKMS package builds the running kernel and the newest one only when their headers are
-# there. Never decides the install: what came of it is a PP_NOTE line
+# when it is newer than the running one and its headers came after it: the headers of Proxmox
+# VE run no DKMS hook, and the postinst of a DKMS package builds the running kernel and the
+# newest one only when their headers are there. Only cetrafs, in the version built for the
+# running kernel (an autoinstall would build every DKMS module of the node), and only in what
+# is left of the install's time. Never decides the install: what came of it is a PP_NOTE line
 _newest() {
-  local k f
+  local k f v left
   k=$(for f in "$BOOT_DIR"/vmlinuz-*; do [ -e "$f" ] && printf '%s\n' "${f##*/vmlinuz-}"; done | sort -V | tail -n 1)
   case $k in 7.[0-3]|7.[0-3][!0-9]*) ;; *) return 0 ;; esac
   [ "$k" != "$kr" ] && [ "$(printf '%s\n' "$kr" "$k" | sort -V | tail -n 1)" = "$k" ] || return 0
   [ -e "$MODULES_DIR/$k/build/include" ] || return 0
   _built "$k" && return 0
-  timeout __BUILD_TIMEOUT__ dkms autoinstall -k "$k" >>"$1" 2>&1
+  v=$(timeout 60 dkms status -m cetrafs -k "$kr" 2>/dev/null | grep ': installed' \
+      | sed -nE 's#^cetrafs(/|, )([^,]+), .*#\2#p' | head -n 1)
+  case $v in ''|*[!A-Za-z0-9.+~_-]*) v= ;; esac
+  left=$(( __INSTALL_TIMEOUT__ - 60 - $(date +%s) + START ))
+  [ "$left" -gt __BUILD_TIMEOUT__ ] && left=__BUILD_TIMEOUT__
+  if [ -n "$v" ] && [ "$left" -ge 60 ]; then
+    timeout "$left" dkms install -m cetrafs -v "$v" -k "$k" >>"$1" 2>&1
+  fi
   if _built "$k"; then echo "PP_NOTE built ${k//[![:graph:]]/?}"; else echo "PP_NOTE not-built ${k//[![:graph:]]/?}"; fi
   return 0
 }
@@ -566,7 +580,8 @@ trap 'rm -rf "$tmp"' EXIT
 # the key over HTTPS into the temp dir, and its fingerprint checked before anything is
 # written: one primary key, the pinned one. A second key in the same file would be trusted
 # by the keyring as much as the first
-if ! curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 --max-filesize 1048576 -o "$tmp/key" "$KEY_URL"; then
+if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 3 --tlsv1.2 --max-time 60 --max-filesize 1048576 \
+     -o "$tmp/key" "$KEY_URL"; then
   echo 'PP_ERR key-fetch-failed'; exit 4
 fi
 mkdir -m 700 "$tmp/gnupg"
@@ -583,11 +598,21 @@ if grep -q -- '-----BEGIN PGP PUBLIC KEY BLOCK-----' "$tmp/key"; then
 else
   cp "$tmp/key" "$tmp/keyring.gpg"
 fi
+# a caller who is no global admin installs from the defaults only: a source or key a global admin
+# chose for this node stays as it is, nothing of it is replaced by them
+if [ "$KEEP" = 1 ]; then
+  if { [ -e "$SRC" ] && ! grep -qxF "URIs: $REPO_URL" "$SRC"; } || { [ -e "$KEYRING" ] && ! cmp -s "$tmp/keyring.gpg" "$KEYRING"; }; then
+    echo 'PP_ERR managed-source-other'; exit 3
+  fi
+fi
 # what this run writes goes again when it stops before any package came in; a keyring or
-# source of an earlier install stays, its packages need it
-had_key=0; [ -e "$KEYRING" ] && had_key=1
-had_src=0; [ -e "$SRC" ] && had_src=1
-_undo() { [ "$had_src" = 1 ] || rm -f "$SRC"; [ "$had_key" = 1 ] || rm -f "$KEYRING"; }
+# source of an earlier install gets its earlier content back, its packages need it
+had_key=0; [ -e "$KEYRING" ] && cp -p "$KEYRING" "$tmp/keyring.before" && had_key=1
+had_src=0; [ -e "$SRC" ] && cp -p "$SRC" "$tmp/src.before" && had_src=1
+_undo() {
+  if [ "$had_src" = 1 ]; then cp -p "$tmp/src.before" "$SRC"; else rm -f "$SRC"; fi
+  if [ "$had_key" = 1 ]; then cp -p "$tmp/keyring.before" "$KEYRING"; else rm -f "$KEYRING"; fi
+}
 # the end of apt's log goes with an error, the temp dir does not outlive the script
 _tail() { tail -n 8 "$tmp/apt.log" 2>/dev/null | cut -c1-200 | tr -cd '[:print:]\n' | sed 's/^/apt: /'; }
 install -d -m 0755 /etc/apt/keyrings
@@ -608,6 +633,20 @@ install -m 0644 "$tmp/src" "$SRC" || { _undo; echo 'PP_ERR source-write-failed';
 apt-get update -o Acquire::Retries=2 >"$tmp/apt.log" 2>&1 || true
 c=$(_cand cetrafs-dkms)
 if [ -z "$c" ] || [ "$c" = '(none)' ]; then _undo; _tail; echo 'PP_ERR repo-unreadable'; exit 5; fi
+# the version apt would install has to come from this source: Signed-By binds the pinned key
+# to it, not apt's choice between sources, and another one (a mirror, a proxy) may offer
+# cetrafs as well
+_origin() {
+  apt-cache policy "$1" 2>/dev/null | awk -v url="${REPO_URL%/}" '
+    /^  Candidate:/ { cand = $2; next }
+    /^ [*][*][*] / { ver = $2; next }
+    /^     [^ ]/ { ver = $1; next }
+    /^        [0-9]/ { u = $2; sub(/[/]$/, "", u); if (ver == cand && u == url) ok = 1 }
+    END { exit ok ? 0 : 1 }'
+}
+for p in "${PKGS[@]}"; do
+  _origin "$p" || { _undo; echo "PP_ERR other-origin $p"; exit 5; }
+done
 
 hdr="proxmox-headers-$kr"
 if ! _installed "$hdr"; then
@@ -629,7 +668,8 @@ fi
 _mlog() {
   m=$(find /var/lib/dkms/cetrafs -path '*/build/make.log' -printf '%T@ %p\n' 2>/dev/null | sort -rn \
       | head -n 1 | cut -d' ' -f2-)
-  [ -n "$m" ] || return 0
+  # no build ran (a prerequisite failed first): the end of apt's log says why
+  [ -n "$m" ] || { _tail; return 0; }
   { grep -m 6 -E 'error:|not found|fatal' "$m" || tail -n 6 "$m"; } 2>/dev/null \
     | cut -c1-200 | tr -cd '[:print:]\n' | sed 's/^/apt: /'
 }
@@ -637,14 +677,32 @@ _mlog() {
 # the DKMS build runs in the postinst of cetrafs-dkms; the checks below tell what came of it.
 # A build that fails there leaves the package half-configured, and every later apt run of the
 # node would stop on it: it goes again, the tools stay for the next try
+prev=
+if _installed cetrafs-dkms && _built "$kr"; then prev=$(_version cetrafs-dkms); fi
 apt-get install -y --no-install-recommends "${PKGS[@]}" >>"$tmp/apt.log" 2>&1
 for p in "${PKGS[@]}"; do
   _installed "$p" && continue
   if [ "$p" = cetrafs-dkms ] && dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -qE 'half-configured|unpacked'; then
     _mlog
-    apt-get remove -y cetrafs-dkms >>"$tmp/apt.log" 2>&1 || true
+    # a node that had a working build gets its version back, so its next mount or boot still
+    # has a module; only a first install takes the package out
+    if [ -n "$prev" ] && [ "$prev" != '?' ] \
+       && apt-get install -y --allow-downgrades --no-install-recommends "cetrafs-dkms=$prev" >>"$tmp/apt.log" 2>&1 \
+       && _installed cetrafs-dkms && _built "$kr"; then
+      echo "PP_NOTE restored ${prev//[![:graph:]]/?}"
+    else
+      apt-get remove -y cetrafs-dkms >>"$tmp/apt.log" 2>&1 || true
+      dpkg-query -W -f='${Status}' cetrafs-dkms 2>/dev/null | grep -qE 'half-configured|unpacked' \
+        && echo 'apt: cetrafs-dkms is still half-configured: dpkg --remove cetrafs-dkms before the next apt run'
+    fi
     echo "PP_ERR dkms-build-failed $kr"; exit 6
   fi
+  # nothing of cetrafs came in: what this run wrote goes again, as on every earlier stop
+  came=0
+  for q in "${PKGS[@]}"; do
+    dpkg-query -W -f='${Status}' "$q" 2>/dev/null | grep -qE ' (installed|unpacked|half-installed|half-configured)$' && came=1
+  done
+  [ "$came" = 1 ] || _undo
   _tail
   echo "PP_ERR apt-install-failed $p"; exit 5
 done
@@ -680,10 +738,12 @@ echo "PP_OK installed $(_version cetrafs-dkms) $kr"
 """
 
 
-def install_script(repo_url=REPO_DEFAULT, key_url=KEY_DEFAULT, fingerprint=KEY_FINGERPRINT, force=False):
+def install_script(repo_url=REPO_DEFAULT, key_url=KEY_DEFAULT, fingerprint=KEY_FINGERPRINT, force=False,
+                   keep=False):
     """The install script with its values in, each checked here once more whatever the caller
     did: a URL of the strict charset (the key's over https), the fingerprint as 40 hex digits.
-    ValueError for anything else."""
+    keep: the caller is no global admin, so a managed source or key of another choice on a node
+    stays (managed-source-other). ValueError for anything else."""
     if not isinstance(repo_url, str) or not _URL.fullmatch(repo_url):
         raise ValueError('the repository URL has characters an install script does not take')
     if not isinstance(key_url, str) or not _URL.fullmatch(key_url) or not key_url.startswith('https://'):
@@ -694,6 +754,7 @@ def install_script(repo_url=REPO_DEFAULT, key_url=KEY_DEFAULT, fingerprint=KEY_F
         'FORCE': '1' if force is True else '0', 'SUITE': SUITE, 'KEYRING': KEYRING,
         'SOURCE_FILE': SOURCE_FILE, 'PACKAGES': ' '.join(PACKAGES), 'PVE_MIN': str(PVE_MIN),
         'DEFAULT_HEADERS': DEFAULT_HEADERS, 'BUILD_TIMEOUT': str(BUILD_TIMEOUT),
+        'INSTALL_TIMEOUT': str(INSTALL_TIMEOUT), 'KEEP': '1' if keep is True else '0',
     }
     text = INSTALL_SCRIPT
     for key, val in values.items():
@@ -720,6 +781,10 @@ _INSTALL_ERRORS = {
     'keyring-write-failed': 'the keyring could not be written',
     'source-write-failed': 'the apt source could not be written',
     'repo-unreadable': 'apt does not offer cetrafs-dkms from the repository',
+    'other-origin': 'apt would take a cetrafs package from another source than the one with the pinned key: '
+                    'remove that source or lower its priority',
+    'managed-source-other': 'a global admin set another cetrafs repository or key on this node: only a global '
+                            'admin replaces it',
     'headers-missing': 'apt has no kernel headers for the running kernel, which the DKMS build needs',
     'headers-install-failed': 'the kernel headers could not be installed',
     'apt-install-failed': 'apt-get install failed',
@@ -747,20 +812,33 @@ def _notes(raw):
     return state, built[-2:], failed[-2:]
 
 
+def _restored(raw):
+    """The version a failed upgrade went back to, None when it did not."""
+    got = None
+    for ln in raw:
+        parts = ln.split()
+        if len(parts) == 3 and parts[:2] == ['PP_NOTE', 'restored'] and _PKG_VERSION.fullmatch(parts[2]):
+            got = parts[2]
+    return got
+
+
 def install_result(rc, out):
     """{'success', 'already_installed', 'version', 'kernel', 'error_code', 'error'} of one node's
     install answer, plus 'log' (the end of apt's log the script prints with an error) and what
     came of proxmox-default-headers: 'default_headers' (present, installed, unavailable or
     failed; held when apt would bring more than headers with them, a newer kernel; missing on
     a node that was installed already and fetched nothing; None when the node said nothing),
-    'built_also' and 'not_built' (the newest kernel, built or not). Only the last PP_OK or PP_ERR line counts; a line nobody printed is no success."""
+    'built_also' and 'not_built' (the newest kernel, built or not), and 'restored' (the version
+    a failed upgrade went back to). Only the last PP_OK or PP_ERR line counts; a line nobody
+    printed is no success."""
     raw = str(out or '').splitlines()
     lines = [ln.strip() for ln in raw if ln.startswith(('PP_OK ', 'PP_ERR '))]
     state, built, failed = _notes(ln.strip() for ln in raw)
     res = {'success': False, 'already_installed': False, 'version': None, 'kernel': None,
            'error_code': None, 'error': None,
            'log': [ln[5:].strip()[:200] for ln in raw if ln.startswith('apt: ')][-8:],
-           'default_headers': state, 'built_also': built, 'not_built': failed}
+           'default_headers': state, 'built_also': built, 'not_built': failed,
+           'restored': _restored(ln.strip() for ln in raw)}
     last = lines[-1].split() if lines else []
     if rc == 0 and len(last) == 4 and last[0] == 'PP_OK' and last[1] in ('installed', 'already_installed'):
         ver, kern = last[2], last[3]
@@ -801,6 +879,9 @@ BOOT_FUNCTION = _boot_reader()
 # says hung, leaving the reader behind with nothing of the script open (stdin, stdout and stderr
 # point elsewhere), so the answer of the node is not held up.
 INFO_WAIT = 5
+# all info reads of one status answer together, well inside STATUS_TIMEOUT: past it a mount is
+# said as not read
+INFO_BUDGET = 40
 INFO_FUNCTION = r"""_info() {
   local fd line st
   INFO=; INFO_RC=-
@@ -865,16 +946,21 @@ _p module_file "${v:--}"
 # wait for one whose path hangs
 o=$(timeout 10 findmnt -rn -t cetrafs -o MAJ:MIN,TARGET 2>/dev/null); rc=$?
 _p mounts_rc "$rc"
-n=0; seen=' '
+n=0; seen=' '; t0=$SECONDS
 while read -r mm tgt; do
   [ -n "$mm" ] || continue
-  n=$((n + 1)); [ "$n" -le 64 ] || break
+  # one row past the 64 the answer takes: the list then reads as too long, unknown, never as
+  # complete without the rows it left out
+  n=$((n + 1)); if [ "$n" -gt 64 ]; then _p mount "- overflow"; break; fi
   d=$(readlink "/sys/dev/block/$mm" 2>/dev/null); d=${d##*/}
   _p mount "${d:--} $tgt"
   [ -n "$d" ] || continue
   # a bind of the mount (an LXC mount point) is a row of its own on the same device
   case $seen in *" $d "*) continue ;; esac
   seen="$seen$d "
+  # the info reads share one budget: past it a mount is said as not read (unknown), so that
+  # many hanging ones do not take the whole answer past the status deadline
+  if [ $((SECONDS - t0)) -ge __INFO_BUDGET__ ]; then _p info_rc "$d late"; continue; fi
   _info "$d"
   _p info_rc "$d $INFO_RC"
   while IFS=': ' read -r k v; do [ -n "$k" ] && _p info "$d $k ${v%% *}"; done <<< "$INFO"
@@ -955,7 +1041,8 @@ def _status_script():
     for key, val in (('HEADER', HEADER), ('ALL_PACKAGES', ' '.join(READ_PACKAGES)),
                      ('SOURCE_FILE', SOURCE_FILE), ('KEYRING', KEYRING), ('PLUGIN_FILE', PLUGIN_FILE),
                      ('BUNDLE_CONF', BUNDLE_CONF), ('CONF_DIR', CONF_DIR), ('CONFS_MAX', str(CONFS_MAX)),
-                     ('BUNDLE_PATHS', ' '.join(p for _s, p, _m in BUNDLE_FILES))):
+                     ('BUNDLE_PATHS', ' '.join(p for _s, p, _m in BUNDLE_FILES)),
+                     ('INFO_BUDGET', str(INFO_BUDGET))):
         text = text.replace(f'__{key}__', val)
     text = INFO_FUNCTION + text
     if BOOT_FUNCTION:
@@ -1079,7 +1166,8 @@ def parse_info(lines):
 
 def _mounts(multi, single):
     """[{'device', 'target', 'fenced', 'stopped', 'corruptions', 'hung'}] or None when not known;
-    hung: the info of the mount did not answer within INFO_WAIT seconds."""
+    hung: the info of the mount did not answer within INFO_WAIT seconds, or its read was ended
+    by the timeout there."""
     if _int(single.get('mounts_rc')) not in (0, 1) or multi.get('mount') is None or multi.get('info') is None \
             or multi.get('info_rc') is None:
         return None
@@ -1089,7 +1177,9 @@ def _mounts(multi, single):
         parts = ln.split(' ')
         if len(parts) == 2 and _DEVNAME.fullmatch(parts[0]):
             read[parts[0]] = _int(parts[1])
-            if parts[1] == 'hung':
+            # past the reader's wait, or ended by timeout at 5 s (124, 137 after its kill):
+            # a read that waited that long is waiting for its device as well
+            if parts[1] in ('hung', '124', '137'):
                 hung.add(parts[0])
     out = []
     for ln in multi['mount']:
@@ -1476,6 +1566,11 @@ def _node_items(n, f, sids, items, unk):
     elif ready is None:
         unk(n, 'module', 'whether a cetrafs module exists for the running kernel could not be read')
     nxt = f.get('next_kernel')
+    if not nxt:
+        # the boot entry could not be read: whether the next boot keeps cetrafs is not known
+        unk(n, 'next_kernel', 'the kernel the node boots next could not be read')
+    elif nxt != kern and f.get('next_kernel_supported') is not False and (f.get('dkms') or {}).get('next') is None:
+        unk(n, 'next_kernel', f'whether DKMS built cetrafs for the next kernel {nxt} could not be read')
     if nxt and nxt != kern:
         if f.get('next_kernel_supported') is False:
             items.append(item('cetrafs_next_kernel_unsupported', node=n,
@@ -1599,6 +1694,9 @@ def _mount_items(n, f, paths, items, unk):
                               text=f"The cetrafs mount of {dev} on {n} ({m.get('target')}) has stopped ({reason}): "
                                    f"every I/O on it fails until it is mounted again.",
                               device=dev, target=m.get('target'), reason=reason))
+        if m.get('corruptions') is None and m.get('fenced') is not None and not m.get('hung'):
+            # an info without its counter is not one with none
+            unk(n, 'mount', f"the corruption counter of the cetrafs mount on {m.get('target')} could not be read")
         if (m.get('corruptions') or 0) > 0:
             items.append(item('cetrafs_corruptions', node=n, storage=sid,
                               text=f"cetrafs counted {m['corruptions']} corruption(s) on {dev} on {n}: see the kernel "
@@ -1695,6 +1793,15 @@ holders() {
 }
 mounted() { [ "$(fstype_at)" = cetrafs ]; }
 props() { timeout 10 udevadm info --query=property --name="$1" 2>/dev/null; }
+# the volume at the mount point is the one of the conf (its UUID)
+ours() {
+  local want src u
+  want=$(sed -n 's/^UUID=//p' "$CONF" 2>/dev/null | head -n 1)
+  src=$(findmnt -rn -o SOURCE --mountpoint "$MP" 2>/dev/null | head -n 1)
+  [ -n "$want" ] && [ -n "$src" ] || return 1
+  u=$(props "$src" | sed -n 's/^ID_FS_UUID=//p' | head -n 1)
+  [ -n "$u" ] && [ "${u,,}" = "${want,,}" ]
+}
 
 do_check() {
   local dev d pr fs uu l
@@ -1772,7 +1879,9 @@ do_start() {
   local rc=0
   [ -f "$CONF" ] || _err conf-missing
   timeout 330 systemctl start "$UNIT" >/dev/null 2>&1 || rc=$?
-  if mounted; then echo "PP_OK mounted"; return 0; fi
+  # a start that failed counts only when the volume of the conf is what is mounted there: the
+  # mount helper refuses another volume, and that refusal must not read as done
+  if mounted && { [ "$rc" = 0 ] || ours; }; then echo "PP_OK mounted"; return 0; fi
   journal
   _err "start-failed $rc" 5
 }
@@ -1785,8 +1894,10 @@ do_stop() {
   # unit again: once nothing holds the mount any more, the same unmount runs from here, still
   # without -l or -f. Only for a unit that was not active: an active one had its ExecStop just
   # now, and with the mount still busy a second unmount waits its 90 s again, past the deadline
-  # of the step (on a real node the stop took 180 s and the remove never learned who held it)
-  if mounted && [ "$was" != active ]; then
+  # of the step (on a real node the stop took 180 s and the remove never learned who held it).
+  # Not for one that was activating or deactivating either: systemctl stop ran or finished its
+  # ExecStop just now as well
+  if mounted && { [ "$was" = failed ] || [ "$was" = inactive ]; }; then
     timeout 150 "$MOUNT" stop "$ID" >/dev/null 2>&1 || true
     timeout 30 systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
   fi

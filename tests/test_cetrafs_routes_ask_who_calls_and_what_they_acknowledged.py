@@ -640,3 +640,20 @@ def test_the_datastore_routes_are_proxmox_only(who, api, book):
     assert who['admin'].delete(f'{BASE}/datastores/cetra1').status_code == 400
     assert who['admin'].post(f'{BASE}/scripts', json=ACK).status_code == 400
     assert book['opened'] == []
+
+
+@pytest.mark.parametrize('value', [False, 0, [], {}])
+def test_an_override_that_is_there_but_no_string_is_refused_not_read_as_left_out(who, mgr, book, value):
+    # repo_url false used to count as not given, and the defaults were installed instead
+    r = who['admin'].post(f'{BASE}/install', json=dict(ACK, repo_url=value))
+    assert r.status_code == 400 and 'strings' in r.get_json()['error'], r.data
+    assert book['opened'] == []
+
+
+def test_a_delegate_keeps_what_a_global_admin_chose_and_the_admin_does_not(who, mgr, book):
+    # a source or key a global admin set on a node stays when someone else installs (with force too)
+    book['answer'] = _installed
+    who['delegate'].post(f'{BASE}/install', json=dict(ACK, force=True))
+    who['admin'].post(f'{BASE}/install', json=dict(ACK, force=True))
+    keep = [run['script'].split('KEEP=', 1)[1][:1] for run in book['runs'] if 'KEEP=' in run['script']]
+    assert keep and set(keep[:len(keep) // 2]) == {'1'} and set(keep[len(keep) // 2:]) == {'0'}, keep

@@ -241,3 +241,30 @@ def test_what_the_rollback_could_not_take_back_is_named():
     assert status == 502
     left = [r for r in ans['rollback'] if not r['ok']]
     assert [r['node'] for r in left] == ['n1'] and left[0]['holders']
+
+
+def test_a_storage_whose_answer_got_lost_is_read_back_and_kept_when_it_is_there():
+    # Proxmox VE created it, the answer did not come: rolling the mounts back would leave the
+    # entry without its mounts, and the next add refused the id (bot round of PR 1451)
+    cl = FakeCluster()
+    cl.lost.add(('POST', '/storage'))
+    status, ans = add(cl)
+    assert status == 200 and ans['success'], ans
+    assert [s['storage'] for s in cl.storages].count(SID) == 1 and cl.steps('drop') == []
+    assert all(SID in cl.confs[n] for n in ('n1', 'n2'))
+
+
+def test_a_lost_answer_with_an_unreadable_list_says_it_is_unconfirmed():
+    cl = FakeCluster()
+    cl.lost.add(('POST', '/storage'))
+    real = cl._get
+
+    def get(url, **kw):
+        # the list answers before the write, not after it
+        if url.endswith('/storage') and cl.pve('POST'):
+            raise ConnectionError('down')
+        return real(url, **kw)
+    cl.mgr._api_get.side_effect = get
+    status, ans = add(cl)
+    assert status == 502 and ans['step'] == 'storage' and ans.get('unconfirmed') is True, ans
+    assert 'check whether' in ans['error']

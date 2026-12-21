@@ -285,3 +285,19 @@ def test_the_node_scripts_take_their_root_only_from_the_test_variables():
         code = '\n'.join(ln for ln in text.splitlines() if not ln.lstrip().startswith('#'))
         assert not re.search(r'(^|[;&|\s])(source|eval|\.)\s', code), name
         assert 'PEGAPROX_' not in re.sub(r'PEGAPROX_CETRAFS_(ROOT|PATH|WAIT)', '', code), name
+
+
+@pytest_bash
+def test_a_run_after_one_whose_reload_failed_reloads_although_the_files_are_the_same(node):
+    # the first run wrote the unit, its daemon-reload failed and no stamp was written: the
+    # retry finds identical bytes, and without a reload systemd kept the old unit
+    manifest = cetrafs.bundle_manifest()
+    node.flag('reload-fail')
+    _r, res = _write(node, manifest)
+    assert res['error_code'] == 'daemon-reload-failed'
+    node.flag('reload-fail', on=False)
+    r, res = _write(node, manifest)
+    # only the stamp is new, and systemd reloads before it says this bundle
+    assert res['ok'] and res['changed'] == 1 and 'unchanged ' + cetrafs.UNIT_FILE in r.stdout, r.stdout
+    assert node.called('systemctl') == ['daemon-reload', 'daemon-reload']
+    assert node.read(cetrafs.BUNDLE_CONF) == cetrafs.bundle_stamp(cetrafs.bundle())

@@ -315,7 +315,9 @@ def install_cetrafs(cluster_id):
     # MK Dec 2026 - the key is the trust anchor of a root apt-install on every node: another
     # one is the global admin's call, as with the StarWind plugin. admin.settings alone (a
     # custom role) installs from the pinned repository with the pinned key and nothing else
-    overrides = [k for k in ('repo_url', 'key_url', 'key_fingerprint') if body.get(k)]
+    # a value that is there counts, false and 0 included: they are refused below, never read as
+    # "not given" with the defaults installed instead
+    overrides = [k for k in ('repo_url', 'key_url', 'key_fingerprint') if body.get(k) not in (None, '')]
     if overrides and not acts_as_admin(_caller()):
         return jsonify({'error': 'Only a global admin can install from a repository or signing key other '
                                  'than the default'}), 403
@@ -336,7 +338,9 @@ def install_cetrafs(cluster_id):
         force = body.get('force', False)
         if not isinstance(force, bool):
             raise ValueError('force is true or false')
-        script = cetrafs.install_script(repo_url, key_url, fpr, force)
+        # MK Dec 2026 - a caller who is no global admin leaves a repository or key a global admin
+        # chose for a node as it is (managed-source-other), also with force
+        script = cetrafs.install_script(repo_url, key_url, fpr, force, keep=not acts_as_admin(_caller()))
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
     try:
@@ -562,7 +566,10 @@ def add_cetrafs_datastore(cluster_id):
     if answer.get('success'):
         what = f"added on {', '.join(answer.get('nodes') or [])}"
     elif answer.get('step'):
-        what = f"failed at step {answer['step']} ({answer.get('error_code')}), rolled back"
+        # the rollback says itself whether it got everywhere: a failed step of it is named
+        left = [r.get('node') or 'storage' for r in (answer.get('rollback') or []) if not r.get('ok')]
+        what = (f"failed at step {answer['step']} ({answer.get('error_code')}), "
+                + (f"rollback incomplete on {', '.join(map(str, left[:10]))}" if left else 'rolled back'))
     else:
         what = f"refused ({answer.get('error_code')})"
     log_audit(_user_name(), 'storage.cetrafs_datastore_add',

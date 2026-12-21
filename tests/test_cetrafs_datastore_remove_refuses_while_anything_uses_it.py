@@ -190,3 +190,31 @@ def test_a_disabled_datastore_whose_content_proxmox_does_not_list_is_not_removed
     texts = [r['text'] for r in ans['refusals'] if r['code'] == 'refs_unreadable']
     assert status == 409 and texts and texts[0].endswith('enable it and remove the datastore again.'), ans
     assert cl.pve() == []
+
+
+def test_a_failed_remove_leaves_a_disabled_datastore_disabled_and_its_units_as_they_were():
+    # the operator had disabled it and stopped it on n1: a delete Proxmox VE refuses must not
+    # make it available again, nor mount it where it was not
+    cl = ours()
+    next(s for s in cl.storages if s['storage'] == SID)['disable'] = 1
+    cl.mounted['n1'].discard(SID)
+    cl.write_fails[('DELETE', f'/storage/{SID}')] = 'storage is locked'
+    status, ans = remove(cl)
+    assert status == 502 and ans['step'] == 'storage', ans
+    assert ('PUT', f'/storage/{SID}', {'delete': 'disable'}) not in [(c[1], c[2], c[3]) for c in cl.pve()]
+    assert [n for n, _a in cl.steps('start')] == ['n2']
+
+
+def test_a_failed_remove_of_an_enabled_datastore_enables_it_again():
+    cl = ours()
+    cl.write_fails[('DELETE', f'/storage/{SID}')] = 'storage is locked'
+    status, ans = remove(cl)
+    assert ('PUT', f'/storage/{SID}', {'delete': 'disable'}) in [(c[1], c[2], c[3]) for c in cl.pve()]
+
+
+def test_a_delete_whose_answer_got_lost_is_read_back_and_the_remove_goes_on():
+    cl = ours()
+    cl.lost.add(('DELETE', f'/storage/{SID}'))
+    status, ans = remove(cl)
+    assert status == 200 and ans['success'], ans
+    assert cl.steps('start') == [] and sorted(n for n, _a in cl.steps('drop')) == ['n1', 'n2']

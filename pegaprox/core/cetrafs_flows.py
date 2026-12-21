@@ -86,6 +86,16 @@ def _sp(sid):
     return f"/storage/{quote(sid, safe='')}"
 
 
+def _listed(mgr, sid):
+    """True when Proxmox VE lists the storage now, False when it does not, None when the list
+    could not be read. A write whose answer got lost may have been done all the same: what
+    follows it reads back first (MK Dec 2026)."""
+    got = _list(mgr, '/storage')
+    if got is None:
+        return None
+    return any(e.get('storage') == sid for e in got)
+
+
 # ---------------------------------------------------------------------------
 # on the nodes
 # ---------------------------------------------------------------------------
@@ -337,10 +347,18 @@ def add_datastore(mgr, known, p, run, fan, ship):
 
     body = cetrafs.storage_body(sid, nodes, mode, pre)
     ok, why = _write(mgr, 'POST', '/storage', body)
-    if not ok:
+    there = _listed(mgr, sid) if not ok else True
+    if not ok and there is not True:
         undo = _undo_nodes(run, fan, sid, touched)
+        if there is None:
+            # neither the write nor the read-back answered: the storage may be there or not
+            return fail(502, 'cetrafs_add_failed',
+                        f'Proxmox VE did not confirm the storage {sid} ({why}), and its storage list could not be '
+                        f'read: check whether {sid} exists before you add it again', step='storage',
+                        results=per_node, rollback=undo, unconfirmed=True)
         return fail(502, 'cetrafs_add_failed', f'Proxmox VE did not create the storage {sid}: {why}',
                     step='storage', results=per_node, rollback=undo)
+    # created, also when only its answer got lost: the read-back below holds it to what was asked
     bad = _storage_check(mgr, sid, nodes, mode, pre)
     if bad:
         undo = []
@@ -432,9 +450,19 @@ def remove_datastore(mgr, known, sid, run, fan):
         if not ok:
             return fail(502, 'cetrafs_remove_failed', f'The storage {sid} could not be disabled: {why}', step='disable')
 
+    # a failed remove brings back what was there before it: a storage the operator had disabled
+    # stays disabled, and a unit that did not run before is not started (MK Dec 2026). A unit
+    # whose state was not read goes up again, as every unit did before
+    was_disabled = entry is not None and cetrafs._disabled(entry)
+
+    def ran(n):
+        u = ((facts.get(n) or {}).get('units') or {}).get(sid)
+        return not isinstance(u, dict) or u.get('active') not in ('inactive', 'failed')
+
     def back_up(stopped):
-        """Start the units again and enable the storage, after a stop or a delete failed."""
+        """Start the units that ran again and enable the storage, after a stop or a delete failed."""
         undo = []
+        stopped = [n for n in stopped if ran(n)]
         if stopped:
             got = fan(stopped, lambda n: _node_step(run, n, 'start', sid, timeout=cetrafs.UP_TIMEOUT),
                       cetrafs.UP_TIMEOUT)
@@ -442,7 +470,7 @@ def remove_datastore(mgr, known, sid, run, fan):
                 if not r['ok']:
                     undo.append({'node': n, 'ok': False, 'error_code': r.get('error_code'), 'error': r.get('error'),
                                  'holders': []})
-        if entry is not None:
+        if entry is not None and not was_disabled:
             ok2, why2 = _write(mgr, 'PUT', _sp(sid), {'delete': 'disable'})
             if not ok2:
                 undo.append({'node': None, 'ok': False, 'error_code': 'storage', 'holders': [],
@@ -467,10 +495,14 @@ def remove_datastore(mgr, known, sid, run, fan):
 
     if entry is not None:
         ok, why = _write(mgr, 'DELETE', _sp(sid))
-        if not ok:
+        gone = (_listed(mgr, sid) is False) if not ok else True
+        if not gone:
+            # still listed, or the list could not be read: the units go up again either way, and an
+            # unread list is said so (enabling a storage that is gone after all fails and is named)
             undo = back_up(with_conf)
+            extra = {'unconfirmed': True} if _listed(mgr, sid) is None else {}
             return fail(502, 'cetrafs_remove_failed', f'Proxmox VE did not delete the storage {sid}: {why}',
-                        step='storage', results=per_node, rollback=undo)
+                        step='storage', results=per_node, rollback=undo, **extra)
 
     got = fan(with_conf, lambda n: _node_step(run, n, 'drop', sid, timeout=cetrafs.DROP_TIMEOUT), cetrafs.DROP_TIMEOUT)
     drops = _fanned(with_conf, got, 'the clean-up')

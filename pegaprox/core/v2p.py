@@ -6266,7 +6266,9 @@ def _pvesm_alloc_named(pve_mgr, node, storage, storage_type, vmid, disk_index, s
             # and let the next attempt (or the failure path) handle it.
             if rc == 0:
                 logging.warning(f"[V2P] pvesm path failed for {vol_id}: {dev_path[:100]}")
-                if storage_type in ('dir', 'nfs', 'cifs', 'glusterfs', 'cetrafs'):
+                # not cetrafs: a storage of its plugin may mount elsewhere than /mnt/pve, and the
+                # guess could name a file that is not this volume
+                if storage_type in ('dir', 'nfs', 'cifs', 'glusterfs'):
                     derived, kind = f"/mnt/pve/{storage}/images/{vmid}/{fn_raw}", '-f'
                 elif storage_type in ('lvmthin', 'lvm'):
                     derived, kind = f"/dev/{storage}/{stem}", '-b'

@@ -167,7 +167,7 @@ _STUBS = {
         mkdir -p "$STATE/units"
         sid=${u#pegaprox-cetrafs@}; sid=${sid%.service}
         case $cmd in
-          daemon-reload) exit 0 ;;
+          daemon-reload) [ -e "$STATE/reload-fail" ] && exit 1; exit 0 ;;
           reset-failed) [ "$(cat "$st.active" 2>/dev/null)" = failed ] && echo inactive > "$st.active"; exit 0 ;;
           enable) [ -e "$STATE/enable-fail" ] && exit 1; : > "$st.enabled" ;;
           disable) rm -f "$st.enabled" ;;
@@ -306,6 +306,8 @@ class FakeCluster:
         self.guests, self.configs, self.content = [], {}, {}
         self.calls = []
         self.write_fails = {}
+        # writes that are done but whose answer gets lost (the call raises afterwards)
+        self.lost = set()
         self.ship = SHIP
         m = MagicMock()
         m.host, m.api_port = '192.0.2.10', 8006
@@ -373,6 +375,8 @@ class FakeCluster:
                 e.pop('disable', None)
             else:
                 e.update({k: str(v) for k, v in data.items()})
+        if (method, path) in self.lost:
+            raise ConnectionError('the answer got lost')
         return _resp(200, None)
 
     def pve(self, method=None):

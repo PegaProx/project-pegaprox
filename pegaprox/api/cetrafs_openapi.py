@@ -121,7 +121,8 @@ def parts():
         (f'{BASE}/datastores', 'post'): {
             'requestBody': _json({
                 'experimental_ack': _ACK,
-                'storage': {'type': 'string', 'pattern': '^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$',
+                # the same as cetrafs.STOREID_RE: lowercase only, as the unit name takes it
+                'storage': {'type': 'string', 'pattern': '^[a-z][a-z0-9_.-]{0,62}[a-z0-9]$',
                             'description': 'the id of the new directory storage, not bundle and not one Proxmox VE '
                                            'has'},
                 'device': dict(_DEVICE, description='a stable path of a LUN that holds a cetrafs volume already; '
@@ -149,7 +150,8 @@ def parts():
                 '500': 'The node scripts of this PegaProx could not be read (cetrafs_bundle_unreadable), or the '
                        'add broke off (cetrafs_add_failed)',
                 '502': 'Proxmox VE did not list the nodes or the storages (cetrafs_pve_unreadable), or a step '
-                       'failed and was taken back: error_code cetrafs_add_failed, step mount, storage or verify, '
+                       'failed and was taken back (unconfirmed true when neither the storage write nor the '
+                       'read-back after it answered): error_code cetrafs_add_failed, step mount, storage or verify, '
                        'results and rollback per node',
                 '503': _OFFLINE_503,
             },

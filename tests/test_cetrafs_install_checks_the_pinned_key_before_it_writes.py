@@ -155,6 +155,13 @@ _STUBS = {
     'uname': 'echo "$FAKE_KERNEL"',
     'dpkg-query': textwrap.dedent('''\
         for a; do p=$a; done
+        case "$*" in *'${Version}'*) echo "${FAKE_VERSION:-0.11.1}"; exit 0 ;; esac
+        # an upgrade whose build fails: installed until the stub's package install, half after it,
+        # installed again once the earlier version is put back
+        if [ -n "${FAKE_HALF_AFTER:-}" ] && [ "$p" = cetrafs-dkms ]; then
+          if [ -e "$CALLS.half" ]; then echo 'install ok half-configured'; else echo 'install ok installed'; fi
+          exit 0
+        fi
         # proxmox-default-headers: missing with FAKE_NODH until the apt-get stub put them in
         if [ -n "${FAKE_NODH:-}" ] && [ "$p" = proxmox-default-headers ]; then
           [ -e "$CALLS.dh" ] && { echo 'install ok installed'; exit 0; }
@@ -166,9 +173,10 @@ _STUBS = {
     # status: the running kernel with FAKE_BUILT, and every kernel an autoinstall built
     # (FAKE_BUILDS); only an autoinstall is noted
     'dkms': textwrap.dedent('''\
-        if [ "$1" = autoinstall ]; then
+        if [ "$1" = install ] || [ "$1" = autoinstall ]; then
           echo "dkms $*" >> "$CALLS"
-          [ -n "${FAKE_BUILDS:-}" ] && : > "$CALLS.built-$3"
+          k=; while [ $# -gt 0 ]; do [ "$1" = -k ] && k=$2; shift; done
+          [ -n "${FAKE_BUILDS:-}" ] && : > "$CALLS.built-$k"
           exit 0
         fi
         [ -n "${FAKE_BUILT:-}" ] && echo "cetrafs/0.11.1, $FAKE_KERNEL, x86_64: installed"
@@ -186,7 +194,14 @@ _STUBS = {
           *" --show-keys "*) printf '%b' "$FAKE_COLONS" ;;
           *" --dearmor "*) while [ $# -gt 0 ]; do [ "$1" = --output ] && out=$2; shift; done; : > "$out" ;;
         esac'''),
-    'install': 'echo "install $*" >> "$CALLS"',
+    # writes only under FAKE_ROOT: a test that wants the files to change says where they are
+    'install': textwrap.dedent('''\
+        echo "install $*" >> "$CALLS"
+        for a; do last=$a; done
+        if [ -n "${FAKE_ROOT:-}" ] && [ "${last#"$FAKE_ROOT"/}" != "$last" ] && [ "$1" != -d ]; then
+          src=; prev=; for a; do [ "$a" = "$last" ] && src=$prev; prev=$a; done
+          cat "$src" > "$last"
+        fi'''),
     # -s: what apt would do. Headers only by default; FAKE_SIM_KERNEL puts the newer kernel of a
     # node that is behind first, then many header lines (more than a pipe holds)
     'apt-get': textwrap.dedent('''\
@@ -207,12 +222,17 @@ _STUBS = {
         fi
         case " $* " in
           *" proxmox-default-headers "*) [ -n "${FAKE_DH_FAIL:-}" ] && exit 100; : > "$CALLS.dh" ;;
+          *" cetrafs-dkms="*) [ -n "${FAKE_NO_RESTORE:-}" ] && exit 100; /bin/rm -f "$CALLS.half" ;;
+          *" cetrafs-dkms cetrafs-tools "*) [ -n "${FAKE_HALF_AFTER:-}" ] && : > "$CALLS.half" ;;
         esac
         exit 0'''),
+    # policy as apt prints it: the candidate, and the source of each version (FAKE_ORIGIN)
     'apt-cache': textwrap.dedent('''\
         for a; do p=$a; done
-        if [ "$p" = proxmox-default-headers ] && [ "${FAKE_DHCAND+x}" = x ]; then echo "Candidate: $FAKE_DHCAND"
-        else echo "Candidate: ${FAKE_CAND:-1.0}"; fi'''),
+        if [ "$p" = proxmox-default-headers ] && [ "${FAKE_DHCAND+x}" = x ]; then echo "  Candidate: $FAKE_DHCAND"; exit 0; fi
+        c=${FAKE_CAND:-1.0}
+        printf '%s:\\n  Installed: (none)\\n  Candidate: %s\\n  Version table:\\n     %s 500\\n' "$p" "$c" "$c"
+        printf '        500 %s trixie/main amd64 Packages\\n' "${FAKE_ORIGIN:-https://cetrafs.com/apt-registry}"'''),
     # the trap still clears its temp dir; what else the script removes is only noted
     'rm': textwrap.dedent('''\
         echo "rm $*" >> "$CALLS"
@@ -468,12 +488,13 @@ def test_the_newest_kernel_is_built_when_its_headers_came_after_it(stubbed):
     stubbed.add_kernel('7.0.14-35-pve')
     stubbed.add_kernel('7.0.2-6-pve')
     r, calls = stubbed(dpkg='installed', built='1', builds='1')
-    assert [ln for ln in calls.splitlines() if ln.startswith('dkms ')] == ['dkms autoinstall -k 7.0.14-35-pve'], calls
+    # only cetrafs, in the version built for the running kernel
+    assert [ln for ln in calls.splitlines() if ln.startswith('dkms ')] == ['dkms install -m cetrafs -v 0.11.1 -k 7.0.14-35-pve'], calls
     assert 'PP_NOTE built 7.0.14-35-pve' in _notes(r.stdout), r.stdout
     assert r.stdout.strip().splitlines()[-1].startswith('PP_OK already_installed ') and r.returncode == 0
     # built now: the next install leaves it
     r, calls2 = stubbed(dpkg='installed', built='1', builds='1')
-    assert calls2.count('dkms autoinstall') == 1 and not [n for n in _notes(r.stdout) if 'built' in n]
+    assert calls2.count('dkms install') == 1 and not [n for n in _notes(r.stdout) if 'built' in n]
 
 
 def test_a_build_that_fails_for_the_newest_kernel_is_said_and_fails_nothing(stubbed):
@@ -496,12 +517,15 @@ def test_no_build_for_a_kernel_that_is_not_the_newest_or_cannot_get_one(stubbed,
     for name, headers in kernels:
         stubbed.add_kernel(name, headers)
     r, calls = stubbed(dpkg='installed', built='1', builds='1')
-    assert 'dkms autoinstall' not in calls, calls
+    assert 'dkms ' not in calls, calls
     assert _notes(r.stdout) == ['PP_NOTE default-headers present'], r.stdout
 
 
 def test_the_build_for_the_newest_kernel_has_its_own_time_inside_the_install_time(script):
-    assert f'timeout {cetrafs.BUILD_TIMEOUT} dkms autoinstall -k "$k"' in script
+    code = '\n'.join(ln for ln in script.splitlines() if not ln.lstrip().startswith('#'))
+    assert 'timeout "$left" dkms install -m cetrafs -v "$v" -k "$k"' in code and 'autoinstall' not in code
+    assert f'left=$(( {cetrafs.INSTALL_TIMEOUT} - 60 - $(date +%s) + START ))' in script
+    assert f'[ "$left" -gt {cetrafs.BUILD_TIMEOUT} ] && left={cetrafs.BUILD_TIMEOUT}' in script
     assert cetrafs.BUILD_TIMEOUT + 300 < cetrafs.INSTALL_TIMEOUT
     # on both ways to an OK, the full one after the build for the running kernel
     newest = [m.start() for m in re.finditer(r'^\s*_newest ', script, re.M)]
@@ -561,3 +585,98 @@ def test_a_simulation_apt_refuses_installs_nothing(stubbed):
     r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', nodh='1', sim_fail='1')
     assert 'PP_NOTE default-headers failed' in _notes(r.stdout) and not _apt_installs(calls, 'proxmox-default-headers')
     assert r.stdout.strip().splitlines()[-1].startswith('PP_OK installed ') and r.returncode == 0
+
+
+# --- the source of the packages, and what an early stop gives back -------------------------------
+
+def test_packages_another_source_would_give_are_refused_and_nothing_stays(stubbed):
+    # Signed-By binds the pinned key to our source, not apt's choice between sources
+    r, calls = stubbed(origin='http://mirror.example/cetrafs')
+    assert r.stdout.strip().splitlines()[-1] == 'PP_ERR other-origin cetrafs-dkms', r.stdout
+    assert r.returncode == 5 and not [ln for ln in calls.splitlines() if ln.startswith('apt-get install')], calls
+    removed = [ln for ln in calls.splitlines() if ln.startswith('rm ') and 'pp-cetrafs-' not in ln]
+    assert any(cetrafs.SOURCE_FILE in ln for ln in removed) and any(cetrafs.KEYRING in ln for ln in removed), calls
+    assert cetrafs.install_result(5, r.stdout)['error_code'] == 'other-origin'
+
+
+def test_our_source_with_a_trailing_slash_is_ours(stubbed):
+    r, _calls = stubbed(origin='https://cetrafs.com/apt-registry/', dpkg='installed', built='1',
+                        script=cetrafs.install_script(force=True))
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_OK installed '), r.stdout
+
+
+def test_an_early_stop_gives_files_of_an_earlier_install_their_content_back(stubbed, tmp_path):
+    # a forced install over an earlier one (another key of a global admin, say) that stops before
+    # any package came in: the earlier keyring and source are what they were
+    root = tmp_path / 'root'
+    root.mkdir()
+    key, src = root / 'k.gpg', root / 'c.sources'
+    key.write_text('EARLIER KEY')
+    src.write_text('EARLIER SOURCE')
+    text = cetrafs.install_script(force=True)
+    text = text.replace(f'KEYRING={cetrafs.KEYRING}\n', f'KEYRING={key}\n').replace(
+        f'SRC={cetrafs.SOURCE_FILE}\n', f'SRC={src}\n')
+    r, calls = stubbed(script=text, cand='(none)', root=str(root))
+    assert r.stdout.strip().splitlines()[-1] == 'PP_ERR repo-unreadable', r.stdout
+    # the run did write both (the install stub writes under the root)
+    assert f'install -m 0644' in calls and str(key) in calls and str(src) in calls
+    assert key.read_text() == 'EARLIER KEY' and src.read_text() == 'EARLIER SOURCE'
+
+
+def test_a_failed_package_install_with_nothing_of_cetrafs_in_takes_back_its_files(stubbed):
+    r, calls = stubbed()
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_ERR apt-install-failed'), r.stdout
+    removed = [ln for ln in calls.splitlines() if ln.startswith('rm ') and 'pp-cetrafs-' not in ln]
+    assert any(cetrafs.SOURCE_FILE in ln for ln in removed) and any(cetrafs.KEYRING in ln for ln in removed), calls
+
+
+def test_the_key_fetch_follows_no_redirect_off_https():
+    script = cetrafs.install_script()
+    assert "--proto-redir '=https'" in script and '--max-redirs 3' in script
+
+
+def test_a_failed_upgrade_of_a_working_node_goes_back_to_its_version(stubbed):
+    # the node had a working build: removing the package would leave its next mount or boot
+    # without a module (bot round of PR 1451)
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', half_after='1',
+                       version='0.10.7')
+    assert r.stdout.strip().splitlines()[-1] == 'PP_ERR dkms-build-failed 7.0.14-26-pve' and r.returncode == 6
+    assert [ln for ln in calls.splitlines() if 'cetrafs-dkms=0.10.7' in ln and ln.startswith('apt-get install')]
+    assert not [ln for ln in calls.splitlines() if ln.startswith('apt-get remove')], calls
+    res = cetrafs.install_result(6, r.stdout)
+    assert res['restored'] == '0.10.7' and res['error_code'] == 'dkms-build-failed'
+
+
+def test_a_failed_upgrade_that_cannot_go_back_takes_the_package_out_and_says_so(stubbed):
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', half_after='1',
+                       no_restore='1')
+    assert r.stdout.strip().splitlines()[-1] == 'PP_ERR dkms-build-failed 7.0.14-26-pve'
+    assert [ln for ln in calls.splitlines() if ln.startswith('apt-get remove') and ln.split()[-1] == 'cetrafs-dkms']
+    assert cetrafs.install_result(6, r.stdout)['restored'] is None
+
+
+def _kept_paths(tmp_path, src_text):
+    root = tmp_path / 'root'
+    root.mkdir()
+    key, src = root / 'k.gpg', root / 'c.sources'
+    key.write_text('')               # the stub's dearmor writes an empty keyring: the same key
+    src.write_text(src_text)
+    text = cetrafs.install_script(force=True, keep=True)
+    text = text.replace(f'KEYRING={cetrafs.KEYRING}\n', f'KEYRING={key}\n').replace(
+        f'SRC={cetrafs.SOURCE_FILE}\n', f'SRC={src}\n')
+    return text, root, key, src
+
+
+def test_a_caller_who_is_no_global_admin_leaves_another_repository_as_it_is(stubbed, tmp_path):
+    text, root, key, src = _kept_paths(tmp_path, 'Types: deb\nURIs: https://mirror.example/cetrafs\n')
+    r, calls = stubbed(script=text, root=str(root), dpkg='installed', built='1')
+    assert r.stdout.strip().splitlines()[-1] == 'PP_ERR managed-source-other' and r.returncode == 3, r.stdout
+    assert src.read_text().startswith('Types: deb\nURIs: https://mirror.example') and 'install -m' not in calls
+    # the same repository and key: nothing to keep apart, the install goes on
+    src.write_text(f'Types: deb\nURIs: {cetrafs.REPO_DEFAULT}\n')
+    r, _calls = stubbed(script=text, root=str(root), dpkg='installed', built='1')
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_OK installed '), r.stdout
+
+
+def test_a_global_admin_replaces_another_repository():
+    assert 'KEEP=0\n' in cetrafs.install_script(force=True) and 'KEEP=1\n' in cetrafs.install_script(keep=True)

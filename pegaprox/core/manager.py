@@ -12712,7 +12712,7 @@ fi
         
         Queries Proxmox API for storages and filters for:
         - shared: 1 (accessible from all nodes)
-        - type: nfs, cephfs, glusterfs, cetrafs (filesystem-based)
+        - type: nfs, cephfs, glusterfs (filesystem-based)
         
         Also detects block-based storages (LVM, iSCSI, RBD) to warn user.
         
@@ -12760,11 +12760,6 @@ fi
                     # GlusterFS: mounted at /mnt/pve/<name>
                     mount_path = f"/mnt/pve/{storage_name}"
                     
-                elif storage_type == 'cetrafs':
-                    # MK Dec 2026 - the cetrafs plugin (experimental) mounts one LUN on every node,
-                    # at its path or /mnt/pve/<name>; picked last below
-                    mount_path = storage.get('path') or f"/mnt/pve/{storage_name}"
-
                 elif storage_type == 'dir' and storage.get('shared'):
                     # Shared directory (might be NFS mounted elsewhere)
                     mount_path = storage.get('path')
@@ -12827,7 +12822,6 @@ fi
         2. GlusterFS (distributed)
         3. NFS (common, well-supported)
         4. Any other shared filesystem
-        5. cetrafs (highly experimental: only when there is nothing else)
         
         Returns the mount path or empty string if none found
         """
@@ -12838,7 +12832,7 @@ fi
             return ''
         
         # Sort by preference
-        type_priority = {'cephfs': 1, 'glusterfs': 2, 'nfs': 3, 'dir': 4, 'cetrafs': 5}
+        type_priority = {'cephfs': 1, 'glusterfs': 2, 'nfs': 3, 'dir': 4}
         storages.sort(key=lambda s: type_priority.get(s['type'], 99))
         
         best = storages[0]

@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -633,13 +634,16 @@ def test_runtime_a_step_that_failed_says_the_step_the_journal_and_what_stayed(op
     box = form.locator('[data-cetra-outcome="cetrafs_add_failed"]')
     box.wait_for(timeout=5000)
     assert box.get_attribute('data-cetra-step') == 'mount'
-    assert box.locator('[data-cetra-outcome-head]').inner_text() == EN['cetraAddFailMount']
+    # the rollback did not get everywhere: the headline does not say the mounts were taken back
+    assert box.locator('[data-cetra-outcome-head]').inner_text() == _fill('cetraFailLeft', id=NEW)
+    # the server's reason comes along under it
+    assert box.locator('[data-cetra-outcome-line="reason"]').inner_text() == body['error']
     line = box.locator('[data-cetra-outcome-line="start-failed"]')
     assert line.get_attribute('data-cetra-outcome-node') == 'pve2' and EN['cetraNodeErrStart'] in line.inner_text()
     assert line.locator('[data-cetra-outcome-log]').inner_text() == '\n'.join(started['log'])
     assert len(started['log']) == 2
-    # pve1 mounted: only what failed is a line
-    assert box.locator('[data-cetra-outcome-line]').count() == 1
+    # pve1 mounted: only what failed is a line, besides the reason
+    assert box.locator('[data-cetra-outcome-line]').count() == 2
     left = box.locator('[data-cetra-outcome-left]')
     assert EN['cetraNotTakenBack'] in left.inner_text()
     stayed = left.locator('[data-cetra-outcome-left-line]').all()
@@ -655,7 +659,14 @@ def test_runtime_a_step_that_failed_says_the_step_the_journal_and_what_stayed(op
         _add_button(page).click()
         form.locator(f'[data-cetra-step="{step}"]').wait_for(timeout=5000)
         assert form.locator('[data-cetra-outcome-head]').inner_text() == _fill(key, id=NEW)
-    assert len(_posts(app, DS)) == 3
+    # neither the write nor the read-back answered: said as unconfirmed, never as "not created"
+    app.server.extra[('POST', DS)] = (502, dict(body, step='mount', results=[], rollback=[], unconfirmed=True,
+                                                error=f'Proxmox VE did not confirm the storage {NEW}'))
+    _add_button(page).click()
+    form.locator('[data-cetra-step="mount"]').wait_for(timeout=5000)
+    page.wait_for_function('(want) => document.querySelector("[data-cetra-outcome-head]").innerText === want',
+                           arg=_fill('cetraFailUnconfirmed', id=NEW), timeout=5000)
+    assert len(_posts(app, DS)) == 4
     assert not app.errors, app.errors
 
 
@@ -698,6 +709,8 @@ def _every_install_result():
              'error_code': None, 'error': None, 'default_headers': 'failed', 'built_also': [], 'not_built': [NEWEST]},
             {'node': 'pve5', 'success': True, 'already_installed': False, 'version': '0.11.1', 'kernel': KERNEL,
              'error_code': None, 'error': None, 'default_headers': 'held', 'built_also': [], 'not_built': []},
+            {'node': 'pve6', 'success': False, 'already_installed': False, 'version': None, 'kernel': None,
+             'error_code': 'dkms-build-failed', 'error': 'x', 'restored': '0.10.7'},
             {'node': 'pve4', 'success': False, 'already_installed': False, 'version': '0.11.1', 'kernel': KERNEL,
              'error_code': 'bundle-failed', 'error': 'the node scripts were not written',
              'bundle': {'ok': False, 'version': None, 'changed': None, 'error_code': 'link-refused', 'error': 'x'}}]
@@ -742,6 +755,8 @@ def test_runtime_the_install_asks_again_and_says_every_node_in_words(open_app):
     assert notes['pve4'] == []
     # headers that would bring a newer kernel along are held: the install never picks the next kernel
     assert notes['pve5'] == [['headers-held', EN['cetraHeadersHeld']]]
+    # a failed upgrade that went back to the version the node had says so
+    assert lines['pve6'].endswith(EN['cetraErrDkms'] + '; ' + _fill('cetraRestored', version='0.10.7')), lines['pve6']
     assert EN['cetraInstallForce'] in EN['cetraHeadersMissing']
     assert EN['cetraErrBundle'] in lines['pve4'] and EN['cetraBunErrLink'] in lines['pve4']
     install = _js_map(DC, 'CETRA_INSTALL_ERR')
@@ -1179,3 +1194,26 @@ def test_runtime_the_datastore_lists_mark_a_storage_of_the_plugin_type(browser):
             assert not app.errors, (layout, app.errors)
         finally:
             app.close()
+
+
+def test_runtime_a_caw_answer_for_a_node_no_longer_picked_is_dropped(open_app):
+    # the check of pve1 is still running when pve2 is picked: its answer is not for pve2
+    key = ('POST', f'{CX}/caw-probe')
+    app = open_app(hold=[key], extra={key: (200, {'caw': 'yes', 'probe_rc': 0, 'lines': ['atomic'], 'error_code': None,
+                                                  'error': None, 'node': 'pve1', 'device': DEVICE})})
+    page, form = _dialog(app)
+    caw = form.locator('[data-cetra-caw]')
+    form.locator('[data-cetra-device]').fill(DEVICE)
+    caw.locator('[data-cetra-caw-node]').select_option('pve1')
+    form.locator('[data-cetra-ack]').check()
+    caw.locator('[data-cetra-caw-go]').click()
+    deadline = time.time() + 5
+    while time.time() < deadline and not app.server.held:
+        page.wait_for_timeout(50)
+    assert app.server.held
+    caw.locator('[data-cetra-caw-node]').select_option('pve2')
+    app.server.release()
+    page.wait_for_timeout(1500)
+    assert caw.locator('[data-cetra-caw-result]').count() == 0 and caw.locator('[data-cetra-caw-error]').count() == 0
+    assert not caw.locator('[data-cetra-caw-go]').is_disabled()
+    assert not app.errors, app.errors

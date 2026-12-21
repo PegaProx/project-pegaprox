@@ -1,9 +1,9 @@
 """A cetrafs datastore of PegaProx is a shared directory storage, which PegaProx takes as shared
 file storage already. A storage of the upstream plugin type cetrafs, made outside PegaProx, is
 shared file storage too wherever PegaProx tells storage types apart, as NFS and CephFS are: the
-HA classification of a guest's volumes, the shared filesystems the storage heartbeat may use
-(cetrafs last, it is experimental), the snapshots an offline migration takes along, the backup
-listings read once for the cluster, and the ESXi migration's naming of file volumes.
+HA classification of a guest's volumes, the snapshots an offline migration takes along, the
+backup listings read once for the cluster, and the ESXi migration's naming of file volumes. The
+storage heartbeat never takes it: an experimental filesystem is no source of recovery evidence.
 
 MK Dec 2026
 """
@@ -44,33 +44,17 @@ def _storages(m, listed):
     return m._ha_discover_shared_storages(force_refresh=True)
 
 
-def test_the_heartbeat_finds_a_cetrafs_filesystem_at_its_path():
+def test_the_heartbeat_never_takes_a_storage_of_the_cetrafs_plugin_type():
+    # an experimental filesystem made outside PegaProx is no source of recovery evidence for the
+    # whole HA cluster, not even when nothing else is there (bot round of PR 1451)
     m = _mgr()
     found = _storages(m, [{'storage': 'san1', 'type': 'cetrafs', 'shared': 1},
                           {'storage': 'san2', 'type': 'cetrafs', 'shared': 1, 'path': '/srv/cetra2'}])
-    assert [(s['name'], s['path'], s['is_filesystem']) for s in found] == [
-        ('san1', '/mnt/pve/san1', True), ('san2', '/srv/cetra2', True)]
-
-
-def test_the_heartbeat_takes_cetrafs_only_when_nothing_else_is_there():
+    assert found == [] and m._ha_get_best_shared_storage_path() == ''
     m = _mgr()
     _storages(m, [{'storage': 'san1', 'type': 'cetrafs', 'shared': 1},
-                  {'storage': 'nas', 'type': 'nfs', 'shared': 1, 'path': '/mnt/pve/nas'},
-                  {'storage': 'share', 'type': 'dir', 'shared': 1, 'path': '/srv/share'}])
+                  {'storage': 'nas', 'type': 'nfs', 'shared': 1, 'path': '/mnt/pve/nas'}])
     assert m._ha_get_best_shared_storage_path() == '/mnt/pve/nas'
-    m = _mgr()
-    _storages(m, [{'storage': 'share', 'type': 'dir', 'shared': 1, 'path': '/srv/share'},
-                  {'storage': 'san1', 'type': 'cetrafs', 'shared': 1}])
-    assert m._ha_get_best_shared_storage_path() == '/srv/share'
-    m = _mgr()
-    _storages(m, [{'storage': 'san1', 'type': 'cetrafs', 'shared': 1}])
-    assert m._ha_get_best_shared_storage_path() == '/mnt/pve/san1'
-
-
-def test_a_cetrafs_path_of_another_shape_is_not_a_heartbeat_path():
-    m = _mgr()
-    found = _storages(m, [{'storage': 'san1', 'type': 'cetrafs', 'shared': 1, 'path': '/mnt/pve/x"; id; "'}])
-    assert found == []
 
 
 def test_an_offline_migration_takes_the_snapshots_of_a_qcow2_on_cetrafs_along():
@@ -111,3 +95,31 @@ def test_a_datastore_of_pegaprox_is_a_shared_directory_storage_ha_and_migrations
     assert PegaProxManager._ha_volume_class({'scsi0': 'san1:100/vm-100-disk-0.qcow2,size=32G'}, 'qemu',
                                             storages) == 'shared'
     assert preflight.snapshot_family('dir', 'qcow2', 'qemu') == 'qcow2'
+
+
+def _alloc_with_an_unresolved_path(monkeypatch, storage_type):
+    # pvesm alloc answers clean, pvesm path does not resolve, and a file is there at the guessed path
+    calls = []
+
+    def fake(_mgr, _node, cmd, timeout=None):
+        calls.append(cmd)
+        if cmd.startswith('pvesm alloc'):
+            return 0, "successfully created 'san1:100/vm-100-disk-0.raw'", ''
+        if cmd.startswith('pvesm path'):
+            return 0, 'storage plugin said nothing useful', ''
+        if cmd.startswith('test '):
+            return 0, 'present', ''
+        return 0, '', ''
+    monkeypatch.setattr(v2p, '_pve_node_exec', fake)
+    got = v2p._pvesm_alloc_named(MagicMock(), 'n1', 'san1', storage_type, 100, 0, 1024 ** 3)
+    return got, calls
+
+
+def test_the_esxi_migration_guesses_no_path_for_a_cetrafs_plugin_volume(monkeypatch):
+    # a plugin storage may mount elsewhere than /mnt/pve: a guess could name another file
+    got, calls = _alloc_with_an_unresolved_path(monkeypatch, 'cetrafs')
+    assert got == (None, None) and not [c for c in calls if c.startswith('test ')]
+    assert [c for c in calls if c.startswith('pvesm free')]
+    # a directory storage still gets the guess, when a file is there
+    got, _calls = _alloc_with_an_unresolved_path(monkeypatch, 'dir')
+    assert got == ('san1:100/vm-100-disk-0.raw', '/mnt/pve/san1/images/100/vm-100-disk-0.raw')

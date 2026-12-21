@@ -585,3 +585,60 @@ def test_the_status_script_runs_here_and_its_answer_reads_whole():
     f = cetrafs.node_facts('here', r.stdout)
     assert f['readable'], f
     assert f['kernel'] is not None and f['confs'] is not None
+
+
+# --- what could not be read is unknown, never fine (bot round of PR 1451) ------------------------
+
+def _unknown(res, node, what):
+    return [u for u in res['unknown'] if u['node'] == node and u['what'] == what]
+
+
+def test_a_next_kernel_nobody_could_read_is_unknown_not_fine():
+    # the boot reader timed out: whether the next boot keeps cetrafs is not known
+    res = ev(both(boot_rc='124'))
+    assert _unknown(res, 'n1', 'next_kernel') and res['state'] == 'unknown', res
+    assert not items(res, 'cetrafs_next_kernel_unsupported')
+    assert not _unknown(ev(), 'n1', 'next_kernel')
+
+
+def test_a_next_kernel_whose_build_nobody_could_read_is_unknown_not_fine():
+    boot = [f'running {KERNEL}', 'nextpin -', 'pin -', 'grubdefault 0', 'grubenv - -',
+            f'kernel {KERNEL} 1 -', 'kernel 7.1.2-1-pve 1 ?', 'done']
+    res = ev(both(boot=boot, dkms_rc='124'))
+    assert _unknown(res, 'n1', 'next_kernel') and res['state'] != 'ok', res
+    # outside the range it is a warning whatever DKMS said
+    out = [f'running {KERNEL}', 'nextpin -', 'pin -', 'grubdefault 0', 'grubenv - -',
+           f'kernel {KERNEL} 1 -', 'kernel 7.4.1-1-pve 1 ?', 'done']
+    res = ev(both(boot=out, dkms_rc='124'))
+    assert items(res, 'cetrafs_next_kernel_unsupported') and not _unknown(res, 'n1', 'next_kernel')
+
+
+def test_an_info_without_its_corruption_counter_is_unknown_not_none():
+    res = ev(both(info=['dm-3 fenced no', 'dm-3 stopped none']))
+    assert _unknown(res, 'n1', 'mount') and res['state'] == 'unknown', res
+    assert not items(res, 'cetrafs_corruptions')
+
+
+@pytest.mark.parametrize('rc', ['124', '137'])
+def test_an_info_read_the_timeout_ended_hangs_as_well(rc):
+    # killable at 5 s: still a read that waited that long for its device
+    res = ev(both(info_rc=[f'dm-3 {rc}'], info=[]))
+    assert items(res, 'cetrafs_mount_hung') and res['state'] == 'critical'
+    assert not items(ev(both(info_rc=['dm-3 2'], info=[])), 'cetrafs_mount_hung')
+
+
+def test_a_mount_list_past_its_cap_is_unknown_not_complete():
+    # 64 rows and one more: the 65th could be a stopped mount, so the list is no list
+    script = cetrafs.STATUS_SCRIPT
+    assert 'if [ "$n" -gt 64 ]; then _p mount "- overflow"; break; fi' in script
+    rows = [f'dm-{i} /mnt/pve/s{i}' for i in range(64)] + ['- overflow']
+    assert facts(answer(mount=rows))['mounts'] is None
+
+
+def test_the_info_reads_share_one_budget_inside_the_status_deadline():
+    assert f'if [ $((SECONDS - t0)) -ge {cetrafs.INFO_BUDGET} ]; then _p info_rc "$d late"; continue; fi' in \
+        cetrafs.STATUS_SCRIPT
+    assert cetrafs.INFO_BUDGET + 2 * (cetrafs.INFO_WAIT + 1) < cetrafs.STATUS_TIMEOUT - 30
+    # a mount past the budget is not read: unknown, never fine and never hung
+    res = ev(both(info_rc=['dm-3 late'], info=[]))
+    assert _unknown(res, 'n1', 'mount') and not items(res, 'cetrafs_mount_hung') and res['state'] == 'unknown'

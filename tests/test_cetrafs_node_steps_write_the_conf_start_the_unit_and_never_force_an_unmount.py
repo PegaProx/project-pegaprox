@@ -185,3 +185,38 @@ def test_the_request_is_checked_before_it_goes_out():
         with pytest.raises(ValueError):
             cetrafs.node_request(action, sid, payload)
     assert SID not in cetrafs.NODE_SCRIPT and DEV not in cetrafs.NODE_SCRIPT
+
+
+OTHER = '0f0f0f0f-1111-2222-3333-444444444444'
+
+
+def test_a_failed_start_with_another_volume_at_the_mount_point_is_no_mount(node):
+    # the mount helper refused it (another volume sits there): that refusal must not read as done
+    node.write(CONF, cetrafs.datastore_conf(SID, DEV, UUID))
+    node.flag('start-fail')
+    node.set('mounts', f'{MP} cetrafs /dev/sdp\n')
+    node.set('udev-props', f'ID_FS_TYPE=cetrafs\nID_FS_UUID={OTHER}\n')
+    res, r = run(node, 'start')
+    assert res['error_code'] == 'start-failed', r.stdout + r.stderr
+
+
+def test_a_failed_start_with_the_volume_of_the_conf_mounted_is_a_mount(node):
+    # systemctl said no, but the volume of the conf is there (a start that timed out after mounting)
+    node.write(CONF, cetrafs.datastore_conf(SID, DEV, UUID))
+    node.flag('start-fail')
+    node.set('mounts', f'{MP} cetrafs /dev/sdo\n')
+    node.set('udev-props', f'ID_FS_TYPE=cetrafs\nID_FS_UUID={UUID.upper()}\n')
+    res, r = run(node, 'start')
+    assert res['ok'] and res['result'] == 'mounted', r.stdout + r.stderr
+
+
+@pytest.mark.parametrize('state', ['deactivating', 'activating'])
+def test_a_busy_stop_of_a_unit_on_its_way_leaves_the_unmount_to_systemd(node, state):
+    # systemctl stop ran or finished the ExecStop of such a unit itself: a second unmount from
+    # here waited its 90 s again, past the deadline of the step
+    node.write(cetrafs.MOUNT_SCRIPT, '#!/bin/bash\n[ "$1" = stop ] && exec umount "/mnt/pve/$2"\n', 0o755)
+    run(node, 'up', cetrafs.datastore_conf(SID, DEV, UUID))
+    node.set(f'units/{UNIT}.active', state)
+    node.flag('busy')
+    res, _r = run(node, 'stop')
+    assert res['error_code'] == 'still-mounted' and node.called('umount') == []
