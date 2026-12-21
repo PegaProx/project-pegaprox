@@ -425,6 +425,7 @@
                                         <span className="cr-ico cr-ds-ico" aria-hidden="true">{crDsIcon(s.content)}</span>
                                         <span className="cr-ds-name">{s.storage}</span>
                                         <span className="cr-ds-type">{s.type}</span>
+                                        {s.type === 'cetrafs' && <CrBadge tone="warning" dot={false}><span data-cr-ds-cetra="">{t('cetraBadge')}</span></CrBadge>}
                                         <CrDsBadges st={st} />
                                         <CrDsWarn st={st} />
                                         <CrDsFree st={st} />
@@ -466,6 +467,7 @@
                         <span className="cr-ico cr-ds-head-ico" aria-hidden="true">{crDsIcon(def?.content)}</span>
                         <h2 className="cr-ds-title" data-cr-ds-title="">{sel.name}</h2>
                         {def?.type && <span className="cr-ds-type">{def.type}</span>}
+                        {def?.type === 'cetrafs' && <CrBadge tone="warning" dot={false}><span data-cr-ds-cetra="head">{t('cetraBadge')}</span></CrBadge>}
                         {!shared && sel.node && <span className="cr-ds-where">{crFill(t('crDsOnNode'), { node: sel.node })}</span>}
                         {viewFrom && (
                             <label className="cr-ds-where">
@@ -984,6 +986,7 @@
                     onClick={onOpen} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); onOpen(); } else onWalk(e); }}>
                     <span className={`cr-dot${dot ? ` cr-dot-${dot}` : ''}`} aria-hidden="true" />
                     <span className="cr-ds-node-name">{s.storage}</span>
+                    {s.type === 'cetrafs' && <span className="cr-ds-node-flag" data-cr-ds-cetra="tree">{t('cetraBadge')}</span>}
                     {st.offline ? <span className="cr-ds-group-flag">{t('offline')}</span>
                         : st.disabled ? <span className="cr-ds-node-flag">{t('crDsDisabled')}</span>
                         : st.inactive ? <span className="cr-ds-group-flag">{t('crDsInactive')}</span> : null}

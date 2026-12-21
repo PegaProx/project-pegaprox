@@ -52,7 +52,8 @@ NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$')
 
 VOLUME_KEYS = {'qemu': re.compile(r'^(?:(?:ide|sata|scsi|virtio)\d+|efidisk0|tpmstate0|unused\d+)$'),
                'lxc': re.compile(r'^(?:rootfs|mp\d+|unused\d+)$')}
-PATH_STORAGES = ('dir', 'nfs', 'cifs', 'glusterfs', 'cephfs', 'btrfs')
+# cetrafs: the experimental plugin is a directory storage on a shared LUN, its qcow2 keep their snapshots
+PATH_STORAGES = ('dir', 'nfs', 'cifs', 'glusterfs', 'cephfs', 'btrfs', 'cetrafs')
 _SIZE_RE = re.compile(r'^(\d+(?:\.\d+)?)([KMGT]?)$', re.I)
 _UNITS = {'': 1, 'K': 1024, 'M': 1024 ** 2, 'G': 1024 ** 3, 'T': 1024 ** 4}
 

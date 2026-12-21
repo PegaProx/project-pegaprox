@@ -1172,6 +1172,7 @@
                     'cephfs': 'text-red-400', 'rbd': 'text-red-400',
                     'iscsi': 'text-purple-400', 'iscsidirect': 'text-purple-400',
                     'starlvm': 'text-teal-400',  // LW: StarWind shared thin-LVM
+                    'cetrafs': 'text-pink-400',
                 };
                 return colors[type] || 'text-gray-400';
             };
@@ -1262,6 +1263,7 @@
                                             {t('storageRaw') || 'raw'}
                                         </span>
                                     )}
+                                    {storage.type === 'cetrafs' && <CetraBadge />}
                                 </div>
                                 <div className="text-xs text-gray-500">
                                     <span className={getTypeColor(storage.type)}>{storage.type}</span>

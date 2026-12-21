@@ -12,6 +12,7 @@ debian/pegaprox-wrapper       usr/bin/pegaprox
 systemd/pegaprox.service      lib/systemd/system/
 packaging/witness/install.sh  usr/lib/pegaprox/packaging/witness
 packaging/ocfs2               usr/lib/pegaprox/packaging
+packaging/cetrafs             usr/lib/pegaprox/packaging
 packaging/qnetd/pegaprox-qnetd-helper usr/lib/pegaprox/qnetd
 packaging/qnetd/install.sh    usr/lib/pegaprox/qnetd
 systemd/pegaprox-witness.service usr/lib/pegaprox/systemd

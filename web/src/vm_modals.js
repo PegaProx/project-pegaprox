@@ -3287,7 +3287,7 @@
         // LW: This thing was a nightmare to debug. ISO detection finally works now!
         // See also: CrossClusterMigrateModal below (similar logic)
         // storages that keep a qcow2 file, which carries its snapshots along
-        const MIG_SNAP_FILE_STORAGES = ['dir', 'nfs', 'cifs', 'glusterfs', 'cephfs', 'btrfs'];
+        const MIG_SNAP_FILE_STORAGES = ['dir', 'nfs', 'cifs', 'glusterfs', 'cephfs', 'btrfs', 'cetrafs'];
 
         function MigrateModal({ vm, nodes, clusterId, onMigrate, onClose }) {
             const { t } = useTranslation();
