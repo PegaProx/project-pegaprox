@@ -20,7 +20,8 @@ The scripts:
 
   STATUS   reads only, as root: packages, apt source and keyring, dkms, the module and its
            parameters, the mounts with the three lines of each one's /proc/fs/cetrafs/<dev>/info
-           (never the device: with queue_if_no_path a read of it can hang), the node bundle's
+           and the node lines of its cluster file (never the device: with queue_if_no_path a
+           read of it can hang), the node bundle's
            stamp, the datastore confs and the state of their units, whether the module watches
            a row of this node, the cetrafs sections of storage.cfg and, through the OCFS2
            probe's own reader, what the node boots next. key=value lines between a header and
@@ -912,16 +913,22 @@ if not BOOT_FUNCTION:
 # hangs (a path that is down and queues) that read waits with it, where no signal ends it: on a
 # real node a status of 90 s, the node unreadable. _info waits INFO_WAIT seconds for it and then
 # says hung, leaving the reader behind with nothing of the script open (stdin, stdout and stderr
-# point elsewhere), so the answer of the node is not held up.
+# point elsewhere), so the answer of the node is not held up. The cluster file of a mount (the
+# nodes the module sees on the volume) is read the same way: _info <dev> <file> <ERE> <lines>.
 INFO_WAIT = 5
-# all info reads of one status answer together, well inside STATUS_TIMEOUT: past it a mount is
-# said as not read
+# all info and cluster reads of one status answer together, well inside STATUS_TIMEOUT: past it a
+# mount is said as not read
 INFO_BUDGET = 40
+# MK Dec 2026 - node lines of one cluster file the status takes (the read stops one past, which
+# then reads as too many), and of all mounts of a node together: the answer stays far below
+# STATUS_OUT_MAX, where a cut one would make the whole node unreadable
+CLUSTER_ROWS = 64
+CLUSTER_MAX = 512
 INFO_FUNCTION = r"""_info() {
   local fd line st
   INFO=; INFO_RC=-
   exec {fd}< <(exec </dev/null 2>/dev/null
-    timeout -k 1 __WAIT__ grep -E '^(fenced|stopped|corruptions):' "/proc/fs/cetrafs/$1/info"
+    timeout -k 1 __WAIT__ grep -m "$4" -E -- "$3" "/proc/fs/cetrafs/$1/$2"
     echo "PP_INFO_RC $?")
   while :; do
     IFS= read -r -t __READ__ -u "$fd" line; st=$?
@@ -936,10 +943,29 @@ INFO_FUNCTION = r"""_info() {
 
 _STATUS_BODY = r"""export LC_ALL=C
 _p() { local v=${2//[![:print:]]/?}; printf '%s=%s\n' "$1" "${v:0:600}"; }
+# a node line of a cluster file as the answer carries it, "<id> <key=value>... [this]": only the
+# keys the status reads (the uuid stays on the node), and "bad" for a word that is no key=value
+_crow() {
+  local rest w words this=''
+  CROW=${1#node }; CROW=${CROW%%:*}
+  rest=${1#*: }
+  case $rest in *' (this node)') rest=${rest% (this node)}; this=' this' ;; esac
+  read -ra words <<< "$rest"
+  for w in "${words[@]}"; do
+    case $w in
+      state=*|label=*|last_seen=*|departure=*|stale=*) CROW+=" $w" ;;
+      *=*) ;;
+      *) CROW+=' bad' ;;
+    esac
+  done
+  CROW+=$this
+}
 echo '__HEADER__'
 pv=$(pveversion 2>/dev/null | grep -oE 'pve-manager/[0-9]+' | grep -oE '[0-9]+$' | head -n 1)
 _p pve "${pv:--}"
 _p kernel "$(uname -r 2>/dev/null)"
+# the node's own clock: the last_seen of its cluster rows is read against it, not a browser's
+_p now "$(date +%s)"
 for p in __ALL_PACKAGES__; do
   v=-
   if dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed'; then
@@ -981,7 +1007,7 @@ _p module_file "${v:--}"
 # wait for one whose path hangs
 o=$(timeout 10 findmnt -rn -t cetrafs -o MAJ:MIN,TARGET 2>/dev/null); rc=$?
 _p mounts_rc "$rc"
-n=0; seen=' '; t0=$SECONDS
+n=0; seen=' '; t0=$SECONDS; cn=0
 while read -r mm tgt; do
   [ -n "$mm" ] || continue
   # one row past the 64 the answer takes: the list then reads as too long, unknown, never as
@@ -1006,9 +1032,20 @@ while read -r mm tgt; do
   # the info reads share one budget: past it a mount is said as not read (unknown), so that
   # many hanging ones do not take the whole answer past the status deadline
   if [ $((SECONDS - t0)) -ge __INFO_BUDGET__ ]; then _p info_rc "$d late"; continue; fi
-  _info "$d"
+  _info "$d" info '^(fenced|stopped|corruptions):' 16
   _p info_rc "$d $INFO_RC"
   while IFS=': ' read -r k v; do [ -n "$k" ] && _p info "$d $k ${v%% *}"; done <<< "$INFO"
+  # the nodes of the volume as the module sees them, the same way and in the same budget; not
+  # after an info that hung, this read would only wait for the device as well
+  case $INFO_RC in hung|124|137) continue ;; esac
+  if [ $((SECONDS - t0)) -ge __INFO_BUDGET__ ]; then _p cluster_rc "$d late"; continue; fi
+  _info "$d" cluster '^node [0-9]{1,4}: ' __CLUSTER_READ__
+  rows=()
+  while IFS= read -r l; do [ -n "$l" ] || continue; _crow "$l"; rows+=("$CROW"); done <<< "$INFO"
+  if [ $((cn + ${#rows[@]})) -gt __CLUSTER_MAX__ ]; then _p cluster_rc "$d more"; continue; fi
+  cn=$((cn + ${#rows[@]}))
+  _p cluster_rc "$d $INFO_RC"
+  for l in "${rows[@]}"; do _p cluster "$d $l"; done
 done <<< "$o"
 # PegaProx's own: the stamp of the node bundle, the datastore confs and their units
 if [ -f __BUNDLE_CONF__ ]; then
@@ -1083,11 +1120,13 @@ while IFS= read -r l; do [ -n "$l" ] && _p boot "$l"; done < <(printf '%s\n' "$o
 
 def _status_script():
     text = _STATUS_BODY
-    for key, val in (('HEADER', HEADER), ('ALL_PACKAGES', ' '.join(READ_PACKAGES)),
+    # the default headers are read with the packages, as pkg.<name>, but are no package of cetrafs
+    for key, val in (('HEADER', HEADER), ('ALL_PACKAGES', ' '.join(READ_PACKAGES + (DEFAULT_HEADERS,))),
                      ('SOURCE_FILE', SOURCE_FILE), ('KEYRING', KEYRING), ('PLUGIN_FILE', PLUGIN_FILE),
                      ('BUNDLE_CONF', BUNDLE_CONF), ('CONF_DIR', CONF_DIR), ('CONFS_MAX', str(CONFS_MAX)),
                      ('BUNDLE_PATHS', ' '.join(p for _s, p, _m in BUNDLE_FILES)),
-                     ('INFO_BUDGET', str(INFO_BUDGET))):
+                     ('INFO_BUDGET', str(INFO_BUDGET)), ('CLUSTER_READ', str(CLUSTER_ROWS + 1)),
+                     ('CLUSTER_MAX', str(CLUSTER_MAX))):
         text = text.replace(f'__{key}__', val)
     text = INFO_FUNCTION + text
     if BOOT_FUNCTION:
@@ -1099,11 +1138,12 @@ STATUS_SCRIPT = _status_script()
 
 _SINGLE = frozenset({'pve', 'kernel', 'source', 'keyring', 'plugin', 'module', 'module_version', 'module_file',
                      'dkms_rc', 'mounts_rc', 'cfg_rc', 'boot_rc', 'param.stale_secs', 'param.hb_interval_secs',
-                     'bundle', 'confs_rc', 'confs_more', 'units_rc', 'watching'}
-                    | {f'pkg.{p}' for p in READ_PACKAGES})
-_MULTI = frozenset(('dkms', 'mount', 'info', 'info_rc', 'paths', 'cfg', 'boot', 'bundle_file', 'conf', 'unit'))
+                     'bundle', 'confs_rc', 'confs_more', 'units_rc', 'watching', 'now'}
+                    | {f'pkg.{p}' for p in READ_PACKAGES + (DEFAULT_HEADERS,)})
+_MULTI = frozenset(('dkms', 'mount', 'info', 'info_rc', 'paths', 'cfg', 'boot', 'bundle_file', 'conf', 'unit',
+                    'cluster', 'cluster_rc'))
 _MULTI_MAX = {'dkms': 64, 'mount': 64, 'info': 192, 'info_rc': 64, 'paths': 64, 'cfg': 64, 'boot': 80, 'bundle_file': 8,
-              'conf': CONFS_MAX, 'unit': CONFS_MAX}
+              'conf': CONFS_MAX, 'unit': CONFS_MAX, 'cluster': CLUSTER_MAX, 'cluster_rc': 64}
 _KEY = re.compile(r'[a-z][a-z0-9_.-]{0,47}')
 
 
@@ -1149,6 +1189,14 @@ def parse_answer(out):
 
 def _flag(value):
     return {'yes': True, 'no': False}.get(value)
+
+
+_NODE_CLOCK = re.compile(r'[1-9][0-9]{9,10}')
+
+
+def _epoch(value):
+    """Seconds since the epoch as a node said them (10 or 11 digits), None for anything else."""
+    return int(value) if isinstance(value, str) and _NODE_CLOCK.fullmatch(value) else None
 
 
 def _int(value, hi=10 ** 9):
@@ -1209,11 +1257,70 @@ def parse_info(lines):
     return out
 
 
+# the keys of a node line of /proc/fs/cetrafs/<dev>/cluster the status keeps (_crow in the script)
+_CLUSTER_KEYS = frozenset(('state', 'label', 'last_seen', 'departure', 'stale'))
+_CLUSTER_LABEL = re.compile(r'[A-Za-z0-9._:-]{0,64}')
+_CLUSTER_WORD = re.compile(r'[A-Za-z_]{1,32}')
+_EPOCH = re.compile(r'[0-9]{1,12}')
+
+
+def _cluster_row(words):
+    """{id, label, state, stale, departure, last_seen, this} of one node line '<id> <key=value>...
+    [this]', None for a line of another shape."""
+    if not words or not re.fullmatch(r'[0-9]{1,4}', words[0]):
+        return None
+    this = len(words) > 1 and words[-1] == 'this'
+    kv = {}
+    for w in words[1:len(words) - 1 if this else len(words)]:
+        k, sep, v = w.partition('=')
+        if not sep or k not in _CLUSTER_KEYS or k in kv:
+            return None
+        kv[k] = v
+    state, label, dep = kv.get('state'), kv.get('label'), kv.get('departure')
+    if state is None or not _CLUSTER_WORD.fullmatch(state) or label is None or not _CLUSTER_LABEL.fullmatch(label) \
+            or dep is None or not _CLUSTER_WORD.fullmatch(dep):
+        return None
+    seen = kv.get('last_seen')
+    return {'id': int(words[0]), 'label': label, 'state': state, 'stale': _flag(kv.get('stale')), 'departure': dep,
+            'last_seen': int(seen) if seen is not None and _EPOCH.fullmatch(seen) else None, 'this': this}
+
+
+def parse_cluster(lines, rcs):
+    """{dev: [row] or None} of the cluster lines '<dev> <id> <key=value>... [this]' and their read
+    lines '<dev> <rc>'. Rows only where the read ended with 0; a node line of another shape is
+    left out, and more than CLUSTER_ROWS node lines or an id said twice make the rows of that
+    device unknown (MK Dec 2026)."""
+    read = {}
+    for ln in rcs or ():
+        parts = ln.split(' ') if isinstance(ln, str) else []
+        if len(parts) == 2 and _DEVNAME.fullmatch(parts[0]):
+            # a device read twice says nothing
+            read[parts[0]] = parts[1] == '0' and parts[0] not in read
+    rows, count, odd = {}, {}, set()
+    for ln in lines or ():
+        parts = ln.split(' ') if isinstance(ln, str) else []
+        if len(parts) < 2 or not _DEVNAME.fullmatch(parts[0]):
+            continue
+        dev = parts[0]
+        count[dev] = count.get(dev, 0) + 1
+        row = _cluster_row(parts[1:])
+        if row is None:
+            continue
+        got = rows.setdefault(dev, [])
+        if any(r['id'] == row['id'] for r in got):
+            odd.add(dev)
+        got.append(row)
+    return {dev: sorted(rows.get(dev, []), key=lambda r: r['id'])
+            if ok and dev not in odd and count.get(dev, 0) <= CLUSTER_ROWS else None
+            for dev, ok in read.items()}
+
+
 def _mounts(multi, single):
-    """[{'device', 'target', 'fenced', 'stopped', 'corruptions', 'hung', 'paths'}] or None when not
-    known; hung: the info of the mount did not answer within INFO_WAIT seconds, or its read was
-    ended by the timeout there; paths: {'active', 'total'} of a multipath map under it, None for
-    another device or when not said."""
+    """[{'device', 'target', 'fenced', 'stopped', 'corruptions', 'hung', 'paths', 'cluster'}] or None
+    when not known; hung: the info of the mount did not answer within INFO_WAIT seconds, or its read
+    was ended by the timeout there; paths: {'active', 'total'} of a multipath map under it, None for
+    another device or when not said; cluster: the nodes the module sees on the volume
+    (parse_cluster), None when not read."""
     if _int(single.get('mounts_rc')) not in (0, 1) or multi.get('mount') is None or multi.get('info') is None \
             or multi.get('info_rc') is None:
         return None
@@ -1234,6 +1341,9 @@ def _mounts(multi, single):
             a, t = _int(parts[1]), _int(parts[2])
             if a is not None and t is not None and 0 <= a <= t <= 64:
                 paths[parts[0]] = {'active': a, 'total': t}
+    # a cluster list past its cap leaves every mount's rows unknown, never some of them
+    clusters = {} if multi.get('cluster') is None or multi.get('cluster_rc') is None else \
+        parse_cluster(multi['cluster'], multi['cluster_rc'])
     out = []
     for ln in multi['mount']:
         dev, _sp, target = ln.partition(' ')
@@ -1241,12 +1351,13 @@ def _mounts(multi, single):
             return None
         if dev == '-' or not _DEVNAME.fullmatch(dev):
             out.append({'device': None, 'target': target, 'fenced': None, 'stopped': None, 'corruptions': None,
-                        'hung': False, 'paths': None})
+                        'hung': False, 'paths': None, 'cluster': None})
             continue
         # grep says 1 for an info without these lines, 2 for none to read: both unknown
         got = info.get(dev) if read.get(dev) == 0 else None
         got = got or {'fenced': None, 'stopped': None, 'corruptions': None}
-        out.append(dict(got, device=dev, target=target, hung=dev in hung, paths=paths.get(dev)))
+        out.append(dict(got, device=dev, target=target, hung=dev in hung, paths=paths.get(dev),
+                        cluster=clusters.get(dev)))
     return out
 
 
@@ -1362,12 +1473,17 @@ def node_facts(node, out):
     return {
         'node': node, 'readable': True, 'error': None,
         'pve_major': _int(single.get('pve'), 99),
+        # seconds since the epoch on the node when it answered; None when it said nothing sane
+        'read_at': _epoch(single.get('now')),
         'kernel': kernel,
         'kernel_supported': kernel_supported(kernel),
         'next_kernel': nxt,
         'next_kernel_source': nb.get('source') or 'unknown',
         'next_kernel_supported': kernel_supported(nxt),
         'packages': {p: _package(single.get(f'pkg.{p}')) for p in READ_PACKAGES},
+        # whether a kernel update brings its headers along, which DKMS needs (the install's step 8)
+        'default_headers': {True: 'present', False: 'missing'}.get(
+            _package(single.get(f'pkg.{DEFAULT_HEADERS}'))['installed']),
         'apt_source': single.get('source') if single.get('source') in ('pegaprox', 'other', 'none') else None,
         'keyring': _flag(single.get('keyring')),
         'plugin': _flag(single.get('plugin')),
@@ -1782,24 +1898,34 @@ _PUBLIC_ARGS = ('reason', 'count', 'storages', 'unit', 'nodes', 'source', 'activ
 
 def public_view(answer):
     """The status without kernels, versions, devices, paths or errors: codes, nodes,
-    storages and fixed texts, as the OCFS2 status gives such a caller."""
+    storages and fixed texts, as the OCFS2 status gives such a caller. The mounts are a count
+    here, so the nodes their modules see come per storage (cluster: {storage: rows or None}),
+    for the mounts of a datastore or a plugin storage only."""
     nodes = {}
     ship = answer.get('bundle')
+    # MK Dec 2026 - which storage a mount is, by its path, without naming the path
+    paths = {_norm(s.get('path')): s['storage'] for s in answer.get('plugin_storages') or () if s.get('path')}
+    paths.update({_norm(d.get('path')): d['storage'] for d in answer.get('datastores') or () if d.get('path')})
     for n, f in (answer.get('nodes') or {}).items():
         if not f.get('readable'):
             nodes[n] = {'readable': False}
             continue
         pk = f.get('packages') or {}
+        mounts = f.get('mounts')
         nodes[n] = {
             'readable': True,
             'packages': {p: (pk.get(p) or {}).get('installed') for p in READ_PACKAGES},
+            'default_headers': f.get('default_headers'),
+            'read_at': f.get('read_at'),
             'plugin': f.get('plugin'),
             'module_loaded': (f.get('module') or {}).get('loaded'),
             'module_ready': module_ready(f),
             'kernel_supported': f.get('kernel_supported'),
             'bundle_current': bundle_current(f, ship),
             'datastores': None if f.get('confs') is None else sorted(f['confs']),
-            'mounts': None if f.get('mounts') is None else len(f['mounts']),
+            'mounts': None if mounts is None else len(mounts),
+            'cluster': None if mounts is None else {
+                paths[_norm(m.get('target'))]: m.get('cluster') for m in mounts if _norm(m.get('target')) in paths},
         }
     return {
         'state': answer.get('state'),

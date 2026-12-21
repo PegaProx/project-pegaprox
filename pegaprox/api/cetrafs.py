@@ -21,6 +21,14 @@ core/cetrafs_flows.py) - MK Dec 2026
   DELETE .../storage/cetrafs/datastores/<storage_id>
                                            the datastore goes again, refused while anything uses
                                            it; admin.settings and storage.delete
+  GET    .../storage/cetrafs/datastores    the datastores PegaProx keeps and whether Proxmox VE
+                                           lists them, no node login; storage.view
+  GET    .../storage/cetrafs/guests        the guests with a disk on a datastore and the aio of
+                                           those disks; storage.view, the caller's guests only
+  POST   .../storage/cetrafs/datastores/<storage_id>/restart
+                                           mounts a datastore again on one node after cetrafs
+                                           stopped its mount there or its unit failed;
+                                           admin.settings, experimental_ack
 
 Proxmox VE only, and never for a confined caller: require_unconfined runs before the first
 login. The node logins go through core/nodejobs.py, FANOUT at a time, each with its deadline.
@@ -36,7 +44,8 @@ from pegaprox.core import cetrafs, cetrafs_flows, cetrafs_state, nodejobs
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.auth import require_auth, build_authz_user
 from pegaprox.utils.rbac import acts_as_admin, has_permission
-from pegaprox.api.helpers import check_cluster_access, require_unconfined, get_connected_manager, safe_error
+from pegaprox.api.helpers import (check_cluster_access, require_unconfined, get_connected_manager, safe_error,
+                                  scope_vm_rows)
 # the URL guard of the StarWind install: charset and SSRF check
 from pegaprox.api.nodes import _safe_repo_url
 
@@ -241,9 +250,11 @@ def _remember(cluster_id, sid, device='', uuid='', gone=False):
             return False
 
 
-def _row_warning(answer, ok, sid):
+def _row_warning(answer, ok, sid, gone=False):
     if not ok:
         answer.setdefault('warnings', []).append(
+            f'PegaProx could not drop its note of {sid} as a datastore: the generic storage delete keeps '
+            f'refusing that id until a remove of it succeeds again' if gone else
             f'PegaProx could not note {sid} as its datastore: a status read notes it again')
 
 
@@ -305,6 +316,32 @@ def _wanted_nodes(body, known):
     return nodes, None
 
 
+def _datastores(cluster_id, mgr):
+    """([{storage, listed, disabled, entry}], [plugin storage ids], None) of the rows PegaProx
+    keeps and one storage list of Proxmox VE, or (None, None, the answer). listed: Proxmox VE
+    has a directory storage of that id on /mnt/pve/<id>, entry is its storage entry then."""
+    try:
+        rows = cetrafs_state.managed(cluster_id)
+    except Exception as e:
+        log.warning(f"[cetrafs] the datastore rows of {cluster_id} could not be read: {e}")
+        return None, None, (jsonify({'error': 'The cetrafs datastores PegaProx keeps could not be read',
+                                     'error_code': 'cetrafs_rows_unreadable'}), 503)
+    storages = _pve_list(mgr, '/storage')
+    if storages is None:
+        return None, None, (jsonify({'error': 'Proxmox VE did not list the storages',
+                                     'error_code': 'cetrafs_pve_unreadable'}), 502)
+    by_id = {e.get('storage'): e for e in storages}
+    out = []
+    for sid in sorted(rows):
+        e = by_id.get(sid)
+        listed = e is not None and e.get('type') == 'dir' and \
+            cetrafs._norm(e.get('path')) == f'{cetrafs.MOUNT_BASE}/{sid}'
+        out.append({'storage': sid, 'listed': listed, 'disabled': listed and cetrafs._disabled(e),
+                    'entry': e if listed else None})
+    plugin = sorted({p['storage'] for p in map(cetrafs.plugin_entry, storages) if p})
+    return out, plugin, None
+
+
 def _deliver(shell_run, node, b, manifest):
     """The bundle writer's answer of one node, through run(node, steps)."""
     got, why = shell_run(node, [(cetrafs.BUNDLE_SCRIPT, manifest, cetrafs.BUNDLE_TIMEOUT)])
@@ -329,8 +366,11 @@ def cetrafs_status(cluster_id):
     the module, its version and its stale_secs and hb_interval_secs, the node scripts of
     PegaProx (their stamp), the datastore confs and the state of their units, whether the
     module watches a row of this node after an unclean departure, and per mount the fenced,
-    stopped and corruptions lines of /proc/fs/cetrafs/<dev>/info (the device itself is never
-    read). The datastores are the directory storages of the cluster API whose id and path a
+    stopped and corruptions lines of /proc/fs/cetrafs/<dev>/info and the nodes its cluster file
+    names (cluster: id, label, state, stale, departure, last_seen, this; null when not read or
+    out of shape), with the same 5 s guard against a hanging device (the device itself is never
+    read). Per node default_headers: present or missing (proxmox-default-headers), null when
+    not read. The datastores are the directory storages of the cluster API whose id and path a
     node conf names; storages of the upstream plugin type cetrafs come from the API and from
     the storage.cfg of the nodes, and are reported only.
 
@@ -345,7 +385,8 @@ def cetrafs_status(cluster_id):
     as fine: state is ok only when everything was read.
 
     Without cluster.admin the answer holds the codes, nodes, storages and fixed texts
-    (details false). One read per cluster at a time: 409 cetrafs_read_busy otherwise."""
+    (details false), per node default_headers and the cluster rows per storage (cluster:
+    {storage: rows}). One read per cluster at a time: 409 cetrafs_read_busy otherwise."""
     user = _caller()
     mgr, err = _gate(cluster_id, user=user)
     with _busy_lock:
@@ -758,8 +799,150 @@ def remove_cetrafs_datastore(cluster_id, storage_id):
         return jsonify({'error': safe_error(e, 'The cetrafs datastore could not be removed'),
                         'error_code': 'cetrafs_remove_failed'}), 500
     if rowed is not None:
-        _row_warning(answer, rowed, sid)
+        _row_warning(answer, rowed, sid, gone=True)
     what = 'removed' if answer.get('success') else f"not removed ({answer.get('error_code')})"
     log_audit(_user_name(), 'storage.cetrafs_datastore_remove', f"cetrafs datastore {sid} (experimental): {what}",
               cluster=mgr.config.name, cluster_id=cluster_id)
+    return jsonify(answer), status
+
+
+# MK Dec 2026 - what the cetrafs menu reads and the restart of one mount
+
+@bp.route('/api/clusters/<cluster_id>/storage/cetrafs/datastores', methods=['GET'])
+@require_auth(perms=['storage.view'])
+def list_cetrafs_datastores(cluster_id):
+    """The cetrafs datastores PegaProx keeps in a cluster (highly experimental)
+
+    No node login: the datastore rows of PegaProx and one storage list of Proxmox VE. Per
+    datastore listed (Proxmox VE has a directory storage of that id on /mnt/pve/<id>) and
+    disabled; plugin_storages are the storages of the upstream plugin type cetrafs, which
+    PegaProx reports and never changes. 503 cetrafs_rows_unreadable when the rows could not be
+    read, 502 cetrafs_pve_unreadable when Proxmox VE did not list the storages."""
+    user = _caller()
+    mgr, err = _gate(cluster_id, user=user)
+    if err:
+        return err
+    rows, plugin, err = _datastores(cluster_id, mgr)
+    if err:
+        return err
+    return jsonify({'datastores': [{k: r[k] for k in ('storage', 'listed', 'disabled')} for r in rows],
+                    'plugin_storages': plugin, 'experimental': True})
+
+
+@bp.route('/api/clusters/<cluster_id>/storage/cetrafs/guests', methods=['GET'])
+@require_auth(perms=['storage.view'])
+def cetrafs_guests(cluster_id):
+    """The guests with a disk on a cetrafs datastore of PegaProx (highly experimental)
+
+    Per datastore Proxmox VE lists, one content list on an online node of it (the next one when
+    that fails), then the configs of those guests only, 8 at a time and 400 in all (truncated
+    true past that). Only the guests the caller may see. Per guest vmid, name, node, type
+    (qemu or lxc), status and its disks there with their aio (io_uring, native, threads, or
+    null when the config does not set it: Proxmox VE then uses io_uring); threads true when
+    one of them has aio=threads, which cetrafs images do not take well (docs/cetrafs.md, Guest
+    disks and aio). A container has no aio. read false: the content or a config could not be
+    read, the list of that datastore is not complete. One read per cluster at a time: 409
+    cetrafs_read_busy otherwise."""
+    user = _caller()
+    mgr, err = _gate(cluster_id, user=user)
+    if err:
+        return err
+    rows, _plugin, err = _datastores(cluster_id, mgr)
+    if err:
+        return err
+    entries = [r['entry'] for r in rows if r['listed']]
+    known = {}
+    if entries:
+        known, err = _cluster_nodes(mgr)
+        if err:
+            return err
+    try:
+        with _OneAtATime(cluster_id, 'guests'):
+            status, answer = cetrafs_flows.guests_on(mgr, known, entries,
+                                                     scope=lambda found: scope_vm_rows(cluster_id, found))
+    except _Busy:
+        return jsonify({'error': 'Another cetrafs guest read of this cluster is running; try again once it is done',
+                        'error_code': 'cetrafs_read_busy'}), 409
+    return jsonify(answer), status
+
+
+@bp.route('/api/clusters/<cluster_id>/storage/cetrafs/datastores/<storage_id>/restart', methods=['POST'])
+# admin.settings as the add: the start loads the out-of-tree module on the node
+@require_auth(perms=['admin.settings'])
+def restart_cetrafs_datastore(cluster_id, storage_id):
+    """Mount a cetrafs datastore again on one node (highly experimental)
+
+    Body {node, experimental_ack: true}. For a mount cetrafs stopped (its lease ran out, it was
+    fenced) or whose unit failed: every I/O on such a mount fails until it is mounted again.
+    Refused while the mount runs (409 cetrafs_not_stopped, also while its unit is starting or
+    its info hangs), while a guest with a disk on it runs on that node (409
+    cetrafs_in_use_on_node with guests) or that cannot be read (409 cetrafs_guests_unread), for
+    a node that is offline (409 cetrafs_node_offline) or could not be read (409
+    cetrafs_node_unreachable) and for an id PegaProx keeps no datastore of, or that node has no
+    conf of (404 cetrafs_not_a_datastore). Then the unit is stopped (never with -l or -f: a
+    mount that stays busy answers with its holders) and started; the start waits up to 300 s,
+    the module watches the row of the node for 120 s first. Under the datastore mark of the
+    cluster, as the add and the remove."""
+    mgr, err = _gate(cluster_id)
+    if err:
+        return err
+    body = _body()
+    if not cetrafs.ack_given(body):
+        return _needs_ack()
+    try:
+        sid = cetrafs.check_storeid(storage_id)
+    except ValueError as e:
+        return jsonify({'error': str(e), 'error_code': 'cetrafs_bad_request'}), 400
+    node = body.get('node')
+    if not isinstance(node, str) or not cetrafs._NODE.fullmatch(node):
+        return jsonify({'error': 'node: the name of a node of this cluster', 'error_code': 'cetrafs_bad_request'}), 400
+    known, err = _cluster_nodes(mgr)
+    if err:
+        return err
+    if node not in known:
+        return jsonify({'error': f'{node} is not a node of this cluster', 'error_code': 'cetrafs_bad_request'}), 400
+    if not known[node]:
+        return jsonify({'error': f'{node} is not online in Proxmox VE', 'error_code': 'cetrafs_node_offline',
+                        'nodes': [node]}), 409
+    try:
+        with _OneAtATime(cluster_id, 'datastore'):
+            late = _still_working(cluster_id)
+            if late:
+                return _late_answer(late)
+            # under the mark: no remove takes the row away meanwhile
+            try:
+                ours = sid in cetrafs_state.managed(cluster_id)
+            except Exception as e:
+                log.warning(f"[cetrafs] the datastore rows of {cluster_id} could not be read: {e}")
+                return jsonify({'error': 'The cetrafs datastores PegaProx keeps could not be read; nothing was done',
+                                'error_code': 'cetrafs_rows_unreadable'}), 503
+            if not ours:
+                status, answer = 404, {'success': False, 'storage': sid, 'node': node, 'experimental': True,
+                                       'error_code': 'cetrafs_not_a_datastore',
+                                       'error': f'PegaProx keeps no cetrafs datastore {sid} in this cluster (a status '
+                                                f'read of a cluster admin notes one the nodes name)'}
+            else:
+                with _busy_lock:
+                    _changing[cluster_id] = sid
+                try:
+                    status, answer = cetrafs_flows.restart_datastore(
+                        mgr, sid, node, _tracked(cluster_id, _runner(mgr)), _fan_out,
+                        scope=lambda found: scope_vm_rows(cluster_id, found))
+                finally:
+                    with _busy_lock:
+                        _changing.pop(cluster_id, None)
+    except _Busy:
+        return jsonify({'error': 'Another cetrafs datastore change or a storage change of this cluster is running',
+                        'error_code': 'cetrafs_datastore_busy'}), 409
+    except Exception as e:
+        return jsonify({'error': safe_error(e, 'The cetrafs datastore could not be mounted again'),
+                        'error_code': 'cetrafs_restart_failed'}), 500
+    if answer.get('success'):
+        what = 'mounted again'
+    elif answer.get('step'):
+        what = f"failed at step {answer['step']} ({answer.get('error_code')})"
+    else:
+        what = f"refused ({answer.get('error_code')})"
+    log_audit(_user_name(), 'storage.cetrafs_datastore_restart', f"cetrafs datastore {sid} (experimental) on {node}: "
+                                                                 f"{what}", cluster=mgr.config.name, cluster_id=cluster_id)
     return jsonify(answer), status

@@ -43,8 +43,13 @@ def parts():
     return {
         (f'{BASE}/status', 'get'): {'responses': {
             '200': 'state (ok, unused, unknown, warning or critical), in_use, items, unknown, datastores, '
-                   'plugin_storages, orphans, bundle (the node scripts this PegaProx ships) and nodes; details false '
-                   'and no kernels, versions, devices, paths or errors without cluster.admin. Item codes: '
+                   'plugin_storages, orphans, bundle (the node scripts this PegaProx ships) and nodes; per node '
+                   'default_headers (present, missing, or null when not read), read_at (the node\'s clock, seconds '
+                   'since the epoch, the reference of last_seen) and per mount cluster, the nodes the '
+                   'module sees on the volume ([{id, label, state, stale, departure, last_seen, this}], null when not '
+                   'read, hung or out of shape). details false and no kernels, versions, devices, paths or errors '
+                   'without cluster.admin: the mounts are a count then, and the cluster rows come per node as '
+                   'cluster {storage: rows}. Item codes: '
                    + ', '.join(f'{c} ({s})' for c, s in cetrafs.ITEMS.items()),
             '400': 'Not a Proxmox VE cluster',
             '403': _DENIED_403,
@@ -174,6 +179,56 @@ def parts():
                    'step disable, stop, storage or drop',
             '503': _OFFLINE_503,
         }},
+        # MK Dec 2026 - the reads of the cetrafs menu and the restart of one mount
+        (f'{BASE}/datastores', 'get'): {'responses': {
+            '200': '{datastores: [{storage, listed (Proxmox VE has a directory storage of that id on /mnt/pve/<id>), '
+                   'disabled}], plugin_storages: [ids of the upstream plugin type cetrafs], experimental}',
+            '400': 'Not a Proxmox VE cluster',
+            '403': _DENIED_403,
+            '404': _GONE_404,
+            '502': 'Proxmox VE did not list the storages (error_code cetrafs_pve_unreadable)',
+            '503': _OFFLINE_503 + ', or the datastores PegaProx keeps could not be read (error_code '
+                                  'cetrafs_rows_unreadable)',
+        }},
+        (f'{BASE}/guests', 'get'): {'responses': {
+            '200': '{datastores: [{storage, read (false: a content list or a config could not be read), guests: '
+                   '[{vmid, name, node, type (qemu or lxc), status, disks: [{key, aio (io_uring, native, threads, or '
+                   'null when not set)}], threads}]}], truncated (more than 400 guests), experimental}: only the '
+                   'guests the caller may see; a container has no aio and disks []',
+            '400': 'Not a Proxmox VE cluster',
+            '403': _DENIED_403,
+            '404': _GONE_404,
+            '409': 'Another guest read of this cluster runs (error_code cetrafs_read_busy)',
+            '502': 'Proxmox VE did not list the storages, the nodes or the guests (error_code cetrafs_pve_unreadable)',
+            '503': _OFFLINE_503 + ', or the datastores PegaProx keeps could not be read (error_code '
+                                  'cetrafs_rows_unreadable)',
+        }},
+        (f'{BASE}/datastores/{{storage_id}}/restart', 'post'): {
+            'requestBody': _json({
+                'experimental_ack': _ACK,
+                'node': {'type': 'string', 'description': 'the node whose mount of the datastore cetrafs stopped, '
+                                                          'or whose unit failed'},
+            }, required=('experimental_ack', 'node')),
+            'responses': {
+                '200': '{success, storage, node, result: mounted}',
+                '400': 'A storage id or node name the route does not take, a node the cluster does not list '
+                       '(error_code cetrafs_bad_request), or not a Proxmox VE cluster',
+                '403': _DENIED_403,
+                '404': 'Cluster not found, or PegaProx keeps no datastore of that id, or the node has no conf of it '
+                       '(error_code cetrafs_not_a_datastore)',
+                '409': _ACK_409 + '; cetrafs_node_offline, cetrafs_node_unreachable (the node could not be read), '
+                                  'cetrafs_not_stopped (the mount runs, its unit is starting, or its info hangs), '
+                                  'cetrafs_in_use_on_node (guests [{vmid, name}] with a disk on it run on that '
+                                  'node), cetrafs_guests_unread (whether one does could not be read) or '
+                                  'cetrafs_datastore_busy (another change runs, or steps of an earlier one are not '
+                                  'back on the nodes it names)',
+                '500': 'The restart broke off (error_code cetrafs_restart_failed)',
+                '502': 'Proxmox VE did not list the nodes, or a step failed: {success false, error_code '
+                       'cetrafs_restart_failed, step (stop or start), error, holders (what keeps a mount busy)}',
+                '503': _OFFLINE_503 + ', or the datastores PegaProx keeps could not be read (error_code '
+                                      'cetrafs_rows_unreadable)',
+            },
+        },
         (STORAGE_CREATE, 'post'): {'responses': {
             '400': 'Bad request: no type, a storage ID Proxmox VE does not take, a field the storage type needs '
                    'is missing; for type cetrafs always (error_code cetrafs_use_datastores): PegaProx adds cetrafs '

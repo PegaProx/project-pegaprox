@@ -99,7 +99,7 @@ def test_the_permission_table_is_what_the_routes_ask_for(guide, api):
             perms = api.app.view_functions[rule.endpoint]._pp_auth['perms']
             for method in rule.methods - {'HEAD', 'OPTIONS'}:
                 want[f'{method} {path}'] = perms
-    assert len(want) == 6
+    assert len(want) == 9
     for route, perms in want.items():
         row = next((ln for ln in guide.splitlines() if ln.startswith(f'| `{route}`')), None)
         assert row, route

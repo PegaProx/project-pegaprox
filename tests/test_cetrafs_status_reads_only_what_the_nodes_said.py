@@ -74,7 +74,7 @@ def test_a_node_with_everything_in_place_reads_whole():
     assert f['dkms']['running'] is True
     assert f['next_kernel'] == KERNEL and f['next_kernel_source'] == 'pin'
     assert f['mounts'] == [{'device': 'dm-3', 'target': f'/mnt/pve/{SID}', 'fenced': False, 'stopped': 'none',
-                            'corruptions': 0, 'hung': False, 'paths': None}]
+                            'corruptions': 0, 'hung': False, 'paths': None, 'cluster': None}]
     assert f['bundle'] == {'present': True, 'version': SHIP['version'], 'sha256': SHIP['sha256']}
     assert f['confs'] == {SID: {'storage': SID, 'device': DEV, 'uuid': UUID, 'mountpoint': f'/mnt/pve/{SID}'}}
     assert f['units'] == {SID: {'active': 'active', 'enabled': 'enabled'}}
@@ -542,7 +542,11 @@ def test_the_status_script_never_reads_the_device_or_changes_anything():
     for word in ('dd ', 'blkid', 'wipefs', 'hexdump', 'od ', 'cat /dev', '< /dev/', 'modprobe', 'caw-probe',
                  'udevadm', 'systemctl start', 'systemctl stop', 'systemctl enable', 'mount -', 'umount'):
         assert word not in s, word
-    assert '/proc/fs/cetrafs/$1/info' in s and 'systemctl show -p Id,ActiveState,UnitFileState' in s
+    assert '"/proc/fs/cetrafs/$1/$2"' in s and 'systemctl show -p Id,ActiveState,UnitFileState' in s
+    # the two files of a mount it reads, and nothing else under it
+    assert "_info \"$d\" info '^(fenced|stopped|corruptions):' 16" in s
+    assert f"_info \"$d\" cluster '^node [0-9]{{1,4}}: ' {cetrafs.CLUSTER_ROWS + 1}" in s
+    assert s.count('_info "$d"') == 2
 
 
 def _info_run(tmp_path, grep_body):
@@ -552,7 +556,8 @@ def _info_run(tmp_path, grep_body):
     for name in ('timeout', 'grep'):
         (tmp_path / name).chmod(0o755)
     t0 = time.monotonic()
-    r = subprocess.run(['bash', '-c', cetrafs.INFO_FUNCTION + '_info sdx; echo "rc=$INFO_RC"; printf %s "$INFO"'],
+    r = subprocess.run(['bash', '-c', cetrafs.INFO_FUNCTION + "_info sdx info '^(fenced|stopped|corruptions):' 16; "
+                                                               'echo "rc=$INFO_RC"; printf %s "$INFO"'],
                        capture_output=True, text=True, timeout=20,
                        env={'PATH': f'{tmp_path}:/usr/bin:/bin', 'LC_ALL': 'C'})
     return r, time.monotonic() - t0

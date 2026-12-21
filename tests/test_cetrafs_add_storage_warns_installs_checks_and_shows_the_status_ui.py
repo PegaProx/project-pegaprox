@@ -172,9 +172,13 @@ def test_every_code_the_server_can_send_has_words():
     codes |= {c for c in re.findall(r"'error_code': '(cetrafs_\w+)'", api)
               if c not in ('cetrafs_read_busy', 'cetrafs_install_busy', 'cetrafs_caw_busy', 'cetrafs_scripts_busy')}
     change = set(_js_map(DC, 'CETRA_CHANGE_ERR'))
-    assert codes - change == {'cetrafs_add_failed', 'cetrafs_remove_failed'}, codes - change
-    add, rem = (flows[flows.index('def add_datastore('):flows.index('def remove_datastore(')],
-                flows[flows.index('def remove_datastore('):])
+    # the restart of a mount has its words in the CetraFS view (cr_cetrafs.js), a failed one by its step
+    restart = set(_js_map(_read('web', 'src', 'cr_cetrafs.js'), 'CR_CETRA_RS_ERR'))
+    assert codes - change - restart == {'cetrafs_add_failed', 'cetrafs_remove_failed', 'cetrafs_restart_failed'}, \
+        codes - change - restart
+    # the remove ends where the guests of the datastores begin (the restart has its own steps)
+    rs = flows.index('def remove_datastore(')
+    add, rem = flows[flows.index('def add_datastore('):rs], flows[rs:flows.index('\n# ---', rs)]
     steps = {f'add:{s}' for s in re.findall(r"step='(\w+)'", add)} | {f'remove:{s}' for s in re.findall(r"step='(\w+)'", rem)}
     fail = _js_map(DC, 'CETRA_FAIL_STEP')
     assert set(fail) == steps == {'add:mount', 'add:storage', 'add:verify', 'remove:disable', 'remove:stop',
@@ -1162,11 +1166,15 @@ def test_runtime_modern_lists_the_badge_and_reads_the_status(open_app):
     assert f'{SID2} (activating, enabled)' in mounts.locator('[data-cetra-confs]').inner_text()
     _no_raw_keys(panel)
     _shot(app, 'cetrafs_status_modern', panel)
-    # once read the list marks a datastore, and its delete only says where it is removed
+    # once read the list marks a datastore, and its delete opens the cetrafs remove (nothing is
+    # deleted before the id is typed); its edit stays off, as in Corporate
     sid_row = page.locator('tr').filter(has=page.locator(f'span.font-medium.text-white:text-is("{SID}")')).first
     assert sid_row.locator('[data-cetra-badge="ds"]').inner_text() == EN['cetraDsBadge']
-    sid_row.locator(f'button[title="{EN["delete"]}"]').click()
-    page.get_by_text(EN['cetraRemoveInCr']).first.wait_for(timeout=5000)
+    assert sid_row.locator(f'[data-cetra-ds-edit="{SID}"]').count() == 1
+    assert sid_row.locator('button[title="Edit"]').count() == 0
+    sid_row.locator(f'[data-cetra-ds-remove="{SID}"]').click()
+    page.locator(f'[data-cetra-rm="{SID}"]').wait_for(timeout=5000)
+    page.locator('[data-cetra-rm-cancel]').click()
     assert not [p for m, p in app.server.calls if m == 'DELETE']
     # the public answer as well
     app.server.extra[('GET', f'{CX}/status')] = (200, _status(public=True))
@@ -1229,4 +1237,15 @@ def test_runtime_a_caw_answer_for_a_node_no_longer_picked_is_dropped(open_app):
     page.wait_for_timeout(1500)
     assert caw.locator('[data-cetra-caw-result]').count() == 0 and caw.locator('[data-cetra-caw-error]').count() == 0
     assert not caw.locator('[data-cetra-caw-go]').is_disabled()
+    assert not app.errors, app.errors
+
+
+def test_runtime_an_add_whose_row_the_database_refused_says_so(open_app):
+    # the datastore is there, PegaProx did not note it: the next status read does
+    app = open_app(extra={('POST', DS): (200, dict(ADDED, warnings=[f'PegaProx could not note {NEW} as its datastore']))})
+    page, form = _dialog(app)
+    _fill_form(page, form)
+    _add_button(page).click()
+    page.get_by_text(_fill('cetraAdded', id=NEW, nodes='pve1, pve2, pve4')).first.wait_for(timeout=5000)
+    page.get_by_text(_fill('cetraRowNotNoted', id=NEW)).first.wait_for(timeout=5000)
     assert not app.errors, app.errors

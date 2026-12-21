@@ -409,17 +409,20 @@ def test_no_login_is_a_502_with_the_reason(who, mgr, monkeypatch):
 # --- the permissions as the routes declare them ----------------------------------------------
 
 def test_the_routes_ask_for_what_the_guide_says(api):
-    rules = {r.rule: r.endpoint for r in api.app.url_map.iter_rules() if '/storage/cetrafs/' in r.rule}
-    auth = {rule: api.app.view_functions[ep]._pp_auth for rule, ep in rules.items()}
+    # the datastores path serves the list and the add: one rule each, told apart by the method
+    auth = {(m, r.rule.split('/storage/cetrafs/', 1)[1]): api.app.view_functions[r.endpoint]._pp_auth
+            for r in api.app.url_map.iter_rules() if '/storage/cetrafs/' in r.rule
+            for m in r.methods - {'HEAD', 'OPTIONS'}}
     assert auth == {
-        '/api/clusters/<cluster_id>/storage/cetrafs/status': {'roles': [], 'perms': ['storage.view']},
-        '/api/clusters/<cluster_id>/storage/cetrafs/install': {'roles': [], 'perms': ['admin.settings']},
-        '/api/clusters/<cluster_id>/storage/cetrafs/scripts': {'roles': [], 'perms': ['admin.settings']},
-        '/api/clusters/<cluster_id>/storage/cetrafs/caw-probe': {'roles': [], 'perms': ['admin.settings']},
-        '/api/clusters/<cluster_id>/storage/cetrafs/datastores': {'roles': [],
-                                                                  'perms': ['admin.settings', 'storage.create']},
-        '/api/clusters/<cluster_id>/storage/cetrafs/datastores/<storage_id>': {
-            'roles': [], 'perms': ['admin.settings', 'storage.delete']},
+        ('GET', 'status'): {'roles': [], 'perms': ['storage.view']},
+        ('POST', 'install'): {'roles': [], 'perms': ['admin.settings']},
+        ('POST', 'scripts'): {'roles': [], 'perms': ['admin.settings']},
+        ('POST', 'caw-probe'): {'roles': [], 'perms': ['admin.settings']},
+        ('POST', 'datastores'): {'roles': [], 'perms': ['admin.settings', 'storage.create']},
+        ('DELETE', 'datastores/<storage_id>'): {'roles': [], 'perms': ['admin.settings', 'storage.delete']},
+        ('GET', 'datastores'): {'roles': [], 'perms': ['storage.view']},
+        ('GET', 'guests'): {'roles': [], 'perms': ['storage.view']},
+        ('POST', 'datastores/<storage_id>/restart'): {'roles': [], 'perms': ['admin.settings']},
     }
 
 
@@ -1029,3 +1032,16 @@ def test_a_remove_that_could_not_read_a_node_keeps_the_row(who, cluster, book):
     r = who['admin'].delete(f'/api/clusters/{CID}/datacenter/storage/cetra9')
     assert r.status_code == 409 and r.get_json()['code'] == 'CETRAFS_DATASTORE' and not cluster.pve('DELETE')
     state.forget(CID, 'cetra9')
+
+
+def test_a_remove_whose_row_the_database_kept_says_the_generic_delete_stays_refused(who, cluster, book, monkeypatch):
+    # the add's wording ("a status read notes it again") would be wrong for a remove
+    state = _rows_clean()
+    assert who['admin'].post(f'{BASE}/datastores', json=dict(ACK, **DS)).status_code == 200
+    monkeypatch.setattr(state, 'forget', lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('locked')))
+    r = who['admin'].delete(f'{BASE}/datastores/cetra1')
+    assert r.status_code == 200 and r.get_json()['success'], r.data
+    text = ' '.join(r.get_json()['warnings'])
+    assert 'could not drop its note of cetra1' in text and 'notes it again' not in text
+    monkeypatch.undo()
+    _rows_clean()
