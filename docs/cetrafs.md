@@ -346,8 +346,11 @@ cluster, or a node step of an earlier one is not back yet, a generic delete wait
 Changing a datastore with `PUT .../datacenter/storage/<id>` keeps what its mounts depend on:
 `nodes`, `path`, `is_mountpoint`, `shared` and the directory options stay as the add set them
 (409 `CETRAFS_DATASTORE`); disabling it, its content types and the other options can change.
-A generic create or change of an id an add or remove works on waits (409
-`cetrafs_datastore_busy`). The status fills rows in only for a caller with `cluster.admin`.
+That change is checked and sent under the same mark as the delete, so it waits for an add or
+remove of the cluster as well, and they wait for it. A generic create of an id an add works on
+waits (409 `cetrafs_datastore_busy`). The status fills rows in only for a caller with
+`cluster.admin`, and a remove that finds no conf of a listed directory storage keeps its row
+while a node of the cluster could not be read (`unread` in its answer): that node may hold it.
 
 ### Status
 
