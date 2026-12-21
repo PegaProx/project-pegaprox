@@ -562,6 +562,7 @@
             const notes = [];
             const dh = r.default_headers;
             if (dh === 'missing') notes.push(['headers-missing', t('cetraHeadersMissing'), true]);
+            else if (dh === 'held') notes.push(['headers-held', t('cetraHeadersHeld'), true]);
             else if (dh === 'unavailable' || dh === 'failed') notes.push([`headers-${dh}`, t('cetraHeadersFailed'), true]);
             for (const k of Array.isArray(r.built_also) ? r.built_also : []) notes.push(['built', crFill(t('cetraBuiltAlso'), { kernel: k }), false]);
             for (const k of Array.isArray(r.not_built) ? r.not_built : []) notes.push(['not-built', crFill(t('cetraNotBuiltFor'), { kernel: k }), true]);
