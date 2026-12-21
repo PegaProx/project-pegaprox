@@ -112,6 +112,7 @@ ITEMS = {
     'cetrafs_mount_waiting': 'warning',
     'cetrafs_scripts_outdated': 'warning',
     'cetrafs_mount_stopped': 'critical',
+    'cetrafs_mount_hung': 'critical',
     'cetrafs_corruptions': 'critical',
     'cetrafs_plugin_storage': 'info',
 }
@@ -126,6 +127,7 @@ PUBLIC_TEXT = {
     'cetrafs_mount_waiting': 'A node of a cetrafs datastore is still mounting it; it mounts within about 2 minutes.',
     'cetrafs_scripts_outdated': 'A node of a cetrafs datastore has no node scripts of this PegaProx version.',
     'cetrafs_mount_stopped': 'A cetrafs mount has stopped; every I/O on it fails.',
+    'cetrafs_mount_hung': 'A cetrafs mount waits for its device: a path to its LUN hangs.',
     'cetrafs_corruptions': 'cetrafs found damaged metadata on a volume.',
     'cetrafs_plugin_storage': 'A storage of the upstream cetrafs plugin type is configured; PegaProx does not '
                               'manage it.',
@@ -1496,9 +1498,15 @@ def _mount_items(n, f, paths, items, unk):
     for m in mounts:
         sid = paths.get(_norm(m.get('target')))
         dev = m.get('device')
-        if m.get('fenced') is None and m.get('hung'):
-            unk(n, 'mount', f"the state of the cetrafs mount on {m.get('target')} did not answer within {INFO_WAIT} s: "
-                            f"the module waits for I/O on {dev}, a path to the LUN is down and queues")
+        if m.get('hung'):
+            # its info waits for the device: the guests on it stand still, and past the lease of the
+            # node the mount stops itself (105 s with the defaults)
+            items.append(item('cetrafs_mount_hung', node=n, storage=sid,
+                              text=f"The cetrafs mount of {dev} on {n} ({m.get('target')}) did not answer within "
+                                   f"{INFO_WAIT} s: I/O on the device hangs, a path to the LUN is down and queues. "
+                                   f"Its guests stand still; past the lease of the node (105 s with the defaults) "
+                                   f"the mount stops itself.",
+                              device=dev, target=m.get('target')))
         elif m.get('fenced') is None:
             unk(n, 'mount', f"the state of the cetrafs mount on {m.get('target')} could not be read")
         elif m['fenced']:

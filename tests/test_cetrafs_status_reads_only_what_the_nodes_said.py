@@ -148,15 +148,19 @@ def test_a_mount_whose_info_could_not_be_read_is_unknown():
     assert f['mounts'][0]['fenced'] is None and f['mounts'][0]['corruptions'] is None
 
 
-def test_a_mount_whose_info_did_not_answer_is_said_to_hang_and_is_unknown_not_fine():
+def test_a_mount_whose_info_did_not_answer_hangs_and_that_is_critical():
     # the info waits for the device: a path that is down and queues holds the read
     f = facts(answer(info_rc=['dm-3 hung'], info=[]))
     assert f['mounts'][0]['hung'] is True and f['mounts'][0]['fenced'] is None
     res = ev(both(info_rc=['dm-3 hung'], info=[]))
-    assert res['state'] == 'unknown' and items(res, 'cetrafs_mount_stopped') == []
-    why = [u['why'] for u in res['unknown'] if u['node'] == 'n1' and u['what'] == 'mount']
-    assert why and 'did not answer within 5 s' in why[0] and 'I/O on dm-3' in why[0]
+    it = items(res, 'cetrafs_mount_hung')
+    assert res['state'] == 'critical' and len(it) == 1 and items(res, 'cetrafs_mount_stopped') == []
+    assert it[0]['node'] == 'n1' and it[0]['storage'] == SID and it[0]['severity'] == 'critical'
+    assert it[0]['args']['device'] == 'dm-3' and 'did not answer within 5 s' in it[0]['text']
+    # said once, as the item, not also as a part nobody could read
+    assert not [u for u in res['unknown'] if u['node'] == 'n1' and u['what'] == 'mount']
     assert not facts(answer(info_rc=['dm-3 2']))['mounts'][0]['hung']
+    assert items(ev(both(info_rc=['dm-3 2'], info=[])), 'cetrafs_mount_hung') == []
 
 
 def test_the_storage_cfg_ids_are_kept_only_when_they_are_ids():

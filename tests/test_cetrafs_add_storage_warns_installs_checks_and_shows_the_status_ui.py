@@ -302,8 +302,8 @@ def _unit(sid, state='active'):
 
 
 def _scene():
-    """The facts of Testi: pve1 fine but its next kernel has no build, with a conf left over
-    (gone1); pve2 on 6.8 without module, with old node scripts and a failed unit; pve3 offline;
+    """The facts of Testi: pve1 fine but its next kernel has no build, the path of its mount of
+    cetra-b hung, with a conf left over (gone1); pve2 on 6.8 without module, with old node scripts and a failed unit; pve3 offline;
     pve4 boots 7.4 next, runs another module version, its mount of san-cetra stopped with damage
     and cetra-b still waiting for its row."""
     c1, c2 = conf_line(SID, device=DEVICE), conf_line(SID2, device=DEV2, uuid=UUID.replace('42a', '43a'))
@@ -311,9 +311,8 @@ def _scene():
     return {
         'pve1': cetrafs.node_facts('pve1', answer(
             conf=[c1, c2, c3], unit=[_unit(SID), _unit(SID2), _unit(ORPHAN)],
-            mount=[f'dm-3 /mnt/pve/{SID}', f'dm-4 /mnt/pve/{SID2}'], info_rc=['dm-3 0', 'dm-4 0'],
-            info=['dm-3 fenced no', 'dm-3 stopped none', 'dm-3 corruptions 0', 'dm-4 fenced no', 'dm-4 stopped none',
-                  'dm-4 corruptions 0'], boot=_boot(KERNEL, '7.2.5-1-pve'))),
+            mount=[f'dm-3 /mnt/pve/{SID}', f'dm-4 /mnt/pve/{SID2}'], info_rc=['dm-3 0', 'dm-4 hung'],
+            info=['dm-3 fenced no', 'dm-3 stopped none', 'dm-3 corruptions 0'], boot=_boot(KERNEL, '7.2.5-1-pve'))),
         'pve2': cetrafs.node_facts('pve2', answer(
             kernel='6.8.12-4-pve', module='no', module_version='-', module_file='-', dkms=[], conf=[c1],
             unit=[_unit(SID, 'failed')], mount=[], info_rc=[], info=[], bundle=f"{SHIP['version'] - 1} {SHIP['sha256']}",
@@ -834,6 +833,7 @@ def test_runtime_the_status_block_reads_when_asked_and_names_every_item(open_app
     assert 'pve4 boots a kernel next that cetrafs is not built for' in text and 'Kernel 7.4.1-1-pve' in text
     assert 'pve1 boots a kernel next that DKMS has not built cetrafs for' in text
     assert 'A cetrafs mount on pve4 has stopped (lease ran out): every I/O on it fails until it is mounted again.' in text
+    assert _fill('cetraItemHung', node='pve1') in text and f'dm-4 on /mnt/pve/{SID2}' in text
     assert f'dm-7 on /mnt/pve/{SID}' in text
     assert 'cetrafs counted 2 corruption(s) on a volume on pve4' in text
     assert _fill('cetraItemVersions', storage=SID, nodes='pve1, pve4') in text and 'pve4 0.12.0+src.1' in text
