@@ -176,19 +176,25 @@ at a time. On each node it:
    whether `proxmox-default-headers` are there and builds the newest kernel (step 9);
 3. refuses when another apt source names cetrafs already (two sources of one repository
    with different keys stop every `apt-get update` of the node): remove it first;
-4. fetches the signing key over HTTPS and checks that it is exactly one key with the pinned
-   fingerprint `55B3 4570 3869 995C B9BE 8FD7 3891 1A78 339C 4A37`, **before** any keyring
-   or apt source is written;
+4. fetches the signing key over HTTPS (a redirect only to HTTPS, at most 3) and checks that
+   it is exactly one key with the pinned fingerprint
+   `55B3 4570 3869 995C B9BE 8FD7 3891 1A78 339C 4A37`, **before** any keyring or apt source
+   is written. A caller who is no global admin leaves a repository or key a global admin
+   chose for the node as it is (`managed-source-other`), with `force` too;
 5. writes the key into its own keyring and a signed deb822 source (`trixie main` of
-   `https://cetrafs.com/apt-registry`); never an unsigned one;
+   `https://cetrafs.com/apt-registry`); never an unsigned one. The version apt would install
+   of each package has to come from that source (`other-origin` when another source, a mirror
+   or a proxy, would give it): Signed-By binds the key to the source, not apt's choice
+   between sources;
 6. installs the headers of the running kernel when they are missing (`headers-missing`
    when apt has none) and gcc when the node has no compiler (dkms only recommends one), then
    `cetrafs-dkms` and `cetrafs-tools`, without recommends;
 7. checks that DKMS built cetrafs for the running kernel (`dkms-build-failed` otherwise);
 8. installs `proxmox-default-headers`, without recommends, when apt offers them and a
    simulation shows that nothing but headers comes with them;
-9. builds cetrafs for the newest kernel of the node when it is newer than the running one,
-   has its headers and no build yet (at most 300 s);
+9. builds cetrafs, and only cetrafs, for the newest kernel of the node when it is newer than
+   the running one, has its headers and no build yet (at most 300 s, and only in what is left
+   of the 900 s of the install);
 10. sends the node scripts ([How PegaProx mounts it](#how-pegaprox-mounts-it)); a node whose
     packages went in but whose scripts did not answers `bundle-failed`.
 
@@ -203,9 +209,13 @@ result of each node says what came of them, and the dialog shows it under the no
 
 No Proxmox VE daemon is reloaded or restarted: without a storage plugin there is nothing for
 them to load. When the DKMS build fails, the package is left half-configured, and every
-later apt run of the node would stop on it. So the install removes `cetrafs-dkms` again
-(the tools stay) and sends the first error lines of the build's `make.log` with
-`dkms-build-failed`. Fix the cause and install again.
+later apt run of the node would stop on it. A node that had a working build before (an
+upgrade with `force`) gets the version it had back, built again (`restored` in its result),
+so its next mount or boot still finds a module. A first install removes `cetrafs-dkms` again
+(the tools stay). Either way the first error lines of the build's `make.log` come with
+`dkms-build-failed`, or the end of apt's log when no build ran. If the removal fails too,
+the result says so: run `dpkg --remove cetrafs-dkms` on the node before its next apt run.
+Fix the cause and install again.
 
 It does not load the module. The mount of a datastore loads it. Every install is in the
 audit log with the repository and the key fingerprint. A global admin can install from
@@ -309,7 +319,7 @@ not be read says nothing worse than that. The items:
 | `cetrafs_mount_waiting` | warning | the unit is still starting: the module watches the row of this node after an unclean departure (`reason` `registration`), or the unit waits for the device (`starting`); it mounts within about 2 minutes |
 | `cetrafs_scripts_outdated` | warning | the node scripts of a node of a datastore are missing (`reason` `missing`), of another version (`version`) or changed (`changed`): update the node scripts |
 | `cetrafs_mount_stopped` | critical | a mount says `fenced: yes`; `reason` is what its `stopped:` line names (lease, fenced, error, device_gone, corruption, manual); it stays stopped until its unit is restarted, with the guests of that node stopped first |
-| `cetrafs_mount_hung` | critical | the info of a mount did not answer within 5 s: the module waits for I/O on its device, a path to the LUN is down and queues; its guests stand still, and past the lease of the node (`stale_secs` less `hb_interval_secs`, 105 s with the defaults) the mount stops itself |
+| `cetrafs_mount_hung` | critical | the info of a mount did not answer within 5 s, or its read was ended by the timeout there: the module waits for I/O on its device, a path to the LUN is down and queues; its guests stand still, and past the lease of the node (`stale_secs` less `hb_interval_secs`, 105 s with the defaults) the mount stops itself |
 | `cetrafs_corruptions` | critical | a mount counts corruptions above 0 |
 | `cetrafs_plugin_storage` | info | a storage of the upstream plugin type `cetrafs`: PegaProx does not manage it, see [Storages of the upstream plugin](#storages-of-the-upstream-plugin) |
 
@@ -338,6 +348,8 @@ script:
 | `keyring-write-failed` | The keyring could not be written. |
 | `source-write-failed` | The apt source could not be written. |
 | `repo-unreadable` | Apt does not offer cetrafs-dkms from the repository. |
+| `other-origin` | Apt would take a cetrafs package from another source than the one with the pinned key: remove that source or lower its priority. |
+| `managed-source-other` | A global admin set another cetrafs repository or key on this node: only a global admin replaces it. |
 | `headers-missing` | Apt has no kernel headers for the running kernel, which the DKMS build needs. |
 | `headers-install-failed` | The kernel headers could not be installed. |
 | `apt-install-failed` | Apt-get install failed. |
@@ -461,9 +473,10 @@ A storage of the type `cetrafs`, made with `pve-storage-cetrafs` outside PegaPro
 reported (`cetrafs_plugin_storage`) and never changed: PegaProx does not add one, does not
 remove one and writes no conf for one. Nodes without the plugin skip its section of
 `storage.cfg` (`unsupported type 'cetrafs'`), and its node waits for an unclean registration
-in `pvestatd`. To move to a datastore of PegaProx: stop the guests on it, remove that storage
-in Proxmox VE, and add the same LUN as a datastore; the volume and its images stay as they
-are.
+in `pvestatd`. The storage heartbeat of PegaProx HA never takes one. To move to a datastore of
+PegaProx: stop the guests on it, disable that storage, unmount it on every node (removing its
+configuration does not unmount it, and a LUN still mounted refuses the add), remove it in
+Proxmox VE, and add the same LUN as a datastore; the volume and its images stay as they are.
 
 ## What PegaProx does not do in this version
 

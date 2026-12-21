@@ -65028,7 +65028,7 @@
             "description": "The node scripts of this PegaProx could not be read (cetrafs_bundle_unreadable), or the add broke off (cetrafs_add_failed)"
           },
           "502": {
-            "description": "Proxmox VE did not list the nodes or the storages (cetrafs_pve_unreadable), or a step failed and was taken back: error_code cetrafs_add_failed, step mount, storage or verify, results and rollback per node"
+            "description": "Proxmox VE did not list the nodes or the storages (cetrafs_pve_unreadable), or a step failed and was taken back (unconfirmed true when neither the storage write nor the read-back after it answered): error_code cetrafs_add_failed, step mount, storage or verify, results and rollback per node"
           },
           "503": {
             "description": "The cluster is not connected"
@@ -65065,7 +65065,7 @@
                   },
                   "storage": {
                     "type": "string",
-                    "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$",
+                    "pattern": "^[a-z][a-z0-9_.-]{0,62}[a-z0-9]$",
                     "description": "the id of the new directory storage, not bundle and not one Proxmox VE has"
                   },
                   "device": {
