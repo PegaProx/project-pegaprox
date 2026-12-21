@@ -831,7 +831,8 @@ def test_runtime_the_status_block_reads_when_asked_and_names_every_item(open_app
     assert 'Kernel 6.8.12-4-pve' in text
     assert f'pve2 has no cetrafs module for its running kernel, so it cannot mount {SID}.' in text
     assert 'pve4 boots a kernel next that cetrafs is not built for' in text and 'Kernel 7.4.1-1-pve' in text
-    assert 'pve1 boots a kernel next that DKMS has not built cetrafs for' in text
+    assert ('pve1 boots kernel 7.2.5-1-pve next and DKMS has not built cetrafs for it: keep the running kernel '
+            'pinned, install proxmox-headers-7.2.5-1-pve and run dkms autoinstall -k 7.2.5-1-pve.') in text
     assert 'A cetrafs mount on pve4 has stopped (lease ran out): every I/O on it fails until it is mounted again.' in text
     assert _fill('cetraItemHung', node='pve1') in text and f'dm-4 on /mnt/pve/{SID2}' in text
     assert f'dm-7 on /mnt/pve/{SID}' in text

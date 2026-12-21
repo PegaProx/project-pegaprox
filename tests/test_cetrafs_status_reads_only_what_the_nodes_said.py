@@ -386,6 +386,8 @@ def test_a_next_kernel_dkms_did_not_build_for_is_a_warning_too():
             f'kernel {KERNEL} 1 -', 'kernel 7.1.2-1-pve 1 ?', 'done']
     it = items(ev(both(boot=boot)), 'cetrafs_next_kernel_unsupported')[0]
     assert it['args'] == {'kernel': '7.1.2-1-pve', 'reason': 'not_built', 'storages': [SID]}
+    # waiting builds nothing: on Proxmox VE headers that come after their kernel run no DKMS hook
+    assert 'install proxmox-headers-7.1.2-1-pve and run dkms autoinstall -k 7.1.2-1-pve' in it['text']
 
 
 def test_nodes_of_one_datastore_on_different_module_versions_are_a_warning():

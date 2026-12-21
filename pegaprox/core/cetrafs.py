@@ -1404,7 +1404,9 @@ def _node_items(n, f, sids, items, unk):
         elif (f.get('dkms') or {}).get('next') is False:
             items.append(item('cetrafs_next_kernel_unsupported', node=n,
                               text=f'{n} boots kernel {nxt} next and DKMS has not built cetrafs for it: keep the '
-                                   f'running kernel pinned until dkms status lists cetrafs as installed for {nxt}.',
+                                   f'running kernel pinned, install proxmox-headers-{nxt} and run dkms autoinstall -k '
+                                   f'{nxt} (on Proxmox VE, headers installed after their kernel build nothing by '
+                                   f'themselves).',
                               kernel=nxt, reason='not_built', storages=sids))
 
 
