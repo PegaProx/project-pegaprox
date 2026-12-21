@@ -577,6 +577,7 @@
                 reason: cetraWhy(a.reason, t),
                 count: a.count != null ? a.count : '?',
                 unit: a.unit || '-',
+                kernel: a.kernel || '?',
             };
             const kern = a.kernel ? crFill(t('cetraKernelIs'), { kernel: a.kernel }) : '';
             const dev = a.device || a.target ? crFill(t('cetraMountIs'), { device: a.device || '?', target: a.target || '?' }) : '';
