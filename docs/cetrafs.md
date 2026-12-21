@@ -235,8 +235,9 @@ refused while a node of the datastore cannot be read (409 `cetrafs_node_unreacha
 
 1. the storage is disabled in Proxmox VE;
 2. the unit is stopped on every node with a conf of it; a mount that stays busy answers 409
-   `cetrafs_busy` with the processes that hold it, and every unit is started and the
-   storage enabled again;
+   `cetrafs_busy` with the processes that hold it after about 90 s, and every unit is
+   started and the storage enabled again; a node that does not answer the stop in time
+   answers 502 `cetrafs_remove_failed` with the step `stop`, and the same is taken back;
 3. the storage is deleted;
 4. the units are disabled and the confs removed.
 
@@ -477,9 +478,22 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
 
 - the install with its gcc and half-configured cases, the key check, a node without
   internet (`key-fetch-failed`), the CAW check and the status script against real nodes;
-- two nodes on one volume: coherent data and metadata across nodes at each open, live
-  migration, the crash of a node (the survivor takes its share over; the crashed node
-  waits 120 s for its own row before it mounts again);
+- two nodes on one volume: coherent data and metadata across nodes at each open for what
+  the writing node flushed or closed (what a running writer keeps open without a flush
+  showed on the other node after 23 to 37 s), live migration, the crash of a node (the
+  survivor takes its share over; the crashed node waits 120 s for its own row before it
+  mounts again); a buffered reader that keeps a file open gets one stale read after the
+  other node wrote, the next read is current;
+- the datastore routes of this version against two nodes: the status, the node scripts,
+  the add and its refusals (node scripts missing, no device, the id taken, the LUN mounted
+  already), the remove refused while a guest, its volume and its HA resource use the
+  datastore, refused while a mount stays busy (units and storage back up), and the remove;
+- three crashes of a node with a guest running on the datastore: the unit mounted after
+  its 120 s watch while `pvestatd` went on, guests and HA started after it, the status
+  showed `cetrafs_mount_waiting`; with HA the guest came back on the crashed node when it
+  returned before the fence, and on the other node (135 s after the crash, after the
+  cetrafs fence) when it stayed out; none of the guest's writes was lost, flushed or not,
+  and `fsck.cetra` found the volume clean afterwards, with leaked blocks;
 - cetrafs mounted by hand with `nofilelock` and given to Proxmox VE as a directory storage,
   in both snapshot modes: snapshots of a running VM, delete while running, rollback,
   `vzdump` in snapshot mode, live migration with a snapshot;
@@ -487,10 +501,8 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   full restore to a new VM; a snapshot-based backup as Commvault's agent takes it,
   simulated in both snapshot modes.
 
-Not run on real nodes yet: the datastore routes of this version (the conf, the unit, the
-node scripts, add and remove), the start of a unit after a crash, and a guest with HA on a
-datastore. Not measured: taking over a file the crashed node had open, two long-lived
-buffered openers on two nodes, path loss and the timers above, a reboot into a new kernel.
+Not run in the lab yet: the add and remove from the Add Storage dialog itself (the routes
+ran), path loss and the timers above, a reboot into a new kernel.
 
 ## Next to OCFS2
 
