@@ -457,7 +457,8 @@
             'key-fetch-failed': 'cetraErrKeyFetch', 'key-unreadable': 'cetraErrKeyRead', 'key-not-single': 'cetraErrKeyCount',
             'key-fingerprint-mismatch': 'cetraErrKeyFpr', 'key-dearmor-failed': 'cetraErrKeyConvert',
             'keyring-write-failed': 'cetraErrKeyring', 'source-write-failed': 'cetraErrSourceWrite',
-            'repo-unreadable': 'cetraErrRepo', 'headers-missing': 'cetraErrHeaders', 'headers-install-failed': 'cetraErrHeadersInstall',
+            'repo-unreadable': 'cetraErrRepo', 'other-origin': 'cetraErrOrigin', 'managed-source-other': 'cetraErrManagedSource',
+            'headers-missing': 'cetraErrHeaders', 'headers-install-failed': 'cetraErrHeadersInstall',
             'apt-install-failed': 'cetraErrApt', 'dkms-build-failed': 'cetraErrDkms', 'no-temp-dir': 'cetraErrTemp',
             'bundle-failed': 'cetraErrBundle',
             offline: 'cetraErrOffline', no_login: 'cetraErrNoLogin', timeout: 'cetraErrTimeout', not_started: 'cetraErrNotStarted', unexpected: 'cetraErrUnfinished',
@@ -553,7 +554,9 @@
             if (r.error_code === 'bundle-failed') return [`${t('cetraErrBundle')} ${cetraCodeWords(CETRA_BUNDLE_ERR, r.bundle || {}, t)}`, ''];
             const key = CETRA_INSTALL_ERR[r.error_code];
             if (!key) return [`${r.error_code || '?'}${r.error ? `: ${r.error}` : ''}`, ''];
-            return [t(key), CETRA_ERR_RAW.includes(r.error_code) && r.error ? String(r.error) : ''];
+            // LW Dec 2026 - a failed upgrade went back to the version the node had
+            const back = typeof r.restored === 'string' && r.restored ? `; ${crFill(t('cetraRestored'), { version: r.restored })}` : '';
+            return [t(key) + back, CETRA_ERR_RAW.includes(r.error_code) && r.error ? String(r.error) : ''];
         }
 
         // LW Dec 2026 - under a node that installed: what came of proxmox-default-headers and of
@@ -820,6 +823,14 @@
                 if (!r || r.ok !== false) continue;
                 out.left.push({ node: r.node || t('cetraPveStorage'), pve: !r.node, code: r.error_code || '',
                                 text: r.node ? cetraCodeWords(CETRA_NODE_ERR, r, t) : String(r.error || ''), holders: cetraList(r.holders) });
+            }
+            // LW Dec 2026 - the headline of a failed step says the change was taken back: only when it
+            // was. A write Proxmox VE never confirmed is said as unconfirmed, and the server's reason
+            // comes along under the headline
+            if (failed) {
+                if (d.unconfirmed === true) out.head = crFill(t('cetraFailUnconfirmed'), { id });
+                else if (out.left.length) out.head = crFill(t('cetraFailLeft'), { id });
+                if (d.error) out.lines.unshift({ code: 'reason', text: String(d.error) });
             }
             return out;
         }
@@ -1177,7 +1188,11 @@
             };
 
             const cawDevice = caw.device != null ? caw.device : dev;
+            // LW Dec 2026 - the node and device the check is for now: an answer for another one is dropped
+            const cawFor = useRef('');
+            cawFor.current = `${caw.node}|${cawDevice}`;
             const runCaw = async () => {
+                const asked = cawFor.current;
                 setCaw(c => ({ ...c, busy: true, result: null, err: '' }));
                 let res = null, data = null;
                 try {
@@ -1187,6 +1202,8 @@
                     });
                     data = res ? await res.json().catch(() => null) : null;
                 } catch (e) { /* said below */ }
+                // the node or the device changed while it ran: what came back is not for them
+                if (cawFor.current !== asked) { setCaw(c => ({ ...c, busy: false })); return; }
                 if (res && res.ok && data && CETRA_CAW[data.caw]) setCaw(c => ({ ...c, busy: false, result: data }));
                 else {
                     setCaw(c => ({ ...c, busy: false, err: data && data.error_code === 'cetrafs_caw_busy' ? t('cetraCawBusy')
@@ -2634,6 +2651,8 @@
                     setShowAddStorage(false);
                     setNewStorage({ type: 'dir', storage: '', path: '', content: 'images,rootdir', enabled: true });
                     await refreshStorage();
+                    // another cluster or another add may have come while the list was read
+                    if (my !== cetraAddSeq.current) return;
                     cetra.read();
                     return;
                 }

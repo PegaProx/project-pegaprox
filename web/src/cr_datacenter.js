@@ -938,7 +938,9 @@
                             {[`${t('cetraDkmsRunning')}: ${dk.running === true ? t('yes') : dk.running === false ? t('no') : '-'}`,
                               `${t('cetraDkmsNext')}: ${dk.next === true ? t('yes') : dk.next === false ? t('no') : '-'}`,
                               pr.stale_secs != null || pr.hb_interval_secs != null ? crFill(t('cetraTimers'), { stale: pr.stale_secs ?? '-', hb: pr.hb_interval_secs ?? '-' }) : null,
-                              ...CETRA_PACKAGES.map(p => `${p} ${(pk[p] || {}).version || t('cetraPkgMissing')}`),
+                              // a version nobody could read is not a package that is missing
+                              ...CETRA_PACKAGES.map(p => `${p} ${(pk[p] || {}).version
+                                  || ((pk[p] || {}).installed === false ? t('cetraPkgMissing') : t('cetraNotReadable'))}`),
                               (pk[CETRA_PLUGIN_PACKAGE] || {}).installed ? crFill(t('cetraPluginPkg'), { version: pk[CETRA_PLUGIN_PACKAGE].version || '' }) : null,
                               (pk['pve-storage-cetrafs-ui'] || {}).installed ? `${t('cetraUiPkg')}: pve-storage-cetrafs-ui ${pk['pve-storage-cetrafs-ui'].version || ''}` : null,
                             ].filter(Boolean).join(' \u00b7 ')}
