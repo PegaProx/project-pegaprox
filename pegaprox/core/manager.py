@@ -12736,10 +12736,25 @@ fi
             if resp.status_code != 200:
                 self.logger.warning("[HA] Cannot query storages from Proxmox API")
                 return storages
-            
+
+            # MK Dec 2026 - a cetrafs datastore PegaProx added is a shared directory storage to
+            # Proxmox VE, but an experimental filesystem is no source of recovery evidence: it is
+            # never the heartbeat. A table that cannot be read leaves out every directory storage
+            # on /mnt/pve, the shape of one (core/cetrafs_state.py)
+            try:
+                from pegaprox.core import cetrafs_state
+                cetrafs_ids = cetrafs_state.managed(self.id)
+            except Exception as e:
+                self.logger.warning(f"[HA] the cetrafs datastores could not be read: {e}")
+                cetrafs_ids = None
+
             for storage in resp.json().get('data', []):
                 # Only interested in shared storages
                 if not storage.get('shared'):
+                    continue
+                if storage.get('type') == 'dir' and (
+                        (cetrafs_ids is not None and storage.get('storage') in cetrafs_ids)
+                        or (cetrafs_ids is None and str(storage.get('path') or '').startswith('/mnt/pve/'))):
                     continue
                 
                 storage_type = storage.get('type', '')

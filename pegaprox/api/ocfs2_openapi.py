@@ -492,8 +492,11 @@ def _generic():
     return {
         (STORAGE, 'delete'): {'responses': {
             '409': 'The storage is an OCFS2 datastore PegaProx manages (code OCFS2_DATASTORE): remove '
-                   'it in the OCFS2 datastores panel, which unmounts it on every node first',
-            '503': 'Whether the storage is an OCFS2 datastore could not be read; nothing was deleted',
+                   'it in the OCFS2 datastores panel, which unmounts it on every node first; or a cetrafs '
+                   'datastore PegaProx added (code CETRAFS_DATASTORE): remove it with DELETE '
+                   '.../storage/cetrafs/datastores/{storage_id}; code cetrafs_datastore_busy while a '
+                   'cetrafs add or remove of that id runs',
+            '503': 'Whether the storage is an OCFS2 or a cetrafs datastore could not be read; nothing was deleted',
         }},
         (FIREWALL_OPTIONS, 'put'): {'responses': {
             '400': 'Bad request: the body is no JSON object, or enable is a list or an object',

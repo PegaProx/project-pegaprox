@@ -146,7 +146,8 @@ def parts():
                 '404': _GONE_404,
                 '409': _ACK_409 + '; cetrafs_storage_exists, cetrafs_node_offline, cetrafs_no_node, '
                                   'cetrafs_precheck_failed (refusals [{node, code, text}], nothing done) or '
-                                  'cetrafs_datastore_busy',
+                                  'cetrafs_datastore_busy (another change runs, or steps of an earlier one are '
+                                  'not back on the nodes it names)',
                 '500': 'The node scripts of this PegaProx could not be read (cetrafs_bundle_unreadable), or the '
                        'add broke off (cetrafs_add_failed)',
                 '502': 'Proxmox VE did not list the nodes or the storages (cetrafs_pve_unreadable), or a step '
@@ -165,7 +166,8 @@ def parts():
             '409': 'cetrafs_in_use (refusals [{code, text}]: volumes, guest configs, backup jobs, HA resources), '
                    'cetrafs_node_unreachable, cetrafs_plugin_storage (a storage of the upstream plugin type, never '
                    'changed), cetrafs_busy (a mount stays busy, everything started and enabled again) or '
-                   'cetrafs_datastore_busy',
+                   'cetrafs_datastore_busy (another change runs, or steps of an earlier one are not back on '
+                   'the nodes it names)',
             '500': 'The remove broke off (cetrafs_remove_failed)',
             '502': 'Proxmox VE did not list the nodes or the storages, or a step failed: cetrafs_remove_failed with '
                    'step disable, stop, storage or drop',

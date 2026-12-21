@@ -2165,6 +2165,27 @@ def update_storage(cluster_id, storage_id):
         return jsonify({'error': safe_error(e, 'Failed to update storage')}), 500
 
 
+def _cetrafs_shaped(manager, storage_id):
+    """Whether the storage still has the shape of a cetrafs datastore (a directory storage on
+    /mnt/pve/<id>): False when Proxmox VE lists another shape or no such storage at all, None
+    when its list could not be read (the guard then holds)."""
+    try:
+        r = manager._create_session().get(
+            f"https://{manager.host}:{manager.api_port}/api2/json/storage", timeout=10)
+        if r.status_code != 200:
+            return None
+        listed = (r.json() or {}).get('data')
+        if not isinstance(listed, list):
+            return None
+    except Exception:
+        return None
+    # not listed at all: the storage went, the row outlived it
+    e = next((x for x in listed if isinstance(x, dict) and x.get('storage') == storage_id), None)
+    if e is None:
+        return False
+    return e.get('type') == 'dir' and str(e.get('path') or '').rstrip('/') == f'/mnt/pve/{storage_id}'
+
+
 @bp.route('/api/clusters/<cluster_id>/datacenter/storage/<storage_id>', methods=['DELETE'])
 @require_auth(perms=["storage.delete"])
 def delete_storage(cluster_id, storage_id):
@@ -2192,9 +2213,37 @@ def delete_storage(cluster_id, storage_id):
                                  f"OCFS2 datastores panel: that unmounts it on every node first, while deleting the "
                                  f"storage entry alone leaves it mounted.", 'code': 'OCFS2_DATASTORE'}), 409
 
+    # MK Dec 2026 - the same for a cetrafs datastore PegaProx added (core/cetrafs_state.py): its
+    # units stay mounted and mount it again at every boot when only the entry goes
+    try:
+        from pegaprox.core import cetrafs_state
+        cetra = storage_id in cetrafs_state.managed(cluster_id)
+    except Exception as e:
+        logging.warning(f"cetrafs datastores of {_sl(cluster_id)} unreadable, storage not deleted: {e}")
+        return jsonify({'error': 'Whether this storage is a cetrafs datastore could not be read; nothing was '
+                                 'deleted'}), 503
+
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
+
+    # a cetrafs add or remove of this id runs: it decides what becomes of the entry
+    try:
+        from pegaprox.api import cetrafs as cetrafs_api
+        busy = cetrafs_api.changing(cluster_id) == storage_id
+    except Exception:
+        busy = False
+    if busy:
+        return jsonify({'error': f"A cetrafs datastore change of '{storage_id}' is running; try again once it "
+                                 f"is done", 'code': 'cetrafs_datastore_busy'}), 409
+    if cetra and _cetrafs_shaped(manager, storage_id) is not False:
+        return jsonify({'error': f"Storage '{storage_id}' is a cetrafs datastore PegaProx manages. Remove it in the "
+                                 f"cetrafs block of Datacenter > Storage: that unmounts it on every node and takes "
+                                 f"its units away first, while deleting the storage entry alone leaves it mounted.",
+                        'code': 'CETRAFS_DATASTORE'}), 409
+    if cetra:
+        # the row outlived its datastore: the storage of that id now is something else
+        cetrafs_state.forget(cluster_id, storage_id)
 
     try:
         host, port = manager.host, manager.api_port

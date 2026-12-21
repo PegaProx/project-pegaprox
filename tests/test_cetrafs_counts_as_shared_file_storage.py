@@ -123,3 +123,21 @@ def test_the_esxi_migration_guesses_no_path_for_a_cetrafs_plugin_volume(monkeypa
     # a directory storage still gets the guess, when a file is there
     got, _calls = _alloc_with_an_unresolved_path(monkeypatch, 'dir')
     assert got == ('san1:100/vm-100-disk-0.raw', '/mnt/pve/san1/images/100/vm-100-disk-0.raw')
+
+
+def test_a_datastore_pegaprox_added_is_never_the_heartbeat(monkeypatch):
+    from pegaprox.core import cetrafs_state
+    m = _mgr()
+    cetrafs_state.record('c1', 'cetra9')
+    try:
+        found = _storages(m, [{'storage': 'cetra9', 'type': 'dir', 'shared': 1, 'path': '/mnt/pve/cetra9'},
+                              {'storage': 'share', 'type': 'dir', 'shared': 1, 'path': '/srv/share'}])
+        assert [s['name'] for s in found] == ['share']
+        # rows that cannot be read: every directory storage of the datastore shape stays out
+        monkeypatch.setattr(cetrafs_state, 'managed', lambda cid: (_ for _ in ()).throw(RuntimeError('locked')))
+        found = _storages(_mgr(), [{'storage': 'any1', 'type': 'dir', 'shared': 1, 'path': '/mnt/pve/any1'},
+                                   {'storage': 'share', 'type': 'dir', 'shared': 1, 'path': '/srv/share'}])
+        assert [s['name'] for s in found] == ['share']
+    finally:
+        monkeypatch.undo()
+        cetrafs_state.forget('c1', 'cetra9')

@@ -32,7 +32,7 @@ import threading
 from flask import Blueprint, jsonify, request
 
 from pegaprox.globals import cluster_managers
-from pegaprox.core import cetrafs, cetrafs_flows, nodejobs
+from pegaprox.core import cetrafs, cetrafs_flows, cetrafs_state, nodejobs
 from pegaprox.utils.audit import log_audit
 from pegaprox.utils.auth import require_auth, build_authz_user
 from pegaprox.utils.rbac import acts_as_admin, has_permission
@@ -53,6 +53,16 @@ _opener = None
 
 _busy = set()
 _busy_lock = threading.Lock()
+# MK Dec 2026 - the node steps of datastore changes that still run, {(cluster_id, node): count}:
+# the fan-out gives up at its budget but does not stop a step it started, and a late mount or
+# unmount must not land after the rollback, or on the conf of the next change of that name
+_node_work = {}
+# the datastore id a change of the cluster works on now, {cluster_id: storage id}: the generic
+# storage delete leaves that one alone meanwhile (api/storage.py)
+_changing = {}
+# a counter of the datastore rows per cluster: a status read that began before an add or a
+# remove ended must not put back, or put in, what that change decided
+_rows_gen = {}
 
 
 class _Busy(Exception):
@@ -146,6 +156,68 @@ def _cluster_nodes(mgr):
     if not known:
         return None, (jsonify({'error': 'Proxmox VE did not list the nodes of this cluster'}), 502)
     return known, None
+
+
+def _tracked(cluster_id, run):
+    """run as the datastore flows get it: every node step counts as running until it is back,
+    also after the change itself gave up on it."""
+    def go(node, steps):
+        key = (cluster_id, node)
+        with _busy_lock:
+            _node_work[key] = _node_work.get(key, 0) + 1
+        try:
+            return run(node, steps)
+        finally:
+            with _busy_lock:
+                left = _node_work.get(key, 1) - 1
+                if left > 0:
+                    _node_work[key] = left
+                else:
+                    _node_work.pop(key, None)
+    return go
+
+
+def _still_working(cluster_id):
+    """The nodes a datastore change, or an install, of cluster_id still runs a step on: a late
+    install changes the packages and the node scripts an add checks."""
+    with _busy_lock:
+        late = {n for (c, n), k in _node_work.items() if c == cluster_id and k > 0}
+        late |= {k[2] for k in _busy if len(k) == 3 and k[:2] == (cluster_id, 'install-node')}
+        return sorted(late)
+
+
+def changing(cluster_id):
+    """The datastore id a change of cluster_id works on now, None when none runs."""
+    with _busy_lock:
+        return _changing.get(cluster_id)
+
+
+def _late_answer(nodes):
+    return jsonify({'error': f"A step of an earlier cetrafs datastore change still runs on {', '.join(nodes[:10])}: "
+                             f"try again once it is back", 'error_code': 'cetrafs_datastore_busy',
+                    'nodes': nodes}), 409
+
+
+def _remember(cluster_id, sid, device='', uuid='', gone=False):
+    """The row of a datastore PegaProx added, or its end: the generic storage delete and the HA
+    heartbeat ask for it. False when the database refused: the datastore itself is done, and
+    the answer says so. Under the busy lock, with the counter a status read checks."""
+    with _busy_lock:
+        _rows_gen[cluster_id] = _rows_gen.get(cluster_id, 0) + 1
+        try:
+            if gone:
+                cetrafs_state.forget(cluster_id, sid)
+                return True
+            return cetrafs_state.record(cluster_id, sid, device, uuid or '')
+        except Exception as e:
+            logging.warning(f"[cetrafs] the datastore row of {sid} could not be written: {e}")
+            return False
+
+
+def _row_warning(answer, ok, sid):
+    if not ok:
+        answer.setdefault('warnings', []).append(
+            f'PegaProx could not note {sid} as its datastore: a status read notes it again')
 
 
 def _runner(mgr):
@@ -249,6 +321,8 @@ def cetrafs_status(cluster_id):
     (details false). One read per cluster at a time: 409 cetrafs_read_busy otherwise."""
     user = _caller()
     mgr, err = _gate(cluster_id, user=user)
+    with _busy_lock:
+        rows_gen = _rows_gen.get(cluster_id, 0)
     if err:
         return err
     nodes, err = _cluster_nodes(mgr)
@@ -280,6 +354,11 @@ def cetrafs_status(cluster_id):
                         'error_code': 'cetrafs_read_busy'}), 409
     ship = cetrafs.shipped()
     res = cetrafs.evaluate(nodes, facts, storages, ship)
+    # a datastore the nodes name gets its row, one older than the table too (core/cetrafs_state.py);
+    # not when an add or remove ran or runs since this read began
+    with _busy_lock:
+        if _rows_gen.get(cluster_id, 0) == rows_gen and (cluster_id, 'datastore') not in _busy:
+            cetrafs_state.fill_in(cluster_id, res.get('datastores'))
     answer = dict(res, nodes=dict(sorted(facts.items())), bundle=ship, experimental=True, details=True)
     if not has_permission(user, 'cluster.admin'):
         answer = cetrafs.public_view(answer)
@@ -555,7 +634,17 @@ def add_cetrafs_datastore(cluster_id):
         return err
     try:
         with _OneAtATime(cluster_id, 'datastore'):
-            status, answer = cetrafs_flows.add_datastore(mgr, known, params, _runner(mgr), _fan_out, cetrafs.shipped())
+            late = _still_working(cluster_id)
+            if late:
+                return _late_answer(late)
+            with _busy_lock:
+                _changing[cluster_id] = params['storage']
+            try:
+                status, answer = cetrafs_flows.add_datastore(mgr, known, params, _tracked(cluster_id, _runner(mgr)),
+                                                             _fan_out, cetrafs.shipped())
+            finally:
+                with _busy_lock:
+                    _changing.pop(cluster_id, None)
     except _Busy:
         return jsonify({'error': 'Another cetrafs datastore change of this cluster is running',
                         'error_code': 'cetrafs_datastore_busy'}), 409
@@ -563,11 +652,15 @@ def add_cetrafs_datastore(cluster_id):
         return jsonify({'error': safe_error(e, 'The cetrafs datastore could not be added'),
                         'error_code': 'cetrafs_add_failed'}), 500
     sid = params['storage']
+    left = [r.get('node') or 'storage' for r in (answer.get('rollback') or []) if not r.get('ok')]
+    if answer.get('success') or (answer.get('step') and left):
+        # a rollback that did not get everywhere leaves units, confs or the entry: the row keeps
+        # the generic delete off them until the remove of that id cleans up
+        _row_warning(answer, _remember(cluster_id, sid, params['device'], answer.get('uuid')), sid)
     if answer.get('success'):
         what = f"added on {', '.join(answer.get('nodes') or [])}"
     elif answer.get('step'):
         # the rollback says itself whether it got everywhere: a failed step of it is named
-        left = [r.get('node') or 'storage' for r in (answer.get('rollback') or []) if not r.get('ok')]
         what = (f"failed at step {answer['step']} ({answer.get('error_code')}), "
                 + (f"rollback incomplete on {', '.join(map(str, left[:10]))}" if left else 'rolled back'))
     else:
@@ -606,13 +699,26 @@ def remove_cetrafs_datastore(cluster_id, storage_id):
         return err
     try:
         with _OneAtATime(cluster_id, 'datastore'):
-            status, answer = cetrafs_flows.remove_datastore(mgr, known, sid, _runner(mgr), _fan_out)
+            late = _still_working(cluster_id)
+            if late:
+                return _late_answer(late)
+            with _busy_lock:
+                _changing[cluster_id] = sid
+            try:
+                status, answer = cetrafs_flows.remove_datastore(mgr, known, sid, _tracked(cluster_id, _runner(mgr)),
+                                                                _fan_out)
+            finally:
+                with _busy_lock:
+                    _changing.pop(cluster_id, None)
     except _Busy:
         return jsonify({'error': 'Another cetrafs datastore change of this cluster is running',
                         'error_code': 'cetrafs_datastore_busy'}), 409
     except Exception as e:
         return jsonify({'error': safe_error(e, 'The cetrafs datastore could not be removed'),
                         'error_code': 'cetrafs_remove_failed'}), 500
+    # gone, or neither Proxmox VE nor a node has it any more: no row is left to guard it
+    if answer.get('success') or answer.get('error_code') == 'cetrafs_not_a_datastore':
+        _row_warning(answer, _remember(cluster_id, sid, gone=True), sid)
     what = 'removed' if answer.get('success') else f"not removed ({answer.get('error_code')})"
     log_audit(_user_name(), 'storage.cetrafs_datastore_remove', f"cetrafs datastore {sid} (experimental): {what}",
               cluster=mgr.config.name, cluster_id=cluster_id)
