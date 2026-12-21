@@ -567,6 +567,7 @@
             const dh = r.default_headers;
             if (dh === 'missing') notes.push(['headers-missing', t('cetraHeadersMissing'), true]);
             else if (dh === 'held') notes.push(['headers-held', t('cetraHeadersHeld'), true]);
+            else if (dh === 'late') notes.push(['headers-late', t('cetraHeadersLate'), true]);
             else if (dh === 'unavailable' || dh === 'failed') notes.push([`headers-${dh}`, t('cetraHeadersFailed'), true]);
             for (const k of Array.isArray(r.built_also) ? r.built_also : []) notes.push(['built', crFill(t('cetraBuiltAlso'), { kernel: k }), false]);
             for (const k of Array.isArray(r.not_built) ? r.not_built : []) notes.push(['not-built', crFill(t('cetraNotBuiltFor'), { kernel: k }), true]);
@@ -604,7 +605,9 @@
                 case 'cetrafs_experimental': return [t('cetraItemExperimental'), ''];
                 case 'cetrafs_kernel_unsupported': return [crFill(t('cetraItemKernel'), v), kern];
                 case 'cetrafs_next_kernel_unsupported':
-                    return [crFill(t(a.reason === 'not_built' ? 'cetraItemNextBuilt' : 'cetraItemNextRange'), v), kern];
+                    // the kernel goes only to cluster.admin: without it the advice names no command
+                    return [crFill(t(a.reason !== 'not_built' ? 'cetraItemNextRange'
+                        : a.kernel ? 'cetraItemNextBuilt' : 'cetraItemNextBuiltAny'), v), kern];
                 case 'cetrafs_module_missing': return [crFill(t('cetraItemModule'), v), kern];
                 case 'cetrafs_version_mixed': {
                     const vs = a.versions && typeof a.versions === 'object' ? a.versions : {};
