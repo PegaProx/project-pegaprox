@@ -3,9 +3,9 @@
 > **Highly experimental.** cetrafs support in PegaProx is highly experimental and **not
 > recommended for production use**. cetrafs itself is young, has one author, and its kernel
 > module is built out of tree. The install, the CAW check, the datastore add and remove and
-> the dialog ran on lab nodes, Fibre Channel and some kernel updates have not
-> ([Tested in the lab](#tested-in-the-lab)). Keep backups of everything on a cetrafs
-> datastore on other storage.
+> the dialog ran on lab nodes; the LUN list and the format of a LUN, Fibre Channel and some
+> kernel updates have not ([Tested in the lab](#tested-in-the-lab)). Keep backups of
+> everything on a cetrafs datastore on other storage.
 
 ## Contents
 
@@ -99,8 +99,17 @@ multipaths {
 The status shows a map with paths down (`cetrafs_paths_degraded`) and one with none left
 (`cetrafs_paths_down`); during the queue the mount also reads as `cetrafs_mount_hung`.
 
-**A cetrafs volume on the LUN.** PegaProx does not format: run `mkfs.cetra <device>` by hand
-first ([What PegaProx does not do](#what-pegaprox-does-not-do-in-this-version)).
+**A LUN every node of the datastore sees, empty or with a cetrafs volume on it.** You type no
+device path and run no command on a node: PegaProx lists the LUNs the nodes see, with the
+reason a LUN cannot be taken ([The LUNs of the add](#the-luns-of-the-add)), picks the stable
+path itself and formats an empty LUN with the same guards as its OCFS2 format
+([Format a LUN](#format-a-lun)). The add goes in this order:
+
+1. install cetrafs on the nodes ([Install](#install));
+2. pick a LUN from the list: `cetrafs` (a volume no datastore uses yet) or `empty`;
+3. the CAW check on the path of that LUN ([CAW check](#caw-check));
+4. for an empty LUN, the format;
+5. the datastore add with that path ([Add a datastore](#add-a-datastore)).
 
 **Atomic COMPARE AND WRITE on the LUN** for more than one node. A device without it can
 only be mounted by one node at a time, and the mount itself enforces that. Check a LUN
@@ -185,9 +194,11 @@ confined to pools or single guests.
 | `GET /api/clusters/{cluster_id}/storage/cetrafs/datastores` | `storage.view` |
 | `GET /api/clusters/{cluster_id}/storage/cetrafs/guests` | `storage.view`; only the guests the caller may see |
 | `POST /api/clusters/{cluster_id}/storage/cetrafs/datastores/{storage_id}/restart` | `admin.settings` |
+| `GET /api/clusters/{cluster_id}/storage/cetrafs/luns` | `cluster.admin` |
+| `POST /api/clusters/{cluster_id}/storage/cetrafs/luns/{wwid}/format` | `admin.settings` |
 
-The install, the node scripts, the CAW check, the datastore add and the restart all want
-`experimental_ack: true` in their body. Without it they answer 409 with `error_code`
+The install, the node scripts, the CAW check, the format, the datastore add and the restart
+all want `experimental_ack: true` in their body. Without it they answer 409 with `error_code`
 `cetrafs_experimental_needs_ack` and do nothing. The storage create of the datacenter
 refuses the type `cetrafs` with 400 `cetrafs_use_datastores`.
 
@@ -291,6 +302,81 @@ probe. The answer is `caw` `yes` (several nodes may mount it), `no` (one node on
 `unknown` (the probe could not tell: no answer from a path, no device, no module), with
 the probe's own lines. Nothing is written to the device. Because this loads an out-of-tree
 module into the kernel of the node, it wants `admin.settings`.
+
+### The LUNs of the add
+
+`GET .../storage/cetrafs/luns?nodes=a,b` reads the nodes named, or every online node: one
+read-only login per node, at most 8 at a time, one such read per cluster at a time (409
+`cetrafs_read_busy`). It reads what the OCFS2 LUN list reads, and the SCSI disks outside
+multipath as well (a LUN seen over two iSCSI sessions without multipath is two disks with one
+WWID):
+
+- the multipath maps and their paths, every SCSI disk, and the by-id links of each, from sysfs
+  and the database of udev; nothing of this opens a device;
+- holders, partitions, mounts and swap of the device and of each path of it, the LVM physical
+  volumes (`pvs --readonly`), the OCFS2 heartbeat regions in configfs and the datastore confs
+  of PegaProx;
+- the signatures of every map and every disk outside a map: `wipefs -n`, `blkid -p` and
+  `cetrafs_id` (the helper of the udev rule of `cetrafs-tools`), each read given up after 6 s,
+  and all of a node in 50 s (a read past it is named as not read in time);
+- the storages of the cluster, the datastores PegaProx keeps in every cluster, the LUNs of the
+  OCFS2 domains of PegaProx and the storages of its other clusters.
+
+A node Proxmox VE lists as offline is named as not read, without a login. Per LUN the answer
+holds `wwid`, `size` (bytes), `vendor`, `model`, `path`, `multipath`, `seen_on`, `state`,
+`uuid` and `label` (of the cetrafs volume), `max_writers`, `reasons` and `warnings` (each a
+`code`, the `node` or null, and a `text`):
+
+- `path` is the path PegaProx picks: `/dev/disk/by-id/dm-uuid-mpath-<wwid>` for a multipath map,
+  else the `wwn-` link of the disk (or its `scsi-` link). It has to be the same on every node: a
+  LUN one node sees through multipath and another without is blocked (`path_differs`);
+- `state` `cetrafs`: a cetrafs volume no datastore of PegaProx uses, the same on every node,
+  ready to add; `empty`: no signature on any node, it can be formatted; `blocked`: any reason;
+- `max_writers`: how many nodes can ever write to a volume of that size, one 1 GiB block group
+  per node and 64 at most. For a volume that is there it is what its size allows; the number of
+  nodes it was made for is not read.
+
+The cetrafs volumes come first, then the empty LUNs, then the blocked ones, the largest first
+in each. `truncated` is true when the list of a node was cut (more than 2048 devices or 16384
+by-id links, or signatures not read in time) or the answer holds more than 1024 LUNs. A node
+without `cetrafs-tools` cannot tell an empty LUN from a cetrafs volume: install first.
+
+### Format a LUN
+
+`POST .../storage/cetrafs/luns/{wwid}/format` with `{"nodes": [...], "label": "...",
+"experimental_ack": true, "confirm": "<wwid>"}` formats an empty LUN. `nodes` are the nodes
+the LUN was picked for, `label` is optional (1 to 32 of letters, digits, `_`, `.` and `-`) and
+`confirm` is the WWID, typed exactly. It runs under the same mark as the datastore add and
+remove (409 `cetrafs_datastore_busy`, also while a node step of an earlier change is not back).
+
+1. Every node named must be online (`cetrafs_node_offline`). Each is read again as the list
+   reads it, and the LUN must read `empty` on every one of them now; otherwise 409 with
+   `reasons` and one of `cetrafs_lun_unseen` (a node does not see it or could not be read),
+   `cetrafs_lun_in_use` (mounted or swap, held, a storage or datastore uses it),
+   `cetrafs_lun_not_empty` (a signature, partitions, a cetrafs volume), `cetrafs_lun_unread` (a
+   node could not read its signatures, its LVM or has no cetrafs tools: it is not known to be
+   empty), `cetrafs_lun_unfit` (too small, its size unknown or different between nodes, or no
+   stable path the same on every node) or `cetrafs_lun_changed` (any other reason). Nothing is
+   formatted.
+2. On the first of the nodes, sorted, one script checks once more: the WWID of the device behind
+   the path, the size the read saw, the first and the last 16 MiB all zero, and right before
+   `mkfs.cetra` no holder, partition, mount, swap, LVM physical volume, signature (`wipefs`,
+   `blkid`, `cetrafs_id`) or OCFS2 heartbeat region on the device or on any path of it; then the
+   same device behind the path. A LUN that held data has to be zeroed first, even after a wipe
+   of its signatures.
+3. A dry run, `mkfs.cetra <path> -M <m> -n`, then `mkfs.cetra <path> -M <m>` (with `-L <label>`
+   when one was given). Never `-f`, and stdin is `/dev/null`. `m` is the number of nodes of the
+   cluster, 2 at least and 64 at most: every node of the cluster can write to the volume later.
+4. udev settles, and every node named reads the new volume: a change event for the device, then
+   its UUID from `cetrafs_id` (or the database of udev).
+
+The answer: `success`, `wwid`, `path`, `uuid`, `node` (where mkfs.cetra ran), `max_writers`
+(`m`, or fewer when the dry run counts fewer block groups), `zone_groups` and `block_groups`
+(as the dry run counts them, null when it did not say) and `log`. A failure answers 502
+`cetrafs_format_failed` with the `step` (`check`, `dry`, `mkfs` or `read`), `formatted` (true
+once mkfs.cetra said 0, false where it never wrote, null where it may have: check the LUN
+before you use it), the `error` and up to 30 lines in `log`. Every format is in the audit log
+(`storage.cetrafs_format`) with the WWID and what came of it.
 
 ### Add a datastore
 
@@ -535,7 +621,7 @@ A datastore add that refuses names per node one of these `refusals` codes:
 | `scripts_outdated` | The node does not have the node scripts of this PegaProx: update them first. |
 | `check_failed` | The device check did not run on the node. |
 | `device_missing` | The node has no block device at that path. |
-| `not_cetrafs` | The device holds no cetrafs volume: format it with mkfs.cetra by hand first. |
+| `not_cetrafs` | The device holds no cetrafs volume: format it first ([Format a LUN](#format-a-lun)). |
 | `uuid_elsewhere` | The volume's UUID link points at another device, or there is none. |
 | `uuid_differs` | The nodes see different volumes at that path. |
 | `device_in_use` | The device is mounted on the node already. |
@@ -559,6 +645,66 @@ they fail:
 | `disable-failed` | The unit could not be disabled. |
 | `no-request` | The node got no request it knows. |
 
+The LUN list names per LUN these `reasons`, each of which keeps it from being picked:
+
+| Code | Meaning |
+|---|---|
+| `node_unreadable` | The node could not be read. |
+| `list_cut` | The list of the node was cut: whether it sees the LUN was not read. |
+| `not_seen` | The node does not see the LUN. |
+| `local_disk` | Only one node sees it: a local disk, or a LUN the other nodes do not see. |
+| `no_stable_path` | The node has no stable by-id link for the LUN. |
+| `path_differs` | The nodes name the LUN under different stable paths: multipath on some of them only. |
+| `size_unknown` | The size of the LUN could not be read. |
+| `size_differs` | The nodes see different sizes: a node has not rescanned the LUN. |
+| `too_small` | The LUN is smaller than 2 GiB. |
+| `mounted` | The LUN is mounted, or swap, on the node. |
+| `holders` | Something on the node holds the LUN (LVM, device-mapper, a multipath map of a path). |
+| `partitions` | The LUN has partitions or a partition table. |
+| `signature` | The LUN carries a filesystem or another signature. |
+| `lvm_pv` | The LUN is an LVM physical volume. |
+| `ocfs2` | The LUN holds OCFS2 or carries an OCFS2 heartbeat region. |
+| `ocfs2_domain` | The LUN belongs to an OCFS2 domain of PegaProx. |
+| `used_elsewhere` | Another cluster of PegaProx uses the LUN. |
+| `others_unread` | The storages of another cluster of PegaProx could not be read. |
+| `in_storage_cfg` | A storage of this cluster names the LUN. |
+| `pve_iscsi` | The LUN sits on the target of an iSCSI storage that hands its LUNs to guests. |
+| `datastore` | The LUN is a cetrafs datastore of PegaProx already. |
+| `state_differs` | Some nodes read a cetrafs volume on the LUN, others do not. |
+| `uuid_differs` | The nodes read different cetrafs volumes on the LUN. |
+| `tools_missing` | The node has no cetrafs-tools: whether the LUN holds a cetrafs volume cannot be read there. |
+| `signature_unread` | The signatures of the LUN could not be read on the node. |
+| `pvs_unread` | The LVM physical volumes of the node could not be read. |
+
+and these `warnings`, which do not:
+
+| Code | Meaning |
+|---|---|
+| `no_multipath` | The node sees the LUN over two or more paths without multipath: no failover. |
+| `single_path` | The multipath map of the LUN has one path on the node: no failover. |
+| `path_down` | A path of the LUN is down on the node. |
+| `path_outside_map` | A path of the LUN is outside its multipath map on the node. |
+| `few_writers` | The LUN is too small for a volume every node of the cluster can write to. |
+| `pve_iscsi` | The LUN sits on the target of an iSCSI storage of this cluster. |
+
+The format script on the node answers, in `error` and `log`, one of these when it formats
+nothing or fails:
+
+| `error_code` | Meaning |
+|---|---|
+| `bad-request` | The node refused the format request. |
+| `device-path` | The node refused the device path. |
+| `device-missing` | The node has no block device behind that path. |
+| `wwid-differs` | The device behind the path has another WWID on the node. |
+| `size-differs` | The LUN has another size on the node than the read saw. |
+| `tools-missing` | Mkfs.cetra is not installed on the node (cetrafs-tools). |
+| `unreadable` | Pvs, wipefs, blkid or cetrafs_id did not answer on the node. |
+| `refused` | The LUN is in use or not empty on the node. |
+| `changed` | The device behind the path changed while it was checked. |
+| `too-slow` | The checks took too long to format inside the wait of PegaProx. |
+| `dry-failed` | The dry run of mkfs.cetra failed. |
+| `mkfs-failed` | Mkfs.cetra failed. |
+
 Every route answers 409 with `cetrafs_experimental_needs_ack` where it needs the
 acknowledgement and did not get it, and 409 with `cetrafs_read_busy`,
 `cetrafs_install_busy`, `cetrafs_scripts_busy`, `cetrafs_caw_busy` or
@@ -573,7 +719,12 @@ answers `cetrafs_bad_request`, `cetrafs_storage_exists`, `cetrafs_node_offline`,
 `cetrafs_remove_failed`; the restart `cetrafs_bad_request`, `cetrafs_node_offline`,
 `cetrafs_not_a_datastore`, `cetrafs_node_unreachable`, `cetrafs_not_stopped`,
 `cetrafs_in_use_on_node`, `cetrafs_guests_unread`, `cetrafs_rows_unreadable` or
-`cetrafs_restart_failed`. The list of the datastores and the guests answer
+`cetrafs_restart_failed`; the LUN list `cetrafs_bad_request`, `cetrafs_no_node`, `cetrafs_read_busy`,
+`cetrafs_pve_unreadable` or `cetrafs_rows_unreadable`; the format `cetrafs_bad_request`,
+`cetrafs_node_offline`, `cetrafs_lun_unseen`, `cetrafs_lun_in_use`, `cetrafs_lun_not_empty`,
+`cetrafs_lun_unread`, `cetrafs_lun_unfit`, `cetrafs_lun_changed`, `cetrafs_pve_unreadable`,
+`cetrafs_rows_unreadable` or
+`cetrafs_format_failed`. The list of the datastores and the guests answer
 `cetrafs_rows_unreadable` when the rows PegaProx keeps could not be read and
 `cetrafs_pve_unreadable` when Proxmox VE did not list what they need.
 
@@ -622,11 +773,12 @@ Proxmox VE, and add the same LUN as a datastore; the volume and its images stay 
 
 ## What PegaProx does not do in this version
 
-- **Format a LUN.** Run `mkfs.cetra <device>` by hand, on one node, with the LUN mounted
-  nowhere. It destroys what is on the device. Before you run it, check on every node that
-  the path names the same LUN: the WWID in `/dev/disk/by-id` or in `multipath -ll` must be
-  the one of the LUN you mean. `-M` sets how many nodes can ever write to the volume, and a
-  volume needs at least one block group (1 GiB) per writing node.
+- **Format a LUN the list cannot show** (one the nodes name under other links, an NVMe
+  namespace): run `mkfs.cetra <device> -M <nodes>` by hand on one node, with the LUN mounted
+  nowhere. It destroys what is on the device. Before you run it, check on every node that the
+  path names the same LUN: the WWID in `/dev/disk/by-id` or in `multipath -ll` must be the one
+  of the LUN you mean. `-M` sets how many nodes can ever write to the volume, and a volume
+  needs at least one block group (1 GiB) per writing node.
 - **Grow** a volume (`growfs.cetra`), **check or repair** one (`fsck.cetra`), defragment
   or relabel it.
 - **Change the nodes** of a datastore: remove it and add it again.
@@ -741,7 +893,11 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   simulated in both snapshot modes.
 
 Not run in the lab yet: Fibre Channel (the lab has no FC), a kernel update through the meta
-packages (the lab run named the kernel and its headers).
+packages (the lab run named the kernel and its headers), and the LUN list and the format of a
+LUN against real nodes: they ran against made-up nodes only, and what `cetrafs_id` prints
+(`ID_FS_TYPE`, `ID_FS_UUID`, `ID_FS_LABEL`, as udev imports it) and how the dry run of
+`mkfs.cetra` names its zone and block groups are read as the tools document them, not as a run
+showed them.
 
 ## Next to OCFS2
 
@@ -754,7 +910,8 @@ What PegaProx does with each, in this version:
 | Kernel module | out of tree, built by DKMS for 7.0 to 7.3 | in the Proxmox VE kernel |
 | Storage in Proxmox VE | a directory storage on a mount the node units of PegaProx keep | the same |
 | Nodes | as many as the volume was made for | 3 to 8 nodes per domain |
-| Format, grow, check | by hand | planned jobs in PegaProx |
+| Format | from the LUN list, with the guards of the OCFS2 format | a planned job in PegaProx |
+| Grow, check | by hand | planned jobs in PegaProx |
 | Status | read on demand | a background look every 5 minutes |
 | VM start guard | none (flock would stop live migrations) | on by default |
 | aio of guest disks | io_uring or native, never threads | native (threads where the cache mode is not a direct one): io_uring fails there over multipath |
