@@ -263,8 +263,8 @@ node boots next (the same reader as the OCFS2 kernel checks), and per cetrafs mo
 `fenced`, `stopped` and `corruptions` lines of `/proc/fs/cetrafs/<dev>/info`. It never reads
 the device itself. The module reads a block of the device for that info, though, so while
 the I/O of the device hangs (a path that is down and queues) the read hangs with it: the
-status gives it 5 s, then lists the mount under `unknown` as waiting for I/O on its device
-and reads the rest of the node as usual. The datastores are the
+status gives it 5 s, then reports `cetrafs_mount_hung` for that mount and reads the rest of
+the node as usual. The datastores are the
 directory storages whose id and path a conf names; storages of the plugin type come from the
 cluster API and from `storage.cfg` on the nodes.
 
@@ -282,6 +282,7 @@ not be read says nothing worse than that. The items:
 | `cetrafs_mount_waiting` | warning | the unit is still starting: the module watches the row of this node after an unclean departure (`reason` `registration`), or the unit waits for the device (`starting`); it mounts within about 2 minutes |
 | `cetrafs_scripts_outdated` | warning | the node scripts of a node of a datastore are missing (`reason` `missing`), of another version (`version`) or changed (`changed`): update the node scripts |
 | `cetrafs_mount_stopped` | critical | a mount says `fenced: yes`; `reason` is what its `stopped:` line names (lease, fenced, error, device_gone, corruption, manual); it stays stopped until its unit is restarted, with the guests of that node stopped first |
+| `cetrafs_mount_hung` | critical | the info of a mount did not answer within 5 s: the module waits for I/O on its device, a path to the LUN is down and queues; its guests stand still, and past the lease of the node (`stale_secs` less `hb_interval_secs`, 105 s with the defaults) the mount stops itself |
 | `cetrafs_corruptions` | critical | a mount counts corruptions above 0 |
 | `cetrafs_plugin_storage` | info | a storage of the upstream plugin type `cetrafs`: PegaProx does not manage it, see [Storages of the upstream plugin](#storages-of-the-upstream-plugin) |
 
@@ -511,7 +512,7 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   reached the LUN 23 s before the other node took its share over; what the guest had
   flushed was all there, what it wrote after its last flush read as zeros once the node had
   mounted again; the other node wrote on without an error; the status said
-  `cetrafs_mount_stopped` with the reason, and during the stall the mount under `unknown`;
+  `cetrafs_mount_stopped` with the reason, and during the stall `cetrafs_mount_hung`;
 - cetrafs mounted by hand with `nofilelock` and given to Proxmox VE as a directory storage,
   in both snapshot modes: snapshots of a running VM, delete while running, rollback,
   `vzdump` in snapshot mode, live migration with a snapshot;
