@@ -64665,7 +64665,7 @@
         ],
         "responses": {
           "200": {
-            "description": "state (ok, unused, unknown, warning or critical), in_use, items, unknown, datastores, plugin_storages, orphans, bundle (the node scripts this PegaProx ships) and nodes; details false and no kernels, versions, devices, paths or errors without cluster.admin. Item codes: cetrafs_experimental (info), cetrafs_kernel_unsupported (critical), cetrafs_next_kernel_unsupported (warning), cetrafs_module_missing (critical), cetrafs_version_mixed (warning), cetrafs_mount_missing (critical), cetrafs_mount_waiting (warning), cetrafs_scripts_outdated (warning), cetrafs_mount_stopped (critical), cetrafs_corruptions (critical), cetrafs_plugin_storage (info)"
+            "description": "state (ok, unused, unknown, warning or critical), in_use, items, unknown, datastores, plugin_storages, orphans, bundle (the node scripts this PegaProx ships) and nodes; details false and no kernels, versions, devices, paths or errors without cluster.admin. Item codes: cetrafs_experimental (info), cetrafs_kernel_unsupported (critical), cetrafs_next_kernel_unsupported (warning), cetrafs_module_missing (critical), cetrafs_version_mixed (warning), cetrafs_mount_missing (critical), cetrafs_mount_waiting (warning), cetrafs_scripts_outdated (warning), cetrafs_mount_stopped (critical), cetrafs_mount_hung (critical), cetrafs_corruptions (critical), cetrafs_plugin_storage (info)"
           },
           "400": {
             "description": "Not a Proxmox VE cluster"
@@ -64723,7 +64723,7 @@
         ],
         "responses": {
           "200": {
-            "description": "{success, installed, total, results, bundle}: per node success, already_installed, version, kernel and bundle (the node scripts: ok, changed, version, error_code, error), or error_code and error (kernel-unsupported, key-fingerprint-mismatch, headers-missing, dkms-build-failed, bundle-failed, ...)"
+            "description": "{success, installed, total, results, bundle}: per node success, already_installed, version, kernel and bundle (the node scripts: ok, changed, version, error_code, error), what came of proxmox-default-headers (default_headers: present, installed, missing, unavailable, failed or null; built_also and not_built: the newest kernel of the node, built after them or not), or error_code and error (kernel-unsupported, key-fingerprint-mismatch, headers-missing, dkms-build-failed, bundle-failed, ...)"
           },
           "400": {
             "description": "A value the route does not take, a key without its fingerprint, a node the cluster does not list, a URL the guard refuses, or not a Proxmox VE cluster"
@@ -64751,7 +64751,7 @@
           }
         },
         "summary": "Install cetrafs and the node scripts of PegaProx on the nodes over SSH (highly experimental)",
-        "description": "Body: {experimental_ack: true (required, else 409 cetrafs_experimental_needs_ack and\nnothing is done), nodes: [names] (default: every online node), force: bool, and for a\nglobal admin only repo_url, key_url and key_fingerprint (a key of its own needs its\nfingerprint, 40 hex digits)}.\n\nPer node: Proxmox VE 9 or later and a running kernel of 7.0 to 7.3, else nothing is\ninstalled; the signing key over HTTPS, its fingerprint checked against the pinned one\nbefore any keyring or apt source is written; a signed deb822 source; the kernel headers\nof the running kernel; cetrafs-dkms and cetrafs-tools, and DKMS must have built cetrafs\nfor the running kernel. No storage plugin and no restart of a Proxmox VE daemon; the\nmodule is not loaded. A node that has it all already answers already_installed. Then the\nnode scripts of this PegaProx (bundle), on every node the install succeeded on.",
+        "description": "Body: {experimental_ack: true (required, else 409 cetrafs_experimental_needs_ack and\nnothing is done), nodes: [names] (default: every online node), force: bool, and for a\nglobal admin only repo_url, key_url and key_fingerprint (a key of its own needs its\nfingerprint, 40 hex digits)}.\n\nPer node: Proxmox VE 9 or later and a running kernel of 7.0 to 7.3, else nothing is\ninstalled; the signing key over HTTPS, its fingerprint checked against the pinned one\nbefore any keyring or apt source is written; a signed deb822 source; the kernel headers\nof the running kernel; cetrafs-dkms and cetrafs-tools, and DKMS must have built cetrafs\nfor the running kernel; then proxmox-default-headers and the build for a newer kernel of\nthe node, which never fail the install (default_headers, built_also, not_built per\nnode). No storage plugin and no restart of a Proxmox VE daemon; the module is not loaded.\nA node that has it all already answers already_installed and fetches nothing. Then the\nnode scripts of this PegaProx (bundle), on every node the install succeeded on.",
         "parameters": [
           {
             "name": "cluster_id",
