@@ -128,6 +128,18 @@ def test_a_stop_that_leaves_the_mount_busy_names_who_holds_it(node):
     assert node.called('fuser') == [f'-vm {MP}']
 
 
+def test_a_busy_stop_of_an_active_unit_leaves_the_unmount_to_its_execstop(node):
+    # the unit's ExecStop waits 90 s for a busy mount; a second unmount from the node script
+    # waited as long again and the step ran past its deadline on a real node
+    node.write(cetrafs.MOUNT_SCRIPT, '#!/bin/bash\n[ "$1" = stop ] && exec umount "/mnt/pve/$2"\n', 0o755)
+    run(node, 'up', cetrafs.datastore_conf(SID, DEV, UUID))
+    node.flag('busy')
+    res, _r = run(node, 'stop')
+    assert res['error_code'] == 'still-mounted' and res['holders']
+    assert node.called('umount') == []
+    assert f'stop {UNIT}' in node.called('systemctl')
+
+
 def test_a_stop_after_a_busy_one_unmounts_once_nothing_holds_the_mount(node):
     # the busy stop left the unit failed, and systemd runs no ExecStop for it again
     node.write(cetrafs.MOUNT_SCRIPT, '#!/bin/bash\n[ "$1" = stop ] && exec umount "/mnt/pve/$2"\n', 0o755)

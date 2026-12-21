@@ -77,11 +77,24 @@ def test_a_busy_mount_refuses_and_brings_every_node_and_the_storage_back():
     assert status == 409 and ans['error_code'] == 'cetrafs_busy' and ans['step'] == 'stop', ans
     by = {r['node']: r for r in ans['results']}
     assert by['n2']['error_code'] == 'still-mounted' and by['n2']['holders']
-    assert sorted(n for n, _a in cl.steps('start')) == ['n1', 'n3']
+    # n2 too: its refused stop left the unit failed, and the start of a mounted volume puts it back
+    assert sorted(n for n, _a in cl.steps('start')) == ['n1', 'n2', 'n3']
+    assert ans['rollback'] == []
     assert [(c[1], c[3]) for c in cl.pve()] == [('PUT', {'disable': 1}), ('PUT', {'delete': 'disable'})]
     assert cl.steps('drop') == [] and any(s['storage'] == SID for s in cl.storages)
     assert all(SID in cl.mounted[n] for n in ('n1', 'n2', 'n3'))
     assert 'disable' not in next(s for s in cl.storages if s['storage'] == SID)
+
+
+def test_a_stop_that_does_not_answer_in_time_brings_every_node_and_the_storage_back():
+    cl = ours(nodes=('n1', 'n2', 'n3'))
+    cl.answers[('n3', 'stop')] = (124, '')
+    status, ans = remove(cl)
+    assert status == 502 and ans['error_code'] == 'cetrafs_remove_failed' and ans['step'] == 'stop', ans
+    assert 'n3' in ans['error'] and 'in time' in ans['error']
+    assert sorted(n for n, _a in cl.steps('start')) == ['n1', 'n2', 'n3']
+    assert [(c[1], c[3]) for c in cl.pve()] == [('PUT', {'disable': 1}), ('PUT', {'delete': 'disable'})]
+    assert cl.steps('drop') == [] and all(SID in cl.mounted[n] for n in ('n1', 'n2', 'n3'))
 
 
 def test_a_delete_proxmox_refuses_brings_the_units_back():

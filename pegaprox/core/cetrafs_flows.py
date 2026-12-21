@@ -454,7 +454,9 @@ def remove_datastore(mgr, known, sid, run, fan):
     per_node = [dict(_brief(stops[n]), node=n) for n in with_conf]
     left = [n for n in with_conf if not stops[n]['ok']]
     if left:
-        undo = back_up([n for n in with_conf if stops[n]['ok']])
+        # every unit goes up again, also where the mount stayed: the refused stop left that unit
+        # failed, and a start of a volume that is mounted already counts as done
+        undo = back_up(with_conf)
         busy = [n for n in left if stops[n].get('error_code') == 'still-mounted']
         if busy:
             return fail(409, 'cetrafs_busy', f'{sid} is still in use on {", ".join(busy[:10])} and stays mounted '

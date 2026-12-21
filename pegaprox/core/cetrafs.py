@@ -1654,11 +1654,15 @@ do_start() {
 }
 
 do_stop() {
+  local was
+  was=$(timeout 10 systemctl is-active "$UNIT" 2>/dev/null)
   timeout 150 systemctl stop "$UNIT" >/dev/null 2>&1 || true
   # a stop the mount refused leaves the unit failed, and systemd runs no ExecStop for a failed
   # unit again: once nothing holds the mount any more, the same unmount runs from here, still
-  # without -l or -f
-  if mounted && [ "$(timeout 10 systemctl is-active "$UNIT" 2>/dev/null)" != active ]; then
+  # without -l or -f. Only for a unit that was not active: an active one had its ExecStop just
+  # now, and with the mount still busy a second unmount waits its 90 s again, past the deadline
+  # of the step (on a real node the stop took 180 s and the remove never learned who held it)
+  if mounted && [ "$was" != active ]; then
     timeout 150 "$MOUNT" stop "$ID" >/dev/null 2>&1 || true
     timeout 30 systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
   fi
