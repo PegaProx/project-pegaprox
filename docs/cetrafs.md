@@ -182,19 +182,35 @@ confined to pools or single guests.
 | `POST /api/clusters/{cluster_id}/storage/cetrafs/caw-probe` | `admin.settings` |
 | `POST /api/clusters/{cluster_id}/storage/cetrafs/datastores` | `admin.settings` and `storage.create` |
 | `DELETE /api/clusters/{cluster_id}/storage/cetrafs/datastores/{storage_id}` | `admin.settings` and `storage.delete` |
+| `GET /api/clusters/{cluster_id}/storage/cetrafs/datastores` | `storage.view` |
+| `GET /api/clusters/{cluster_id}/storage/cetrafs/guests` | `storage.view`; only the guests the caller may see |
+| `POST /api/clusters/{cluster_id}/storage/cetrafs/datastores/{storage_id}/restart` | `admin.settings` |
 
-The install, the node scripts, the CAW check and the datastore add all want
+The install, the node scripts, the CAW check, the datastore add and the restart all want
 `experimental_ack: true` in their body. Without it they answer 409 with `error_code`
 `cetrafs_experimental_needs_ack` and do nothing. The storage create of the datacenter
 refuses the type `cetrafs` with 400 `cetrafs_use_datastores`.
 
 ### In which layout
 
-Everything of cetrafs is in Datacenter > Storage of the Corporate Redesigned layout: the
-install, the CAW check, the add, the status and the remove. The Modern layout has the dialog
-(install, CAW check, add) and the status, but no remove: its delete of a datastore says to
-remove it in Corporate Redesigned. The Cloud layout (a preview) only marks a storage of the
-plugin type in its list; the dialog, the status and the remove come to it later.
+**Corporate Redesigned** has everything:
+- in Datacenter > Storage: the install, the CAW check, the add, the status and the remove;
+- its own Datacenter entry **CetraFS**, shown while the cluster has a datastore of PegaProx or
+  a storage of the plugin type, with the Experimental badge. It has four tabs:
+  - **Datastores:** each datastore with its mount on every node and the node lines of its
+    cluster file. A mount cetrafs stopped (or whose unit failed) offers **Mount again**, for a
+    caller with `admin.settings`;
+  - **Nodes:** what the status block shows per node;
+  - **Kernels:** the running and the next kernel, the DKMS builds of both, the default headers
+    and pin advice;
+  - **Guests:** the guests on each datastore, with a warning for disks with `aio=threads`.
+
+**Modern** has the dialog (install, CAW check, add), the status and the remove, with the same
+permissions; the edit of a datastore is off there, as in Corporate Redesigned.
+
+**Cloud** (a preview) has no Add Storage for any type. Its Storage page shows a read-only
+cetrafs status panel while the cluster has a datastore or a storage of the plugin type; it
+installs, adds and removes nothing.
 
 ### Install
 
@@ -352,6 +368,49 @@ waits (409 `cetrafs_datastore_busy`). The status fills rows in only for a caller
 `cluster.admin`, and a remove that finds no conf of a listed directory storage keeps its row
 while a node of the cluster could not be read (`unread` in its answer): that node may hold it.
 
+### The datastores and their guests
+
+`GET .../storage/cetrafs/datastores` logs in to no node: it reads the rows PegaProx keeps
+and one storage list of Proxmox VE. Each datastore says whether Proxmox VE lists it
+(`listed`: a directory storage of that id on `/mnt/pve/<id>`) and whether it is `disabled`;
+`plugin_storages` names the storages of the upstream plugin type. It answers 503
+`cetrafs_rows_unreadable` when the rows could not be read and 502 `cetrafs_pve_unreadable`
+when Proxmox VE did not list the storages.
+
+`GET .../storage/cetrafs/guests` names the guests with a disk on a datastore that Proxmox VE
+lists, without reading every guest config of the cluster: per datastore one content list on
+an online node of it (the next one, up to three, when that fails), then the configs of those
+guests only, 8 at a time and 400 in all (`truncated` past that). Only the guests the caller
+may see are read and named. Each disk of a VM on the datastore comes with its `aio`
+(`io_uring`, `native`, `threads`, or null when the config does not set it, which is
+`io_uring`); `threads` marks a guest with a disk on `aio=threads`
+([Guest disks and aio](#guest-disks-and-aio)). A container has no aio. A datastore whose
+content or a config of whose guests could not be read says `read` false: its list is not
+complete then. One read per cluster at a time (409 `cetrafs_read_busy`).
+
+### Mount a datastore again
+
+A mount cetrafs stopped stays stopped ([Requirements](#requirements)), and so does a mount
+whose unit failed. `POST .../storage/cetrafs/datastores/{storage_id}/restart` with
+`{"node": "<node>", "experimental_ack": true}` mounts it again on that node, under the same
+mark as the add and the remove (409 `cetrafs_datastore_busy`). It is refused:
+
+- for an id PegaProx keeps no datastore of, or one the node has no conf of (404
+  `cetrafs_not_a_datastore`), a node that is offline (409 `cetrafs_node_offline`) or that
+  could not be read (409 `cetrafs_node_unreachable`);
+- while the mount runs (409 `cetrafs_not_stopped`: not fenced and its unit active), while its
+  unit is still starting, or while its info does not answer (its device hangs, and the
+  unmount would wait with it);
+- while a guest that has a disk on the datastore, its EFI or TPM state, or a container's root
+  or mount point there runs on that node (409 `cetrafs_in_use_on_node`, with `guests`): stop
+  those guests first. Every guest of that node that is not stopped is read for it, 1000 at
+  most; when one cannot be read the answer is 409 `cetrafs_guests_unread`, never a guess.
+
+Then the unit is stopped, without `-l` or `-f` (a mount that stays busy answers with its
+`holders`), and started; the start waits for the 120 s the module watches the row of the
+node. A step that fails answers 502 `cetrafs_restart_failed` with the `step` (`stop` or
+`start`). Every restart is in the audit log.
+
 ### Status
 
 One read-only login per online node, at most 8 at a time and one read per cluster at a
@@ -359,11 +418,19 @@ time. It reads the packages, the apt source and keyring, `dkms status -m cetrafs
 the module is loaded with its version and `stale_secs` and `hb_interval_secs`, the module a
 `modprobe` would load, the stamp of the node scripts, the datastore confs and the state of
 their units, whether the kernel log says the module watches a row of this node, what the
-node boots next (the same reader as the OCFS2 kernel checks), and per cetrafs mount the
-`fenced`, `stopped` and `corruptions` lines of `/proc/fs/cetrafs/<dev>/info`. It never reads
-the device itself. The module reads a block of the device for that info, though, so while
-the I/O of the device hangs (a path that is down and queues) the read hangs with it: the
-status gives it 5 s, then reports `cetrafs_mount_hung` for that mount and reads the rest of
+node boots next (the same reader as the OCFS2 kernel checks), whether
+`proxmox-default-headers` is installed (`default_headers`: `present` or `missing`), and per
+cetrafs mount the `fenced`, `stopped` and `corruptions` lines of `/proc/fs/cetrafs/<dev>/info`
+and the node lines of `/proc/fs/cetrafs/<dev>/cluster`: the nodes the module sees on the
+volume (`cluster`: id, label, state, whether it is stale, how it departed, when it was last
+seen, and which one is this node; a line of another shape is left out, and the list is null
+when it was not read or names more than 64 nodes or one node twice; without `cluster.admin`
+it comes per node and storage instead of per mount). Each node also says its own clock
+(`read_at`, seconds since the epoch): the age of a `last_seen` is that node's view of it, not
+the browser's. It never reads the device itself. The module reads a
+block of the device for these files, though, so while the I/O of the device hangs (a path
+that is down and queues) the read hangs with it: the status gives each read 5 s, then reports
+`cetrafs_mount_hung` for that mount (and reads no cluster file of it) and reads the rest of
 the node as usual. For a mount on a dm-multipath map it reads how many of the map's paths
 work from the map's status in the kernel (`dmsetup status`, no I/O on the device): with no
 path left the I/O of the mount waits while the map queues and then fails, and cetrafs itself
@@ -503,7 +570,12 @@ answers `cetrafs_bad_request`, `cetrafs_storage_exists`, `cetrafs_node_offline`,
 `cetrafs_no_node`, `cetrafs_precheck_failed`, `cetrafs_bundle_unreadable`,
 `cetrafs_pve_unreadable` or `cetrafs_add_failed`; the remove `cetrafs_not_a_datastore`,
 `cetrafs_plugin_storage`, `cetrafs_node_unreachable`, `cetrafs_in_use`, `cetrafs_busy` or
-`cetrafs_remove_failed`.
+`cetrafs_remove_failed`; the restart `cetrafs_bad_request`, `cetrafs_node_offline`,
+`cetrafs_not_a_datastore`, `cetrafs_node_unreachable`, `cetrafs_not_stopped`,
+`cetrafs_in_use_on_node`, `cetrafs_guests_unread`, `cetrafs_rows_unreadable` or
+`cetrafs_restart_failed`. The list of the datastores and the guests answer
+`cetrafs_rows_unreadable` when the rows PegaProx keeps could not be read and
+`cetrafs_pve_unreadable` when Proxmox VE did not list what they need.
 
 ## Snapshots
 
