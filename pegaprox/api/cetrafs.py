@@ -300,8 +300,10 @@ def install_cetrafs(cluster_id):
     installed; the signing key over HTTPS, its fingerprint checked against the pinned one
     before any keyring or apt source is written; a signed deb822 source; the kernel headers
     of the running kernel; cetrafs-dkms and cetrafs-tools, and DKMS must have built cetrafs
-    for the running kernel. No storage plugin and no restart of a Proxmox VE daemon; the
-    module is not loaded. A node that has it all already answers already_installed. Then the
+    for the running kernel; then proxmox-default-headers and the build for a newer kernel of
+    the node, which never fail the install (default_headers, built_also, not_built per
+    node). No storage plugin and no restart of a Proxmox VE daemon; the module is not loaded.
+    A node that has it all already answers already_installed and fetches nothing. Then the
     node scripts of this PegaProx (bundle), on every node the install succeeded on."""
     mgr, err = _gate(cluster_id)
     if err:

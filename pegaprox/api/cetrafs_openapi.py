@@ -68,9 +68,11 @@ def parts():
             }, required=('experimental_ack',)),
             'responses': {
                 '200': '{success, installed, total, results, bundle}: per node success, already_installed, version, '
-                       'kernel and bundle (the node scripts: ok, changed, version, error_code, error), or error_code '
-                       'and error (kernel-unsupported, key-fingerprint-mismatch, headers-missing, dkms-build-failed, '
-                       'bundle-failed, ...)',
+                       'kernel and bundle (the node scripts: ok, changed, version, error_code, error), what came of '
+                       'proxmox-default-headers (default_headers: present, installed, missing, unavailable, failed or '
+                       'null; built_also and not_built: the newest kernel of the node, built after them or not), or '
+                       'error_code and error (kernel-unsupported, key-fingerprint-mismatch, headers-missing, '
+                       'dkms-build-failed, bundle-failed, ...)',
                 '400': 'A value the route does not take, a key without its fingerprint, a node the cluster does '
                        'not list, a URL the guard refuses, or not a Proxmox VE cluster',
                 '403': 'Insufficient permissions, the caller does not reach the whole cluster, or another '

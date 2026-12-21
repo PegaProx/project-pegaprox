@@ -155,10 +155,25 @@ _STUBS = {
     'uname': 'echo "$FAKE_KERNEL"',
     'dpkg-query': textwrap.dedent('''\
         for a; do p=$a; done
+        # proxmox-default-headers: missing with FAKE_NODH until the apt-get stub put them in
+        if [ -n "${FAKE_NODH:-}" ] && [ "$p" = proxmox-default-headers ]; then
+          [ -e "$CALLS.dh" ] && { echo 'install ok installed'; exit 0; }
+          exit 1
+        fi
         if [ -n "${FAKE_HALF:-}" ] && [ "$p" = "$FAKE_HALF" ]; then echo 'install ok half-configured'; exit 0; fi
         [ "${FAKE_DPKG:-}" = installed ] && { echo 'install ok installed'; exit 0; }
         exit 1'''),
-    'dkms': '[ -n "${FAKE_BUILT:-}" ] && echo "cetrafs/0.11.1, $FAKE_KERNEL, x86_64: installed"; exit 0',
+    # status: the running kernel with FAKE_BUILT, and every kernel an autoinstall built
+    # (FAKE_BUILDS); only an autoinstall is noted
+    'dkms': textwrap.dedent('''\
+        if [ "$1" = autoinstall ]; then
+          echo "dkms $*" >> "$CALLS"
+          [ -n "${FAKE_BUILDS:-}" ] && : > "$CALLS.built-$3"
+          exit 0
+        fi
+        [ -n "${FAKE_BUILT:-}" ] && echo "cetrafs/0.11.1, $FAKE_KERNEL, x86_64: installed"
+        for f in "$CALLS".built-*; do [ -e "$f" ] && echo "cetrafs/0.11.1, ${f##*.built-}, x86_64: installed"; done
+        exit 0'''),
     # a compiler on the path, whatever the host has; the test without one leaves it out
     'gcc': 'exit 0',
     'curl': textwrap.dedent('''\
@@ -172,8 +187,16 @@ _STUBS = {
           *" --dearmor "*) while [ $# -gt 0 ]; do [ "$1" = --output ] && out=$2; shift; done; : > "$out" ;;
         esac'''),
     'install': 'echo "install $*" >> "$CALLS"',
-    'apt-get': 'echo "apt-get $*" >> "$CALLS"',
-    'apt-cache': 'echo "Candidate: ${FAKE_CAND:-1.0}"',
+    'apt-get': textwrap.dedent('''\
+        echo "apt-get $*" >> "$CALLS"
+        case " $* " in
+          *" proxmox-default-headers "*) [ -n "${FAKE_DH_FAIL:-}" ] && exit 100; : > "$CALLS.dh" ;;
+        esac
+        exit 0'''),
+    'apt-cache': textwrap.dedent('''\
+        for a; do p=$a; done
+        if [ "$p" = proxmox-default-headers ] && [ "${FAKE_DHCAND+x}" = x ]; then echo "Candidate: $FAKE_DHCAND"
+        else echo "Candidate: ${FAKE_CAND:-1.0}"; fi'''),
     # the trap still clears its temp dir; what else the script removes is only noted
     'rm': textwrap.dedent('''\
         echo "rm $*" >> "$CALLS"
@@ -209,15 +232,28 @@ def stubbed(tmp_path):
         p.chmod(p.stat().st_mode | stat.S_IXUSR)
     calls = tmp_path / 'calls'
     calls.write_text('')
+    # the kernels of the node: never the ones of the host the tests run on
+    boot, mods = tmp_path / 'boot', tmp_path / 'modules'
+    boot.mkdir()
+    mods.mkdir()
 
     def run(kernel='7.0.14-26-pve', colons=f'pub:-:4096:1:38911A78339C4A37:::::::scESC::::::23::0:\\nfpr:::::::::{FPR}:\\n',
             script=None, path=None, **fake):
         env = dict(os.environ, PATH=f'{bindir}:{path or os.environ.get("PATH", "/usr/bin:/bin")}', FAKE_KERNEL=kernel,
                    FAKE_COLONS=colons, CALLS=str(calls), **{f'FAKE_{k.upper()}': v for k, v in fake.items()})
-        r = subprocess.run(['bash', '-c', script or cetrafs.install_script()], capture_output=True, text=True,
-                           env=env, timeout=60)
+        text = script or cetrafs.install_script()
+        for line, there in (('BOOT_DIR=/boot\n', boot), ('MODULES_DIR=/lib/modules\n', mods)):
+            assert text.count(line) == 1, line
+            text = text.replace(line, f'{line.split("=")[0]}={there}\n')
+        r = subprocess.run(['bash', '-c', text], capture_output=True, text=True, env=env, timeout=60)
         return r, calls.read_text()
     run.bindir = bindir
+
+    def add_kernel(name, headers=True):
+        (boot / f'vmlinuz-{name}').write_text('')
+        if headers:
+            (mods / name / 'build' / 'include').mkdir(parents=True)
+    run.add_kernel = add_kernel
     return run
 
 
@@ -363,3 +399,122 @@ def test_the_end_of_the_apt_log_goes_with_the_error():
     assert res['error_code'] == 'apt-install-failed'
     assert res['log'] == ['E: Sub-process /usr/bin/dpkg returned an error code (1)']
     assert cetrafs.install_result(0, 'PP_OK installed 0.11.1 7.0.14-26-pve\n')['log'] == []
+
+
+# --- proxmox-default-headers, for the kernels updates bring -------------------------------------
+# A kernel installed before its headers never gets the module (Proxmox VE headers run no DKMS
+# hook); one that comes with them in the same apt run is built at its postinst (lab, 21.12.2026)
+
+def _apt_installs(calls, name):
+    return [i for i, ln in enumerate(calls.splitlines()) if ln.startswith('apt-get install') and ln.split()[-1] == name]
+
+
+def _notes(out):
+    return [ln for ln in out.splitlines() if ln.startswith('PP_NOTE ')]
+
+
+def test_the_default_headers_come_after_the_packages_and_without_recommends(stubbed):
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', nodh='1')
+    lines = calls.splitlines()
+    pkgs = [i for i, ln in enumerate(lines) if ln.startswith('apt-get install') and 'cetrafs-dkms' in ln]
+    dh = _apt_installs(calls, 'proxmox-default-headers')
+    assert pkgs and dh and pkgs[-1] < dh[0], calls
+    assert '--no-install-recommends' in lines[dh[0]]
+    assert 'PP_NOTE default-headers installed' in _notes(r.stdout)
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_OK installed ') and r.returncode == 0, r.stdout
+
+
+def test_an_installed_node_without_the_default_headers_fetches_nothing_and_says_so(stubbed):
+    # that way runs before the key check: no apt-get at all, the headers come with force
+    r, calls = stubbed(dpkg='installed', built='1', nodh='1')
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_OK already_installed ') and r.returncode == 0, r.stdout
+    assert _notes(r.stdout) == ['PP_NOTE default-headers missing'] and calls == '', (r.stdout, calls)
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', nodh='1')
+    assert 'PP_NOTE default-headers installed' in _notes(r.stdout) and _apt_installs(calls, 'proxmox-default-headers')
+
+
+@pytest.mark.parametrize('fake,state', [({'dhcand': '(none)'}, 'unavailable'), ({'dhcand': ''}, 'unavailable'),
+                                        ({'dh_fail': '1'}, 'failed')])
+def test_default_headers_apt_cannot_give_never_fail_the_install(stubbed, fake, state):
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', nodh='1', **fake)
+    assert f'PP_NOTE default-headers {state}' in _notes(r.stdout), r.stdout
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_OK installed ') and r.returncode == 0, r.stdout
+    assert bool(_apt_installs(calls, 'proxmox-default-headers')) == (state == 'failed'), calls
+
+
+def test_headers_a_node_has_are_left_as_they_are(stubbed):
+    r, calls = stubbed(dpkg='installed', built='1')
+    assert _notes(r.stdout) == ['PP_NOTE default-headers present'] and calls == '', (r.stdout, calls)
+
+
+def test_the_newest_kernel_is_built_when_its_headers_came_after_it(stubbed):
+    stubbed.add_kernel('7.0.14-26-pve')
+    stubbed.add_kernel('7.0.14-35-pve')
+    stubbed.add_kernel('7.0.2-6-pve')
+    r, calls = stubbed(dpkg='installed', built='1', builds='1')
+    assert [ln for ln in calls.splitlines() if ln.startswith('dkms ')] == ['dkms autoinstall -k 7.0.14-35-pve'], calls
+    assert 'PP_NOTE built 7.0.14-35-pve' in _notes(r.stdout), r.stdout
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_OK already_installed ') and r.returncode == 0
+    # built now: the next install leaves it
+    r, calls2 = stubbed(dpkg='installed', built='1', builds='1')
+    assert calls2.count('dkms autoinstall') == 1 and not [n for n in _notes(r.stdout) if 'built' in n]
+
+
+def test_a_build_that_fails_for_the_newest_kernel_is_said_and_fails_nothing(stubbed):
+    stubbed.add_kernel('7.0.14-35-pve')
+    for script, ok in ((None, 'PP_OK already_installed '), (cetrafs.install_script(force=True), 'PP_OK installed ')):
+        r, calls = stubbed(script=script, dpkg='installed', built='1')
+        assert 'PP_NOTE not-built 7.0.14-35-pve' in _notes(r.stdout), r.stdout
+        assert r.stdout.strip().splitlines()[-1].startswith(ok) and r.returncode == 0, r.stdout
+
+
+@pytest.mark.parametrize('kernels', [
+    [('7.0.14-26-pve', True)],                              # the newest is the running one
+    [('7.0.14-35-pve', False)],                             # the newest has no headers: DKMS cannot build it
+    [('7.4.1-1-pve', True)],                                # outside the series DKMS builds for
+    [('6.17.13-21-pve', True), ('7.0.2-6-pve', True)],      # older than the running one
+    [('7.0.14-26-pve', True), ('7.0.2-6-pve', True)],
+    [],
+])
+def test_no_build_for_a_kernel_that_is_not_the_newest_or_cannot_get_one(stubbed, kernels):
+    for name, headers in kernels:
+        stubbed.add_kernel(name, headers)
+    r, calls = stubbed(dpkg='installed', built='1', builds='1')
+    assert 'dkms autoinstall' not in calls, calls
+    assert _notes(r.stdout) == ['PP_NOTE default-headers present'], r.stdout
+
+
+def test_the_build_for_the_newest_kernel_has_its_own_time_inside_the_install_time(script):
+    assert f'timeout {cetrafs.BUILD_TIMEOUT} dkms autoinstall -k "$k"' in script
+    assert cetrafs.BUILD_TIMEOUT + 300 < cetrafs.INSTALL_TIMEOUT
+    # on both ways to an OK, the full one after the build for the running kernel
+    newest = [m.start() for m in re.finditer(r'^\s*_newest ', script, re.M)]
+    assert len(newest) == 2
+    assert newest[0] < _at(script, 'PP_OK already_installed')
+    assert _at(script, 'PP_ERR dkms-build-failed $kr"; exit 6; }') < _at(script, 'apt-get install -y --no-install-recommends "$DEFAULT_HEADERS"')
+    assert newest[1] < _at(script, 'echo "PP_OK installed')
+    # every apt-get install of the script comes after the key check
+    check = _at(script, '[ "$fpr" = "$KEY_FPR" ]')
+    assert all(m.start() > check for m in re.finditer(r'apt-get install', script))
+
+
+def test_what_came_of_the_default_headers_is_read_from_the_notes():
+    out = ('PP_NOTE default-headers installed\nPP_NOTE built 7.0.14-35-pve\n'
+           'PP_OK installed 0.11.1 7.0.14-26-pve\n')
+    r = cetrafs.install_result(0, out)
+    assert r['success'] and r['default_headers'] == 'installed' and r['built_also'] == ['7.0.14-35-pve']
+    assert r['not_built'] == []
+    r = cetrafs.install_result(0, 'PP_NOTE default-headers missing\nPP_NOTE not-built 7.0.14-35-pve\n'
+                                  'PP_OK already_installed 0.11.1 7.0.14-26-pve\n')
+    assert r['default_headers'] == 'missing' and r['not_built'] == ['7.0.14-35-pve'] and r['built_also'] == []
+    # an answer without notes (a node of an older install) says nothing about them
+    r = cetrafs.install_result(0, 'PP_OK installed 0.11.1 7.0.14-26-pve\n')
+    assert r['default_headers'] is None and r['built_also'] == [] and r['not_built'] == []
+
+
+@pytest.mark.parametrize('line', ['PP_NOTE default-headers maybe', 'PP_NOTE default-headers', 'PP_NOTE built $(id)',
+                                  'PP_NOTE built 7.0.14-35-pve extra', 'PP_NOTE not-built ' + 'x' * 70,
+                                  'PP_NOTE built -rf', ' PP_NOTE  built  ;'])
+def test_a_note_that_is_not_one_of_ours_is_left_out(line):
+    r = cetrafs.install_result(0, f'{line}\nPP_OK installed 0.11.1 7.0.14-26-pve\n')
+    assert r['success'] and r['default_headers'] is None and r['built_also'] == [] and r['not_built'] == []

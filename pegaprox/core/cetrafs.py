@@ -26,8 +26,9 @@ The scripts:
            probe's own reader, what the node boots next. key=value lines between a header and
            an end line; parse_answer() reads them strictly.
   INSTALL  the signed apt source with the pinned key, the headers, cetrafs-dkms and
-           cetrafs-tools. The key's fingerprint is checked before anything is written. No
-           modprobe. The route sends the node bundle right after it (BUNDLE).
+           cetrafs-tools, then proxmox-default-headers for the kernels updates bring. The
+           key's fingerprint is checked before anything is written. No modprobe. The route
+           sends the node bundle right after it (BUNDLE).
   BUNDLE   writes the node bundle from a manifest on stdin, to its fixed paths only.
   NODE     one datastore on one node: check, up, start, stop, drop (stdin says which).
   CAW      modprobe cetrafs when it is not loaded, then caw-probe.cetra on one device. The
@@ -52,6 +53,9 @@ KERNEL_MIN = (7, 0)
 KERNEL_MAX = (7, 3)
 
 PACKAGES = ('cetrafs-dkms', 'cetrafs-tools')
+# follows the default kernel, so a kernel update brings its headers: installed after the
+# packages, never deciding the install (install_result reads what came of it)
+DEFAULT_HEADERS = 'proxmox-default-headers'
 # the upstream storage plugin and the package that patches pve-manager's index.html.tpl for
 # it: PegaProx installs neither, the status only reads whether a node has them
 PLUGIN_PACKAGE = 'pve-storage-cetrafs'
@@ -64,6 +68,8 @@ SOURCE_FILE = '/etc/apt/sources.list.d/pegaprox-cetrafs.sources'
 STATUS_TIMEOUT = 90
 STATUS_OUT_MAX = 256 * 1024
 INSTALL_TIMEOUT = 900
+# the build for the newest kernel after the headers (42 s on a lab node), inside INSTALL_TIMEOUT
+BUILD_TIMEOUT = 300
 CAW_TIMEOUT = 200
 CAW_LINES_MAX = 40
 CAW_LINE_MAX = 300
@@ -495,6 +501,9 @@ SUITE=__SUITE__
 KEYRING=__KEYRING__
 SRC=__SOURCE_FILE__
 PKGS=(__PACKAGES__)
+DEFAULT_HEADERS=__DEFAULT_HEADERS__
+BOOT_DIR=/boot
+MODULES_DIR=/lib/modules
 
 _installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
 _version() { dpkg-query -W -f='${Version}' "$1" 2>/dev/null || echo '?'; }
@@ -504,6 +513,22 @@ _built() {
   timeout 60 dkms status -m cetrafs 2>/dev/null | grep -F ", $1, " | grep -q ': installed'
 }
 _cand() { apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ { print $2; exit }'; }
+
+# the newest kernel, the one the node boots next unless a pin says otherwise, gets its build
+# when it is newer than the running one and its headers came after it: the headers of Proxmox VE run no DKMS hook, and the postinst
+# of a DKMS package builds the running kernel and the newest one only when their headers are
+# there. Never decides the install: what came of it is a PP_NOTE line
+_newest() {
+  local k f
+  k=$(for f in "$BOOT_DIR"/vmlinuz-*; do [ -e "$f" ] && printf '%s\n' "${f##*/vmlinuz-}"; done | sort -V | tail -n 1)
+  case $k in 7.[0-3]|7.[0-3][!0-9]*) ;; *) return 0 ;; esac
+  [ "$k" != "$kr" ] && [ "$(printf '%s\n' "$kr" "$k" | sort -V | tail -n 1)" = "$k" ] || return 0
+  [ -e "$MODULES_DIR/$k/build/include" ] || return 0
+  _built "$k" && return 0
+  timeout __BUILD_TIMEOUT__ dkms autoinstall -k "$k" >>"$1" 2>&1
+  if _built "$k"; then echo "PP_NOTE built ${k//[![:graph:]]/?}"; else echo "PP_NOTE not-built ${k//[![:graph:]]/?}"; fi
+  return 0
+}
 
 pv=$(pveversion 2>/dev/null | grep -oE 'pve-manager/[0-9]+' | grep -oE '[0-9]+$' | head -n 1)
 [ -n "${pv:-}" ] || { echo 'PP_ERR not-a-proxmox-node'; exit 3; }
@@ -519,6 +544,10 @@ esac
 all=1
 for p in "${PKGS[@]}"; do _installed "$p" || all=0; done
 if [ "$FORCE" != 1 ] && [ "$all" = 1 ] && _built "$kr"; then
+  # nothing is fetched or installed on this way: a node without the default headers gets
+  # them with force, after the key check
+  if _installed "$DEFAULT_HEADERS"; then echo "PP_NOTE default-headers present"; else echo "PP_NOTE default-headers missing"; fi
+  _newest /dev/null
   echo "PP_OK already_installed $(_version cetrafs-dkms) $kr"; exit 0
 fi
 
@@ -588,8 +617,8 @@ if ! _installed "$hdr"; then
 fi
 
 # dkms only recommends a compiler, and recommends stay out here (cetrafs-dkms would pull
-# proxmox-default-headers, the headers of another kernel): without gcc the build stops at its
-# first file
+# proxmox-default-headers before its build, and a failed build for another kernel would fail
+# the install; they come after it): without gcc the build stops at its first file
 if ! command -v gcc >/dev/null 2>&1; then
   apt-get install -y --no-install-recommends gcc >>"$tmp/apt.log" 2>&1
   command -v gcc >/dev/null 2>&1 || { _undo; _tail; echo 'PP_ERR apt-install-failed gcc'; exit 5; }
@@ -619,6 +648,22 @@ for p in "${PKGS[@]}"; do
   echo "PP_ERR apt-install-failed $p"; exit 5
 done
 _built "$kr" || { _tail; echo "PP_ERR dkms-build-failed $kr"; exit 6; }
+
+# proxmox-default-headers follow the default kernel, so a kernel update brings its headers in
+# the same apt run and DKMS builds cetrafs while the kernel is set up; without them the next
+# kernel boots without the module. After the build for the running kernel: they decide nothing
+# of the install, what came of them is a PP_NOTE line
+if _installed "$DEFAULT_HEADERS"; then dh=present
+else
+  c=$(_cand "$DEFAULT_HEADERS")
+  if [ -z "$c" ] || [ "$c" = '(none)' ]; then dh=unavailable
+  elif apt-get install -y --no-install-recommends "$DEFAULT_HEADERS" >>"$tmp/apt.log" 2>&1 && _installed "$DEFAULT_HEADERS"; then
+    dh=installed
+  else dh=failed
+  fi
+fi
+echo "PP_NOTE default-headers $dh"
+_newest "$tmp/apt.log"
 echo "PP_OK installed $(_version cetrafs-dkms) $kr"
 """
 
@@ -636,6 +681,7 @@ def install_script(repo_url=REPO_DEFAULT, key_url=KEY_DEFAULT, fingerprint=KEY_F
         'REPO_URL': shlex.quote(repo_url), 'KEY_URL': shlex.quote(key_url), 'KEY_FPR': fpr,
         'FORCE': '1' if force is True else '0', 'SUITE': SUITE, 'KEYRING': KEYRING,
         'SOURCE_FILE': SOURCE_FILE, 'PACKAGES': ' '.join(PACKAGES), 'PVE_MIN': str(PVE_MIN),
+        'DEFAULT_HEADERS': DEFAULT_HEADERS, 'BUILD_TIMEOUT': str(BUILD_TIMEOUT),
     }
     text = INSTALL_SCRIPT
     for key, val in values.items():
@@ -670,15 +716,38 @@ _INSTALL_ERRORS = {
 }
 
 
+_HEADER_STATES = frozenset(('present', 'installed', 'missing', 'unavailable', 'failed'))
+
+
+def _notes(raw):
+    """(default_headers, built, not_built) of the PP_NOTE lines: the state of
+    proxmox-default-headers (None when the node said none) and the newest kernel DKMS was
+    built for after them, or failed to be."""
+    state, built, failed = None, [], []
+    for ln in raw:
+        parts = ln.split()
+        if len(parts) != 3 or parts[0] != 'PP_NOTE':
+            continue
+        if parts[1] == 'default-headers' and parts[2] in _HEADER_STATES:
+            state = parts[2]
+        elif parts[1] in ('built', 'not-built') and _KREL.fullmatch(parts[2]):
+            (built if parts[1] == 'built' else failed).append(parts[2])
+    return state, built[-2:], failed[-2:]
+
+
 def install_result(rc, out):
     """{'success', 'already_installed', 'version', 'kernel', 'error_code', 'error'} of one node's
-    install answer, plus 'log' (the end of apt's log the script prints with an error). Only the
-    last PP_ line counts; a line nobody printed is no success."""
+    install answer, plus 'log' (the end of apt's log the script prints with an error) and what
+    came of proxmox-default-headers: 'default_headers' (present, installed, unavailable or
+    failed; missing on a node that was installed already and fetched nothing; None when the
+    node said nothing), 'built_also' and 'not_built' (the newest kernel, built or not). Only the last PP_OK or PP_ERR line counts; a line nobody printed is no success."""
     raw = str(out or '').splitlines()
     lines = [ln.strip() for ln in raw if ln.startswith(('PP_OK ', 'PP_ERR '))]
+    state, built, failed = _notes(ln.strip() for ln in raw)
     res = {'success': False, 'already_installed': False, 'version': None, 'kernel': None,
            'error_code': None, 'error': None,
-           'log': [ln[5:].strip()[:200] for ln in raw if ln.startswith('apt: ')][-8:]}
+           'log': [ln[5:].strip()[:200] for ln in raw if ln.startswith('apt: ')][-8:],
+           'default_headers': state, 'built_also': built, 'not_built': failed}
     last = lines[-1].split() if lines else []
     if rc == 0 and len(last) == 4 and last[0] == 'PP_OK' and last[1] in ('installed', 'already_installed'):
         ver, kern = last[2], last[3]
