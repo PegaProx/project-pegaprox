@@ -747,11 +747,11 @@
                 try {
                     const res = await fetcher(`${API_URL}/clusters/${cid}/storage/cetrafs/status`);
                     const data = res ? await res.json().catch(() => null) : null;
-                    if (res && res.ok && data && typeof data === 'object') next = { state: 'ok', data, err: '' };
-                    else if (data && data.error_code === 'cetrafs_read_busy') next = { state: 'error', err: t('cetraReadBusy') };
-                    else next = { state: 'error', err: (data && data.error) || t('cetraReadFailed') };
+                    if (res && res.ok && data && typeof data === 'object') next = { state: 'ok', data, err: '', code: '' };
+                    else if (data && data.error_code === 'cetrafs_read_busy') next = { state: 'error', err: t('cetraReadBusy'), code: 'cetrafs_read_busy' };
+                    else next = { state: 'error', err: (data && data.error) || t('cetraReadFailed'), code: (data && data.error_code) || '' };
                 } catch (e) {
-                    next = { state: 'error', err: t('cetraReadFailed') };
+                    next = { state: 'error', err: t('cetraReadFailed'), code: '' };
                 }
                 if (my !== seq.current) return;
                 setSt(s => ({ ...s, ...next, data: next.data || s.data }));
@@ -793,6 +793,11 @@
             else if (CETRA_CHANGE_ERR[code]) out.head = crFill(t(CETRA_CHANGE_ERR[code]), { id, nodes: cetraList(d.nodes).join(', ') || '-' });
             else out.head = String(d.error || t(op === 'add' ? 'cetraAddFailed' : 'cetraRmFailed'));
             if (code === 'cetrafs_bad_request' && d.error) out.lines.push({ code, text: String(d.error) });
+            // LW Dec 2026 - no conf named it, but a node that was not read may hold one: the server
+            // keeps its row until those nodes answer
+            if (code === 'cetrafs_not_a_datastore' && cetraList(d.unread).length) {
+                out.lines.push({ code: 'unread', text: crFill(t('dcCetraRmUnread'), { nodes: d.unread.join(', ') }) });
+            }
             if (code === 'cetrafs_precheck_failed') {
                 for (const r of cetraList(d.refusals)) {
                     const key = CETRA_REFUSAL[r && r.code];
@@ -866,6 +871,8 @@
                 } catch (e) { /* said below */ }
                 if (res && res.ok && data && data.success) {
                     addToast(crFill(t('cetraRemoved'), { id: sid }), 'success');
+                    // removed, but its note stayed: the generic delete keeps refusing the id
+                    if (cetraList(data.warnings).length) addToast(crFill(t('cetraRowNotDropped'), { id: sid }), 'warning');
                     if (data.content_checked === false) addToast(t('cetraRemovedUnlisted'), 'info');
                     if (cetraList(data.unchecked).length) addToast(crFill(t('cetraRemovedUnchecked'), { nodes: data.unchecked.join(', ') }), 'warning');
                     if (my !== seq.current) return;
@@ -944,11 +951,16 @@
         }
 
         // Datacenter > Storage in the modern layout: what the nodes have of cetrafs. The redesign
-        // draws the same answer as a kit panel with the datastores and their remove (CrDcCetrafs)
-        function CetrafsStatusPanel({ st }) {
+        // draws the same answer as a kit panel (CrDcCetrafs). Both remove a datastore, or the confs a
+        // node kept of one, with the same permissions (gate.remove) and the same dialog state (rm)
+        function CetrafsStatusPanel({ st, gate, rm }) {
             const { t } = useTranslation();
             const [open, setOpen] = useState({});
             const data = st.data;
+            const removable = gate && gate.remove && rm ? [
+                ...cetraList(data && data.datastores).map(d => ({ storage: d && d.storage, nodes: d && d.nodes, orphan: false })),
+                ...cetraList(data && data.orphans).map(o => ({ storage: o && o.storage, nodes: o && o.nodes, orphan: true })),
+            ].filter(r => r.storage) : [];
             const rows = cetraNodeRows(data);
             const state = data && CETRA_STATE[data.state];
             const details = !!(data && data.details);
@@ -1051,6 +1063,19 @@
                                         <span className="text-gray-500">{label}:</span>{' '}{text}
                                     </p>
                                 ))}
+                                {removable.length > 0 && (
+                                    <div className="flex flex-wrap gap-2" data-cetra-removable="">
+                                        {removable.map(r => (
+                                            <button key={`${r.orphan ? 'o' : 'd'}:${r.storage}`} data-cetra-remove={r.storage}
+                                                onClick={() => rm.open(r.storage, { orphan: r.orphan, nodes: cetraList(r.nodes) })}
+                                                className="flex items-center gap-1.5 px-2 py-1 text-xs text-red-400 border border-red-500/30 hover:bg-red-500/20 rounded transition-colors">
+                                                <Icons.Trash />
+                                                {t('cetraRemove')} <span className="font-mono">{r.storage}</span>
+                                                {r.orphan && <span className="text-gray-400">({t('cetraOrphanBadge')})</span>}
+                                            </button>
+                                        ))}
+                                    </div>
+                                )}
                                 {!details && <p className="text-xs text-gray-500" data-cetra-public="">{t('cetraPublicNote')}</p>}
                             </>
                         )}
@@ -1100,7 +1125,8 @@
             );
         }
 
-        // what an add that did not go said (cetraOutcome), in the Add Storage dialog
+        // what an add or a remove that did not go said (cetraOutcome), in the Add Storage dialog and
+        // in the remove dialog of the modern layout
         function CetraOutcomeBox({ out }) {
             const { t } = useTranslation();
             const tone = out.tone === 'warning' ? 'border-yellow-500/50 bg-yellow-900/20 text-yellow-200' : 'border-red-500/50 bg-red-900/30 text-red-200';
@@ -1140,6 +1166,56 @@
                             {rows(out.left, 'data-cetra-outcome-left-line')}
                         </div>
                     )}
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - the remove of a cetrafs datastore (or of the confs a node kept) in the modern
+        // layout. State, request and answers are the redesign's (useCetraRemove, cetraOutcome), only
+        // drawn here: what it does and keeps, the id typed to arm it, a refusal stays in the dialog
+        function CetraRemoveDialog({ rm }) {
+            const { t } = useTranslation();
+            if (!rm || !rm.shown) return null;
+            const id = rm.sid;
+            const title = crFill(t('cetraRmTitle'), { id });
+            return (
+                <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60" data-cetra-rm={id}>
+                    <div className="w-full max-w-2xl bg-proxmox-card border border-proxmox-border rounded-xl p-6 max-h-[90vh] overflow-y-auto"
+                        role="dialog" aria-modal="true" aria-label={title}>
+                        <h3 className="text-lg font-semibold text-white mb-4 flex items-center gap-2">
+                            <span className="text-red-400"><Icons.Trash /></span>
+                            {title}
+                            <CetraBadge />
+                        </h3>
+                        <div className="space-y-3 text-sm">
+                            <p className="text-gray-300">
+                                {rm.orphan ? crFill(t('cetraRmOrphanText'), { id, nodes: cetraList(rm.nodes).join(', ') || '-' }) : crFill(t('cetraRmText'), { id })}
+                            </p>
+                            <p className="text-gray-400" data-cetra-rm-keeps="">{t('cetraRmKeeps')}</p>
+                            <div>
+                                <label htmlFor="cetra-rm-typed" className="block text-xs text-gray-400 mb-1">{crFill(t('cetraRmType'), { id })}</label>
+                                <input id="cetra-rm-typed" value={rm.typed || ''} disabled={rm.busy} onChange={e => rm.type(e.target.value)}
+                                    autoComplete="off" spellCheck={false} data-cetra-rm-typed=""
+                                    className="w-full bg-proxmox-dark border border-proxmox-border rounded px-3 py-2 text-white font-mono disabled:opacity-50" />
+                            </div>
+                            {rm.busy && (
+                                <p className="text-gray-400 flex items-center gap-2" data-cetra-rm-busy="">
+                                    <span className="inline-flex animate-spin"><Icons.RotateCw /></span>
+                                    {t('cetraRemovingLong')}
+                                </p>
+                            )}
+                            {rm.fail && !rm.busy && <CetraOutcomeBox out={rm.fail} />}
+                        </div>
+                        <div className="flex gap-2 justify-end pt-4">
+                            <button onClick={rm.close} disabled={rm.busy} data-cetra-rm-cancel=""
+                                className="px-4 py-2 bg-proxmox-dark hover:bg-proxmox-hover rounded disabled:opacity-50">{t('cancel')}</button>
+                            <button onClick={rm.go} disabled={rm.busy || rm.typed !== id} data-cetra-rm-go=""
+                                className="flex items-center gap-2 px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded disabled:opacity-50">
+                                <Icons.Trash />
+                                {rm.busy ? t('cetraRemoving') : t('cetraRemove')}
+                            </button>
+                        </div>
+                    </div>
                 </div>
             );
         }
@@ -1766,13 +1842,21 @@
             const cetraManaged = (sid) => cetraIds.includes(sid);
             const cetraShown = cetraMay.view && (cetra.asked || (Array.isArray(storage) && storage.some(s => s.type === 'cetrafs'
                 || cetraManaged(s.storage) || (cetraMountShaped(s) && !ocfs2Managed(s.storage)))));
+            // LW Dec 2026 - the CetraFS entry of Corporate Redesigned (cr_cetrafs.js), there while the
+            // cluster has a datastore row or a storage of the plugin type; Storage stands in for it otherwise
+            const cetraMenu = useCrCetraMenu(clusterId, authFetch, isCorpRedesigned && cetraMay.view);
+            const cetraView = cetraMenu.shown;
+            useEffect(() => { if (activeSection === 'cetrafs' && cetraMenu.known && !cetraView) setActiveSection('storage'); },
+                [cetraView, cetraMenu.known, activeSection]);
             const cetraRm = useCetraRemove(clusterId, authFetch, t, addToast, () => { refreshStorage(); cetra.read(); });
             const cetraScripts = useCetraScripts(clusterId, authFetch, t, addToast, () => cetra.read());
-            // the redesign removes a known datastore, the other layouts say where that is done
+            // a known datastore goes with its mounts in either layout, never through the generic delete
+            // LW Dec 2026 - the trash of a Modern row lands here: removed as the redesign does it, with
+            // the same permissions, or the account hears which ones it lacks
             cetraDeleteGuard.current = (sid) => {
                 if (!cetraManaged(sid)) return false;
-                if (isCorpRedesigned) cetraRm.open(sid);
-                else addToast(t('cetraRemoveInCr'), 'warning');
+                if (cetraMay.remove) cetraRm.open(sid);
+                else addToast(t('cetraNeedsRemove'), 'warning');
                 return true;
             };
             // the add of a datastore: { busy, fail } in the Add Storage dialog. It can take minutes,
@@ -1811,6 +1895,7 @@
                 { id: 'options', labelKey: 'options', icon: Icons.Settings, descKey: 'options' },
                 { id: 'storage', labelKey: 'storage', icon: Icons.HardDrive, descKey: 'storage' },
                 ocView && { id: 'ocfs2', labelKey: 'ocfs2Nav', icon: Icons.Layers, descKey: 'ocfs2' },
+                cetraView && { id: 'cetrafs', labelKey: 'cetraStatusTitle', icon: CrCetraIcon, descKey: 'cetrafs', badgeKey: 'cetraBadge' },
                 { id: 'mappings', labelKey: 'rmTitle', icon: Icons.Link, descKey: 'mappings' },
                 { id: 'sdn', labelKey: 'sdn', icon: Icons.Network, descKey: 'sdn' },
                 { id: 'backup', labelKey: 'backup', icon: Icons.Clock, descKey: 'backup' },
@@ -2077,6 +2162,8 @@
             // NS: Dedicated function to refresh only storage list without full reload
             const refreshStorage = async () => {
                 readOcfs2Stores();
+                // an add or a remove of a cetrafs datastore may bring or take the CetraFS entry
+                cetraMenu.read();
                 try {
                     const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/storage`);
                     if (res?.ok) {
@@ -2655,6 +2742,8 @@
                     addToast(crFill(t('cetraAdded'), { id: data.storage || form.storage, nodes: cetraList(data.nodes).join(', ') || '-' }), 'success');
                     const left = cetraList(data.skipped).map(x => x && x.node).filter(Boolean);
                     if (left.length) addToast(crFill(t('cetraAddedSkipped'), { nodes: left.join(', ') }), 'warning');
+                    // the datastore is there, but PegaProx did not note it (its database refused)
+                    if (cetraList(data.warnings).length) addToast(crFill(t('cetraRowNotNoted'), { id: data.storage || form.storage }), 'warning');
                     if (my !== cetraAddSeq.current) return;
                     setCetraAdd({ busy: false, fail: null });
                     setShowAddStorage(false);
@@ -3160,6 +3249,7 @@
                                     className={`corp-subnav-item ${activeSection === section.id ? 'active' : ''}`} style={{display: 'flex', alignItems: 'center', gap: 6}}>
                                     <section.icon style={{width: 14, height: 14, flexShrink: 0}} />
                                     <span>{t(section.labelKey)}</span>
+                                    {section.badgeKey && <span data-cr-dc-nav-badge={section.id}><CrBadge tone="warning" dot={false}>{t(section.badgeKey)}</CrBadge></span>}
                                 </button>
                             ))}
                         </div>
@@ -3270,6 +3360,7 @@
                                 >
                                     <section.icon style={{width: 14, height: 14, flexShrink: 0}} />
                                     <span>{t(section.labelKey)}</span>
+                                    {section.badgeKey && <span data-cr-dc-nav-badge={section.id}><CrBadge tone="warning" dot={false}>{t(section.badgeKey)}</CrBadge></span>}
                                 </button>
                             ))}
                         </div>
@@ -3895,6 +3986,12 @@
                                                         </td>
                                                         <td className="p-3">
                                                             <div className="flex gap-1">
+                                                                {/* LW Dec 2026 - a cetrafs datastore keeps its nodes, path and mount check: not edited here, as in Corporate */}
+                                                                {cetraManaged(s.storage) ? (
+                                                                    <span className="p-1.5 text-gray-500 opacity-50 cursor-not-allowed" title={t('cetraEditNo')} data-cetra-ds-edit={s.storage}>
+                                                                        <Icons.Cog />
+                                                                    </span>
+                                                                ) : (
                                                                 <button 
                                                                     onClick={() => {
                                                                         setNewStorage({...s, enabled: !s.disable});
@@ -3905,6 +4002,7 @@
                                                                 >
                                                                     <Icons.Cog />
                                                                 </button>
+                                                                )}
                                                                 {ocfs2Managed(s.storage) ? (
                                                                     <span className="p-1.5 text-gray-500" title={t('ocfs2DeleteInPanel')} data-ocfs2-managed={s.storage}>
                                                                         <Icons.Lock />
@@ -3917,7 +4015,8 @@
                                                                     <button
                                                                         onClick={() => deleteStorage(s.storage)}
                                                                         className="p-1.5 hover:bg-red-500/20 rounded text-red-400 transition-colors"
-                                                                        title={t('delete')}
+                                                                        title={cetraManaged(s.storage) ? t(cetraMay.remove ? 'cetraRemove' : 'cetraNeedsRemove') : t('delete')}
+                                                                        data-cetra-ds-remove={cetraManaged(s.storage) ? s.storage : undefined}
                                                                     >
                                                                         <Icons.Trash />
                                                                     </button>
@@ -3933,7 +4032,8 @@
                                 )}
 
                                 {/* LW Dec 2026 - only while the cluster has a cetrafs storage or the status was asked for */}
-                                {!isCorporate && cetraShown && <CetrafsStatusPanel st={cetra} />}
+                                {!isCorporate && cetraShown && <CetrafsStatusPanel st={cetra} gate={cetraMay} rm={cetraRm} />}
+                                {!isCorporate && <CetraRemoveDialog rm={cetraRm} />}
 
                                 {/* Multipath Easy Setup */}
                                 {!isCorpRedesigned && (
@@ -5153,6 +5253,15 @@
                         {activeSection === 'ocfs2' && isCorpRedesigned && (
                             <CrBoundary key={clusterId} id="dc-ocfs2">
                                 <CrOcfs2 key={clusterId} clusterId={clusterId} onJobEnd={refreshStorage} />
+                            </CrBoundary>
+                        )}
+
+                        {/* LW Dec 2026 - cetrafs (highly experimental), a view of its own in Corporate Redesigned */}
+                        {activeSection === 'cetrafs' && isCorpRedesigned && !cetraMenu.known && <CrNcState id="dc-cetrafs-wait" kind="loading" />}
+                        {activeSection === 'cetrafs' && isCorpRedesigned && cetraView && (
+                            <CrBoundary key={clusterId} id="dc-cetrafs">
+                                <CrCetrafs key={clusterId} clusterId={clusterId} st={cetra} menu={cetraMenu} fetcher={authFetch} addToast={addToast}
+                                    onChanged={refreshStorage} />
                             </CrBoundary>
                         )}
 

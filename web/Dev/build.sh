@@ -96,6 +96,7 @@ SRC_FILES=(
     cr_images.js
     cr_ocfs2.js
     cr_ocfs2_ops.js
+    cr_cetrafs.js
     cr_create.js
     cr_esxi.js
     cr_esxi_runs.js
