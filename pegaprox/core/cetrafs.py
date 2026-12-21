@@ -54,7 +54,8 @@ KERNEL_MAX = (7, 3)
 
 PACKAGES = ('cetrafs-dkms', 'cetrafs-tools')
 # follows the default kernel, so a kernel update brings its headers: installed after the
-# packages, never deciding the install (install_result reads what came of it)
+# packages when apt brings nothing but headers with them, never deciding the install
+# (install_result reads what came of it)
 DEFAULT_HEADERS = 'proxmox-default-headers'
 # the upstream storage plugin and the package that patches pve-manager's index.html.tpl for
 # it: PegaProx installs neither, the status only reads whether a node has them
@@ -652,14 +653,25 @@ _built "$kr" || { _tail; echo "PP_ERR dkms-build-failed $kr"; exit 6; }
 # proxmox-default-headers follow the default kernel, so a kernel update brings its headers in
 # the same apt run and DKMS builds cetrafs while the kernel is set up; without them the next
 # kernel boots without the module. After the build for the running kernel: they decide nothing
-# of the install, what came of them is a PP_NOTE line
+# of the install, what came of them is a PP_NOTE line. Only when apt would bring nothing but
+# headers with them: on a node whose kernel is behind the repository they upgraded the kernel
+# meta package and brought the newer kernel along (lab, 21.12.2026), and the install of a
+# storage never picks the kernel a node boots next (held)
 if _installed "$DEFAULT_HEADERS"; then dh=present
 else
   c=$(_cand "$DEFAULT_HEADERS")
   if [ -z "$c" ] || [ "$c" = '(none)' ]; then dh=unavailable
-  elif apt-get install -y --no-install-recommends "$DEFAULT_HEADERS" >>"$tmp/apt.log" 2>&1 && _installed "$DEFAULT_HEADERS"; then
-    dh=installed
-  else dh=failed
+  elif ! sim=$(apt-get -s install -y --no-install-recommends "$DEFAULT_HEADERS" 2>>"$tmp/apt.log"); then dh=failed
+  else
+    # every package the run would touch but the headers; grep reads it all (a -q would leave
+    # awk to a SIGPIPE, and pipefail would take that for no match)
+    other=$(printf '%s\n' "$sim" | awk '$1 == "Inst" || $1 == "Remv" || $1 == "Purg" { print $2 }' \
+            | grep -vE '^(proxmox-default-headers|proxmox-headers-[0-9]+[.][0-9]+([.][0-9]+-[0-9]+-pve)?)$' || true)
+    if [ -n "$other" ]; then dh=held
+    elif apt-get install -y --no-install-recommends "$DEFAULT_HEADERS" >>"$tmp/apt.log" 2>&1 && _installed "$DEFAULT_HEADERS"; then
+      dh=installed
+    else dh=failed
+    fi
   fi
 fi
 echo "PP_NOTE default-headers $dh"
@@ -716,7 +728,7 @@ _INSTALL_ERRORS = {
 }
 
 
-_HEADER_STATES = frozenset(('present', 'installed', 'missing', 'unavailable', 'failed'))
+_HEADER_STATES = frozenset(('present', 'installed', 'missing', 'held', 'unavailable', 'failed'))
 
 
 def _notes(raw):
@@ -739,8 +751,9 @@ def install_result(rc, out):
     """{'success', 'already_installed', 'version', 'kernel', 'error_code', 'error'} of one node's
     install answer, plus 'log' (the end of apt's log the script prints with an error) and what
     came of proxmox-default-headers: 'default_headers' (present, installed, unavailable or
-    failed; missing on a node that was installed already and fetched nothing; None when the
-    node said nothing), 'built_also' and 'not_built' (the newest kernel, built or not). Only the last PP_OK or PP_ERR line counts; a line nobody printed is no success."""
+    failed; held when apt would bring more than headers with them, a newer kernel; missing on
+    a node that was installed already and fetched nothing; None when the node said nothing),
+    'built_also' and 'not_built' (the newest kernel, built or not). Only the last PP_OK or PP_ERR line counts; a line nobody printed is no success."""
     raw = str(out or '').splitlines()
     lines = [ln.strip() for ln in raw if ln.startswith(('PP_OK ', 'PP_ERR '))]
     state, built, failed = _notes(ln.strip() for ln in raw)

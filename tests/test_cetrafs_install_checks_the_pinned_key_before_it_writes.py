@@ -187,8 +187,24 @@ _STUBS = {
           *" --dearmor "*) while [ $# -gt 0 ]; do [ "$1" = --output ] && out=$2; shift; done; : > "$out" ;;
         esac'''),
     'install': 'echo "install $*" >> "$CALLS"',
+    # -s: what apt would do. Headers only by default; FAKE_SIM_KERNEL puts the newer kernel of a
+    # node that is behind first, then many header lines (more than a pipe holds)
     'apt-get': textwrap.dedent('''\
         echo "apt-get $*" >> "$CALLS"
+        if [ "$1" = -s ]; then
+          [ -n "${FAKE_SIM_FAIL:-}" ] && exit 100
+          if [ -n "${FAKE_SIM_KERNEL:-}" ]; then
+            echo 'Inst proxmox-kernel-7.0 [7.0.14-30] (7.0.14-35 Proxmox:stable [amd64])'
+            echo 'Inst proxmox-kernel-7.0.14-35-pve-signed (7.0.14-35 Proxmox:stable [amd64])'
+            for i in $(seq 1 6000); do echo 'Inst proxmox-headers-7.0.14-35-pve (7.0.14-35 Proxmox:stable [amd64])'; done
+          fi
+          [ -n "${FAKE_SIM_REMOVE:-}" ] && echo 'Remv pve-headers (8.4.0)'
+          echo 'Inst proxmox-default-headers (2.1.0 Proxmox:stable [amd64])'
+          echo 'Inst proxmox-headers-7.0 (7.0.14-35 Proxmox:stable [amd64])'
+          echo 'Inst proxmox-headers-7.0.14-35-pve (7.0.14-35 Proxmox:stable [amd64])'
+          echo 'Conf proxmox-default-headers (2.1.0 Proxmox:stable [amd64])'
+          exit 0
+        fi
         case " $* " in
           *" proxmox-default-headers "*) [ -n "${FAKE_DH_FAIL:-}" ] && exit 100; : > "$CALLS.dh" ;;
         esac
@@ -518,3 +534,30 @@ def test_what_came_of_the_default_headers_is_read_from_the_notes():
 def test_a_note_that_is_not_one_of_ours_is_left_out(line):
     r = cetrafs.install_result(0, f'{line}\nPP_OK installed 0.11.1 7.0.14-26-pve\n')
     assert r['success'] and r['default_headers'] is None and r['built_also'] == [] and r['not_built'] == []
+
+
+@pytest.mark.parametrize('fake', [{'sim_kernel': '1'}, {'sim_remove': '1'}])
+def test_headers_that_would_bring_a_kernel_or_take_a_package_are_held(stubbed, fake):
+    # a node behind the repository: the headers upgraded the kernel meta package and brought the
+    # newer kernel along (lab, 21.12.2026). The install of a storage never picks the next kernel
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', nodh='1', **fake)
+    assert 'PP_NOTE default-headers held' in _notes(r.stdout), r.stdout
+    assert not _apt_installs(calls, 'proxmox-default-headers'), calls
+    sims = [ln for ln in calls.splitlines() if ln.startswith('apt-get -s install')]
+    assert sims and sims[0].split()[-1] == 'proxmox-default-headers' and '--no-install-recommends' in sims[0]
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_OK installed ') and r.returncode == 0, r.stdout
+
+
+def test_headers_alone_are_simulated_first_and_then_installed(stubbed):
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', nodh='1')
+    lines = calls.splitlines()
+    sim = [i for i, ln in enumerate(lines) if ln.startswith('apt-get -s install')]
+    inst = _apt_installs(calls, 'proxmox-default-headers')
+    assert sim and inst and sim[0] < inst[0], calls
+    assert 'PP_NOTE default-headers installed' in _notes(r.stdout)
+
+
+def test_a_simulation_apt_refuses_installs_nothing(stubbed):
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', nodh='1', sim_fail='1')
+    assert 'PP_NOTE default-headers failed' in _notes(r.stdout) and not _apt_installs(calls, 'proxmox-default-headers')
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_OK installed ') and r.returncode == 0
