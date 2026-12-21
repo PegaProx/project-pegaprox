@@ -12,6 +12,7 @@ MK Dec 2026
 """
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -72,7 +73,7 @@ def test_a_node_with_everything_in_place_reads_whole():
     assert f['dkms']['running'] is True
     assert f['next_kernel'] == KERNEL and f['next_kernel_source'] == 'pin'
     assert f['mounts'] == [{'device': 'dm-3', 'target': f'/mnt/pve/{SID}', 'fenced': False, 'stopped': 'none',
-                            'corruptions': 0}]
+                            'corruptions': 0, 'hung': False}]
     assert f['bundle'] == {'present': True, 'version': SHIP['version'], 'sha256': SHIP['sha256']}
     assert f['confs'] == {SID: {'storage': SID, 'device': DEV, 'uuid': UUID, 'mountpoint': f'/mnt/pve/{SID}'}}
     assert f['units'] == {SID: {'active': 'active', 'enabled': 'enabled'}}
@@ -145,6 +146,17 @@ def test_the_mounts_are_unknown_when_findmnt_failed_or_said_too_much():
 def test_a_mount_whose_info_could_not_be_read_is_unknown():
     f = facts(answer(info_rc=['dm-3 2']))
     assert f['mounts'][0]['fenced'] is None and f['mounts'][0]['corruptions'] is None
+
+
+def test_a_mount_whose_info_did_not_answer_is_said_to_hang_and_is_unknown_not_fine():
+    # the info waits for the device: a path that is down and queues holds the read
+    f = facts(answer(info_rc=['dm-3 hung'], info=[]))
+    assert f['mounts'][0]['hung'] is True and f['mounts'][0]['fenced'] is None
+    res = ev(both(info_rc=['dm-3 hung'], info=[]))
+    assert res['state'] == 'unknown' and items(res, 'cetrafs_mount_stopped') == []
+    why = [u['why'] for u in res['unknown'] if u['node'] == 'n1' and u['what'] == 'mount']
+    assert why and 'did not answer within 5 s' in why[0] and 'I/O on dm-3' in why[0]
+    assert not facts(answer(info_rc=['dm-3 2']))['mounts'][0]['hung']
 
 
 def test_the_storage_cfg_ids_are_kept_only_when_they_are_ids():
@@ -228,7 +240,7 @@ def test_a_bind_mount_of_a_stopped_volume_still_reads_as_stopped():
 def test_the_status_script_reads_the_info_of_a_device_once():
     s = cetrafs.STATUS_SCRIPT
     loop = s[s.index('findmnt -rn -t cetrafs'):s.index("PegaProx's own")]
-    assert 'seen' in loop and loop.index('_p mount') < loop.index('seen') < loop.index('/proc/fs/cetrafs/')
+    assert 'seen' in loop and loop.index('_p mount') < loop.index('seen') < loop.index('_info "$d"')
 
 
 def test_dkms_that_did_not_answer_and_no_modinfo_leave_the_module_unknown():
@@ -523,7 +535,40 @@ def test_the_status_script_never_reads_the_device_or_changes_anything():
     for word in ('dd ', 'blkid', 'wipefs', 'hexdump', 'od ', 'cat /dev', '< /dev/', 'modprobe', 'caw-probe',
                  'udevadm', 'systemctl start', 'systemctl stop', 'systemctl enable', 'mount -', 'umount'):
         assert word not in s, word
-    assert '/proc/fs/cetrafs/$d/info' in s and 'systemctl show -p Id,ActiveState,UnitFileState' in s
+    assert '/proc/fs/cetrafs/$1/info' in s and 'systemctl show -p Id,ActiveState,UnitFileState' in s
+
+
+def _info_run(tmp_path, grep_body):
+    """INFO_FUNCTION through a real bash, with a grep of our own and a timeout that never kills it."""
+    (tmp_path / 'timeout').write_text('#!/bin/bash\nshift 3\nexec "$@"\n')
+    (tmp_path / 'grep').write_text('#!/bin/bash\n' + grep_body)
+    for name in ('timeout', 'grep'):
+        (tmp_path / name).chmod(0o755)
+    t0 = time.monotonic()
+    r = subprocess.run(['bash', '-c', cetrafs.INFO_FUNCTION + '_info sdx; echo "rc=$INFO_RC"; printf %s "$INFO"'],
+                       capture_output=True, text=True, timeout=20,
+                       env={'PATH': f'{tmp_path}:/usr/bin:/bin', 'LC_ALL': 'C'})
+    return r, time.monotonic() - t0
+
+
+@pytest.mark.skipif(shutil.which('bash') is None, reason='no bash')
+def test_an_info_that_answers_is_read_with_its_exit_code(tmp_path):
+    r, _took = _info_run(tmp_path, "printf 'fenced: no\\nstopped: none\\ncorruptions: 0\\n'\n")
+    assert r.stdout.splitlines() == ['rc=0', 'fenced: no', 'stopped: none', 'corruptions: 0'], r.stderr
+
+
+@pytest.mark.skipif(shutil.which('bash') is None, reason='no bash')
+def test_an_info_read_no_signal_ends_is_left_behind_and_the_script_goes_on(tmp_path):
+    # a read waiting on a device whose path queues ends with no signal; it must hold nothing of
+    # the script, or the answer of the node waits as long as the path hangs
+    pid = tmp_path / 'pid'
+    r, took = _info_run(tmp_path, f"echo $$ > {pid}\ntrap '' TERM INT HUP\nsleep 15\n")
+    try:
+        assert r.stdout.splitlines() == ['rc=hung'], r.stderr
+        assert took < 12
+    finally:
+        if pid.exists():
+            subprocess.run(['kill', '-9', pid.read_text().strip()], capture_output=True)
 
 
 @pytest.mark.skipif(shutil.which('bash') is None, reason='no bash')

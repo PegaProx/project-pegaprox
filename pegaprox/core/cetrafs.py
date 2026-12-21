@@ -711,6 +711,29 @@ def _boot_reader():
 
 BOOT_FUNCTION = _boot_reader()
 
+# The module reads a block of the device for the info of a mount, so while the I/O of the device
+# hangs (a path that is down and queues) that read waits with it, where no signal ends it: on a
+# real node a status of 90 s, the node unreadable. _info waits INFO_WAIT seconds for it and then
+# says hung, leaving the reader behind with nothing of the script open (stdin, stdout and stderr
+# point elsewhere), so the answer of the node is not held up.
+INFO_WAIT = 5
+INFO_FUNCTION = r"""_info() {
+  local fd line st
+  INFO=; INFO_RC=-
+  exec {fd}< <(exec </dev/null 2>/dev/null
+    timeout -k 1 __WAIT__ grep -E '^(fenced|stopped|corruptions):' "/proc/fs/cetrafs/$1/info"
+    echo "PP_INFO_RC $?")
+  while :; do
+    IFS= read -r -t __READ__ -u "$fd" line; st=$?
+    if [ "$st" -gt 128 ]; then INFO_RC=hung; break; fi
+    [ "$st" = 0 ] || break
+    case $line in "PP_INFO_RC "*) INFO_RC=${line#PP_INFO_RC }; break ;; esac
+    INFO+="$line"$'\n'
+  done
+  exec {fd}<&-
+}
+""".replace('__WAIT__', str(INFO_WAIT)).replace('__READ__', str(INFO_WAIT + 1))
+
 _STATUS_BODY = r"""export LC_ALL=C
 _p() { local v=${2//[![:print:]]/?}; printf '%s=%s\n' "$1" "${v:0:600}"; }
 echo '__HEADER__'
@@ -754,7 +777,8 @@ fi
 # the module the running kernel would load, built by DKMS or put there by hand
 v=$(timeout 10 modinfo -F version cetrafs 2>/dev/null | head -n 1)
 _p module_file "${v:--}"
-# the info of a mount answers without device I/O; the device itself is never read here
+# the device itself is never read here; the info of a mount is read by _info, which does not
+# wait for one whose path hangs
 o=$(timeout 10 findmnt -rn -t cetrafs -o MAJ:MIN,TARGET 2>/dev/null); rc=$?
 _p mounts_rc "$rc"
 n=0; seen=' '
@@ -767,9 +791,9 @@ while read -r mm tgt; do
   # a bind of the mount (an LXC mount point) is a row of its own on the same device
   case $seen in *" $d "*) continue ;; esac
   seen="$seen$d "
-  i=$(timeout 5 grep -E '^(fenced|stopped|corruptions):' "/proc/fs/cetrafs/$d/info" 2>/dev/null)
-  _p info_rc "$d $?"
-  while IFS=': ' read -r k v; do [ -n "$k" ] && _p info "$d $k ${v%% *}"; done <<< "$i"
+  _info "$d"
+  _p info_rc "$d $INFO_RC"
+  while IFS=': ' read -r k v; do [ -n "$k" ] && _p info "$d $k ${v%% *}"; done <<< "$INFO"
 done <<< "$o"
 # PegaProx's own: the stamp of the node bundle, the datastore confs and their units
 if [ -f __BUNDLE_CONF__ ]; then
@@ -849,6 +873,7 @@ def _status_script():
                      ('BUNDLE_CONF', BUNDLE_CONF), ('CONF_DIR', CONF_DIR), ('CONFS_MAX', str(CONFS_MAX)),
                      ('BUNDLE_PATHS', ' '.join(p for _s, p, _m in BUNDLE_FILES))):
         text = text.replace(f'__{key}__', val)
+    text = INFO_FUNCTION + text
     if BOOT_FUNCTION:
         text = BOOT_FUNCTION + text + _STATUS_BOOT
     return text + f"echo '{SENTINEL}'\n"
@@ -969,28 +994,32 @@ def parse_info(lines):
 
 
 def _mounts(multi, single):
-    """[{'device', 'target', 'fenced', 'stopped', 'corruptions'}] or None when not known."""
+    """[{'device', 'target', 'fenced', 'stopped', 'corruptions', 'hung'}] or None when not known;
+    hung: the info of the mount did not answer within INFO_WAIT seconds."""
     if _int(single.get('mounts_rc')) not in (0, 1) or multi.get('mount') is None or multi.get('info') is None \
             or multi.get('info_rc') is None:
         return None
     info = parse_info(multi['info'])
-    read = {}
+    read, hung = {}, set()
     for ln in multi['info_rc']:
         parts = ln.split(' ')
         if len(parts) == 2 and _DEVNAME.fullmatch(parts[0]):
             read[parts[0]] = _int(parts[1])
+            if parts[1] == 'hung':
+                hung.add(parts[0])
     out = []
     for ln in multi['mount']:
         dev, _sp, target = ln.partition(' ')
         if not target.startswith('/') or not re.fullmatch(r'[\x21-\x7e]{1,4096}', target):
             return None
         if dev == '-' or not _DEVNAME.fullmatch(dev):
-            out.append({'device': None, 'target': target, 'fenced': None, 'stopped': None, 'corruptions': None})
+            out.append({'device': None, 'target': target, 'fenced': None, 'stopped': None, 'corruptions': None,
+                        'hung': False})
             continue
         # grep says 1 for an info without these lines, 2 for none to read: both unknown
         got = info.get(dev) if read.get(dev) == 0 else None
         got = got or {'fenced': None, 'stopped': None, 'corruptions': None}
-        out.append(dict(got, device=dev, target=target))
+        out.append(dict(got, device=dev, target=target, hung=dev in hung))
     return out
 
 
@@ -1467,7 +1496,10 @@ def _mount_items(n, f, paths, items, unk):
     for m in mounts:
         sid = paths.get(_norm(m.get('target')))
         dev = m.get('device')
-        if m.get('fenced') is None:
+        if m.get('fenced') is None and m.get('hung'):
+            unk(n, 'mount', f"the state of the cetrafs mount on {m.get('target')} did not answer within {INFO_WAIT} s: "
+                            f"the module waits for I/O on {dev}, a path to the LUN is down and queues")
+        elif m.get('fenced') is None:
             unk(n, 'mount', f"the state of the cetrafs mount on {m.get('target')} could not be read")
         elif m['fenced']:
             reason = m.get('stopped') if m.get('stopped') in STOP_REASONS else 'unknown'
