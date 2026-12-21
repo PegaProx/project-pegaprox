@@ -34,7 +34,8 @@ def _readme_lines():
 def test_the_guide_ships_and_the_readme_links_it_once():
     manifest = json.loads(_read('version.json'))['update_files']
     assert manifest.count('docs/cetrafs.md') == 1
-    for mod in ('pegaprox/core/cetrafs.py', 'pegaprox/core/cetrafs_flows.py', 'pegaprox/api/cetrafs.py',
+    for mod in ('pegaprox/core/cetrafs.py', 'pegaprox/core/cetrafs_flows.py', 'pegaprox/core/cetrafs_state.py',
+                'pegaprox/api/cetrafs.py',
                 'pegaprox/api/cetrafs_openapi.py'):
         assert manifest.count(mod) == 1, mod
     lines = _readme_lines()

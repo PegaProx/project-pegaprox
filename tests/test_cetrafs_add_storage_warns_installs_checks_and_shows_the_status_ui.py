@@ -182,7 +182,7 @@ def test_every_code_the_server_can_send_has_words():
     assert set(_js_list(DC, 'CETRA_NOTHING_DONE')) <= change
     # the status
     assert set(_js_map(DC, 'CETRA_WHY')) == set(cetrafs.STOP_REASONS)
-    whats = set(re.findall(r"unk\([^,()]+, '([a-z.]+)'", core))
+    whats = set(re.findall(r"unk\([^,()]+, '([a-z._]+)'", core))
     assert whats and whats == set(_js_map(DC, 'CETRA_WHAT'))
     items = DC[DC.index('function cetraItemText('):DC.index('function cetraUnknownText(')]
     assert set(re.findall(r"case '(cetrafs_\w+)'", items)) == set(cetrafs.ITEMS)
@@ -304,7 +304,8 @@ def _unit(sid, state='active'):
 
 def _scene():
     """The facts of Testi: pve1 fine but its next kernel has no build, the path of its mount of
-    cetra-b hung, with a conf left over (gone1); pve2 on 6.8 without module, with old node scripts and a failed unit; pve3 offline;
+    cetra-b hung with no path of its multipath map left, one of two paths of the other mount down,
+    with a conf left over (gone1); pve2 on 6.8 without module, with old node scripts and a failed unit; pve3 offline;
     pve4 boots 7.4 next, runs another module version, its mount of san-cetra stopped with damage
     and cetra-b still waiting for its row."""
     c1, c2 = conf_line(SID, device=DEVICE), conf_line(SID2, device=DEV2, uuid=UUID.replace('42a', '43a'))
@@ -313,6 +314,7 @@ def _scene():
         'pve1': cetrafs.node_facts('pve1', answer(
             conf=[c1, c2, c3], unit=[_unit(SID), _unit(SID2), _unit(ORPHAN)],
             mount=[f'dm-3 /mnt/pve/{SID}', f'dm-4 /mnt/pve/{SID2}'], info_rc=['dm-3 0', 'dm-4 hung'],
+            paths=['dm-3 1 2', 'dm-4 0 2'],
             info=['dm-3 fenced no', 'dm-3 stopped none', 'dm-3 corruptions 0'], boot=_boot(KERNEL, '7.2.5-1-pve'))),
         'pve2': cetrafs.node_facts('pve2', answer(
             kernel='6.8.12-4-pve', module='no', module_version='-', module_file='-', dkms=[], conf=[c1],
@@ -868,6 +870,9 @@ def test_runtime_the_status_block_reads_when_asked_and_names_every_item(open_app
             'pinned, install proxmox-headers-7.2.5-1-pve and run dkms autoinstall -k 7.2.5-1-pve.') in text
     assert 'A cetrafs mount on pve4 has stopped (lease ran out): every I/O on it fails until it is mounted again.' in text
     assert _fill('cetraItemHung', node='pve1') in text and f'dm-4 on /mnt/pve/{SID2}' in text
+    # the paths of the multipath maps: none left under cetra-b, one of two under the other
+    assert _fill('cetraItemPathsDown', node='pve1') in text
+    assert _fill('cetraItemPathsDegraded', node='pve1', active=1, total=2) in text
     assert f'dm-7 on /mnt/pve/{SID}' in text
     assert 'cetrafs counted 2 corruption(s) on a volume on pve4' in text
     assert _fill('cetraItemVersions', storage=SID, nodes='pve1, pve4') in text and 'pve4 0.12.0+src.1' in text

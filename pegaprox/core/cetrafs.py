@@ -120,6 +120,8 @@ ITEMS = {
     'cetrafs_scripts_outdated': 'warning',
     'cetrafs_mount_stopped': 'critical',
     'cetrafs_mount_hung': 'critical',
+    'cetrafs_paths_down': 'critical',
+    'cetrafs_paths_degraded': 'warning',
     'cetrafs_corruptions': 'critical',
     'cetrafs_plugin_storage': 'info',
 }
@@ -135,6 +137,8 @@ PUBLIC_TEXT = {
     'cetrafs_scripts_outdated': 'A node of a cetrafs datastore has no node scripts of this PegaProx version.',
     'cetrafs_mount_stopped': 'A cetrafs mount has stopped; every I/O on it fails.',
     'cetrafs_mount_hung': 'A cetrafs mount waits for its device: a path to its LUN hangs.',
+    'cetrafs_paths_down': 'No path of the multipath device under a cetrafs mount works.',
+    'cetrafs_paths_degraded': 'A path of the multipath device under a cetrafs mount is down.',
     'cetrafs_corruptions': 'cetrafs found damaged metadata on a volume.',
     'cetrafs_plugin_storage': 'A storage of the upstream cetrafs plugin type is configured; PegaProx does not '
                               'manage it.',
@@ -958,6 +962,13 @@ while read -r mm tgt; do
   # a bind of the mount (an LXC mount point) is a row of its own on the same device
   case $seen in *" $d "*) continue ;; esac
   seen="$seen$d "
+  # a multipath map under the mount: how many of its paths work, from the map's status in the
+  # kernel (no I/O on the device). With no path left its I/O waits while the map queues and then
+  # fails, and cetrafs itself still calls the mount fine (lab, 21.12.2026)
+  if grep -qs '^mpath-' "/sys/block/$d/dm/uuid"; then
+    st=$(timeout 5 dmsetup status --target multipath "$(cat "/sys/block/$d/dm/name" 2>/dev/null)" 2>/dev/null)
+    _p paths "$d $(grep -oE '[0-9]+:[0-9]+ A' <<< "$st" | wc -l) $(grep -oE '[0-9]+:[0-9]+ [AF]' <<< "$st" | wc -l)"
+  fi
   # the info reads share one budget: past it a mount is said as not read (unknown), so that
   # many hanging ones do not take the whole answer past the status deadline
   if [ $((SECONDS - t0)) -ge __INFO_BUDGET__ ]; then _p info_rc "$d late"; continue; fi
@@ -1056,8 +1067,8 @@ _SINGLE = frozenset({'pve', 'kernel', 'source', 'keyring', 'plugin', 'module', '
                      'dkms_rc', 'mounts_rc', 'cfg_rc', 'boot_rc', 'param.stale_secs', 'param.hb_interval_secs',
                      'bundle', 'confs_rc', 'confs_more', 'units_rc', 'watching'}
                     | {f'pkg.{p}' for p in READ_PACKAGES})
-_MULTI = frozenset(('dkms', 'mount', 'info', 'info_rc', 'cfg', 'boot', 'bundle_file', 'conf', 'unit'))
-_MULTI_MAX = {'dkms': 64, 'mount': 64, 'info': 192, 'info_rc': 64, 'cfg': 64, 'boot': 80, 'bundle_file': 8,
+_MULTI = frozenset(('dkms', 'mount', 'info', 'info_rc', 'paths', 'cfg', 'boot', 'bundle_file', 'conf', 'unit'))
+_MULTI_MAX = {'dkms': 64, 'mount': 64, 'info': 192, 'info_rc': 64, 'paths': 64, 'cfg': 64, 'boot': 80, 'bundle_file': 8,
               'conf': CONFS_MAX, 'unit': CONFS_MAX}
 _KEY = re.compile(r'[a-z][a-z0-9_.-]{0,47}')
 
@@ -1165,9 +1176,10 @@ def parse_info(lines):
 
 
 def _mounts(multi, single):
-    """[{'device', 'target', 'fenced', 'stopped', 'corruptions', 'hung'}] or None when not known;
-    hung: the info of the mount did not answer within INFO_WAIT seconds, or its read was ended
-    by the timeout there."""
+    """[{'device', 'target', 'fenced', 'stopped', 'corruptions', 'hung', 'paths'}] or None when not
+    known; hung: the info of the mount did not answer within INFO_WAIT seconds, or its read was
+    ended by the timeout there; paths: {'active', 'total'} of a multipath map under it, None for
+    another device or when not said."""
     if _int(single.get('mounts_rc')) not in (0, 1) or multi.get('mount') is None or multi.get('info') is None \
             or multi.get('info_rc') is None:
         return None
@@ -1181,6 +1193,13 @@ def _mounts(multi, single):
             # a read that waited that long is waiting for its device as well
             if parts[1] in ('hung', '124', '137'):
                 hung.add(parts[0])
+    paths = {}
+    for ln in multi.get('paths') or ():
+        parts = ln.split(' ')
+        if len(parts) == 3 and _DEVNAME.fullmatch(parts[0]):
+            a, t = _int(parts[1]), _int(parts[2])
+            if a is not None and t is not None and 0 <= a <= t <= 64:
+                paths[parts[0]] = {'active': a, 'total': t}
     out = []
     for ln in multi['mount']:
         dev, _sp, target = ln.partition(' ')
@@ -1188,12 +1207,12 @@ def _mounts(multi, single):
             return None
         if dev == '-' or not _DEVNAME.fullmatch(dev):
             out.append({'device': None, 'target': target, 'fenced': None, 'stopped': None, 'corruptions': None,
-                        'hung': False})
+                        'hung': False, 'paths': None})
             continue
         # grep says 1 for an info without these lines, 2 for none to read: both unknown
         got = info.get(dev) if read.get(dev) == 0 else None
         got = got or {'fenced': None, 'stopped': None, 'corruptions': None}
-        out.append(dict(got, device=dev, target=target, hung=dev in hung))
+        out.append(dict(got, device=dev, target=target, hung=dev in hung, paths=paths.get(dev)))
     return out
 
 
@@ -1694,6 +1713,21 @@ def _mount_items(n, f, paths, items, unk):
                               text=f"The cetrafs mount of {dev} on {n} ({m.get('target')}) has stopped ({reason}): "
                                    f"every I/O on it fails until it is mounted again.",
                               device=dev, target=m.get('target'), reason=reason))
+        p = m.get('paths')
+        if isinstance(p, dict) and p.get('total'):
+            if p['active'] == 0:
+                items.append(item('cetrafs_paths_down', node=n, storage=sid,
+                                  text=f"No path of the multipath device {dev} under the cetrafs mount on {n} "
+                                       f"({m.get('target')}) works: its I/O waits while the map queues and then "
+                                       f"fails, while cetrafs still calls the mount fine. Past the lease of the "
+                                       f"node (105 s with the defaults) the mount stops itself.",
+                                  device=dev, target=m.get('target'), active=0, total=p['total']))
+            elif p['active'] < p['total']:
+                items.append(item('cetrafs_paths_degraded', node=n, storage=sid,
+                                  text=f"{p['active']} of {p['total']} paths of the multipath device {dev} under the "
+                                       f"cetrafs mount on {n} ({m.get('target')}) work: one failure more and its "
+                                       f"I/O waits or fails.",
+                                  device=dev, target=m.get('target'), active=p['active'], total=p['total']))
         if m.get('corruptions') is None and m.get('fenced') is not None and not m.get('hung'):
             # an info without its counter is not one with none
             unk(n, 'mount', f"the corruption counter of the cetrafs mount on {m.get('target')} could not be read")
@@ -1708,7 +1742,7 @@ def _mount_items(n, f, paths, items, unk):
 # what a caller without cluster.admin sees
 # ---------------------------------------------------------------------------
 
-_PUBLIC_ARGS = ('reason', 'count', 'storages', 'unit', 'nodes', 'source')
+_PUBLIC_ARGS = ('reason', 'count', 'storages', 'unit', 'nodes', 'source', 'active', 'total')
 
 
 def public_view(answer):

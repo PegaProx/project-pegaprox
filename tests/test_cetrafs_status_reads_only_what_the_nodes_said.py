@@ -73,7 +73,7 @@ def test_a_node_with_everything_in_place_reads_whole():
     assert f['dkms']['running'] is True
     assert f['next_kernel'] == KERNEL and f['next_kernel_source'] == 'pin'
     assert f['mounts'] == [{'device': 'dm-3', 'target': f'/mnt/pve/{SID}', 'fenced': False, 'stopped': 'none',
-                            'corruptions': 0, 'hung': False}]
+                            'corruptions': 0, 'hung': False, 'paths': None}]
     assert f['bundle'] == {'present': True, 'version': SHIP['version'], 'sha256': SHIP['sha256']}
     assert f['confs'] == {SID: {'storage': SID, 'device': DEV, 'uuid': UUID, 'mountpoint': f'/mnt/pve/{SID}'}}
     assert f['units'] == {SID: {'active': 'active', 'enabled': 'enabled'}}
@@ -642,3 +642,71 @@ def test_the_info_reads_share_one_budget_inside_the_status_deadline():
     # a mount past the budget is not read: unknown, never fine and never hung
     res = ev(both(info_rc=['dm-3 late'], info=[]))
     assert _unknown(res, 'n1', 'mount') and not items(res, 'cetrafs_mount_hung') and res['state'] == 'unknown'
+
+
+# --- the paths of a multipath map under a mount (lab, stage 19) -------------------------------------
+
+def test_the_paths_of_a_multipath_map_are_read_from_its_dm_status_never_the_device():
+    script = cetrafs.STATUS_SCRIPT
+    assert "grep -qs '^mpath-' \"/sys/block/$d/dm/uuid\"" in script
+    assert 'timeout 5 dmsetup status --target multipath' in script
+    # before the budget of the info reads: a mount past it still says its paths
+    assert script.index('_p paths "$d') < script.index('if [ $((SECONDS - t0)) -ge')
+    f = facts(answer(paths=['dm-3 1 2']))
+    assert f['mounts'][0]['paths'] == {'active': 1, 'total': 2}
+    assert facts(answer())['mounts'][0]['paths'] is None
+
+
+@pytest.mark.parametrize('line', ['dm-3 3 2', 'dm-3 x 2', 'dm-3 1', 'sd;x 1 2', 'dm-3 -1 2', 'dm-3 1 99'])
+def test_a_paths_line_out_of_shape_is_left_out(line):
+    assert facts(answer(paths=[line]))['mounts'][0]['paths'] is None
+
+
+def test_no_path_left_is_critical_although_cetrafs_calls_the_mount_fine():
+    # all paths of the map failed: I/O waits while it queues, then fails; the info still says
+    # fenced no, stopped none (lab, phase B of stage 19)
+    res = ev(both(paths=['dm-3 0 2']))
+    it = items(res, 'cetrafs_paths_down')
+    assert res['state'] == 'critical' and len(it) == 1 and it[0]['node'] == 'n1' and it[0]['storage'] == SID
+    assert it[0]['args']['active'] == 0 and it[0]['args']['total'] == 2 and it[0]['args']['device'] == 'dm-3'
+    assert not items(res, 'cetrafs_mount_stopped')
+
+
+def test_a_path_down_of_several_is_a_warning_and_all_up_is_nothing():
+    res = ev(both(paths=['dm-3 1 2']))
+    it = items(res, 'cetrafs_paths_degraded')
+    assert res['state'] == 'warning' and len(it) == 1 and it[0]['severity'] == 'warning'
+    assert (it[0]['args']['active'], it[0]['args']['total']) == (1, 2)
+    res = ev(both(paths=['dm-3 2 2']))
+    assert res['state'] == 'ok' and not items(res, 'cetrafs_paths_degraded') and not items(res, 'cetrafs_paths_down')
+
+
+def test_the_public_view_keeps_the_path_counts_and_says_the_fixed_text():
+    res = ev(both(paths=['dm-3 0 2']))
+    pub = cetrafs.public_view(dict(res, nodes={}, bundle=SHIP, experimental=True, details=True))
+    it = [i for i in pub['items'] if i['code'] == 'cetrafs_paths_down'][0]
+    assert it['text'] == cetrafs.PUBLIC_TEXT['cetrafs_paths_down'] and it['args'].get('total') == 2
+    assert 'device' not in it['args']
+
+
+@pytest.mark.parametrize('status,said', [
+    # what dmsetup status said on the lab node, both paths up; then one and both failed
+    ('0 83886080 multipath 2 0 0 0 2 1 A 0 1 2 8:112 A 0 0 1 E 0 1 2 8:208 A 0 0 1', '2 2'),
+    ('0 83886080 multipath 2 0 0 0 2 1 E 0 1 2 8:112 F 1 0 1 A 0 1 2 8:208 A 0 0 1', '1 2'),
+    ('0 83886080 multipath 2 1 0 0 2 1 E 0 1 2 8:112 F 1 0 1 E 0 1 2 8:208 F 1 0 1', '0 2'),
+    ('', '0 0'),
+])
+def test_the_paths_line_counts_the_active_and_all_paths_of_the_dm_status(status, said):
+    if shutil.which('bash') is None:
+        pytest.skip('no bash')
+    line = next(ln for ln in cetrafs.STATUS_SCRIPT.splitlines() if ln.strip().startswith('_p paths "$d'))
+    prog = f'_p() {{ echo "$1=$2"; }}\nd=dm-3\nst={shlex_quote(status)}\n{line.strip()}\n'
+    r = subprocess.run(['bash', '-c', prog], capture_output=True, text=True, timeout=30)
+    assert r.stdout.strip() == f'paths=dm-3 {said}', (r.stdout, r.stderr)
+    assert facts(answer(paths=[f'dm-3 {said}']))['mounts'][0]['paths'] == (
+        {'active': int(said.split()[0]), 'total': int(said.split()[1])} if said != '0 0' else {'active': 0, 'total': 0})
+
+
+def shlex_quote(s):
+    import shlex
+    return shlex.quote(s)

@@ -229,6 +229,7 @@ def test_the_directory_holds_the_bundle_and_nothing_else():
 def test_the_in_app_update_ships_every_file_and_the_modules():
     listed = json.loads(_read('version.json'))['update_files']
     for f in ['packaging/cetrafs/' + n for n in FILES] + ['pegaprox/core/cetrafs.py', 'pegaprox/core/cetrafs_flows.py',
+                                                           'pegaprox/core/cetrafs_state.py',
                                                            'pegaprox/api/cetrafs.py', 'pegaprox/api/cetrafs_openapi.py']:
         assert listed.count(f) == 1, f
 
