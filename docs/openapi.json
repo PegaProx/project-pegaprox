@@ -64723,7 +64723,7 @@
         ],
         "responses": {
           "200": {
-            "description": "{success, installed, total, results, bundle}: per node success, already_installed, version, kernel and bundle (the node scripts: ok, changed, version, error_code, error), what came of proxmox-default-headers (default_headers: present, installed, missing, unavailable, failed or null; built_also and not_built: the newest kernel of the node, built after them or not), or error_code and error (kernel-unsupported, key-fingerprint-mismatch, headers-missing, dkms-build-failed, bundle-failed, ...)"
+            "description": "{success, installed, total, results, bundle}: per node success, already_installed, version, kernel and bundle (the node scripts: ok, changed, version, error_code, error), what came of proxmox-default-headers (default_headers: present, installed, missing, held when apt would bring a newer kernel along, unavailable, failed or null; built_also and not_built: the newest kernel of the node, built after them or not), or error_code and error (kernel-unsupported, key-fingerprint-mismatch, headers-missing, dkms-build-failed, bundle-failed, ...)"
           },
           "400": {
             "description": "A value the route does not take, a key without its fingerprint, a node the cluster does not list, a URL the guard refuses, or not a Proxmox VE cluster"

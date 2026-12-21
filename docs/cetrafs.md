@@ -62,7 +62,10 @@ DKMS can only build for a kernel whose headers are installed. PegaProx installs 
 headers of the running kernel and `proxmox-default-headers`, which follow the default
 kernel: an update brings the headers of a new kernel in the same apt run, and DKMS builds
 cetrafs while the kernel is set up, before the reboot. A node that has cetrafs already gets
-them when you install again with `force` ([Install](#install)). Headers installed after
+them when you install again with `force` ([Install](#install)). On a node whose kernel is
+behind the repository apt would bring the newer kernel along with them, and the install
+never picks the kernel a node boots next: it leaves them out then (`held`), and you install
+them with your next kernel update (`apt install proxmox-default-headers`). Headers installed after
 their kernel build nothing: the headers package of Proxmox VE runs no DKMS hook. The install
 builds the newest kernel of the node then, when it is newer than the running one. Any other
 kernel you build by hand:
@@ -182,7 +185,8 @@ at a time. On each node it:
    when apt has none) and gcc when the node has no compiler (dkms only recommends one), then
    `cetrafs-dkms` and `cetrafs-tools`, without recommends;
 7. checks that DKMS built cetrafs for the running kernel (`dkms-build-failed` otherwise);
-8. installs `proxmox-default-headers`, without recommends, when apt offers them;
+8. installs `proxmox-default-headers`, without recommends, when apt offers them and a
+   simulation shows that nothing but headers comes with them;
 9. builds cetrafs for the newest kernel of the node when it is newer than the running one,
    has its headers and no build yet (at most 300 s);
 10. sends the node scripts ([How PegaProx mounts it](#how-pegaprox-mounts-it)); a node whose
@@ -193,7 +197,7 @@ result of each node says what came of them, and the dialog shows it under the no
 
 | Field | Values |
 |---|---|
-| `default_headers` | `present`, `installed`, `unavailable` (apt has none), `failed`; `missing` on a node that answered `already_installed`: install again with `force` |
+| `default_headers` | `present`, `installed`, `unavailable` (apt has none), `failed`; `held` when apt would bring more than headers with them, a newer kernel: install them with the next kernel update; `missing` on a node that answered `already_installed`: install again with `force` |
 | `built_also` | the newest kernel, built in step 9 |
 | `not_built` | the newest kernel DKMS did not build: it boots without the datastore until it is built |
 
@@ -546,6 +550,14 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
 - a kernel and its headers in one apt run (an older kernel than the running one, so the
   boot default stayed): apt set up the headers first, and the kernel's own setup built and
   installed cetrafs for it, before any reboot;
+- the Add Storage dialog in a browser against two nodes: the install without `force`
+  (`already_installed`, the node scripts sent, the note on the missing default headers under
+  each node) and with it (a node without internet said `key-fetch-failed` in words), the
+  CAW check, the add (6 s, mounted on both nodes, the status read it back) and the remove
+  (4 s, unmounted on both nodes, storage, units and confs gone); `fsck.cetra` found the
+  volume clean afterwards. On a node whose kernel was behind the repository the default
+  headers brought the newer kernel along (the kernel meta package upgraded, the kernel
+  installed); since then the install simulates first and holds them;
 - cetrafs mounted by hand with `nofilelock` and given to Proxmox VE as a directory storage,
   in both snapshot modes: snapshots of a running VM, delete while running, rollback,
   `vzdump` in snapshot mode, live migration with a snapshot;
@@ -553,9 +565,9 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   full restore to a new VM; a snapshot-based backup as Commvault's agent takes it,
   simulated in both snapshot modes.
 
-Not run in the lab yet: the add and remove from the Add Storage dialog itself (the routes
-ran), the path timers of dm-multipath and Fibre Channel (the lab cut one iSCSI path), a
-kernel update through the meta packages (the lab run named the kernel and its headers).
+Not run in the lab yet: the path timers of dm-multipath and Fibre Channel (the lab cut one
+iSCSI path), a kernel update through the meta packages (the lab run named the kernel and its
+headers).
 
 ## Next to OCFS2
 
