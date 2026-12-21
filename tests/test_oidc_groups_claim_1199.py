@@ -61,6 +61,15 @@ def test_the_claim_name_is_case_sensitive():
 
 # --- b) completeness follows the configured name; any overage marker blocks revocation ---
 
+def test_a_claim_value_that_yields_no_groups_is_not_authoritative():
+    # A dict/int/null claim value is dropped by the group loop, so it must never decide a
+    # revocation: authoritative with an empty list would wipe role, perms and groups.
+    for value in ({'a': 1}, 5, None):
+        claims = {'groups_proxmox': value}
+        m = oidc_map_groups_to_role(_cfg(groups_claim='groups_proxmox'), [], claims)
+        assert m['_authoritative'] is False, value
+
+
 def test_an_empty_configured_claim_is_authoritative():
     m = oidc_map_groups_to_role(_cfg(groups_claim='groups_proxmox'), [], {'groups_proxmox': []})
     assert m['_authoritative'] is True       # an explicit empty list means no groups

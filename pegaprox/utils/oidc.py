@@ -1045,7 +1045,10 @@ def oidc_map_groups_to_role(config: dict, groups: list, id_token_claims: dict = 
                 "be truncated, so this login can grant but not revoke. Give the app Graph "
                 "group-read permission if you need memberships to be authoritative.",
                 ', '.join(sorted(_names)))
-        else:
+        elif isinstance(id_token_claims.get(groups_claim), (str, list, tuple)):
+            # Only a value the group list is actually built from may decide a revocation.
+            # A dict/int/null claim is dropped below, so calling it authoritative with an
+            # empty list would wipe the role, permissions and stored groups.
             result['_authoritative'] = True
     
     # Build list of group identifiers (IDs for Entra, names for generic)
