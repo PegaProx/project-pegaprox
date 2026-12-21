@@ -184,7 +184,8 @@ def parts():
             '409': 'The storage is a cetrafs datastore PegaProx added and the change touches what its mounts '
                    'depend on: nodes, path, is_mountpoint, shared or the directory options (code '
                    'CETRAFS_DATASTORE, with fields); disable, content and other options may change. Code '
-                   'cetrafs_datastore_busy while a cetrafs add or remove of that id runs',
+                   'cetrafs_datastore_busy while a cetrafs add or remove of the cluster runs, or a node step of '
+                   'one is not back',
             '503': 'Whether the storage is a cetrafs datastore could not be read; nothing was changed',
         }},
     }

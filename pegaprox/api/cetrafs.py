@@ -742,9 +742,11 @@ def remove_cetrafs_datastore(cluster_id, storage_id):
             try:
                 status, answer = cetrafs_flows.remove_datastore(mgr, known, sid, _tracked(cluster_id, _runner(mgr)),
                                                                 _fan_out)
-                # gone, or neither Proxmox VE nor a node has it any more: no row is left to guard it
+                # gone, or neither Proxmox VE nor a node has it any more: no row is left to guard it.
+                # Not while a node could not be read: its conf may be the one that makes it a datastore
                 rowed = None
-                if answer.get('success') or answer.get('error_code') == 'cetrafs_not_a_datastore':
+                if answer.get('success') or (answer.get('error_code') == 'cetrafs_not_a_datastore'
+                                             and not answer.get('unread')):
                     rowed = _remember(cluster_id, sid, gone=True)
             finally:
                 with _busy_lock:

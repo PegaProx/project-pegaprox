@@ -977,3 +977,55 @@ def test_a_generic_create_or_change_of_an_id_a_cetrafs_change_works_on_waits(who
     finally:
         with cetrafs_api._busy_lock:
             cetrafs_api._changing.pop(CID, None)
+
+
+# --- the generic change under the datastore mark (PEG-FD-39), rows with a node unread -------------
+
+def test_no_cetrafs_add_comes_between_the_check_and_the_put_of_a_generic_change(who, cluster, book):
+    # the check passes for an id that is no datastore yet; an add of it must not start before the
+    # PUT is through, or the PUT gives the new datastore another path or other nodes
+    _rows_clean()
+    cluster.storages.append({'storage': 'cetra8', 'type': 'dir', 'path': '/mnt/pve/cetra8'})
+    s = _session_rw(cluster)
+    tried = []
+
+    def put(url, **kw):
+        try:
+            with cetrafs_api._OneAtATime(CID, 'datastore'):
+                tried.append('started')
+        except cetrafs_api.Busy:
+            tried.append('waited')
+        return cluster._write('PUT', url, kw)
+    s.put.side_effect = put
+    cluster.mgr._create_session = lambda: s
+    r = who['admin'].put(f'/api/clusters/{CID}/datacenter/storage/cetra8', json={'path': '/srv/x', 'nodes': 'n1'})
+    assert r.status_code == 200 and tried == ['waited'], (r.data, tried)
+    with cetrafs_api._busy_lock:
+        assert (CID, 'datastore') not in cetrafs_api._busy
+    # and while an add runs, the change waits for it
+    with cetrafs_api._busy_lock:
+        cetrafs_api._busy.add((CID, 'datastore'))
+    try:
+        r = who['admin'].put(f'/api/clusters/{CID}/datacenter/storage/cetra8', json={'content': 'iso'})
+        assert r.status_code == 409 and r.get_json()['code'] == 'cetrafs_datastore_busy', r.data
+    finally:
+        with cetrafs_api._busy_lock:
+            cetrafs_api._busy.discard((CID, 'datastore'))
+    assert len(cluster.pve('PUT')) == 1
+
+
+def test_a_remove_that_could_not_read_a_node_keeps_the_row(who, cluster, book):
+    # no node it read names the datastore, but the one it could not read may: the row stays and
+    # keeps the generic delete off it
+    state = _rows_clean()
+    state.record(CID, 'cetra9')
+    cluster.storages.append({'storage': 'cetra9', 'type': 'dir', 'path': '/mnt/pve/cetra9'})
+    real = book['answer']
+    book['answer'] = lambda node, script, data: (255, '', 'down') if node == 'n2' else real(node, script, data)
+    r = who['admin'].delete(f'{BASE}/datastores/cetra9')
+    assert r.status_code == 404 and r.get_json()['error_code'] == 'cetrafs_not_a_datastore', r.data
+    assert 'n2' in r.get_json()['unread'] and 'cetra9' in state.managed(CID)
+    cluster.mgr._create_session = lambda: _session(cluster)
+    r = who['admin'].delete(f'/api/clusters/{CID}/datacenter/storage/cetra9')
+    assert r.status_code == 409 and r.get_json()['code'] == 'CETRAFS_DATASTORE' and not cluster.pve('DELETE')
+    state.forget(CID, 'cetra9')

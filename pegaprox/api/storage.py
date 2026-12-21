@@ -2125,10 +2125,26 @@ def update_storage(cluster_id, storage_id):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
-    refused = _cetrafs_update_refused(manager, cluster_id, storage_id, request.json or {})
-    if refused:
-        return refused
+    # MK Dec 2026 - checked and sent under the datastore mark of the cluster, as the delete: a
+    # cetrafs add that makes this id a datastore cannot come between the check and the PUT
+    try:
+        from pegaprox.api import cetrafs as cetrafs_api
+    except Exception as e:
+        logging.warning(f"cetrafs state of {_sl(cluster_id)} unreadable, storage not changed: {e}")
+        return jsonify({'error': 'Whether this storage is a cetrafs datastore could not be read; nothing was '
+                                 'changed'}), 503
+    try:
+        with cetrafs_api.StorageChange(cluster_id):
+            refused = _cetrafs_update_refused(manager, cluster_id, storage_id, request.json or {})
+            if refused:
+                return refused
+            return _update_storage_held(manager, cluster_id, storage_id)
+    except cetrafs_api.Busy:
+        return jsonify({'error': 'A cetrafs datastore change of this cluster is running; try again once it '
+                                 'is done', 'code': 'cetrafs_datastore_busy'}), 409
 
+
+def _update_storage_held(manager, cluster_id, storage_id):
     try:
         host, port = manager.host, manager.api_port
         url = f"https://{host}:{port}/api2/json/storage/{storage_id}"
@@ -2181,15 +2197,12 @@ _CETRAFS_KEPT = frozenset(('nodes', 'path', 'is_mountpoint', 'shared', 'mkdir', 
 
 
 def _cetrafs_update_refused(manager, cluster_id, storage_id, data):
-    """The answer that refuses a generic change of a cetrafs datastore, or None. A change of an
-    id a cetrafs add or remove works on waits; a datastore PegaProx keeps can be disabled and
-    get other content types or options, never other nodes, path or mount check (MK Dec 2026)."""
+    """The answer that refuses a generic change of a cetrafs datastore, or None: a datastore
+    PegaProx keeps can be disabled and get other content types or options, never other nodes,
+    path or mount check (MK Dec 2026). Asked under the datastore mark of the cluster, so no
+    cetrafs add or remove runs meanwhile."""
     try:
-        from pegaprox.api import cetrafs as cetrafs_api
         from pegaprox.core import cetrafs_state
-        if cetrafs_api.changing(cluster_id) == storage_id:
-            return jsonify({'error': f"A cetrafs datastore change of '{storage_id}' is running; try again once it "
-                                     f"is done", 'code': 'cetrafs_datastore_busy'}), 409
         cetra = storage_id in cetrafs_state.managed(cluster_id)
     except Exception as e:
         logging.warning(f"cetrafs datastores of {_sl(cluster_id)} unreadable, storage not changed: {e}")

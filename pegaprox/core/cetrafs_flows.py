@@ -443,8 +443,11 @@ def remove_datastore(mgr, known, sid, run, fan):
     if entry is not None:
         d = cetrafs.datastore_entry(entry, named)
         if d is None:
+            # a node that was not read (offline too) may hold the conf that makes it one: said, so
+            # its row stays and keeps the generic delete off the entry
             return fail(404, 'cetrafs_not_a_datastore',
-                        f'{sid} is a directory storage no cetrafs conf of PegaProx names: PegaProx leaves it alone')
+                        f'{sid} is a directory storage no cetrafs conf of PegaProx names: PegaProx leaves it alone',
+                        unread=unread)
         held = [n for n in (d['nodes'] or sorted(known)) if n in known]
         missing = [n for n in held if n in unread]
         if missing:

@@ -207,6 +207,7 @@ _STUBS = {
     'apt-get': textwrap.dedent('''\
         echo "apt-get $*" >> "$CALLS"
         if [ "$1" = -s ]; then
+          : > "$CALLS.simdone"
           [ -n "${FAKE_SIM_FAIL:-}" ] && exit 100
           if [ -n "${FAKE_SIM_KERNEL:-}" ]; then
             echo 'Inst proxmox-kernel-7.0 [7.0.14-30] (7.0.14-35 Proxmox:stable [amd64])'
@@ -241,10 +242,12 @@ _STUBS = {
         for a; do last=$a; done
         [ -n "${FAKE_CP_FAIL:-}" ] && case $last in *"$FAKE_CP_FAIL") exit 1 ;; esac
         exec /bin/cp "$@"'''),
-    # the clock of the script: its first read the start, every later one FAKE_LATE seconds on
+    # the clock of the script: its first read the start, every later one FAKE_LATE seconds on,
+    # and FAKE_SIM_TAKES more once apt simulated the headers
     'date': textwrap.dedent('''\
         [ "$*" = +%s ] || exec /bin/date "$@"
-        if [ -e "$CALLS.date" ]; then echo $(( 1000000 + ${FAKE_LATE:-0} )); else : > "$CALLS.date"; echo 1000000; fi'''),
+        x=0; [ -e "$CALLS.simdone" ] && x=${FAKE_SIM_TAKES:-0}
+        if [ -e "$CALLS.date" ]; then echo $(( 1000000 + ${FAKE_LATE:-0} + x )); else : > "$CALLS.date"; echo 1000000; fi'''),
     # the trap still clears its temp dir; what else the script removes is only noted
     'rm': textwrap.dedent('''\
         echo "rm $*" >> "$CALLS"
@@ -747,3 +750,12 @@ def test_the_simulation_of_the_headers_has_its_own_bound(script):
     # the real install of them is never cut short
     assert 'timeout' not in next(ln for ln in script.splitlines()
                                  if 'apt-get install -y --no-install-recommends "$DEFAULT_HEADERS"' in ln)
+
+
+def test_the_time_is_read_again_after_the_simulation_of_the_headers(stubbed):
+    # the simulation took its time: with less than five minutes left the real run stays out
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', nodh='1',
+                       late='100', sim_takes='500')
+    assert [ln for ln in calls.splitlines() if ln.startswith('apt-get -s')], calls
+    assert 'PP_NOTE default-headers late' in _notes(r.stdout) and not _apt_installs(calls, 'proxmox-default-headers')
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_OK installed ') and r.returncode == 0, r.stdout

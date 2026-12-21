@@ -752,7 +752,10 @@ else
     # awk to a SIGPIPE, and pipefail would take that for no match)
     other=$(printf '%s\n' "$sim" | awk '$1 == "Inst" || $1 == "Remv" || $1 == "Purg" { print $2 }' \
             | grep -vE '^(proxmox-default-headers|proxmox-headers-[0-9]+[.][0-9]+([.][0-9]+-[0-9]+-pve)?)$' || true)
+    # the simulation took its time as well: what is left is read again before the real run
+    left=$(( __INSTALL_TIMEOUT__ - 60 - $(date +%s) + START ))
     if [ -n "$other" ]; then dh=held
+    elif [ "$left" -lt 300 ]; then dh=late
     elif apt-get install -y --no-install-recommends "$DEFAULT_HEADERS" >>"$tmp/apt.log" 2>&1 && _installed "$DEFAULT_HEADERS"; then
       dh=installed
     else dh=failed
