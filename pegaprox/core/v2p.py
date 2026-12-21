@@ -3871,7 +3871,9 @@ def _inject_virtio_drivers(pve_mgr, task):
         "    NBD=\"\"\n"
         "    for n in $(seq 0 15); do "
         "      [ -b \"/dev/nbd$n\" ] || continue; "
-        "      if qemu-nbd --connect=\"/dev/nbd$n\" --read-only=off \"$VOL\" 2>/dev/null; then "
+        # MK Dec 2026 - read-write is what qemu-nbd does without an option: --read-only takes no
+        # argument, and --read-only=off failed every connect (NBD_CONNECT_FAILED since 0.9.8)
+        "      if qemu-nbd --connect=\"/dev/nbd$n\" \"$VOL\" 2>/dev/null; then "
         "        NBD=\"/dev/nbd$n\"; break; "
         "      fi; "
         "    done\n"
