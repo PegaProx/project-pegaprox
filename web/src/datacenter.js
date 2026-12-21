@@ -596,6 +596,7 @@
                     return [crFill(t(CETRA_SCRIPTS_WHY[a.reason] || 'cetraItemScriptsChanged'), v),
                             a.want != null ? crFill(t('cetraBundleHaveWant'), { have: a.have ?? '-', want: a.want }) : ''];
                 case 'cetrafs_mount_stopped': return [crFill(t('cetraItemStopped'), v), dev];
+                case 'cetrafs_mount_hung': return [crFill(t('cetraItemHung'), v), dev];
                 case 'cetrafs_corruptions': return [crFill(t('cetraItemCorrupt'), v), dev];
                 case 'cetrafs_plugin_storage': return [crFill(t('cetraItemPluginStorage'), v), a.source === 'storage.cfg' ? t('cetraOnlyInCfg') : ''];
                 default: return [String(it.text || it.code || ''), ''];
@@ -611,6 +612,8 @@
             : v === false ? [t(off), offTone] : [t('cetraNotReadable'), 'neutral']);
 
         function cetraMountState(m, t) {
+            // its info did not answer: the module waits for the device
+            if (m.hung === true) return [t('cetraMountHung'), 'error'];
             if (m.fenced === true) return [`${t('cetraMountStopped')} (${cetraWhy(m.stopped, t)})`, 'error'];
             if (m.fenced === false) return [t('cetraMountRunning'), 'success'];
             return [t('cetraMountStateUnread'), 'neutral'];
