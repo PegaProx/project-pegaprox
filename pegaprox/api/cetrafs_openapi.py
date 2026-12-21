@@ -70,7 +70,8 @@ def parts():
                 '200': '{success, installed, total, results, bundle}: per node success, already_installed, version, '
                        'kernel and bundle (the node scripts: ok, changed, version, error_code, error), what came of '
                        'proxmox-default-headers (default_headers: present, installed, missing, held when apt would '
-                       'bring a newer kernel along, unavailable, failed or null; built_also and not_built: the newest '
+                       'bring a newer kernel along, late when too little of the install time was left for them, '
+                       'unavailable, failed or null; built_also and not_built: the newest '
                        'kernel of the node, built after them or not), or '
                        'error_code and error (kernel-unsupported, key-fingerprint-mismatch, headers-missing, '
                        'dkms-build-failed, bundle-failed, ...)',
@@ -177,5 +178,13 @@ def parts():
             '400': 'Bad request: no type, a storage ID Proxmox VE does not take, a field the storage type needs '
                    'is missing; for type cetrafs always (error_code cetrafs_use_datastores): PegaProx adds cetrafs '
                    'as a directory storage through POST /api/clusters/{cluster_id}/storage/cetrafs/datastores',
+            '409': 'A cetrafs add of that id runs (code cetrafs_datastore_busy)',
+        }},
+        (STORAGE_CREATE + '/{storage_id}', 'put'): {'responses': {
+            '409': 'The storage is a cetrafs datastore PegaProx added and the change touches what its mounts '
+                   'depend on: nodes, path, is_mountpoint, shared or the directory options (code '
+                   'CETRAFS_DATASTORE, with fields); disable, content and other options may change. Code '
+                   'cetrafs_datastore_busy while a cetrafs add or remove of that id runs',
+            '503': 'Whether the storage is a cetrafs datastore could not be read; nothing was changed',
         }},
     }

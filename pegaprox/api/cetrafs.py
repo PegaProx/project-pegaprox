@@ -192,6 +192,33 @@ def changing(cluster_id):
         return _changing.get(cluster_id)
 
 
+Busy = _Busy
+
+
+class StorageChange:
+    """The datastore mark of a cluster for a generic storage delete (api/storage.py): while it
+    is held no cetrafs add or remove starts, and it is not had while one runs or a node step of
+    an earlier one is not back (Busy then). What the delete checks and does happens under it,
+    so neither side can change an entry the other just looked at (MK Dec 2026)."""
+
+    def __init__(self, cluster_id):
+        self.key = (cluster_id, 'datastore')
+        self.cluster_id = cluster_id
+
+    def __enter__(self):
+        with _busy_lock:
+            if self.key in _busy or self.cluster_id in _changing or any(
+                    c == self.cluster_id and k > 0 for (c, _n), k in _node_work.items()):
+                raise _Busy()
+            _busy.add(self.key)
+        return self
+
+    def __exit__(self, *exc):
+        with _busy_lock:
+            _busy.discard(self.key)
+        return False
+
+
 def _late_answer(nodes):
     return jsonify({'error': f"A step of an earlier cetrafs datastore change still runs on {', '.join(nodes[:10])}: "
                              f"try again once it is back", 'error_code': 'cetrafs_datastore_busy',
@@ -355,12 +382,16 @@ def cetrafs_status(cluster_id):
     ship = cetrafs.shipped()
     res = cetrafs.evaluate(nodes, facts, storages, ship)
     # a datastore the nodes name gets its row, one older than the table too (core/cetrafs_state.py);
-    # not when an add or remove ran or runs since this read began
-    with _busy_lock:
-        if _rows_gen.get(cluster_id, 0) == rows_gen and (cluster_id, 'datastore') not in _busy:
-            cetrafs_state.fill_in(cluster_id, res.get('datastores'))
+    # not when an add or remove ran or runs since this read began. Only on the read of a
+    # cluster.admin: a row keeps a storage from the generic delete and the HA heartbeat, and a
+    # caller who may only look writes nothing
+    admin = has_permission(user, 'cluster.admin')
+    if admin:
+        with _busy_lock:
+            if _rows_gen.get(cluster_id, 0) == rows_gen and (cluster_id, 'datastore') not in _busy:
+                cetrafs_state.fill_in(cluster_id, res.get('datastores'))
     answer = dict(res, nodes=dict(sorted(facts.items())), bundle=ship, experimental=True, details=True)
-    if not has_permission(user, 'cluster.admin'):
+    if not admin:
         answer = cetrafs.public_view(answer)
     return jsonify(answer)
 
@@ -642,21 +673,25 @@ def add_cetrafs_datastore(cluster_id):
             try:
                 status, answer = cetrafs_flows.add_datastore(mgr, known, params, _tracked(cluster_id, _runner(mgr)),
                                                              _fan_out, cetrafs.shipped())
+                left = [r.get('node') or 'storage' for r in (answer.get('rollback') or []) if not r.get('ok')]
+                # a rollback that did not get everywhere leaves units, confs or the entry: the row
+                # keeps the generic delete off them until the remove of that id cleans up. Written
+                # while the change still counts as running, so that delete never sees neither
+                rowed = None
+                if answer.get('success') or (answer.get('step') and left):
+                    rowed = _remember(cluster_id, params['storage'], params['device'], answer.get('uuid'))
             finally:
                 with _busy_lock:
                     _changing.pop(cluster_id, None)
     except _Busy:
-        return jsonify({'error': 'Another cetrafs datastore change of this cluster is running',
+        return jsonify({'error': 'Another cetrafs datastore change or a storage delete of this cluster is running',
                         'error_code': 'cetrafs_datastore_busy'}), 409
     except Exception as e:
         return jsonify({'error': safe_error(e, 'The cetrafs datastore could not be added'),
                         'error_code': 'cetrafs_add_failed'}), 500
     sid = params['storage']
-    left = [r.get('node') or 'storage' for r in (answer.get('rollback') or []) if not r.get('ok')]
-    if answer.get('success') or (answer.get('step') and left):
-        # a rollback that did not get everywhere leaves units, confs or the entry: the row keeps
-        # the generic delete off them until the remove of that id cleans up
-        _row_warning(answer, _remember(cluster_id, sid, params['device'], answer.get('uuid')), sid)
+    if rowed is not None:
+        _row_warning(answer, rowed, sid)
     if answer.get('success'):
         what = f"added on {', '.join(answer.get('nodes') or [])}"
     elif answer.get('step'):
@@ -707,18 +742,21 @@ def remove_cetrafs_datastore(cluster_id, storage_id):
             try:
                 status, answer = cetrafs_flows.remove_datastore(mgr, known, sid, _tracked(cluster_id, _runner(mgr)),
                                                                 _fan_out)
+                # gone, or neither Proxmox VE nor a node has it any more: no row is left to guard it
+                rowed = None
+                if answer.get('success') or answer.get('error_code') == 'cetrafs_not_a_datastore':
+                    rowed = _remember(cluster_id, sid, gone=True)
             finally:
                 with _busy_lock:
                     _changing.pop(cluster_id, None)
     except _Busy:
-        return jsonify({'error': 'Another cetrafs datastore change of this cluster is running',
+        return jsonify({'error': 'Another cetrafs datastore change or a storage delete of this cluster is running',
                         'error_code': 'cetrafs_datastore_busy'}), 409
     except Exception as e:
         return jsonify({'error': safe_error(e, 'The cetrafs datastore could not be removed'),
                         'error_code': 'cetrafs_remove_failed'}), 500
-    # gone, or neither Proxmox VE nor a node has it any more: no row is left to guard it
-    if answer.get('success') or answer.get('error_code') == 'cetrafs_not_a_datastore':
-        _row_warning(answer, _remember(cluster_id, sid, gone=True), sid)
+    if rowed is not None:
+        _row_warning(answer, rowed, sid)
     what = 'removed' if answer.get('success') else f"not removed ({answer.get('error_code')})"
     log_audit(_user_name(), 'storage.cetrafs_datastore_remove', f"cetrafs datastore {sid} (experimental): {what}",
               cluster=mgr.config.name, cluster_id=cluster_id)

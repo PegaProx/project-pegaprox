@@ -268,3 +268,86 @@ def test_a_lost_answer_with_an_unreadable_list_says_it_is_unconfirmed():
     status, ans = add(cl)
     assert status == 502 and ans['step'] == 'storage' and ans.get('unconfirmed') is True, ans
     assert 'check whether' in ans['error']
+
+
+# --- whose entry it is (the second bot round of PR 1451) ---------------------------------------
+
+def _another_comes_first(cl, entry):
+    # another writer (the generic create route) makes the id between the add's own look and its
+    # POST: Proxmox VE refuses the second one
+    real = cl.mgr._api_post.side_effect
+
+    def post(url, **kw):
+        if url.endswith('/storage') and not any(s['storage'] == SID for s in cl.storages):
+            cl.storages.append(dict(entry, storage=SID))
+            cl.write_fails[('POST', '/storage')] = f"storage ID '{SID}' already defined"
+        return real(url, **kw)
+    cl.mgr._api_post.side_effect = post
+
+
+def test_an_entry_proxmox_refused_is_never_taken_for_this_adds_own():
+    cl = FakeCluster()
+    _another_comes_first(cl, {'type': 'nfs', 'path': f'/mnt/pve/{SID}', 'server': '192.0.2.7'})
+    status, ans = add(cl)
+    assert status == 502 and ans['step'] == 'storage' and 'already defined' in ans['error'], ans
+    # the other entry stays, and the add took back only its own mounts
+    assert cl.pve('DELETE') == [] and [s['type'] for s in cl.storages if s['storage'] == SID] == ['nfs']
+    assert sorted(n for n, _a in cl.steps('drop')) == ['n1', 'n2']
+
+
+def test_a_lost_answer_with_an_entry_that_reads_otherwise_leaves_that_entry_alone():
+    # no answer came, and the entry of that id is not the one asked for: it may be another's
+    cl = FakeCluster()
+    cl.lost.add(('POST', '/storage'))
+    real = cl.mgr._api_post.side_effect
+
+    def post(url, **kw):
+        out = None
+        try:
+            out = real(url, **kw)
+        finally:
+            # what came in is another shape (a generic create won the race)
+            for s in cl.storages:
+                if s['storage'] == SID:
+                    s.update(type='nfs', path='/srv/other')
+        return out
+    cl.mgr._api_post.side_effect = post
+    status, ans = add(cl)
+    assert status == 502 and ans['step'] == 'verify' and ans.get('unconfirmed') is True, ans
+    assert cl.pve('DELETE') == [] and any(s['storage'] == SID for s in cl.storages)
+    kept = [r for r in ans['rollback'] if r['node'] is None]
+    assert kept and 'was not deleted' in kept[0]['error']
+    assert sorted(n for n, _a in cl.steps('drop')) == ['n1', 'n2']
+
+
+def test_an_entry_this_add_created_that_reads_otherwise_is_deleted_again():
+    # its POST answered 200: the entry is the add's own, whatever it reads back as
+    cl = FakeCluster()
+    real = cl.mgr._api_post.side_effect
+
+    def post(url, **kw):
+        out = real(url, **kw)
+        for s in cl.storages:
+            if s['storage'] == SID:
+                s['shared'] = '0'
+        return out
+    cl.mgr._api_post.side_effect = post
+    status, ans = add(cl)
+    assert status == 502 and ans['step'] == 'verify' and 'unconfirmed' not in ans, ans
+    assert [c[2] for c in cl.pve('DELETE')] == [f'/storage/{SID}'] and not any(s['storage'] == SID for s in cl.storages)
+
+
+@pytest.mark.parametrize('code,lost', [(500, False), (400, False), (403, False), (502, True), (504, True),
+                                       (596, True), (None, True)])
+def test_only_an_answer_proxmox_did_not_give_counts_as_lost(code, lost):
+    from unittest.mock import MagicMock
+    m = MagicMock()
+    m.host, m.api_port = '192.0.2.10', 8006
+    if code is None:
+        m._api_post.side_effect = ConnectionError('down')
+    else:
+        r = MagicMock()
+        r.status_code, r.text = code, '{"data":null,"message":"no"}'
+        m._api_post.return_value = r
+    ok, _why, got = cetrafs_flows._send(m, 'POST', '/storage', {})
+    assert ok is False and got is lost

@@ -37,6 +37,7 @@ The scripts:
 
 import base64
 import hashlib
+import logging
 import os
 import re
 import shlex
@@ -136,7 +137,7 @@ PUBLIC_TEXT = {
     'cetrafs_mount_waiting': 'A node of a cetrafs datastore is still mounting it; it mounts within about 2 minutes.',
     'cetrafs_scripts_outdated': 'A node of a cetrafs datastore has no node scripts of this PegaProx version.',
     'cetrafs_mount_stopped': 'A cetrafs mount has stopped; every I/O on it fails.',
-    'cetrafs_mount_hung': 'A cetrafs mount waits for its device: a path to its LUN hangs.',
+    'cetrafs_mount_hung': 'The info of a cetrafs mount did not answer in time: the I/O of its device may hang.',
     'cetrafs_paths_down': 'No path of the multipath device under a cetrafs mount works.',
     'cetrafs_paths_degraded': 'A path of the multipath device under a cetrafs mount is down.',
     'cetrafs_corruptions': 'cetrafs found damaged metadata on a volume.',
@@ -536,6 +537,10 @@ _newest() {
   case $k in 7.[0-3]|7.[0-3][!0-9]*) ;; *) return 0 ;; esac
   [ "$k" != "$kr" ] && [ "$(printf '%s\n' "$kr" "$k" | sort -V | tail -n 1)" = "$k" ] || return 0
   [ -e "$MODULES_DIR/$k/build/include" ] || return 0
+  # the two reads of dkms below take up to a minute each: with less than that and a minute of a
+  # build left of the install's time, no build is tried
+  left=$(( __INSTALL_TIMEOUT__ - 60 - $(date +%s) + START ))
+  [ "$left" -ge 180 ] || { echo "PP_NOTE not-built ${k//[![:graph:]]/?}"; return 0; }
   _built "$k" && return 0
   v=$(timeout 60 dkms status -m cetrafs -k "$kr" 2>/dev/null | grep ': installed' \
       | sed -nE 's#^cetrafs(/|, )([^,]+), .*#\2#p' | head -n 1)
@@ -610,9 +615,19 @@ if [ "$KEEP" = 1 ]; then
   fi
 fi
 # what this run writes goes again when it stops before any package came in; a keyring or
-# source of an earlier install gets its earlier content back, its packages need it
-had_key=0; [ -e "$KEYRING" ] && cp -p "$KEYRING" "$tmp/keyring.before" && had_key=1
-had_src=0; [ -e "$SRC" ] && cp -p "$SRC" "$tmp/src.before" && had_src=1
+# source of an earlier install gets its earlier content back, its packages need it. One that is
+# there and cannot be saved first stops the run before anything is written: the undo would take
+# it away as a file of this run
+had_key=0
+if [ -e "$KEYRING" ]; then
+  cp -p "$KEYRING" "$tmp/keyring.before" || { echo 'PP_ERR keyring-write-failed'; exit 4; }
+  had_key=1
+fi
+had_src=0
+if [ -e "$SRC" ]; then
+  cp -p "$SRC" "$tmp/src.before" || { echo 'PP_ERR source-write-failed'; exit 4; }
+  had_src=1
+fi
 _undo() {
   if [ "$had_src" = 1 ]; then cp -p "$tmp/src.before" "$SRC"; else rm -f "$SRC"; fi
   if [ "$had_key" = 1 ]; then cp -p "$tmp/keyring.before" "$KEYRING"; else rm -f "$KEYRING"; fi
@@ -639,13 +654,17 @@ c=$(_cand cetrafs-dkms)
 if [ -z "$c" ] || [ "$c" = '(none)' ]; then _undo; _tail; echo 'PP_ERR repo-unreadable'; exit 5; fi
 # the version apt would install has to come from this source: Signed-By binds the pinned key
 # to it, not apt's choice between sources, and another one (a mirror, a proxy) may offer
-# cetrafs as well
+# cetrafs as well, even the same version. apt fetches a version from the first source it lists
+# for it, so that one has to be ours; the dpkg status of an installed version is no source
 _origin() {
   apt-cache policy "$1" 2>/dev/null | awk -v url="${REPO_URL%/}" '
     /^  Candidate:/ { cand = $2; next }
     /^ [*][*][*] / { ver = $2; next }
     /^     [^ ]/ { ver = $1; next }
-    /^        [0-9]/ { u = $2; sub(/[/]$/, "", u); if (ver == cand && u == url) ok = 1 }
+    /^        [0-9]/ {
+      if (ver != cand || seen || $2 == "/var/lib/dpkg/status") next
+      u = $2; sub(/[/]$/, "", u); seen = 1; ok = (u == url)
+    }
     END { exit ok ? 0 : 1 }'
 }
 for p in "${PKGS[@]}"; do
@@ -722,8 +741,12 @@ _built "$kr" || { _tail; echo "PP_ERR dkms-build-failed $kr"; exit 6; }
 if _installed "$DEFAULT_HEADERS"; then dh=present
 else
   c=$(_cand "$DEFAULT_HEADERS")
+  # an apt run of them is never cut short (a package left half-installed stops every later apt
+  # run of the node): with less than five minutes left of the install's time they stay out
+  left=$(( __INSTALL_TIMEOUT__ - 60 - $(date +%s) + START ))
   if [ -z "$c" ] || [ "$c" = '(none)' ]; then dh=unavailable
-  elif ! sim=$(apt-get -s install -y --no-install-recommends "$DEFAULT_HEADERS" 2>>"$tmp/apt.log"); then dh=failed
+  elif [ "$left" -lt 300 ]; then dh=late
+  elif ! sim=$(timeout 120 apt-get -s install -y --no-install-recommends "$DEFAULT_HEADERS" 2>>"$tmp/apt.log"); then dh=failed
   else
     # every package the run would touch but the headers; grep reads it all (a -q would leave
     # awk to a SIGPIPE, and pipefail would take that for no match)
@@ -797,7 +820,7 @@ _INSTALL_ERRORS = {
 }
 
 
-_HEADER_STATES = frozenset(('present', 'installed', 'missing', 'held', 'unavailable', 'failed'))
+_HEADER_STATES = frozenset(('present', 'installed', 'missing', 'held', 'late', 'unavailable', 'failed'))
 
 
 def _notes(raw):
@@ -830,7 +853,8 @@ def install_result(rc, out):
     """{'success', 'already_installed', 'version', 'kernel', 'error_code', 'error'} of one node's
     install answer, plus 'log' (the end of apt's log the script prints with an error) and what
     came of proxmox-default-headers: 'default_headers' (present, installed, unavailable or
-    failed; held when apt would bring more than headers with them, a newer kernel; missing on
+    failed; held when apt would bring more than headers with them, a newer kernel; late when
+    too little of the install's time was left for an apt run of them; missing on
     a node that was installed already and fetched nothing; None when the node said nothing),
     'built_also' and 'not_built' (the newest kernel, built or not), and 'restored' (the version
     a failed upgrade went back to). Only the last PP_OK or PP_ERR line counts; a line nobody
@@ -876,6 +900,10 @@ def _boot_reader():
 
 
 BOOT_FUNCTION = _boot_reader()
+if not BOOT_FUNCTION:
+    # the status then says nothing of the next kernel, and every node reads as unknown there
+    logging.getLogger(__name__).warning('[cetrafs] the boot reader of the OCFS2 probe was not found: '
+                                        'no next kernel is read')
 
 # The module reads a block of the device for the info of a mount, so while the I/O of the device
 # hangs (a path that is down and queues) that read waits with it, where no signal ends it: on a
@@ -965,9 +993,12 @@ while read -r mm tgt; do
   # a multipath map under the mount: how many of its paths work, from the map's status in the
   # kernel (no I/O on the device). With no path left its I/O waits while the map queues and then
   # fails, and cetrafs itself still calls the mount fine (lab, 21.12.2026)
+  # A read that failed or said nothing gives no line: that is no map without paths
   if grep -qs '^mpath-' "/sys/block/$d/dm/uuid"; then
-    st=$(timeout 5 dmsetup status --target multipath "$(cat "/sys/block/$d/dm/name" 2>/dev/null)" 2>/dev/null)
-    _p paths "$d $(grep -oE '[0-9]+:[0-9]+ A' <<< "$st" | wc -l) $(grep -oE '[0-9]+:[0-9]+ [AF]' <<< "$st" | wc -l)"
+    if st=$(timeout 5 dmsetup status --target multipath "$(cat "/sys/block/$d/dm/name" 2>/dev/null)" 2>/dev/null) \
+       && [ -n "$st" ]; then
+      _p paths "$d $(grep -oE '[0-9]+:[0-9]+ A' <<< "$st" | wc -l) $(grep -oE '[0-9]+:[0-9]+ [AF]' <<< "$st" | wc -l)"
+    fi
   fi
   # the info reads share one budget: past it a mount is said as not read (unknown), so that
   # many hanging ones do not take the whole answer past the status deadline
@@ -1701,9 +1732,9 @@ def _mount_items(n, f, paths, items, unk):
             # node the mount stops itself (105 s with the defaults)
             items.append(item('cetrafs_mount_hung', node=n, storage=sid,
                               text=f"The cetrafs mount of {dev} on {n} ({m.get('target')}) did not answer within "
-                                   f"{INFO_WAIT} s: I/O on the device hangs, a path to the LUN is down and queues. "
-                                   f"Its guests stand still; past the lease of the node (105 s with the defaults) "
-                                   f"the mount stops itself.",
+                                   f"{INFO_WAIT} s: the I/O on the device may hang, for example while a path to the "
+                                   f"LUN is down and queues, and its guests then stand still. If that lasts past the "
+                                   f"lease of the node (105 s with the defaults), the mount stops itself.",
                               device=dev, target=m.get('target')))
         elif m.get('fenced') is None:
             unk(n, 'mount', f"the state of the cetrafs mount on {m.get('target')} could not be read")
@@ -1714,13 +1745,14 @@ def _mount_items(n, f, paths, items, unk):
                                    f"every I/O on it fails until it is mounted again.",
                               device=dev, target=m.get('target'), reason=reason))
         p = m.get('paths')
-        if isinstance(p, dict) and p.get('total'):
+        # a map the kernel read gives with no path at all fails its I/O the same way
+        if isinstance(p, dict):
             if p['active'] == 0:
                 items.append(item('cetrafs_paths_down', node=n, storage=sid,
                                   text=f"No path of the multipath device {dev} under the cetrafs mount on {n} "
                                        f"({m.get('target')}) works: its I/O waits while the map queues and then "
-                                       f"fails, while cetrafs still calls the mount fine. Past the lease of the "
-                                       f"node (105 s with the defaults) the mount stops itself.",
+                                       f"fails, while cetrafs still calls the mount fine. If that lasts past the "
+                                       f"lease of the node (105 s with the defaults), the mount stops itself.",
                                   device=dev, target=m.get('target'), active=0, total=p['total']))
             elif p['active'] < p['total']:
                 items.append(item('cetrafs_paths_degraded', node=n, storage=sid,
@@ -1827,14 +1859,17 @@ holders() {
 }
 mounted() { [ "$(fstype_at)" = cetrafs ]; }
 props() { timeout 10 udevadm info --query=property --name="$1" 2>/dev/null; }
-# the volume at the mount point is the one of the conf (its UUID)
+# the volume at the mount point is the one of the conf (its UUID): 0 it is, 1 another one is
+# mounted there, 2 not told (no UUID to compare)
 ours() {
   local want src u
   want=$(sed -n 's/^UUID=//p' "$CONF" 2>/dev/null | head -n 1)
   src=$(findmnt -rn -o SOURCE --mountpoint "$MP" 2>/dev/null | head -n 1)
-  [ -n "$want" ] && [ -n "$src" ] || return 1
+  [ -n "$want" ] && [ -n "$src" ] || return 2
   u=$(props "$src" | sed -n 's/^ID_FS_UUID=//p' | head -n 1)
-  [ -n "$u" ] && [ "${u,,}" = "${want,,}" ]
+  [ -n "$u" ] || return 2
+  [ "${u,,}" = "${want,,}" ] && return 0
+  return 1
 }
 
 do_check() {
@@ -1910,12 +1945,18 @@ do_up() {
 }
 
 do_start() {
-  local rc=0
+  local rc=0 o=0
   [ -f "$CONF" ] || _err conf-missing
   timeout 330 systemctl start "$UNIT" >/dev/null 2>&1 || rc=$?
   # a start that failed counts only when the volume of the conf is what is mounted there: the
-  # mount helper refuses another volume, and that refusal must not read as done
-  if mounted && { [ "$rc" = 0 ] || ours; }; then echo "PP_OK mounted"; return 0; fi
+  # mount helper refuses another volume, and that refusal must not read as done. One that did
+  # nothing because the unit ran already counts unless another volume than the conf's is
+  # mounted there (a unit of an earlier conf of this id)
+  if mounted; then
+    ours || o=$?
+    if [ "$o" = 0 ] || { [ "$rc" = 0 ] && [ "$o" = 2 ]; }; then echo "PP_OK mounted"; return 0; fi
+    [ "$o" = 1 ] && echo "log: another cetrafs volume than the one of the conf is mounted at $MP"
+  fi
   journal
   _err "start-failed $rc" 5
 }

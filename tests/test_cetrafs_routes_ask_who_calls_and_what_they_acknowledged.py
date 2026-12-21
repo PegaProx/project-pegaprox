@@ -721,7 +721,8 @@ def test_a_status_read_fills_in_a_datastore_older_than_the_table(who, cluster, b
 
 def test_a_late_step_of_an_earlier_change_holds_the_next_change(who, cluster, book):
     # the fan-out gave up on it, the step still runs on n2: a new add or remove waits for it
-    cetrafs_api._node_work[(CID, 'n2')] = 1
+    with cetrafs_api._busy_lock:
+        cetrafs_api._node_work[(CID, 'n2')] = 1
     try:
         r = who['admin'].post(f'{BASE}/datastores', json=dict(ACK, **DS))
         assert r.status_code == 409 and r.get_json()['error_code'] == 'cetrafs_datastore_busy'
@@ -729,7 +730,8 @@ def test_a_late_step_of_an_earlier_change_holds_the_next_change(who, cluster, bo
         r = who['admin'].delete(f'{BASE}/datastores/cetra1')
         assert r.status_code == 409 and r.get_json()['nodes'] == ['n2']
     finally:
-        cetrafs_api._node_work.pop((CID, 'n2'), None)
+        with cetrafs_api._busy_lock:
+            cetrafs_api._node_work.pop((CID, 'n2'), None)
     assert book['opened'] == [] and cluster.pve() == []
 
 
@@ -742,12 +744,15 @@ def test_a_tracked_step_counts_until_it_is_back():
         gate.wait(5)
         return [(0, '')], None
     go = cetrafs_api._tracked('cx', run)
-    t = threading.Thread(target=go, args=('n1', []))
+    t = threading.Thread(target=go, args=('n1', []), daemon=True)
     t.start()
-    assert started.wait(5)
-    assert cetrafs_api._still_working('cx') == ['n1']
-    gate.set()
-    t.join(5)
+    try:
+        assert started.wait(5)
+        assert cetrafs_api._still_working('cx') == ['n1']
+    finally:
+        gate.set()
+        t.join(5)
+    assert not t.is_alive()
     assert cetrafs_api._still_working('cx') == []
 
 
@@ -810,20 +815,165 @@ def test_the_generic_delete_leaves_the_id_of_a_running_cetrafs_change_alone(who,
     _rows_clean()
     cluster.storages.append({'storage': 'cetra3', 'type': 'dir', 'path': '/mnt/pve/cetra3'})
     cluster.mgr._create_session = lambda: _session(cluster)
-    cetrafs_api._changing[CID] = 'cetra3'
+    with cetrafs_api._busy_lock:
+        cetrafs_api._changing[CID] = 'cetra3'
     try:
         r = who['admin'].delete(f'/api/clusters/{CID}/datacenter/storage/cetra3')
         assert r.status_code == 409 and r.get_json()['code'] == 'cetrafs_datastore_busy', r.data
         assert not cluster.pve('DELETE')
     finally:
-        cetrafs_api._changing.pop(CID, None)
+        with cetrafs_api._busy_lock:
+            cetrafs_api._changing.pop(CID, None)
 
 
 def test_a_datastore_change_waits_for_an_install_still_running_on_a_node(who, cluster, book):
     mark = (CID, 'install-node', 'n1')
-    cetrafs_api._busy.add(mark)
+    with cetrafs_api._busy_lock:
+        cetrafs_api._busy.add(mark)
     try:
         r = who['admin'].post(f'{BASE}/datastores', json=dict(ACK, **DS))
         assert r.status_code == 409 and r.get_json()['nodes'] == ['n1']
     finally:
-        cetrafs_api._busy.discard(mark)
+        with cetrafs_api._busy_lock:
+            cetrafs_api._busy.discard(mark)
+
+
+# --- the second bot round: who writes rows, and the generic routes under the datastore mark -----
+
+def _session_rw(cl):
+    s = _session(cl)
+    s.put.side_effect = lambda url, **kw: cl._write('PUT', url, kw)
+    s.post.side_effect = lambda url, **kw: cl._write('POST', url, kw)
+    return s
+
+
+def test_a_status_read_of_a_caller_who_may_only_look_writes_no_row(who, cluster, book):
+    # a row keeps a storage from the generic delete and the HA heartbeat
+    state = _rows_clean()
+    cluster.with_datastore('old3', nodes=['n1', 'n2'])
+    assert who['viewer'].get(f'{BASE}/status').status_code == 200
+    assert who['operator'].get(f'{BASE}/status').status_code == 200
+    assert 'old3' not in state.managed(CID)
+    assert who['admin'].get(f'{BASE}/status').status_code == 200
+    assert 'old3' in state.managed(CID)
+    state.forget(CID, 'old3')
+
+
+def test_the_row_of_an_add_is_written_while_the_change_still_counts_as_running(who, cluster, book, monkeypatch):
+    # between the end of the change and its row the generic delete would see neither
+    state = _rows_clean()
+    seen = []
+    real = state.record
+
+    # record runs under the busy lock: the marker is read as it is, without taking that lock again
+    def record(cid, sid, *a, **kw):
+        seen.append(cetrafs_api._changing.get(cid))
+        return real(cid, sid, *a, **kw)
+    monkeypatch.setattr(state, 'record', record)
+    assert who['admin'].post(f'{BASE}/datastores', json=dict(ACK, **DS)).status_code == 200
+    assert seen == ['cetra1'] and cetrafs_api.changing(CID) is None
+    gone = []
+    real_forget = state.forget
+    monkeypatch.setattr(state, 'forget', lambda cid, sid: (gone.append(cetrafs_api._changing.get(cid)),
+                                                           real_forget(cid, sid)))
+    assert who['admin'].delete(f'{BASE}/datastores/cetra1').status_code == 200
+    assert gone == ['cetra1']
+
+
+def test_the_generic_delete_waits_while_a_datastore_change_holds_the_cluster(who, cluster, book):
+    _rows_clean()
+    cluster.storages.append({'storage': 'nfs9', 'type': 'nfs', 'path': '/mnt/pve/nfs9'})
+    cluster.mgr._create_session = lambda: _session_rw(cluster)
+    for hold in ('mark', 'late'):
+        if hold == 'mark':
+            with cetrafs_api._busy_lock:
+                cetrafs_api._busy.add((CID, 'datastore'))
+        else:
+            with cetrafs_api._busy_lock:
+                cetrafs_api._node_work[(CID, 'n2')] = 1
+        try:
+            r = who['admin'].delete(f'/api/clusters/{CID}/datacenter/storage/nfs9')
+            assert r.status_code == 409 and r.get_json()['code'] == 'cetrafs_datastore_busy', (hold, r.data)
+            assert not cluster.pve('DELETE')
+        finally:
+            with cetrafs_api._busy_lock:
+                cetrafs_api._busy.discard((CID, 'datastore'))
+                cetrafs_api._node_work.pop((CID, 'n2'), None)
+    r = who['admin'].delete(f'/api/clusters/{CID}/datacenter/storage/nfs9')
+    assert r.status_code == 200, r.data
+    assert (CID, 'datastore') not in cetrafs_api._busy
+
+
+def test_a_datastore_change_waits_while_a_generic_delete_holds_the_cluster(who, cluster, book):
+    _rows_clean()
+    with cetrafs_api.StorageChange(CID):
+        r = who['admin'].post(f'{BASE}/datastores', json=dict(ACK, **DS))
+        assert r.status_code == 409 and r.get_json()['error_code'] == 'cetrafs_datastore_busy'
+        assert 'storage delete' in r.get_json()['error']
+    assert book['opened'] == [] and cluster.pve() == []
+    with pytest.raises(cetrafs_api.Busy):
+        with cetrafs_api.StorageChange(CID):
+            with cetrafs_api.StorageChange(CID):
+                pass
+
+
+def test_a_generic_delete_whose_cetrafs_state_cannot_be_read_deletes_nothing(who, cluster, book, monkeypatch):
+    state = _rows_clean()
+    cluster.storages.append({'storage': 'nfs8', 'type': 'nfs', 'path': '/mnt/pve/nfs8'})
+    cluster.mgr._create_session = lambda: _session_rw(cluster)
+    monkeypatch.setattr(state, 'managed', lambda cid: (_ for _ in ()).throw(RuntimeError('locked')))
+    r = who['admin'].delete(f'/api/clusters/{CID}/datacenter/storage/nfs8')
+    assert r.status_code == 503 and not cluster.pve('DELETE')
+    assert (CID, 'datastore') not in cetrafs_api._busy
+
+
+@pytest.mark.parametrize('body,fields', [
+    ({'nodes': 'n1'}, ['nodes']),
+    ({'delete': 'is_mountpoint'}, ['is_mountpoint']),
+    ({'shared': 0, 'content': 'images'}, ['shared']),
+    ({'mkdir': 1, 'delete': 'nodes,prune-backups'}, ['mkdir', 'nodes']),
+])
+def test_a_generic_change_keeps_what_the_mounts_of_a_datastore_depend_on(who, cluster, book, body, fields):
+    state = _rows_clean()
+    cluster.with_datastore('cetra5', nodes=['n1', 'n2'])
+    state.record(CID, 'cetra5')
+    cluster.mgr._create_session = lambda: _session_rw(cluster)
+    r = who['admin'].put(f'/api/clusters/{CID}/datacenter/storage/cetra5', json=body)
+    assert r.status_code == 409 and r.get_json()['code'] == 'CETRAFS_DATASTORE', r.data
+    assert r.get_json()['fields'] == fields and not cluster.pve('PUT')
+    state.forget(CID, 'cetra5')
+
+
+def test_a_generic_change_may_disable_a_datastore_or_give_it_content_types(who, cluster, book):
+    state = _rows_clean()
+    cluster.with_datastore('cetra6', nodes=['n1', 'n2'])
+    state.record(CID, 'cetra6')
+    cluster.mgr._create_session = lambda: _session_rw(cluster)
+    for body in ({'disable': 1}, {'content': 'images,iso'}, {'delete': 'disable'}):
+        r = who['admin'].put(f'/api/clusters/{CID}/datacenter/storage/cetra6', json=body)
+        assert r.status_code == 200, (body, r.data)
+    assert len(cluster.pve('PUT')) == 3
+    # a row whose storage is something else now guards nothing
+    state.record(CID, 'nas7')
+    cluster.storages.append({'storage': 'nas7', 'type': 'nfs', 'path': '/mnt/pve/nas7'})
+    r = who['admin'].put(f'/api/clusters/{CID}/datacenter/storage/nas7', json={'nodes': 'n1'})
+    assert r.status_code == 200, r.data
+    state.forget(CID, 'cetra6')
+    state.forget(CID, 'nas7')
+
+
+def test_a_generic_create_or_change_of_an_id_a_cetrafs_change_works_on_waits(who, cluster, book):
+    _rows_clean()
+    cluster.mgr._create_session = lambda: _session_rw(cluster)
+    with cetrafs_api._busy_lock:
+        cetrafs_api._changing[CID] = 'cetra4'
+    try:
+        r = who['admin'].post(f'/api/clusters/{CID}/datacenter/storage',
+                              json={'type': 'dir', 'storage': 'cetra4', 'path': '/srv/x'})
+        assert r.status_code == 409 and r.get_json()['code'] == 'cetrafs_datastore_busy', r.data
+        r = who['admin'].put(f'/api/clusters/{CID}/datacenter/storage/cetra4', json={'content': 'iso'})
+        assert r.status_code == 409 and r.get_json()['code'] == 'cetrafs_datastore_busy', r.data
+        assert not cluster.pve('POST') and not cluster.pve('PUT')
+    finally:
+        with cetrafs_api._busy_lock:
+            cetrafs_api._changing.pop(CID, None)

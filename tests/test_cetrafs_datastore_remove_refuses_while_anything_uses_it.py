@@ -109,6 +109,8 @@ def test_a_node_of_the_datastore_that_cannot_be_read_refuses_the_remove():
     cl = ours(nodes=('n1', 'n2', 'n3'), offline=('n3',))
     status, ans = remove(cl)
     assert status == 409 and ans['error_code'] == 'cetrafs_node_unreachable' and ans['nodes'] == ['n3']
+    # it is not removed later by itself: the operator asks again (the second bot round of PR 1451)
+    assert 'nothing was removed; remove it again once every node of it answers' in ans['error'], ans['error']
     assert cl.pve() == [] and cl.steps('stop') == []
 
 
@@ -218,3 +220,40 @@ def test_a_delete_whose_answer_got_lost_is_read_back_and_the_remove_goes_on():
     status, ans = remove(cl)
     assert status == 200 and ans['success'], ans
     assert cl.steps('start') == [] and sorted(n for n, _a in cl.steps('drop')) == ['n1', 'n2']
+
+
+# --- a disable whose answer got lost (the second bot round of PR 1451) -------------------------
+
+def test_a_disable_whose_answer_got_lost_turns_the_storage_on_again():
+    # the disable may have been done: left as it is the datastore stays off for its guests, and
+    # the next remove would take the off for the operator's own choice
+    cl = ours()
+    cl.lost.add(('PUT', f'/storage/{SID}'))
+    real = cl.mgr._api_put.side_effect
+
+    def put(url, **kw):
+        if kw.get('data') == {'delete': 'disable'}:
+            cl.lost.discard(('PUT', f'/storage/{SID}'))
+        return real(url, **kw)
+    cl.mgr._api_put.side_effect = put
+    status, ans = remove(cl)
+    assert status == 502 and ans['step'] == 'disable' and ans.get('unconfirmed') is True, ans
+    puts = [c[3] for c in cl.pve('PUT')]
+    assert puts == [{'disable': 1}, {'delete': 'disable'}], puts
+    assert 'disable' not in next(s for s in cl.storages if s['storage'] == SID)
+    assert cl.steps('stop') == [] and ans['rollback'] == []
+
+
+def test_a_refused_disable_changes_nothing_and_an_operators_disable_stays():
+    cl = ours()
+    cl.write_fails[('PUT', f'/storage/{SID}')] = 'storage is locked'
+    status, ans = remove(cl)
+    assert status == 502 and ans['step'] == 'disable' and 'unconfirmed' not in ans
+    assert [c[3] for c in cl.pve('PUT')] == [{'disable': 1}]
+    # lost, but it was off before the remove: it stays off
+    cl = FakeCluster()
+    cl.with_datastore(disable='1')
+    cl.lost.add(('PUT', f'/storage/{SID}'))
+    status, ans = remove(cl)
+    assert ans['step'] == 'disable' and [c[3] for c in cl.pve('PUT')] == [{'disable': 1}]
+

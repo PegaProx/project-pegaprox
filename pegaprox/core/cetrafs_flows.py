@@ -62,8 +62,14 @@ def _list(mgr, path):
     return [e for e in data if isinstance(e, dict)]
 
 
-def _write(mgr, method, path, data=None):
-    """(ok, why) of a write to the cluster API."""
+# what a proxy or gateway answers when the API did not: the write may have been done all the same
+_NO_ANSWER = frozenset((0, 502, 503, 504, 596, 599))
+
+
+def _send(mgr, method, path, data=None):
+    """(ok, why, lost) of a write to the cluster API. lost: no answer of Proxmox VE itself came
+    (none at all, or a gateway's), so the write may have been done; a refusal it answered is
+    not lost (MK Dec 2026)."""
     fn = {'POST': mgr._api_post, 'PUT': mgr._api_put, 'DELETE': mgr._api_delete}[method]
     kw = {'timeout': API_TIMEOUT}
     if data is not None:
@@ -71,15 +77,22 @@ def _write(mgr, method, path, data=None):
     try:
         resp = fn(_url(mgr, path), **kw)
     except Exception as e:
-        return False, f'no answer ({type(e).__name__})'
-    if getattr(resp, 'status_code', None) == 200:
-        return True, None
+        return False, f'no answer ({type(e).__name__})', True
+    code = getattr(resp, 'status_code', None)
+    if code == 200:
+        return True, None, False
     try:
         from pegaprox.api.helpers import pve_refusal
-        text, _errs = pve_refusal(resp.text, f'HTTP {resp.status_code}')
+        text, _errs = pve_refusal(resp.text, f'HTTP {code}')
     except Exception:
-        text = f'HTTP {getattr(resp, "status_code", "?")}'
-    return False, nodejobs.short(text, 300)
+        text = f'HTTP {code if code is not None else "?"}'
+    return False, nodejobs.short(text, 300), not isinstance(code, int) or code in _NO_ANSWER
+
+
+def _write(mgr, method, path, data=None):
+    """(ok, why) of a write to the cluster API."""
+    ok, why, _lost = _send(mgr, method, path, data)
+    return ok, why
 
 
 def _sp(sid):
@@ -346,8 +359,10 @@ def add_datastore(mgr, known, p, run, fan, ship):
                     step='mount', results=per_node, rollback=undo)
 
     body = cetrafs.storage_body(sid, nodes, mode, pre)
-    ok, why = _write(mgr, 'POST', '/storage', body)
-    there = _listed(mgr, sid) if not ok else True
+    ok, why, lost = _send(mgr, 'POST', '/storage', body)
+    # a refusal is no entry of this add, also when an entry of that id is listed now (a generic
+    # create that came first); only a lost answer is read back
+    there = True if ok else (_listed(mgr, sid) if lost else False)
     if not ok and there is not True:
         undo = _undo_nodes(run, fan, sid, touched)
         if there is None:
@@ -362,13 +377,19 @@ def add_datastore(mgr, known, p, run, fan, ship):
     bad = _storage_check(mgr, sid, nodes, mode, pre)
     if bad:
         undo = []
-        dok, dwhy = _write(mgr, 'DELETE', _sp(sid))
-        if not dok:
+        if ok:
+            dok, dwhy = _write(mgr, 'DELETE', _sp(sid))
+            if not dok:
+                undo.append({'node': None, 'ok': False, 'error_code': 'storage', 'holders': [],
+                             'error': f'the storage {sid} could not be deleted again: {dwhy}'})
+        else:
+            # the answer got lost and the entry reads otherwise: it may be another's, it stays
             undo.append({'node': None, 'ok': False, 'error_code': 'storage', 'holders': [],
-                         'error': f'the storage {sid} could not be deleted again: {dwhy}'})
+                         'error': f'a storage {sid} is there that may not be the one of this add, so it was '
+                                  f'not deleted: check it'})
         undo += _undo_nodes(run, fan, sid, touched)
         return fail(502, 'cetrafs_add_failed', f"The storage {sid} reads back otherwise ({', '.join(bad)})",
-                    step='verify', results=per_node, rollback=undo)
+                    step='verify', results=per_node, rollback=undo, **({} if ok else {'unconfirmed': True}))
     return 200, dict(out, success=True, results=per_node, path=cetrafs.mountpoint(sid))
 
 
@@ -429,7 +450,7 @@ def remove_datastore(mgr, known, sid, run, fan):
         if missing:
             return fail(409, 'cetrafs_node_unreachable',
                         f"{', '.join(missing[:10])} could not be read: a node of the datastore keeps its unit, so "
-                        f"it is removed once every node of it answers", nodes=missing)
+                        f"nothing was removed; remove it again once every node of it answers", nodes=missing)
         # Proxmox VE lists no content of a datastore mounted nowhere (is_mountpoint): its images
         # stay on the LUN whatever happens here, so only the guests, backup jobs and HA count then
         mounted = [n for n, f in facts.items() if f.get('readable') and any(
@@ -445,15 +466,23 @@ def remove_datastore(mgr, known, sid, run, fan):
         return fail(404, 'cetrafs_not_a_datastore', f'Neither Proxmox VE nor a node has a cetrafs datastore {sid}')
     out.update(nodes=with_conf, unchecked=[n for n in unread if n not in with_conf])
 
-    if entry is not None:
-        ok, why = _write(mgr, 'PUT', _sp(sid), {'disable': 1})
-        if not ok:
-            return fail(502, 'cetrafs_remove_failed', f'The storage {sid} could not be disabled: {why}', step='disable')
-
     # a failed remove brings back what was there before it: a storage the operator had disabled
     # stays disabled, and a unit that did not run before is not started (MK Dec 2026). A unit
     # whose state was not read goes up again, as every unit did before
     was_disabled = entry is not None and cetrafs._disabled(entry)
+
+    if entry is not None:
+        ok, why, lost = _send(mgr, 'PUT', _sp(sid), {'disable': 1})
+        if not ok:
+            undo = []
+            if lost and not was_disabled:
+                # the disable may have been done all the same: the storage goes on again
+                ok2, why2 = _write(mgr, 'PUT', _sp(sid), {'delete': 'disable'})
+                if not ok2:
+                    undo.append({'node': None, 'ok': False, 'error_code': 'storage', 'holders': [],
+                                 'error': f'the storage {sid} may be disabled and could not be enabled again: {why2}'})
+            return fail(502, 'cetrafs_remove_failed', f'The storage {sid} could not be disabled: {why}', step='disable',
+                        rollback=undo, **({'unconfirmed': True} if lost else {}))
 
     def ran(n):
         u = ((facts.get(n) or {}).get('units') or {}).get(sid)

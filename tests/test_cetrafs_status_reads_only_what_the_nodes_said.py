@@ -10,6 +10,7 @@ nobody could read says nothing worse than unknown.
 
 MK Dec 2026
 """
+import os
 import shutil
 import subprocess
 import time
@@ -710,3 +711,30 @@ def test_the_paths_line_counts_the_active_and_all_paths_of_the_dm_status(status,
 def shlex_quote(s):
     import shlex
     return shlex.quote(s)
+
+
+@pytest.mark.parametrize('rc,out,said', [
+    (0, '0 83886080 multipath 2 0 0 0 2 1 A 0 1 2 8:112 A 0 0 1 E 0 1 2 8:208 F 1 0 1', 'paths=dm-3 1 2'),
+    (1, '', ''),             # the read failed: no line, which is no map without paths
+    (0, '', ''),             # it said nothing
+    (0, '0 83886080 multipath 0 0 0 0 0', 'paths=dm-3 0 0'),   # a map the kernel gives with no path
+])
+def test_a_dm_status_that_failed_or_said_nothing_gives_no_paths_line(tmp_path, rc, out, said):
+    if shutil.which('bash') is None:
+        pytest.skip('no bash')
+    lines = cetrafs.STATUS_SCRIPT.splitlines()
+    a = next(i for i, ln in enumerate(lines) if ln.strip().startswith('if st=$(timeout 5 dmsetup status'))
+    b = next(i for i in range(a, len(lines)) if lines[i].strip() == 'fi')
+    stub = tmp_path / 'dmsetup'
+    stub.write_text(f'#!/bin/bash\nprintf %s {shlex_quote(out)}\nexit {rc}\n')
+    stub.chmod(0o755)
+    prog = '_p() { echo "$1=$2"; }\nd=dm-3\n' + '\n'.join(lines[a:b + 1]) + '\n'
+    r = subprocess.run(['bash', '-c', prog], capture_output=True, text=True, timeout=30,
+                       env=dict(os.environ, PATH=f'{tmp_path}:{os.environ.get("PATH", "/usr/bin:/bin")}'))
+    assert r.stdout.strip() == said, (r.stdout, r.stderr)
+
+
+def test_a_map_the_kernel_gives_with_no_path_at_all_is_down():
+    res = ev(both(paths=['dm-3 0 0']))
+    assert res['state'] == 'critical' and items(res, 'cetrafs_paths_down')
+    assert not items(res, 'cetrafs_paths_degraded')

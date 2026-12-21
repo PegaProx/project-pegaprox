@@ -711,6 +711,8 @@ def _every_install_result():
              'error_code': None, 'error': None, 'default_headers': 'failed', 'built_also': [], 'not_built': [NEWEST]},
             {'node': 'pve5', 'success': True, 'already_installed': False, 'version': '0.11.1', 'kernel': KERNEL,
              'error_code': None, 'error': None, 'default_headers': 'held', 'built_also': [], 'not_built': []},
+            {'node': 'pve7', 'success': True, 'already_installed': False, 'version': '0.11.1', 'kernel': KERNEL,
+             'error_code': None, 'error': None, 'default_headers': 'late', 'built_also': [], 'not_built': [NEWEST]},
             {'node': 'pve6', 'success': False, 'already_installed': False, 'version': None, 'kernel': None,
              'error_code': 'dkms-build-failed', 'error': 'x', 'restored': '0.10.7'},
             {'node': 'pve4', 'success': False, 'already_installed': False, 'version': '0.11.1', 'kernel': KERNEL,
@@ -750,13 +752,16 @@ def test_runtime_the_install_asks_again_and_says_every_node_in_words(open_app):
     assert 'already installed: 0.11.1' in lines['pve2']
     # what came of proxmox-default-headers and the build for the newest kernel, under each node
     notes = {n: res.locator(f'[data-cetra-install-node-result="{n}"] [data-cetra-install-note]').evaluate_all(
-        'xs => xs.map(x => [x.dataset.cetraInstallNote, x.innerText])') for n in ('pve1', 'pve2', 'pve3', 'pve4', 'pve5')}
+        'xs => xs.map(x => [x.dataset.cetraInstallNote, x.innerText])') for n in ('pve1', 'pve2', 'pve3', 'pve4', 'pve5',
+                                                                                 'pve7')}
     assert notes['pve1'] == [['built', _fill('cetraBuiltAlso', kernel=NEWEST)]]
     assert notes['pve2'] == [['headers-missing', EN['cetraHeadersMissing']]]
     assert notes['pve3'] == [['headers-failed', EN['cetraHeadersFailed']], ['not-built', _fill('cetraNotBuiltFor', kernel=NEWEST)]]
     assert notes['pve4'] == []
     # headers that would bring a newer kernel along are held: the install never picks the next kernel
     assert notes['pve5'] == [['headers-held', EN['cetraHeadersHeld']]]
+    # too little of the install's time was left for them (their apt run is never cut short)
+    assert notes['pve7'] == [['headers-late', EN['cetraHeadersLate']], ['not-built', _fill('cetraNotBuiltFor', kernel=NEWEST)]]
     # a failed upgrade that went back to the version the node had says so
     assert lines['pve6'].endswith(EN['cetraErrDkms'] + '; ' + _fill('cetraRestored', version='0.10.7')), lines['pve6']
     assert EN['cetraInstallForce'] in EN['cetraHeadersMissing']
@@ -1084,6 +1089,9 @@ def test_runtime_the_answer_without_cluster_admin_renders_without_details(open_a
     assert 'A cetrafs mount on pve4 has stopped (lease ran out)' in text and 'cetrafs counted 2 corruption(s)' in text
     assert _fill('cetraItemScriptsVersion', node='pve2') in text and _fill('cetraItemWaitReg', storage=SID2, node='pve4') in text
     assert _fill('cetraItemVersions', storage=SID, nodes='pve1, pve4') in text
+    # the next kernel without a build: without its name the advice names no command to run
+    assert _fill('cetraItemNextBuiltAny', node='pve1') in text
+    assert 'proxmox-headers-?' not in text and 'autoinstall -k ?' not in text
     # no kernel, version, device or bundle checksum in it
     for secret in ('6.8.12', '7.4.1', KERNEL, 'dm-7', DEVICE, DEV2, '0.11.1', '0.12.0', SHIP['sha256'][:12]):
         assert secret not in text, secret

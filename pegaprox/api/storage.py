@@ -2014,6 +2014,12 @@ def create_storage(cluster_id):
                                      'POST /api/clusters/<cluster_id>/storage/cetrafs/datastores. A storage of the '
                                      'cetrafs plugin type is not added from PegaProx',
                             'error_code': 'cetrafs_use_datastores'}), 400
+        # an id a cetrafs add works on: its entry comes from that add, which never takes over
+        # one it did not create
+        from pegaprox.api import cetrafs as cetrafs_api
+        if cetrafs_api.changing(cluster_id) == storage_id:
+            return jsonify({'error': f"A cetrafs datastore change of '{storage_id}' is running; try again once it "
+                                     f"is done", 'code': 'cetrafs_datastore_busy'}), 409
 
         # Build Proxmox-compatible request data
         # Proxmox expects form-data, and 'type' must be included
@@ -2119,7 +2125,10 @@ def update_storage(cluster_id, storage_id):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
-    
+    refused = _cetrafs_update_refused(manager, cluster_id, storage_id, request.json or {})
+    if refused:
+        return refused
+
     try:
         host, port = manager.host, manager.api_port
         url = f"https://{host}:{port}/api2/json/storage/{storage_id}"
@@ -2163,6 +2172,40 @@ def update_storage(cluster_id, storage_id):
     except Exception as e:
         logging.error(f"Error updating storage: {e}")
         return jsonify({'error': safe_error(e, 'Failed to update storage')}), 500
+
+
+# what the mounts of a cetrafs datastore depend on: its units mount it on exactly these nodes at
+# /mnt/pve/<id>, and is_mountpoint keeps Proxmox VE from writing below a mount that is not there
+_CETRAFS_KEPT = frozenset(('nodes', 'path', 'is_mountpoint', 'shared', 'mkdir', 'create-base-path',
+                           'create-subdirs', 'content-dirs'))
+
+
+def _cetrafs_update_refused(manager, cluster_id, storage_id, data):
+    """The answer that refuses a generic change of a cetrafs datastore, or None. A change of an
+    id a cetrafs add or remove works on waits; a datastore PegaProx keeps can be disabled and
+    get other content types or options, never other nodes, path or mount check (MK Dec 2026)."""
+    try:
+        from pegaprox.api import cetrafs as cetrafs_api
+        from pegaprox.core import cetrafs_state
+        if cetrafs_api.changing(cluster_id) == storage_id:
+            return jsonify({'error': f"A cetrafs datastore change of '{storage_id}' is running; try again once it "
+                                     f"is done", 'code': 'cetrafs_datastore_busy'}), 409
+        cetra = storage_id in cetrafs_state.managed(cluster_id)
+    except Exception as e:
+        logging.warning(f"cetrafs datastores of {_sl(cluster_id)} unreadable, storage not changed: {e}")
+        return jsonify({'error': 'Whether this storage is a cetrafs datastore could not be read; nothing was '
+                                 'changed'}), 503
+    if not cetra:
+        return None
+    wanted = {k for k, v in (data.items() if isinstance(data, dict) else ()) if v is not None and v != ''}
+    dropped = {k.strip() for k in str((data or {}).get('delete') or '').split(',') if k.strip()}
+    touched = sorted((wanted | dropped) & _CETRAFS_KEPT)
+    if not touched or _cetrafs_shaped(manager, storage_id) is False:
+        return None
+    return jsonify({'error': f"Storage '{storage_id}' is a cetrafs datastore PegaProx manages: its units mount it on "
+                             f"its nodes at /mnt/pve/{storage_id}, so {', '.join(touched)} stay as the add set them. "
+                             f"To give it other nodes, remove it in the cetrafs block of Datacenter > Storage and add "
+                             f"it again.", 'code': 'CETRAFS_DATASTORE', 'fields': touched}), 409
 
 
 def _cetrafs_shaped(manager, storage_id):
@@ -2213,29 +2256,37 @@ def delete_storage(cluster_id, storage_id):
                                  f"OCFS2 datastores panel: that unmounts it on every node first, while deleting the "
                                  f"storage entry alone leaves it mounted.", 'code': 'OCFS2_DATASTORE'}), 409
 
+    manager, error = get_connected_manager(cluster_id)
+    if error:
+        return error
+
     # MK Dec 2026 - the same for a cetrafs datastore PegaProx added (core/cetrafs_state.py): its
-    # units stay mounted and mount it again at every boot when only the entry goes
+    # units stay mounted and mount it again at every boot when only the entry goes. What is
+    # checked and the delete itself happen under the datastore mark of the cluster: no cetrafs
+    # add or remove starts meanwhile, and while one runs (or a node step of one is not back)
+    # the delete waits. Whatever cannot be told refuses
     try:
+        from pegaprox.api import cetrafs as cetrafs_api
         from pegaprox.core import cetrafs_state
+    except Exception as e:
+        logging.warning(f"cetrafs state of {_sl(cluster_id)} unreadable, storage not deleted: {e}")
+        return jsonify({'error': 'Whether this storage is a cetrafs datastore could not be read; nothing was '
+                                 'deleted'}), 503
+    try:
+        with cetrafs_api.StorageChange(cluster_id):
+            return _delete_storage_held(manager, cluster_id, storage_id, cetrafs_state)
+    except cetrafs_api.Busy:
+        return jsonify({'error': 'A cetrafs datastore change of this cluster is running; try again once it '
+                                 'is done', 'code': 'cetrafs_datastore_busy'}), 409
+
+
+def _delete_storage_held(manager, cluster_id, storage_id, cetrafs_state):
+    try:
         cetra = storage_id in cetrafs_state.managed(cluster_id)
     except Exception as e:
         logging.warning(f"cetrafs datastores of {_sl(cluster_id)} unreadable, storage not deleted: {e}")
         return jsonify({'error': 'Whether this storage is a cetrafs datastore could not be read; nothing was '
                                  'deleted'}), 503
-
-    manager, error = get_connected_manager(cluster_id)
-    if error:
-        return error
-
-    # a cetrafs add or remove of this id runs: it decides what becomes of the entry
-    try:
-        from pegaprox.api import cetrafs as cetrafs_api
-        busy = cetrafs_api.changing(cluster_id) == storage_id
-    except Exception:
-        busy = False
-    if busy:
-        return jsonify({'error': f"A cetrafs datastore change of '{storage_id}' is running; try again once it "
-                                 f"is done", 'code': 'cetrafs_datastore_busy'}), 409
     if cetra and _cetrafs_shaped(manager, storage_id) is not False:
         return jsonify({'error': f"Storage '{storage_id}' is a cetrafs datastore PegaProx manages. Remove it in the "
                                  f"cetrafs block of Datacenter > Storage: that unmounts it on every node and takes "

@@ -232,7 +232,19 @@ _STUBS = {
         if [ "$p" = proxmox-default-headers ] && [ "${FAKE_DHCAND+x}" = x ]; then echo "  Candidate: $FAKE_DHCAND"; exit 0; fi
         c=${FAKE_CAND:-1.0}
         printf '%s:\\n  Installed: (none)\\n  Candidate: %s\\n  Version table:\\n     %s 500\\n' "$p" "$c" "$c"
+        # what apt lists before our source for that very version: a dpkg status, another source
+        [ -n "${FAKE_STATUS_FIRST:-}" ] && printf '        100 /var/lib/dpkg/status\\n'
+        [ -n "${FAKE_ORIGIN_FIRST:-}" ] && printf '        500 %s trixie/main amd64 Packages\\n' "$FAKE_ORIGIN_FIRST"
         printf '        500 %s trixie/main amd64 Packages\\n' "${FAKE_ORIGIN:-https://cetrafs.com/apt-registry}"'''),
+    # a copy to a name ending in FAKE_CP_FAIL fails (a full disk, say); every other one is real
+    'cp': textwrap.dedent('''\
+        for a; do last=$a; done
+        [ -n "${FAKE_CP_FAIL:-}" ] && case $last in *"$FAKE_CP_FAIL") exit 1 ;; esac
+        exec /bin/cp "$@"'''),
+    # the clock of the script: its first read the start, every later one FAKE_LATE seconds on
+    'date': textwrap.dedent('''\
+        [ "$*" = +%s ] || exec /bin/date "$@"
+        if [ -e "$CALLS.date" ]; then echo $(( 1000000 + ${FAKE_LATE:-0} )); else : > "$CALLS.date"; echo 1000000; fi'''),
     # the trap still clears its temp dir; what else the script removes is only noted
     'rm': textwrap.dedent('''\
         echo "rm $*" >> "$CALLS"
@@ -680,3 +692,58 @@ def test_a_caller_who_is_no_global_admin_leaves_another_repository_as_it_is(stub
 
 def test_a_global_admin_replaces_another_repository():
     assert 'KEEP=0\n' in cetrafs.install_script(force=True) and 'KEEP=1\n' in cetrafs.install_script(keep=True)
+
+
+# --- the second bot round of PR 1451 --------------------------------------------------------------
+
+def test_the_first_source_apt_lists_for_the_version_has_to_be_ours(stubbed):
+    # apt fetches a version from the first source it lists for it: ours second is not enough
+    r, calls = stubbed(origin_first='http://mirror.example/cetrafs')
+    assert r.stdout.strip().splitlines()[-1] == 'PP_ERR other-origin cetrafs-dkms', r.stdout
+    assert not [ln for ln in calls.splitlines() if ln.startswith('apt-get install')], calls
+    # the dpkg status of an installed version is no source: ours after it counts
+    r, _calls = stubbed(status_first='1', dpkg='installed', built='1', script=cetrafs.install_script(force=True))
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_OK installed '), r.stdout
+
+
+@pytest.mark.parametrize('which,code', [('keyring.before', 'keyring-write-failed'), ('src.before', 'source-write-failed')])
+def test_a_file_of_an_earlier_install_that_cannot_be_saved_first_stops_before_any_write(stubbed, tmp_path, which, code):
+    root = tmp_path / 'root'
+    root.mkdir()
+    key, src = root / 'k.gpg', root / 'c.sources'
+    key.write_text('EARLIER KEY')
+    src.write_text('EARLIER SOURCE')
+    text = cetrafs.install_script(force=True)
+    text = text.replace(f'KEYRING={cetrafs.KEYRING}\n', f'KEYRING={key}\n').replace(
+        f'SRC={cetrafs.SOURCE_FILE}\n', f'SRC={src}\n')
+    r, calls = stubbed(script=text, root=str(root), cp_fail=which)
+    assert r.stdout.strip().splitlines()[-1] == f'PP_ERR {code}' and r.returncode == 4, r.stdout
+    # neither file was written over nor taken away
+    assert key.read_text() == 'EARLIER KEY' and src.read_text() == 'EARLIER SOURCE'
+    assert not [ln for ln in calls.splitlines() if ln.startswith('install -m 0644')], calls
+    assert not [ln for ln in calls.splitlines() if ln.startswith('rm ') and 'pp-cetrafs-' not in ln], calls
+
+
+def test_with_too_little_time_left_the_default_headers_and_the_newest_build_stay_out(stubbed):
+    # 900 s for the install, 60 kept for the answer: 700 s gone leaves 140
+    stubbed.add_kernel('7.0.14-26-pve')
+    stubbed.add_kernel('7.0.14-35-pve')
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', nodh='1', builds='1',
+                       late='700')
+    notes = _notes(r.stdout)
+    assert 'PP_NOTE default-headers late' in notes and 'PP_NOTE not-built 7.0.14-35-pve' in notes, r.stdout
+    assert not [ln for ln in calls.splitlines() if ln.startswith('apt-get -s')], calls
+    assert not _apt_installs(calls, 'proxmox-default-headers') and 'dkms install' not in calls
+    assert r.stdout.strip().splitlines()[-1].startswith('PP_OK installed ') and r.returncode == 0, r.stdout
+    assert cetrafs.install_result(0, r.stdout)['default_headers'] == 'late'
+    # with the time there, both run
+    r, calls = stubbed(script=cetrafs.install_script(force=True), dpkg='installed', built='1', nodh='1', builds='1',
+                       late='100')
+    assert 'PP_NOTE default-headers installed' in _notes(r.stdout) and 'dkms install' in calls, r.stdout
+
+
+def test_the_simulation_of_the_headers_has_its_own_bound(script):
+    assert 'timeout 120 apt-get -s install -y --no-install-recommends "$DEFAULT_HEADERS"' in script
+    # the real install of them is never cut short
+    assert 'timeout' not in next(ln for ln in script.splitlines()
+                                 if 'apt-get install -y --no-install-recommends "$DEFAULT_HEADERS"' in ln)

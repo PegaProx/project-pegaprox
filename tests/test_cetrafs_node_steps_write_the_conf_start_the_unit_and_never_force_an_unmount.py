@@ -220,3 +220,27 @@ def test_a_busy_stop_of_a_unit_on_its_way_leaves_the_unmount_to_systemd(node, st
     node.flag('busy')
     res, _r = run(node, 'stop')
     assert res['error_code'] == 'still-mounted' and node.called('umount') == []
+
+
+def test_a_start_that_did_nothing_with_another_volume_mounted_is_no_mount(node):
+    # the unit ran already, mounted from an earlier conf of this id: systemctl start does nothing
+    # and says yes, while another volume than the conf's sits at the mount point
+    node.write(CONF, cetrafs.datastore_conf(SID, DEV, UUID))
+    node.set('mounts', f'{MP} cetrafs /dev/sdp\n')
+    node.set('udev-props', f'ID_FS_TYPE=cetrafs\nID_FS_UUID={OTHER}\n')
+    res, r = run(node, 'start')
+    assert res['error_code'] == 'start-failed' and not res['ok'], r.stdout + r.stderr
+    assert 'another cetrafs volume than the one of the conf is mounted' in r.stdout
+
+
+def test_a_start_systemd_said_yes_to_counts_when_no_uuid_can_be_compared(node):
+    # udev names no UUID of the source (yet): nothing says another volume is there
+    node.write(CONF, cetrafs.datastore_conf(SID, DEV, UUID))
+    node.set('udev-props', 'ID_FS_TYPE=cetrafs\n')
+    res, r = run(node, 'start')
+    assert res['ok'] and res['result'] == 'mounted', r.stdout + r.stderr
+    # a failed start without a UUID to compare is no mount
+    node.flag('start-fail')
+    node.set('mounts', f'{MP} cetrafs /dev/sdo\n')
+    res, r = run(node, 'start')
+    assert res['error_code'] == 'start-failed', r.stdout + r.stderr
