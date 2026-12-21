@@ -556,6 +556,18 @@
             return [t(key), CETRA_ERR_RAW.includes(r.error_code) && r.error ? String(r.error) : ''];
         }
 
+        // LW Dec 2026 - under a node that installed: what came of proxmox-default-headers and of
+        // the build for its newest kernel, [code, words, warn] each
+        function cetraInstallNotes(r, t) {
+            const notes = [];
+            const dh = r.default_headers;
+            if (dh === 'missing') notes.push(['headers-missing', t('cetraHeadersMissing'), true]);
+            else if (dh === 'unavailable' || dh === 'failed') notes.push([`headers-${dh}`, t('cetraHeadersFailed'), true]);
+            for (const k of Array.isArray(r.built_also) ? r.built_also : []) notes.push(['built', crFill(t('cetraBuiltAlso'), { kernel: k }), false]);
+            for (const k of Array.isArray(r.not_built) ? r.not_built : []) notes.push(['not-built', crFill(t('cetraNotBuiltFor'), { kernel: k }), true]);
+            return notes;
+        }
+
         function cetraCawError(res, t) {
             const key = CETRA_CAW_ERR[res.error_code];
             if (key) return t(key) + (res.error_code === 'unexpected' && res.error ? ` (${res.error})` : '');
@@ -1260,6 +1272,9 @@
                                             <span className={r.success ? 'text-green-400' : 'text-red-400'}>{r.success ? '✓' : '✗'}</span>
                                             <span className="font-mono">{r.node}</span>
                                             <span className="text-gray-300">{text}{raw && <span className="text-gray-500 ml-1">({raw})</span>}
+                                                {r.success && cetraInstallNotes(r, t).map(([code, words, warn]) => (
+                                                    <div key={`${code}-${words}`} className={`mt-0.5 text-xs ${warn ? 'text-amber-300' : 'text-gray-400'}`} data-cetra-install-note={code}>{words}</div>
+                                                ))}
                                                 {/* LW Dec 2026 - the end of apt's log the node sent with its error */}
                                                 {!r.success && Array.isArray(r.log) && r.log.length > 0 && (
                                                     <pre className="mt-1 text-[11px] text-gray-500 whitespace-pre-wrap break-all" data-cetra-install-log="">{r.log.join('\n')}</pre>
