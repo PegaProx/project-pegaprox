@@ -696,13 +696,15 @@ def _every_install_result():
              'error_code': None, 'error': None, 'default_headers': 'missing', 'built_also': [], 'not_built': []},
             {'node': 'pve3', 'success': True, 'already_installed': False, 'version': '0.11.1', 'kernel': KERNEL,
              'error_code': None, 'error': None, 'default_headers': 'failed', 'built_also': [], 'not_built': [NEWEST]},
+            {'node': 'pve5', 'success': True, 'already_installed': False, 'version': '0.11.1', 'kernel': KERNEL,
+             'error_code': None, 'error': None, 'default_headers': 'held', 'built_also': [], 'not_built': []},
             {'node': 'pve4', 'success': False, 'already_installed': False, 'version': '0.11.1', 'kernel': KERNEL,
              'error_code': 'bundle-failed', 'error': 'the node scripts were not written',
              'bundle': {'ok': False, 'version': None, 'changed': None, 'error_code': 'link-refused', 'error': 'x'}}]
     for n, code in enumerate(codes):
         rows.append({'node': f'n{n:02d}', 'success': False, 'already_installed': False, 'version': None, 'kernel': None,
                      'error_code': code, 'error': f'said by the server for {code}'})
-    return {'success': False, 'installed': 3, 'total': len(rows), 'results': rows, 'experimental': True,
+    return {'success': False, 'installed': 4, 'total': len(rows), 'results': rows, 'experimental': True,
             'bundle': SHIP}, codes
 
 
@@ -733,11 +735,13 @@ def test_runtime_the_install_asks_again_and_says_every_node_in_words(open_app):
     assert 'already installed: 0.11.1' in lines['pve2']
     # what came of proxmox-default-headers and the build for the newest kernel, under each node
     notes = {n: res.locator(f'[data-cetra-install-node-result="{n}"] [data-cetra-install-note]').evaluate_all(
-        'xs => xs.map(x => [x.dataset.cetraInstallNote, x.innerText])') for n in ('pve1', 'pve2', 'pve3', 'pve4')}
+        'xs => xs.map(x => [x.dataset.cetraInstallNote, x.innerText])') for n in ('pve1', 'pve2', 'pve3', 'pve4', 'pve5')}
     assert notes['pve1'] == [['built', _fill('cetraBuiltAlso', kernel=NEWEST)]]
     assert notes['pve2'] == [['headers-missing', EN['cetraHeadersMissing']]]
     assert notes['pve3'] == [['headers-failed', EN['cetraHeadersFailed']], ['not-built', _fill('cetraNotBuiltFor', kernel=NEWEST)]]
     assert notes['pve4'] == []
+    # headers that would bring a newer kernel along are held: the install never picks the next kernel
+    assert notes['pve5'] == [['headers-held', EN['cetraHeadersHeld']]]
     assert EN['cetraInstallForce'] in EN['cetraHeadersMissing']
     assert EN['cetraErrBundle'] in lines['pve4'] and EN['cetraBunErrLink'] in lines['pve4']
     install = _js_map(DC, 'CETRA_INSTALL_ERR')
@@ -749,7 +753,7 @@ def test_runtime_the_install_asks_again_and_says_every_node_in_words(open_app):
             assert ('said by the server' in text) == (code in ('no_login', 'unexpected')), (code, text)
         else:
             assert f'{code}: said by the server for {code}' in text
-    assert '3 of %d nodes ready' % body['total'] in res.inner_text()
+    assert '4 of %d nodes ready' % body['total'] in res.inner_text()
     # the block shows up on the page, ready to read
     page.locator('[data-cr-dc-cetrafs]').wait_for(state='attached', timeout=5000)
     _no_raw_keys(form)
