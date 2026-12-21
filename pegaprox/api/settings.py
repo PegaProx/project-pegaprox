@@ -1865,6 +1865,8 @@ EXTERNAL_SOURCE_SETTINGS = {
     'oidc_authority': lambda v: str(v).strip(),
     'oidc_audiences': lambda v: str(v or '').strip(),
     'oidc_username_claim': _oidc_claim,
+    # #1199 - the ID-token claim that carries groups; blank keeps the 'groups' default
+    'oidc_groups_claim': lambda v: str(v or '').strip(),
     'oidc_skip_jwt_verification': bool,
     'oidc_skip_ssl_verify': bool,
     'oidc_allow_private_ip': bool,
@@ -2488,6 +2490,8 @@ def update_server_settings():
                 'oidc_audiences': lambda v: str(v or '').strip(),
                 # NS Oct 2026 (#1149) - only a claim from the list, anything else is the old order
                 'oidc_username_claim': lambda v: str(v or '').strip() if str(v or '').strip() in OIDC_USERNAME_CLAIMS else '',
+                # #1199 - the ID-token claim that carries groups, blank = 'groups'
+                'oidc_groups_claim': lambda v: str(v or '').strip(),
             }
             
             _old_claim = settings.get('oidc_username_claim') or ''
