@@ -525,7 +525,8 @@
         const CETRA_WHY = { lease: 'cetraWhyLease', fenced: 'cetraWhyFenced', error: 'cetraWhyError', device_gone: 'cetraWhyDeviceGone',
                             corruption: 'cetraWhyCorruption', manual: 'cetraWhyManual' };
         const CETRA_WHAT = { storages: 'cetraWhatStorages', node: 'cetraWhatNode', 'storage.cfg': 'cetraWhatCfg', confs: 'cetraWhatConfs',
-                             bundle: 'cetraWhatBundle', kernel: 'cetraWhatKernel', module: 'cetraWhatModule', unit: 'cetraWhatUnit',
+                             bundle: 'cetraWhatBundle', kernel: 'cetraWhatKernel', next_kernel: 'cetraWhatNextKernel',
+                             module: 'cetraWhatModule', unit: 'cetraWhatUnit',
                              mounts: 'cetraWhatMounts', mount: 'cetraWhatMount' };
         const CETRA_STATE = { ok: ['cetraStateOk', 'success'], critical: ['cetraStateCritical', 'error'], warning: ['cetraStateWarning', 'warning'],
                               unknown: ['cetraStateUnknown', 'warning'], unused: ['cetraStateUnused', 'neutral'] };
@@ -594,6 +595,8 @@
                 count: a.count != null ? a.count : '?',
                 unit: a.unit || '-',
                 kernel: a.kernel || '?',
+                active: a.active != null ? a.active : '?',
+                total: a.total != null ? a.total : '?',
             };
             const kern = a.kernel ? crFill(t('cetraKernelIs'), { kernel: a.kernel }) : '';
             const dev = a.device || a.target ? crFill(t('cetraMountIs'), { device: a.device || '?', target: a.target || '?' }) : '';
@@ -614,6 +617,9 @@
                             a.want != null ? crFill(t('cetraBundleHaveWant'), { have: a.have ?? '-', want: a.want }) : ''];
                 case 'cetrafs_mount_stopped': return [crFill(t('cetraItemStopped'), v), dev];
                 case 'cetrafs_mount_hung': return [crFill(t('cetraItemHung'), v), dev];
+                // LW Dec 2026 - the paths of the multipath map under a mount (dm status)
+                case 'cetrafs_paths_down': return [crFill(t('cetraItemPathsDown'), v), dev];
+                case 'cetrafs_paths_degraded': return [crFill(t('cetraItemPathsDegraded'), v), dev];
                 case 'cetrafs_corruptions': return [crFill(t('cetraItemCorrupt'), v), dev];
                 case 'cetrafs_plugin_storage': return [crFill(t('cetraItemPluginStorage'), v), a.source === 'storage.cfg' ? t('cetraOnlyInCfg') : ''];
                 default: return [String(it.text || it.code || ''), ''];
