@@ -690,17 +690,23 @@ def _every_install_result():
     codes = list(cetrafs._INSTALL_ERRORS) + ['offline', 'no_login', 'timeout', 'unexpected', 'a-code-from-later']
     rows = [{'node': 'pve1', 'success': True, 'already_installed': False, 'version': '0.11.1', 'kernel': KERNEL,
              'error_code': None, 'error': None, 'bundle': {'ok': True, 'version': SHIP['version'], 'changed': 3,
-                                                           'error_code': None, 'error': None}},
+                                                           'error_code': None, 'error': None},
+             'default_headers': 'installed', 'built_also': [NEWEST], 'not_built': []},
             {'node': 'pve2', 'success': True, 'already_installed': True, 'version': '0.11.1', 'kernel': KERNEL,
-             'error_code': None, 'error': None},
+             'error_code': None, 'error': None, 'default_headers': 'missing', 'built_also': [], 'not_built': []},
+            {'node': 'pve3', 'success': True, 'already_installed': False, 'version': '0.11.1', 'kernel': KERNEL,
+             'error_code': None, 'error': None, 'default_headers': 'failed', 'built_also': [], 'not_built': [NEWEST]},
             {'node': 'pve4', 'success': False, 'already_installed': False, 'version': '0.11.1', 'kernel': KERNEL,
              'error_code': 'bundle-failed', 'error': 'the node scripts were not written',
              'bundle': {'ok': False, 'version': None, 'changed': None, 'error_code': 'link-refused', 'error': 'x'}}]
     for n, code in enumerate(codes):
         rows.append({'node': f'n{n:02d}', 'success': False, 'already_installed': False, 'version': None, 'kernel': None,
                      'error_code': code, 'error': f'said by the server for {code}'})
-    return {'success': False, 'installed': 2, 'total': len(rows), 'results': rows, 'experimental': True,
+    return {'success': False, 'installed': 3, 'total': len(rows), 'results': rows, 'experimental': True,
             'bundle': SHIP}, codes
+
+
+NEWEST = '7.0.14-35-pve'
 
 
 def test_runtime_the_install_asks_again_and_says_every_node_in_words(open_app):
@@ -725,6 +731,14 @@ def test_runtime_the_install_asks_again_and_says_every_node_in_words(open_app):
     lines = {r.get_attribute('data-cetra-install-node-result'): r.inner_text() for r in res.locator('[data-cetra-install-node-result]').all()}
     assert 'installed: 0.11.1, kernel ' + KERNEL in lines['pve1'] and _fill('cetraScriptsSent', version=SHIP['version']) in lines['pve1']
     assert 'already installed: 0.11.1' in lines['pve2']
+    # what came of proxmox-default-headers and the build for the newest kernel, under each node
+    notes = {n: res.locator(f'[data-cetra-install-node-result="{n}"] [data-cetra-install-note]').evaluate_all(
+        'xs => xs.map(x => [x.dataset.cetraInstallNote, x.innerText])') for n in ('pve1', 'pve2', 'pve3', 'pve4')}
+    assert notes['pve1'] == [['built', _fill('cetraBuiltAlso', kernel=NEWEST)]]
+    assert notes['pve2'] == [['headers-missing', EN['cetraHeadersMissing']]]
+    assert notes['pve3'] == [['headers-failed', EN['cetraHeadersFailed']], ['not-built', _fill('cetraNotBuiltFor', kernel=NEWEST)]]
+    assert notes['pve4'] == []
+    assert EN['cetraInstallForce'] in EN['cetraHeadersMissing']
     assert EN['cetraErrBundle'] in lines['pve4'] and EN['cetraBunErrLink'] in lines['pve4']
     install = _js_map(DC, 'CETRA_INSTALL_ERR')
     for n, code in enumerate(codes):
@@ -735,7 +749,7 @@ def test_runtime_the_install_asks_again_and_says_every_node_in_words(open_app):
             assert ('said by the server' in text) == (code in ('no_login', 'unexpected')), (code, text)
         else:
             assert f'{code}: said by the server for {code}' in text
-    assert '2 of %d nodes ready' % body['total'] in res.inner_text()
+    assert '3 of %d nodes ready' % body['total'] in res.inner_text()
     # the block shows up on the page, ready to read
     page.locator('[data-cr-dc-cetrafs]').wait_for(state='attached', timeout=5000)
     _no_raw_keys(form)
