@@ -29641,10 +29641,10 @@
             "description": "Insufficient permissions"
           },
           "409": {
-            "description": "The storage is an OCFS2 datastore PegaProx manages (code OCFS2_DATASTORE): remove it in the OCFS2 datastores panel, which unmounts it on every node first"
+            "description": "The storage is an OCFS2 datastore PegaProx manages (code OCFS2_DATASTORE): remove it in the OCFS2 datastores panel, which unmounts it on every node first; or a cetrafs datastore PegaProx added (code CETRAFS_DATASTORE): remove it with DELETE .../storage/cetrafs/datastores/{storage_id}; code cetrafs_datastore_busy while a cetrafs add or remove of that id runs"
           },
           "503": {
-            "description": "Whether the storage is an OCFS2 datastore could not be read; nothing was deleted"
+            "description": "Whether the storage is an OCFS2 or a cetrafs datastore could not be read; nothing was deleted"
           }
         },
         "summary": "Delete storage",
@@ -65022,7 +65022,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "experimental_ack is not true (error_code cetrafs_experimental_needs_ack): cetrafs is highly experimental in PegaProx, nothing was done; cetrafs_storage_exists, cetrafs_node_offline, cetrafs_no_node, cetrafs_precheck_failed (refusals [{node, code, text}], nothing done) or cetrafs_datastore_busy"
+            "description": "experimental_ack is not true (error_code cetrafs_experimental_needs_ack): cetrafs is highly experimental in PegaProx, nothing was done; cetrafs_storage_exists, cetrafs_node_offline, cetrafs_no_node, cetrafs_precheck_failed (refusals [{node, code, text}], nothing done) or cetrafs_datastore_busy (another change runs, or steps of an earlier one are not back on the nodes it names)"
           },
           "500": {
             "description": "The node scripts of this PegaProx could not be read (cetrafs_bundle_unreadable), or the add broke off (cetrafs_add_failed)"
@@ -65144,7 +65144,7 @@
             "description": "Cluster not found, or no cetrafs datastore of PegaProx of that id (cetrafs_not_a_datastore)"
           },
           "409": {
-            "description": "cetrafs_in_use (refusals [{code, text}]: volumes, guest configs, backup jobs, HA resources), cetrafs_node_unreachable, cetrafs_plugin_storage (a storage of the upstream plugin type, never changed), cetrafs_busy (a mount stays busy, everything started and enabled again) or cetrafs_datastore_busy"
+            "description": "cetrafs_in_use (refusals [{code, text}]: volumes, guest configs, backup jobs, HA resources), cetrafs_node_unreachable, cetrafs_plugin_storage (a storage of the upstream plugin type, never changed), cetrafs_busy (a mount stays busy, everything started and enabled again) or cetrafs_datastore_busy (another change runs, or steps of an earlier one are not back on the nodes it names)"
           },
           "500": {
             "description": "The remove broke off (cetrafs_remove_failed)"

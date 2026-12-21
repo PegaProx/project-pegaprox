@@ -177,9 +177,8 @@ at a time. On each node it:
 3. refuses when another apt source names cetrafs already (two sources of one repository
    with different keys stop every `apt-get update` of the node): remove it first;
 4. fetches the signing key over HTTPS (a redirect only to HTTPS, at most 3) and checks that
-   it is exactly one key with the pinned fingerprint
-   `55B3 4570 3869 995C B9BE 8FD7 3891 1A78 339C 4A37`, **before** any keyring or apt source
-   is written. A caller who is no global admin leaves a repository or key a global admin
+   it is exactly one key with the pinned fingerprint `55B3 4570 3869 995C B9BE 8FD7 3891 1A78 339C 4A37`,
+   **before** any keyring or apt source is written. A caller who is no global admin leaves a repository or key a global admin
    chose for the node as it is (`managed-source-other`), with `force` too;
 5. writes the key into its own keyring and a signed deb822 source (`trixie main` of
    `https://cetrafs.com/apt-registry`); never an unsigned one. The version apt would install
@@ -288,6 +287,16 @@ under `orphans` in the status, and a remove of the same id cleans it. The LUN an
 on it stay as they are. A directory storage that no conf of PegaProx names is never touched
 (404 `cetrafs_not_a_datastore`), nor is a storage of the plugin type (409
 `cetrafs_plugin_storage`).
+
+PegaProx keeps its datastores in its database: the add writes a row (also when a failed add
+could not take everything back), the remove takes it away (also when it finds the datastore
+gone), and a status read fills in one the nodes name that is older than the row, unless an add
+or remove ran while it read; a standby gets the rows as well. Deleting the storage entry of
+one in Datacenter > Storage, or with `DELETE .../datacenter/storage/<id>`, is refused (409
+`CETRAFS_DATASTORE`): its units would stay mounted and mount it again at every boot. Once
+Proxmox VE lists no storage of that id, or one that is no directory storage on
+`/mnt/pve/<id>`, the row goes and the delete goes through. While an add or remove of that id
+runs, that delete waits (409 `cetrafs_datastore_busy`).
 
 ### Status
 
@@ -428,7 +437,9 @@ Every route answers 409 with `cetrafs_experimental_needs_ack` where it needs the
 acknowledgement and did not get it, and 409 with `cetrafs_read_busy`,
 `cetrafs_install_busy`, `cetrafs_scripts_busy`, `cetrafs_caw_busy` or
 `cetrafs_datastore_busy` while the same kind of run is going on for the cluster. An install
-also waits for the nodes an earlier one still runs on, and names them in `nodes`. The add
+also waits for the nodes an earlier one still runs on, and names them in `nodes`; so does an
+add or remove for those, and for the node steps of an earlier datastore change that are not
+back yet (a step the change gave up on at its time limit still runs on its node). The add
 answers `cetrafs_bad_request`, `cetrafs_storage_exists`, `cetrafs_node_offline`,
 `cetrafs_no_node`, `cetrafs_precheck_failed`, `cetrafs_bundle_unreadable`,
 `cetrafs_pve_unreadable` or `cetrafs_add_failed`; the remove `cetrafs_not_a_datastore`,
@@ -515,6 +526,14 @@ of its own on any storage.
 So what keeps two nodes from running the same guest is Proxmox VE: a guest's config
 belongs to one node, and only that node starts it; HA moves the config only after the node
 is fenced. cetrafs does not.
+
+**HA for guests on cetrafs: use the HA of Proxmox VE.** Its watchdog fences a node that
+lost the cluster before its guests start elsewhere; in the lab the guest started on the other
+node 135 s after the crash, after cetrafs had fenced the crashed node's share, and none of
+its writes was lost. The HA of PegaProx goes on with a recovery when a hardware fence did not
+answer, and on cetrafs nothing else would keep the lost node off the images. A cetrafs
+datastore is never the storage heartbeat of PegaProx HA either: an experimental filesystem is
+no evidence that a node is gone.
 
 There is no VM start guard for cetrafs as there is for OCFS2. `flock` is the one lock that
 does reach every node under `nofilelock`, and it is mandatory there: while one node holds
