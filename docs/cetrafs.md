@@ -59,8 +59,16 @@ dkms status -m cetrafs        # installed for the new kernel? then move the pin
 ```
 
 DKMS can only build for a kernel whose headers are installed. PegaProx installs the
-headers of the running kernel; for the kernels that come with updates, the package
-`proxmox-default-headers` follows the default kernel.
+headers of the running kernel. For the kernels that come with updates, install
+`proxmox-default-headers` on every node of a datastore: it follows the default kernel, so an
+update brings the headers of a new kernel in the same run, and DKMS builds cetrafs as the
+kernel is set up. Headers installed after their kernel build nothing: the headers package of
+Proxmox VE runs no DKMS hook. Build it then by hand:
+
+```
+apt install proxmox-headers-<kernel>
+dkms autoinstall -k <kernel>
+```
 
 **A cetrafs volume on the LUN.** PegaProx does not format: run `mkfs.cetra <device>` by hand
 first ([What PegaProx does not do](#what-pegaprox-does-not-do-in-this-version)).
@@ -513,6 +521,13 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   flushed was all there, what it wrote after its last flush read as zeros once the node had
   mounted again; the other node wrote on without an error; the status said
   `cetrafs_mount_stopped` with the reason, and during the stall `cetrafs_mount_hung`;
+- a reboot into a new kernel (7.0.2 to 7.0.14): installed without its headers, the status
+  said `cetrafs_next_kernel_unsupported` (`not_built`) before the reboot; booted anyway, the
+  unit failed with "the cetrafs module could not be loaded", the node and its guests came up
+  without the datastore, and the status said `cetrafs_module_missing` and
+  `cetrafs_mount_missing`; the headers installed afterwards built nothing until `dkms
+  autoinstall -k`, then the unit mounted at once; with the module built, the unit mounted
+  9.4 s after the next boot;
 - cetrafs mounted by hand with `nofilelock` and given to Proxmox VE as a directory storage,
   in both snapshot modes: snapshots of a running VM, delete while running, rollback,
   `vzdump` in snapshot mode, live migration with a snapshot;
@@ -522,7 +537,7 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
 
 Not run in the lab yet: the add and remove from the Add Storage dialog itself (the routes
 ran), the path timers of dm-multipath and Fibre Channel (the lab cut one iSCSI path), a
-reboot into a new kernel.
+kernel update that brings its headers in the same apt run.
 
 ## Next to OCFS2
 
