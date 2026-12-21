@@ -7232,6 +7232,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "A cetrafs add of that id runs (code cetrafs_datastore_busy)"
           }
         },
         "summary": "create new storage on proxmox - NS Dec 2025",
@@ -29577,6 +29580,12 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The storage is a cetrafs datastore PegaProx added and the change touches what its mounts depend on: nodes, path, is_mountpoint, shared or the directory options (code CETRAFS_DATASTORE, with fields); disable, content and other options may change. Code cetrafs_datastore_busy while a cetrafs add or remove of that id runs"
+          },
+          "503": {
+            "description": "Whether the storage is a cetrafs datastore could not be read; nothing was changed"
           }
         },
         "summary": "Update storage configuration",
@@ -29641,7 +29650,7 @@
             "description": "Insufficient permissions"
           },
           "409": {
-            "description": "The storage is an OCFS2 datastore PegaProx manages (code OCFS2_DATASTORE): remove it in the OCFS2 datastores panel, which unmounts it on every node first; or a cetrafs datastore PegaProx added (code CETRAFS_DATASTORE): remove it with DELETE .../storage/cetrafs/datastores/{storage_id}; code cetrafs_datastore_busy while a cetrafs add or remove of that id runs"
+            "description": "The storage is an OCFS2 datastore PegaProx manages (code OCFS2_DATASTORE): remove it in the OCFS2 datastores panel, which unmounts it on every node first; or a cetrafs datastore PegaProx added (code CETRAFS_DATASTORE): remove it with DELETE .../storage/cetrafs/datastores/{storage_id}; code cetrafs_datastore_busy while a cetrafs add or remove of the cluster runs, or a node step of one is not back"
           },
           "503": {
             "description": "Whether the storage is an OCFS2 or a cetrafs datastore could not be read; nothing was deleted"
@@ -64723,7 +64732,7 @@
         ],
         "responses": {
           "200": {
-            "description": "{success, installed, total, results, bundle}: per node success, already_installed, version, kernel and bundle (the node scripts: ok, changed, version, error_code, error), what came of proxmox-default-headers (default_headers: present, installed, missing, held when apt would bring a newer kernel along, unavailable, failed or null; built_also and not_built: the newest kernel of the node, built after them or not), or error_code and error (kernel-unsupported, key-fingerprint-mismatch, headers-missing, dkms-build-failed, bundle-failed, ...)"
+            "description": "{success, installed, total, results, bundle}: per node success, already_installed, version, kernel and bundle (the node scripts: ok, changed, version, error_code, error), what came of proxmox-default-headers (default_headers: present, installed, missing, held when apt would bring a newer kernel along, late when too little of the install time was left for them, unavailable, failed or null; built_also and not_built: the newest kernel of the node, built after them or not), or error_code and error (kernel-unsupported, key-fingerprint-mismatch, headers-missing, dkms-build-failed, bundle-failed, ...)"
           },
           "400": {
             "description": "A value the route does not take, a key without its fingerprint, a node the cluster does not list, a URL the guard refuses, or not a Proxmox VE cluster"

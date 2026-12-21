@@ -2,8 +2,8 @@
 
 > **Highly experimental.** cetrafs support in PegaProx is highly experimental and **not
 > recommended for production use**. cetrafs itself is young, has one author, and its kernel
-> module is built out of tree. The install, the CAW check and cetrafs as a directory storage
-> ran on lab nodes; the datastore routes of this version have not
+> module is built out of tree. The install, the CAW check, the datastore add and remove and
+> the dialog ran on lab nodes, Fibre Channel and some kernel updates have not
 > ([Tested in the lab](#tested-in-the-lab)). Keep backups of everything on a cetrafs
 > datastore on other storage.
 
@@ -215,14 +215,17 @@ at a time. On each node it:
 5. writes the key into its own keyring and a signed deb822 source (`trixie main` of
    `https://cetrafs.com/apt-registry`); never an unsigned one. The version apt would install
    of each package has to come from that source (`other-origin` when another source, a mirror
-   or a proxy, would give it): Signed-By binds the key to the source, not apt's choice
-   between sources;
+   or a proxy, would give it, or is the first apt lists for that very version): Signed-By
+   binds the key to the source, not apt's choice between sources. A keyring or source of an
+   earlier install that cannot be saved first stops the install before anything is written
+   (`keyring-write-failed`, `source-write-failed`);
 6. installs the headers of the running kernel when they are missing (`headers-missing`
    when apt has none) and gcc when the node has no compiler (dkms only recommends one), then
    `cetrafs-dkms` and `cetrafs-tools`, without recommends;
 7. checks that DKMS built cetrafs for the running kernel (`dkms-build-failed` otherwise);
-8. installs `proxmox-default-headers`, without recommends, when apt offers them and a
-   simulation shows that nothing but headers comes with them;
+8. installs `proxmox-default-headers`, without recommends, when apt offers them, a
+   simulation shows that nothing but headers comes with them and five minutes of the
+   install's time are left;
 9. builds cetrafs, and only cetrafs, for the newest kernel of the node when it is newer than
    the running one, has its headers and no build yet (at most 300 s, and only in what is left
    of the 900 s of the install);
@@ -234,16 +237,18 @@ result of each node says what came of them, and the dialog shows it under the no
 
 | Field | Values |
 |---|---|
-| `default_headers` | `present`, `installed`, `unavailable` (apt has none), `failed`; `held` when apt would bring more than headers with them, a newer kernel: install them with the next kernel update; `missing` on a node that answered `already_installed`: install again with `force` |
+| `default_headers` | `present`, `installed`, `unavailable` (apt has none), `failed`; `held` when apt would bring more than headers with them, a newer kernel: install them with the next kernel update; `late` when less than five minutes of the install's time were left for them (their apt run is never cut short): install again with `force`; `missing` on a node that answered `already_installed`: install again with `force` |
 | `built_also` | the newest kernel, built in step 9 |
-| `not_built` | the newest kernel DKMS did not build: it boots without the datastore until it is built |
+| `not_built` | the newest kernel a build was due for and DKMS did not build, or that no build was tried for because too little of the install's time was left: it boots without the datastore until it is built. It names no kernel without its headers (step 9 skips those): check the next kernel in the status, or `dkms status -m cetrafs`, before a reboot |
 
 No Proxmox VE daemon is reloaded or restarted: without a storage plugin there is nothing for
 them to load. When the DKMS build fails, the package is left half-configured, and every
 later apt run of the node would stop on it. A node that had a working build before (an
-upgrade with `force`) gets the version it had back, built again (`restored` in its result),
-so its next mount or boot still finds a module. A first install removes `cetrafs-dkms` again
-(the tools stay). Either way the first error lines of the build's `make.log` come with
+upgrade with `force`) is set back to the version it had: when that worked, `restored` in its
+result names it, and its next mount or boot finds a module. Without `restored` the earlier
+version could not be put back, and `cetrafs-dkms` is removed as on a first install (the tools
+stay): that node has no module until it is installed again, so do not reboot it or start its
+datastores before. Either way the first error lines of the build's `make.log` come with
 `dkms-build-failed`, or the end of apt's log when no build ran. If the removal fails too,
 the result says so: run `dpkg --remove cetrafs-dkms` on the node before its next apt run.
 Fix the cause and install again.
@@ -292,9 +297,12 @@ every online node that has the module for its running kernel; the others are nam
 4. The directory storage in Proxmox VE (as in [How PegaProx mounts it](#how-pegaprox-mounts-it),
    `snapshot-as-volume-chain 1` only for `volume-chain`), read back.
 
-A step that fails takes back what was done before it (the storage, the units, the confs)
-and answers 502 `cetrafs_add_failed` with the `step` (`mount`, `storage` or `verify`), the
-answer of each node and what the rollback could not take back. The node list of a datastore
+A step that fails tries to take back what was done before it (the units, the confs, and the
+storage when this add created it) and answers 502 `cetrafs_add_failed` with the `step`
+(`mount`, `storage` or `verify`), the answer of each node and, in `rollback`, every part it
+could not take back: check that list before you add the id again. A storage entry of that id
+that Proxmox VE refused to create (another one came first), or that the add cannot tell for
+its own (its answer was lost and the entry reads back otherwise), is never deleted. The node list of a datastore
 does not change afterwards: to give it another node, remove the datastore and add it again.
 
 ### Remove a datastore
@@ -314,6 +322,11 @@ refused while a node of the datastore cannot be read (409 `cetrafs_node_unreacha
 3. the storage is deleted;
 4. the units are disabled and the confs removed.
 
+Taking back means trying to: a unit that did not run before the remove is not started, a
+storage that was disabled before stays disabled, and a start or an enable that fails is named
+in `rollback`. Check that list after a failed remove. A disable whose answer got lost is read
+back, and a storage it did disable after all is enabled again (or named in `rollback`).
+
 A conf left on nodes without its storage (a remove that broke off at its last step) shows
 under `orphans` in the status, and a remove of the same id cleans it. The LUN and the volume
 on it stay as they are. A directory storage that no conf of PegaProx names is never touched
@@ -327,8 +340,14 @@ or remove ran while it read; a standby gets the rows as well. Deleting the stora
 one in Datacenter > Storage, or with `DELETE .../datacenter/storage/<id>`, is refused (409
 `CETRAFS_DATASTORE`): its units would stay mounted and mount it again at every boot. Once
 Proxmox VE lists no storage of that id, or one that is no directory storage on
-`/mnt/pve/<id>`, the row goes and the delete goes through. While an add or remove of that id
-runs, that delete waits (409 `cetrafs_datastore_busy`).
+`/mnt/pve/<id>`, the row goes and the delete goes through. While an add or remove runs in the
+cluster, or a node step of an earlier one is not back yet, a generic delete waits (409
+`cetrafs_datastore_busy`), and an add or remove waits for a generic delete the same way.
+Changing a datastore with `PUT .../datacenter/storage/<id>` keeps what its mounts depend on:
+`nodes`, `path`, `is_mountpoint`, `shared` and the directory options stay as the add set them
+(409 `CETRAFS_DATASTORE`); disabling it, its content types and the other options can change.
+A generic create or change of an id an add or remove works on waits (409
+`cetrafs_datastore_busy`). The status fills rows in only for a caller with `cluster.admin`.
 
 ### Status
 
