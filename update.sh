@@ -499,6 +499,23 @@ else
     echo -e "${YELLOW}Couldn't install - run: pip install -r requirements.txt${NC}"
 fi
 
+# NS Dec 2026 - requirements.txt has no SQLCipher package for 32-bit ARM and the other Linux
+# machines without a wheel, so an install updated here stayed on plain SQLite. The script
+# deploy.sh runs builds it into the venv; the restart below then encrypts the database
+SQLCIPHER_SH="packaging/sqlcipher3/install.sh"
+case "$(uname -s)/$(uname -m)" in
+    Linux/x86_64|Linux/aarch64) ;;
+    Linux/*)
+        if [ -x "venv/bin/python" ] && [ -f "$SQLCIPHER_SH" ] \
+            && ! bash "$SQLCIPHER_SH" --check venv/bin/python > /dev/null 2>&1; then
+            echo ""
+            echo "SQLCipher for $(uname -m), built from source (a few minutes):"
+            bash "$SQLCIPHER_SH" venv/bin/python \
+                || echo -e "${YELLOW}No SQLCipher: the database stays plain SQLite, its secrets AES-256-GCM encrypted (docs/SECURITY.md)${NC}"
+        fi
+        ;;
+esac
+
 # MK 2026-08-11 — preflight the crypto/TLS stack BEFORE bouncing the service. Startup is
 # fail-closed (#633): if the dependency step above didn't land a loadable cryptography/
 # pyOpenSSL pair (offline host, a source build that timed out, or a venv that kept the old

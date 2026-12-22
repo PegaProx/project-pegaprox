@@ -209,6 +209,11 @@ main() {
                 mkdir -p "$INSTALL_DIR/packaging/cetrafs"
                 cp "$SCRIPT_DIR/packaging/cetrafs/"* "$INSTALL_DIR/packaging/cetrafs/"
             fi
+            # the SQLCipher build for machines pip has no wheel of it for (Step 4)
+            if [ -d "$SCRIPT_DIR/packaging/sqlcipher3" ]; then
+                mkdir -p "$INSTALL_DIR/packaging/sqlcipher3"
+                cp "$SCRIPT_DIR/packaging/sqlcipher3/"* "$INSTALL_DIR/packaging/sqlcipher3/"
+            fi
             # NS Oct 2026 (#1134): the plugins never came along from a checkout. A re-run
             # replaces their code and keeps each plugin's config.json
             if [ -d "$SCRIPT_DIR/plugins" ] && [ -f "$SCRIPT_DIR/packaging/plugins/sync_plugins.py" ]; then
@@ -328,6 +333,33 @@ main() {
             requests urllib3 cryptography pyopenssl \
             argon2-cffi paramiko websockets websocket-client \
             gevent gevent-websocket pyotp "qrcode[pil]" pyvmomi 2>/dev/null
+    fi
+
+    # NS Dec 2026 - full database encryption on every machine. requirements.txt brings
+    # SQLCipher where pip has a wheel of it; elsewhere (32-bit ARM, other machines) the
+    # script builds it, with what it needs from apt. A database that is still plain is
+    # encrypted at the next start, so a new SQLCipher on a running install restarts it below
+    SQLCIPHER_NEW=false
+    SQLCIPHER_SH="$INSTALL_DIR/packaging/sqlcipher3/install.sh"
+    if [ ! -f "$SQLCIPHER_SH" ]; then
+        print_warning "packaging/sqlcipher3/install.sh is missing: full database encryption not checked"
+    elif bash "$SQLCIPHER_SH" --check "$INSTALL_DIR/venv/bin/python" > /dev/null; then
+        print_success "SQLCipher loads: the database is encrypted at rest (AES-256)"
+    elif [ "$(uname -m)" = x86_64 ] || [ "$(uname -m)" = aarch64 ]; then
+        # requirements.txt has the package for these: the pip run above did not get it
+        print_warning "SQLCipher does not load: run $INSTALL_DIR/venv/bin/pip install -r $INSTALL_DIR/requirements.txt"
+        print_warning "  and watch for errors. Until then the database stays plain SQLite, its secrets AES-256-GCM encrypted"
+    else
+        print_info "No SQLCipher package for $(uname -m) from pip, building it from source (a few minutes)..."
+        apt-get install -y -qq gcc libc6-dev libssl-dev python3-dev > /dev/null 2>&1 \
+            || print_warning "Could not install gcc, libc6-dev, libssl-dev and python3-dev"
+        if bash "$SQLCIPHER_SH" "$INSTALL_DIR/venv/bin/python"; then
+            SQLCIPHER_NEW=true
+            print_success "SQLCipher installed: the database is encrypted at the next start"
+        else
+            print_warning "No SQLCipher here: the database stays plain SQLite, its secrets AES-256-GCM encrypted."
+            print_warning "  The fix for this machine: docs/SECURITY.md, Database encryption per platform"
+        fi
     fi
 
     print_success "Python environment ready"
@@ -550,7 +582,12 @@ finally:
     # Enable and start service
     systemctl daemon-reload
     systemctl enable pegaprox
-    systemctl start pegaprox
+    if [ "$SQLCIPHER_NEW" = true ]; then
+        # a running PegaProx would keep its plain database until some later restart
+        systemctl restart pegaprox
+    else
+        systemctl start pegaprox
+    fi
 
     print_success "Systemd service created and started"
 

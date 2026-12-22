@@ -27,8 +27,12 @@ pyasn1>=0.6.4
 # be installed side by side (both write sqlcipher3/, removing one breaks the other). Linux x86_64
 # keeps sqlcipher3-binary (manylinux2014, glibc 2.17), which every install there already has.
 # sqlcipher3 ships its own wheels with SQLCipher built in since 0.6.4, for aarch64 Linux (glibc
-# 2.28 or musl), macOS and Windows. Elsewhere (32-bit ARM) PegaProx stays on plain SQLite with
-# AES-256-GCM field encryption (see docs/SECURITY.md).
+# 2.28 or musl), macOS and Windows. Elsewhere (32-bit ARM) this file installs neither (see
+# docs/SECURITY.md, Database encryption per platform).
+# NS Dec 2026 - no line for 32-bit ARM on purpose: pip builds the sqlcipher3 source there with
+# conan, which does not know armv7l, and that one failed build stops the whole `pip install -r`
+# of update.sh and the in-app updater. packaging/sqlcipher3/install.sh builds it without conan
+# (the arm/v7 image and deploy.sh run it), and a `pip install -r` later leaves that one alone.
 sqlcipher3-binary>=0.6.0; sys_platform == "linux" and platform_machine == "x86_64"
 sqlcipher3>=0.6.4; (sys_platform == "linux" and platform_machine == "aarch64") or sys_platform == "darwin" or sys_platform == "win32"
 
