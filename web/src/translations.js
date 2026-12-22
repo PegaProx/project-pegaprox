@@ -71354,7 +71354,7 @@
                 dcCetraWizFmtText: 'Ce LUN est vide. PegaProx le formate avec mkfs.cetra sur un nœud, après avoir vérifié une fois de plus sur chaque nœud choisi qu\'il ne contient rien.',
                 dcCetraWizFmtLost: 'Le formatage efface tout sur ce LUN. Assurez-vous que c\'est bien le LUN voulu.',
                 dcCetraWizWwid: 'WWID',
-                dcCetraWizWriters: 'Écrivains',
+                dcCetraWizWriters: 'Nœuds pouvant écrire',
                 dcCetraWizFmtLabel: 'Étiquette (facultatif)',
                 dcCetraWizFmtLabelHint: 'Jusqu\'à 32 lettres, chiffres, points, tirets et traits de soulignement. blkid l\'affiche.',
                 dcCetraWizFmtType: 'Saisissez le WWID à formater : {wwid}',

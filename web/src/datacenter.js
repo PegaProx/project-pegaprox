@@ -1627,7 +1627,9 @@
             const lunWhy = lun ? cetraWizLunWhy(lun, picked.length) : 'none';
             // { wwid, uuid, node, max_writers, warnings } of the format that went: that LUN is no empty one any more
             const [formatted, setFormatted] = useState(null);
-            const made = !!lun && !!formatted && formatted.wwid === lun.wwid;
+            // a fresh read that names another volume on that LUN wins over what the format made
+            const made = !!lun && !!formatted && formatted.wwid === lun.wwid
+                && !(lun.state === 'cetrafs' && typeof lun.uuid === 'string' && lun.uuid && lun.uuid !== formatted.uuid);
             const empty = !!lun && lunWhy === '' && lun.state === 'empty' && !made;
             const device = pick.source === 'typed' ? pick.typed : lun && lunWhy === '' ? lun.path : '';
             const lunOk = pick.source === 'typed' ? cetraDeviceOk(pick.typed) : !!lun && lunWhy === '';

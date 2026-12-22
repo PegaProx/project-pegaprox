@@ -121,7 +121,7 @@
          right away, next to the libraries, and contexts.js takes it from there (same origin,
          so air-gap is no matter). The dev build (build.sh --restore) keeps them all inline. -->
     <script>
-        window.__pegaproxI18nFiles = {"de":"dee41d5a035b5b80","zh":"a5be1f28c4aee361","pl":"0e5fd4da2ab49268","fr":"64856ad80725a924","es":"661fc682126b9030","pt":"14784a69c4773e1e","ko":"9156f796c81bc0bd","it":"e5a08cef103afac5","ru":"2ec9547b39065231"};
+        window.__pegaproxI18nFiles = {"de":"dee41d5a035b5b80","zh":"a5be1f28c4aee361","pl":"0e5fd4da2ab49268","fr":"181aec78e4d901b7","es":"661fc682126b9030","pt":"14784a69c4773e1e","ko":"9156f796c81bc0bd","it":"e5a08cef103afac5","ru":"2ec9547b39065231"};
         (function() {
             var files = window.__pegaproxI18nFiles;
             var has = function(l) { return l === 'en' || (typeof l === 'string' && Object.prototype.hasOwnProperty.call(files, l)); };
@@ -1886,15 +1886,16 @@
         body[data-corp-theme="light"] .bg-black\/60 { background: rgba(0,0,0,0.3) !important; }
         body[data-corp-theme="light"] .bg-black\/70 { background: rgba(0,0,0,0.35) !important; }
         /* LW Dec 2026 - the tinted boxes made for the dark palette (the cetrafs add: its warning, the format, the
-           outcomes, the note on a storage of the plugin type) take a faint tint and the text shades above */
-        body[data-corp-theme="light"] .bg-red-900\/30 { background: rgba(239,68,68,0.06) !important; }
-        body[data-corp-theme="light"] .bg-yellow-900\/20 { background: rgba(234,179,8,0.08) !important; }
-        body[data-corp-theme="light"] .bg-blue-900\/30 { background: rgba(59,130,246,0.06) !important; }
-        body[data-corp-theme="light"] .text-red-200 { color: #dc2626 !important; }
-        body[data-corp-theme="light"] .text-blue-200 { color: #2563eb !important; }
-        /* no backdrop uses these two: they hold lines of a log or a probe */
-        body[data-corp-theme="light"] .bg-black\/30,
-        body[data-corp-theme="light"] .bg-black\/40 { background: rgba(0,0,0,0.05) !important; }
+           outcomes, the note on a storage of the plugin type) take a faint tint and the text shades above; only
+           there, other boxes pair these classes with other backgrounds */
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-red-900\/30, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-red-900\/30 { background: rgba(239,68,68,0.06) !important; }
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-yellow-900\/20, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-yellow-900\/20 { background: rgba(234,179,8,0.08) !important; }
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-blue-900\/30, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-blue-900\/30 { background: rgba(59,130,246,0.06) !important; }
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).text-red-200, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .text-red-200 { color: #dc2626 !important; }
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).text-blue-200, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .text-blue-200 { color: #2563eb !important; }
+        /* they hold the lines of a log or a probe */
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-black\/30, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-black\/30 { background: rgba(0,0,0,0.05) !important; }
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-black\/40, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-black\/40 { background: rgba(0,0,0,0.05) !important; }
         /* badges */
         body[data-corp-theme="light"] .corp-badge-running { background: rgba(34,197,94,0.12) !important; color: #16a34a !important; border-color: rgba(34,197,94,0.3) !important; }
         body[data-corp-theme="light"] .corp-badge-stopped { background: #f0f0f0 !important; color: #888 !important; }
@@ -8268,7 +8269,8 @@ const[luns,setLuns]=useState({state:'idle',key:'',rows:[],nodes:{},err:''});cons
 if(!alive.current||my!==lunSeq.current)return;if(res&&res.ok&&data&&Array.isArray(data.luns)){setLuns({state:'ok',key,err:'',rows:data.luns.filter(l=>l&&typeof l==='object'&&CETRA_WWID.test(String(l.wwid||''))),nodes:data.nodes&&typeof data.nodes==='object'?data.nodes:{},cut:data.truncated===true});return;}const code=data&&data.error_code;setLuns({state:code==='cetrafs_read_busy'?'busy':'error',key,rows:[],nodes:{},err:code==='cetrafs_read_busy'?t('cetraReadBusy'):data&&data.error||t('dcCetraWizLunsFailed')});};// the LUN picked from the list by its WWID, or the path typed by hand (source typed)
 const[pick,setPick]=useState({source:'list',wwid:'',typed:'',open:!gate.luns});// a list read for other nodes is no list of these
 const lunState=luns.key===pickedKey?luns.state:'idle';const listed=lunState==='ok'?luns.rows:[];const lun=pick.source==='list'?listed.find(l=>l.wwid===pick.wwid)||null:null;const lunWhy=lun?cetraWizLunWhy(lun,picked.length):'none';// { wwid, uuid, node, max_writers, warnings } of the format that went: that LUN is no empty one any more
-const[formatted,setFormatted]=useState(null);const made=!!lun&&!!formatted&&formatted.wwid===lun.wwid;const empty=!!lun&&lunWhy===''&&lun.state==='empty'&&!made;const device=pick.source==='typed'?pick.typed:lun&&lunWhy===''?lun.path:'';const lunOk=pick.source==='typed'?cetraDeviceOk(pick.typed):!!lun&&lunWhy==='';const unread=lunState==='ok'?picked.filter(n=>!(luns.nodes[n]&&luns.nodes[n].readable===true)):[];// the add takes the nodes and the device of the form
+const[formatted,setFormatted]=useState(null);// a fresh read that names another volume on that LUN wins over what the format made
+const made=!!lun&&!!formatted&&formatted.wwid===lun.wwid&&!(lun.state==='cetrafs'&&typeof lun.uuid==='string'&&lun.uuid&&lun.uuid!==formatted.uuid);const empty=!!lun&&lunWhy===''&&lun.state==='empty'&&!made;const device=pick.source==='typed'?pick.typed:lun&&lunWhy===''?lun.path:'';const lunOk=pick.source==='typed'?cetraDeviceOk(pick.typed):!!lun&&lunWhy==='';const unread=lunState==='ok'?picked.filter(n=>!(luns.nodes[n]&&luns.nodes[n].readable===true)):[];// the add takes the nodes and the device of the form
 useEffect(()=>{if((s.nodes||'')!==pickedKey)set(p=>({...p,nodes:pickedKey}));},[pickedKey]);useEffect(()=>{if((s.device||'')!==device)set(p=>({...p,device}));},[device]);// step 3: the CAW check on one node, by itself once the step opens
 const cawNode=pick.source==='typed'?picked[0]||'':cetraWizCawNode(lun,picked);const cawKey=`${cawNode}|${device}`;const[caw,setCaw]=useState({key:'',busy:false,result:null,err:''});// the LUN and the nodes cannot change while it runs: Back waits for it
 const runCaw=async()=>{const asked=cawKey;setCaw({key:asked,busy:true,result:null,err:''});let res=null,data=null;try{res=await fetcher(`${API_URL}/clusters/${clusterId}/storage/cetrafs/caw-probe`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({node:cawNode,device,experimental_ack:true})});data=res?await res.json().catch(()=>null):null;}catch(e){/* said below */}if(!alive.current)return;if(res&&res.ok&&data&&CETRA_CAW[data.caw])setCaw({key:asked,busy:false,result:data,err:''});else{setCaw({key:asked,busy:false,result:null,err:data&&data.error_code==='cetrafs_caw_busy'?t('cetraCawBusy'):data&&data.error_code==='cetrafs_experimental_needs_ack'?t('cetraAckFirst'):data&&data.error||t('cetraCawFailed')});}};const cawRes=caw.key===cawKey?caw.result:null;const cawShown=cawRes&&CETRA_CAW[cawRes.caw];const cawYes=!!cawRes&&cawRes.caw==='yes';// without COMPARE AND WRITE one node at a time mounts the LUN: enough for a datastore of
