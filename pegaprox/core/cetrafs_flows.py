@@ -352,6 +352,11 @@ def add_datastore(mgr, known, p, run, fan, ship):
     if not refusals and len(uuids) != 1:
         refusals.append(_refusal(None, 'uuid_differs', 'The nodes see different cetrafs volumes at that path: '
                                                        + ', '.join(uuids)))
+    # MK Dec 2026 - the volume the guided add listed or formatted: another one at that path since
+    # (a LUN replaced or formatted again on the storage system) is not the one the admin picked
+    elif not refusals and p.get('uuid') and uuids[0].lower() != p['uuid']:
+        refusals.append(_refusal(None, 'uuid_changed', f"The nodes see the cetrafs volume {uuids[0]} at that path, "
+                                                       f"not {p['uuid']}: read the LUNs again"))
     if refusals:
         return fail(409, 'cetrafs_precheck_failed', 'The datastore cannot be added: ' + refusals[0]['text'],
                     refusals=refusals, skipped=skipped, nodes=nodes)
@@ -692,7 +697,11 @@ def guests_on(mgr, known, entries, scope=None):
             if cfg is None:
                 read = False
                 continue
-            _keys, disks = _on_storage(cfg, sid, g['type'])
+            keys, disks = _on_storage(cfg, sid, g['type'])
+            # MK Dec 2026 - the content list names a volume only an unused entry has, or a disk of
+            # another guest: such a guest is not on this datastore
+            if not keys:
+                continue
             guests.append({'vmid': v, 'name': str(g.get('name') or cfg.get('name') or cfg.get('hostname') or '')[:128],
                            'node': g['node'], 'type': g['type'], 'status': str(g.get('status') or 'unknown')[:32],
                            'disks': disks, 'threads': any(d['aio'] == 'threads' for d in disks)})
@@ -756,7 +765,8 @@ def running_with(mgr, sid, node):
     cfgs = _configs(mgr, {v: (g['node'], g['type']) for v, g in here.items()})
     unread = sorted(v for v in here if cfgs.get(v) is None)
     if unread:
-        return None, f'the config of guest {unread[0]} on {node} could not be read' + (
+        # no guest named: it may be one the caller does not see
+        return None, f'the config of a guest on {node} could not be read' + (
             f' ({len(unread)} in all)' if len(unread) > 1 else '')
     return [{'vmid': v, 'name': str(here[v].get('name') or '')[:128], 'type': here[v]['type']}
             for v in sorted(here) if _on_storage(cfgs[v], sid, here[v]['type'])[0]], None
@@ -780,8 +790,10 @@ def restart_datastore(mgr, sid, node, run, fan, scope=None):
                                                   f'nothing was done')
     if running:
         shown = scope(running) if scope else running
+        # the refusal counts all of them, the text and the list only the ones the caller sees
+        many = f'{len(shown)} guest(s)' if len(shown) == len(running) else 'Guests'
         return fail(409, 'cetrafs_in_use_on_node',
-                    f'{len(running)} guest(s) with a disk on {sid} run on {node}: stop them first, their I/O on the '
+                    f'{many} with a disk on {sid} run on {node}: stop them first, their I/O on the '
                     f'stopped mount fails', guests=[{'vmid': g['vmid'], 'name': g['name']} for g in shown])
     # two logins: a start after a stop the mount refused would only mark the unit active again
     stop = _node_step(run, node, 'stop', sid, timeout=cetrafs.STOP_TIMEOUT)
@@ -925,8 +937,8 @@ def format_lun(cluster_id, mgr, known, p, run, fan, reaches):
 
     A fresh read of every picked node first: the LUN has to read empty on each of them. Then
     on the first of them the format script (the WWID, the size, the guards, a dry run that counts
-    the Block Groups, mkfs.cetra -M <that count, 64 at most>), then the volume read back on every
-    one."""
+    the Block Groups, mkfs.cetra -M <that count, 64 at most, or the -M of the request when the dry
+    run names fewer than 2>), then the volume read back on every one."""
     wwid, nodes = p['wwid'], p['nodes']
     out = {'success': False, 'wwid': wwid, 'experimental': True}
 

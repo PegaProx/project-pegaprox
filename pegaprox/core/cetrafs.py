@@ -217,9 +217,10 @@ def ack_given(body):
 
 
 def add_params(body):
-    """({storage, device, nodes (list or None), snapshot_mode, preallocation}, None) of the body
-    of a datastore add, or (None, (status, error, code)). nodes left out is None: the flow
-    takes every online node that has the module for its running kernel."""
+    """({storage, device, nodes (list or None), snapshot_mode, preallocation, uuid}, None) of the
+    body of a datastore add, or (None, (status, error, code)). nodes left out is None: the flow
+    takes every online node that has the module for its running kernel. uuid (optional): the
+    volume the caller means, as the LUN list or the format named it; None when not said."""
     if not ack_given(body):
         return None, (409, 'cetrafs is highly experimental in PegaProx and not recommended for production use; '
                            'send experimental_ack: true to add the datastore anyway', 'cetrafs_experimental_needs_ack')
@@ -248,7 +249,14 @@ def add_params(body):
     if mode == 'volume-chain' and pre in ('falloc', 'full'):
         return bad(f'preallocation {pre} does not go with volume-chain snapshots: each snapshot would reserve '
                    f'the whole disk again; take metadata or off')
-    return {'storage': sid, 'device': dev, 'nodes': nodes, 'snapshot_mode': mode, 'preallocation': pre}, None
+    uuid = body.get('uuid')
+    if uuid is not None:
+        try:
+            uuid = check_uuid(uuid).lower()
+        except ValueError as e:
+            return bad(f'uuid: {e}')
+    return {'storage': sid, 'device': dev, 'nodes': nodes, 'snapshot_mode': mode, 'preallocation': pre,
+            'uuid': uuid}, None
 
 
 def mountpoint(sid):
@@ -964,8 +972,6 @@ echo '__HEADER__'
 pv=$(pveversion 2>/dev/null | grep -oE 'pve-manager/[0-9]+' | grep -oE '[0-9]+$' | head -n 1)
 _p pve "${pv:--}"
 _p kernel "$(uname -r 2>/dev/null)"
-# the node's own clock: the last_seen of its cluster rows is read against it, not a browser's
-_p now "$(date +%s)"
 for p in __ALL_PACKAGES__; do
   v=-
   if dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed'; then
@@ -1047,6 +1053,9 @@ while read -r mm tgt; do
   _p cluster_rc "$d $INFO_RC"
   for l in "${rows[@]}"; do _p cluster "$d $l"; done
 done <<< "$o"
+# the node's own clock, after its cluster files: the last_seen of their rows is read against it
+# (not a browser's), and a heartbeat during the reads stays before it
+_p now "$(date +%s)"
 # PegaProx's own: the stamp of the node bundle, the datastore confs and their units
 if [ -f __BUNDLE_CONF__ ]; then
   bv=$(sed -n 's/^VERSION=//p' __BUNDLE_CONF__ 2>/dev/null | head -n 1)
@@ -1906,6 +1915,12 @@ def public_view(answer):
     # MK Dec 2026 - which storage a mount is, by its path, without naming the path
     paths = {_norm(s.get('path')): s['storage'] for s in answer.get('plugin_storages') or () if s.get('path')}
     paths.update({_norm(d.get('path')): d['storage'] for d in answer.get('datastores') or () if d.get('path')})
+    # a volume another cluster mounts as well names its nodes too: only the rows of this cluster's
+    # nodes go out here, who else mounts it is no business of a caller who may only look
+    ours = set(answer.get('nodes') or ())
+
+    def rows_of(rows):
+        return None if rows is None else [r for r in rows if r.get('label') in ours]
     for n, f in (answer.get('nodes') or {}).items():
         if not f.get('readable'):
             nodes[n] = {'readable': False}
@@ -1925,7 +1940,8 @@ def public_view(answer):
             'datastores': None if f.get('confs') is None else sorted(f['confs']),
             'mounts': None if mounts is None else len(mounts),
             'cluster': None if mounts is None else {
-                paths[_norm(m.get('target'))]: m.get('cluster') for m in mounts if _norm(m.get('target')) in paths},
+                paths[_norm(m.get('target'))]: rows_of(m.get('cluster')) for m in mounts
+                if _norm(m.get('target')) in paths},
         }
     return {
         'state': answer.get('state'),
@@ -2399,7 +2415,9 @@ _csigs() {
 # (name, seconds, byte cap, function), run as the OCFS2 probe runs its sections
 _LUN_SECTIONS = (
     ('luns', 40, 2 * 1024 * 1024, '_cluns'),
-    ('sigs', LUN_SIG_BUDGET + 10, 2 * 1024 * 1024, '_csigs'),
+    # MK Dec 2026 - a device started at the end of the budget still gets its three reads of 6 s each:
+    # a section ended by its timeout leaves the signatures of every LUN of the node unread
+    ('sigs', LUN_SIG_BUDGET + 3 * 6 + 4, 2 * 1024 * 1024, '_csigs'),
     ('pvs', 40, 256 * 1024, '_pvs'),
 )
 LUNS_OUT_MAX = sum(s[2] for s in _LUN_SECTIONS) + 128 * 1024
@@ -2531,8 +2549,12 @@ def _sig_lines(lines):
             elif tag == 'blkid':
                 res[tag] = ({'state': 'ok', 'rows': [], 'values': P.parse_blkid_lines(out) if how[1] == 0 else {}}
                             if how[1] in (0, 2) else {'state': 'failed', 'rows': [], 'values': {}})
+            elif how[1] >= 124:
+                # MK Dec 2026 - a timeout, a helper that cannot run (126, 127) or a signal: no answer,
+                # never "no cetrafs here"
+                res[tag] = {'state': 'failed', 'rows': [], 'values': {}}
             else:
-                # any exit but a hang: what cetrafs_id said is all there is (no cetrafs without its type)
+                # any other exit: what cetrafs_id said is all there is (no cetrafs without its type)
                 res[tag] = {'state': 'ok', 'rows': [], 'values': _kv(out) if how[1] == 0 else {}}
         if res['wipefs'] is None or res['blkid'] is None:
             raise P._Odd('a read is missing')
@@ -2656,9 +2678,10 @@ def _pick_path(e, wwid, names):
         return None
 
 
-def _node_luns(f):
+def _node_luns(f, only_ids=False):
     """{wwid: what one node has of that LUN}: its map and paths, or its disks, with what holds,
-    mounts, partitions or marks any of them."""
+    mounts, partitions or marks any of them. only_ids: the map or disks of each, nothing more
+    (the WWIDs alone, without the reads per LUN)."""
     maps, disks, udev = f['maps'], f['disks'], f['udev']
     names = {}
     for name, k in f['links']:
@@ -2676,7 +2699,13 @@ def _node_luns(f):
             continue
         e = out.setdefault(w, {'kind': 'disk', 'dm': None, 'paths': [], 'stray': []})
         (e['stray'] if e['kind'] == 'map' else e['paths']).append(sd)
+    if only_ids:
+        return out
     pvs = f.get('pvs') or {}
+    # the volume groups by device, once per node: a node with many LUNs and many PVs
+    vg_of = {}
+    for pv in pvs.get('pvs', ()) if pvs.get('state') == 'ok' else ():
+        vg_of.setdefault(pv['dev'], set()).add(pv['vg'] or '-')
     for w, e in out.items():
         m = maps.get(e['dm']) if e['dm'] else None
         devs = ([e['dm']] if e['dm'] else []) + e['paths'] + e['stray']
@@ -2700,8 +2729,7 @@ def _node_luns(f):
         e['targets'] = sorted({t for d in e['paths'] + e['stray'] for t in f['targets'].get(d, ())})
         e['down'] = sorted(d for d in e['paths'] if (disks.get(d) or {}).get('state') not in ('running', None))
         names_of = set(devs) | ({m['name']} if m and m['name'] else set())
-        e['vgs'] = sorted({pv['vg'] or '-' for pv in pvs.get('pvs', ()) if pv['dev'] in names_of}) \
-            if pvs.get('state') == 'ok' else None
+        e['vgs'] = sorted({vg for d in names_of for vg in vg_of.get(d, ())}) if pvs.get('state') == 'ok' else None
         read_on = [e['dm']] if e['kind'] == 'map' else [d for d in e['paths'] if d not in f['down']]
         e['sig'] = _sig_view(f['sigs'], read_on) if f['sigs'] is not None else None
         e['sig_late'] = bool(set(read_on) & f['late'])
@@ -2965,7 +2993,7 @@ def lun_list(nodes, facts, storages=(), rows=(), ocfs2_luns=(), foreign=None, un
 
 def lun_wwids(facts):
     """The WWIDs the readable nodes of facts see."""
-    return sorted({w for f in facts.values() if (f or {}).get('readable') for w in _node_luns(f)})
+    return sorted({w for f in facts.values() if (f or {}).get('readable') for w in _node_luns(f, only_ids=True)})
 
 
 # ---------------------------------------------------------------------------
@@ -3107,8 +3135,12 @@ _hit() { printf 'hit %s\n' "$(_safe "$*")"; HITS=$((HITS + 1)); }
 # the slow reads first, so that what tells whether something uses the LUN is looked at last
 # shellcheck disable=SC2317,SC2329 # through _bounded
 _zero() {
-  dd if="$1" bs=1M iflag=direct,skip_bytes,count_bytes skip="$2" count=16777216 status=none |
-    cmp -s -n 16777216 - /dev/zero
+  local o
+  # cmp says "differ" for data and "EOF" for a read that broke off (the size is checked above):
+  # only the first is a LUN that held data
+  o=$(dd if="$1" bs=1M iflag=direct,skip_bytes,count_bytes skip="$2" count=16777216 status=none |
+    cmp -n 16777216 - /dev/zero 2>&1) && return 0
+  case $o in *differ*) return 1 ;; *) return 3 ;; esac
 }
 for at in head tail; do
   off=0
@@ -3116,8 +3148,9 @@ for at in head tail; do
   _bounded 40 _zero "$ROOT$DEV" "$off"
   case $RC in
     0) ;;
+    1) _hit "$at: not zero" ;;
     124) _hit "$at: the read hangs" ;;
-    *) _hit "$at: not zero" ;;
+    *) _hit "$at: the read failed" ;;
   esac
 done
 nums=()
@@ -3175,7 +3208,8 @@ case $RC in
 esac
 if [ -x "$CID" ]; then
   _bounded 30 "$CID" "$ROOT$DEV"
-  [ "$RC" != 124 ] || _err unreadable
+  # a timeout, a helper that cannot run (126, 127) or a signal says nothing of the LUN
+  if [ "$RC" -ge 124 ]; then _err unreadable; fi
   if printf '%s\n' "$OUT" | grep -q '^ID_FS_TYPE=cetrafs$'; then _hit "signature cetrafs"; fi
 fi
 for r in "$ROOT"/sys/kernel/config/cluster/*/heartbeat/*/dev; do
@@ -3234,7 +3268,7 @@ _UUID_BODY = r"""timeout 15 udevadm trigger --action=change -- "/dev/$K" >/dev/n
 timeout 25 udevadm settle -t 20 >/dev/null 2>&1 || true
 if [ -x "$CID" ]; then
   _bounded 30 "$CID" "$ROOT$DEV"
-  [ "$RC" != 124 ] || _err unreadable
+  if [ "$RC" -ge 124 ]; then _err unreadable; fi
 else
   _bounded 15 udevadm info --query=property --name="/dev/$K"
   [ "$RC" = 0 ] || _err unreadable
@@ -3366,7 +3400,7 @@ def format_result(rc, out):
     """{'ok', 'step', 'error_code', 'error', 'formatted', 'hits', 'log', 'dry_rc', 'mkfs_rc',
     'zone_groups', 'block_groups', 'slots'} of a FORMAT_SCRIPT answer. formatted: True once
     mkfs.cetra said 0, False where it never ran or refused before writing (exit 2 and 3), None
-    where it may have written (a failure, a timeout, an answer that broke off after it started).
+    where it may have written (a failure, a timeout, an answer without its result line).
     slots: the -M the node took, None before it said one."""
     raw = [ln.rstrip('\r') for ln in str(out or '').splitlines()]
     steps = [ln[5:] for ln in raw if ln.startswith('step ')]
@@ -3407,7 +3441,10 @@ def format_result(rc, out):
             r = res[f"{res['step']}_rc"]
             res['error'] += f" (exit {r}: {MKFS_EXIT.get(r, 'killed at its time limit' if r in (124, 137) else '?')})"
         return res
-    res.update(error_code='unexpected', error='the node did not answer in time' if rc in (124, 255) else
+    # MK Dec 2026 - no result line: the login broke off or timed out once the script ran, and the
+    # lines that came say nothing of what came after them. Whether mkfs.cetra wrote is not known
+    res.update(error_code='unexpected', formatted=None,
+               error='the node did not answer in time' if rc in (124, 255) else
                f'the format script ended with exit code {rc} and no result')
     return res
 

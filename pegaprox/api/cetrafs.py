@@ -687,13 +687,15 @@ def cetrafs_caw_probe(cluster_id):
 def add_cetrafs_datastore(cluster_id):
     """Add a cetrafs datastore: PegaProx mounts the LUN, Proxmox VE sees a directory storage (highly experimental)
 
-    Body {experimental_ack: true, storage, device, nodes, snapshot_mode, preallocation}:
+    Body {experimental_ack: true, storage, device, nodes, snapshot_mode, preallocation, uuid}:
     storage the new id; device a stable path of a LUN that holds a cetrafs volume already
     (POST .../luns/<wwid>/format makes one on an empty LUN); nodes the nodes of the datastore,
     left out every online node that has the module for its running kernel (the others are
     named in skipped);
     snapshot_mode qcow2 (default, snapshots inside the qcow2) or volume-chain; preallocation
-    off, metadata (default), falloc or full, the last two not with volume-chain.
+    off, metadata (default), falloc or full, the last two not with volume-chain; uuid (optional)
+    the volume meant, as the LUN list or the format named it: another one at the path is refused
+    (uuid_changed).
 
     Checked on every node first: the kernel, the module, the node scripts of this PegaProx,
     the device with a cetrafs volume of one UUID on all nodes, used nowhere, and the
@@ -1049,47 +1051,56 @@ def cetrafs_luns(cluster_id):
 
 @bp.route('/api/clusters/<cluster_id>/storage/cetrafs/luns/<wwid>/format', methods=['POST'])
 # admin.settings as the datastore add: the module and the tools of an out-of-tree filesystem, and
-# a format destroys what is on the LUN
-@require_auth(perms=['admin.settings'])
+# a format destroys what is on the LUN. cluster.admin as the LUN list: a refusal says what the
+# nodes found on the LUN (a label, a volume group, the UUID of a volume)
+@require_auth(perms=['admin.settings', 'cluster.admin'])
 def format_cetrafs_lun(cluster_id, wwid):
     """Format an empty LUN with mkfs.cetra (highly experimental)
 
     Body {nodes: [the nodes the LUN was picked for], label (optional, 1 to 32 of A-Z a-z 0-9 _ .
     -), experimental_ack: true, confirm: the WWID, typed}. Under the datastore mark of the cluster,
-    as the add (409 cetrafs_datastore_busy). Every picked node is online (409
-    cetrafs_node_offline) and read again right before: the LUN has to read empty on each (409
-    cetrafs_lun_not_empty, cetrafs_lun_in_use, cetrafs_lun_unseen or cetrafs_lun_changed, with
-    reasons). Then on the first of them: the WWID behind the path, the size, the first and last 16
+    as the add (409 cetrafs_datastore_busy), and with cluster.admin as the LUN list. Every picked
+    node is online (409 cetrafs_node_offline) and read again right before: the LUN has to read
+    empty on each (409 cetrafs_lun_not_empty, cetrafs_lun_in_use, cetrafs_lun_unseen or
+    cetrafs_lun_changed, with reasons). Then on the first of them: the WWID behind the path, the size, the first and last 16
     MiB zero, no holder, partition, mount, swap, LVM PV, signature or OCFS2 heartbeat region on it
     or a path of it, then mkfs.cetra <path> -M 64 -n, which counts the Block Groups, and with m
-    that count (64 at most; the nodes of the cluster when the dry run names none) mkfs.cetra
-    <path> -M <m> -n and mkfs.cetra <path> -M <m> [-L label], never -f, stdin /dev/null. -M
-    stays for the life of the volume, so a node the cluster gets later mounts it too. Then the volume
-    is read back on every picked node. 200 {success, wwid, path, uuid, node, max_writers,
+    that count (64 at most; the nodes of the cluster when the dry run names none or fewer than 2)
+    mkfs.cetra <path> -M <m> -n when m is below 64, and mkfs.cetra <path> -M <m> [-L label], never
+    -f, stdin /dev/null. -M stays for the life of the volume, so a node the cluster gets later
+    mounts it too. Then the volume is read back on every picked node. 200 {success, wwid, path, uuid, node, max_writers,
     zone_groups, block_groups, log}; 502 cetrafs_format_failed with the step (check, dry, mkfs or
     read), formatted (true, false, or null when mkfs.cetra may have written) and log."""
     user = _caller()
     mgr, err = _gate(cluster_id, user=user)
     if err:
         return err
+    # MK Dec 2026 - every format request is in the audit log, the ones refused before the mark as well
+    # (a missing ack, a WWID typed wrong, a node that is not there); a WWID out of shape is not repeated
+    shown = wwid if cetrafs.WWID_RE.fullmatch(wwid or '') else '(not a WWID)'
+
+    def audit(what):
+        log_audit(_user_name(), 'storage.cetrafs_format', f"cetrafs format (experimental) of LUN {shown}: {what}",
+                  cluster=mgr.config.name, cluster_id=cluster_id)
     params, refused = cetrafs.format_params(wwid, _body())
     if refused:
         status, msg, code = refused
+        audit(f'refused ({code})')
         return jsonify({'error': msg, 'error_code': code}), status
     known, err = _cluster_nodes(mgr)
     if err:
+        audit('refused (the nodes of the cluster could not be read)')
         return err
     stray = [n for n in params['nodes'] if n not in known]
     if stray:
+        audit('refused (cetrafs_bad_request, not nodes of this cluster)')
         return jsonify({'error': f"Not nodes of this cluster: {', '.join(stray[:10])}",
                         'error_code': 'cetrafs_bad_request'}), 400
     off = [n for n in params['nodes'] if not known[n]]
     if off:
+        audit('refused (cetrafs_node_offline)')
         return jsonify({'error': f"Not online in Proxmox VE: {', '.join(off[:10])}", 'error_code': 'cetrafs_node_offline',
                         'nodes': off}), 409
-    def audit(what):
-        log_audit(_user_name(), 'storage.cetrafs_format', f"cetrafs format (experimental) of LUN {wwid}: {what}",
-                  cluster=mgr.config.name, cluster_id=cluster_id)
     try:
         with _OneAtATime(cluster_id, 'datastore'):
             late = _still_working(cluster_id)
