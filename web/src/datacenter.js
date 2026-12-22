@@ -446,6 +446,8 @@
                           preallocation: CETRA_PREALLOC.some(p => p[0] === s.preallocation) ? s.preallocation : 'metadata' };
             const nodes = cetraNodeList(s.nodes);
             if (nodes.length) out.nodes = nodes;
+            // LW Dec 2026 - the volume the guided add listed or formatted: the server refuses another one at the path
+            if (typeof s.volume === 'string' && CETRA_UUID.test(s.volume)) out.uuid = s.volume;
             return out;
         }
 
@@ -456,6 +458,7 @@
         const CETRA_WWID = /^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$/;
         // the labels mkfs.cetra takes, as the format route checks them
         const CETRA_LABEL = /^[A-Za-z0-9_.-]{1,32}$/;
+        const CETRA_UUID = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
 
         // whether a node of the status can take a datastore now, by what the add checks there first:
         // the kernel, a module for it, both packages and the node scripts of this PegaProx. state is
@@ -561,10 +564,11 @@
             node_unreadable: 'cetraRefNodeUnread', kernel_unsupported: 'cetraRefKernel', module_missing: 'cetraRefModule',
             scripts_outdated: 'cetraRefScripts', check_failed: 'cetraRefCheck', device_missing: 'cetraRefNoDevice',
             not_cetrafs: 'cetraRefNotCetrafs', uuid_elsewhere: 'cetraRefUuidElsewhere', uuid_differs: 'cetraRefUuidDiffers',
-            device_in_use: 'cetraRefInUse', mountpoint_busy: 'cetraRefMountpoint', conf_exists: 'cetraRefConf',
+            uuid_changed: 'cetraRefUuidChanged', device_in_use: 'cetraRefInUse', mountpoint_busy: 'cetraRefMountpoint',
+            conf_exists: 'cetraRefConf',
         };
         const CETRA_REFUSAL_RAW = ['node_unreadable', 'kernel_unsupported', 'check_failed', 'not_cetrafs', 'uuid_elsewhere',
-                                   'uuid_differs', 'device_in_use', 'mountpoint_busy'];
+                                   'uuid_differs', 'uuid_changed', 'device_in_use', 'mountpoint_busy'];
         // what still uses a datastore that is to go (the remove asks ocfs2_flows._references)
         const CETRA_IN_USE = {
             storage_has_volumes: 'cetraRmVolumes', guest_uses_storage: 'cetraRmGuests', backup_job_uses_storage: 'cetraRmBackups',
@@ -681,8 +685,12 @@
             const code = typeof d.error_code === 'string' ? d.error_code : '';
             const step = typeof d.step === 'string' ? d.step : '';
             const out = { code, step, tone: code === 'cetrafs_format_failed' ? 'error' : 'warning', head: '', lines: [], log: [], reread: false };
-            // no answer, or one without a code of the route (a proxy, a timeout): it may still run
-            if (!res || (!code && res.status >= 500)) return { ...out, tone: 'error', head: d.error ? String(d.error) : t('dcCetraWizFmtNoAnswer'), reread: true };
+            // no answer, or one without a code of the route (a proxy, a timeout): it may still run. A 200
+            // that is no success:true (its body cut off, say) does not tell either: the format may have run
+            if (!res || (!code && (res.ok || res.status >= 500))) {
+                const head = d.error ? String(d.error) : t(res && res.ok ? 'dcCetraWizFmtUnclear' : 'dcCetraWizFmtNoAnswer');
+                return { ...out, tone: 'error', head, reread: true };
+            }
             if (code === 'cetrafs_format_failed') {
                 out.head = t(CETRA_FMT_STEP[step] || 'dcCetraWizFmtFailed');
                 // formatted says whether mkfs.cetra wrote (null: it may have); without it the step does,
@@ -862,14 +870,22 @@
         function useCetrafsStatus(clusterId, fetcher, t) {
             const [st, setSt] = useState({ cid: clusterId, state: 'idle', data: null, err: '', asked: false });
             const seq = useRef(0);
+            // the cluster shown now, and whether this hook is still mounted (the dashboard keys its cluster
+            // view by cluster, so a pick of another one mounts the tab anew). A read asked from the closure
+            // of an earlier render, say a restart that answered after another cluster was picked, is not sent
+            const shown = useRef(clusterId);
+            shown.current = clusterId;
+            const live = useRef(true);
+            useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
             useEffect(() => {
                 seq.current++;
                 setSt({ cid: clusterId, state: 'idle', data: null, err: '', asked: false });
             }, [clusterId]);
             const read = async () => {
-                const my = ++seq.current;
                 const cid = clusterId;
-                setSt(s => ({ ...s, state: 'loading', err: '', asked: true }));
+                if (!live.current || cid !== shown.current) return;
+                const my = ++seq.current;
+                setSt(s => (s.cid === cid ? { ...s, state: 'loading', err: '', asked: true } : s));
                 let next;
                 try {
                     const res = await fetcher(`${API_URL}/clusters/${cid}/storage/cetrafs/status`);
@@ -881,10 +897,12 @@
                     next = { state: 'error', err: t('cetraReadFailed'), code: '' };
                 }
                 if (my !== seq.current) return;
-                setSt(s => ({ ...s, ...next, data: next.data || s.data }));
+                setSt(s => (s.cid === cid ? { ...s, ...next, data: next.data || s.data } : s));
             };
             const want = () => setSt(s => ({ ...s, asked: true }));
-            return { ...st, read, want };
+            // whether cid is still the cluster shown, for an answer that comes back late
+            const shows = (cid) => live.current && shown.current === cid;
+            return { ...st, read, want, shows };
         }
 
         // the ids of the PegaProx datastores of the last status read of this cluster; [] before one
@@ -1645,6 +1663,10 @@
             const cawRes = caw.key === cawKey ? caw.result : null;
             const cawShown = cawRes && CETRA_CAW[cawRes.caw];
             const cawYes = !!cawRes && cawRes.caw === 'yes';
+            // without COMPARE AND WRITE one node at a time mounts the LUN: enough for a datastore of
+            // one node, never for more (docs/cetrafs.md, CAW check)
+            const cawOne = !!cawRes && cawRes.caw === 'no' && picked.length === 1;
+            const cawOk = cawYes || cawOne;
             useEffect(() => {
                 if (step === 'check' && gate.settings && ack && cawNode && cetraDeviceOk(device) && caw.key !== cawKey && !caw.busy) runCaw();
             }, [step, cawKey, ack]);
@@ -1699,11 +1721,12 @@
             const pre = CETRA_PREALLOC.find(p => p[0] === s.preallocation) || CETRA_PREALLOC[0];
             const [more, setMore] = useState(false);
             const volume = made ? formatted.uuid : lun && lun.state === 'cetrafs' && typeof lun.uuid === 'string' ? lun.uuid : '';
-            const canAdd = ack && gate.add && !busy && cawYes && picked.length > 0 && cetraIdOk(id) && !plain && cetraDeviceOk(device)
+            useEffect(() => { if ((s.volume || '') !== volume) set(p => ({ ...p, volume })); }, [volume]);
+            const canAdd = ack && gate.add && !busy && cawOk && picked.length > 0 && cetraIdOk(id) && !plain && cetraDeviceOk(device)
                 && !(chain && CETRA_PREALLOC_NOT_CHAIN.includes(pre[0]));
 
             const working = busy || instBusy || fm.busy || caw.busy;
-            const canNext = ack && !working && (step === 'nodes' ? nodesOk : step === 'lun' ? lunOk : step === 'check' ? cawYes : false);
+            const canNext = ack && !working && (step === 'nodes' ? nodesOk : step === 'lun' ? lunOk : step === 'check' ? cawOk : false);
             // a step reads what it shows as it opens, in the same render: never a moment on an old answer
             const go = (dir) => {
                 const to = cetraWizMove(step, dir, empty);
@@ -1910,7 +1933,9 @@
                                         <div className="text-xs space-y-1" data-cetra-caw-result={cawRes.caw}>
                                             <div className={`font-medium ${CETRA_TONE_TW[cawShown[1]]}`}>{t(cawShown[0])}</div>
                                             {cawRes.error_code && <div className="text-yellow-300" data-cetra-caw-code={cawRes.error_code}>{cetraCawError(cawRes, t)}</div>}
-                                            {cawRes.caw === 'no' && <div className="text-yellow-300" data-cetra-caw-stop="">{t('dcCetraWizCawStop')}</div>}
+                                            {cawRes.caw === 'no' && (cawOne
+                                                ? <div className="text-gray-300" data-cetra-caw-one="">{crFill(t('dcCetraWizCawOne'), { node: cawNode })}</div>
+                                                : <div className="text-yellow-300" data-cetra-caw-stop="">{t('dcCetraWizCawStop')}</div>)}
                                             {cawRes.caw === 'unknown' && <div className="text-gray-300" data-cetra-caw-next="">{t('dcCetraWizCawUnknown')}</div>}
                                             {Array.isArray(cawRes.lines) && cawRes.lines.length > 0 && (
                                                 <div>
@@ -1920,7 +1945,7 @@
                                             )}
                                         </div>
                                     )}
-                                    {!caw.busy && caw.key === cawKey && !cawYes && (
+                                    {!caw.busy && caw.key === cawKey && !cawOk && (
                                         <button type="button" onClick={runCaw} data-cetra-caw-go=""
                                             className="px-3 py-1.5 text-sm rounded bg-blue-600 hover:bg-blue-700 flex items-center gap-2">
                                             <Icons.Search className="w-4 h-4" /> {t('cetraCawGo')}
@@ -2026,7 +2051,8 @@
                                         : t('dcCetraWizSumTyped'))}
                                     {sumRow('path', t('path'), device || '-', true)}
                                     {sumRow('volume', t('dcCetraWizSumVolume'), volume || '-', true)}
-                                    {sumRow('caw', 'COMPARE AND WRITE', cawYes ? crFill(t('dcCetraWizSumCawYes'), { node: cawNode }) : '-')}
+                                    {sumRow('caw', t('dcCetraWizSumCaw'), cawYes ? crFill(t('dcCetraWizSumCawYes'), { node: cawNode })
+                                        : cawOne ? crFill(t('dcCetraWizSumCawOne'), { node: cawNode }) : '-')}
                                     {sumRow('snapshot', t('cetraSnapshots'), t(CETRA_SNAPSHOT.find(x => x[0] === mode)[1]))}
                                     {sumRow('prealloc', t('cetraPrealloc'), t(pre[1]))}
                                 </dl>

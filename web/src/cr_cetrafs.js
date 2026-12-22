@@ -28,6 +28,8 @@
         const CR_CETRA_RS_STEP = { stop: 'crCetraRsFailStop', start: 'crCetraRsFailStart' };
         const CR_CETRA_AIO = { io_uring: 'success', native: 'success', threads: 'error' };
         const CR_CETRA_HEADERS = { present: ['crCetraHeadersPresent', 'success'], missing: ['crCetraHeadersMissing', 'warning'] };
+        // the unit states still on their way somewhere: no restart while one lasts (as restartable() on the server)
+        const CR_CETRA_SETTLING = ['activating', 'deactivating', 'reloading', 'refreshing'];
 
         // the icon of the entry and the head; Disc takes its size from a class only, and the section
         // head of Datacenter hands it one without a size
@@ -98,6 +100,13 @@
             const m = crCetraMounts(n).find(x => x.sid === sid);
             if (m) {
                 const off = m.hung !== true && m.fenced !== true && typeof m.stopped === 'string' && m.stopped !== 'none';
+                // still mounted, but its unit failed or is not active (a stop the mount refused earlier):
+                // the server mounts such one again too. Only by a state the node said, never for a hung mount
+                const u = n.units && typeof n.units === 'object' ? n.units[sid] : null;
+                const act = u && typeof u.active === 'string' ? u.active : null;
+                if (!off && m.hung !== true && m.fenced !== true && act && act !== 'active' && !CR_CETRA_SETTLING.includes(act)) {
+                    return { text: act === 'failed' ? t('crCetraUnitFailed') : crFill(t('crCetraUnitDown'), { state: act }), tone: 'error', stopped: true, up: false };
+                }
                 const [text, tone] = off ? [`${t('cetraMountStopped')} (${cetraWhy(m.stopped, t)})`, 'error'] : cetraMountState(m, t);
                 return { text, tone, stopped: m.hung !== true && (m.fenced === true || off), up: !off && m.hung !== true && m.fenced === false };
             }
@@ -483,9 +492,11 @@
                     else if ((n.dkms || {}).next === false) out.push(crFill(t('crCetraPinBuild'), { node: n.name, kernel: nxt }));
                 }
                 const pin = out.length && details && n.kernel ? `proxmox-boot-tool kernel pin ${n.kernel}` : '';
-                // the install again brings the headers: no such advice for a node known to be without cetrafs
-                const dkms = (n.packages || {})['cetrafs-dkms'];
-                if (n.default_headers === 'missing' && !(dkms && dkms.installed === false)) out.push(crFill(t('crCetraHeadersAdvice'), { node: n.name }));
+                // the install again brings the headers: no such advice for a node known to be without cetrafs.
+                // A package is { installed, version } in the full answer, true, false or null without cluster.admin
+                const dk = (n.packages || {})['cetrafs-dkms'];
+                const dkms = dk && typeof dk === 'object' ? dk.installed : dk;
+                if (n.default_headers === 'missing' && dkms !== false) out.push(crFill(t('crCetraHeadersAdvice'), { node: n.name }));
                 return { node: n.name, out, pin };
             }).filter(a => a.out.length);
             return (
@@ -576,7 +587,8 @@
                                         </div>
                                     </div>
                                 )}
-                                {d.read !== false && (
+                                {/* a read that is not complete lists what it found, and never says there is none */}
+                                {(d.read !== false || list.length > 0) && (
                                     <CrTable id="cetra-menu-guests" columns={columns} rows={list} rowKey={g => `${g.type}-${g.vmid}`} rowHeight={30} columnMenu={false}
                                         ariaLabel={crFill(t('crCetraGuestsOf'), { id: d.storage })} emptyText={crFill(t('crCetraGuestsNone'), { id: d.storage })}
                                         rowAttrs={g => ({ 'data-cr-cetra-guest': String(g.vmid) })}
@@ -598,6 +610,8 @@
             const { sid, node } = rs;
             const ds = guests && cetraList(guests.datastores).find(d => d && d.storage === sid);
             const here = ds ? cetraList(ds.guests).filter(g => g && g.node === node) : null;
+            // read false: a content list or a guest config did not come, so the list may miss a guest
+            const part = !!ds && ds.read === false;
             return (
                 <CrUpdDialog id="cetra-restart" title={crFill(t('crCetraRsTitle'), { id: sid, node })} busy={rs.busy} onCancel={onCancel} wide
                     footer={(
@@ -613,6 +627,7 @@
                         <p data-cr-cetra-rs-state="">{crFill(t('crCetraRsState'), { id: sid, node, state: rs.state || '-' })}</p>
                         <p className="cr-strong" data-cr-cetra-rs-guests-first="">{crFill(t('crCetraRsGuestsFirst'), { id: sid, node })}</p>
                         <p>{crFill(t('crCetraRsText'), { id: sid, node })}</p>
+                        {part && <p className="cr-tone-text cr-tone-warning" data-cr-cetra-rs-guests-part="">{crFill(t('crCetraRsGuestsPart'), { id: sid, node })}</p>}
                         {here && here.length > 0 && <p className="cr-muted">{crFill(t('crCetraRsGuestsSeen'), { id: sid, node })}</p>}
                         {here && here.length > 0 && (
                             <ul className="cr-dc-cetra-items" data-cr-cetra-rs-guests="">
@@ -624,7 +639,7 @@
                                 ))}
                             </ul>
                         )}
-                        {here && !here.length && <p className="cr-muted" data-cr-cetra-rs-no-guests="">{crFill(t('crCetraRsNoGuests'), { id: sid, node })}</p>}
+                        {here && !here.length && !part && <p className="cr-muted" data-cr-cetra-rs-no-guests="">{crFill(t('crCetraRsNoGuests'), { id: sid, node })}</p>}
                         <label className="cr-nn-ack">
                             <input type="checkbox" checked={!!rs.ack} disabled={rs.busy} onChange={e => onAck(e.target.checked)} data-cr-cetra-rs-ack="" />
                             <span>{t('cetraAck')}</span>
@@ -714,8 +729,11 @@
                 if (res && res.ok && body && body.success === true) {
                     addToast(crFill(t('crCetraRsDone'), { id: body.storage || sid, node: body.node || node }), 'success');
                     if (alive.current && my === rsSeq.current) setRs(null);
-                    if (st) st.read();
-                    if (onChanged) onChanged();
+                    // both read this cluster: once another one is picked, its own reads stand
+                    if (st && st.shows(clusterId)) {
+                        st.read();
+                        if (onChanged) onChanged();
+                    }
                     return;
                 }
                 const fail = crCetraRestartOutcome(body, res, sid, node, t);

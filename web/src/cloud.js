@@ -2172,7 +2172,10 @@
         // in to every online node, so it is read with the button only. Hooks, cells and texts are the
         // other layouts' (useCetrafsStatus, cetraCells, cetraItemText in datacenter.js); install, add,
         // remove and the CetraFS menu stay in Corporate Redesigned
-        const CLOUD_CETRA_TONE = { success: '#22c55e', warning: '#e0a82e', error: '#f87171', info: '#60a5fa' };
+        // the tones of the panel; the light theme sets darker ones for its white card (index.html.original)
+        const CLOUD_CETRA_TONE = { success: 'var(--cloud-cetra-success, #22c55e)', warning: 'var(--cloud-cetra-warning, #e0a82e)',
+                                   error: 'var(--cloud-cetra-error, #f87171)', info: 'var(--cloud-cetra-info, #60a5fa)',
+                                   neutral: 'var(--cloud-cetra-neutral, var(--cloud-text-muted, #8aa4b8))' };
         const CLOUD_CETRA_COLS = ['node', 'cetraColKernel', 'cetraColNext', 'cetraColModule', 'cetraColScripts', 'cetraColPackages', 'cetraColMounts'];
 
         function CloudCetrafs({ clusterId, t, authFetch }) {
