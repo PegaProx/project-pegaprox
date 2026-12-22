@@ -18,7 +18,7 @@ def test_the_compiler_check_reads_the_binary_behind_the_gcc_symlink(tmp_path):
     src = (Path(__file__).resolve().parents[1]
            / 'pegaprox' / 'core' / 'manager.py').read_text()
     line = next(l for l in src.splitlines() if 'which gcc' in l)
-    cmd = line.split('"', 1)[1].rsplit('"', 1)[0].replace('\\"', '"')
+    cmd = line.strip()
     cmd = cmd.replace('$(which gcc)', str(link))
 
     result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
