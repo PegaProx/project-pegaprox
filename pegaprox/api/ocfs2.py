@@ -1825,6 +1825,12 @@ def ocfs2_datastore_options(cluster_id, storeid):
         if changed.get('write_barrier') is False and not barrier_ack:
             return jsonify({'error': f'{ocfs2_flows.BARRIER_RISK} Keep write barriers on, or send barrier_ack with '
                                      f'write_barrier false.', 'code': 'write_barrier_off_needs_ack'}), 409
+        if 'write_barrier' not in changed:
+            # MK Dec 2026 - "nothing to do", or the word alone, holds only with no job on the
+            # domain: one that runs may be about to change them the other way
+            busy = _domain_job(cluster_id, d['name'])
+            if busy:
+                return jsonify({'error': busy[0], 'code': busy[1]}), 409
     if not changed:
         return jsonify({'success': True, 'datastore': _ds_view(ds)})
     if {'preallocation', 'space_reclaim', 'write_barrier'} & set(changed):
@@ -1854,7 +1860,7 @@ def ocfs2_datastore_options(cluster_id, storeid):
     if {'space_reclaim', 'write_barrier'} & set(changed):
         try:
             view = ocfs2_datapath.start_datastore_options(cluster_id, d, storeid, changed.get('space_reclaim'), user,
-                                                          ip, barrier=changed.get('write_barrier'))
+                                                          ip, barrier=changed.get('write_barrier'), expect=ds)
         except ocfs2_jobs.Refused as e:
             return _refused(e)
     try:
@@ -1886,8 +1892,8 @@ def ocfs2_datastore_options(cluster_id, storeid):
     if {'preallocation', 'subclusters'} & set(changed):
         body['affects'] = 'new disks only'
     if view:
-        # MK Dec 2026 - the datastore above is the row as the job found it; what the job sets is
-        # written once it got that far, so the answer names it apart
+        # MK Dec 2026 - the datastore above is the row as read right after the job started: it
+        # may hold what the job sets or not yet, so the answer names that apart
         body.update(job_id=view['id'], job=view,
                     pending={k: changed[k] for k in ('write_barrier', 'barrier_ack', 'space_reclaim') if k in changed})
         return jsonify(body), 202
@@ -1895,19 +1901,31 @@ def ocfs2_datastore_options(cluster_id, storeid):
 
 
 def _barrier_change(cluster_id, d, ds, want, ack):
-    """What of {write_barrier, barrier_ack} a request for `want` changes. On: a datastore without
-    them, or one whose last look shows a node that has it mounted without them (a mount from
-    before, or one a remount left), which is how the status tells to put that right. Off: a
-    datastore that has them, which the route lets go only with `ack`; for one that has none
-    already, the word alone, kept in the database."""
+    """What of {write_barrier, barrier_ack} a request for `want` changes. The job: for a
+    datastore whose row has the other value, or whose last look shows a node that has it
+    mounted otherwise (a mount from before, or one an earlier job did not remount), either
+    way; sent once more, that is how such a node is put right. Off goes only with `ack`, the
+    route asks for it. For a datastore without them and no node to change, the word alone,
+    kept in the database."""
+    if (ds.get('write_barrier') is True) is not want or \
+            ocfs2_datapath.barrier_differs(cluster_id, d['name'], ds['storeid'], want):
+        return {'write_barrier': want}
     if want:
-        lacking = ocfs2_datapath.barrier_lacking(cluster_id, d['name'], ds['storeid'])
-        if ds.get('write_barrier') and not ds.get('barrier_ack') and not lacking:
-            return {}
-        return {'write_barrier': True}
-    if ds.get('write_barrier'):
-        return {'write_barrier': False}
+        return {}
     return {'barrier_ack': True} if ack and not ds.get('barrier_ack') else {}
+
+
+def _domain_job(cluster_id, name):
+    """(message, code) of a job that works on the domain `name`, under any claim; None."""
+    try:
+        rows = ocfs2_state.running_jobs(cluster_id)
+    except Exception as e:
+        log.warning(f"[OCFS2] running jobs of {cluster_id} unreadable: {e}")
+        return 'The running OCFS2 jobs could not be read.', 'jobs_unreadable'
+    r = next((r for r in rows if r.get('domain') == name), None)
+    if r is None:
+        return None
+    return f"The job {r.get('kind')} ({r.get('id')}) works on the domain; wait until it is done.", 'domain_job_running'
 
 
 @bp.route('/api/clusters/<cluster_id>/ocfs2/drive-fix', methods=['POST'])

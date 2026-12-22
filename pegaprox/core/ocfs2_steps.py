@@ -45,7 +45,9 @@ after "log "):
               the map of the LUN the datastore's conf names counts as the datastore; another
               one at the mountpoint fails the step and stays mounted. Its write barriers
               switched on a live mount (mount -o remount,barrier=N), which never unmounts;
-              a datastore that is not mounted or mounted read-only is left as it is
+              a datastore that is not mounted or mounted read-only is left as it is. A
+              remount that outlives its step is never killed: the step says it still runs,
+              and its lock keeps another one off the node until it has ended
   probe       O_DIRECT write and read on a datastore, and the io_uring growth test, which
               reports and never fails the step
   verify      the sha256 of cluster.conf and /etc/default/o2cb, the cluster in configfs as
@@ -1385,13 +1387,33 @@ _mount_opts() {
   case ",$o," in *,barrier=1,*) BAR=1 ;; esac
   case ",$o," in *,ro,*) RO=1 ;; esac
 }
+# a remount holds this lock while it runs, mount itself included: one that outlives the step
+# that started it still holds it, and no second remount of $ID starts here meanwhile
+LOCK=$ROOT/run/pegaprox-ocfs2/remount-$ID.lock
+REMOUNT_WAIT=60
+REMOUNT_LATE=30
 # shellcheck disable=SC2317,SC2329 # through _bounded
-_remount() { mount -o "remount,barrier=$1" "$MP" 2>&1; }
+_remount() { flock -n 9 || return 75; mount -o "remount,barrier=$1" "$MP" 2>&1; } 9>>"$LOCK"
+# 0 while a remount of $ID holds the lock
+_remounting() {
+  local fd
+  exec {fd}>>"$LOCK" || _fail "the remount lock ${LOCK#"$ROOT"} cannot be opened"
+  if flock -n "$fd"; then exec {fd}>&-; return 1; fi
+  exec {fd}>&-
+}
+# whether this node's mount table can be read at all; reading it touches no filesystem
+_table() { IFS= read -r _ 2>/dev/null < /proc/self/mountinfo; }
 if [ "${DOC[ACTION]}" = barrier ]; then
   # the fstab line has the option already: a remount reads it again, and this one says it
   _need BARRIER
   want=${DOC[BARRIER]}
   if ! _mounted "$MP"; then
+    # MK Dec 2026 - "not mounted" only from a mount table that was read and has nothing else at
+    # $MP either: another filesystem there keeps $ID from its next mount
+    _table || _fail "the mounts of this node cannot be read"
+    if t=$(findmnt -rn -o FSTYPE --mountpoint "$MP" 2>/dev/null); then
+      _fail "$MP holds another filesystem ($(_safe "${t:-?}")), not $ID; it stays mounted"
+    fi
     printf 'unmounted %s already\n' "$ID"
     _end ok 0
   fi
@@ -1402,8 +1424,24 @@ if [ "${DOC[ACTION]}" = barrier ]; then
     printf 'barrier %s %s already\n' "$ID" "$want"
     _end ok 0
   fi
-  _bounded 60 _remount "$want"
+  mkdir -p -- "${LOCK%/*}" 2>/dev/null || true
+  if _remounting; then
+    printf 'remounting %s\n' "$ID"
+    _fail "a remount of $MP that an earlier step started still runs; none starts here until it has ended"
+  fi
+  _bounded "$REMOUNT_WAIT" _remount "$want"
   printf '%s' "$OUT" | _log
+  if [ "$RC" = 124 ]; then
+    # MK Dec 2026 - a remount writes out what the node holds first, which a slow array draws
+    # out. It is never killed: the step waits a little longer, and one that still runs is told
+    # apart, so the job starts no remount on another node while it may
+    stop=$((SECONDS + REMOUNT_LATE))
+    while [ "$SECONDS" -lt "$stop" ] && _remounting; do sleep 1; done
+    if _remounting; then
+      printf 'remounting %s\n' "$ID"
+      _fail "mount -o remount,barrier=$want of $MP still runs after $((REMOUNT_WAIT + REMOUNT_LATE)) s; it is left to finish"
+    fi
+  fi
   _mount_opts || _fail "the mount options of $MP cannot be read after the remount (exit $RC)"
   [ "$BAR" = "$want" ] || _fail "$MP runs with barrier=$BAR after mount -o remount,barrier=$want (exit $RC)"
   printf 'barrier %s %s\n' "$ID" "$want"
@@ -1412,6 +1450,8 @@ fi
 if [ "${DOC[ACTION]}" = mount ]; then
   if _mounted "$MP"; then
     _only_ours
+    # and how it runs, for an import that takes the barriers over from the mounts
+    _mount_opts && printf 'barrier %s %s already\n' "$ID" "$BAR"
     printf 'mounted %s already\n' "$ID"
     _end ok 0
   fi
@@ -4217,6 +4257,7 @@ _LINES = {
         'inuse': re.compile(rf'^inuse ({_SID})$'),
         'idle': re.compile(rf'^idle ({_SID})$'),
         'barrier': re.compile(rf'^barrier ({_SID}) ([01])( already)?$'),
+        'remounting': re.compile(rf'^remounting ({_SID})$'),
     },
     'probe': {
         'odirect': re.compile(r'^odirect (ok|failed|hanging)$'),
@@ -4590,15 +4631,26 @@ def _p_units(call, res, got):
 
 
 def _p_mount(call, res, got):
-    res.update(mounted=None, already=False, busy=False, users=[], in_use=None, barrier=None)
+    res.update(mounted=None, already=False, busy=False, users=[], in_use=None, barrier=None, remounting=False)
     sid = call.values['storeid']
+    action = call.values['action']
     for v, m in got:
-        if v in ('mounted', 'unmounted', 'busy', 'inuse', 'idle', 'barrier') and m.group(1) != sid:
+        if v in ('mounted', 'unmounted', 'busy', 'inuse', 'idle', 'barrier', 'remounting') and m.group(1) != sid:
             raise _Odd('the answer is for another datastore')
+        if v == 'remounting':
+            # a remount that may still run there; the step fails with it
+            if action != 'barrier' or res['status'] == 'ok':
+                raise _Odd('a remount that still runs is told only by a barrier action that failed')
+            res['remounting'] = True
+            continue
         if v == 'barrier':
-            if call.values['action'] != 'barrier' or res['barrier'] is not None:
+            # a mount found in place tells how it runs as well
+            if action not in ('barrier', 'mount') or res['barrier'] is not None or \
+                    (action == 'mount' and not m.group(3)):
                 raise _Odd('the barriers are told only once and only when asked')
-            res['mounted'], res['barrier'], res['already'] = True, m.group(2) == '1', bool(m.group(3))
+            res['barrier'] = m.group(2) == '1'
+            if action == 'barrier':
+                res['mounted'], res['already'] = True, bool(m.group(3))
             continue
         if v in ('inuse', 'idle'):
             if call.values['action'] != 'users' or res['in_use'] is not None:
@@ -4618,14 +4670,16 @@ def _p_mount(call, res, got):
     if res['busy']:
         names = ', '.join(f"{u['command']} ({u['pid']}, {u['user']})" for u in res['users'][:10])
         res['error'] = f'{sid} is busy' + (f': {names}' if names else '')
-    if call.values['action'] == 'users':
+    if action == 'users':
         res['_complete'] = (res['mounted'] is False and res['already']) or res['in_use'] is not None
         return
-    if call.values['action'] == 'barrier':
+    if action == 'barrier':
         # not mounted is done as well: its next mount reads the fstab line
         res['_complete'] = (res['mounted'] is False and res['already']) or res['barrier'] is call.values['barrier']
         return
-    want = call.values['action'] == 'mount'
+    if res['barrier'] is not None and not (res['mounted'] and res['already']):
+        raise _Odd('the barriers of a mount are told only for one in place')
+    want = action == 'mount'
     res['_complete'] = res['mounted'] is want and not res['busy']
 
 
