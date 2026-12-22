@@ -98,12 +98,12 @@
         function crCetraMountOf(n, sid, data, t) {
             if (!n || !n.readable) return { text: t('cetraNotReadable'), tone: 'neutral', stopped: false };
             const m = crCetraMounts(n).find(x => x.sid === sid);
+            const u = n.units && typeof n.units === 'object' ? n.units[sid] : null;
+            const act = u && typeof u.active === 'string' ? u.active : null;
             if (m) {
                 const off = m.hung !== true && m.fenced !== true && typeof m.stopped === 'string' && m.stopped !== 'none';
                 // still mounted, but its unit failed or is not active (a stop the mount refused earlier):
                 // the server mounts such one again too. Only by a state the node said, never for a hung mount
-                const u = n.units && typeof n.units === 'object' ? n.units[sid] : null;
-                const act = u && typeof u.active === 'string' ? u.active : null;
                 if (!off && m.hung !== true && m.fenced !== true && act && act !== 'active' && !CR_CETRA_SETTLING.includes(act)) {
                     return { text: act === 'failed' ? t('crCetraUnitFailed') : crFill(t('crCetraUnitDown'), { state: act }), tone: 'error', stopped: true, up: false };
                 }
@@ -119,7 +119,9 @@
             const why = miss && (miss.args || {}).reason;
             if (why === 'unit_failed') return { text: t('crCetraUnitFailed'), tone: 'error', stopped: true };
             if (why === 'no_conf') return { text: t('crCetraNoConf'), tone: 'warning', stopped: false };
-            if (miss) return { text: t('crCetraNotMounted'), tone: 'warning', stopped: false };
+            // LW Dec 2026 - not mounted with its conf there: the server starts it again unless its unit is
+            // on its way (the state of the unit only in the full answer)
+            if (miss) return { text: t('crCetraNotMounted'), tone: 'warning', stopped: !!act && !CR_CETRA_SETTLING.includes(act) };
             if (has('cetrafs_mount_waiting')) return { text: t('crCetraWaiting'), tone: 'warning', stopped: false };
             const unread = cetraList(data && data.unknown).some(u => u && u.node === n.name && ['mounts', 'mount', 'unit', 'confs', 'node'].includes(u.what));
             if (unread) return { text: t('cetraNotReadable'), tone: 'neutral', stopped: false };
