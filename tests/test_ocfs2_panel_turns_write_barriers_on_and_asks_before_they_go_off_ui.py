@@ -6,11 +6,14 @@ on, and its menu offers the same. That opens the options with the box ticked, sa
 cost as the lab measured it, and the save starts the job, which the dialog follows. A node the
 last look saw without the barriers its line has is named and remounted on purpose. Off goes
 out only with the box that says what it risks, and a datastore without them takes that word
-alone; one an admin keeps that way gets a note, no badge.
+alone; one an admin keeps that way gets a note, no badge. A node the last look saw still with
+them after an off job is named, and off goes out once more with the word again.
 
 The runtime tests drive the built bundle in headless Chromium and skip where Playwright is not
 installed. LW Dec 2026
 """
+import re
+
 import pytest
 
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import (  # noqa: F401
@@ -128,6 +131,49 @@ def test_runtime_a_node_without_the_barriers_its_line_has_is_named_and_remounted
     assert not app.errors, app.errors
 
 
+def test_runtime_a_node_an_off_job_left_with_them_is_remounted_with_the_word_once_more(open_app):
+    # LW Dec 2026 - the word is kept and the row says off, but the last look saw node2 still
+    # with them: the dialog names it, and off goes out again with the word
+    store = _store(options=_opts(barrier_ack=True))
+    views = {'ocfs2_datapath': {'datastores': {'san-ds1': {'barrier': {
+        'want': False, 'ack': True, 'nodes': {'node1': {'barrier': False, 'write_cache': 'write back', 'fua': 1},
+                                              'node2': {'barrier': True, 'write_cache': 'write back', 'fua': 1}}}}}}}
+    app = open_app(extra=_reads(_status([_domain(datastores=[store], items=[ACKED], views=views)]), {
+        PUT: _started(), ('GET', f'{OC}/jobs/{JOB_ID}'): (200, dict(_job('done'), kind='datastore-options'))}))
+    page = _open_ocfs2(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    _menu(page, dom, 'san-ds1', 'options')
+    dlg = _dialog(page)
+    again = dlg.locator('[data-cr-oc-barrier-again-off]')
+    assert again.get_attribute('data-cr-oc-barrier-again-off') == 'node2'
+    assert 'barrier=0 on node2' in again.inner_text() and not again.locator('input').is_checked()
+    save = dlg.locator('[data-cr-oc-ds-options-save]')
+    # nothing asked and nothing to save until the box is ticked, then the word once more
+    assert dlg.locator('[data-cr-oc-barrier-ack]').count() == 0 and save.is_disabled()
+    again.locator('input').check()
+    ack = dlg.locator('[data-cr-oc-barrier-ack]')
+    assert ack.count() == 1 and save.is_disabled()
+    ack.locator('input').check()
+    save.click()
+    page.locator('[data-cr-oc-ds-options-job]').wait_for(timeout=8000)
+    assert app.server.bodies[f'{OC}/datastores/san-ds1/options'][-1] == {'write_barrier': False, 'barrier_ack': True}
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_look_without_a_node_with_them_offers_no_off_again(open_app):
+    store = _store(options=_opts(barrier_ack=True))
+    views = {'ocfs2_datapath': {'datastores': {'san-ds1': {'barrier': {
+        'want': False, 'ack': True, 'nodes': {'node1': {'barrier': False, 'write_cache': 'write back', 'fua': 1}}}}}}}
+    app = open_app(extra=_reads(_status([_domain(datastores=[store], items=[ACKED], views=views)])))
+    page = _open_ocfs2(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    _menu(page, dom, 'san-ds1', 'options')
+    dlg = _dialog(page)
+    assert dlg.locator('[data-cr-oc-barrier-again-off]').count() == 0
+    assert dlg.locator('[data-cr-oc-ds-options-save]').is_disabled()
+    assert not app.errors, app.errors
+
+
 def test_runtime_off_waits_for_the_box_that_says_what_it_risks(open_app):
     app = open_app(extra=_reads(_status([_domain(datastores=[_store(options=_opts(write_barrier=True))])]), {
         PUT: _started(), ('GET', f'{OC}/jobs/{JOB_ID}'): (200, dict(_job('done'), kind='datastore-options'))}))
@@ -190,3 +236,9 @@ def test_the_keys_are_in_every_language_and_say_the_lab_figures():
     assert len(hints) == 10
     # the date as each language writes it
     assert all(('18.12.2026' in h or '12 月 18 日' in h or '12월 18일' in h) and '64 MiB' in h and '70' in h for h in hints)
+    # MK Dec 2026 - the 70 % names its workload (4 KiB, an fdatasync after each) in every language,
+    # and the guest disk that keeps nothing of it (cache=unsafe drops the flushes of its guest)
+    assert all('fdatasync' in h and len(re.findall(r'4[ -]KiB', h)) == 2 and 'cache=unsafe' in h for h in hints)
+    # what costs a writer without flushes nothing is speed, not data
+    assert not [h for h in hints if 'ничего не теряет' in h or 'nic nie traci' in h or 'no pierde nada' in h]
+    assert len([ln for ln in src.splitlines() if ln.strip().startswith('ocfs2BarrierAgainOff:')]) == 10

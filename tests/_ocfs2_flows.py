@@ -10,8 +10,8 @@ fails a step on a node with fail[(node, key)] = 'why' (every call) or ['why'] (t
 only), key as calls lists it:
 
   install, mkfs, superblock, region, units:<action>, mount:<storeid>, unmount:<storeid>,
-  barrier:<storeid> (the remount that switches its write barriers), probe, verify,
-  apt:<action>, login
+  barrier:<storeid> (the remount that switches its write barriers; a why that starts with
+  'still runs' answers as a remount that outlived the step), probe, verify, apt:<action>, login
 
 answer_lost holds (node, key) of a call the node carries out and whose answer gets lost on the
 way back (exit 124, nothing read), once each.
@@ -766,6 +766,9 @@ class FakeShell:
             want = doc['BARRIER'] == '1'
             if sid not in n.mounts:
                 return self._frame('mount', [f'unmounted {sid} already'])
+            if why and why.startswith('still runs'):
+                return self._frame('mount', [f'remounting {sid}', f'failed mount -o remount of /mnt/pve/{sid} {why}'],
+                                   'failed')
             if why:
                 return self._frame('mount', [f'log mount: {why}', f'failed /mnt/pve/{sid} runs with barrier='
                                              f'{int(n.barriers.get(sid, False))} after mount -o remount,barrier='
@@ -776,7 +779,9 @@ class FakeShell:
             return self._frame('mount', [f"barrier {sid} {doc['BARRIER']}"])
         if action == 'mount':
             if sid in n.mounts:
-                return self._frame('mount', [f'mounted {sid} already'])
+                # a mount in place says how it runs
+                return self._frame('mount', [f'barrier {sid} {int(n.barriers.get(sid, False))} already',
+                                             f'mounted {sid} already'])
             conf = n.files.get(F.datastore_conf_path(sid), '')
             m = re.search(r'^WWID=(\S+)$', conf, re.M)
             w = m.group(1) if m else None

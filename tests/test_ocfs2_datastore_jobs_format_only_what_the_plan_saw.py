@@ -251,17 +251,18 @@ def test_a_failed_import_of_a_datastore_in_use_leaves_it_as_it_was(lost, fail):
     assert _storage(lost, 'ocfsdata') is not None
 
 
-def test_a_failed_import_keeps_the_fstab_entry_of_a_datastore_in_use_where_it_rewrote_it(lost):
-    # an entry from another local alloc window: the import writes its own over it
+def test_a_failed_import_keeps_the_fstab_entry_of_a_datastore_in_use_as_it_was(lost):
+    # an entry from another local alloc window: the import writes its own there only once the
+    # datastore is kept (MK Dec 2026), so a failure before leaves this one, never none
     older = F.fstab_line('ocfsdata', N.DATA, 2048)
     for node in lost.c.nodes.values():
         node.install(F.manifest(fstab_set={'ocfsdata': older})[0])
     lost.c.fail[('node2', 'probe')] = 'O_DIRECT hung'
     row = run_job(lost, 'datastore-import', IMPORT)
     assert row['state'] == 'failed', row
-    assert any(c[1] == 'install' and 'fstab-set ocfsdata' in c[2] for c in lost.c.calls)
+    assert not any(c[1] == 'install' and 'fstab-set ocfsdata' in c[2] for c in lost.c.calls)
     for n, node in lost.c.nodes.items():
-        assert node.fstab.get('ocfsdata') == F.fstab_line('ocfsdata', N.DATA, 4096), n
+        assert node.fstab.get('ocfsdata') == older, n
         assert F.datastore_conf_path('ocfsdata') in node.files and node.mounts['ocfsdata'] == N.DATA, n
         assert node.units['pegaprox-ocfs2@ocfsdata.service'][0] == 'enabled', n
 

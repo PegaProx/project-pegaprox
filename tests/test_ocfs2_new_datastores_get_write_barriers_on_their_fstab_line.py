@@ -12,7 +12,8 @@ line: the option has to be on PegaProx's own line, or the next remount drops it.
   * the manifest and the node installer take both lines and no other barrier option
   * a datastore PegaProx makes, takes over or formats with its domain gets them, and its
     plan says what they keep and cost as measured on the lab SAN; an import leaves a node
-    that has it mounted as it is and says so
+    that has it mounted as it is and says so, writes its fstab line there only once the
+    datastore is kept, and asks for a new plan where a mount got them since the plan
   * rows from before have none and no acknowledgement of that
 
 MK Dec 2026
@@ -142,6 +143,10 @@ def test_the_plan_says_what_they_keep_and_cost_as_the_lab_measured_it():
     assert '18.12.2026' in text and 'lab SAN' in text
     assert '3460 against 1180' in text and '70 %' in text and '148 against 48 MB/s' in text
     assert 'never flushes pays nothing' in text and 'write through' in text
+    # the figure names its workload and what was counted, and a disk that drops the flushes
+    # of its guest keeps nothing of them
+    assert '4 KiB writes into new space with an fdatasync after each came about 70 % fewer a second' in text
+    assert 'not on a guest disk with cache=unsafe' in text
     assert 'Other arrays give other figures' in text
     assert 'power loss of the array' in FL.BARRIER_RISK and 'barrier=0' in FL.BARRIER_RISK
 
@@ -220,6 +225,68 @@ def test_one_mount_with_them_makes_them_on_and_names_the_mounts_without(lost):
     # mounted before, mounted the same way after
     assert [lost.c.nodes[n].barriers['ocfsdata'] for n in ('node1', 'node2', 'node3')] == [True, False, False]
     assert not lost.c.called('barrier') and not lost.c.called('unmount')
+
+
+def test_a_failed_import_leaves_the_line_of_each_node_that_had_it_mounted(lost):
+    # MK Dec 2026 - one mount with them makes them on, so the nodes without would get a line with
+    # barrier=1. The rollback leaves a node in use alone, so that line comes only once the
+    # datastore is kept
+    with_them = F.fstab_line('ocfsdata', N.DATA, 4096, barrier=True)
+    node1 = lost.c.nodes['node1']
+    node1.install(F.manifest(fstab_set={'ocfsdata': with_them})[0])
+    node1.barriers['ocfsdata'] = True
+    lost.c.fail[('node3', 'probe')] = 'O_DIRECT write failed'
+    row = run_job(lost, 'datastore-import', IMPORT)
+    assert row['state'] == 'failed', row
+    assert node1.fstab['ocfsdata'] == with_them
+    for n in ('node2', 'node3'):
+        assert lost.c.nodes[n].fstab['ocfsdata'] == OLD.format(w=N.DATA), n
+    assert [lost.c.nodes[n].barriers['ocfsdata'] for n in ('node1', 'node2', 'node3')] == [True, False, False]
+    assert all('ocfsdata' in node.mounts for node in lost.c.nodes.values())
+    assert not lost.c.called('unmount') and not lost.c.called('barrier')
+    assert not [s for s in ocfs2_state.get_domain(N.CLUSTER, CID)['datastores'] if s['storeid'] == 'ocfsdata']
+    # the same import that goes through writes them there once the datastore is kept
+    lost.c.fail.clear()
+    row = run_job(lost, 'datastore-import', IMPORT)
+    assert row['state'] == 'done', row
+    assert all(node.fstab['ocfsdata'] == with_them for node in lost.c.nodes.values())
+    names = [s['step'] for s in row['steps']]
+    assert names.index('fstab') > names.index('database')
+
+
+def test_a_line_a_node_in_use_does_not_take_after_the_import_is_named(lost):
+    node1, node2 = lost.c.nodes['node1'], lost.c.nodes['node2']
+    node1.install(F.manifest(fstab_set={'ocfsdata': F.fstab_line('ocfsdata', N.DATA, 4096, barrier=True)})[0])
+    node1.barriers['ocfsdata'] = True
+    real = node2.install
+
+    def no_line(text):
+        if 'fstab-set ocfsdata ' in text:
+            return 1, '~~pp-ocfs2-install 1\nfailed disk full\n~~end pp-ocfs2-install failed 0\n', ''
+        return real(text)
+    node2.install = no_line
+    row = run_job(lost, 'datastore-import', IMPORT)
+    assert row['state'] == 'partial', row
+    assert 'the fstab line of ocfsdata may still be the one from before on node2 (failed: disk full)' in row['error']
+    assert 'Update node scripts writes it' in row['error']
+    assert _store('ocfsdata')['write_barrier'] is True
+    assert node2.fstab['ocfsdata'] == OLD.format(w=N.DATA)
+    assert lost.c.nodes['node3'].fstab['ocfsdata'] == F.fstab_line('ocfsdata', N.DATA, 4096, barrier=True)
+
+
+def test_a_mount_that_got_them_after_the_plan_makes_the_import_ask_for_a_new_one(lost):
+    # MK Dec 2026 - the plan found no mount with them and writes a line without: a mount
+    # remounted with them since would lose them at its next mount
+    def remounted(p):
+        assert p.facts['write_barrier'] is False
+        lost.c.nodes['node2'].barriers['ocfsdata'] = True
+    row = run_job(lost, 'datastore-import', IMPORT, before=remounted)
+    assert row['state'] == 'failed', row
+    assert 'runs with write barriers on node2 now' in row['error'] and 'make a new plan' in row['error']
+    for n, node in lost.c.nodes.items():
+        assert node.fstab['ocfsdata'] == OLD.format(w=N.DATA) and 'ocfsdata' in node.mounts, n
+    assert lost.c.nodes['node2'].barriers['ocfsdata'] is True and not lost.c.called('unmount')
+    assert not [s for s in ocfs2_state.get_domain(N.CLUSTER, CID)['datastores'] if s['storeid'] == 'ocfsdata']
 
 
 def test_the_first_datastore_of_a_new_domain_gets_them(db, monkeypatch):

@@ -12,6 +12,7 @@ What the stubs answer comes from small state files a test changes:
                        mount adds (with the numbers of the device its fstab entry names), umount
                        takes, mount -o remount,barrier=N sets barrier=1 in the options or takes it out
   state/remount-noop   present: a remount answers 0 and changes nothing
+  state/remount-sleep  the seconds a remount takes before it does anything
   state/busy           present: umount says the target is busy, fuser lists a process
   state/units/<u>      "<enabled> <active>" of a unit for systemctl
   state/gone-<u>       present: systemd has no file for the unit (LoadState not-found)
@@ -254,6 +255,7 @@ class ScriptNode(NodeRoot):
             for a; do mp=$a; done
             case "$1 $2" in
               "-o remount,barrier="[01])
+                [ -e "{st}/remount-sleep" ] && sleep "$(cat "{st}/remount-sleep")"
                 [ -e "{st}/remount-noop" ] && exit 0
                 b=${{2#remount,barrier=}}
                 awk -v m="$mp" -v b="$b" '$1 == m {{ o = ($4 == "" ? "rw,noatime" : $4); gsub(/,?barrier=1/, "", o)

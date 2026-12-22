@@ -5,25 +5,32 @@ the step through a real bash.
 
 The lab (18.12.2026) switched a live mount with `mount -o remount,barrier=1`
 and back: rc 0, the same mount, no kernel line, and the remount read the fstab options again.
-So the line goes first, on every node or on none, then the row, then a remount of each node
-that has it mounted, one after the other, and never an unmount:
+So the line goes first for on, the row first for off (a stop in between leaves barrier=1 on
+the line), then a remount of each node that has it mounted, one after the other, and never an
+unmount:
 
   * on: every node gets the line with barrier=1, each mounted node remounts; a node where it is
     not mounted takes it at its next mount. On again where the last look saw a node without
     them remounts that node; with nothing to do nothing runs
-  * off only with the admin's word (barrier_ack): the same job the other way. On a datastore
-    without them the word alone is kept, nothing on the nodes changes, and the status says a
-    note instead of the warning
+  * off only with the admin's word (barrier_ack): the same job the other way, and off again
+    where the last look saw a node still with them. On a datastore without them the word alone
+    is kept, nothing on the nodes changes, and the status says a note instead of the warning
   * a node that does not remount is named, the job ends partial, the line and the row stay; a
-    node that does not take the line puts it back everywhere and remounts nothing
+    node that does not take the line puts it back everywhere and remounts nothing; a remount
+    that may still run holds the nodes after it back
   * refused while the last look shows the datastore hanging or read-only, held offline, or
-    another job on the domain; the switch off refuses it
-  * the step remounts only what is the datastore, leaves a read-only mount alone and checks
-    what the kernel runs afterwards
+    another job on the domain, "nothing to do" included; a datastore made again under the
+    same id is not the one asked for; the switch off refuses it
+  * the step remounts only what is the datastore, leaves a read-only mount and another
+    filesystem at the mountpoint alone, checks what the kernel runs afterwards, waits a little
+    longer for a slow remount and never starts a second one while the first holds its lock
 
 MK Dec 2026
 """
+import fcntl
 import os
+import re
+import threading
 import time
 
 import pytest
@@ -115,12 +122,27 @@ def test_on_writes_the_line_everywhere_then_remounts_each_mounted_node_and_unmou
     assert 'node1: remounted with barrier=1, still mounted' in logs
 
 
-def test_the_answer_names_what_the_job_sets_apart_from_the_row_it_found(world):
-    # MK Dec 2026 - the lab read write_barrier false in the 202 of "on": the row is read before
-    # the job writes it, so what is coming stands apart
+def _held_job(monkeypatch):
+    """The options job held at its start until the Event is set: the answer of the route is
+    then read before the job writes anything."""
+    go = threading.Event()
+    real = ocfs2_datapath.run_datastore_options
+
+    def held(*a, **kw):
+        assert go.wait(30)
+        return real(*a, **kw)
+    monkeypatch.setattr(ocfs2_datapath, 'run_datastore_options', held)
+    return go
+
+
+def test_the_answer_names_what_the_job_sets_apart_from_the_row_it_read(world, monkeypatch):
+    # MK Dec 2026 - the lab read write_barrier false in the 202 of "on": the row is read right
+    # after the job started, before or after it writes, so what is coming stands apart
+    go = _held_job(monkeypatch)
     got = _put(world, {'write_barrier': True})
     assert got['datastore']['write_barrier'] is False
     assert got['pending'] == {'write_barrier': True}
+    go.set()
     assert _wait(got['job_id'])['state'] == 'done'
     got = _put(world, {'write_barrier': False, 'barrier_ack': True})
     assert got['pending'] == {'write_barrier': False}
@@ -173,6 +195,28 @@ def test_a_node_that_does_not_remount_is_named_and_the_line_and_row_stay(world):
     assert [c[0] for c in world.c.called('barrier')] == ['node1', 'node2', 'node3']
 
 
+def test_a_remount_that_may_still_run_holds_the_nodes_after_it_back(world):
+    # MK Dec 2026 - one remount at a time across the nodes: one the step gave up waiting for,
+    # or one whose answer got lost, may still write out what its node holds
+    world.c.fail[('node1', 'barrier:ocfsdata')] = 'still runs after 90 s; it is left to finish'
+    job = _wait(_put(world, {'write_barrier': True})['job_id'])
+    assert job['state'] == 'partial', job
+    assert [c[0] for c in world.c.called('barrier')] == ['node1']
+    assert 'not switched on the mount of node1, node2, node3' in job['error']
+    assert 'the remount on node1 may still run, so no node after it was remounted' in job['error']
+    logs = ' '.join(s['message'] for s in job['steps'] if s['step'] == 'remount')
+    assert 'node2, node3: not remounted while the remount on node1 may still run' in logs
+    assert all(node.fstab['ocfsdata'] == _line(True) for node in world.c.nodes.values())
+    # no answer to tell that it ended holds the rest back the same way
+    world.c.fail.clear()
+    world.c.calls.clear()
+    world.c.answer_lost = {('node2', 'barrier:ocfsdata')}
+    job = _wait(_put(world, {'write_barrier': True})['job_id'])
+    assert job['state'] == 'partial', job
+    assert [c[0] for c in world.c.called('barrier')] == ['node1', 'node2']
+    assert 'the remount on node2 may still run' in job['error']
+
+
 def test_a_node_that_does_not_take_the_line_puts_it_back_and_nothing_is_remounted(world):
     world.c.fail[('node3', 'install')] = ['disk full']
     job = _wait(_put(world, {'write_barrier': True})['job_id'])
@@ -209,6 +253,110 @@ def test_a_datastore_without_them_takes_the_word_alone_and_nothing_on_the_nodes(
                                                               'acknowledged')
     # a client that sends what is stored without the word changes nothing
     assert 'job_id' not in _put(world, {'write_barrier': False}, 200)
+
+
+def test_off_once_more_remounts_a_node_an_off_job_left_with_them(world, monkeypatch):
+    # MK Dec 2026 - the row is off already, the look sees a node that still runs with them:
+    # the same request with the word starts the job again, and nothing without the word
+    ocfs2_state.update_datastore(CID, 'ocfsdata', write_barrier=True)
+    for node in world.c.nodes.values():
+        node.install(F.manifest(fstab_set={'ocfsdata': _line(True)})[0])
+        node.barriers['ocfsdata'] = True
+    world.c.fail[('node2', 'barrier:ocfsdata')] = ['mount: /mnt/pve/ocfsdata: mount point is busy']
+    job = _wait(_put(world, {'write_barrier': False, 'barrier_ack': True})['job_id'])
+    assert job['state'] == 'partial' and world.c.nodes['node2'].barriers['ocfsdata'] is True, job
+    assert (row()['write_barrier'], row()['barrier_ack']) == (False, True)
+    monkeypatch.setattr(H, '_cache', _cache({'node1': False, 'node2': True, 'node3': False}))
+    assert _put(world, {'write_barrier': False}, 409)['code'] == 'write_barrier_off_needs_ack'
+    job = _wait(_put(world, {'write_barrier': False, 'barrier_ack': True})['job_id'])
+    assert job['state'] == 'done', job
+    assert not any(node.barriers['ocfsdata'] for node in world.c.nodes.values())
+    logs = ' '.join(s['message'] for s in job['steps'] if s['step'] == 'remount')
+    assert 'node2: remounted with barrier=0' in logs and 'node1: mounted with barrier=0 already' in logs
+    # once the look sees none with them, the same request has nothing to do
+    monkeypatch.setattr(H, '_cache', _cache({'node1': False, 'node2': False, 'node3': False}))
+    assert 'job_id' not in _put(world, {'write_barrier': False, 'barrier_ack': True}, 200)
+
+
+def test_nothing_to_do_is_told_only_while_no_job_works_on_the_domain(world, monkeypatch):
+    # MK Dec 2026 - an off job that has not written the row yet leaves it on: "on, nothing to
+    # do" would be told while that job turns them off
+    ocfs2_state.update_datastore(CID, 'ocfsdata', write_barrier=True)
+    monkeypatch.setattr(H, '_cache', _cache({'node1': True, 'node2': True, 'node3': True}))
+    assert 'job_id' not in _put(world, {'write_barrier': True}, 200)
+    ocfs2_state.start_job(CID, 'datastore-options', ocfs2_jobs.claim_of(CID, N.CLUSTER), 'elsewhere:1', 300,
+                          domain=N.CLUSTER)
+    got = _put(world, {'write_barrier': True}, 409)
+    assert got['code'] == 'domain_job_running' and 'wait until it is done' in got['error']
+    # nor the word alone for a datastore without them
+    ocfs2_state.update_datastore(CID, 'ocfsdata', write_barrier=False)
+    monkeypatch.setattr(H, '_cache', _cache({'node1': False, 'node2': False, 'node3': False}))
+    assert _put(world, {'write_barrier': False, 'barrier_ack': True}, 409)['code'] == 'domain_job_running'
+    assert row()['barrier_ack'] is False and world.c.called('install') == []
+
+
+def test_a_datastore_made_again_under_the_same_id_is_not_the_one_the_request_was_for(world):
+    # MK Dec 2026 - removed and made again before the job took the claim: the word for barriers
+    # off was given for the datastore the route read
+    d = ocfs2_state.get_domain(N.CLUSTER, CID)
+    with pytest.raises(ocfs2_jobs.Refused) as e:
+        ocfs2_datapath.start_datastore_options(CID, d, 'ocfsdata', None, barrier=True,
+                                               expect=dict(row(), fs_uuid='0' * 32))
+    assert e.value.code == 'datastore_changed' and e.value.status == 409
+    assert world.c.called('install') == [] and row()['write_barrier'] is False
+    view = ocfs2_datapath.start_datastore_options(CID, d, 'ocfsdata', None, barrier=True, expect=row())
+    assert _wait(view['id'])['state'] == 'done'
+
+
+class _Stop(BaseException):
+    """PegaProx stops: nothing after it runs, no undo either."""
+
+
+@pytest.mark.parametrize('on', [True, False])
+def test_a_stop_between_the_lines_and_the_row_leaves_the_line_with_them(world, monkeypatch, on):
+    # MK Dec 2026 - on writes the lines first, off the row first: whichever of the two is
+    # written when PegaProx stops, the next mount runs with barriers where either still has them
+    from pegaprox.core import ocfs2_flows
+    if not on:
+        ocfs2_state.update_datastore(CID, 'ocfsdata', write_barrier=True)
+        for node in world.c.nodes.values():
+            node.install(F.manifest(fstab_set={'ocfsdata': _line(True)})[0])
+            node.barriers['ocfsdata'] = True
+    first = []
+    real_install, real_update = ocfs2_flows._install, ocfs2_state.update_datastore
+
+    def install(run, step, *a, **kw):
+        got = real_install(run, step, *a, **kw)
+        if step == 'fstab':
+            first.append('lines')
+            raise _Stop()
+        return got
+
+    def update(*a, **kw):
+        got = real_update(*a, **kw)
+        first.append('row')
+        raise _Stop()
+    monkeypatch.setattr(ocfs2_flows, '_install', install)
+    monkeypatch.setattr(ocfs2_state, 'update_datastore', update)
+    d = ocfs2_state.get_domain(N.CLUSTER, CID)
+    run = ocfs2_jobs.Run(CID, 'datastore-options', domain=N.CLUSTER, user='root')
+    run.start()
+    with pytest.raises(_Stop):
+        ocfs2_datapath.run_datastore_options(run, d, 'ocfsdata', None, on)
+    monkeypatch.setattr(ocfs2_state, 'update_datastore', real_update)
+    # what the recovery of a stopped job does: the claim goes, nothing is taken back
+    run.finish('failed', 'PegaProx stopped')
+    # the line has them, the row says what it said before (on) or the new off (off)
+    assert all(node.fstab['ocfsdata'] == _line(True) for node in world.c.nodes.values())
+    assert row()['write_barrier'] is False
+    assert first == (['lines'] if on else ['row'])
+    # and the same request once more finds what to put right
+    monkeypatch.setattr(ocfs2_flows, '_install', real_install)
+    monkeypatch.setattr(H, '_cache', _cache({n: not on for n in world.c.nodes}))
+    body = {'write_barrier': True} if on else {'write_barrier': False, 'barrier_ack': True}
+    assert _wait(_put(world, body)['job_id'])['state'] == 'done'
+    assert all(node.fstab['ocfsdata'] == _line(on) and node.barriers['ocfsdata'] is on
+               for node in world.c.nodes.values())
 
 
 def test_on_after_the_word_takes_the_word_back(world):
@@ -269,9 +417,10 @@ def test_the_status_reads_the_option_and_the_word_from_the_row(world, monkeypatc
 
 
 def test_what_the_job_lacks_a_look_for_is_read_from_the_cache_only(world, monkeypatch):
-    assert ocfs2_datapath.barrier_lacking(CID, N.CLUSTER, 'ocfsdata') == ['node1', 'node2', 'node3']
+    assert ocfs2_datapath.barrier_differs(CID, N.CLUSTER, 'ocfsdata', True) == ['node1', 'node2', 'node3']
+    assert ocfs2_datapath.barrier_differs(CID, N.CLUSTER, 'ocfsdata', False) == []
     monkeypatch.setattr(H, '_cache', {})
-    assert ocfs2_datapath.barrier_lacking(CID, N.CLUSTER, 'ocfsdata') is None
+    assert ocfs2_datapath.barrier_differs(CID, N.CLUSTER, 'ocfsdata', True) is None
     assert ocfs2_datapath.barrier_refusals(CID, N.CLUSTER, 'ocfsdata') == []
 
 
@@ -322,6 +471,67 @@ def test_a_read_only_mount_and_another_filesystem_are_left_alone(node):
     assert not res['ok'] and 'not on the LUN of' in res['error'] and node.called('mount') == []
 
 
+def test_another_filesystem_at_the_mountpoint_fails_the_step(node):
+    # MK Dec 2026 - only a mountpoint with nothing on it is "not mounted, its next mount takes the
+    # line": another filesystem there keeps the datastore from mounting at all
+    node.set_mounts([(MP, 'ext4', '8:1')])
+    res = _run(node, T.barrier(STOREID, True))
+    assert not res['ok'] and 'holds another filesystem (ext4), not ocfsdata' in res['error'], res
+    assert res['mounted'] is None and node.called('mount') == []
+
+
+def _slow(node, wait, late, takes):
+    """The barrier step with its waits cut down to `wait` and `late` seconds, on a remount that
+    takes `takes` seconds."""
+    with open(os.path.join(node.state, 'remount-sleep'), 'w') as fh:
+        fh.write(f'{takes}\n')
+    text = T.script('mount')
+    assert text.count('REMOUNT_WAIT=60\n') == 1 and text.count('REMOUNT_LATE=30\n') == 1
+    text = text.replace('REMOUNT_WAIT=60\n', f'REMOUNT_WAIT={wait}\n').replace('REMOUNT_LATE=30\n',
+                                                                               f'REMOUNT_LATE={late}\n')
+    call = T.barrier(STOREID, True)
+    out = node.run_text(text, data=call.data, timeout=120)
+    return T.parse(call, out.returncode, out.stdout, out.stderr)
+
+
+def test_a_remount_past_the_wait_is_waited_for_a_little_longer(node):
+    res = _slow(node, 1, 10, 2)
+    assert res['ok'] and res['barrier'] is True and not res['remounting'], res
+
+
+def test_a_remount_that_still_runs_is_told_apart_and_never_killed(node):
+    # MK Dec 2026 - the remount writes out what the node holds first; a slow array draws that
+    # out past the step, and the job must not start the next node meanwhile
+    res = _slow(node, 1, 1, 4)
+    assert not res['ok'] and res['remounting'] is True, res
+    assert 'still runs after 2 s; it is left to finish' in res['error']
+    assert node.called('mount') == [f'-o remount,barrier=1 {MP}']
+    # the remount the reader gave up on keeps the step's stderr until its end, so the bash
+    # here comes back once it has run to its end, which it did
+    res = _run(node, T.barrier(STOREID, True))
+    assert res['ok'] and res['already'] and len(node.called('mount')) == 1, res
+
+
+def test_no_remount_starts_while_one_from_before_holds_the_lock(node):
+    lock = node.path(f'/run/pegaprox-ocfs2/remount-{STOREID}.lock')
+    os.makedirs(os.path.dirname(lock), exist_ok=True)
+    with open(lock, 'a') as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        res = _run(node, T.barrier(STOREID, True))
+        assert not res['ok'] and res['remounting'] is True, res
+        assert 'that an earlier step started still runs' in res['error'] and node.called('mount') == []
+    res = _run(node, T.barrier(STOREID, True))
+    assert res['ok'] and res['barrier'] is True and len(node.called('mount')) == 1, res
+
+
+def test_the_step_gets_the_time_of_both_waits():
+    text = T.script('mount')
+    wait = int(re.search(r'^REMOUNT_WAIT=([0-9]+)$', text, re.M).group(1))
+    late = int(re.search(r'^REMOUNT_LATE=([0-9]+)$', text, re.M).group(1))
+    assert '_bounded "$REMOUNT_WAIT" _remount "$want"' in text
+    assert T.barrier(STOREID, True).timeout >= wait + late + 20
+
+
 def test_the_answer_is_read_strictly():
     call = T.barrier('ocfsdata', True)
     def p(lines, status='ok'):
@@ -333,8 +543,22 @@ def test_the_answer_is_read_strictly():
     assert not p(['barrier other 1'])['ok']
     assert not p(['barrier ocfsdata 1', 'barrier ocfsdata 1'])['ok']
     assert p(['unmounted ocfsdata already'])['ok']
-    # a barrier line is no answer to a mount
-    assert not T.parse(T.mount('ocfsdata'), 0, '~~pp-ocfs2-step mount 1\nbarrier ocfsdata 1\n'
-                                               '~~end pp-ocfs2-step mount ok\n')['ok']
+    # a remount that still runs is told only with a failure
+    got = p(['remounting ocfsdata', 'failed it still runs'], 'failed')
+    assert not got['ok'] and got['remounting'] is True and got['error'] == 'it still runs'
+    assert 'does not add up' in p(['remounting ocfsdata', 'barrier ocfsdata 1'])['error']
+    assert not p(['remounting other', 'failed it still runs'], 'failed')['remounting']
+
+    def m(lines):
+        out = '\n'.join(['~~pp-ocfs2-step mount 1'] + lines + ['~~end pp-ocfs2-step mount ok']) + '\n'
+        return T.parse(T.mount('ocfsdata'), 0, out)
+    # a mount in place says how it runs, a new one does not
+    got = m(['barrier ocfsdata 1 already', 'mounted ocfsdata already'])
+    assert got['ok'] and got['barrier'] is True and got['already']
+    assert m(['mounted ocfsdata already'])['ok'] and m(['mounted ocfsdata already'])['barrier'] is None
+    assert not m(['barrier ocfsdata 1', 'mounted ocfsdata already'])['ok']
+    assert not m(['barrier ocfsdata 0 already', 'mounted ocfsdata'])['ok']
+    assert not m(['barrier ocfsdata 1 already'])['ok']
+    assert not m(['remounting ocfsdata', 'mounted ocfsdata already'])['ok']
     with pytest.raises(T.StepError):
         T.barrier('ocfsdata', 1)
