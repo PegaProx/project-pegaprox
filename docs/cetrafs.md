@@ -2,10 +2,10 @@
 
 > **Highly experimental.** cetrafs support in PegaProx is highly experimental and **not
 > recommended for production use**. cetrafs itself is young, has one author, and its kernel
-> module is built out of tree. The install, the CAW check, the datastore add and remove and
-> the dialog ran on lab nodes; the LUN list and the format of a LUN, Fibre Channel and some
-> kernel updates have not ([Tested in the lab](#tested-in-the-lab)). Keep backups of
-> everything on a cetrafs datastore on other storage.
+> module is built out of tree. The install, the CAW check, the LUN list, the format of a LUN,
+> the datastore add and remove and the dialog ran on lab nodes; Fibre Channel and some kernel
+> updates have not ([Tested in the lab](#tested-in-the-lab)). Keep backups of everything on a
+> cetrafs datastore on other storage.
 
 ## Contents
 
@@ -213,11 +213,16 @@ refuses the type `cetrafs` with 400 `cetrafs_use_datastores`.
     caller with `admin.settings`;
   - **Nodes:** what the status block shows per node;
   - **Kernels:** the running and the next kernel, the DKMS builds of both, the default headers
-    and pin advice;
+    and pin advice (the advice to install again for the headers only on a node that has
+    cetrafs);
   - **Guests:** the guests on each datastore, with a warning for disks with `aio=threads`.
 
 **Modern** has the dialog (install, CAW check, add), the status and the remove, with the same
 permissions; the edit of a datastore is off there, as in Corporate Redesigned.
+
+In both, the storage list knows a datastore of PegaProx by its row (`GET
+.../storage/cetrafs/datastores`, no node login) before anyone reads the status: its row offers
+the remove of cetrafs and never the generic edit and delete.
 
 **Cloud** (a preview) has no Add Storage for any type. Its Storage page shows a read-only
 cetrafs status panel while the cluster has a datastore or a storage of the plugin type; it
@@ -332,9 +337,11 @@ holds `wwid`, `size` (bytes), `vendor`, `model`, `path`, `multipath`, `seen_on`,
   LUN one node sees through multipath and another without is blocked (`path_differs`);
 - `state` `cetrafs`: a cetrafs volume no datastore of PegaProx uses, the same on every node,
   ready to add; `empty`: no signature on any node, it can be formatted; `blocked`: any reason;
-- `max_writers`: how many nodes can ever write to a volume of that size, one 1 GiB block group
-  per node and 64 at most. For a volume that is there it is what its size allows; the number of
-  nodes it was made for is not read.
+- `max_writers`: about how many nodes can ever write to a volume of that size, one 1 GiB block
+  group per node and 64 at most. It is an estimate from the size: mkfs.cetra keeps some room for
+  itself (a LUN of 40 GiB holds 39 block groups) and makes block groups of 512 MiB on a small
+  LUN; the format answers the real count. For a volume that is there it is what its size allows;
+  the number of nodes it was made for is not read.
 
 The cetrafs volumes come first, then the empty LUNs, then the blocked ones, the largest first
 in each. `truncated` is true when the list of a node was cut (more than 2048 devices or 16384
@@ -364,15 +371,22 @@ remove (409 `cetrafs_datastore_busy`, also while a node step of an earlier chang
    `blkid`, `cetrafs_id`) or OCFS2 heartbeat region on the device or on any path of it; then the
    same device behind the path. A LUN that held data has to be zeroed first, even after a wipe
    of its signatures.
-3. A dry run, `mkfs.cetra <path> -M <m> -n`, then `mkfs.cetra <path> -M <m>` (with `-L <label>`
-   when one was given). Never `-f`, and stdin is `/dev/null`. `m` is the number of nodes of the
-   cluster, 2 at least and 64 at most: every node of the cluster can write to the volume later.
+3. A dry run, `mkfs.cetra <path> -M 64 -n`, which counts the block groups of the LUN, then with
+   `m` that count a second dry run, `mkfs.cetra <path> -M <m> -n`, and `mkfs.cetra <path> -M <m>`
+   (with `-L <label>` when one was given). Never `-f`, and stdin is `/dev/null`. `-M` is the
+   most nodes that can ever mount the volume, and nothing changes it later (`growfs.cetra`
+   keeps it): with one block group per writing node, `m` is as many nodes as the volume can
+   take writes from, 64 at most, so a node the cluster gets later mounts it too. When the dry
+   run names no count, `m` is the number of nodes of the cluster, 2 at least. A count of 64 or
+   more needs no second dry run.
 4. udev settles, and every node named reads the new volume: a change event for the device, then
    its UUID from `cetrafs_id` (or the database of udev).
 
 The answer: `success`, `wwid`, `path`, `uuid`, `node` (where mkfs.cetra ran), `max_writers`
-(`m`, or fewer when the dry run counts fewer block groups), `zone_groups` and `block_groups`
-(as the dry run counts them, null when it did not say) and `log`. A failure answers 502
+(the `m` the volume was made with, or fewer when the dry run counts fewer block groups),
+`zone_groups` and `block_groups` (as the last dry run counts them, null when it did not say)
+and `log`. A LUN refused for data in its first or last 16 MiB says so and how to clear it: on
+the storage system, or delete the LUN there and create it new. A failure answers 502
 `cetrafs_format_failed` with the `step` (`check`, `dry`, `mkfs` or `read`), `formatted` (true
 once mkfs.cetra said 0, false where it never wrote, null where it may have: check the LUN
 before you use it), the `error` and up to 30 lines in `log`. Every format is in the audit log
@@ -890,14 +904,27 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
   `vzdump` in snapshot mode, live migration with a snapshot;
 - Veeam Backup & Replication 13.2 on that directory storage: a backup of a running VM and a
   full restore to a new VM; a snapshot-based backup as Commvault's agent takes it,
-  simulated in both snapshot modes.
+  simulated in both snapshot modes;
+- the guided add in a browser against two nodes, on a LUN of 40 GiB seen over two iSCSI paths
+  without multipath:
+  - the LUN list (in about 1 s): `blocked` (`mounted` on each node) while a volume was mounted
+    by hand, `cetrafs` with its UUID and label once it was not, `empty` once its first 16 MiB
+    were zeroed; the warning that two paths without multipath have no failover on each node;
+  - the format refused over the volume (`cetrafs_lun_not_empty`, nothing written), and refused
+    by the check on the node for 4 KiB of data in the last 16 MiB that no tool calls a
+    signature (`tail: not zero`, nothing written);
+  - the CAW check, then the format: 3.2 s, the new volume read back on both nodes with the
+    same device behind its UUID; the add (5.6 s, mounted on both, both nodes in the cluster
+    file); the four tabs of the view (a disk with `aio=threads` named in Guests); the remove
+    (4.1 s, unmounted on both, units and confs gone, the volume kept on the LUN);
+  - what this run found and what changed since: the dry run says its counts as `ZGs: 16,
+    BGs: 39`, which PegaProx did not read, and the format took `-M` from the nodes the cluster
+    had, so no node added to the cluster later could have mounted the volume; the storage list
+    knew the datastore only after a status read; the advice for the default headers named a
+    node without cetrafs.
 
-Not run in the lab yet: Fibre Channel (the lab has no FC), a kernel update through the meta
-packages (the lab run named the kernel and its headers), and the LUN list and the format of a
-LUN against real nodes: they ran against made-up nodes only, and what `cetrafs_id` prints
-(`ID_FS_TYPE`, `ID_FS_UUID`, `ID_FS_LABEL`, as udev imports it) and how the dry run of
-`mkfs.cetra` names its zone and block groups are read as the tools document them, not as a run
-showed them.
+Not run in the lab yet: Fibre Channel (the lab has no FC), and a kernel update through the
+meta packages (the lab run named the kernel and its headers).
 
 ## Next to OCFS2
 

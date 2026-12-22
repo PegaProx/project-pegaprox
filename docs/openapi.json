@@ -65557,7 +65557,7 @@
         ],
         "responses": {
           "200": {
-            "description": "{success, wwid, path, uuid (the new volume), node (where mkfs.cetra ran), max_writers, zone_groups, block_groups (as the dry run counts them), log, warnings (a node whose udev names the volume on another device)}"
+            "description": "{success, wwid, path, uuid (the new volume), node (where mkfs.cetra ran), max_writers (the -M it was made with: the Block Groups of the volume, 64 at most), zone_groups, block_groups (as the dry run counts them), log, warnings (a node whose udev names the volume on another device)}"
           },
           "400": {
             "description": "A WWID, node list, label or confirm the route does not take, or a node the cluster does not list (error_code cetrafs_bad_request), or not a Proxmox VE cluster"
@@ -65585,7 +65585,7 @@
           }
         },
         "summary": "Format an empty LUN with mkfs.cetra (highly experimental)",
-        "description": "Body {nodes: [the nodes the LUN was picked for], label (optional, 1 to 32 of A-Z a-z 0-9 _ .\n-), experimental_ack: true, confirm: the WWID, typed}. Under the datastore mark of the cluster,\nas the add (409 cetrafs_datastore_busy). Every picked node is online (409\ncetrafs_node_offline) and read again right before: the LUN has to read empty on each (409\ncetrafs_lun_not_empty, cetrafs_lun_in_use, cetrafs_lun_unseen or cetrafs_lun_changed, with\nreasons). Then on the first of them: the WWID behind the path, the size, the first and last 16\nMiB zero, no holder, partition, mount, swap, LVM PV, signature or OCFS2 heartbeat region on it\nor a path of it, then mkfs.cetra <path> -M <m> -n and mkfs.cetra <path> -M <m> [-L label],\nnever -f, stdin /dev/null; m is the number of nodes of the cluster, 2 to 64. Then the volume\nis read back on every picked node. 200 {success, wwid, path, uuid, node, max_writers,\nzone_groups, block_groups, log}; 502 cetrafs_format_failed with the step (check, dry, mkfs or\nread), formatted (true, false, or null when mkfs.cetra may have written) and log.",
+        "description": "Body {nodes: [the nodes the LUN was picked for], label (optional, 1 to 32 of A-Z a-z 0-9 _ .\n-), experimental_ack: true, confirm: the WWID, typed}. Under the datastore mark of the cluster,\nas the add (409 cetrafs_datastore_busy). Every picked node is online (409\ncetrafs_node_offline) and read again right before: the LUN has to read empty on each (409\ncetrafs_lun_not_empty, cetrafs_lun_in_use, cetrafs_lun_unseen or cetrafs_lun_changed, with\nreasons). Then on the first of them: the WWID behind the path, the size, the first and last 16\nMiB zero, no holder, partition, mount, swap, LVM PV, signature or OCFS2 heartbeat region on it\nor a path of it, then mkfs.cetra <path> -M 64 -n, which counts the Block Groups, and with m\nthat count (64 at most; the nodes of the cluster when the dry run names none) mkfs.cetra\n<path> -M <m> -n and mkfs.cetra <path> -M <m> [-L label], never -f, stdin /dev/null. -M\nstays for the life of the volume, so a node the cluster gets later mounts it too. Then the volume\nis read back on every picked node. 200 {success, wwid, path, uuid, node, max_writers,\nzone_groups, block_groups, log}; 502 cetrafs_format_failed with the step (check, dry, mkfs or\nread), formatted (true, false, or null when mkfs.cetra may have written) and log.",
         "parameters": [
           {
             "name": "cluster_id",
