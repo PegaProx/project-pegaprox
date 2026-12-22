@@ -1278,6 +1278,32 @@ def test_runtime_a_lun_without_caw_takes_a_datastore_of_one_node_only(open_app):
     assert not app.errors, app.errors
 
 
+def test_runtime_a_fresh_read_that_names_another_volume_wins_over_what_the_format_made(open_app):
+    # formatted, then the LUN was formatted again on the storage system: the list read again names
+    # another volume, and that is the one the add asks for (the server refuses any other)
+    app = open_app()
+    page, form, step = _to_format(app)
+    step.locator('[data-cetra-fmt-wwid]').fill(W_E)
+    step.locator('[data-cetra-fmt-ack]').check()
+    step.locator('[data-cetra-fmt-go]').click()
+    _step(form, 'add')
+    other = '0a0b0c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d'
+    app.server.extra[LUNS] = (200, _luns(rows=[_lun(W_E, 'cetrafs', size=200 * GIB, writers=200, uuid=other)]))
+    while not form.locator('[data-cetra-luns-read]').is_visible():
+        _back(form)
+    form.locator('[data-cetra-luns-read]').click()
+    form.locator(f'[data-cetra-lun="{W_E}"][data-cetra-lun-state="cetrafs"]').wait_for(timeout=8000)
+    form.locator(f'[data-cetra-lun-pick="{W_E}"]').check()
+    while not form.locator('[data-cetra-id]').is_visible():
+        _next(form)
+        page.wait_for_timeout(300)
+    form.locator('[data-cetra-id]').fill(NEW)
+    form.locator('[data-cetra-wiz-add]').click()
+    page.get_by_text(_fill('cetraAdded', id=NEW, nodes='pve1, pve2, pve4')).first.wait_for(timeout=5000)
+    assert _posts(app, DS)[-1]['uuid'] == other
+    assert not app.errors, app.errors
+
+
 def test_runtime_a_200_that_is_no_success_may_have_formatted_and_reads_the_luns_again_first(open_app):
     # a 200 whose body could not be read, or that is no success:true, does not say what happened:
     # the format may have run, so the old empty row of the list never gets a second Format
@@ -1353,6 +1379,10 @@ def test_runtime_the_tinted_boxes_read_on_the_light_theme_of_corporate(open_app)
     red, yellow, faint = ['rgb(220, 38, 38)', 'rgba(239, 68, 68, 0.06)'], ['rgb(180, 83, 9)', 'rgba(234, 179, 8, 0.08)'], 'rgba(0, 0, 0, 0.05)'
     assert _look(form.locator('[data-cetra-banner]')) == red
     assert _look(step.locator('[data-cetra-fmt]'))[1] == red[1]
+    # only there: other boxes pair these classes with backgrounds of their own (an alert banner on red-600)
+    outside = page.evaluate('''() => { const d = document.createElement('div'); d.className = 'text-red-200 bg-red-900/30';
+        document.body.appendChild(d); const s = getComputedStyle(d); const r = [s.color, s.backgroundColor]; d.remove(); return r; }''')
+    assert outside == ['rgb(254, 202, 202)', 'rgba(127, 29, 29, 0.3)']
     _shot(app, 'cetrafs_wizard_format_light', step)
     out = _format_answer(app, form, 409, {'success': False, 'error': 'x', 'error_code': 'cetrafs_node_offline', 'nodes': ['pve4']},
                          'cetrafs_node_offline')

@@ -242,8 +242,14 @@ def test_a_node_nobody_read_says_nothing_of_its_headers():
 
 # --- what a caller without cluster.admin sees ----------------------------------------------------
 
-def _public(**over):
-    fs = {'n1': facts(answer(**over)), 'n2': cetrafs.unreadable('n2', 'login refused')}
+# the rows as n2 reads them: the same volume, n2 the node that reads
+ROWS2 = ['dm-3 0 state=REGISTERED last_seen=1766300000 label=n1 departure=none stale=no',
+         'dm-3 1 state=REGISTERED last_seen=1766300004 label=n2 departure=none stale=no this']
+
+
+def _public(n2=None, **over):
+    fs = {'n1': facts(answer(**over)),
+          'n2': facts(answer(**n2), node='n2') if n2 is not None else cetrafs.unreadable('n2', 'login refused')}
     res = cetrafs.evaluate({'n1': True, 'n2': True}, fs, [STORAGE], SHIP)
     return cetrafs.public_view(dict(res, nodes=fs, bundle=SHIP))
 
@@ -268,14 +274,22 @@ def test_the_public_view_names_only_the_mounts_of_a_storage():
 
 
 def test_the_public_view_names_no_node_of_another_cluster_on_the_same_volume():
-    # a LUN two clusters mount: the cluster file names the nodes of both
-    far = ['dm-3 2 state=REGISTERED last_seen=1766300002 label=far7 departure=none stale=yes']
-    pub = _public(cluster=ROWS + far, cluster_rc=['dm-3 0'])
+    # a LUN two clusters mount: the cluster file names the nodes of both, the other cluster's with
+    # labels of its own and one that is the name of a node here too
+    far = ['dm-3 2 state=REGISTERED last_seen=1766300002 label=far7 departure=none stale=yes',
+           'dm-3 3 state=DEPARTED last_seen=1766200003 label=n2 departure=crash stale=yes']
+    pub = _public(cluster=ROWS + far, cluster_rc=['dm-3 0'], n2={'cluster': ROWS2 + far, 'cluster_rc': ['dm-3 0']})
+    # both nodes here read their own row: those two go out, as each node reads them
     assert pub['nodes']['n1']['cluster'] == {SID: WANT}
-    assert 'far7' not in repr(pub)
-    # the full answer keeps it for a cluster admin
+    assert [r['id'] for r in pub['nodes']['n2']['cluster'][SID]] == [0, 1]
+    assert 'far7' not in repr(pub) and 'DEPARTED' not in repr(pub) and 'crash' not in repr(pub)
+    # n2 not read: its name said twice is nobody's here, said once it is the n2 of this cluster
+    pub = _public(cluster=ROWS + far, cluster_rc=['dm-3 0'])
+    assert pub['nodes']['n1']['cluster'] == {SID: WANT[:1]} and 'crash' not in repr(pub)
+    assert _public(cluster=ROWS, cluster_rc=['dm-3 0'])['nodes']['n1']['cluster'] == {SID: WANT}
+    # the full answer keeps them for a cluster admin
     rows = facts(answer(cluster=ROWS + far, cluster_rc=['dm-3 0']))['mounts'][0]['cluster']
-    assert [r['label'] for r in rows] == ['n1', 'n2', 'far7']
+    assert [r['label'] for r in rows] == ['n1', 'n2', 'far7', 'n2']
 
 
 def test_the_clock_of_a_node_is_read_after_its_cluster_files():

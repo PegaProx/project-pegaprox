@@ -233,6 +233,11 @@ def test_an_answer_without_its_result_line_may_have_formatted():
         assert res['error_code'] == 'unexpected' and res['formatted'] is None, (rc, out)
     # a refusal of the check said so: nothing was written
     assert cetrafs.format_result(255, 'step check\nPP_ERR refused\n')['formatted'] is False
+    # mkfs.cetra said its exit before the answer broke off (udev settling): that much is known
+    head = 'step check\nstep dry\ndry rc 0\nstep mkfs\n'
+    for mrc, done in (('0', True), ('2', False), ('3', False), ('1', None)):
+        res = cetrafs.format_result(124, head + f'mkfs rc {mrc}\n')
+        assert res['ok'] is False and res['error_code'] == 'unexpected' and res['formatted'] is done, mrc
 
 
 def test_a_refusal_for_another_reason_says_nothing_of_clearing_the_lun():
