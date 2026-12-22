@@ -1289,14 +1289,20 @@ def test_runtime_a_fresh_read_that_names_another_volume_wins_over_what_the_forma
     _step(form, 'add')
     other = '0a0b0c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d'
     app.server.extra[LUNS] = (200, _luns(rows=[_lun(W_E, 'cetrafs', size=200 * GIB, writers=200, uuid=other)]))
-    while not form.locator('[data-cetra-luns-read]').is_visible():
+    for _ in range(4):
+        if form.locator('[data-cetra-luns-read]').is_visible():
+            break
         _back(form)
+    form.locator('[data-cetra-luns-read]').wait_for(timeout=5000)
     form.locator('[data-cetra-luns-read]').click()
     form.locator(f'[data-cetra-lun="{W_E}"][data-cetra-lun-state="cetrafs"]').wait_for(timeout=8000)
     form.locator(f'[data-cetra-lun-pick="{W_E}"]').check()
-    while not form.locator('[data-cetra-id]').is_visible():
+    for _ in range(4):
+        if form.locator('[data-cetra-id]').is_visible():
+            break
         _next(form)
         page.wait_for_timeout(300)
+    form.locator('[data-cetra-id]').wait_for(timeout=5000)
     form.locator('[data-cetra-id]').fill(NEW)
     form.locator('[data-cetra-wiz-add]').click()
     page.get_by_text(_fill('cetraAdded', id=NEW, nodes='pve1, pve2, pve4')).first.wait_for(timeout=5000)

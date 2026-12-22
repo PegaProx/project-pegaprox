@@ -576,6 +576,24 @@ def test_runtime_a_mount_whose_unit_failed_or_is_not_active_is_one_to_mount_agai
         assert not app.errors, app.errors
 
 
+def test_runtime_a_datastore_not_mounted_with_its_unit_at_rest_is_one_to_mount_again(open_app):
+    # no mount, its conf there and its unit inactive (stopped by hand, or not started at boot):
+    # restartable() on the server starts it, so the view offers it; not while the unit is on its way
+    for active, again in (('inactive', True), ('activating', False)):
+        s = _status()
+        s['nodes']['pve2']['units'][SID] = dict(s['nodes']['pve2']['units'][SID], active=active)
+        for i in s['items']:
+            if i['code'] == 'cetrafs_mount_missing' and i['node'] == 'pve2':
+                i['args'] = {'reason': 'not_mounted', 'unit': active}
+        app = open_app(extra={('GET', f'{CX}/status'): (200, s)})
+        page, view = _menu(app)
+        _read(view)
+        row = _mount_row(_store_detail(view, SID), 'pve2')
+        assert EN['crCetraNotMounted'] in row.inner_text(), (active, row.inner_text())
+        assert row.locator('[data-cr-cetra-restart="pve2"]').count() == (1 if again else 0), active
+        assert not app.errors, app.errors
+
+
 def test_runtime_the_cluster_file_as_another_node_read_it(open_app):
     # pve2 reads the file of san-cetra as well, and sees itself in another slot
     status = _status()

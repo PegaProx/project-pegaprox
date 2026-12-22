@@ -470,6 +470,15 @@ def test_a_format_refused_before_the_mark_is_in_the_audit_too(who, mgr, book, mo
     assert book['opened'] == []
 
 
+def test_a_caller_who_does_not_reach_the_whole_cluster_is_in_the_audit_too(who, mgr, book, monkeypatch):
+    seen = []
+    monkeypatch.setattr(cetrafs_api, 'log_audit', lambda *a, **kw: seen.append(a[2]))
+    r = who['confined'].post(f'{BASE}/luns/{LAB}/format', json=_body())
+    assert r.status_code == 403, r.data
+    assert len(seen) == 1 and LAB in seen[0] and 'refused (403)' in seen[0], seen
+    assert book['opened'] == []
+
+
 def test_the_audit_of_a_wwid_out_of_shape_does_not_repeat_it(who, mgr, book, monkeypatch):
     seen = []
     monkeypatch.setattr(cetrafs_api, 'log_audit', lambda *a, **kw: seen.append(a[2]))
