@@ -335,7 +335,7 @@ cd project-pegaprox
 dpkg-buildpackage -us -uc
 sudo apt-get install ../pegaprox_*.deb
 ```
-The package depends on `python3-sqlcipher3`, which Debian does not carry: add the Debian repository above first, apt takes it from there.
+The package depends on `python3-sqlcipher3`, which Debian does not carry: add apt.pegaprox.com (the first Debian repository above) first, apt takes it from there for your architecture.
 
 ## 🔄 Updating
 
