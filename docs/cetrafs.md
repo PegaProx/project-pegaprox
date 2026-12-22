@@ -921,7 +921,12 @@ On Proxmox VE 9.2 and 9.3 nodes with the 7.0 kernels, cetrafs 0.11.1, an iSCSI L
     BGs: 39`, which PegaProx did not read, and the format took `-M` from the nodes the cluster
     had, so no node added to the cluster later could have mounted the volume; the storage list
     knew the datastore only after a status read; the advice for the default headers named a
-    node without cetrafs.
+    node without cetrafs;
+  - a second run with those changes: the format took `-M 39` from the 39 block groups the dry
+    run counted (the node table of the volume holds 39 nodes) and answered `max_writers` 39;
+    the wizard added that volume without a format; the storage list marked the datastore
+    before a status read, and the Kernels tab gave no headers advice for the node without
+    cetrafs.
 
 Not run in the lab yet: Fibre Channel (the lab has no FC), and a kernel update through the
 meta packages (the lab run named the kernel and its headers).
