@@ -62,6 +62,8 @@ def register_blueprints(app):
     from pegaprox.api.changes import bp as changes_bp
     from pegaprox.api.qnetd import bp as qnetd_bp
     from pegaprox.api.ocfs2 import bp as ocfs2_bp
+    # MK Dec 2026 - the cetrafs storage plugin, highly experimental (docs/cetrafs.md)
+    from pegaprox.api.cetrafs import bp as cetrafs_bp
     from pegaprox.api.host_status import bp as host_status_bp
 
     app.register_blueprint(auth_bp)
@@ -114,6 +116,7 @@ def register_blueprints(app):
     app.register_blueprint(changes_bp)
     app.register_blueprint(qnetd_bp)
     app.register_blueprint(ocfs2_bp)
+    app.register_blueprint(cetrafs_bp)
     app.register_blueprint(host_status_bp)
 
     # Initialize WebSocket support for realtime blueprint

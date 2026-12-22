@@ -6443,6 +6443,12 @@ def unlock_vm_api(cluster_id, node, vm_type, vmid):
         return jsonify({'error': 'Cluster not found'}), 404
     
     mgr = cluster_managers[cluster_id]
+    # MK Dec 2026 - unlock_vm drops the lock as root (skiplock on a root@pam login, else qm or pct
+    # unlock over SSH), a key the config route keeps from a caller confined to some guests. On
+    # XCP-ng it only reports the running operations
+    if (getattr(mgr, 'cluster_type', 'proxmox') != 'xcpng'
+            and caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session), cluster_id)):
+        return _confined_root_refusal('removing the lock of a guest')
     result = mgr.unlock_vm(node, vmid, vm_type)
     
     if result['success']:
@@ -7075,6 +7081,10 @@ def fix_vm_qemu_args(cluster_id, node, vmid):
     if not ok: return err
     denied = _require_vm_access(cluster_id, vmid, 'vm.config', 'qemu')
     if denied: return denied
+    # MK Dec 2026 - it writes args as root over SSH whatever the cluster login is, replacing the
+    # ones an admin set: a key the config route keeps from a caller confined to some guests
+    if caller_is_scoped(build_authz_user(request.session.get('user', ''), request.session), cluster_id):
+        return _confined_root_refusal('rewriting the QEMU args of a guest')
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
@@ -8571,8 +8581,14 @@ def remove_disk_api(cluster_id, node, vm_type, vmid, disk_id):
         return jsonify({'error': 'Cluster not found'}), 404
 
     manager = cluster_managers[cluster_id]
+    # MK Dec 2026 - the id goes out as PVE's delete list, where any other key (args, a
+    # hookscript, the lock) went too, past the root-only check of the config route
+    if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng':
+        key_re = _QEMU_DRIVE_KEY_RE if vm_type == 'qemu' else _LXC_VOLUME_KEY_RE
+        if not key_re.fullmatch(disk_id):
+            return jsonify({'error': 'The disk id names a drive or mount point of the guest'}), 400
     delete_data = request.args.get('delete_data', 'false').lower() == 'true'
-    
+
     result = manager.remove_disk(node, vmid, vm_type, disk_id, delete_data)
     
     if result['success']:
@@ -8719,6 +8735,50 @@ def set_cdrom_api(cluster_id, node, vmid):
         return jsonify({'error': result['error']}), 500
 
 
+# MK Dec 2026 - manager.add_network and update_network write net_id as the config key and each
+# field into the netN string as they come, the way add_disk did before #1102. Another key set
+# any other setting of the guest past every check of the config route (a drive with the volume
+# of another guest, memory past the tenant quota, QEMU args on a root@pam login), a comma added
+# options. So the key names a NIC and each field is one value. XCP-ng names its VIFs 0, 1, ...
+_NIC_KEY_RE = re.compile(r'net(?:[12]?[0-9]|3[01])')
+_NIC_NAME_RE = re.compile(r'[-_.A-Za-z0-9]+')       # pve-bridge-id, and an LXC NIC name
+_NIC_MAC_RE = re.compile(r'[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}')
+_NIC_ADDR_RE = re.compile(r'[0-9A-Za-z.:/]+')
+_NIC_INT_RE = re.compile(r'[0-9]{1,5}')
+_NIC_RATE_RE = re.compile(r'[0-9]+(?:\.[0-9]*)?|\.[0-9]+')
+# the fields each kind writes into its string, as manager.add_network reads them
+_NIC_FIELDS = {
+    'qemu': {'model': _NIC_NAME_RE, 'macaddr': _NIC_MAC_RE, 'bridge': _NIC_NAME_RE, 'tag': _NIC_INT_RE,
+             'rate': _NIC_RATE_RE, 'queues': _NIC_INT_RE, 'mtu': _NIC_INT_RE},
+    'lxc': {'name': _NIC_NAME_RE, 'bridge': _NIC_NAME_RE, 'hwaddr': _NIC_MAC_RE, 'ip': _NIC_ADDR_RE,
+            'gw': _NIC_ADDR_RE, 'ip6': _NIC_ADDR_RE, 'gw6': _NIC_ADDR_RE, 'tag': _NIC_INT_RE,
+            'rate': _NIC_RATE_RE, 'mtu': _NIC_INT_RE},
+}
+
+
+def _nic_key_problem(net_id):
+    if not (isinstance(net_id, str) and _NIC_KEY_RE.fullmatch(net_id)):
+        return 'The interface id names a NIC: net0 to net31'
+    return None
+
+
+def _nic_problem(vm_type, cfg, net_id):
+    """Why a NIC body cannot go into the key net_id and its string as it is, else None"""
+    if not isinstance(cfg, dict):
+        return 'Expected an object'
+    why = _nic_key_problem(net_id)
+    if why:
+        return why
+    for field, shape in _NIC_FIELDS['qemu' if vm_type == 'qemu' else 'lxc'].items():
+        value = cfg.get(field)
+        # an empty field is left out of the string, the model is not: it goes first either way
+        if not value and not (field == 'model' and field in cfg):
+            continue
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)) or not shape.fullmatch(str(value)):
+            return f'Invalid {field}'
+    return None
+
+
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/networks', methods=['POST'])
 @require_auth()
 def add_network_api(cluster_id, node, vm_type, vmid):
@@ -8733,6 +8793,11 @@ def add_network_api(cluster_id, node, vm_type, vmid):
 
     manager = cluster_managers[cluster_id]
     net_config = request.json or {}
+    if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng':
+        why = _nic_problem(vm_type, net_config,
+                           net_config.get('net_id', 'net1') if isinstance(net_config, dict) else None)
+        if why:
+            return jsonify({'error': why}), 400
     # MK Dec 2026 (#806) - a NIC of the copy a failover left at the source is added down
     if vm_type == 'qemu' and not (isinstance(net_config, dict) and net_config.get('link_down')):
         refused = _held_copy_refusal(cluster_id, vmid, 'Adding a NIC that is not down')
@@ -8764,6 +8829,10 @@ def update_network_api(cluster_id, node, vm_type, vmid, net_id):
 
     manager = cluster_managers[cluster_id]
     net_config = request.json or {}
+    if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng':
+        why = _nic_problem(vm_type, net_config, net_id)
+        if why:
+            return jsonify({'error': why}), 400
     # MK Dec 2026 (#806) - and stays down on an edit
     if vm_type == 'qemu' and not (isinstance(net_config, dict) and net_config.get('link_down')):
         refused = _held_copy_refusal(cluster_id, vmid, f'Changing {net_id} without link_down')
@@ -8794,6 +8863,10 @@ def remove_network_api(cluster_id, node, vm_type, vmid, net_id):
         return jsonify({'error': 'Cluster not found'}), 404
 
     manager = cluster_managers[cluster_id]
+    # the id goes out as the delete list: another key there drops another setting
+    why = _nic_key_problem(net_id) if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng' else None
+    if why:
+        return jsonify({'error': why}), 400
 
     result = manager.remove_network(node, vmid, vm_type, net_id)
     
@@ -8827,6 +8900,9 @@ def toggle_network_link_api(cluster_id, node, vm_type, vmid, net_id):
         return jsonify({'error': 'Network disconnect only supported for QEMU VMs'}), 400
     
     manager = cluster_managers[cluster_id]
+    why = _nic_key_problem(net_id) if getattr(manager, 'cluster_type', 'proxmox') != 'xcpng' else None
+    if why:
+        return jsonify({'error': why}), 400
     data = request.json or {}
     link_down = data.get('link_down', False)
 

@@ -3863,15 +3863,17 @@ def _inject_virtio_drivers(pve_mgr, task):
         "      RBD=\"$BLK\"\n"
         "    fi\n"
         "    ;;\n"
-        # File-based (qcow2 / raw on dir/NFS/CIFS/cephfs/glusterfs/btrfs) — qemu-nbd
-        "  dir|nfs|cifs|cephfs|glusterfs|btrfs)\n"
+        # File-based (qcow2 / raw on dir/NFS/CIFS/cephfs/glusterfs/btrfs/cetrafs) - qemu-nbd
+        "  dir|nfs|cifs|cephfs|glusterfs|btrfs|cetrafs)\n"
         "    [ -f \"$VOL\" ] || { echo \"NOT_A_FILE: $VOL\"; exit 2; }\n"
         "    command -v qemu-nbd >/dev/null || { echo 'qemu-nbd missing'; exit 2; }\n"
         "    modprobe nbd max_part=16 2>/dev/null||true\n"
         "    NBD=\"\"\n"
         "    for n in $(seq 0 15); do "
         "      [ -b \"/dev/nbd$n\" ] || continue; "
-        "      if qemu-nbd --connect=\"/dev/nbd$n\" --read-only=off \"$VOL\" 2>/dev/null; then "
+        # MK Dec 2026 - read-write is what qemu-nbd does without an option: --read-only takes no
+        # argument, and --read-only=off failed every connect (NBD_CONNECT_FAILED since 0.9.8)
+        "      if qemu-nbd --connect=\"/dev/nbd$n\" \"$VOL\" 2>/dev/null; then "
         "        NBD=\"/dev/nbd$n\"; break; "
         "      fi; "
         "    done\n"
@@ -6014,8 +6016,8 @@ def _pve_storage_type(pve_mgr, node, storage):
 _ALLOC_NAMES = 64
 # the storages whose volumes are files: the name carries the format, the volume id the VMID folder
 # btrfs keeps its images as files too (storage:<vmid>/vm-N-disk-M.raw) and refuses a name
-# without the suffix
-_FILE_STORAGE_TYPES = ('dir', 'nfs', 'cifs', 'glusterfs', 'btrfs', 'pbs')
+# without the suffix. cetrafs (experimental plugin) is a directory storage on a shared LUN
+_FILE_STORAGE_TYPES = ('dir', 'nfs', 'cifs', 'glusterfs', 'btrfs', 'pbs', 'cetrafs')
 
 
 def _taken_disk_numbers(pve_mgr, node, storage, vmid):
@@ -6104,11 +6106,9 @@ def _pvesm_alloc_named(pve_mgr, node, storage, storage_type, vmid, disk_index, s
     if storage_type in _FILE_STORAGE_TYPES:
         # File-based storage needs extension
         fn_raw = f"vm-{vmid}-disk-{disk_index}.raw"
-        fn_qcow = f"vm-{vmid}-disk-{disk_index}.qcow2"
     else:
         # Block-based storage (lvmthin, zfspool, rbd, iscsi, etc)
         fn_raw = f"vm-{vmid}-disk-{disk_index}"
-        fn_qcow = fn_raw
     stem = f"vm-{vmid}-disk-{disk_index}"
 
     def _volid(fn):
@@ -6126,16 +6126,16 @@ def _pvesm_alloc_named(pve_mgr, node, storage, storage_type, vmid, disk_index, s
     # without --format may hand back a .qcow2 volume that the raw dd then writes over.
     # the storage can come from a per-disk choice now; checked against the node's list at the
     # API, quoted here all the same
+    # MK Dec 2026 - no qcow2 on a file storage either: every copy after this writes the disk raw,
+    # so a .qcow2 file got raw bytes and the guest a disk it could not open ("Image is not in
+    # qcow2 format"), the same as #816 on LVM. The raw names carry the .raw suffix such a
+    # storage asks for; one that refuses raw gets nothing and says why.
     q_st = shlex.quote(str(storage))
     alloc_attempts = [
         f"pvesm alloc {q_st} {vmid} {fn_raw} {size_gb}G --format raw 2>&1",
         f"pvesm alloc {q_st} {vmid} {fn_raw} {size_kb} --format raw 2>&1",
         f"pvesm alloc {q_st} {vmid} {fn_raw} {size_mb}M --format raw 2>&1",
     ]
-    if fn_qcow != fn_raw:
-        # last resort: qcow2 for dir/nfs storage that requires a file extension.
-        # Never on block storage, that is the same qcow2-on-LVM volume again.
-        alloc_attempts.append(f"pvesm alloc {q_st} {vmid} {fn_qcow} {size_gb}G --format qcow2 2>&1")
     
     last_error = ''
     for attempt_no, attempt_cmd in enumerate(alloc_attempts):
@@ -6266,6 +6266,8 @@ def _pvesm_alloc_named(pve_mgr, node, storage, storage_type, vmid, disk_index, s
             # and let the next attempt (or the failure path) handle it.
             if rc == 0:
                 logging.warning(f"[V2P] pvesm path failed for {vol_id}: {dev_path[:100]}")
+                # not cetrafs: a storage of its plugin may mount elsewhere than /mnt/pve, and the
+                # guess could name a file that is not this volume
                 if storage_type in ('dir', 'nfs', 'cifs', 'glusterfs'):
                     derived, kind = f"/mnt/pve/{storage}/images/{vmid}/{fn_raw}", '-f'
                 elif storage_type in ('lvmthin', 'lvm'):

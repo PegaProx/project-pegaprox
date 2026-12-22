@@ -3533,6 +3533,24 @@ class PegaProxDB:
                            'ON ocfs2_kernel_runs(cluster_id, node, updated_at)')
         except Exception as e:
             logging.error(f"Error creating the OCFS2 tables: {e}")
+        # MK Dec 2026 - the cetrafs datastores PegaProx added (core/cetrafs_state.py), one row
+        # each: what the generic storage delete and the HA heartbeat ask before they take a
+        # storage for an ordinary directory storage. Synced to a standby (core/ha.py)
+        try:
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS cetrafs_datastores (
+                    cluster_id TEXT NOT NULL,
+                    storeid TEXT NOT NULL CHECK (length(storeid) BETWEEN 2 AND 64
+                        AND storeid GLOB '[a-z]*' AND storeid GLOB '*[a-z0-9]'
+                        AND storeid NOT GLOB '*[^a-z0-9_.-]*'),
+                    device TEXT NOT NULL DEFAULT '' CHECK (length(device) <= 300),
+                    fs_uuid TEXT NOT NULL DEFAULT '' CHECK (length(fs_uuid) <= 36),
+                    added_at TEXT NOT NULL,
+                    PRIMARY KEY (cluster_id, storeid)
+                )
+            ''')
+        except Exception as e:
+            logging.error(f"Error creating the cetrafs table: {e}")
         try:
             conn.commit()
             self._move_ocfs2_hb_luns(conn)

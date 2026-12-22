@@ -196,6 +196,7 @@ covered by tests with simulated nodes only.
 | Snapshot pauses inside the qcow2 and as volume chains | with Proxmox VE |
 | Direct writes that grow a file: the lost write and the old data, and which disk layouts avoid it, also on disks Proxmox VE made with `off` (one write lost) and with `metadata` (none) | by hand, with QEMU |
 | io_uring failing on OCFS2 over multipath | with QEMU |
+| Backups: Veeam Backup & Replication 13.2 backing up a running VM and restoring it as a new VM; a snapshot-based backup the way Commvault's agent takes it, simulated (Commvault itself not run), with `aio=native` and, failing, on io_uring | with Veeam; the simulation with Proxmox VE and QEMU |
 | Booting another kernel once with a one-time pin, and back to the pinned one | by hand, on one node |
 | A crashed node removed as dead, that node back with its old files and cleaned up, a node added (once with TCP 7777 blocked, once with PegaProx killed half way and the add finished after the restart) | with the node jobs |
 | A LUN grown on the array, rescanned with the maps resized node by node, and the datastore grown online under writers and under fio on every node; a `tunefs.ocfs2` killed half way, finished by the next Grow, and the filesystem check after a grow; the grow refused with one path down | with the rescan and grow jobs |
@@ -540,7 +541,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 18`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 19`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -1234,8 +1235,8 @@ flushed: while a datastore of the domain makes disks with new space in them (any
 preallocation but `full`), its note names those datastores and says to put the guests that
 must not lose a write on `full`. The plans of `metadata` and `falloc` say the same.
 
-Four issues are listed, each being reported upstream with a fix, and no kernel is known
-to carry one yet:
+Five issues are listed. The first four are being reported upstream with a fix, the fifth is
+fixed upstream, and no kernel is known to carry one of the fixes yet:
 
 - `dio_growth_stale`: a direct write that grows a file can be lost, and the cluster it
   allocates can show old data of a deleted file. Seen on 7.0.2-6, 7.0.14-26 and 7.0.14-30.
@@ -1252,6 +1253,13 @@ to carry one yet:
   failed, so one more failed region can fence a node while most of its regions run. Seen
   on 7.0.6-2 and 7.0.14-26. The region a repair takes back in the same job clears the
   mark, and so does a reboot of the node.
+- `suballoc_reclaim_deadlock`: a delete that empties a group of an inode or extent allocator
+  hands it back to the global bitmap inside its transaction and waits there for the bitmap
+  lock, while the journal commit and the writers wait for it. The other nodes then wait for
+  the bitmap too, and the datastore hangs on every node (`datastore_hanging`,
+  `lock_wait_long`) until the hung nodes are rebooted. Seen on 7.0.2-6 and 7.0.14-30, within
+  seconds of two nodes deleting at once; `localalloc` does not keep clear of it. Fixed
+  upstream by 107451a4d732, which is in none of these kernels.
 
 ### The plan refuses
 
@@ -1450,7 +1458,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 18`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 19`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1944,6 +1952,28 @@ elsewhere:
 
 A pending aio change needs a stop and start of the guest. A reboot inside the guest
 applies nothing, and neither does a live migration. Every change is audited per drive.
+
+### Backups
+
+To Proxmox VE a datastore is a directory storage, a type Veeam and Commvault both list as
+supported. In the lab:
+
+- **Veeam Backup & Replication 13.2** (the appliance with its Proxmox VE plugin) backed up a
+  running VM in HotAdd mode and restored it as a new VM onto the datastore. The restored
+  image read back the same from another node and was as thin as the original (137 MiB of
+  4 GiB). Veeam took no Proxmox VE snapshot of the VM.
+- **A snapshot-based backup the way Commvault's agent takes it** was simulated; Commvault
+  itself was not run. A Proxmox VE snapshot of the running VM while its guest wrote on, the
+  disk as of the snapshot read on the VM's node and on another node, the snapshot deleted
+  with the VM running: the read held the old data, the VM kept its new data, and
+  `qemu-img check` found nothing. While such a snapshot exists the image grows past its
+  preallocated length and the status names the VM
+  ([Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain)).
+
+A disk still on io_uring fails a backup snapshot: in the lab the snapshot ended with an I/O
+error (`Direct IO failed, bytes = -5`), and the writes after it did not reach the disk. A
+disk the aio auto-fix changed while its guest ran gets `aio=native` only at the guest's next
+stop and start; do that before its first backup.
 
 ## Day-to-day operation
 

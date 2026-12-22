@@ -414,6 +414,9 @@ SYNC_TABLES = (
     # domains stay first: emptying that table cascades to the three after it (core/db.py)
     'ocfs2_domains', 'ocfs2_luns', 'ocfs2_domain_nodes', 'ocfs2_datastores', 'ocfs2_jobs', 'ocfs2_kernels',
     'ocfs2_kernel_checks', 'ocfs2_kernel_pins', 'ocfs2_kernel_runs',
+    # the cetrafs datastores PegaProx added: a standby that takes over refuses their generic
+    # delete and keeps them out of the HA heartbeat too
+    'cetrafs_datastores',
 )
 LOCAL_TABLES = (
     'sessions', 'audit_log', 'task_users', 'migration_history', 'metrics_history',

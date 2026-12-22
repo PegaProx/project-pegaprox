@@ -4562,18 +4562,27 @@ pre{white-space:pre-wrap;word-break:break-all;border:1px solid #ccc;padding:12px
             const [confirming, setConfirming] = React.useState(false);
             const [busy, setBusy] = React.useState(false);
             const [err, setErr] = React.useState(null);
+            // LW Dec 2026 - read once per opening (#1452): the dashboard renders anew every few seconds
+            // and hands down a new onClose each time, and reading again put the stored policy back over
+            // what was just ticked
+            const closeRef = React.useRef(onClose);
+            closeRef.current = onClose;
+            const fetchRef = React.useRef(authFetch);
+            fetchRef.current = authFetch;
             React.useEffect(() => {
+                let gone = false;
                 (async () => {
                     try {
-                        const r = await authFetch(`${apiUrl}/pbs/verify-schedule`);
-                        if (r && r.ok) { const body = await r.json(); setCfg(body); setStored(body); }
+                        const r = await fetchRef.current(`${apiUrl}/pbs/verify-schedule`);
+                        if (gone) return;
+                        if (r && r.ok) { const body = await r.json(); if (!gone) { setCfg(body); setStored(body); } }
                         else setErr(`HTTP ${r?.status}`);
-                    } catch (e) { setErr(String(e)); }
+                    } catch (e) { if (!gone) setErr(String(e)); }
                 })();
-                const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+                const onKey = (e) => { if (e.key === 'Escape') closeRef.current(); };
                 window.addEventListener('keydown', onKey);
-                return () => window.removeEventListener('keydown', onKey);
-            }, [authFetch, apiUrl, onClose]);
+                return () => { gone = true; window.removeEventListener('keydown', onKey); };
+            }, [apiUrl]);
             const save = async (confirmed) => {
                 // LW Oct 2026 - switched on, or on without a yes on record: ask first
                 if (!confirmed && cfg.enabled && !(stored && stored.enabled && stored.confirmed_at)) { setConfirming(true); return; }
