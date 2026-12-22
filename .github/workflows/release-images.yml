@@ -18,12 +18,16 @@ permissions:
 env:
   PVE_PORT: "5000"
   DEBIAN_RELEASE: "trixie"
-  APT_POLL_RETRIES: "150"   # NS 2026-06-05 — gyptazy repo can lag; give it longer
+  # NS Dec 2026 - apt-repo.yml publishes on the same release event, after its build and smoke test
+  APT_POLL_RETRIES: "150"
   APT_POLL_INTERVAL: "30"
+  # NS Dec 2026 - the images trust packaging/apt/pegaprox-archive-keyring.asc of the checkout for
+  # apt.pegaprox.com, and only while it is this key (packaging/apt/README.md has it too)
+  APT_KEY_FINGERPRINT: "5E04573B40647A94F0DE28F8493AF556F30B55C1"
 
 jobs:
   # ----------------------------------------------------------------------
-  # 1) Version ermitteln + warten bis Release-Paket im gyptazy-Repo ist
+  # 1) Version + wait until apt.pegaprox.com has the release's package
   # ----------------------------------------------------------------------
   prepare:
     runs-on: ubuntu-latest
@@ -54,7 +58,7 @@ jobs:
           fi
           # NS Sep 2026 - the env-var quoting above only protects THIS step. Once $V
           # is in GITHUB_OUTPUT the later steps read it back as a bare expression inside
-          # their run blocks (the gyptazy poll below, and the artifact names in
+          # their run blocks (the dev-build note below, and the artifact names in
           # build-lxc/build-vm), where a single quote in the tag breaks straight out of
           # the surrounding shell string. Cheaper to refuse a tag we would never cut
           # than to chase every sink: semver with an optional v, or our dev stamp.
@@ -70,6 +74,12 @@ jobs:
           echo "version=$V"      >> "$GITHUB_OUTPUT"
           echo "is_release=$REL" >> "$GITHUB_OUTPUT"
 
+      # the key and deb-version.sh for the wait below
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        if: steps.ver.outputs.is_release == 'true'
+        with:
+          persist-credentials: false
+
       - name: Tools
         if: steps.ver.outputs.is_release == 'true'
         run: |
@@ -78,24 +88,32 @@ jobs:
 
       - name: Auf PegaProx-Paket im APT-Repo warten
         if: steps.ver.outputs.is_release == 'true'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           set -e
-          curl -fsSL https://git.gyptazy.com/api/packages/gyptazy/debian/repository.key \
-            -o gyptazy.asc
+          # NS Dec 2026 - apt.pegaprox.com instead of the third-party repo, trusted with the key of
+          # this checkout. The version is the one apt-repo.yml gives the tag: v1.6.1 is 1.6.1+pegaprox1
+          bash packaging/apt/check-archive-key.sh packaging/apt/pegaprox-archive-keyring.asc "$APT_KEY_FINGERPRINT"
+          WANT="$(bash packaging/apt/deb-version.sh "${VERSION#v}")"
+          echo "Waiting for pegaprox $WANT on apt.pegaprox.com"
+          # apt-repo.yml keeps pre-releases out of the repo, waiting for one only runs into the timeout
+          if [ "$PRERELEASE" = true ] || [[ $WANT == *'~'* ]]; then
+            echo "::error::$VERSION is a pre-release: apt.pegaprox.com carries full releases only, there is no package to build the images from"
+            exit 1
+          fi
           mkdir -p apt-root/etc/apt/sources.list.d \
                    apt-root/etc/apt/keyrings \
                    apt-root/var/lib/apt/lists/partial \
                    apt-root/var/cache/apt/archives/partial
-          cp gyptazy.asc apt-root/etc/apt/keyrings/gyptazy.asc
-          echo "deb [signed-by=$(pwd)/apt-root/etc/apt/keyrings/gyptazy.asc] https://packages.gyptazy.com/api/packages/gyptazy/debian ${DEBIAN_RELEASE} main" \
-            > apt-root/etc/apt/sources.list.d/gyptazy.list
+          cp packaging/apt/pegaprox-archive-keyring.asc apt-root/etc/apt/keyrings/pegaprox.asc
+          echo "deb [signed-by=$(pwd)/apt-root/etc/apt/keyrings/pegaprox.asc] https://apt.pegaprox.com ${DEBIAN_RELEASE} main" \
+            > apt-root/etc/apt/sources.list.d/pegaprox.list
 
-          WANT="$(echo '${{ steps.ver.outputs.version }}' | sed 's/^v//')"
-          echo "Erwarte Paketversion (Präfix): $WANT"
-
-          APT_OPTS="-o Dir::Etc::sourcelist=$(pwd)/apt-root/etc/apt/sources.list.d/gyptazy.list \
+          APT_OPTS="-o Dir::Etc::sourcelist=$(pwd)/apt-root/etc/apt/sources.list.d/pegaprox.list \
                     -o Dir::Etc::sourceparts=- \
-                    -o Dir::Etc::trusted=$(pwd)/apt-root/etc/apt/keyrings/gyptazy.asc \
+                    -o Dir::Etc::trusted=$(pwd)/apt-root/etc/apt/keyrings/pegaprox.asc \
                     -o Dir::State::lists=$(pwd)/apt-root/var/lib/apt/lists \
                     -o Dir::Cache=$(pwd)/apt-root/var/cache/apt"
 
@@ -103,19 +121,30 @@ jobs:
           for i in $(seq 1 "${APT_POLL_RETRIES}"); do
             apt-get $APT_OPTS update >/dev/null 2>&1 || true
             CAND="$(apt-cache $APT_OPTS madison pegaprox 2>/dev/null | awk '{print $3}' || true)"
-            MATCH="$(echo "$CAND" | grep -E "^${WANT}([.+~-]|$)" | head -n1 || true)"
+            # exactly this version, not a 1.6.10+pegaprox1 or the 1.6.1 of before the suffix
+            MATCH="$(echo "$CAND" | grep -xF "$WANT" | head -n1 || true)"
             if [ -n "$MATCH" ]; then
               FOUND="$MATCH"
-              echo "Gefunden: pegaprox=$FOUND"
+              echo "Found: pegaprox=$FOUND"
               break
             fi
-            echo "[$i/${APT_POLL_RETRIES}] Paket $WANT noch nicht im Repo, warte ${APT_POLL_INTERVAL}s..."
+            echo "[$i/${APT_POLL_RETRIES}] pegaprox $WANT is not in the repo yet, waiting ${APT_POLL_INTERVAL}s..."
             sleep "${APT_POLL_INTERVAL}"
           done
 
           if [ -z "$FOUND" ]; then
-            echo "::error::Paket für $WANT ist nach dem Timeout nicht im gyptazy-Repo aufgetaucht."
+            echo "::error::pegaprox $WANT did not show up on apt.pegaprox.com before the timeout"
             exit 1
+          fi
+          # Pages keeps each file up to 10 minutes in its CDN (packaging/apt/README.md). The image
+          # builds fetch from other edges, and one that still has the previous Packages would put
+          # the release before this one into the images. A repo signed an hour ago has settled
+          SIGNED=$(sed -n 's/^Date: //p' apt-root/var/lib/apt/lists/*_InRelease 2>/dev/null | head -n1)
+          SIGNED_AT=$(date -d "${SIGNED:-now}" +%s 2>/dev/null || date +%s)
+          AGE=$(( $(date +%s) - SIGNED_AT ))
+          if [ "$AGE" -lt 3600 ]; then
+            echo "apt.pegaprox.com was signed ${AGE}s ago, giving the Pages cache 10 minutes"
+            sleep 600
           fi
           echo "Release-Paket ist verfügbar, Build kann starten."
 
@@ -170,20 +199,18 @@ jobs:
       - name: Tools installieren
         run: |
           sudo apt-get update
-          # python3-pip for the wheel download of build-sqlcipher3-deb.sh, dpkg-deb is there anyway
           sudo apt-get install -y \
-            debootstrap rsync systemd-container curl xz-utils qemu-user-static binfmt-support python3-pip
+            debootstrap rsync systemd-container curl xz-utils qemu-user-static binfmt-support
           sudo update-binfmts --enable qemu-aarch64 || true
           GOBIN="$RUNNER_TEMP/gobin" go install \
             github.com/lxc/distrobuilder/distrobuilder@0544a2d247d92f10c5635dde612f17dcbda42449
           sudo install -m 0755 "$RUNNER_TEMP/gobin/distrobuilder" /usr/local/bin/distrobuilder
           distrobuilder --version
 
-      # NS Nov 2026 (#1226) - python3-sqlcipher3 is a C extension, one package per architecture.
-      # Built for this leg from the wheels apt.pegaprox.com pins, with its script; the files
-      # section of the definition copies it into the rootfs.
-      - name: python3-sqlcipher3 bauen
-        run: bash packaging/apt/build-sqlcipher3-deb.sh "${{ matrix.arch }}" "$RUNNER_TEMP/sqlcipher3-deb"
+      # NS Dec 2026 - the key the rootfs gets for apt.pegaprox.com, from this checkout; the files
+      # section of the definition copies it in
+      - name: APT-Schlüssel prüfen
+        run: bash packaging/apt/check-archive-key.sh packaging/apt/pegaprox-archive-keyring.asc "$APT_KEY_FINGERPRINT"
 
       - name: distrobuilder-Definition schreiben
         run: |
@@ -235,11 +262,11 @@ jobs:
                 action: install
 
           files:
-            # the python3-sqlcipher3 of the step before. distrobuilder copies files after
-            # post-packages, so the install below runs at post-files, with it in place
+            # the key the step before checked. distrobuilder copies files after post-packages,
+            # so the install below runs at post-files, with it in place
             - generator: copy
-              source: ${RUNNER_TEMP}/sqlcipher3-deb/python3-sqlcipher3.deb
-              path: /var/cache/pegaprox-image/python3-sqlcipher3.deb
+              source: ${GITHUB_WORKSPACE}/packaging/apt/pegaprox-archive-keyring.asc
+              path: /var/cache/pegaprox-image/pegaprox-archive-keyring.asc
 
           actions:
             - trigger: post-files
@@ -248,47 +275,14 @@ jobs:
                 set -eu
                 apt-get update
                 apt-get -y install wget
-                # NS Sep 2026 (audit) - these two came off the CDN unverified and were
-                # installed as root into the appliance. Pin the bytes.
-                #
-                # The better fix would be apt from gyptazy's SIGNED repo, which the next
-                # lines configure - but it currently carries python3-flask-sock 0.7.0-1
-                # and python3-xenapi 26.8.0, i.e. OLDER than what we ship. Installing from
-                # there would quietly downgrade the appliance, so the checksum stands in
-                # until those versions land in the repo. Checked 2026-09-22.
-                #
-                # Being honest about what this is: the hashes were taken from the CDN, so
-                # this is trust-on-first-use. It proves the bytes have not changed since;
-                # it does not prove they were ever right. When the build breaks here,
-                # that is the check working - confirm the new artifact before bumping.
-                wget https://cdn.gyptazy.com/debian/python3-flask-sock/python3-flask-sock_0.7.1_all.deb
-                wget https://cdn.gyptazy.com/debian/python3-xenapi/python3-xenapi_26.8.1_all.deb
-                cat > /tmp/deb.sha256 <<'SUMS'
-                125ec5a4e2bbc10c57b7b9e3ab05aecda5edf1b8f6646aff4131cab441b53c24  python3-flask-sock_0.7.1_all.deb
-                db36397c5db4448459dee349fc2a0b6f147ddf4b346dc8480687903c38fc822e  python3-xenapi_26.8.1_all.deb
-                SUMS
-                sed -i 's/^[[:space:]]*//' /tmp/deb.sha256
-                sha256sum -c /tmp/deb.sha256
-                dpkg -i python3-flask-sock_0.7.1_all.deb
-                dpkg -i python3-xenapi_26.8.1_all.deb
-                # ahead of pegaprox, which depends on it. Not the one on the CDN: that one says
-                # Architecture all and holds the x86_64 module only
-                dpkg -i /var/cache/pegaprox-image/python3-sqlcipher3.deb
+                # NS Dec 2026 - pegaprox comes from apt.pegaprox.com, signed, and with it the three
+                # packages trixie lacks: python3-flask-sock, python3-xenapi and python3-sqlcipher3,
+                # the one built for this architecture. No CDN debs, no third-party repo, and so no
+                # pin to keep that repo's python3-sqlcipher3 (x86_64 module only) out
+                install -D -m 0644 /var/cache/pegaprox-image/pegaprox-archive-keyring.asc /etc/apt/keyrings/pegaprox.asc
                 rm -rf /var/cache/pegaprox-image
-                # and the same package of the repo below never replaces it: 0.6.4 sorts under
-                # ours, a later upload there would not, and apt upgrade would take it on arm64
-                cat > /etc/apt/preferences.d/pegaprox-sqlcipher3 <<'PIN'
-                Explanation: the image brings python3-sqlcipher3 built for its architecture
-                Package: python3-sqlcipher3
-                Pin: origin packages.gyptazy.com
-                Pin-Priority: -1
-                PIN
-                install -d -m 0755 /etc/apt/keyrings
-                curl -fsSL https://git.gyptazy.com/api/packages/gyptazy/debian/repository.key \\
-                  -o /etc/apt/keyrings/gyptazy.asc
-                echo "6f56e80f04828f509a4d10b85ba3f10e92a6da3ea38bcc006194399cd115eea0  /etc/apt/keyrings/gyptazy.asc" | sha256sum -c -
-                echo "deb [signed-by=/etc/apt/keyrings/gyptazy.asc] https://packages.gyptazy.com/api/packages/gyptazy/debian ${DEBIAN_RELEASE} main" \\
-                  > /etc/apt/sources.list.d/gyptazy.list
+                echo "deb [signed-by=/etc/apt/keyrings/pegaprox.asc] https://apt.pegaprox.com ${DEBIAN_RELEASE} main" \\
+                  > /etc/apt/sources.list.d/pegaprox.list
                 apt-get update
                 # NS Aug 2026 (#688) — sshpass: PegaProx falls back to it for password-auth SSH
                 # (CVE scan et al.); the prebuilt image must ship it or that path dies with
@@ -424,11 +418,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             qemu-utils qemu-system-x86 qemu-system-arm qemu-efi-aarch64 \
-            cloud-image-utils curl python3-pip
+            cloud-image-utils curl
 
-      # NS Nov 2026 (#1226) - as in build-lxc; the first-boot installer takes it from the image
-      - name: python3-sqlcipher3 bauen
-        run: bash packaging/apt/build-sqlcipher3-deb.sh "${{ matrix.arch }}" "$RUNNER_TEMP/sqlcipher3-deb"
+      # NS Dec 2026 - as in build-lxc, the image gets this key for apt.pegaprox.com
+      - name: APT-Schlüssel prüfen
+        run: bash packaging/apt/check-archive-key.sh packaging/apt/pegaprox-archive-keyring.asc "$APT_KEY_FINGERPRINT"
 
       - name: Debian Cloud-Image laden + Checksum verifizieren
         run: |
@@ -467,25 +461,11 @@ jobs:
         run: |
           set -e
 
-          # --- gyptazy-Repo-Key + Sourceliste ---
-          # NS Dec 2026 - the key is pinned by its hash: a key that changed stops the build
-          # until the hash here is updated on purpose (the LXC template checks the same one)
-          curl -fsSL https://git.gyptazy.com/api/packages/gyptazy/debian/repository.key \
-            -o gyptazy.asc
-          echo "6f56e80f04828f509a4d10b85ba3f10e92a6da3ea38bcc006194399cd115eea0  gyptazy.asc" | sha256sum -c -
-
-          cat > gyptazy.list <<GYPTLIST
-          deb [signed-by=/etc/apt/keyrings/gyptazy.asc] https://packages.gyptazy.com/api/packages/gyptazy/debian ${DEBIAN_RELEASE} main
-          GYPTLIST
-          # in the image from the start, as the source above: that repo's python3-sqlcipher3
-          # (Architecture all, x86_64 module) never replaces the one built here, not even
-          # when a later upload there sorts above it
-          cat > gyptazy.pref <<'GYPTPREF'
-          Explanation: the image brings python3-sqlcipher3 built for its architecture
-          Package: python3-sqlcipher3
-          Pin: origin packages.gyptazy.com
-          Pin-Priority: -1
-          GYPTPREF
+          # --- apt.pegaprox.com: source list, the key comes from the checkout ---
+          # NS Dec 2026 - instead of the third-party repo, its key and its python3-sqlcipher3 pin
+          cat > pegaprox.list <<APTLIST
+          deb [signed-by=/etc/apt/keyrings/pegaprox.asc] https://apt.pegaprox.com ${DEBIAN_RELEASE} main
+          APTLIST
 
           # ==================================================================
           # First-Boot-Installer: apt-Paket + User + SSH
@@ -497,27 +477,13 @@ jobs:
 
           # --- Basis-Tools + PegaProx ---
           apt-get update
-          # NS Sep 2026 (audit) - same two unverified CDN packages as the LXC job; see
-          # the note there for why the signed gyptazy repo cannot carry them yet.
-          wget https://cdn.gyptazy.com/debian/python3-flask-sock/python3-flask-sock_0.7.1_all.deb
-          wget https://cdn.gyptazy.com/debian/python3-xenapi/python3-xenapi_26.8.1_all.deb
-          cat > /tmp/deb.sha256 <<'SUMS'
-          125ec5a4e2bbc10c57b7b9e3ab05aecda5edf1b8f6646aff4131cab441b53c24  python3-flask-sock_0.7.1_all.deb
-          db36397c5db4448459dee349fc2a0b6f147ddf4b346dc8480687903c38fc822e  python3-xenapi_26.8.1_all.deb
-          SUMS
-          sed -i 's/^[[:space:]]*//' /tmp/deb.sha256
-          sha256sum -c /tmp/deb.sha256
-          dpkg -i python3-flask-sock_0.7.1_all.deb
-          dpkg -i python3-xenapi_26.8.1_all.deb
-          # the python3-sqlcipher3 the workflow built for this arch, ahead of pegaprox: apt
-          # would take the Architecture all one of the third-party repo, which holds the
-          # x86_64 module only (and is pinned away, see gyptazy.pref)
-          dpkg -i /var/cache/pegaprox-image/python3-sqlcipher3.deb
-          rm -f /var/cache/pegaprox-image/python3-sqlcipher3.deb
+          # NS Dec 2026 - python3-flask-sock, python3-xenapi and python3-sqlcipher3 (built for this
+          # architecture) come with pegaprox from apt.pegaprox.com, as in the LXC template
           apt-get -y install sudo sqlite3 ca-certificates curl qemu-guest-agent
           apt-get -y install pegaprox sshpass
           systemctl enable pegaprox || true
           # what PegaProx says about its database; the workflow checks it after this boot
+          mkdir -p /var/cache/pegaprox-image
           (cd /var/lib/pegaprox && runuser -u pegaprox -- /usr/bin/pegaprox/pegaprox-wrapper --keystore-status) \
             > /var/cache/pegaprox-image/keystore-status.json || true
 
@@ -883,13 +849,10 @@ jobs:
 
           # --- Dateien hineinkopieren ---
           sudo mkdir -p /mnt/img/etc/apt/keyrings /mnt/img/etc/pegaprox
-          sudo cp gyptazy.asc  /mnt/img/etc/apt/keyrings/gyptazy.asc
-          sudo cp gyptazy.list /mnt/img/etc/apt/sources.list.d/gyptazy.list
-          sudo install -D -m 0644 gyptazy.pref /mnt/img/etc/apt/preferences.d/pegaprox-sqlcipher3
+          sudo install -m 0644 packaging/apt/pegaprox-archive-keyring.asc /mnt/img/etc/apt/keyrings/pegaprox.asc
+          sudo install -m 0644 pegaprox.list /mnt/img/etc/apt/sources.list.d/pegaprox.list
 
           sudo cp install-pegaprox.sh /mnt/img/usr/local/sbin/install-pegaprox.sh
-          sudo install -D -m 0644 "$RUNNER_TEMP/sqlcipher3-deb/python3-sqlcipher3.deb" \
-            /mnt/img/var/cache/pegaprox-image/python3-sqlcipher3.deb
           sudo cp pegaprox-setup      /mnt/img/usr/local/bin/pegaprox-setup
           sudo cp pegaprox-setup-auto /mnt/img/usr/local/bin/pegaprox-setup-auto
           sudo chmod 0755 /mnt/img/usr/local/sbin/install-pegaprox.sh \
@@ -1019,7 +982,7 @@ jobs:
           sudo rm -f "$R/usr/local/sbin/install-pegaprox.sh" \
                      "$R/etc/systemd/system/pegaprox-firstboot.service" \
                      "$R/etc/systemd/system/multi-user.target.wants/pegaprox-firstboot.service"
-          # and what it had from the build: the python3-sqlcipher3 deb, the status of PegaProx
+          # and what the smoke boot left for the workflow: the status of PegaProx
           sudo rm -rf "$R/var/cache/pegaprox-image"
           # SSH host keys: generated on first boot instead (cloud-init does not run there)
           sudo rm -f "$R"/etc/ssh/ssh_host_*

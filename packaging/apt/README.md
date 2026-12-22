@@ -100,26 +100,29 @@ is cancelled. When that was a release, run it again, or its `.deb` and provenanc
 
 ## Version scheme
 
-The third-party repository the README and the appliance images use today publishes release
-`X` as `X-1`. Until that is settled with its maintainer, ours sorts below it for the same
-release, so a host with both repositories keeps the package it already has; a newer release
-of ours still wins over an older one of theirs.
+The third-party repository (the second mirror in the README) publishes release `X` as `X-1`.
+Ours is `X+pegaprox1` and sorts above that, so a host with both repositories takes ours for
+the same release; a newer release of either one still wins over an older one of the other.
 
 | release | ours | theirs | apt picks |
 |---|---|---|---|
-| 1.4.0 | `1.4.0` | `1.4.0-1` | theirs |
-| 1.4.1 (theirs still on 1.4.0) | `1.4.1` | `1.4.0-1` | ours |
-| 1.5.0-rc1 in `version.json` | `1.5.0~rc1` | | below `1.5.0` |
+| 1.6.1 | `1.6.1+pegaprox1` | `1.6.1-1` (or `-2`, a rebuild) | ours |
+| 1.6.1 (theirs already on 1.6.2) | `1.6.1+pegaprox1` | `1.6.2-1` | theirs |
+| 1.7.0-rc1 in `version.json` | `1.7.0~rc1+pegaprox1` | | below `1.7.0+pegaprox1` |
+
+Up to 1.6.0 ours had no suffix and sorted below theirs (`1.6.0` < `1.6.0-1`), while the
+appliance images still installed from there. A version with the suffix also sorts above ours
+without it (`1.6.0+pegaprox1` > `1.6.0`), so hosts on this repository move along.
 
 `debian/source/format` is `3.0 (native)`, and a native package cannot carry a Debian
 revision, so our version never contains a `-`; a pre-release turns its `-` into `~`.
 [`deb-version.sh`](deb-version.sh) computes it, and the build job writes it into a new
 `debian/changelog` entry dated with the commit.
 
-**To switch** (ours ahead of theirs), change the one line `SUFFIX=""` in `deb-version.sh` to
-`SUFFIX="+pegaprox1"`: `1.4.0+pegaprox1` sorts above `1.4.0-1`, `-2` and so on, and above our
-own `1.4.0`, so hosts on our repo move along. Nothing else changes;
-`tests/test_apt_repo_version_scheme.py` checks whichever way the line points.
+`SUFFIX="+pegaprox1"` in `deb-version.sh` is the one line that decides this (NS Dec 2026, it
+was `""`). `tests/test_apt_repo_version_scheme.py` checks the ordering with
+`dpkg --compare-versions`, and `release-images.yml` waits for exactly the version the script
+prints for the tag.
 
 Pre-releases get their `.deb` and provenance on the GitHub release but do not go into the
 repository: everything in it is what `apt upgrade` installs on production hosts. A
@@ -152,14 +155,11 @@ Our `python3-sqlcipher3` is `0.6.4-0pegaprox1`. The other repository ships `0.6.
 gets ours, and on arm64 the module then imports. That holds while the other one stays at
 `0.6.4`: a `0.6.4-1` or `0.6.5` there sorts above ours.
 
-**The appliance images** take this package too, not the one of the other repository or its
-CDN. Each leg of `release-images.yml` (VM and LXC, amd64 and arm64) runs
-[`build-sqlcipher3-deb.sh`](build-sqlcipher3-deb.sh) for its architecture: `pip download`
-with `--require-hashes` of `python-debs/requirements.txt` for that one machine, then
-`build-python-debs.py --arch`, which builds what that architecture installs. The image
-installs it ahead of `pegaprox`, and `/etc/apt/preferences.d/pegaprox-sqlcipher3` gives the
-other repository's `python3-sqlcipher3` priority -1, so no later upload there replaces it.
-Its smoke test has PegaProx run `--keystore-status` in the image as the service user, and
+**The appliance images** get this package from the repository with `pegaprox`, the one of
+their architecture (see [The appliance images](#the-appliance-images)). From 1.5.0 to 1.6.0
+each leg built its own from the same pins and pinned the other repository's
+`python3-sqlcipher3` away; both are gone with the switch. The smoke test of each leg has
+PegaProx run `--keystore-status` in the image as the service user, and
 [`smoke_backend.py`](smoke_backend.py) fails the leg unless the backend is `sqlcipher` and each
 database it lists is missing, empty or encrypted. The arm64 legs are `continue-on-error` (qemu): a failure there
 leaves that image out of the release instead of stopping the amd64 one, and the publish job
@@ -188,8 +188,8 @@ one fails it).
    gpg --armor --export-secret-keys <new-fingerprint>     # goes into the secret, then shred it
    ```
 2. In one go: commit the new `pegaprox-archive-keyring.asc` to `main`, replace the secret, and
-   update the fingerprint in this README. A run between the two steps fails the key check,
-   which is the point.
+   update the fingerprint in this README and `APT_KEY_FINGERPRINT` in `release-images.yml`.
+   A run between the two steps fails the key check, which is the point.
 3. Run the workflow from `main`. The whole repository is signed with the new key from then on.
 4. Hosts that pinned the old key get `NO_PUBKEY` on `apt-get update` until they fetch the key
    again with the `curl` line above. Announce it before step 3, unless the old key leaked.
@@ -208,9 +208,23 @@ certificate itself. If HTTPS ever answers with the `*.github.io` certificate aga
 certificate for the custom domain), remove the custom domain in the Pages settings and add it
 again: that requests a new one, which GitHub serves a minute later.
 
-## Not switched over yet
+## The appliance images
 
-`README.md` names this repository first and the third-party one as the second mirror.
-`release-images.yml` still installs `pegaprox` from the third-party repository (the images
-all but `python3-sqlcipher3`, see above), and `SUFFIX` still sorts this repository's version
-below the third-party one.
+`README.md` names this repository first and the third-party one as the second mirror. The VM
+image and the LXC template of `release-images.yml` (amd64 and arm64) install from this one
+only, since Dec 2026: no third-party repository, no CDN downloads. Each job checks
+`pegaprox-archive-keyring.asc` of its checkout with [`check-archive-key.sh`](check-archive-key.sh)
+against the fingerprint the workflow pins (`APT_KEY_FINGERPRINT`, the one above), puts that
+file into the image as `/etc/apt/keyrings/pegaprox.asc` and adds the `deb` line of the install
+above. `pegaprox` brings `python3-flask-sock`, `python3-xenapi` and the `python3-sqlcipher3` of
+the image's architecture as its Depends. A key rotation changes that fingerprint together with
+the file and this README.
+
+Before the image builds start, the workflow waits until the version `deb-version.sh` gives the
+tag (`1.6.1+pegaprox1` for `v1.6.1`) is in the repository, then ten minutes more for the Pages
+cache above, unless the repository was signed an hour ago or more: an edge that still had the
+previous `Packages` would put the release before into the images. A pre-release fails that
+wait at once, it never comes into the repository.
+
+An appliance of 1.6.0 or before has the third-party repository and no key for this one. The
+install lines at the top add it, and `apt upgrade` then takes `pegaprox` from here.
