@@ -750,12 +750,12 @@
                      write_barrier: o.write_barrier === true, barrier_ack: o.barrier_ack === true };
         }
 
-        // LW Dec 2026 - the nodes the last look saw with the datastore mounted without write barriers
-        // (the view of ocfs2_datapath, cluster.admin only); none where that view is not there
-        function crOcBarrierLacking(s) {
+        // LW Dec 2026 - the nodes the last look saw with the datastore mounted with write barriers (on) or
+        // without them (the view of ocfs2_datapath, cluster.admin only); none where that view is not there
+        function crOcBarrierNodes(s, on) {
             const nodes = s && s.barrier && typeof s.barrier === 'object' && s.barrier.nodes && typeof s.barrier.nodes === 'object'
                 ? s.barrier.nodes : {};
-            return Object.keys(nodes).filter(n => CR_OC_NODE_RE.test(n) && nodes[n] && nodes[n].barrier === false).sort();
+            return Object.keys(nodes).filter(n => CR_OC_NODE_RE.test(n) && nodes[n] && nodes[n].barrier === on).sort();
         }
 
         // the fill level the lock goes by: used plus the local alloc windows held for the nodes
@@ -2860,11 +2860,18 @@
             if (thin && thinAck) body.thin_ack = true;
             // write barriers on once more where the last look saw a node without them: the route
             // remounts those. Off goes out with the word; a datastore without them takes the word alone
-            const lacking = crOcBarrierLacking(s);
+            const lacking = crOcBarrierNodes(s, false);
             const again = gate.config && edits.write_barrier === true && stored.write_barrier === true && lacking.length > 0;
             if (again) body.write_barrier = true;
+            // and off once more where it saw a node with them (a remount an earlier job did not do), with the
+            // word again; before the word is kept, the word alone does that
+            const holding = crOcBarrierNodes(s, true);
+            const offOffered = gate.config && draft.write_barrier !== true && stored.write_barrier !== true && stored.barrier_ack === true
+                && holding.length > 0;
+            const offAgain = offOffered && edits.write_barrier === false;
+            if (offAgain) body.write_barrier = false;
             const barrierOff = draft.write_barrier !== true;
-            const barrierAsk = gate.config && barrierOff && (stored.write_barrier === true || stored.barrier_ack !== true);
+            const barrierAsk = gate.config && barrierOff && (stored.write_barrier === true || stored.barrier_ack !== true || offAgain);
             if (barrierAsk && barrierAck) {
                 body.write_barrier = false;
                 body.barrier_ack = true;
@@ -3000,6 +3007,13 @@
                                         <input type="checkbox" checked={edits.write_barrier === true} disabled={busy}
                                             onChange={e => setEdits(x => { const o = { ...x }; if (e.target.checked) o.write_barrier = true; else delete o.write_barrier; return o; })} />
                                         <span>{crFill(t('ocfs2BarrierAgain'), { nodes: lacking.join(', ') })}</span>
+                                    </label>
+                                )}
+                                {offOffered && (
+                                    <label className="cr-nn-ack" data-cr-oc-barrier-again-off={holding.join(',')}>
+                                        <input type="checkbox" checked={edits.write_barrier === false} disabled={busy}
+                                            onChange={e => setEdits(x => { const o = { ...x }; if (e.target.checked) o.write_barrier = false; else delete o.write_barrier; return o; })} />
+                                        <span>{crFill(t('ocfs2BarrierAgainOff'), { nodes: holding.join(', ') })}</span>
                                     </label>
                                 )}
                                 {barrierAsk && <CrOcBarrierAck on={barrierAck} busy={busy} onChange={setBarrierAck} />}
@@ -3204,7 +3218,7 @@
             // the admin's word for that, and a node the last look saw without the barriers its line has;
             // the action opens the options with barriers on
             const barrier = crOcList(d.items).find(i => i.storage === sid && (i.code === 'write_barrier_off' || i.code === 'write_barrier_off_acknowledged')) || null;
-            const lacking = crOcBarrierLacking(ds);
+            const lacking = crOcBarrierNodes(ds, false);
             const barrierOn = () => onOpen({ kind: 'options', d, ds: raw, preset: { write_barrier: true } });
             const ops = (part) => (crOcPart(part) ? () => onOpen({ kind: 'ops', part, d, ds: raw }) : null);
             const act = (k, when, Icon, label, onClick, danger) => (when && onClick ? { k, icon: <Icon className="w-3.5 h-3.5" />, label, onClick, danger } : null);
