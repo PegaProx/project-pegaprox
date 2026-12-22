@@ -1068,20 +1068,23 @@ def format_cetrafs_lun(cluster_id, wwid):
     that count (64 at most; the nodes of the cluster when the dry run names none or fewer than 2)
     mkfs.cetra <path> -M <m> -n when m is below 64, and mkfs.cetra <path> -M <m> [-L label], never
     -f, stdin /dev/null. -M stays for the life of the volume, so a node the cluster gets later
-    mounts it too. Then the volume is read back on every picked node. 200 {success, wwid, path, uuid, node, max_writers,
-    zone_groups, block_groups, log}; 502 cetrafs_format_failed with the step (check, dry, mkfs or
+    mounts it too. Then the volume is read back on every picked node. 200 {success, wwid, path,
+    uuid, node, max_writers, zone_groups, block_groups, log}; 502 cetrafs_format_failed with the step (check, dry, mkfs or
     read), formatted (true, false, or null when mkfs.cetra may have written) and log."""
     user = _caller()
-    mgr, err = _gate(cluster_id, user=user)
-    if err:
-        return err
     # MK Dec 2026 - every format request is in the audit log, the ones refused before the mark as well
-    # (a missing ack, a WWID typed wrong, a node that is not there); a WWID out of shape is not repeated
+    # (no reach of the whole cluster, a missing ack, a WWID typed wrong, a node that is not there); a
+    # WWID out of shape is not repeated
     shown = wwid if cetrafs.WWID_RE.fullmatch(wwid or '') else '(not a WWID)'
 
     def audit(what):
+        known = getattr(getattr(cluster_managers.get(cluster_id), 'config', None), 'name', None)
         log_audit(_user_name(), 'storage.cetrafs_format', f"cetrafs format (experimental) of LUN {shown}: {what}",
-                  cluster=mgr.config.name, cluster_id=cluster_id)
+                  cluster=known, cluster_id=cluster_id)
+    mgr, err = _gate(cluster_id, user=user)
+    if err:
+        audit(f'refused ({err[1] if isinstance(err, tuple) and len(err) > 1 else "no access"})')
+        return err
     params, refused = cetrafs.format_params(wwid, _body())
     if refused:
         status, msg, code = refused
