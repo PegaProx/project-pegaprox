@@ -265,7 +265,8 @@ def parts():
                 'confirm': {'type': 'string', 'description': 'the WWID of the LUN, typed exactly as the list shows it'},
             }, required=('experimental_ack', 'nodes', 'confirm')),
             'responses': {
-                '200': '{success, wwid, path, uuid (the new volume), node (where mkfs.cetra ran), max_writers, '
+                '200': '{success, wwid, path, uuid (the new volume), node (where mkfs.cetra ran), max_writers (the '
+                       '-M it was made with: the Block Groups of the volume, 64 at most), '
                        'zone_groups, block_groups (as the dry run counts them), log, warnings (a node whose udev names '
                        'the volume on another device)}',
                 '400': 'A WWID, node list, label or confirm the route does not take, or a node the cluster does not '

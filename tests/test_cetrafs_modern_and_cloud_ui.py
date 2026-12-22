@@ -578,14 +578,26 @@ def test_runtime_cloud_reads_the_list_of_the_cluster_shown_again_after_a_switch(
     assert not app.errors, app.errors
 
 
-def test_runtime_modern_reads_no_cheap_list_and_draws_no_cloud_panel(open_app):
-    # Modern's block comes with the storage list: useCrCetraMenu is off there
+def test_runtime_modern_knows_a_datastore_by_its_row_before_any_status_read(open_app):
+    # the rows of the cheap list (no node login) mark the datastores of the storage list: its trash
+    # is the remove of cetrafs before anyone read the status, and Modern draws no Cloud panel
     app = open_app()
     page = _storage(app)
     page.locator('[data-cetra-status]').wait_for(timeout=8000)
-    page.wait_for_timeout(500)
-    assert _gets(app, DS) == [] and page.locator('[data-cloud-cetrafs]').count() == 0
+    trash = _row(page, SID).locator(f'[data-cetra-ds-remove="{SID}"]')
+    trash.wait_for(timeout=8000)
+    assert _gets(app, DS) == [DS] and _gets(app, f'{CX}/status') == []
+    assert trash.get_attribute('title') == EN['cetraRemove']
+    trash.click()
+    page.locator(f'[data-cetra-rm="{SID}"]').wait_for(timeout=5000)
+    assert _gets(app, f'{CX}/status') == [] and page.locator('[data-cloud-cetrafs]').count() == 0
     assert not app.errors, app.errors
+    # a row Proxmox VE does not list as that directory storage marks nothing
+    app = open_app(extra={('GET', DS): (200, dict(MENU, datastores=[{'storage': SID, 'listed': False, 'disabled': False}]))})
+    page = _storage(app)
+    page.locator('[data-cetra-status]').wait_for(timeout=8000)
+    page.wait_for_timeout(800)
+    assert _gets(app, DS) and _row(page, SID).locator('[data-cetra-ds-remove]').count() == 0
 
 
 def test_the_cheap_list_of_the_fixture_is_the_scene():

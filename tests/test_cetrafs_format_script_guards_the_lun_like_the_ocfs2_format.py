@@ -41,9 +41,10 @@ def test_an_empty_lun_is_formatted_after_its_dry_run_with_the_device_first(node)
     r, res = _format(node)
     assert res['ok'] and res['step'] == 'mkfs' and res['formatted'] is True, r.stdout
     dev = f'{node.root}{PATH}'
-    assert node.called('mkfs.cetra') == [f'{dev} -M 3 -n', f'{dev} -M 3 -L vmstore']
-    assert res['dry_rc'] == 0 and res['mkfs_rc'] == 0
-    assert res['zone_groups'] == 4 and res['block_groups'] == 16
+    # the first dry run counts the Block Groups, the volume gets room for that many nodes
+    assert node.called('mkfs.cetra') == [f'{dev} -M 64 -n', f'{dev} -M 16 -n', f'{dev} -M 16 -L vmstore']
+    assert res['dry_rc'] == 0 and res['mkfs_rc'] == 0 and res['slots'] == 16
+    assert res['zone_groups'] == 16 and res['block_groups'] == 16
     # both ends of the LUN read before anything is written
     skips = sorted(int(a[5:]) for ln in node.called('dd') for a in ln.split() if a.startswith('skip='))
     assert skips == [0, 4 * GIB - 16 * 1024 * 1024]
@@ -54,12 +55,12 @@ def test_without_a_label_mkfs_gets_none_and_never_a_force_flag(node):
     _r, res = _format(node, label=None)
     assert res['ok']
     calls = node.called('mkfs.cetra')
-    assert calls[-1] == f'{node.root}{PATH} -M 3'
+    assert calls[-1] == f'{node.root}{PATH} -M 16'
     for c in calls:
         args = c.split()
         assert args[0] == f'{node.root}{PATH}' and '-f' not in args and '--force' not in args
     runs = [ln for ln in cetrafs.FORMAT_SCRIPT.splitlines() if 'mkfs.cetra "$ROOT$DEV"' in ln]
-    assert len(runs) == 3
+    assert len(runs) == 4
     for ln in runs:
         assert ' -f' not in ln and '--force' not in ln and '</dev/null' in ln
 
@@ -147,9 +148,68 @@ def test_a_failed_dry_run_formats_nothing(node):
     node.set('dry-fail')
     r, res = _format(node)
     assert res['error_code'] == 'dry-failed' and res['step'] == 'dry' and res['formatted'] is False, r.stdout
-    assert node.called('mkfs.cetra') == [f'{node.root}{PATH} -M 3 -n']
+    assert node.called('mkfs.cetra') == [f'{node.root}{PATH} -M 64 -n']
     assert any('-M 3 needs 3' in ln for ln in res['log'])
     assert 'exit 1' in res['error']
+
+
+@pytest.mark.parametrize('bgs, runs, slots', [
+    # the lab LUN: 40 GiB hold 39 Block Groups, and mkfs.cetra warns of -M 64 on them
+    ('39', ['-M 64 -n', '-M 39 -n', '-M 39 -L vmstore'], 39),
+    # room for more than 64 nodes: -M stays 64, one dry run is enough
+    ('80', ['-M 64 -n', '-M 64 -L vmstore'], 64),
+    ('64', ['-M 64 -n', '-M 64 -L vmstore'], 64),
+    # a count the volume cannot take, and none at all: the nodes of the cluster, as the request says
+    ('1', ['-M 64 -n', '-M 3 -n', '-M 3 -L vmstore'], 3),
+    (None, ['-M 64 -n', '-M 3 -n', '-M 3 -L vmstore'], 3),
+])
+def test_the_volume_gets_room_for_as_many_nodes_as_it_has_block_groups(node, bgs, runs, slots):
+    # -M is fixed for the life of a cetrafs volume (growfs.cetra keeps it): the nodes of the
+    # cluster today would leave out every node it gets later
+    if bgs is None:
+        node.set('dry-nocount')
+    else:
+        node.set('bgs', bgs)
+    r, res = _format(node, size=4 * GIB, m=3)
+    assert res['ok'], r.stdout
+    assert node.called('mkfs.cetra') == [f'{node.root}{PATH} {a}' for a in runs]
+    assert res['slots'] == slots
+    if bgs == '39':
+        assert res['block_groups'] == 39 and res['zone_groups'] == 39
+
+
+def test_the_counts_of_the_last_dry_run_are_the_ones_mkfs_made():
+    lab = ('step check\nstep dry\ndry rc 0\n'
+           'log: note: -z 64 exceeds what this device can back (39 Block Group(s)); using -z 39 instead\n'
+           'log: warning: 39 Zone Group(s) for up to 64 nodes (-M): at most 39 node(s) can ever write to this\n'
+           'log:   ZGs: 39, BGs: 39, BG size: 262144 blocks (1024 MiB)\nslots 39\ndry rc 0\n'
+           'log:   ZGs: 39, BGs: 39, BG size: 262144 blocks (1024 MiB)\nstep mkfs\nmkfs rc 0\nPP_OK formatted\n')
+    res = cetrafs.format_result(0, lab)
+    assert res['ok'] and (res['zone_groups'], res['block_groups'], res['slots']) == (39, 39, 39)
+    # the summary of mkfs.cetra 0.11 alone, as the format of the lab LUN with -M 3 said it
+    one = 'step check\nstep dry\ndry rc 0\nlog:   ZGs: 16, BGs: 39, BG size: 262144 blocks (1024 MiB)\nstep mkfs\n'
+    res = cetrafs.format_result(0, one + 'mkfs rc 0\nPP_OK formatted\n')
+    assert (res['zone_groups'], res['block_groups'], res['slots']) == (16, 39, None)
+    # two dry runs that say different counts: the second one made the volume
+    res = cetrafs.format_result(0, 'step dry\nlog: ZGs: 64, BGs: 70\nlog: ZGs: 20, BGs: 20\nstep mkfs\n')
+    assert (res['zone_groups'], res['block_groups']) == (20, 20)
+    # "BG size" is no count, and a -M the node could not have taken is no -M
+    res = cetrafs.format_result(0, 'step dry\nlog: BG size: 262144 blocks\nslots 99\nslots 1\n')
+    assert res['block_groups'] is None and res['slots'] is None
+
+
+@pytest.mark.parametrize('end', ['head', 'tail'])
+def test_a_lun_that_held_data_at_an_end_says_how_to_clear_it(node, end):
+    node.set(f'data-sdp-{0 if end == "head" else 4 * GIB - 16 * 1024 * 1024}')
+    _r, res = _format(node)
+    assert res['error_code'] == 'refused' and f'{end}: not zero' in res['error']
+    assert res['error'].endswith('. ' + cetrafs.ZERO_ADVICE[0].upper() + cetrafs.ZERO_ADVICE[1:])
+    assert 'first and last 16 MiB' in res['error'] and node.called('mkfs.cetra') == []
+
+
+def test_a_refusal_for_another_reason_says_nothing_of_clearing_the_lun():
+    res = cetrafs.format_result(0, 'step check\nhit holder dm-9 of sdo\nPP_ERR refused\n')
+    assert res['error'] == 'the LUN is in use or not empty on the node: holder dm-9 of sdo'
 
 
 def test_a_refusal_of_mkfs_itself_says_its_exit_and_that_nothing_was_written(node):

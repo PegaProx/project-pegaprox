@@ -1061,8 +1061,10 @@ def format_cetrafs_lun(cluster_id, wwid):
     cetrafs_lun_not_empty, cetrafs_lun_in_use, cetrafs_lun_unseen or cetrafs_lun_changed, with
     reasons). Then on the first of them: the WWID behind the path, the size, the first and last 16
     MiB zero, no holder, partition, mount, swap, LVM PV, signature or OCFS2 heartbeat region on it
-    or a path of it, then mkfs.cetra <path> -M <m> -n and mkfs.cetra <path> -M <m> [-L label],
-    never -f, stdin /dev/null; m is the number of nodes of the cluster, 2 to 64. Then the volume
+    or a path of it, then mkfs.cetra <path> -M 64 -n, which counts the Block Groups, and with m
+    that count (64 at most; the nodes of the cluster when the dry run names none) mkfs.cetra
+    <path> -M <m> -n and mkfs.cetra <path> -M <m> [-L label], never -f, stdin /dev/null. -M
+    stays for the life of the volume, so a node the cluster gets later mounts it too. Then the volume
     is read back on every picked node. 200 {success, wwid, path, uuid, node, max_writers,
     zone_groups, block_groups, log}; 502 cetrafs_format_failed with the step (check, dry, mkfs or
     read), formatted (true, false, or null when mkfs.cetra may have written) and log."""

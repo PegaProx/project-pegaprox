@@ -72,7 +72,21 @@ _STUBS = {
         [ "$(readlink /proc/self/fd/0)" = /dev/null ] || { echo 'stdin is not /dev/null' >&2; exit 9; }
         case " $* " in *' -n '*)
           [ -e "$STATE/dry-fail" ] && { echo 'mkfs.cetra: 2 GiB hold 1 block group, -M 3 needs 3' >&2; exit 1; }
-          echo 'mkfs.cetra: would make 4 zone groups and 16 block groups'
+          # what mkfs.cetra 0.11 prints (the lab, 22.12.2026): Block Groups as state/bgs says (16
+          # without), Zone Groups the larger of 16 and -M, no more than the Block Groups
+          b=16; [ -e "$STATE/bgs" ] && b=$(cat "$STATE/bgs")
+          m=; prev=
+          for a; do [ "$prev" = -M ] && m=$a; prev=$a; done
+          z=$m; [ "$z" -ge 16 ] || z=16
+          if [ "$z" -gt "$b" ]; then
+            echo "note: -z $z exceeds what this device can back ($b Block Group(s)); using -z $b instead"
+            z=$b
+          fi
+          [ "$m" -gt "$b" ] && echo "warning: $z Zone Group(s) for up to $m nodes (-M): at most $b node(s) can ever write to this"
+          echo 'cetrafs mkfs (DRY-RUN)'
+          if [ -e "$STATE/dry-nocount" ]; then echo '  device bytes: 4294967296'; exit 0; fi
+          echo "  ZGs: $z, BGs: $b, BG size: 262144 blocks (1024 MiB)"
+          echo "  node_table: LBA 12368+64 (capacity $m nodes)"
           exit 0 ;;
         esac
         [ -e "$STATE/mkfs-fail" ] && { echo 'mkfs.cetra: device is in use' >&2; exit 3; }

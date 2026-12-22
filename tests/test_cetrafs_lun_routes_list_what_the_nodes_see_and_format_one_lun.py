@@ -18,9 +18,13 @@ CID = 'cluster_1'
 BASE = f'/api/clusters/{CID}/storage/cetrafs'
 NEW = '0f1e2d3c-4b5a-4968-8776-655443322110'
 EMPTY = {'wwid': LAB, 'paths': ['sdo']}
+# what mkfs.cetra 0.11 says of 4 GiB (Block Groups of 512 MiB there): the first dry run with -M
+# 64 counts 7 Block Groups, so the node takes -M 7 and runs the dry run again with it
+SUMMARY = 'ZGs: 7, BGs: 7, BG size: 131072 blocks (512 MiB)'
 FORMATTED = ('step check\ndev sdo 4294967296\nstep dry\ndry rc 0\n'
-             'log: mkfs.cetra: would make 4 zone groups and 16 block groups\nstep mkfs\nmkfs rc 0\n'
-             'log: mkfs.cetra: done\nPP_OK formatted\n')
+             'log: note: -z 64 exceeds what this device can back (7 Block Group(s)); using -z 7 instead\n'
+             f'log: cetrafs mkfs (DRY-RUN)\nlog:   {SUMMARY}\nslots 7\ndry rc 0\nlog: cetrafs mkfs (DRY-RUN)\n'
+             f'log:   {SUMMARY}\nstep mkfs\nmkfs rc 0\nlog: mkfs.cetra: done\nPP_OK formatted\n')
 READ_BACK = f'fstype=cetrafs\nuuid={NEW}\nlabel=\nlink=same\nPP_OK read\n'
 
 
@@ -259,11 +263,14 @@ def test_an_empty_lun_is_formatted_on_the_first_picked_node_and_read_back_on_all
     r = who['admin'].post(f'{BASE}/luns/{LAB}/format', json=_body(nodes=['n2', 'n1'], label='vmstore'))
     assert r.status_code == 200, r.data
     body = r.get_json()
+    # max_writers: the -M the node took, not the three nodes the cluster has today
     assert body == {'success': True, 'wwid': LAB, 'path': path_of(LAB), 'node': 'n1', 'uuid': NEW,
-                    'max_writers': 3, 'zone_groups': 4, 'block_groups': 16, 'experimental': True,
-                    'log': ['mkfs.cetra: would make 4 zone groups and 16 block groups', 'mkfs.cetra: done']}
+                    'max_writers': 7, 'zone_groups': 7, 'block_groups': 7, 'experimental': True,
+                    'log': ['note: -z 64 exceeds what this device can back (7 Block Group(s)); using -z 7 instead',
+                            'cetrafs mkfs (DRY-RUN)', SUMMARY, 'cetrafs mkfs (DRY-RUN)', SUMMARY, 'mkfs.cetra: done']}
     assert held == ['busy', None]
-    # read again on both, formatted on n1 only, -M the three nodes of the cluster, read back on both
+    # read again on both, formatted on n1 only, the three nodes of the cluster as the -M the node
+    # falls back to, read back on both
     assert sorted(x['node'] for x in _ran(book, cetrafs.LUNS_SCRIPT)) == ['n1', 'n2']
     fmts = _ran(book, cetrafs.FORMAT_SCRIPT)
     assert [x['node'] for x in fmts] == ['n1'] and fmts[0]['timeout'] == cetrafs.FORMAT_TIMEOUT
@@ -275,6 +282,20 @@ def test_an_empty_lun_is_formatted_on_the_first_picked_node_and_read_back_on_all
     (args, kw), = seen
     assert args[1] == 'storage.cetrafs_format' and LAB in args[2] and 'formatted on n1' in args[2]
     assert kw['cluster_id'] == CID
+
+
+@pytest.mark.parametrize('answer, writers', [
+    # a node that names no -M of its own made the volume with the nodes of the cluster
+    (FORMATTED.replace('slots 7\n', ''), 3),
+    # nor any count: the estimate of the list (4 GiB), capped by that -M
+    ('step check\nstep dry\ndry rc 0\nstep mkfs\nmkfs rc 0\nPP_OK formatted\n', 3),
+    (FORMATTED.replace('slots 7', 'slots 5'), 5),
+])
+def test_the_writers_of_the_answer_are_the_m_the_volume_was_made_with(who, mgr, book, answer, writers):
+    book['format'] = lambda node, data: (0, answer, '')
+    r = who['admin'].post(f'{BASE}/luns/{LAB}/format', json=_body())
+    assert r.status_code == 200, r.data
+    assert r.get_json()['max_writers'] == writers
 
 
 @pytest.mark.parametrize('lun, code', [

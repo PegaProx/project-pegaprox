@@ -924,8 +924,9 @@ def format_lun(cluster_id, mgr, known, p, run, fan, reaches):
     cetrafs.format_params() with every picked node online; run and fan as for the add.
 
     A fresh read of every picked node first: the LUN has to read empty on each of them. Then
-    on the first of them the format script (the WWID, the size, the guards, the dry run,
-    mkfs.cetra -M <the nodes of the cluster, 2 to 64>), then the volume read back on every one."""
+    on the first of them the format script (the WWID, the size, the guards, a dry run that counts
+    the Block Groups, mkfs.cetra -M <that count, 64 at most>), then the volume read back on every
+    one."""
     wwid, nodes = p['wwid'], p['nodes']
     out = {'success': False, 'wwid': wwid, 'experimental': True}
 
@@ -957,9 +958,11 @@ def format_lun(cluster_id, mgr, known, p, run, fan, reaches):
         lines = [f'hit {h}' for h in res['hits']] + res['log']
         return fail(502, 'cetrafs_format_failed', f"{node}: {res['error']}", step=res['step'],
                     formatted=res['formatted'], log=lines[-cetrafs.FORMAT_LOG_MAX:])
+    # -M as the node took it: a node the cluster gets later mounts the volume up to that count
     groups = res['block_groups']
     top = groups if groups else lun['max_writers']
-    writers = min(m, top) if top else None
+    slots = res['slots'] or m
+    writers = min(slots, top) if top else None
 
     req = cetrafs.uuid_request(wwid, path)
 

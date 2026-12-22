@@ -2981,7 +2981,8 @@ def lun_wwids(facts):
 FORMAT_CHECK_BUDGET = 150
 FORMAT_DRY_RUN = 120
 FORMAT_MKFS_RUN = 600
-FORMAT_TIMEOUT = FORMAT_CHECK_BUDGET + FORMAT_DRY_RUN + FORMAT_MKFS_RUN + 30
+# two dry runs: the first one counts the Block Groups for -M
+FORMAT_TIMEOUT = FORMAT_CHECK_BUDGET + 2 * FORMAT_DRY_RUN + FORMAT_MKFS_RUN + 30
 UUID_TIMEOUT = 90
 FORMAT_LOG_MAX = 30
 # the exit codes of mkfs.cetra
@@ -3191,11 +3192,28 @@ done
 [ "$(_bytes "$K")" = "$SIZE" ] || _err changed
 [ "$SECONDS" -le "$CHECK_BUDGET" ] || _err too-slow
 echo 'step dry'
+# -M is the size of the node registry for the life of the volume (growfs.cetra keeps it): room
+# for as many nodes as the volume has Block Groups to write to, 64 at most, so that a node the
+# cluster gets later mounts it too. The first dry run counts them; M of the request when it says
+# no count
 rc=0
-out=$(timeout -k 10 __DRY__ mkfs.cetra "$ROOT$DEV" -M "$M" -n </dev/null 2>&1) || rc=$?
+out=$(timeout -k 10 __DRY__ mkfs.cetra "$ROOT$DEV" -M __SLOTS__ -n </dev/null 2>&1) || rc=$?
 printf 'dry rc %s\n' "$rc"
 printf '%s\n' "$out" | _log
 [ "$rc" = 0 ] || _err dry-failed 1
+bgs=$(printf '%s\n' "$out" | sed -n 's/.*[^A-Za-z]BGs: *\([0-9][0-9]*\).*/\1/p' | head -n 1)
+if [[ $bgs =~ ^[0-9]{1,9}$ ]] && [ "$bgs" -ge 2 ]; then
+  M=$bgs
+  [ "$M" -le __SLOTS__ ] || M=__SLOTS__
+fi
+printf 'slots %s\n' "$M"
+if [ "$M" != __SLOTS__ ]; then
+  rc=0
+  out=$(timeout -k 10 __DRY__ mkfs.cetra "$ROOT$DEV" -M "$M" -n </dev/null 2>&1) || rc=$?
+  printf 'dry rc %s\n' "$rc"
+  printf '%s\n' "$out" | _log
+  [ "$rc" = 0 ] || _err dry-failed 1
+fi
 echo 'step mkfs'
 rc=0
 if [ -n "$LABEL" ]; then
@@ -3243,7 +3261,7 @@ def _lun_step(keys, body):
     text = _LUN_STEP + body
     for key, val in (('BOUNDED', reader), ('KEYS', ' '.join(keys)), ('CETRAFS_ID', CETRAFS_ID),
                      ('LOG_MAX', FORMAT_LOG_MAX), ('BUDGET', FORMAT_CHECK_BUDGET), ('DRY', FORMAT_DRY_RUN),
-                     ('MKFS', FORMAT_MKFS_RUN)):
+                     ('MKFS', FORMAT_MKFS_RUN), ('SLOTS', MKFS_NODES_MAX)):
         text = text.replace(f'__{key}__', str(val))
     return text
 
@@ -3274,7 +3292,8 @@ _FORMAT_STEP = dict({c: 'check' for c in _FORMAT_ERRORS}, **{'dry-failed': 'dry'
 
 
 def mkfs_nodes(cluster_size):
-    """-M of mkfs.cetra: the nodes of the cluster, 2 to 64."""
+    """The -M a format sends: the nodes of the cluster, 2 to 64. The node takes the Block Groups
+    its first dry run counts instead (64 at most), and this one only when that run names none."""
     return max(MKFS_NODES_MIN, min(MKFS_NODES_MAX, int(cluster_size or 0)))
 
 
@@ -3323,35 +3342,46 @@ def uuid_request(wwid, device):
     return f'WWID={wwid}\nDEVICE={check_device(device)}\n'
 
 
-# "128 zone groups", "zone groups: 128", "zone_groups=128", the same for block groups
-_GROUPS = {k: re.compile(rf'(?i)\b(?:([0-9]{{1,9}})\s+{k}[ _-]?groups?\b|{k}[ _-]?groups?\s*[:=]\s*([0-9]{{1,9}}))')
+# "128 zone groups", "zone groups: 128", "zone_groups=128", the same for block groups; and the
+# summary of mkfs.cetra 0.11, "ZGs: 16, BGs: 39, BG size: 262144 blocks (1024 MiB)"
+_GROUPS = {k: re.compile(rf'(?i)\b(?:([0-9]{{1,9}})\s+{k}[ _-]?groups?\b|{k}[ _-]?groups?\s*[:=]\s*([0-9]{{1,9}})|'
+                         rf'{k[0]}gs\s*:\s*([0-9]{{1,9}}))')
            for k in ('zone', 'block')}
+# what the format tells an admin when a LUN held data at either end
+ZERO_ADVICE = ('the LUN held data: PegaProx formats only a LUN whose first and last 16 MiB are zero. Clear the '
+               'LUN on the storage system (or delete it there and create it new), then read the LUNs again')
 
 
 def _groups(lines, kind):
+    """The count of the last line that says one: a second dry run says what mkfs.cetra makes."""
+    got = None
     for ln in lines:
         m = _GROUPS[kind].search(ln)
         if m:
-            return int(m.group(1) or m.group(2))
-    return None
+            got = int(next(g for g in m.groups() if g))
+    return got
 
 
 def format_result(rc, out):
     """{'ok', 'step', 'error_code', 'error', 'formatted', 'hits', 'log', 'dry_rc', 'mkfs_rc',
-    'zone_groups', 'block_groups'} of a FORMAT_SCRIPT answer. formatted: True once mkfs.cetra
-    said 0, False where it never ran or refused before writing (exit 2 and 3), None where it may
-    have written (a failure, a timeout, an answer that broke off after it started)."""
+    'zone_groups', 'block_groups', 'slots'} of a FORMAT_SCRIPT answer. formatted: True once
+    mkfs.cetra said 0, False where it never ran or refused before writing (exit 2 and 3), None
+    where it may have written (a failure, a timeout, an answer that broke off after it started).
+    slots: the -M the node took, None before it said one."""
     raw = [ln.rstrip('\r') for ln in str(out or '').splitlines()]
     steps = [ln[5:] for ln in raw if ln.startswith('step ')]
     res = {'ok': False, 'step': steps[-1] if steps and steps[-1] in ('check', 'dry', 'mkfs') else 'check',
            'error_code': None, 'error': None, 'formatted': False, 'hits': [ln[4:][:300] for ln in raw
                                                                              if ln.startswith('hit ')][:20],
            'log': [ln[5:].strip()[:300] for ln in raw if ln.startswith('log: ')][-FORMAT_LOG_MAX:],
-           'dry_rc': None, 'mkfs_rc': None, 'zone_groups': None, 'block_groups': None}
+           'dry_rc': None, 'mkfs_rc': None, 'zone_groups': None, 'block_groups': None, 'slots': None}
     for ln in raw:
         m = re.fullmatch(r'(dry|mkfs) rc ([0-9]{1,3})', ln)
         if m:
             res[f'{m.group(1)}_rc'] = int(m.group(2))
+        m = re.fullmatch(r'slots ([0-9]{1,2})', ln)
+        if m and MKFS_NODES_MIN <= int(m.group(1)) <= MKFS_NODES_MAX:
+            res['slots'] = int(m.group(1))
     dry = []
     if 'step dry' in raw:
         tail = raw[raw.index('step dry') + 1:]
@@ -3371,6 +3401,8 @@ def format_result(rc, out):
         res.update(error_code=code, step=_FORMAT_STEP[code], error=_FORMAT_ERRORS[code])
         if code == 'refused' and res['hits']:
             res['error'] += ': ' + '; '.join(res['hits'][:5])
+            if any(h in ('head: not zero', 'tail: not zero') for h in res['hits']):
+                res['error'] += '. ' + ZERO_ADVICE[0].upper() + ZERO_ADVICE[1:]
         elif code in ('dry-failed', 'mkfs-failed'):
             r = res[f"{res['step']}_rc"]
             res['error'] += f" (exit {r}: {MKFS_EXIT.get(r, 'killed at its time limit' if r in (124, 137) else '?')})"

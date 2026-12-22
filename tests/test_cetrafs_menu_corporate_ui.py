@@ -349,13 +349,64 @@ def test_runtime_no_entry_in_another_layout_or_without_storage_view(open_app):
     page = _storage(app)
     page.wait_for_timeout(500)
     assert page.locator('nav button', has_text='CetraFS').count() == 0
-    # the modern layout never asks for the list of the entry
-    assert not _gets(app, LIST_PATH)
+    # the modern layout reads the list too, for the rows of its storage list, and shows no entry
+    assert _gets(app, LIST_PATH) == [LIST_PATH]
     assert not app.errors, app.errors
     app = open_app(admin=False, permissions=['cluster.view', 'node.view', 'vm.view'])
     page = _open_dc(app)
     page.wait_for_timeout(600)
     assert _entry(page).count() == 0 and not _gets(app, LIST_PATH)
+
+
+def test_runtime_no_headers_advice_for_a_node_without_cetrafs(open_app):
+    # the advice is to install cetrafs again: a node that has none of it gets no such line
+    online = {'pve1': True, 'pve2': True, 'pve3': False, 'pve4': True, 'pve5': True}
+    bare = answer(module='no', module_version='-', module_file='-', dkms=[], conf=[], unit=[], mount=[], info_rc=[],
+                  info=[], cluster=[], cluster_rc=[], boot=_boot(KERNEL), now=str(FIXED),
+                  **{'pkg.cetrafs-dkms': '-', 'pkg.cetrafs-tools': '-', HEADERS: '-'})
+    facts = dict(_scene(), pve5=cetrafs.node_facts('pve5', bare))
+    status = dict(cetrafs.evaluate(online, facts, STORAGES, SHIP), nodes=dict(sorted(facts.items())), bundle=SHIP,
+                  experimental=True, details=True)
+    assert status['nodes']['pve5']['default_headers'] == 'missing'
+    assert status['nodes']['pve5']['packages']['cetrafs-dkms']['installed'] is False
+    app = open_app(extra={('GET', f'{CX}/status'): (200, status)})
+    page, view = _menu(app)
+    _read(view)
+    panel = _tab(view, 'kernels')
+    panel.locator('tr[data-cr-cetra-knode="pve5"]').wait_for(timeout=5000)
+    assert panel.locator('tr[data-cr-cetra-knode="pve5"] [data-cr-cetra-headers="missing"]').count() == 1
+    advice = {li.get_attribute('data-cr-cetra-advice') for li in panel.locator('[data-cr-cetra-advice]').all()}
+    assert 'pve5' not in advice and {'pve2', 'pve4'} <= advice
+    assert not app.errors, app.errors
+
+
+def _stor_row(page, sid):
+    return page.locator('[data-cr-table="dc-storage"] tbody tr').filter(has=page.locator(f'text="{sid}"')).first
+
+
+def test_runtime_the_storage_list_knows_a_datastore_by_its_row_before_any_status_read(open_app):
+    # the rows of the list (no node login) mark the datastores: never the generic edit and delete,
+    # and the remove of cetrafs, before anyone read the status
+    app = open_app()
+    page = _storage(app)
+    row = _stor_row(page, SID)
+    row.locator(f'[data-cr-cetra-ds-remove="{SID}"]').wait_for(timeout=8000)
+    assert row.locator('[data-cr-cetra-ds]').inner_text() == EN['cetraDsBadge']
+    assert row.locator(f'[data-cr-cetra-ds-edit="{SID}"]').get_attribute('title') == EN['cetraEditNo']
+    assert row.locator(f'[data-cr-dc-stor-edit="{SID}"]').count() == 0
+    assert row.locator(f'[data-cr-dc-stor-delete="{SID}"]').count() == 0
+    assert _gets(app, f'{CX}/status') == []
+    row.locator(f'[data-cr-cetra-ds-remove="{SID}"]').click()
+    page.locator('[data-cr-upd-dialog="cetra-remove"]').wait_for(timeout=5000)
+    assert _gets(app, f'{CX}/status') == []
+    assert not app.errors, app.errors
+    # a row Proxmox VE does not list as that directory storage marks nothing
+    app = open_app(extra={('GET', LIST_PATH): (200, dict(MENU, datastores=[{'storage': SID, 'listed': False, 'disabled': False}]))})
+    page = _storage(app)
+    _stor_row(page, SID).wait_for(timeout=8000)
+    page.wait_for_timeout(800)
+    assert _gets(app, LIST_PATH) and _stor_row(page, SID).locator('[data-cr-cetra-ds]').count() == 0
+    assert _stor_row(page, SID).locator('[data-cr-cetra-ds-remove]').count() == 0
 
 
 def test_runtime_the_view_reads_when_it_opens_and_again_on_request_never_by_itself(open_app):
@@ -590,6 +641,7 @@ def test_runtime_the_kernels_with_their_builds_headers_and_pin_advice(open_app):
     assert _fill('cetraItemNextRange', node='pve4', storages=f'{SID2}, {SID}') in advice['pve4'].inner_text()
     assert _fill('crCetraHeadersAdvice', node='pve4') in advice['pve4'].inner_text()
     assert _fill('crCetraHeadersAdvice', node='pve2') in advice['pve2'].inner_text()
+    # pve3, not read, gets none; nor does a node without cetrafs (below)
     assert advice['pve2'].locator('[data-cr-cetra-pin]').count() == 0
     assert panel.locator('[data-cr-cetra-kernels-public]').count() == 0
     _no_raw_keys(panel)
