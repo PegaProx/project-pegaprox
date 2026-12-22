@@ -1797,16 +1797,22 @@ commit nor an `fsync()` or `fdatasync()` sends a cache flush to the LUN, and nei
 flush of a guest with `cache=none`. On an array whose LUN reports a volatile write cache, a
 write the guest was told is stable, and the order of the journal, are then not safe from a
 power loss of the array: in the lab a write that `fdatasync` had returned for sat only in
-the RAM of the array for up to about 5 s. Each node tells what the block layer makes of the
-cache of a LUN in `/sys/block/<dev>/queue/write_cache`: `write back` passes the flushes on
-to the array, `write through` drops them, and then barriers cost nothing.
+the RAM of the array for up to about 5 s. A guest disk with `cache=unsafe` ignores the
+flushes of its guest: barriers keep nothing of what such a guest writes. Each node tells
+what the block layer makes of the cache of a LUN in `/sys/block/<dev>/queue/write_cache`:
+`write back` passes the flushes on to the array, `write through` drops them, and then
+barriers cost nothing.
 
 A new datastore gets `barrier=1` on its fstab line: one PegaProx creates, the first one of a
 domain, and one it imports while no node has it mounted. Its plan says what that keeps and
 costs (`write_barrier_planned`). An import of a datastore in use changes no mount and takes
 the barriers over as its mounts run them: off where none of them has `barrier=1`
 (`write_barrier_kept_off`), else on, and a mount without them keeps running that way until
-a remount (`write_barrier_after_import`). A datastore made by an earlier version of PegaProx
+a remount (`write_barrier_after_import`). A node that has it mounted gets the new fstab line
+only once the datastore is kept, so an import that fails leaves the line of a datastore in
+use as it was; one that node does not take then ends the import `partial`, and **Update node
+scripts** writes it. A mount that runs with barriers when the job comes, where the plan found
+none, makes the job ask for a new plan. A datastore made by an earlier version of PegaProx
 has none until you turn them on.
 
 **What they cost**, measured on the lab SAN on 18.12.2026 (ZFS volumes with `sync=standard`
@@ -1843,14 +1849,20 @@ unknown for it. A datastore you keep without barriers gets a note instead
 3. a remount of each node that has the datastore mounted, one after the other:
    `mount -o remount,barrier=1 /mnt/pve/<storeid>`, then the options the kernel runs are read
    back. Nothing is unmounted and the guests keep running. A node where it is not mounted
-   takes the line at its next mount.
+   takes the line at its next mount; one whose mountpoint holds another filesystem fails.
 
 A node whose remount fails is named in the job, which ends `partial`; the fstab line and the
 database keep the new value, that node runs as it was, and the status names it until
 **Write barriers on** once more remounts it (the action is offered while the last look saw a
-node without them). The remount is refused while the last look shows the datastore hanging
+node without them). A remount writes out what the node holds first: one that takes longer
+than 60 s is waited for 30 s more and never killed. One that still runs then, or whose node
+gave no answer, holds the nodes after it back, as no two remounts run at once; the job names
+them, and a later remount on that node starts only once it has ended (a lock in
+`/run/pegaprox-ocfs2`). The remount is refused while the last look shows the datastore hanging
 or read-only on a node (`datastore_hanging`, `datastore_read_only`), while it is held
-offline or under fsck, and while another job works on the domain. In the lab a remount
+offline or under fsck, and while another job works on the domain. With nothing to do the
+route answers 200 without a job, but not while a job works on the domain
+(`domain_job_running`): that one may be about to change them. In the lab a remount
 switched a live mount on and off (exit 0, the same mount, no kernel line); the first one on
 a node took 4 s while it wrote out what the node held, later ones 0.2 to 0.5 s. The job ran
 in the lab through this route on 18.12.2026: on took 2.1 s for three nodes, off 1.6 s, the
@@ -1858,15 +1870,23 @@ fstab lines and mounts were byte for byte as before after the way back, no kerne
 guest on the datastore kept running; it did not write while the job ran, so a remount while
 guests write on that node is still untested.
 
-The 202 answer carries the datastore as the job found it and, apart, `pending`: what the job
-sets (`write_barrier`, `barrier_ack`, `space_reclaim`) once it gets that far.
+The 202 answer carries the datastore as read right after the job started, which may or may
+not hold what the job sets yet, and, apart, `pending`: what the job sets (`write_barrier`,
+`barrier_ack`, `space_reclaim`) once it gets that far. A job refuses a datastore that was
+removed and made again under the same id since the request was read (`datastore_changed`).
 
 **Keep them off** only with your word: `{"write_barrier": false, "barrier_ack": true}` (the
 box under the choice in the panel). Without `barrier_ack` the route refuses
 (`write_barrier_off_needs_ack`). On a datastore that has barriers that is the same job the
 other way, with `barrier=0`; on one without them it keeps your acknowledgement in the
-database, changes nothing on the nodes, and turns the warning into the note. The audit log
-has both as `ocfs2.datastore.options`.
+database, changes nothing on the nodes, and turns the warning into the note. Where the last
+look saw a node that still runs with them (one an earlier job did not remount), the same
+request with `barrier_ack` remounts it without them; the panel offers that with the word once
+more. The audit log has both as `ocfs2.datastore.options`.
+
+Off writes the row before the fstab lines, on after them: should PegaProx stop between the
+two, the side that still has `barrier=1` is the fstab line, so the next mount has them, and
+either change sent once more finds the node to put right.
 
 ### Fast clone
 
@@ -3600,8 +3620,11 @@ shutdown, before the guests stop.
 The nodes keep mounting their datastores at boot without PegaProx. This version refuses
 a plain storage delete of a managed datastore (`OCFS2_DATASTORE`), because removing the
 storage entry alone leaves it mounted. An older PegaProx without OCFS2 neither watches the
-domain nor refuses that delete: do not delete the storage there. The OCFS2 tables travel
-in the config backup.
+domain nor refuses that delete: do not delete the storage there. One without write barriers
+writes the fstab line of a datastore without `barrier=1` whenever it writes it (a Grow,
+**Update node scripts**), and the next mount runs without them; back on this version, the
+status names such a mount where the array caches writes, and **Write barriers on** puts it
+right. The OCFS2 tables travel in the config backup.
 
 ## API
 
