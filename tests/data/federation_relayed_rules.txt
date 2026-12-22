@@ -369,6 +369,8 @@ DELETE /storage-clusters/<sc_id>
 PUT /storage-clusters/<sc_id>
 GET /storage-clusters/<sc_id>/status
 POST /storage-preflight
+GET /storage/cetrafs/datastores
+GET /storage/cetrafs/guests
 GET /storage/cetrafs/status
 POST /storage/scan
 GET /storage/starlvm/status
