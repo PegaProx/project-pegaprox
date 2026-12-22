@@ -261,8 +261,9 @@ def test_the_new_keys_are_said_in_english_and_german_before_the_sr_block():
             v = words[k]
             assert v and sorted(re.findall(r'\{\w+\}', v)) == sorted(re.findall(r'\{\w+\}', EN[k])), k
             assert '\u2014' not in v and '\u2013' not in v, k
-        # the words German takes as they are
-        assert DE[k] != EN[k] or k in ('dcCetraWizStepLun', 'dcCetraWizWwid', 'dcCetraWizSumVolume', 'dcCetraWizFmtLabel'), k
+        # the words German takes as they are, and the name of the SCSI command
+        assert DE[k] != EN[k] or k in ('dcCetraWizStepLun', 'dcCetraWizWwid', 'dcCetraWizSumVolume', 'dcCetraWizFmtLabel',
+                                       'dcCetraWizSumCaw'), k
     for lang in ('en', 'de'):
         start = text.index(f'\n            {lang}: {{\n')
         block = text[start:text.index('\n            },', start)]
@@ -273,6 +274,60 @@ def test_the_new_keys_are_said_in_english_and_german_before_the_sr_block():
     # the keys of the old form that the wizard does not use went from every language
     for gone in ('cetraFormatNote', 'cetraNodesModule'):
         assert gone not in text and gone not in DC, gone
+
+
+# what the add, the format and the restart say since the guided add formats an empty LUN: every
+# language, and the shipped web/i18n/<lang>.json the same
+SAID = ('cetraRefNotCetrafs', 'dcCetraWizFmtNotEmpty', 'dcCetraWizFmtUnread', 'dcCetraWizFmtFailRead', 'dcCetraWizFmtUnclear',
+        'dcCetraWizCawOne', 'dcCetraWizSumCaw', 'dcCetraWizSumCawOne', 'crCetraUnitDown', 'crCetraRsGuestsPart', 'crCetraGuestsUnread')
+
+
+def test_the_words_are_said_in_every_language_and_shipped_as_built():
+    assert set(BLOCKS) == {'de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru'}
+    for lang, words in BLOCKS.items():
+        shipped = None if lang == 'en' else json.loads(_read('web', 'i18n', f'{lang}.json'))
+        for k in SAID:
+            v = words.get(k)
+            assert v, (lang, k)
+            assert sorted(re.findall(r'\{\w+\}', v)) == sorted(re.findall(r'\{\w+\}', EN[k])), (lang, k)
+            assert '\u2014' not in v and '\u2013' not in v, (lang, k)
+            if shipped is not None:
+                assert shipped.get(k) == v, (lang, k)
+    # the label of the summary row goes through t() as well
+    assert "'COMPARE AND WRITE'" not in WIZ and "t('dcCetraWizSumCaw')" in WIZ
+    # a guest read that is not complete may have listed part of the guests: never "no node listed"
+    assert 'not complete' in EN['crCetraGuestsUnread'] and 'no node of it listed' not in EN['crCetraGuestsUnread']
+
+
+def test_a_device_without_a_volume_is_sent_to_the_list_and_mkfs_only_for_what_it_does_not_show():
+    # the guided add formats an empty LUN of its list (with its checks); mkfs.cetra by hand is for
+    # a device the list does not show, and nothing says a LUN with data on it gets formatted
+    en = EN['cetraRefNotCetrafs']
+    assert 'never formats a LUN' not in en and 'empty LUN' in en and 'pick it from the list' in en
+    assert 'only when its checks find it empty' in en and 'the list does not show needs mkfs.cetra by hand' in en
+    assert 'formatiert nie eine LUN' not in DE['cetraRefNotCetrafs'] and 'leere LUN' in DE['cetraRefNotCetrafs']
+    for lang, words in BLOCKS.items():
+        v = words['cetraRefNotCetrafs']
+        assert 'mkfs.cetra' in v and '{node}' in v and 'LUN' in v, lang
+    # the old sentence went from every language
+    old = {'zh': '从不格式化 LUN', 'pl': 'nigdy nie formatuje LUN', 'fr': 'ne formate jamais une LUN', 'es': 'nunca formatea una LUN',
+           'pt': 'nunca formata uma LUN', 'ko': 'LUN을 포맷하지 않습니다', 'it': 'non formatta mai una LUN', 'ru': 'никогда не форматирует LUN'}
+    for lang, said in old.items():
+        assert said not in BLOCKS[lang]['cetraRefNotCetrafs'], lang
+
+
+def test_one_picked_node_is_enough_to_refuse_the_format_and_the_words_say_so():
+    # the server refuses once a single picked node finds something: no text claims every node did
+    assert 'at least one picked node' in EN['dcCetraWizFmtNotEmpty'] and 'at least one picked node' in EN['dcCetraWizFmtFailRead']
+    assert EN['dcCetraWizFmtUnread'].startswith('Not every picked node')
+    assert 'mindestens einem gewählten Node' in DE['dcCetraWizFmtNotEmpty'] and 'mindestens ein gewählter Node' in DE['dcCetraWizFmtFailRead']
+    # Korean said "all picked nodes" (모든 노드) in all three
+    for k in ('dcCetraWizFmtNotEmpty', 'dcCetraWizFmtUnread', 'dcCetraWizFmtFailRead'):
+        assert '선택한 모든 노드' not in BLOCKS['ko'][k] and '하나 이상' in BLOCKS['ko'][k], k
+        assert not BLOCKS['fr'][k].startswith('Tous les nœuds'), k
+        assert 'sur chaque nœud' not in BLOCKS['fr'][k] and 'на каждом выбранном узле' not in BLOCKS['ru'][k], k
+        assert 'na każdym wybranym węźle' not in BLOCKS['pl'][k] and 'su ogni nodo' not in BLOCKS['it'][k], k
+        assert 'auf jedem gewählten Node' not in DE[k] and 'on every picked node' not in EN[k], k
 
 
 def test_the_wizard_keeps_the_warning_and_types_no_device_in_the_normal_way():
@@ -414,13 +469,13 @@ def browser():
 def open_app(browser):
     apps = []
 
-    def _open(layout=LAYOUT, extra=None, **kw):
+    def _open(layout=LAYOUT, extra=None, theme='', **kw):
         reads = {('GET', f'{C1}/datacenter/storage'): (200, LIST),
                  ('GET', f'{C1}/ocfs2/status'): (200, {'domains': []}),
                  STATUS: (200, _wiz_status()), LUNS: (200, _luns()), CAW: (200, _caw()),
                  _fmt(): (200, FORMATTED), DS: (200, ADDED), INSTALL: (200, INSTALLED)}
         reads.update(extra or {})
-        app = _GuardApp(browser, _DcServer(layout=layout, extra=reads, **kw))
+        app = _GuardApp(browser, _DcServer(layout=layout, extra=reads, **kw), corp_theme=theme)
         apps.append(app)
         return app
     yield _open
@@ -1025,8 +1080,9 @@ def test_runtime_the_add_takes_the_defaults_the_picked_nodes_and_the_stable_path
     _no_raw_keys(form)
     add.click()
     page.get_by_text(_fill('cetraAdded', id=NEW, nodes='pve1, pve2, pve4')).first.wait_for(timeout=5000)
+    # the volume the list showed goes along: the server refuses another one at that path
     assert _posts(app, DS) == [{'experimental_ack': True, 'storage': NEW, 'device': _mp(W_C), 'snapshot_mode': 'qcow2',
-                                'preallocation': 'metadata', 'nodes': PICKED}]
+                                'preallocation': 'metadata', 'nodes': PICKED, 'uuid': UUID}]
     assert _posts(app, ('POST', f'{C1}/datacenter/storage')) == [] and _posts(app, _fmt(W_C)) == []
     form.wait_for(state='detached', timeout=5000)
     assert not app.errors, app.errors
@@ -1063,7 +1119,8 @@ def test_runtime_a_path_typed_by_hand_is_checked_and_passes_the_format_by(open_a
     step.locator('[data-cetra-id]').fill(NEW)
     form.locator('[data-cetra-wiz-add]').click()
     page.get_by_text(_fill('cetraAdded', id=NEW, nodes='pve1, pve2, pve4')).first.wait_for(timeout=5000)
-    assert _posts(app, DS)[0]['device'] == '/dev/mapper/san9'
+    # a path typed by hand names no volume the wizard knows
+    assert _posts(app, DS)[0]['device'] == '/dev/mapper/san9' and 'uuid' not in _posts(app, DS)[0]
     assert not app.errors, app.errors
 
 
@@ -1158,7 +1215,162 @@ def test_runtime_modern_has_the_same_wizard(open_app):
     form.locator('[data-cetra-wiz-add]').click()
     page.get_by_text(_fill('cetraAdded', id=NEW, nodes='pve1, pve2, pve4')).first.wait_for(timeout=5000)
     assert _posts(app, DS)[0]['device'] == _mp(W_E) and _posts(app, DS)[0]['nodes'] == PICKED
+    # the volume the format made, not whatever is at the path by the time of the add
+    assert _posts(app, DS)[0]['uuid'] == NEW_UUID
     assert _posts(app, _fmt())[0]['confirm'] == W_E
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_lun_without_caw_takes_a_datastore_of_one_node_only(open_app):
+    # docs/cetrafs.md (CAW check): no is one node only, and the add takes such a LUN for one node.
+    # The check says so instead of the stop and the summary names it; a second node needs yes again
+    probe = ['caw-probe.cetra: ' + _mp(W_C), 'COMPARE AND WRITE: not supported (ILLEGAL REQUEST)']
+    app = open_app(extra={CAW: (200, _caw('no', device=_mp(W_C), lines=probe))})
+    page, form = _wiz(app)
+    form.locator('[data-cetra-ack]').check()
+    form.locator('[data-cetra-wiz-status="ok"]').wait_for(timeout=8000)
+
+    def nodes(*keep):
+        for n in PICKED:
+            box = form.locator(f'[data-cetra-node-pick="{n}"]')
+            box.check() if n in keep else box.uncheck()
+        _next(form)
+        _step(form, 'lun')
+        form.locator('[data-cetra-luns="ok"]').wait_for(timeout=8000)
+        form.locator(f'[data-cetra-lun-pick="{W_C}"]').check()
+        _next(form)
+        step = _step(form, 'check')
+        step.locator('[data-cetra-caw-result="no"]').wait_for(timeout=8000)
+        return step
+
+    step = nodes('pve1')
+    assert step.locator('[data-cetra-caw-one]').inner_text() == _fill('dcCetraWizCawOne', node='pve1')
+    assert step.locator('[data-cetra-caw-stop]').count() == 0 and step.locator('[data-cetra-caw-go]').count() == 0
+    assert not form.locator('[data-cetra-wiz-next]').is_disabled()
+    _shot(app, 'cetrafs_wizard_caw_one', step)
+    _next(form)
+    add = _step(form, 'add')
+    assert add.locator('[data-cetra-sum="caw"]').inner_text() == _fill('dcCetraWizSumCawOne', node='pve1')
+    assert EN['dcCetraWizSumCaw'] in add.locator('[data-cetra-summary] dt').all_inner_texts()
+    assert add.locator('[data-cetra-sum="nodes"]').inner_text() == 'pve1'
+    # a second node: the same answer for that LUN stops the check again
+    for _ in range(3):
+        _back(form)
+    _step(form, 'nodes').locator('[data-cetra-wiz-status="ok"]').wait_for(timeout=8000)
+    step = nodes('pve1', 'pve2')
+    assert step.locator('[data-cetra-caw-stop]').inner_text() == EN['dcCetraWizCawStop']
+    assert step.locator('[data-cetra-caw-one]').count() == 0 and step.locator('[data-cetra-caw-go]').count() == 1
+    assert form.locator('[data-cetra-wiz-next]').is_disabled()
+    # one node again, and the add goes with it
+    for _ in range(2):
+        _back(form)
+    _step(form, 'nodes').locator('[data-cetra-wiz-status="ok"]').wait_for(timeout=8000)
+    nodes('pve1')
+    _next(form)
+    add = _step(form, 'add')
+    add.locator('[data-cetra-id]').fill(NEW)
+    _no_raw_keys(form)
+    form.locator('[data-cetra-wiz-add]').click()
+    form.wait_for(state='detached', timeout=8000)
+    assert _posts(app, DS) == [{'experimental_ack': True, 'storage': NEW, 'device': _mp(W_C), 'snapshot_mode': 'qcow2',
+                                'preallocation': 'metadata', 'nodes': ['pve1'], 'uuid': UUID}]
+    assert len(_posts(app, CAW)) == 1
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_200_that_is_no_success_may_have_formatted_and_reads_the_luns_again_first(open_app):
+    # a 200 whose body could not be read, or that is no success:true, does not say what happened:
+    # the format may have run, so the old empty row of the list never gets a second Format
+    app = open_app()
+    page, form, step = _to_format(app)
+    for body in (None, {}, {'success': False}, {'success': False, 'error': 'said by the server'}):
+        out = _format_answer(app, form, 200, body, 'none')
+        said = (body or {}).get('error') or EN['dcCetraWizFmtUnclear']
+        assert out.locator('[data-cetra-fmt-head]').inner_text() == said, body
+        assert 'border-red-500/50' in out.get_attribute('class'), body
+        assert step.locator('[data-cetra-fmt-go]').count() == 0, body
+        assert out.locator('[data-cetra-fmt-reread]').inner_text() == EN['dcCetraWizReread']
+        out.locator('[data-cetra-fmt-reread]').click()
+        _step(form, 'lun')
+        form.locator('[data-cetra-luns="ok"]').wait_for(timeout=8000)
+        _next(form)
+        form.locator('[data-cetra-caw-result="yes"]').wait_for(timeout=8000)
+        _next(form)
+        step = _step(form, 'format')
+    assert len(_posts(app, _fmt())) == 4 and len(_calls(app, LUNS)) == 5
+    # no answer at all keeps its own words
+    out = _format_answer(app, form, 504, {}, 'none')
+    assert out.locator('[data-cetra-fmt-head]').inner_text() == EN['dcCetraWizFmtNoAnswer']
+    _no_raw_keys(form)
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', [LAYOUT, 'modern'])
+def test_runtime_an_install_that_answers_once_another_cluster_is_picked_reads_no_status_of_the_old_one(open_app, layout):
+    # its answer reads the status again: that read is Testi's, and it neither goes out nor lands
+    # once Prod is shown (the dashboard mounts the Datacenter tab anew for each cluster)
+    app = open_app(layout=layout, hold=[INSTALL], extra={STATUS: (200, _wiz_status(pve2=MISSING))})
+    page, form = _wiz(app)
+    form.locator('[data-cetra-ack]').check()
+    form.locator('[data-cetra-wiz-status="ok"]').wait_for(timeout=8000)
+    box = form.locator('[data-cetra-install]')
+    box.locator('[data-cetra-install-open]').click()
+    confirm = box.locator('[data-cetra-install-confirm]')
+    confirm.locator('[data-cetra-install-ack]').check()
+    confirm.locator('[data-cetra-install-go]').click()
+    _wait(page, lambda: app.server.held)
+    form.locator('[data-cetra-wiz-cancel]').click()
+    form.wait_for(state='detached', timeout=5000)
+    if layout == 'modern':
+        page.get_by_text('Prod', exact=True).first.click()
+    else:
+        page.locator('.corp-tree-item', has_text='Prod').first.click()
+    _wait(page, lambda: _calls(app, ('GET', '/api/clusters/c2/storage/cetrafs/datastores')))
+    page.wait_for_timeout(600)
+    reads = len(_calls(app, STATUS))
+    app.server.release()
+    page.get_by_text(_fill('cetraInstallDone', done=1, total=1)).first.wait_for(timeout=8000)
+    page.wait_for_timeout(800)
+    assert len(_calls(app, STATUS)) == reads
+    # nothing of Testi's status stands on the page of Prod
+    assert page.locator('[data-cr-cetra-read], [data-cetra-status]').count() == 0
+    assert not app.errors, app.errors
+
+
+def _look(loc):
+    return loc.evaluate('e => { const s = getComputedStyle(e); return [s.color, s.backgroundColor]; }')
+
+
+def test_runtime_the_tinted_boxes_read_on_the_light_theme_of_corporate(open_app):
+    # the warning, the format, its outcomes and the lines of a node are made for the dark palette:
+    # on the light theme they take a faint tint and the darker text shades (index.html.original)
+    app = open_app()
+    page, form, step = _to_format(app)
+    assert _look(form.locator('[data-cetra-banner]')) == ['rgb(254, 202, 202)', 'rgba(127, 29, 29, 0.3)']
+    app = open_app(theme='light')
+    page, form, step = _to_format(app)
+    assert page.evaluate('document.body.dataset.corpTheme') == 'light'
+    red, yellow, faint = ['rgb(220, 38, 38)', 'rgba(239, 68, 68, 0.06)'], ['rgb(180, 83, 9)', 'rgba(234, 179, 8, 0.08)'], 'rgba(0, 0, 0, 0.05)'
+    assert _look(form.locator('[data-cetra-banner]')) == red
+    assert _look(step.locator('[data-cetra-fmt]'))[1] == red[1]
+    _shot(app, 'cetrafs_wizard_format_light', step)
+    out = _format_answer(app, form, 409, {'success': False, 'error': 'x', 'error_code': 'cetrafs_node_offline', 'nodes': ['pve4']},
+                         'cetrafs_node_offline')
+    assert _look(out) == yellow
+    out = _format_answer(app, form, 502, {'success': False, 'error_code': 'cetrafs_format_failed', 'step': 'dry', 'error': 'x',
+                                          'log': ['mkfs.cetra: dry run']}, 'cetrafs_format_failed')
+    assert _look(out) == red
+    assert _look(out.locator('[data-cetra-fmt-log]')) == ['rgb(58, 71, 84)', faint]
+    _shot(app, 'cetrafs_wizard_format_failed_light', step)
+    _back(form)
+    assert _look(_step(form, 'check').locator('[data-cetra-caw-lines]')) == ['rgb(58, 71, 84)', faint]
+    # the note on a storage of the plugin type
+    form.locator('[data-cetra-wiz-cancel]').click()
+    form.wait_for(state='detached', timeout=5000)
+    page.locator(f'[data-cr-dc-stor-edit="{PLUGIN}"]').click()
+    note = page.locator('[data-cetra-plugin-edit]')
+    note.wait_for(timeout=5000)
+    assert _look(note) == ['rgb(37, 99, 235)', 'rgba(59, 130, 246, 0.06)']
     assert not app.errors, app.errors
 
 

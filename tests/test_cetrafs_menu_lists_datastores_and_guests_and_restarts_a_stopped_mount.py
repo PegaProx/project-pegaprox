@@ -159,6 +159,16 @@ def test_only_the_configs_of_the_guests_on_a_datastore_are_read(who, menu, book)
                         f'/nodes/n1/storage/{SID}/content?content=rootdir']
 
 
+def test_a_guest_with_only_an_unused_volume_there_is_not_on_the_datastore(who, menu, book):
+    # its disk is elsewhere; the content list still names the volume it left behind
+    menu.guests.append({'vmid': 104, 'node': 'n1', 'type': 'qemu', 'status': 'running', 'name': 'leftover'})
+    menu.configs[104] = {'name': 'leftover', 'scsi0': 'local:104/vm-104-disk-0.qcow2',
+                         'unused0': f'{SID}:104/vm-104-disk-1.qcow2'}
+    menu.st['content'][SID]['images'].append(104)
+    ds = who['admin'].get(f'{BASE}/guests').get_json()['datastores'][0]
+    assert ds['read'] is True and [g['vmid'] for g in ds['guests']] == [100, 101, 102]
+
+
 def test_a_container_is_found_only_where_the_storage_takes_root_disks(who, menu, book):
     entry = next(s for s in menu.storages if s['storage'] == SID)
     entry['content'] = 'images'
@@ -451,6 +461,24 @@ def test_the_names_of_the_guests_in_the_way_are_the_callers_own(who, menu, book)
     r = restart(who, kind='delegate')
     assert r.status_code == 409 and r.get_json()['error_code'] == 'cetrafs_in_use_on_node', r.data
     assert r.get_json()['guests'] == [] and 'web1' not in r.get_data(as_text=True)
+
+
+def test_the_refusal_counts_the_guests_in_the_way_only_for_a_caller_who_sees_them_all(who, menu, book):
+    stopped_on(menu)
+    menu.guests.append({'vmid': 100, 'node': 'n1', 'type': 'qemu', 'status': 'running', 'name': 'web1'})
+    r = restart(who)
+    assert r.get_json()['error'].startswith('1 guest(s) with a disk on'), r.data
+    r = restart(who, kind='delegate')
+    assert r.status_code == 409 and r.get_json()['error_code'] == 'cetrafs_in_use_on_node'
+    assert r.get_json()['error'].startswith('Guests with a disk on') and 'guest(s)' not in r.get_json()['error']
+
+
+def test_a_guest_whose_config_cannot_be_read_is_not_named_in_the_refusal(who, menu, book):
+    stopped_on(menu)
+    menu.st['fail'].add('/nodes/n1/qemu/200/config')
+    r = restart(who, kind='delegate')
+    assert r.status_code == 409 and r.get_json()['error_code'] == 'cetrafs_guests_unread', r.data
+    assert '200' not in r.get_json()['error'] and 'a guest on n1' in r.get_json()['error']
 
 
 def test_a_mount_that_stays_busy_is_not_started_and_names_its_holders(who, menu, book):

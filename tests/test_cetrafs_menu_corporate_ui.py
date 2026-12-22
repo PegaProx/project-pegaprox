@@ -21,6 +21,7 @@ LW Dec 2026
 import json
 import os
 import re
+import time
 
 import pytest
 
@@ -378,6 +379,19 @@ def test_runtime_no_headers_advice_for_a_node_without_cetrafs(open_app):
     advice = {li.get_attribute('data-cr-cetra-advice') for li in panel.locator('[data-cr-cetra-advice]').all()}
     assert 'pve5' not in advice and {'pve2', 'pve4'} <= advice
     assert not app.errors, app.errors
+    # the answer without cluster.admin says a package as true or false, not as {installed}: the same rule
+    pub = cetrafs.public_view(status)
+    assert pub['nodes']['pve5']['packages']['cetrafs-dkms'] is False and pub['nodes']['pve2']['packages']['cetrafs-dkms'] is True
+    assert pub['nodes']['pve5']['default_headers'] == 'missing'
+    app = open_app(admin=False, permissions=VIEWER, extra={('GET', f'{CX}/status'): (200, pub)})
+    page, view = _menu(app)
+    _read(view)
+    panel = _tab(view, 'kernels')
+    panel.locator('tr[data-cr-cetra-knode="pve5"] [data-cr-cetra-headers="missing"]').wait_for(timeout=5000)
+    advice = {li.get_attribute('data-cr-cetra-advice') for li in panel.locator('[data-cr-cetra-advice]').all()}
+    assert 'pve5' not in advice and {'pve2', 'pve4'} <= advice, advice
+    assert _fill('crCetraHeadersAdvice', node='pve5') not in panel.inner_text()
+    assert not app.errors, app.errors
 
 
 def _stor_row(page, sid):
@@ -527,6 +541,39 @@ def test_runtime_the_datastores_with_their_mounts_and_the_cluster_file(open_app)
     assert 'clean' in gone.inner_text() and _fill('crPfAgoH', n=2) in gone.inner_text()
     _no_raw_keys(view)
     assert not app.errors, app.errors
+
+
+def test_runtime_a_mount_whose_unit_failed_or_is_not_active_is_one_to_mount_again(open_app):
+    # still mounted, its unit failed or inactive (a stop the mount refused earlier): restartable()
+    # on the server mounts such one again, so the view offers it. A unit still on its way does not,
+    # nor does a hung mount whatever its unit says
+    for active, text, again in (('failed', EN['crCetraUnitFailed'], True),
+                                ('inactive', _fill('crCetraUnitDown', state='inactive'), True),
+                                ('activating', EN['cetraMountRunning'], False),
+                                ('deactivating', EN['cetraMountRunning'], False)):
+        s = _status()
+        for node in ('pve1', 'pve4'):
+            s['nodes'][node]['units'][SID] = dict(s['nodes'][node]['units'][SID], active=active)
+        app = open_app(extra={('GET', f'{CX}/status'): (200, s)})
+        page, view = _menu(app)
+        _read(view)
+        detail = _store_detail(view, SID)
+        row = _mount_row(detail, 'pve1')
+        assert text in row.inner_text(), (active, row.inner_text())
+        assert row.locator('[data-cr-cetra-restart="pve1"]').count() == (1 if again else 0), active
+        state = row.locator('[data-cr-cetra-mount-state]').get_attribute('data-cr-cetra-mount-state')
+        assert state == ('stopped' if again else 'success'), (active, state)
+        # the info of pve4's mount hangs: a restart would wait for it as well
+        assert EN['cetraMountHung'] in _mount_row(detail, 'pve4').inner_text(), active
+        assert _mount_row(detail, 'pve4').locator('[data-cr-cetra-restart]').count() == 0, active
+        # pve1 no longer counts as running in the list
+        line = view.locator('[data-cr-cetra-tab="datastores"] tbody tr', has=page.locator(f'[data-cr-cetra-ds-row="{SID}"]')).first
+        assert _fill('crCetraRunningOf', n=0 if again else 1, total=4) in line.inner_text(), active
+        if again:
+            dlg = _restart_dialog(view, SID, 'pve1')
+            assert text in dlg.locator('[data-cr-cetra-rs-state]').inner_text()
+        _no_raw_keys(view)
+        assert not app.errors, app.errors
 
 
 def test_runtime_the_cluster_file_as_another_node_read_it(open_app):
@@ -859,6 +906,75 @@ def test_runtime_a_restart_whose_datastore_left_falls_back_to_storage(open_app):
     page.locator('[data-cr-table="dc-storage"]').wait_for(timeout=8000)
     assert page.locator('[data-cr-cetra-menu]').count() == 0 and _entry(page).count() == 0
     assert app.server.bodies[f'{LIST_PATH}/{SID}/restart'] == [{'node': 'pve2', 'experimental_ack': True}]
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_guest_read_that_is_not_complete_is_said_and_never_taken_for_none(open_app):
+    # read false: a content list or a guest config did not come. What was read is listed, and
+    # neither the tab nor Mount again says there is no guest
+    guests = {'datastores': [
+        {'storage': SID2, 'read': False, 'guests': [_guest(101, 'web01', 'pve1', disks=[('scsi0', None)])]},
+        {'storage': SID, 'read': False, 'guests': []}], 'truncated': False, 'experimental': True}
+    app = open_app(extra={('GET', f'{CX}/guests'): (200, guests)})
+    page, view = _menu(app)
+    _read(view)
+    panel = _tab(view, 'guests')
+    box = panel.locator(f'[data-cr-cetra-guests="{SID2}"]')
+    box.locator('tr[data-cr-cetra-guest="101"]').wait_for(timeout=8000)
+    assert box.locator(f'[data-cr-cetra-guests-unread="{SID2}"]').inner_text().strip() == _fill('crCetraGuestsUnread', id=SID2)
+    none = panel.locator(f'[data-cr-cetra-guests="{SID}"]')
+    assert none.locator(f'[data-cr-cetra-guests-unread="{SID}"]').count() == 1
+    assert _fill('crCetraGuestsNone', id=SID) not in panel.inner_text() and none.locator('table').count() == 0
+    _tab(view, 'datastores')
+    dlg = _restart_dialog(view)
+    assert dlg.locator('[data-cr-cetra-rs-guests-part]').inner_text() == _fill('crCetraRsGuestsPart', id=SID2, node='pve1')
+    assert [e.get_attribute('data-cr-cetra-rs-guest') for e in dlg.locator('[data-cr-cetra-rs-guest]').all()] == ['101']
+    assert dlg.locator('[data-cr-cetra-rs-no-guests]').count() == 0
+    dlg.locator('[data-cr-cetra-rs-cancel]').click()
+    dlg.wait_for(state='detached', timeout=5000)
+    # nothing at all read for san-cetra: not complete, never none
+    dlg = _restart_dialog(view, SID, 'pve2')
+    assert dlg.locator('[data-cr-cetra-rs-guests-part]').inner_text() == _fill('crCetraRsGuestsPart', id=SID, node='pve2')
+    assert dlg.locator('[data-cr-cetra-rs-no-guests]').count() == 0 and dlg.locator('[data-cr-cetra-rs-guest]').count() == 0
+    _no_raw_keys(dlg)
+    dlg.locator('[data-cr-cetra-rs-cancel]').click()
+    dlg.wait_for(state='detached', timeout=5000)
+    # a read that is complete and found none of that node says so
+    app.server.extra[('GET', f'{CX}/guests')] = (200, dict(guests, datastores=[{'storage': SID, 'read': True, 'guests': []}]))
+    view.locator('[data-cr-cetra-again]').click()
+    page.wait_for_function('() => !document.querySelector("[data-cr-cetra-again]").disabled', timeout=8000)
+    _tab(view, 'guests').locator(f'[data-cr-cetra-guests="{SID}"] table').wait_for(timeout=8000)
+    _tab(view, 'datastores')
+    dlg = _restart_dialog(view, SID, 'pve2')
+    assert dlg.locator('[data-cr-cetra-rs-no-guests]').inner_text() == _fill('crCetraRsNoGuests', id=SID, node='pve2')
+    assert dlg.locator('[data-cr-cetra-rs-guests-part]').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_restart_that_answers_once_another_cluster_is_picked_reads_nothing_of_the_old_one(open_app):
+    # the status, the storage list and the datastore rows of Testi are not read again over the
+    # cluster shown by then
+    key = ('POST', RS)
+    app = open_app(hold=[key], extra={key: (200, {'success': True, 'storage': SID2, 'node': 'pve1', 'result': 'mounted'})})
+    page, view = _menu(app)
+    _read(view)
+    dlg = _restart_dialog(view)
+    dlg.locator('[data-cr-cetra-rs-ack]').check()
+    dlg.locator('[data-cr-cetra-rs-go]').click()
+    deadline = time.time() + 8
+    while not app.server.held and time.time() < deadline:
+        page.wait_for_timeout(50)
+    assert app.server.held
+    # the busy dialog stays on top: the tree is picked under it
+    page.locator('.corp-tree-item', has_text='Prod').first.dispatch_event('click')
+    page.wait_for_function('() => !document.querySelector("[data-cr-cetra-menu]")', timeout=8000)
+    page.wait_for_timeout(600)
+    old = {p: len(_gets(app, p)) for p in (f'{CX}/status', f'{C1}/datacenter/storage', LIST_PATH)}
+    app.server.release()
+    page.get_by_text(_fill('crCetraRsDone', id=SID2, node='pve1')).first.wait_for(timeout=8000)
+    page.wait_for_timeout(800)
+    assert {p: len(_gets(app, p)) for p in old} == old
+    assert app.server.calls.count(('POST', RS)) == 1
     assert not app.errors, app.errors
 
 

@@ -267,6 +267,24 @@ def test_the_public_view_names_only_the_mounts_of_a_storage():
     assert 'by-hand' not in repr(pub)
 
 
+def test_the_public_view_names_no_node_of_another_cluster_on_the_same_volume():
+    # a LUN two clusters mount: the cluster file names the nodes of both
+    far = ['dm-3 2 state=REGISTERED last_seen=1766300002 label=far7 departure=none stale=yes']
+    pub = _public(cluster=ROWS + far, cluster_rc=['dm-3 0'])
+    assert pub['nodes']['n1']['cluster'] == {SID: WANT}
+    assert 'far7' not in repr(pub)
+    # the full answer keeps it for a cluster admin
+    rows = facts(answer(cluster=ROWS + far, cluster_rc=['dm-3 0']))['mounts'][0]['cluster']
+    assert [r['label'] for r in rows] == ['n1', 'n2', 'far7']
+
+
+def test_the_clock_of_a_node_is_read_after_its_cluster_files():
+    # a heartbeat during the reads stays before the clock the rows are read against
+    s = cetrafs.STATUS_SCRIPT
+    assert s.count('_p now ') == 1
+    assert s.index('_p now ') > s.index('for l in "${rows[@]}"; do _p cluster "$d $l"; done')
+
+
 def test_the_public_view_of_a_node_whose_mounts_were_not_read_has_no_rows():
     pub = _public(mounts_rc='3')
     assert pub['nodes']['n1']['mounts'] is None and pub['nodes']['n1']['cluster'] is None

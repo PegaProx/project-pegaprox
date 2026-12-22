@@ -424,9 +424,9 @@ def test_the_routes_ask_for_what_the_guide_says(api):
         ('GET', 'guests'): {'roles': [], 'perms': ['storage.view']},
         ('POST', 'datastores/<storage_id>/restart'): {'roles': [], 'perms': ['admin.settings']},
         # MK Dec 2026 - the guided add: the SAN of every node read as the OCFS2 LUN list reads it, and a
-        # format as the datastore add
+        # format as the datastore add and the list (its refusal says what the nodes found on the LUN)
         ('GET', 'luns'): {'roles': [], 'perms': ['cluster.admin']},
-        ('POST', 'luns/<wwid>/format'): {'roles': [], 'perms': ['admin.settings']},
+        ('POST', 'luns/<wwid>/format'): {'roles': [], 'perms': ['admin.settings', 'cluster.admin']},
     }
 
 

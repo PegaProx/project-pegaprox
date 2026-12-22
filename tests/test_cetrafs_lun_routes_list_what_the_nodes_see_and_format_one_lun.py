@@ -96,12 +96,15 @@ def who(api, seed):
     seed.tenant('t_elsewhere', clusters=[])
     rbac.save_custom_roles({'global': {}, 'tenants': {'t_own': {
         'settings_delegate': {'name': 'settings_delegate',
-                              'permissions': ['admin.settings', 'cluster.view', 'storage.view']}}}})
+                              'permissions': ['admin.settings', 'cluster.view', 'storage.view']},
+        'lun_delegate': {'name': 'lun_delegate',
+                         'permissions': ['admin.settings', 'cluster.admin', 'cluster.view', 'storage.view']}}}})
     rbac.invalidate_roles_cache()
     users = {
         'admin': seed.user('root9', role='admin'),
         'operator': seed.user('opal', role='user', tenant_id='t_own'),
         'delegate': seed.user('dele', role='settings_delegate', tenant_id='t_own'),
+        'lun_delegate': seed.user('lune', role='lun_delegate', tenant_id='t_own'),
         'confined': seed.user('cora', role='user', tenant_id='t_elsewhere',
                               permissions=['admin.settings', 'cluster.admin']),
     }
@@ -236,13 +239,16 @@ def test_a_bad_wwid_is_refused(who, mgr, book):
     assert book['opened'] == []
 
 
-def test_the_format_wants_admin_settings_and_the_whole_cluster(who, mgr, book):
+def test_the_format_wants_admin_settings_cluster_admin_and_the_whole_cluster(who, mgr, book):
     assert who['operator'].post(f'{BASE}/luns/{LAB}/format', json=_body()).status_code == 403
     r = who['confined'].post(f'{BASE}/luns/{LAB}/format', json=_body())
     assert r.status_code == 403 and 'whole cluster' in r.get_json()['error']
+    # admin.settings alone does not: a refusal names what the nodes found on the LUN (a label, a
+    # volume group, the UUID of a volume), which the LUN list keeps for cluster.admin
+    assert who['delegate'].post(f'{BASE}/luns/{LAB}/format', json=_body()).status_code == 403
     assert book['opened'] == []
-    # a custom role with admin.settings may
-    assert who['delegate'].post(f'{BASE}/luns/{LAB}/format', json=_body()).status_code == 200
+    # a custom role with both may
+    assert who['lun_delegate'].post(f'{BASE}/luns/{LAB}/format', json=_body()).status_code == 200
 
 
 def test_an_empty_lun_is_formatted_on_the_first_picked_node_and_read_back_on_all(who, mgr, book, monkeypatch):
@@ -447,3 +453,26 @@ def test_every_try_of_a_format_that_reached_the_mark_is_in_the_audit(who, mgr, b
     r = who['admin'].post(f'{BASE}/luns/{LAB}/format', json=_body())
     assert r.status_code == 500 and r.get_json()['formatted'] is None
     assert 'broke off (RuntimeError), formatted: unknown' in seen[-1] and LAB in seen[-1]
+
+
+@pytest.mark.parametrize('body, code', [
+    (_body(experimental_ack=False), 'cetrafs_experimental_needs_ack'),
+    (_body(confirm=LAB + 'x'), 'cetrafs_bad_request'),
+    (_body(nodes=['n1', 'n9']), 'cetrafs_bad_request'),
+    (_body(nodes=['n1', 'n3']), 'cetrafs_node_offline'),
+])
+def test_a_format_refused_before_the_mark_is_in_the_audit_too(who, mgr, book, monkeypatch, body, code):
+    seen = []
+    monkeypatch.setattr(cetrafs_api, 'log_audit', lambda *a, **kw: seen.append(a[2]))
+    r = who['admin'].post(f'{BASE}/luns/{LAB}/format', json=body)
+    assert r.status_code in (400, 409) and r.get_json()['error_code'] == code, r.data
+    assert len(seen) == 1 and LAB in seen[0] and f'refused ({code}' in seen[0], seen
+    assert book['opened'] == []
+
+
+def test_the_audit_of_a_wwid_out_of_shape_does_not_repeat_it(who, mgr, book, monkeypatch):
+    seen = []
+    monkeypatch.setattr(cetrafs_api, 'log_audit', lambda *a, **kw: seen.append(a[2]))
+    r = who['admin'].post(f'{BASE}/luns/forged!wwid/format', json=_body(confirm='forged!wwid'))
+    assert r.status_code == 400 and r.get_json()['error_code'] == 'cetrafs_bad_request', r.data
+    assert len(seen) == 1 and '(not a WWID)' in seen[0] and 'forged' not in seen[0]

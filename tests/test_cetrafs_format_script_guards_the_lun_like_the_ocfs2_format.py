@@ -207,6 +207,34 @@ def test_a_lun_that_held_data_at_an_end_says_how_to_clear_it(node, end):
     assert 'first and last 16 MiB' in res['error'] and node.called('mkfs.cetra') == []
 
 
+@pytest.mark.parametrize('end', ['head', 'tail'])
+def test_a_read_of_an_end_that_fails_is_no_data_and_says_nothing_of_clearing(node, end):
+    # dd stops on an I/O error: the LUN is refused, but nothing says it held data
+    node.set('readfail-sdp')
+    _r, res = _format(node)
+    assert res['error_code'] == 'refused' and f'{end}: the read failed' in res['hits'], res['hits']
+    assert 'not zero' not in res['error'] and 'held data' not in res['error']
+    assert node.called('mkfs.cetra') == []
+
+
+@pytest.mark.parametrize('rc', ['126', '127', '137'])
+def test_a_cetrafs_id_that_cannot_run_refuses_the_format_as_unreadable(node, rc):
+    node.set('cid-rc', rc)
+    _r, res = _format(node)
+    assert res['error_code'] == 'unreadable' and res['step'] == 'check' and res['formatted'] is False
+    assert node.called('mkfs.cetra') == []
+
+
+def test_an_answer_without_its_result_line_may_have_formatted():
+    # the login broke off or timed out once the script ran: what came says nothing of what came after
+    for rc, out in ((255, ''), (124, ''), (124, 'step check\ndev sdp 4294967296\n'), (0, 'step check\n'),
+                    (3, 'step dry\ndry rc 0\n')):
+        res = cetrafs.format_result(rc, out)
+        assert res['error_code'] == 'unexpected' and res['formatted'] is None, (rc, out)
+    # a refusal of the check said so: nothing was written
+    assert cetrafs.format_result(255, 'step check\nPP_ERR refused\n')['formatted'] is False
+
+
 def test_a_refusal_for_another_reason_says_nothing_of_clearing_the_lun():
     res = cetrafs.format_result(0, 'step check\nhit holder dm-9 of sdo\nPP_ERR refused\n')
     assert res['error'] == 'the LUN is in use or not empty on the node: holder dm-9 of sdo'

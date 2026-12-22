@@ -65,6 +65,7 @@ _STUBS = {
         for a; do case $a in skip=*) off=${a#skip=} ;; if=*) dev=${a#if=} ;; esac; done
         d=$(basename "$(readlink -f -- "$dev")")
         [ -e "$STATE/hang-$d" ] && sleep 30
+        if [ -e "$STATE/readfail-$d" ]; then head -c 4096 /dev/zero; echo 'dd: Input/output error' >&2; exit 1; fi
         if [ -e "$STATE/data-$d-$off" ]; then head -c 16777216 /dev/urandom; else head -c 16777216 /dev/zero; fi''',
     'mkfs.cetra': '''
         printf '%s\\n' "$*" >> "$CALLS/mkfs.cetra"
@@ -100,6 +101,7 @@ _STUBS = {
 
 _CID = '''#!/bin/bash
 echo "$*" >> "$CALLS/cetrafs_id"
+[ -f "$STATE/cid-rc" ] && exit "$(cat "$STATE/cid-rc")"
 d=$(basename "$(readlink -f -- "$1")")
 if [ -f "$STATE/cid-$d" ]; then cat "$STATE/cid-$d"; exit 0; fi
 exit 1
@@ -333,6 +335,9 @@ def test_a_node_without_cetrafs_tools_cannot_say_a_lun_is_empty(tmp_path):
     (lambda n: n.set('blkid-sdo', 'TYPE=ocfs2\n'), 'ocfs2'),
     (lambda n: n.write('sys/kernel/config/cluster/pp1/heartbeat/AB12/dev', 'sdo\n'), 'ocfs2'),
     (lambda n: n.set('hang-sdo') or n.set('hang-sdp'), 'signature_unread'),
+    # a cetrafs_id that cannot run (127) or was killed says nothing, it never reads as "no cetrafs"
+    (lambda n: n.set('cid-rc', '127'), 'signature_unread'),
+    (lambda n: n.set('cid-rc', '137'), 'signature_unread'),
 ])
 def test_what_uses_the_lun_on_one_node_blocks_it_with_that_node_named(two, make, code):
     make(two[1])
@@ -406,3 +411,17 @@ def test_an_answer_cut_short_reads_as_a_node_not_read(two):
     luns, _c = cetrafs.lun_list(['n1', 'n2'], {'n1': f, 'n2': two[1].read()}, cluster_size=2)
     lab = next(x for x in luns if x['wwid'] == LAB)
     assert ('node_unreadable', 'n1') in {(r['code'], r['node']) for r in lab['reasons']}
+
+
+def test_a_device_started_at_the_end_of_the_signature_budget_still_gets_its_reads():
+    # three reads of 6 s each after the last start: a section ended by its timeout leaves the
+    # signatures of every LUN of the node unread
+    secs = {name: t for name, t, _cap, _fn in cetrafs._LUN_SECTIONS}
+    assert secs['sigs'] >= cetrafs.LUN_SIG_BUDGET + 3 * 6
+    assert cetrafs.LUNS_SCRIPT.count('_bnd ') >= 3 and '_bnd cid 6 ' in cetrafs.LUNS_SCRIPT
+
+
+def test_a_cetrafs_id_that_says_no_cetrafs_with_its_own_exit_leaves_the_lun_empty(two):
+    # the stub says 1 for a device without cetrafs, as a udev helper does: that is an answer
+    luns, _c, _f = _list(two)
+    assert luns[LAB]['state'] == 'empty', luns[LAB]['reasons']

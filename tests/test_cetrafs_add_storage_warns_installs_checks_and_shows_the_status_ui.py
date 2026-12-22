@@ -619,6 +619,8 @@ def _refusals():
     out += cetrafs_flows.precheck('pve4', facts['pve4'], {'ok': True, 'facts': {'device': 'yes', 'fstype': 'cetrafs', 'uuid': UUID,
                                                                                 'link': 'other', 'used_at': '-', 'mp': '-', 'conf': 'no'}}, SHIP)
     out += [{'node': None, 'code': 'uuid_differs', 'text': 'The nodes see different cetrafs volumes at that path: a, b'},
+            {'node': None, 'code': 'uuid_changed', 'text': 'The nodes see the cetrafs volume a at that path, not b: '
+                                                          'read the LUNs again'},
             {'node': 'pve4', 'code': 'a_code_from_later', 'text': 'said by the server for pve4'}]
     return out
 

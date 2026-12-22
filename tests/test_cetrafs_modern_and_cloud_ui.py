@@ -161,13 +161,13 @@ def browser():
 def open_app(browser):
     apps = []
 
-    def _open(layout='modern', extra=None, public=False, **kw):
+    def _open(layout='modern', extra=None, public=False, storage=None, **kw):
         reads = {('GET', f'{C1}/datacenter/storage'): (200, LIST),
                  ('GET', f'{C1}/ocfs2/status'): (200, {'domains': []}),
                  ('GET', DS): (200, MENU),
                  ('GET', f'{CX}/status'): (200, _status(public=public))}
         reads.update(extra or {})
-        app = _GuardApp(browser, _DcServer(layout=layout, extra=reads, **kw))
+        app = _GuardApp(browser, _DcServer(layout=layout, extra=reads, **kw), storage=storage)
         apps.append(app)
         return app
     yield _open
@@ -513,6 +513,29 @@ def test_runtime_cloud_shows_the_answer_without_cluster_admin(open_app):
     _no_raw_keys(panel)
     _shot(app, 'cetrafs_cloud_public', panel)
     assert not app.errors, app.errors
+
+
+def test_runtime_cloud_gives_every_tone_a_colour_and_darker_ones_on_its_light_theme(open_app):
+    # a neutral cell (a kernel cetrafs is built for) is muted instead of left without a style, and
+    # on the white card of the light theme each tone takes its darker shade (BP_CLOUD_TONE's)
+    looks = {'dark': {'neutral': 'rgb(138, 164, 184)', 'error': 'rgb(248, 113, 113)', 'warning': 'rgb(224, 168, 46)'},
+             'light': {'neutral': 'rgb(71, 85, 105)', 'error': 'rgb(185, 28, 28)', 'warning': 'rgb(133, 77, 14)'}}
+    for theme, want in looks.items():
+        app = open_app(layout='cloud', storage={'pegaprox-cloud-theme': theme})
+        page, panel = _cloud_panel(app)
+        assert page.evaluate('document.body.dataset.cloudTheme') == theme
+        panel.locator('[data-cloud-cetra-read]').click()
+        nodes = panel.locator('[data-cloud-cetra-nodes]')
+        nodes.wait_for(timeout=8000)
+        color = lambda loc: loc.evaluate('e => getComputedStyle(e).color')
+        cell = lambda node, k: nodes.locator(f'[data-cloud-cetra-node="{node}"] [data-cloud-cetra-cell="{k}"]')
+        got = {'neutral': color(cell('pve1', 'kernel')), 'error': color(cell('pve2', 'kernel')), 'warning': color(cell('pve4', 'next'))}
+        assert got == want, (theme, got)
+        # the warning on top and the edge of the card are the error tone
+        assert color(panel.locator('[data-cloud-cetra-warn]')) == want['error'], theme
+        assert panel.evaluate('e => getComputedStyle(e).borderLeftColor') == want['error'], theme
+        _shot(app, f'cetrafs_cloud_{theme}', panel)
+        assert not app.errors, app.errors
 
 
 def test_runtime_cloud_says_a_busy_or_failed_read(open_app):
