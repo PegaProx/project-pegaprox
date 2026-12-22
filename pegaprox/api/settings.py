@@ -1558,6 +1558,17 @@ def serve_sw():
     resp.headers['Service-Worker-Allowed'] = '/'
     return resp
 
+def _at_rest_or_error():
+    """The post-quantum grade at rest (pegaprox/utils/pq_at_rest.py), or why it failed."""
+    try:
+        from pegaprox.utils.pq_at_rest import at_rest_status
+        return at_rest_status()
+    except Exception as e:
+        # the reason stays in the log, as for the key exchange
+        logging.warning(f"[SETTINGS] at-rest status failed: {e}")
+        return {'error': 'The check failed, the PegaProx log has the reason'}
+
+
 @bp.route('/api/settings/server', methods=['GET'])
 @require_auth(perms=['admin.settings'])
 def get_server_settings():
@@ -1586,6 +1597,9 @@ def get_server_settings():
         # reason stays in the log: an exception of the config reader can quote the file
         logging.warning(f"[SETTINGS] key exchange status failed: {e}")
         settings['key_exchange'] = {'error': 'The check failed, the PegaProx log has the reason'}
+    # MK Dec 2026 - and the same for what is stored here: the database, its sealed fields, the
+    # keys and the legacy files (pegaprox/utils/pq_at_rest.py). Read only, like the above
+    settings['at_rest'] = _at_rest_or_error()
     # Don't return actual cert/key content or sensitive passwords
     # Mask SMTP password if set
     if settings.get('smtp_password'):

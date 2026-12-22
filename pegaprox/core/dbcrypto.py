@@ -215,6 +215,98 @@ def file_state(db_path: str) -> str:
     return 'plain' if head == _SQLITE_MAGIC else 'encrypted'
 
 
+CIPHER = 'AES-256-CBC + HMAC-SHA512 (SQLCipher 4)'
+
+
+def at_rest_state(db_path: str) -> dict:
+    """MK Dec 2026 - the database files at rest, for the post-quantum status
+    (pegaprox/utils/pq_at_rest.py). engine is what `db_path` is: 'sqlcipher' (AES-256, post
+    quantum grade) or 'sqlite' (plain, the gap). The other database of its directory
+    (syslog.db) counts too where it is there. post_quantum is None for a file this process
+    cannot read. Reasons in English, reason_code and reason_args for the UI to translate."""
+    folder = os.path.dirname(os.path.abspath(db_path))
+    first = os.path.basename(db_path)
+    names = [first] + [n for n in STATUS_DB_FILES if n != first]
+    files = {n: file_state(os.path.join(folder, n)) for n in names}
+    present = {n: s for n, s in files.items() if s not in ('missing', 'empty')}
+    plain = sorted(n for n, s in present.items() if s == 'plain')
+    odd = sorted(n for n, s in present.items() if s not in ('plain', 'encrypted'))
+    args = {'files': plain}
+    if odd:
+        pq, code, args = None, 'unreadable', {'files': odd}
+        why = f"{', '.join(odd)} cannot be read by this process"
+    elif BACKEND != 'sqlcipher':
+        pq = False
+        code = 'sqlcipher_does_not_load' if SQLCIPHER_ERROR else 'sqlcipher_missing'
+        args = {'files': plain, 'machine': platform.machine() or 'unknown',
+                'python': platform.python_version(), 'error': SQLCIPHER_ERROR}
+        why = (sqlcipher_problem() if SQLCIPHER_ERROR else
+               f"sqlcipher3 is not installed ({args['machine']}, Python {args['python']}), "
+               "the database is plain SQLite")
+    elif plain:
+        pq = False
+        if auto_encrypt_disabled():
+            code, why = 'opt_out', 'PEGAPROX_DISABLE_AUTO_ENCRYPT keeps it plain SQLite'
+        elif any(os.path.join(folder, n) in _CONVERSION_FAILED for n in plain):
+            code, why = 'conversion_failed', 'its encryption failed at this start, the next start tries again'
+        else:
+            code, why = 'not_converted', 'it is still plain SQLite, the next start encrypts it'
+    else:
+        pq, code, why = True, '', ''
+    if BACKEND == 'sqlcipher' and files[first] in ('encrypted', 'missing', 'empty'):
+        engine = 'sqlcipher'
+    else:
+        engine = 'sqlite' if files[first] in ('plain', 'missing', 'empty') else None
+    return {
+        'engine': engine,
+        'cipher': CIPHER if engine == 'sqlcipher' else None,
+        'post_quantum': pq,
+        'files': files,
+        'reason': why,
+        'reason_code': code,
+        'reason_args': args,
+    }
+
+
+# MK Dec 2026 - the INFO line at the import comes before logging is set up and nobody sees
+# it. A plain database is the one gap in the post-quantum grade at rest, so the start says it
+# once as a WARNING (ensure_db_encrypted runs after app.py has set up logging), tagged
+# [SECURITY] beside the [DBCRYPTO] lines about the package itself
+_PLAIN_SAID = False
+
+
+def _sqlcipher_fix() -> str:
+    """How this machine gets SQLCipher. requirements.txt has a package for Linux x86_64 and
+    aarch64, macOS and Windows; any other Linux machine (32-bit ARM first) builds it."""
+    machine = platform.machine()
+    if platform.system() == 'Linux' and machine not in ('x86_64', 'aarch64'):
+        return (f"pip has no SQLCipher package for {machine or 'this machine'}: run update.sh or "
+                "deploy.sh again, or build it in the install directory with `bash "
+                "packaging/sqlcipher3/install.sh venv/bin/python` (it needs gcc, libc6-dev, "
+                "libssl-dev and python3-dev; a sqlcipher3 that does not load is uninstalled first)")
+    return "Install the SQLCipher package of requirements.txt for this platform"
+
+
+def plain_warning(db_path: str) -> str:
+    """The WARNING for a database that stays plain SQLite because SQLCipher is missing."""
+    why = sqlcipher_problem() if SQLCIPHER_ERROR else (
+        f"sqlcipher3 is not installed ({platform.machine() or 'unknown machine'}, "
+        f"Python {platform.python_version()}).")
+    return (f"[SECURITY] {os.path.abspath(db_path)} is plain SQLite, not encrypted as a whole: "
+            f"{why} Passwords, keys and tokens in it stay sealed with AES-256-GCM, but hosts, "
+            "users, the audit log and the sessions can be read from a copy of the file. "
+            f"{_sqlcipher_fix()} (docs/SECURITY.md, Database encryption per platform) and "
+            "restart: the next start encrypts it.")
+
+
+def _say_plain(db_path: str) -> None:
+    global _PLAIN_SAID
+    if _PLAIN_SAID:
+        return
+    _PLAIN_SAID = True
+    _LOG.warning("%s", plain_warning(db_path))
+
+
 def backend_status() -> dict:
     """What `pegaprox_multi_cluster.py --keystore-status` prints for the databases.
 
@@ -239,7 +331,7 @@ def backend_status() -> dict:
     return {
         'backend': BACKEND,
         'encrypted_at_rest': encrypted,
-        'cipher': 'AES-256-CBC + HMAC-SHA512 (SQLCipher 4)' if BACKEND == 'sqlcipher' else None,
+        'cipher': CIPHER if BACKEND == 'sqlcipher' else None,
         'files': files,
         'note': note,
         'sqlcipher_error': SQLCIPHER_ERROR,
@@ -895,6 +987,8 @@ def ensure_db_encrypted(db_path: str) -> dict:
         # No sqlcipher3 → can't encrypt anyway. Field-level encryption still applies.
         _purge_plain_copies(db_path)
         _AUTO_MIG_DONE.add(db_path)
+        # never a refusal: a 32-bit ARM box without the package runs on, and says so
+        _say_plain(db_path)
         return {'action': 'no-backend',
                 'reason': 'sqlcipher3 does not load' if SQLCIPHER_ERROR else 'sqlcipher3 not installed'}
 

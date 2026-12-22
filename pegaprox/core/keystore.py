@@ -12,7 +12,8 @@ Order of precedence (highest first):
   4. /etc/pegaprox/secret.key   — system-service install default
   5. ~/.config/pegaprox/secret.key — user install default
   6. CONFIG_DIR/.pegaprox.key   - legacy fallback (deprecation-warned); the same file is
-                                  the Fernet key core/db.py reads old fields with
+                                  the Fernet key core/db.py reads old fields with (read only
+                                  since Dec 2026, each start seals them again with AES-256-GCM)
 
 All file-based candidates must be chmod 0600 (owner-only) or 0640 (owner +
 group-read, which is what the system-service install uses so the systemd
@@ -135,6 +136,32 @@ def health_status() -> dict:
         field = 'recommendation' if st['ok'] else 'message'
         st[field] = f'{st[field]} {problem}' if st.get(field) else problem
     return st
+
+
+def at_rest_key_status() -> dict:
+    """MK Dec 2026 - the master key for the post-quantum status (pegaprox/utils/pq_at_rest.py),
+    read only like health_status. It is 32 random bytes: SQLCipher takes it whole as its
+    AES-256 key and the sealed files a key derived from it. A 256-bit symmetric key keeps
+    128-bit work against Grover's search, so the tier says where it is kept, not how strong."""
+    st = _key_status()
+    if st.get('source') == 'error':
+        # the resolver's words can name key paths: they stay in the log, as for the key exchange
+        _LOG.warning("[KEYSTORE] at-rest status: the master key cannot be read: %s", st.get('message'))
+        return {'tier': None, 'source': 'error', 'is_legacy': False, 'bits': None,
+                'post_quantum': None, 'reason': 'the key store refused the key, the PegaProx log has the reason',
+                'reason_code': 'key_error', 'reason_args': {}}
+    found = bool(st.get('ok'))
+    return {
+        'tier': st.get('tier') if found else None,
+        'source': st.get('source'),
+        'is_legacy': bool(st.get('is_legacy')),
+        'bits': 256 if found else None,
+        'post_quantum': True,
+        'reason': ("a 256-bit symmetric key: Grover's search leaves 128-bit work" if found else
+                   'no master key yet; the field key is 256-bit symmetric as well'),
+        'reason_code': 'symmetric_256' if found else 'no_master_key',
+        'reason_args': {},
+    }
 
 
 def _key_status() -> dict:
