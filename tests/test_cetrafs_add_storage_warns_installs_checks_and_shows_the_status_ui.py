@@ -2,11 +2,12 @@
 
 PegaProx mounts a cetrafs volume itself and Proxmox VE sees a directory storage. Add Storage
 offers CetraFS with an Experimental badge; picking it shows the red warning, a link to the guide
-and an acknowledgement that has to be ticked before Add, the install and the CAW check go out.
-The form has the id, the device by a stable path (the server's check), the snapshot mode (qcow2,
-or a volume chain on request, where falloc and full are not offered), the preallocation and the
-nodes, and posts to the datastore route. A refusal names every node's reason in words, a step
-that failed names the step, the unit's journal and what the rollback could not take back.
+and an acknowledgement that has to be ticked before anything goes out, then the guided add
+(each of its steps in test_cetrafs_add_wizard_ui.py). Its last step has the id, the snapshot mode
+(qcow2, or a volume chain on request, where falloc and full are not offered) and the
+preallocation, and posts the nodes and the stable path picked to the datastore route. A refusal
+names every node's reason in words, a step that failed names the step, the unit's journal and
+what the rollback could not take back.
 
 Datacenter > Storage shows a CetraFS block that reads the status only when asked: every item code
 in words with its severity, the datastores, the confs left over and the storages of the upstream
@@ -23,7 +24,6 @@ import os
 import re
 import shutil
 import subprocess
-import time
 
 import pytest
 
@@ -172,9 +172,15 @@ def test_every_code_the_server_can_send_has_words():
     codes |= {c for c in re.findall(r"'error_code': '(cetrafs_\w+)'", api)
               if c not in ('cetrafs_read_busy', 'cetrafs_install_busy', 'cetrafs_caw_busy', 'cetrafs_scripts_busy')}
     change = set(_js_map(DC, 'CETRA_CHANGE_ERR'))
-    assert codes - change == {'cetrafs_add_failed', 'cetrafs_remove_failed'}, codes - change
-    add, rem = (flows[flows.index('def add_datastore('):flows.index('def remove_datastore(')],
-                flows[flows.index('def remove_datastore('):])
+    # the restart of a mount has its words in the CetraFS view (cr_cetrafs.js), the format of a LUN in the
+    # guided add (test_cetrafs_add_wizard_ui.py); a failed one by its step
+    restart = set(_js_map(_read('web', 'src', 'cr_cetrafs.js'), 'CR_CETRA_RS_ERR'))
+    fmt = set(_js_map(DC, 'CETRA_FMT_ERR'))
+    assert codes - change - restart - fmt == {'cetrafs_add_failed', 'cetrafs_remove_failed', 'cetrafs_restart_failed',
+                                              'cetrafs_format_failed'}, codes - change - restart - fmt
+    # the remove ends where the guests of the datastores begin (the restart has its own steps)
+    rs = flows.index('def remove_datastore(')
+    add, rem = flows[flows.index('def add_datastore('):rs], flows[rs:flows.index('\n# ---', rs)]
     steps = {f'add:{s}' for s in re.findall(r"step='(\w+)'", add)} | {f'remove:{s}' for s in re.findall(r"step='(\w+)'", rem)}
     fail = _js_map(DC, 'CETRA_FAIL_STEP')
     assert set(fail) == steps == {'add:mount', 'add:storage', 'add:verify', 'remove:disable', 'remove:stop',
@@ -263,7 +269,7 @@ def test_every_icon_the_cetrafs_parts_draw_exists():
 def test_the_bundle_carries_it():
     bundle = _read('web', 'index.html')
     for needle in ('data-cetra-banner', 'data-cetra-install-confirm', 'data-cetra-caw-result', 'data-cr-dc-cetrafs',
-                   'data-cetra-status', 'function CrDcCetrafs', 'function CetrafsStorageFields', 'function CrDcCetraRemove',
+                   'data-cetra-status', 'function CrDcCetrafs', 'function CetrafsAddWizard', 'function CrDcCetraRemove',
                    'storage/cetrafs/status', 'storage/cetrafs/datastores', 'storage/cetrafs/scripts', 'data-cetra-outcome'):
         assert needle in bundle, needle
 
@@ -356,6 +362,9 @@ SHOTS = os.environ.get('PEGAPROX_CETRA_SHOTS')
 ADDED = {'success': True, 'storage': NEW, 'device': DEVICE, 'uuid': UUID, 'path': f'/mnt/pve/{NEW}',
          'nodes': ['pve1', 'pve2', 'pve4'], 'skipped': [], 'snapshot_mode': 'qcow2', 'preallocation': 'metadata',
          'experimental': True, 'results': []}
+CAW_YES = {'caw': 'yes', 'probe_rc': 0, 'lines': ['atomic'], 'error_code': None, 'error': None, 'node': 'pve1', 'device': DEVICE}
+# the nodes of the scene that can take a datastore: pve2 runs 6.8, pve3 is offline
+READY = ['pve1', 'pve4']
 
 
 @pytest.fixture(scope='module')
@@ -387,7 +396,11 @@ def open_app(browser):
         reads = {('GET', f'{C1}/datacenter/storage'): (200, LIST),
                  ('GET', f'{C1}/ocfs2/status'): (200, {'domains': []}),
                  ('POST', DS): (200, ADDED),
-                 ('GET', f'{CX}/status'): (200, _status())}
+                 ('GET', f'{CX}/status'): (200, _status()),
+                 # the guided add: no LUN in the list, the path is typed, and the check says yes
+                 ('GET', f'{CX}/luns'): (200, {'nodes': {n: {'readable': True, 'error': None} for n in ('pve1', 'pve2', 'pve4')},
+                                               'luns': [], 'experimental': True}),
+                 ('POST', f'{CX}/caw-probe'): (200, CAW_YES)}
         reads.update(extra or {})
         app = _GuardApp(browser, _DcServer(layout=layout, extra=reads, **kw))
         apps.append(app)
@@ -444,13 +457,36 @@ def _dialog(app):
 
 
 def _add_button(page):
-    return page.locator('button', has_text=re.compile(r'^\s*Add\s*$')).last
+    return page.locator('[data-cetra-wiz-add]')
+
+
+def _to_check(page, form):
+    """The guided add up to its check: the acknowledgement, the nodes the status calls ready, DEVICE typed."""
+    form.locator('[data-cetra-ack]').check()
+    form.locator('[data-cetra-wiz-status="ok"]').wait_for(timeout=8000)
+    for li in form.locator('[data-cetra-wiz-node]').all():
+        box = li.locator('[data-cetra-node-pick]')
+        if li.get_attribute('data-cetra-wiz-node-state') != 'ready' and box.is_checked():
+            box.uncheck()
+    form.locator('[data-cetra-wiz-next]').click()
+    form.locator('[data-cetra-wiz-step="lun"]').wait_for(timeout=8000)
+    if not form.locator('[data-cetra-device]').count():
+        form.locator('[data-cetra-typed-open]').click()
+    form.locator('[data-cetra-device]').fill(DEVICE)
+    form.locator('[data-cetra-wiz-next]').click()
+    form.locator('[data-cetra-wiz-step="check"]').wait_for(timeout=8000)
+
+
+def _to_add(page, form):
+    _to_check(page, form)
+    form.locator('[data-cetra-caw-result="yes"]').wait_for(timeout=8000)
+    form.locator('[data-cetra-wiz-next]').click()
+    form.locator('[data-cetra-wiz-step="add"]').wait_for(timeout=8000)
 
 
 def _fill_form(page, form, sid=NEW):
-    page.locator('input[placeholder="storage-name"]').fill(sid)
-    form.locator('[data-cetra-device]').fill(DEVICE)
-    form.locator('[data-cetra-ack]').check()
+    _to_add(page, form)
+    form.locator('[data-cetra-id]').fill(sid)
 
 
 def _posts(app, path):
@@ -475,26 +511,27 @@ def test_runtime_the_dialog_warns_and_add_waits_for_the_acknowledgement(open_app
     assert form.locator('[data-cetra-node-pick="pve1"]').count() == 1
     assert form.locator('[data-cetra-node-pick="pve3"]').is_disabled()
     assert page.locator('option', has_text='All (No restrictions)').count() == 0
-    assert EN['cetraNodesModule'] in form.inner_text()
-    # no source choice, no mount path, no content, no mount options any more
-    for gone in ('[data-cetra-source]', '[data-cetra-lun]', '[data-cetra-path]', '[data-cetra-content]', '[data-cetra-options]'):
+    # no source choice, no mount path, no content, no mount options; the id comes in the last step
+    for gone in ('[data-cetra-source]', '[data-cetra-path]', '[data-cetra-content]', '[data-cetra-options]'):
         assert form.locator(gone).count() == 0, gone
+    assert page.locator('input[placeholder="storage-name"]').count() == 0
+    # nothing goes on before the acknowledgement
+    form.locator('[data-cetra-wiz-status="ok"]').wait_for(timeout=8000)
+    assert form.locator('[data-cetra-wiz-next]').is_disabled()
+    _shot(app, 'cetrafs_add_storage_banner_cr')
+    _to_add(page, form)
     add = _add_button(page)
     page.locator('input[placeholder="storage-name"]').fill(NEW)
     assert _fill('cetraMountAt', id=NEW) in form.locator('[data-cetra-id-hint]').inner_text()
-    dev = form.locator('[data-cetra-device]')
-    dev.fill('/dev/sdb')
-    assert form.locator('[data-cetra-device-hint="bad"]').count() == 1
-    assert 'Never /dev/sdX or /dev/dm-N' in form.locator('[data-cetra-device-hint]').inner_text()
-    dev.fill(DEVICE)
-    assert form.locator('[data-cetra-device-hint="bad"]').count() == 0
-    assert 'mkfs.cetra' in form.locator('[data-cetra-format]').inner_text()
-    # the defaults of the server
+    # the defaults of the server, under Options
+    form.locator('[data-cetra-more]').click()
     assert form.locator('[data-cetra-snapshot]').input_value() == 'qcow2'
     assert form.locator('[data-cetra-prealloc]').input_value() == 'metadata'
     assert EN['cetraSnapQcow2Hint'] in form.inner_text() and EN['cetraPreMetadataHint'] in form.inner_text()
+    assert not add.is_disabled()
+    # the acknowledgement taken back holds the add
+    form.locator('[data-cetra-ack]').uncheck()
     assert add.is_disabled()
-    _shot(app, 'cetrafs_add_storage_banner_cr')
     form.locator('[data-cetra-ack]').check()
     assert not add.is_disabled()
     _no_raw_keys(form)
@@ -502,12 +539,13 @@ def test_runtime_the_dialog_warns_and_add_waits_for_the_acknowledgement(open_app
     # the dialog closes, says it, and reads the status for the new datastore
     page.get_by_text(_fill('cetraAdded', id=NEW, nodes='pve1, pve2, pve4')).first.wait_for(timeout=5000)
     assert _posts(app, DS) == [{'experimental_ack': True, 'storage': NEW, 'device': DEVICE, 'snapshot_mode': 'qcow2',
-                                'preallocation': 'metadata'}]
+                                'preallocation': 'metadata', 'nodes': READY}]
     # nothing goes to the generic create any more
     assert _posts(app, f'{C1}/datacenter/storage') == []
     assert form.count() == 0
     page.locator('[data-cr-cetra-items]').wait_for(timeout=8000)
-    assert len(_gets(app, f'{CX}/status')) == 1
+    # read when the first step opened, and again after the add
+    assert len(_gets(app, f'{CX}/status')) == 2
     assert not app.errors, app.errors
 
 
@@ -515,6 +553,7 @@ def test_runtime_volume_chain_takes_no_falloc_or_full_and_the_nodes_go_as_a_list
     app = open_app()
     page, form = _dialog(app)
     _fill_form(page, form)
+    form.locator('[data-cetra-more]').click()
     pre = form.locator('[data-cetra-prealloc]')
     pre.select_option('falloc')
     assert EN['cetraPreFallocHint'] in form.inner_text()
@@ -526,35 +565,43 @@ def test_runtime_volume_chain_takes_no_falloc_or_full_and_the_nodes_go_as_a_list
     assert EN['cetraSnapChainHint'] in form.inner_text()
     assert form.locator('[data-cetra-prealloc-chain]').inner_text() == EN['cetraPreChainNo']
     pre.select_option('off')
-    form.locator('[data-cetra-node-pick="pve1"]').check()
-    form.locator('[data-cetra-node-pick="pve2"]').check()
+    # the summary says what goes out
+    assert form.locator('[data-cetra-sum="snapshot"]').inner_text() == EN['cetraSnapChain']
+    assert form.locator('[data-cetra-sum="prealloc"]').inner_text() == EN['cetraPreOff']
     _add_button(page).click()
     page.get_by_text(_fill('cetraAdded', id=NEW, nodes='pve1, pve2, pve4')).first.wait_for(timeout=5000)
     assert _posts(app, DS) == [{'experimental_ack': True, 'storage': NEW, 'device': DEVICE, 'snapshot_mode': 'volume-chain',
-                                'preallocation': 'off', 'nodes': ['pve1', 'pve2']}]
+                                'preallocation': 'off', 'nodes': READY}]
     assert not app.errors, app.errors
 
 
 def test_runtime_an_id_the_server_refuses_or_has_keeps_add_off(open_app):
     app = open_app()
     page, form = _dialog(app)
-    form.locator('[data-cetra-ack]').check()
-    form.locator('[data-cetra-device]').fill(DEVICE)
+    _to_add(page, form)
     name = page.locator('input[placeholder="storage-name"]')
-    for sid, hint in (('bundle', 'bad'), ('x', 'bad'), ('san-', 'bad'), ('local', 'taken'), (SID, 'taken')):
+    for sid, hint in (('bundle', 'bad'), ('x', 'bad'), ('san-', 'bad'), ('local', 'taken'), (SID, 'taken'), (PLUGIN, 'taken')):
         name.fill(sid)
         assert form.locator(f'[data-cetra-id-hint="{hint}"]').count() == 1, sid
-        assert _add_button(page).is_disabled() or hint == 'bad', sid
-    # an id the server would refuse is said before anything goes out
-    name.fill('bundle')
-    _add_button(page).click()
-    page.wait_for_timeout(300)
-    # a storage of the plugin type opened here is not a form: PegaProx does not manage it
-    name.fill(PLUGIN)
+        # an id the server would refuse never goes out
+        assert _add_button(page).is_disabled(), sid
+    assert _posts(app, DS) == []
+    form.locator('[data-cetra-wiz-cancel]').click()
+    form.wait_for(state='detached', timeout=5000)
+    # a storage of the plugin type opened for an edit is not a form: PegaProx does not manage it
+    page.locator(f'[data-cr-dc-stor-edit="{PLUGIN}"]').click()
+    form = page.locator('[data-cetra-form]')
+    form.wait_for(timeout=5000)
     note = form.locator('[data-cetra-plugin-edit]')
     assert _fill('cetraPluginEdit', id=PLUGIN) in note.inner_text()
     assert note.locator('a').get_attribute('href').endswith('#storages-of-the-upstream-plugin')
-    assert form.locator('[data-cetra-device]').count() == 0 and _add_button(page).is_disabled()
+    assert form.locator('[data-cetra-banner]').count() == 1 and form.locator('[data-cetra-wiz-steps]').count() == 0
+    assert form.locator('[data-cetra-device]').count() == 0 and _add_button(page).count() == 0
+    reads = len(_gets(app, f'{CX}/status'))
+    page.wait_for_timeout(300)
+    assert len(_gets(app, f'{CX}/status')) == reads
+    form.locator('[data-cetra-wiz-cancel]').click()
+    form.wait_for(state='detached', timeout=5000)
     assert _posts(app, DS) == []
     assert not app.errors, app.errors
 
@@ -572,6 +619,8 @@ def _refusals():
     out += cetrafs_flows.precheck('pve4', facts['pve4'], {'ok': True, 'facts': {'device': 'yes', 'fstype': 'cetrafs', 'uuid': UUID,
                                                                                 'link': 'other', 'used_at': '-', 'mp': '-', 'conf': 'no'}}, SHIP)
     out += [{'node': None, 'code': 'uuid_differs', 'text': 'The nodes see different cetrafs volumes at that path: a, b'},
+            {'node': None, 'code': 'uuid_changed', 'text': 'The nodes see the cetrafs volume a at that path, not b: '
+                                                          'read the LUNs again'},
             {'node': 'pve4', 'code': 'a_code_from_later', 'text': 'said by the server for pve4'}]
     return out
 
@@ -786,10 +835,14 @@ def test_runtime_install_caw_and_add_wait_for_their_permissions(open_app):
     app = open_app(admin=False, permissions=['storage.view', 'storage.create', 'cluster.view', 'node.view', 'vm.view'])
     page, form = _dialog(app)
     assert form.locator('[data-cetra-needs-settings]').inner_text() == EN['cetraNeedsSettings']
-    assert form.locator('[data-cetra-install-open]').count() == 0 and form.locator('[data-cetra-caw]').count() == 0
+    assert form.locator('[data-cetra-install-open]').count() == 0
     assert form.locator('[data-cetra-needs-add]').inner_text() == EN['cetraNeedsAdd']
-    _fill_form(page, form)
-    assert _add_button(page).is_disabled()
+    # the check is as far as the add goes without admin.settings
+    _to_check(page, form)
+    assert form.locator('[data-cetra-wiz-needs="settings"]').inner_text() == EN['cetraNeedsSettings']
+    assert form.locator('[data-cetra-caw]').count() == 0 and form.locator('[data-cetra-wiz-next]').is_disabled()
+    page.wait_for_timeout(300)
+    assert _posts(app, f'{CX}/caw-probe') == [] and _add_button(page).count() == 0
     assert not app.errors, app.errors
 
 
@@ -798,36 +851,30 @@ def test_runtime_the_caw_check_says_yes_no_or_unknown_with_the_probe_lines(open_
     app = open_app(extra={('POST', f'{CX}/caw-probe'): (200, {'caw': 'no', 'probe_rc': 1, 'lines': probe, 'error_code': None,
                                                               'error': None, 'node': 'pve1', 'device': DEVICE})})
     page, form = _dialog(app)
+    _to_check(page, form)
     caw = form.locator('[data-cetra-caw]')
-    form.locator('[data-cetra-device]').fill(DEVICE)
-    assert caw.locator('[data-cetra-caw-device]').input_value() == DEVICE
-    caw.locator('[data-cetra-caw-node]').select_option('pve1')
-    go = caw.locator('[data-cetra-caw-go]')
-    assert go.is_disabled()
-    form.locator('[data-cetra-ack]').check()
-    go.click()
+    # it runs by itself, on the first picked node
     caw.locator('[data-cetra-caw-result="no"]').wait_for(timeout=5000)
     assert _posts(app, f'{CX}/caw-probe') == [{'node': 'pve1', 'device': DEVICE, 'experimental_ack': True}]
     assert EN['cetraCawNo'] in caw.inner_text()
     assert caw.locator('[data-cetra-caw-lines]').inner_text() == '\n'.join(probe)
+    go = caw.locator('[data-cetra-caw-go]')
     app.server.extra[('POST', f'{CX}/caw-probe')] = (200, {'caw': 'unknown', 'probe_rc': None, 'lines': [], 'error_code': 'module-missing',
                                                           'error': 'x', 'node': 'pve1', 'device': DEVICE})
     go.click()
     caw.locator('[data-cetra-caw-result="unknown"]').wait_for(timeout=5000)
     assert EN['cetraCawUnknown'] in caw.inner_text() and EN['cetraCawErrModule'] in caw.inner_text()
+    app.server.extra[('POST', f'{CX}/caw-probe')] = (409, {'error': 'busy', 'error_code': 'cetrafs_caw_busy'})
+    go.click()
+    caw.locator('[data-cetra-caw-error]').wait_for(timeout=5000)
+    assert caw.locator('[data-cetra-caw-error]').inner_text() == EN['cetraCawBusy']
     app.server.extra[('POST', f'{CX}/caw-probe')] = (200, {'caw': 'yes', 'probe_rc': 0, 'lines': ['atomic'], 'error_code': None,
                                                           'error': None, 'node': 'pve1', 'device': DEVICE})
     go.click()
     caw.locator('[data-cetra-caw-result="yes"]').wait_for(timeout=5000)
     assert EN['cetraCawYes'] in caw.inner_text()
-    # a typed device for the check alone, refused before it goes out when it is no stable path
-    caw.locator('[data-cetra-caw-device]').fill('/dev/sdc')
-    assert go.is_disabled()
-    app.server.extra[('POST', f'{CX}/caw-probe')] = (409, {'error': 'busy', 'error_code': 'cetrafs_caw_busy'})
-    caw.locator('[data-cetra-caw-device]').fill('/dev/mapper/san2')
-    go.click()
-    caw.locator('[data-cetra-caw-error]').wait_for(timeout=5000)
-    assert caw.locator('[data-cetra-caw-error]').inner_text() == EN['cetraCawBusy']
+    assert len(_posts(app, f'{CX}/caw-probe')) == 4
+    assert not form.locator('[data-cetra-wiz-next]').is_disabled()
     assert not app.errors, app.errors
 
 
@@ -1162,11 +1209,15 @@ def test_runtime_modern_lists_the_badge_and_reads_the_status(open_app):
     assert f'{SID2} (activating, enabled)' in mounts.locator('[data-cetra-confs]').inner_text()
     _no_raw_keys(panel)
     _shot(app, 'cetrafs_status_modern', panel)
-    # once read the list marks a datastore, and its delete only says where it is removed
+    # once read the list marks a datastore, and its delete opens the cetrafs remove (nothing is
+    # deleted before the id is typed); its edit stays off, as in Corporate
     sid_row = page.locator('tr').filter(has=page.locator(f'span.font-medium.text-white:text-is("{SID}")')).first
     assert sid_row.locator('[data-cetra-badge="ds"]').inner_text() == EN['cetraDsBadge']
-    sid_row.locator(f'button[title="{EN["delete"]}"]').click()
-    page.get_by_text(EN['cetraRemoveInCr']).first.wait_for(timeout=5000)
+    assert sid_row.locator(f'[data-cetra-ds-edit="{SID}"]').count() == 1
+    assert sid_row.locator('button[title="Edit"]').count() == 0
+    sid_row.locator(f'[data-cetra-ds-remove="{SID}"]').click()
+    page.locator(f'[data-cetra-rm="{SID}"]').wait_for(timeout=5000)
+    page.locator('[data-cetra-rm-cancel]').click()
     assert not [p for m, p in app.server.calls if m == 'DELETE']
     # the public answer as well
     app.server.extra[('GET', f'{CX}/status')] = (200, _status(public=True))
@@ -1209,24 +1260,12 @@ def test_runtime_the_datastore_lists_mark_a_storage_of_the_plugin_type(browser):
             app.close()
 
 
-def test_runtime_a_caw_answer_for_a_node_no_longer_picked_is_dropped(open_app):
-    # the check of pve1 is still running when pve2 is picked: its answer is not for pve2
-    key = ('POST', f'{CX}/caw-probe')
-    app = open_app(hold=[key], extra={key: (200, {'caw': 'yes', 'probe_rc': 0, 'lines': ['atomic'], 'error_code': None,
-                                                  'error': None, 'node': 'pve1', 'device': DEVICE})})
+def test_runtime_an_add_whose_row_the_database_refused_says_so(open_app):
+    # the datastore is there, PegaProx did not note it: the next status read does
+    app = open_app(extra={('POST', DS): (200, dict(ADDED, warnings=[f'PegaProx could not note {NEW} as its datastore']))})
     page, form = _dialog(app)
-    caw = form.locator('[data-cetra-caw]')
-    form.locator('[data-cetra-device]').fill(DEVICE)
-    caw.locator('[data-cetra-caw-node]').select_option('pve1')
-    form.locator('[data-cetra-ack]').check()
-    caw.locator('[data-cetra-caw-go]').click()
-    deadline = time.time() + 5
-    while time.time() < deadline and not app.server.held:
-        page.wait_for_timeout(50)
-    assert app.server.held
-    caw.locator('[data-cetra-caw-node]').select_option('pve2')
-    app.server.release()
-    page.wait_for_timeout(1500)
-    assert caw.locator('[data-cetra-caw-result]').count() == 0 and caw.locator('[data-cetra-caw-error]').count() == 0
-    assert not caw.locator('[data-cetra-caw-go]').is_disabled()
+    _fill_form(page, form)
+    _add_button(page).click()
+    page.get_by_text(_fill('cetraAdded', id=NEW, nodes='pve1, pve2, pve4')).first.wait_for(timeout=5000)
+    page.get_by_text(_fill('cetraRowNotNoted', id=NEW)).first.wait_for(timeout=5000)
     assert not app.errors, app.errors

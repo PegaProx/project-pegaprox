@@ -20,7 +20,8 @@ The scripts:
 
   STATUS   reads only, as root: packages, apt source and keyring, dkms, the module and its
            parameters, the mounts with the three lines of each one's /proc/fs/cetrafs/<dev>/info
-           (never the device: with queue_if_no_path a read of it can hang), the node bundle's
+           and the node lines of its cluster file (never the device: with queue_if_no_path a
+           read of it can hang), the node bundle's
            stamp, the datastore confs and the state of their units, whether the module watches
            a row of this node, the cetrafs sections of storage.cfg and, through the OCFS2
            probe's own reader, what the node boots next. key=value lines between a header and
@@ -36,13 +37,14 @@ The scripts:
 """
 
 import base64
+import collections
 import hashlib
 import logging
 import os
 import re
 import shlex
 
-from pegaprox.core import ocfs2_kernels, ocfs2_probe
+from pegaprox.core import ocfs2_eval, ocfs2_kernels, ocfs2_probe
 
 REPO_DEFAULT = 'https://cetrafs.com/apt-registry'
 KEY_DEFAULT = 'https://cetrafs.com/apt-registry/cetrafs.asc'
@@ -216,9 +218,10 @@ def ack_given(body):
 
 
 def add_params(body):
-    """({storage, device, nodes (list or None), snapshot_mode, preallocation}, None) of the body
-    of a datastore add, or (None, (status, error, code)). nodes left out is None: the flow
-    takes every online node that has the module for its running kernel."""
+    """({storage, device, nodes (list or None), snapshot_mode, preallocation, uuid}, None) of the
+    body of a datastore add, or (None, (status, error, code)). nodes left out is None: the flow
+    takes every online node that has the module for its running kernel. uuid (optional): the
+    volume the caller means, as the LUN list or the format named it; None when not said."""
     if not ack_given(body):
         return None, (409, 'cetrafs is highly experimental in PegaProx and not recommended for production use; '
                            'send experimental_ack: true to add the datastore anyway', 'cetrafs_experimental_needs_ack')
@@ -247,7 +250,14 @@ def add_params(body):
     if mode == 'volume-chain' and pre in ('falloc', 'full'):
         return bad(f'preallocation {pre} does not go with volume-chain snapshots: each snapshot would reserve '
                    f'the whole disk again; take metadata or off')
-    return {'storage': sid, 'device': dev, 'nodes': nodes, 'snapshot_mode': mode, 'preallocation': pre}, None
+    uuid = body.get('uuid')
+    if uuid is not None:
+        try:
+            uuid = check_uuid(uuid).lower()
+        except ValueError as e:
+            return bad(f'uuid: {e}')
+    return {'storage': sid, 'device': dev, 'nodes': nodes, 'snapshot_mode': mode, 'preallocation': pre,
+            'uuid': uuid}, None
 
 
 def mountpoint(sid):
@@ -912,16 +922,22 @@ if not BOOT_FUNCTION:
 # hangs (a path that is down and queues) that read waits with it, where no signal ends it: on a
 # real node a status of 90 s, the node unreadable. _info waits INFO_WAIT seconds for it and then
 # says hung, leaving the reader behind with nothing of the script open (stdin, stdout and stderr
-# point elsewhere), so the answer of the node is not held up.
+# point elsewhere), so the answer of the node is not held up. The cluster file of a mount (the
+# nodes the module sees on the volume) is read the same way: _info <dev> <file> <ERE> <lines>.
 INFO_WAIT = 5
-# all info reads of one status answer together, well inside STATUS_TIMEOUT: past it a mount is
-# said as not read
+# all info and cluster reads of one status answer together, well inside STATUS_TIMEOUT: past it a
+# mount is said as not read
 INFO_BUDGET = 40
+# MK Dec 2026 - node lines of one cluster file the status takes (the read stops one past, which
+# then reads as too many), and of all mounts of a node together: the answer stays far below
+# STATUS_OUT_MAX, where a cut one would make the whole node unreadable
+CLUSTER_ROWS = 64
+CLUSTER_MAX = 512
 INFO_FUNCTION = r"""_info() {
   local fd line st
   INFO=; INFO_RC=-
   exec {fd}< <(exec </dev/null 2>/dev/null
-    timeout -k 1 __WAIT__ grep -E '^(fenced|stopped|corruptions):' "/proc/fs/cetrafs/$1/info"
+    timeout -k 1 __WAIT__ grep -m "$4" -E -- "$3" "/proc/fs/cetrafs/$1/$2"
     echo "PP_INFO_RC $?")
   while :; do
     IFS= read -r -t __READ__ -u "$fd" line; st=$?
@@ -936,6 +952,23 @@ INFO_FUNCTION = r"""_info() {
 
 _STATUS_BODY = r"""export LC_ALL=C
 _p() { local v=${2//[![:print:]]/?}; printf '%s=%s\n' "$1" "${v:0:600}"; }
+# a node line of a cluster file as the answer carries it, "<id> <key=value>... [this]": only the
+# keys the status reads (the uuid stays on the node), and "bad" for a word that is no key=value
+_crow() {
+  local rest w words this=''
+  CROW=${1#node }; CROW=${CROW%%:*}
+  rest=${1#*: }
+  case $rest in *' (this node)') rest=${rest% (this node)}; this=' this' ;; esac
+  read -ra words <<< "$rest"
+  for w in "${words[@]}"; do
+    case $w in
+      state=*|label=*|last_seen=*|departure=*|stale=*) CROW+=" $w" ;;
+      *=*) ;;
+      *) CROW+=' bad' ;;
+    esac
+  done
+  CROW+=$this
+}
 echo '__HEADER__'
 pv=$(pveversion 2>/dev/null | grep -oE 'pve-manager/[0-9]+' | grep -oE '[0-9]+$' | head -n 1)
 _p pve "${pv:--}"
@@ -981,7 +1014,7 @@ _p module_file "${v:--}"
 # wait for one whose path hangs
 o=$(timeout 10 findmnt -rn -t cetrafs -o MAJ:MIN,TARGET 2>/dev/null); rc=$?
 _p mounts_rc "$rc"
-n=0; seen=' '; t0=$SECONDS
+n=0; seen=' '; t0=$SECONDS; cn=0
 while read -r mm tgt; do
   [ -n "$mm" ] || continue
   # one row past the 64 the answer takes: the list then reads as too long, unknown, never as
@@ -1006,10 +1039,24 @@ while read -r mm tgt; do
   # the info reads share one budget: past it a mount is said as not read (unknown), so that
   # many hanging ones do not take the whole answer past the status deadline
   if [ $((SECONDS - t0)) -ge __INFO_BUDGET__ ]; then _p info_rc "$d late"; continue; fi
-  _info "$d"
+  _info "$d" info '^(fenced|stopped|corruptions):' 16
   _p info_rc "$d $INFO_RC"
   while IFS=': ' read -r k v; do [ -n "$k" ] && _p info "$d $k ${v%% *}"; done <<< "$INFO"
+  # the nodes of the volume as the module sees them, the same way and in the same budget; not
+  # after an info that hung, this read would only wait for the device as well
+  case $INFO_RC in hung|124|137) continue ;; esac
+  if [ $((SECONDS - t0)) -ge __INFO_BUDGET__ ]; then _p cluster_rc "$d late"; continue; fi
+  _info "$d" cluster '^node [0-9]{1,4}: ' __CLUSTER_READ__
+  rows=()
+  while IFS= read -r l; do [ -n "$l" ] || continue; _crow "$l"; rows+=("$CROW"); done <<< "$INFO"
+  if [ $((cn + ${#rows[@]})) -gt __CLUSTER_MAX__ ]; then _p cluster_rc "$d more"; continue; fi
+  cn=$((cn + ${#rows[@]}))
+  _p cluster_rc "$d $INFO_RC"
+  for l in "${rows[@]}"; do _p cluster "$d $l"; done
 done <<< "$o"
+# the node's own clock, after its cluster files: the last_seen of their rows is read against it
+# (not a browser's), and a heartbeat during the reads stays before it
+_p now "$(date +%s)"
 # PegaProx's own: the stamp of the node bundle, the datastore confs and their units
 if [ -f __BUNDLE_CONF__ ]; then
   bv=$(sed -n 's/^VERSION=//p' __BUNDLE_CONF__ 2>/dev/null | head -n 1)
@@ -1083,11 +1130,13 @@ while IFS= read -r l; do [ -n "$l" ] && _p boot "$l"; done < <(printf '%s\n' "$o
 
 def _status_script():
     text = _STATUS_BODY
-    for key, val in (('HEADER', HEADER), ('ALL_PACKAGES', ' '.join(READ_PACKAGES)),
+    # the default headers are read with the packages, as pkg.<name>, but are no package of cetrafs
+    for key, val in (('HEADER', HEADER), ('ALL_PACKAGES', ' '.join(READ_PACKAGES + (DEFAULT_HEADERS,))),
                      ('SOURCE_FILE', SOURCE_FILE), ('KEYRING', KEYRING), ('PLUGIN_FILE', PLUGIN_FILE),
                      ('BUNDLE_CONF', BUNDLE_CONF), ('CONF_DIR', CONF_DIR), ('CONFS_MAX', str(CONFS_MAX)),
                      ('BUNDLE_PATHS', ' '.join(p for _s, p, _m in BUNDLE_FILES)),
-                     ('INFO_BUDGET', str(INFO_BUDGET))):
+                     ('INFO_BUDGET', str(INFO_BUDGET)), ('CLUSTER_READ', str(CLUSTER_ROWS + 1)),
+                     ('CLUSTER_MAX', str(CLUSTER_MAX))):
         text = text.replace(f'__{key}__', val)
     text = INFO_FUNCTION + text
     if BOOT_FUNCTION:
@@ -1099,11 +1148,12 @@ STATUS_SCRIPT = _status_script()
 
 _SINGLE = frozenset({'pve', 'kernel', 'source', 'keyring', 'plugin', 'module', 'module_version', 'module_file',
                      'dkms_rc', 'mounts_rc', 'cfg_rc', 'boot_rc', 'param.stale_secs', 'param.hb_interval_secs',
-                     'bundle', 'confs_rc', 'confs_more', 'units_rc', 'watching'}
-                    | {f'pkg.{p}' for p in READ_PACKAGES})
-_MULTI = frozenset(('dkms', 'mount', 'info', 'info_rc', 'paths', 'cfg', 'boot', 'bundle_file', 'conf', 'unit'))
+                     'bundle', 'confs_rc', 'confs_more', 'units_rc', 'watching', 'now'}
+                    | {f'pkg.{p}' for p in READ_PACKAGES + (DEFAULT_HEADERS,)})
+_MULTI = frozenset(('dkms', 'mount', 'info', 'info_rc', 'paths', 'cfg', 'boot', 'bundle_file', 'conf', 'unit',
+                    'cluster', 'cluster_rc'))
 _MULTI_MAX = {'dkms': 64, 'mount': 64, 'info': 192, 'info_rc': 64, 'paths': 64, 'cfg': 64, 'boot': 80, 'bundle_file': 8,
-              'conf': CONFS_MAX, 'unit': CONFS_MAX}
+              'conf': CONFS_MAX, 'unit': CONFS_MAX, 'cluster': CLUSTER_MAX, 'cluster_rc': 64}
 _KEY = re.compile(r'[a-z][a-z0-9_.-]{0,47}')
 
 
@@ -1149,6 +1199,14 @@ def parse_answer(out):
 
 def _flag(value):
     return {'yes': True, 'no': False}.get(value)
+
+
+_NODE_CLOCK = re.compile(r'[1-9][0-9]{9,10}')
+
+
+def _epoch(value):
+    """Seconds since the epoch as a node said them (10 or 11 digits), None for anything else."""
+    return int(value) if isinstance(value, str) and _NODE_CLOCK.fullmatch(value) else None
 
 
 def _int(value, hi=10 ** 9):
@@ -1209,11 +1267,70 @@ def parse_info(lines):
     return out
 
 
+# the keys of a node line of /proc/fs/cetrafs/<dev>/cluster the status keeps (_crow in the script)
+_CLUSTER_KEYS = frozenset(('state', 'label', 'last_seen', 'departure', 'stale'))
+_CLUSTER_LABEL = re.compile(r'[A-Za-z0-9._:-]{0,64}')
+_CLUSTER_WORD = re.compile(r'[A-Za-z_]{1,32}')
+_EPOCH = re.compile(r'[0-9]{1,12}')
+
+
+def _cluster_row(words):
+    """{id, label, state, stale, departure, last_seen, this} of one node line '<id> <key=value>...
+    [this]', None for a line of another shape."""
+    if not words or not re.fullmatch(r'[0-9]{1,4}', words[0]):
+        return None
+    this = len(words) > 1 and words[-1] == 'this'
+    kv = {}
+    for w in words[1:len(words) - 1 if this else len(words)]:
+        k, sep, v = w.partition('=')
+        if not sep or k not in _CLUSTER_KEYS or k in kv:
+            return None
+        kv[k] = v
+    state, label, dep = kv.get('state'), kv.get('label'), kv.get('departure')
+    if state is None or not _CLUSTER_WORD.fullmatch(state) or label is None or not _CLUSTER_LABEL.fullmatch(label) \
+            or dep is None or not _CLUSTER_WORD.fullmatch(dep):
+        return None
+    seen = kv.get('last_seen')
+    return {'id': int(words[0]), 'label': label, 'state': state, 'stale': _flag(kv.get('stale')), 'departure': dep,
+            'last_seen': int(seen) if seen is not None and _EPOCH.fullmatch(seen) else None, 'this': this}
+
+
+def parse_cluster(lines, rcs):
+    """{dev: [row] or None} of the cluster lines '<dev> <id> <key=value>... [this]' and their read
+    lines '<dev> <rc>'. Rows only where the read ended with 0; a node line of another shape is
+    left out, and more than CLUSTER_ROWS node lines or an id said twice make the rows of that
+    device unknown (MK Dec 2026)."""
+    read = {}
+    for ln in rcs or ():
+        parts = ln.split(' ') if isinstance(ln, str) else []
+        if len(parts) == 2 and _DEVNAME.fullmatch(parts[0]):
+            # a device read twice says nothing
+            read[parts[0]] = parts[1] == '0' and parts[0] not in read
+    rows, count, odd = {}, {}, set()
+    for ln in lines or ():
+        parts = ln.split(' ') if isinstance(ln, str) else []
+        if len(parts) < 2 or not _DEVNAME.fullmatch(parts[0]):
+            continue
+        dev = parts[0]
+        count[dev] = count.get(dev, 0) + 1
+        row = _cluster_row(parts[1:])
+        if row is None:
+            continue
+        got = rows.setdefault(dev, [])
+        if any(r['id'] == row['id'] for r in got):
+            odd.add(dev)
+        got.append(row)
+    return {dev: sorted(rows.get(dev, []), key=lambda r: r['id'])
+            if ok and dev not in odd and count.get(dev, 0) <= CLUSTER_ROWS else None
+            for dev, ok in read.items()}
+
+
 def _mounts(multi, single):
-    """[{'device', 'target', 'fenced', 'stopped', 'corruptions', 'hung', 'paths'}] or None when not
-    known; hung: the info of the mount did not answer within INFO_WAIT seconds, or its read was
-    ended by the timeout there; paths: {'active', 'total'} of a multipath map under it, None for
-    another device or when not said."""
+    """[{'device', 'target', 'fenced', 'stopped', 'corruptions', 'hung', 'paths', 'cluster'}] or None
+    when not known; hung: the info of the mount did not answer within INFO_WAIT seconds, or its read
+    was ended by the timeout there; paths: {'active', 'total'} of a multipath map under it, None for
+    another device or when not said; cluster: the nodes the module sees on the volume
+    (parse_cluster), None when not read."""
     if _int(single.get('mounts_rc')) not in (0, 1) or multi.get('mount') is None or multi.get('info') is None \
             or multi.get('info_rc') is None:
         return None
@@ -1234,6 +1351,9 @@ def _mounts(multi, single):
             a, t = _int(parts[1]), _int(parts[2])
             if a is not None and t is not None and 0 <= a <= t <= 64:
                 paths[parts[0]] = {'active': a, 'total': t}
+    # a cluster list past its cap leaves every mount's rows unknown, never some of them
+    clusters = {} if multi.get('cluster') is None or multi.get('cluster_rc') is None else \
+        parse_cluster(multi['cluster'], multi['cluster_rc'])
     out = []
     for ln in multi['mount']:
         dev, _sp, target = ln.partition(' ')
@@ -1241,12 +1361,13 @@ def _mounts(multi, single):
             return None
         if dev == '-' or not _DEVNAME.fullmatch(dev):
             out.append({'device': None, 'target': target, 'fenced': None, 'stopped': None, 'corruptions': None,
-                        'hung': False, 'paths': None})
+                        'hung': False, 'paths': None, 'cluster': None})
             continue
         # grep says 1 for an info without these lines, 2 for none to read: both unknown
         got = info.get(dev) if read.get(dev) == 0 else None
         got = got or {'fenced': None, 'stopped': None, 'corruptions': None}
-        out.append(dict(got, device=dev, target=target, hung=dev in hung, paths=paths.get(dev)))
+        out.append(dict(got, device=dev, target=target, hung=dev in hung, paths=paths.get(dev),
+                        cluster=clusters.get(dev)))
     return out
 
 
@@ -1362,12 +1483,17 @@ def node_facts(node, out):
     return {
         'node': node, 'readable': True, 'error': None,
         'pve_major': _int(single.get('pve'), 99),
+        # seconds since the epoch on the node when it answered; None when it said nothing sane
+        'read_at': _epoch(single.get('now')),
         'kernel': kernel,
         'kernel_supported': kernel_supported(kernel),
         'next_kernel': nxt,
         'next_kernel_source': nb.get('source') or 'unknown',
         'next_kernel_supported': kernel_supported(nxt),
         'packages': {p: _package(single.get(f'pkg.{p}')) for p in READ_PACKAGES},
+        # whether a kernel update brings its headers along, which DKMS needs (the install's step 8)
+        'default_headers': {True: 'present', False: 'missing'}.get(
+            _package(single.get(f'pkg.{DEFAULT_HEADERS}'))['installed']),
         'apt_source': single.get('source') if single.get('source') in ('pegaprox', 'other', 'none') else None,
         'keyring': _flag(single.get('keyring')),
         'plugin': _flag(single.get('plugin')),
@@ -1782,24 +1908,58 @@ _PUBLIC_ARGS = ('reason', 'count', 'storages', 'unit', 'nodes', 'source', 'activ
 
 def public_view(answer):
     """The status without kernels, versions, devices, paths or errors: codes, nodes,
-    storages and fixed texts, as the OCFS2 status gives such a caller."""
+    storages and fixed texts, as the OCFS2 status gives such a caller. The mounts are a count
+    here, so the nodes their modules see come per storage (cluster: {storage: rows or None}),
+    for the mounts of a datastore or a plugin storage only."""
     nodes = {}
     ship = answer.get('bundle')
+    # MK Dec 2026 - which storage a mount is, by its path, without naming the path
+    paths = {_norm(s.get('path')): s['storage'] for s in answer.get('plugin_storages') or () if s.get('path')}
+    paths.update({_norm(d.get('path')): d['storage'] for d in answer.get('datastores') or () if d.get('path')})
+    # a volume another cluster mounts as well names its nodes too, under labels that may be the
+    # names of nodes here. A row goes out when its label is a node of the storage; where a node read
+    # its own row ("this"), only that slot is it, and a label said twice that no node read as its
+    # own is nobody's here. Left: a node of another cluster under the name of one of the storage's
+    # nodes that is not in the file at all (the full answer has them all)
+    here = set(answer.get('nodes') or ())
+    of = {s['storage']: set(s.get('nodes') or here) & here
+          for s in list(answer.get('plugin_storages') or ()) + list(answer.get('datastores') or ())}
+    mine = {}
+    for n, f in (answer.get('nodes') or {}).items():
+        for m in (f.get('mounts') or ()) if f.get('readable') else ():
+            sid = paths.get(_norm(m.get('target')))
+            for r in m.get('cluster') or ():
+                if sid and r.get('this') is True and r.get('label') == n:
+                    mine.setdefault(sid, {})[n] = r.get('id')
+
+    def rows_of(sid, rows):
+        if rows is None:
+            return None
+        said = collections.Counter(r.get('label') for r in rows)
+        own = mine.get(sid, {})
+        return [r for r in rows if r.get('label') in of.get(sid, ())
+                and (own[r['label']] == r.get('id') if r['label'] in own else said[r['label']] == 1)]
     for n, f in (answer.get('nodes') or {}).items():
         if not f.get('readable'):
             nodes[n] = {'readable': False}
             continue
         pk = f.get('packages') or {}
+        mounts = f.get('mounts')
         nodes[n] = {
             'readable': True,
             'packages': {p: (pk.get(p) or {}).get('installed') for p in READ_PACKAGES},
+            'default_headers': f.get('default_headers'),
+            'read_at': f.get('read_at'),
             'plugin': f.get('plugin'),
             'module_loaded': (f.get('module') or {}).get('loaded'),
             'module_ready': module_ready(f),
             'kernel_supported': f.get('kernel_supported'),
             'bundle_current': bundle_current(f, ship),
             'datastores': None if f.get('confs') is None else sorted(f['confs']),
-            'mounts': None if f.get('mounts') is None else len(f['mounts']),
+            'mounts': None if mounts is None else len(mounts),
+            'cluster': None if mounts is None else {
+                sid: rows_of(sid, m.get('cluster')) for m in mounts
+                for sid in [paths.get(_norm(m.get('target')))] if sid},
         }
     return {
         'state': answer.get('state'),
@@ -2109,4 +2269,1228 @@ def caw_result(rc, out):
         res['caw'] = CAW_RESULTS[prc]
     elif prc == 124:
         res.update(error_code='probe-timeout', error='caw-probe.cetra did not finish in 120 s')
+    return res
+
+
+# ---------------------------------------------------------------------------
+# the LUNs of a guided add
+# ---------------------------------------------------------------------------
+
+# MK Dec 2026 - an admin picks a LUN from what the nodes see, never types a device: the read
+# lists the multipath maps and the SCSI disks of every node with what keeps each from taking a
+# cetrafs volume, and PegaProx picks the stable path. It reads the way the OCFS2 LUN list does
+# (the frame and bounded reader of its probe, its pvs reader and its parsers), but takes plain
+# SCSI disks too: the lab LUN is seen over two iSCSI sessions without multipath
+
+LUNS_HEADER = '~~pp-cetrafs-luns 1'
+LUNS_SENTINEL = '~~end pp-cetrafs-luns'
+LUNS_TIMEOUT = 120
+# devices (maps and SCSI disks) and by-id links one read takes of a node; past them that node's
+# list says it was cut, and a LUN it does not name is not known there
+LUN_DEVS_MAX = 2048
+LUN_LINKS_MAX = 16384
+LUN_CONFS_MAX = CONFS_MAX
+# the signatures of every device of a node share this budget; past it a device reads as late
+LUN_SIG_BUDGET = 50
+LUNS_MAX = 1024
+GIB = 1024 ** 3
+LUN_MIN_BYTES = 2 * GIB
+# -M of mkfs.cetra: the nodes a volume is made for, one 1 GiB block group each at least
+MKFS_NODES_MIN = 2
+MKFS_NODES_MAX = 64
+CETRAFS_ID = '/usr/lib/udev/cetrafs_id'
+WWID_RE = re.compile(r'[0-9A-Za-z][0-9A-Za-z._:-]{1,127}')
+LABEL_RE = re.compile(r'[A-Za-z0-9_.-]{1,32}')
+_LINK_NAME = re.compile(r'(?:wwn-|scsi-|dm-uuid-mpath-)[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}')
+_KNAME = re.compile(r'(?:sd[a-z]{1,4}|dm-[0-9]{1,6})')
+_MAJMIN = re.compile(r'[0-9]{1,5}:[0-9]{1,8}')
+
+_LUN_FUNCS = r'''# MK Dec 2026 - the devices a cetrafs LUN can be, from sysfs, the udev database and the by-id
+# links: nothing in _cluns opens a device. Multipath maps with their paths, and every SCSI disk
+# (a LUN seen over two iSCSI sessions without multipath is two of them)
+_cudev() {
+  local l k w
+  [ -r "$ROOT/run/udev/data/b$2" ] || return 0
+  while IFS= read -r l; do
+    case $l in
+      E:ID_SERIAL=*|E:ID_FS_TYPE=*|E:ID_FS_UUID=*|E:ID_FS_LABEL=*|E:ID_PART_TABLE_TYPE=*)
+        k=${l#E:}; w=${k#*=}; k=${k%%=*}
+        printf 'udev %s %s %s\n' "$1" "$k" "${w//[![:graph:]]/?}" ;;
+    esac
+  done < "$ROOT/run/udev/data/b$2"
+}
+_cluns() {
+  local b n u dev sz nm st wid h s p r c t d f id dv uu k l mm x cnt=0
+  while IFS= read -r l; do
+    cnt=$((cnt + 1))
+    if [ "$cnt" -gt __LINKS_MAX__ ]; then echo 'more links'; break; fi
+    printf 'link %s\n' "${l//[![:print:]]/?}"
+  done < <(find "$ROOT/dev/disk/by-id" -maxdepth 1 -type l \( -name 'wwn-*' -o -name 'scsi-*' -o -name 'dm-uuid-mpath-*' \) \
+             ! -name '*-part[0-9]*' -printf '%f %l\n' 2>/dev/null)
+  cnt=0
+  for b in "$ROOT"/sys/block/dm-* "$ROOT"/sys/block/sd*; do
+    [ -d "$b" ] || continue
+    n=${b##*/}
+    u=
+    case $n in dm-*) _v "$b/dm/uuid"; u=$v; case $u in mpath-*) ;; *) continue ;; esac ;; esac
+    cnt=$((cnt + 1))
+    if [ "$cnt" -gt __DEVS_MAX__ ]; then echo 'more devices'; break; fi
+    _v "$b/dev"; dev=$v; _v "$b/size"; sz=$v
+    case $n in
+      dm-*)
+        _v "$b/dm/name"; nm=$v
+        printf 'map %s %s %s %s %s\n' "$n" "${u#mpath-}" "$dev" "$sz" "$nm"
+        for s in "$b"/slaves/*; do
+          [ -e "$s" ] || continue
+          s=${s##*/}; printf 'slave %s %s\n' "$n" "${s//[![:graph:]]/?}"
+        done ;;
+      *)
+        _v "$b/device/state"; st=$v; _v "$b/device/wwid"; wid=$v
+        printf 'disk %s %s %s %s %s\n' "$n" "$dev" "$sz" "$st" "$wid"
+        _t "$b/device/vendor"; printf 'vendor %s %s\n' "$n" "$v"
+        _t "$b/device/model"; printf 'model %s %s\n' "$n" "$v"
+        for p in "$b/$n"[0-9]*; do
+          [ -e "$p" ] || continue
+          p=${p##*/}; printf 'part %s %s\n' "$n" "${p//[![:graph:]]/?}"
+        done ;;
+    esac
+    _cudev "$n" "$dev"
+    for h in "$b"/holders/*; do
+      [ -e "$h" ] || continue
+      h=${h##*/}; printf 'holder %s %s\n' "$n" "${h//[![:graph:]]/?}"
+    done
+  done
+  # an OCFS2 heartbeat region of any cluster on a device, whatever its signature reads
+  for r in "$ROOT"/sys/kernel/config/cluster/*/heartbeat/*/dev; do
+    [ -f "$r" ] || continue
+    _v "$r"; c=${r%/heartbeat/*}; c=${c##*/}
+    printf 'region %s %s\n' "$v" "${c//[![:graph:]]/?}"
+  done
+  for s in "$ROOT"/sys/class/iscsi_session/session*; do
+    [ -d "$s" ] || continue
+    _v "$s/targetname"; t=$v
+    for d in "$s"/device/target*/*/block/*; do
+      [ -e "$d" ] || continue
+      d=${d##*/}; printf 'target %s %s\n' "${d//[![:graph:]]/?}" "$t"
+    done
+  done
+  while read -r _ _ mm _; do printf 'mnt %s\n' "${mm//[![:graph:]]/?}"; done < "$ROOT/proc/self/mountinfo"
+  # a swap on a multipath map is listed by its /dev/mapper name: the device it leads to counts
+  while read -r x _; do
+    [ "$x" = Filename ] && continue
+    printf 'swap %s\n' "${x//[![:graph:]]/?}"
+    r=$(readlink -f -- "$ROOT$x" 2>/dev/null) && [ -n "$r" ] && printf 'swap %s\n' "${r//[![:graph:]]/?}"
+  done < "$ROOT/proc/swaps"
+  # the datastore confs of PegaProx here, with the device each one's path leads to
+  cnt=0
+  for f in "$ROOT"__CONF_DIR__/*.conf; do
+    [ -f "$f" ] || continue
+    id=${f##*/}; id=${id%.conf}
+    [ "$id" != bundle ] || continue
+    cnt=$((cnt + 1))
+    if [ "$cnt" -gt __CONFS_MAX__ ]; then echo 'more confs'; break; fi
+    dv=$(sed -n 's/^DEVICE=//p' "$f" 2>/dev/null | head -n 1)
+    uu=$(sed -n 's/^UUID=//p' "$f" 2>/dev/null | head -n 1)
+    k=-
+    case $dv in /dev/*) if t=$(readlink -f -- "$ROOT$dv" 2>/dev/null); then k=${t##*/}; fi ;; esac
+    printf 'conf %s %s %s %s\n' "${id//[![:graph:]]/?}" "${dv//[![:graph:]]/?}" "${uu//[![:graph:]]/?}" "${k//[![:graph:]]/?}"
+  done
+  echo 'done'
+}
+# the signatures of every map and every SCSI disk that is no path of a map, each read bounded
+# (a device whose I/O waits leaves its reader behind and reads as hanging)
+_csigs() {
+  local b n h u cnt=0 stop=$((SECONDS + __SIG_BUDGET__)) id=$ROOT__CETRAFS_ID__
+  if [ -x "$id" ]; then echo 'tool yes'; else echo 'tool no'; fi
+  for b in "$ROOT"/sys/block/dm-* "$ROOT"/sys/block/sd*; do
+    [ -d "$b" ] || continue
+    n=${b##*/}
+    case $n in
+      dm-[0-9]*) _v "$b/dm/uuid"; case $v in mpath-*) ;; *) continue ;; esac ;;
+      sd[a-z]*)
+        u=
+        for h in "$b"/holders/dm-*; do
+          [ -e "$h" ] || continue
+          _v "$ROOT/sys/block/${h##*/}/dm/uuid"
+          case $v in mpath-*) u=1 ;; esac
+        done
+        [ -z "$u" ] || continue
+        _v "$b/device/state"
+        if [ "$v" != running ]; then printf 'down %s\n' "$n"; continue; fi ;;
+      *) continue ;;
+    esac
+    cnt=$((cnt + 1))
+    if [ "$cnt" -gt __DEVS_MAX__ ] || [ "$SECONDS" -ge "$stop" ]; then printf 'late %s\n' "$n"; continue; fi
+    printf 'dev %s\n' "$n"
+    _bnd wipefs 6 wipefs -n -- "$ROOT/dev/$n"
+    _bnd blkid 6 blkid -p -o export -- "$ROOT/dev/$n"
+    if [ -x "$id" ]; then _bnd cid 6 "$id" "$ROOT/dev/$n"; fi
+  done
+  echo 'done'
+}
+'''
+
+# (name, seconds, byte cap, function), run as the OCFS2 probe runs its sections
+_LUN_SECTIONS = (
+    ('luns', 40, 2 * 1024 * 1024, '_cluns'),
+    # MK Dec 2026 - a device started at the end of the budget still gets its three reads of 6 s each:
+    # a section ended by its timeout leaves the signatures of every LUN of the node unread
+    ('sigs', LUN_SIG_BUDGET + 3 * 6 + 4, 2 * 1024 * 1024, '_csigs'),
+    ('pvs', 40, 256 * 1024, '_pvs'),
+)
+LUNS_OUT_MAX = sum(s[2] for s in _LUN_SECTIONS) + 128 * 1024
+
+
+def _luns_script():
+    funcs = _LUN_FUNCS
+    for key, val in (('LINKS_MAX', LUN_LINKS_MAX), ('DEVS_MAX', LUN_DEVS_MAX), ('CONFS_MAX', LUN_CONFS_MAX),
+                     ('SIG_BUDGET', LUN_SIG_BUDGET), ('CONF_DIR', CONF_DIR), ('CETRAFS_ID', CETRAFS_ID)):
+        funcs = funcs.replace(f'__{key}__', str(val))
+    # _pvs and _pv_list of the OCFS2 LUN list come with its other readers; only they run here
+    body = ocfs2_probe._script(_LUN_SECTIONS, funcs + ocfs2_probe._FULL_FUNCS, LUNS_HEADER, LUNS_SENTINEL,
+                               LUNS_TIMEOUT)
+    return ('# a test puts the node under another root and its own commands first; nothing on a node sets these\n'
+            'ROOT=${PEGAPROX_CETRAFS_ROOT:-}\nPATH=${PEGAPROX_CETRAFS_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}\n'
+            'export ROOT PATH\n' + body)
+
+
+LUNS_SCRIPT = _luns_script()
+
+
+def _lun_lines(lines):
+    """What _cluns printed, read strictly; a line of another shape raises (the node reads as not
+    readable then), but a by-id link of an odd name is left out."""
+    Odd = ocfs2_probe._Odd
+    f = {'links': [], 'maps': {}, 'disks': {}, 'udev': {}, 'regions': {}, 'targets': {}, 'mounted': set(),
+         'swaps': set(), 'confs': [], 'cut': False}
+    done = False
+    for line in lines:
+        if done:
+            raise Odd('after the end')
+        parts = line.split(' ')
+        kind = parts[0]
+        if kind == 'link':
+            if len(parts) == 3 and _LINK_NAME.fullmatch(parts[1]):
+                target = parts[2].rsplit('/', 1)[-1]
+                if _KNAME.fullmatch(target):
+                    f['links'].append((parts[1], target))
+        elif kind == 'map' and len(parts) == 6:
+            dm, wwid = parts[1], parts[2]
+            if not re.fullmatch(r'dm-[0-9]{1,6}', dm) or dm in f['maps']:
+                raise Odd('map')
+            f['maps'][dm] = {'wwid': wwid if WWID_RE.fullmatch(wwid) else None,
+                             'dev': parts[3] if _MAJMIN.fullmatch(parts[3]) else None,
+                             'size': int(parts[4]) * 512 if re.fullmatch(r'[0-9]{1,18}', parts[4]) else None,
+                             'name': parts[5] if re.fullmatch(r'[A-Za-z0-9_.:@+-]{1,128}', parts[5]) else None,
+                             'slaves': [], 'holders': []}
+        elif kind == 'slave' and len(parts) == 3 and parts[1] in f['maps']:
+            if _KNAME.fullmatch(parts[2]):
+                f['maps'][parts[1]]['slaves'].append(parts[2])
+        elif kind == 'disk' and len(parts) == 6:
+            sd = parts[1]
+            if not re.fullmatch(r'sd[a-z]{1,4}', sd) or sd in f['disks']:
+                raise Odd('disk')
+            f['disks'][sd] = {'dev': parts[2] if _MAJMIN.fullmatch(parts[2]) else None,
+                              'size': int(parts[3]) * 512 if re.fullmatch(r'[0-9]{1,18}', parts[3]) else None,
+                              'state': None if parts[4] == '-' else parts[4][:32], 'vpd': parts[5][:160],
+                              'vendor': '', 'model': '', 'parts': [], 'holders': []}
+        elif kind in ('vendor', 'model') and len(parts) >= 2 and parts[1] in f['disks']:
+            val = ' '.join(parts[2:]).strip()
+            f['disks'][parts[1]][kind] = '' if val == '-' else val[:64]
+        elif kind == 'part' and len(parts) == 3 and parts[1] in f['disks']:
+            f['disks'][parts[1]]['parts'].append(parts[2][:32])
+        elif kind == 'holder' and len(parts) == 3:
+            dev = f['maps'].get(parts[1]) or f['disks'].get(parts[1])
+            if dev is None:
+                raise Odd('holder')
+            dev['holders'].append(parts[2][:32])
+        elif kind == 'udev' and len(parts) == 4:
+            f['udev'].setdefault(parts[1], {})[parts[2]] = parts[3][:256]
+        elif kind == 'region' and len(parts) == 3:
+            f['regions'].setdefault(parts[1], []).append(parts[2][:64])
+        elif kind == 'target' and len(parts) == 3:
+            f['targets'].setdefault(parts[1], set()).add(parts[2][:256])
+        elif kind == 'mnt' and len(parts) == 2:
+            f['mounted'].add(parts[1])
+        elif kind == 'swap' and len(parts) == 2:
+            f['swaps'].add(parts[1].rsplit('/', 1)[-1])
+        elif kind == 'conf' and len(parts) == 5:
+            f['confs'].append({'storage': parts[1] if STOREID_RE.fullmatch(parts[1]) else None,
+                               'device': parts[2], 'uuid': parts[3] if UUID_RE.fullmatch(parts[3]) else None,
+                               'kname': parts[4] if _KNAME.fullmatch(parts[4]) else None})
+        elif kind == 'more' and len(parts) == 2:
+            f['cut'] = True
+        elif line == 'done':
+            done = True
+        else:
+            raise Odd(kind[:20])
+    if not done:
+        raise Odd('the list did not end')
+    return f
+
+
+def _kv(lines):
+    """{KEY: value} of KEY=value lines; anything else is left out (cetrafs_id prints what udev
+    imports)."""
+    out = {}
+    for ln in lines:
+        k, sep, v = ln.partition('=')
+        if sep and re.fullmatch(r'[A-Z_]{1,32}', k):
+            out[k] = v.strip()[:256]
+    return out
+
+
+def _sig_lines(lines):
+    """({kname: {'wipefs', 'blkid', 'cid'}}, late, down, tool) of what _csigs printed. Each read
+    is {'state': 'ok' | 'hanging' | 'failed', ...}; 'cid' is None where cetrafs_id did not run."""
+    P = ocfs2_probe
+    devs, late, down, tool, cur, buf, done = {}, set(), set(), None, None, [], False
+
+    def close():
+        if cur is None:
+            return
+        tags = {ln.split(' ', 1)[0] for ln in buf}
+        if tags - {'wipefs', 'blkid', 'cid'}:
+            raise P._Odd('signature lines')
+        res = {}
+        for tag in ('wipefs', 'blkid', 'cid'):
+            mine = [ln for ln in buf if ln.split(' ', 1)[0] == tag]
+            if not mine:
+                res[tag] = None
+                continue
+            out, how = P._bnd_lines(mine, tag)
+            if how[0] != 'rc':
+                res[tag] = {'state': how[0], 'rows': [], 'values': {}}
+            elif tag == 'wipefs':
+                res[tag] = ({'state': 'ok', 'rows': P.parse_wipefs_lines(out), 'values': {}} if how[1] == 0
+                            else {'state': 'failed', 'rows': [], 'values': {}})
+            elif tag == 'blkid':
+                res[tag] = ({'state': 'ok', 'rows': [], 'values': P.parse_blkid_lines(out) if how[1] == 0 else {}}
+                            if how[1] in (0, 2) else {'state': 'failed', 'rows': [], 'values': {}})
+            elif how[1] >= 124:
+                # MK Dec 2026 - a timeout, a helper that cannot run (126, 127) or a signal: no answer,
+                # never "no cetrafs here"
+                res[tag] = {'state': 'failed', 'rows': [], 'values': {}}
+            else:
+                # any other exit: what cetrafs_id said is all there is (no cetrafs without its type)
+                res[tag] = {'state': 'ok', 'rows': [], 'values': _kv(out) if how[1] == 0 else {}}
+        if res['wipefs'] is None or res['blkid'] is None:
+            raise P._Odd('a read is missing')
+        devs[cur] = res
+
+    for line in lines:
+        if done:
+            raise P._Odd('after the end')
+        if line in ('tool yes', 'tool no') and tool is None:
+            tool = line == 'tool yes'
+        elif line.startswith('dev '):
+            close()
+            cur, buf = line[4:], []
+            if not _KNAME.fullmatch(cur) or cur in devs:
+                raise P._Odd('device')
+        elif line.startswith(('late ', 'down ')):
+            close()
+            cur, buf = None, []
+            if _KNAME.fullmatch(line[5:]):
+                (late if line.startswith('late ') else down).add(line[5:])
+        elif line == 'done':
+            close()
+            cur, done = None, True
+        elif cur is not None:
+            buf.append(line)
+        else:
+            raise P._Odd(line[:20])
+    if not done:
+        raise P._Odd('the list did not end')
+    return devs, late, down, tool
+
+
+def lun_unreadable(node, error):
+    return {'node': node, 'readable': False, 'error': error}
+
+
+def lun_facts(node, out):
+    """What the LUN read of `node` said: the maps, disks and links (luns), their signatures
+    (sigs: None when that part was not read) and the LVM PVs (pvs, as the OCFS2 probe parses
+    them). readable False when the device list itself could not be read."""
+    P = ocfs2_probe
+    sections, error = P.split_answer(out, LUNS_HEADER, LUNS_SENTINEL)
+    if error:
+        return lun_unreadable(node, error)
+    sec = sections.get('luns')
+    if sec is None or sec['state'] != 'ok':
+        return lun_unreadable(node, f'its block devices could not be read: {P._why(sec)}')
+    try:
+        f = _lun_lines(sec['lines'])
+    except P._Odd as e:
+        return lun_unreadable(node, f'a line of its block devices could not be read ({e})')
+    f.update(node=node, readable=True, error=None, sigs=None, late=set(), down=set(), tool=None)
+    sec = sections.get('sigs')
+    if sec is not None and sec['state'] == 'ok':
+        try:
+            f['sigs'], f['late'], f['down'], f['tool'] = _sig_lines(sec['lines'])
+        except P._Odd:
+            f['sigs'] = None
+    f['sigs_error'] = None if f['sigs'] is not None else P._why(sec) if (sec or {}).get('state') != 'ok' \
+        else 'a line of it could not be read'
+    f['pvs'] = P.parse_pvs(sections.get('pvs'))
+    f['cut'] = f['cut'] or bool(f['late'])
+    return f
+
+
+def _disk_wwid(d, udev):
+    """The WWID of a SCSI disk the way multipath names its map (udev's ID_SERIAL), or from the
+    designator the kernel read (naa. and eui. as scsi_id turns them into one)."""
+    s = (udev or {}).get('ID_SERIAL')
+    if s and WWID_RE.fullmatch(s):
+        return s
+    v = d.get('vpd') or ''
+    for pre, lead in (('naa.', '3'), ('eui.', '2')):
+        if v.startswith(pre) and re.fullmatch(r'[0-9a-fA-F]{8,64}', v[len(pre):]):
+            return lead + v[len(pre):].lower()
+    return None
+
+
+def _sig_view(sigs, devs):
+    """{'read', 'types', 'pttype', 'label', 'cetrafs', 'uuid', 'clabel'} of the reads of devs
+    (the map, or the paths of a disk): read once one of them was; a type on any counts."""
+    out = {'read': False, 'types': set(), 'pttype': None, 'label': None, 'cetrafs': False, 'uuid': None,
+           'clabel': None, 'cid': False}
+    for d in devs:
+        s = (sigs or {}).get(d)
+        if not s or s['wipefs']['state'] != 'ok' or s['blkid']['state'] != 'ok' or \
+                (s.get('cid') is not None and s['cid']['state'] != 'ok'):
+            continue
+        out['read'] = True
+        b = s['blkid']['values']
+        out['types'] |= {r['type'] for r in s['wipefs']['rows']} | ({b['TYPE']} if b.get('TYPE') else set())
+        out['pttype'] = out['pttype'] or b.get('PTTYPE')
+        out['label'] = out['label'] or b.get('LABEL')
+        c = (s.get('cid') or {}).get('values') or {}
+        if s.get('cid') is not None:
+            out['cid'] = True
+        if c.get('ID_FS_TYPE') == 'cetrafs' or b.get('TYPE') == 'cetrafs':
+            out['cetrafs'] = True
+            u = c.get('ID_FS_UUID') or b.get('UUID')
+            out['uuid'] = out['uuid'] or (u.lower() if u and UUID_RE.fullmatch(u) else None)
+            lab = c.get('ID_FS_LABEL') or b.get('LABEL')
+            out['clabel'] = out['clabel'] or (lab if lab and LABEL_RE.fullmatch(lab) else None)
+    return out
+
+
+def _pick_path(e, wwid, names):
+    """The stable path of a LUN on one node: the by-id link of its multipath map, else the wwn
+    (or scsi) link of its disk; None when the node has none."""
+    if e['kind'] == 'map':
+        want = f'dm-uuid-mpath-{wwid}'
+        return f'/dev/disk/by-id/{want}' if want in names.get(e['dm'], ()) else None
+    have = sorted({n for d in e['paths'] for n in names.get(d, ())})
+    wwn = [n for n in have if n.startswith('wwn-')]
+    pick = wwn[0] if len(wwn) == 1 else f'scsi-{wwid}' if f'scsi-{wwid}' in have else \
+        next((n for n in have if n.startswith('scsi-')), None)
+    if not pick:
+        return None
+    try:
+        return check_device(f'/dev/disk/by-id/{pick}')
+    except ValueError:
+        return None
+
+
+def _node_luns(f, only_ids=False):
+    """{wwid: what one node has of that LUN}: its map and paths, or its disks, with what holds,
+    mounts, partitions or marks any of them. only_ids: the map or disks of each, nothing more
+    (the WWIDs alone, without the reads per LUN)."""
+    maps, disks, udev = f['maps'], f['disks'], f['udev']
+    names = {}
+    for name, k in f['links']:
+        names.setdefault(k, set()).add(name)
+    in_map = {s for m in maps.values() for s in m['slaves']}
+    out = {}
+    for dm, m in sorted(maps.items()):
+        if m['wwid'] and m['wwid'] not in out:
+            out[m['wwid']] = {'kind': 'map', 'dm': dm, 'paths': sorted(m['slaves']), 'stray': []}
+    for sd in sorted(disks):
+        if sd in in_map:
+            continue
+        w = _disk_wwid(disks[sd], udev.get(sd))
+        if not w:
+            continue
+        e = out.setdefault(w, {'kind': 'disk', 'dm': None, 'paths': [], 'stray': []})
+        (e['stray'] if e['kind'] == 'map' else e['paths']).append(sd)
+    if only_ids:
+        return out
+    pvs = f.get('pvs') or {}
+    # the volume groups by device, once per node: a node with many LUNs and many PVs
+    vg_of = {}
+    for pv in pvs.get('pvs', ()) if pvs.get('state') == 'ok' else ():
+        vg_of.setdefault(pv['dev'], set()).add(pv['vg'] or '-')
+    for w, e in out.items():
+        m = maps.get(e['dm']) if e['dm'] else None
+        devs = ([e['dm']] if e['dm'] else []) + e['paths'] + e['stray']
+        e['devs'] = devs
+        own = [disks[d] for d in e['paths'] + e['stray'] if d in disks]
+        sizes = {m['size']} if m else {d['size'] for d in own}
+        e['sizes'] = sizes
+        e['vendor'] = next((d['vendor'] for d in own if d['vendor']), '')
+        e['model'] = next((d['model'] for d in own if d['model']), '')
+        e['links'] = sorted({n for d in devs for n in names.get(d, ())})
+        e['path'] = _pick_path(e, w, names)
+        holders = set(m['holders']) if m else set()
+        for d in e['paths'] + e['stray']:
+            holders |= {h for h in (disks.get(d) or {}).get('holders', ()) if h != e['dm']}
+        e['holders'] = sorted(holders)
+        e['parts'] = sorted({p for d in own for p in d['parts']})
+        nums = {x['dev'] for x in ([m] if m else []) + own if x.get('dev')}
+        e['mounted'] = bool(nums & f['mounted'])
+        e['swap'] = bool(set(devs) & f['swaps'])
+        e['regions'] = sorted({c for d in devs for c in f['regions'].get(d, ())})
+        e['targets'] = sorted({t for d in e['paths'] + e['stray'] for t in f['targets'].get(d, ())})
+        e['down'] = sorted(d for d in e['paths'] if (disks.get(d) or {}).get('state') not in ('running', None))
+        names_of = set(devs) | ({m['name']} if m and m['name'] else set())
+        e['vgs'] = sorted({vg for d in names_of for vg in vg_of.get(d, ())}) if pvs.get('state') == 'ok' else None
+        read_on = [e['dm']] if e['kind'] == 'map' else [d for d in e['paths'] if d not in f['down']]
+        e['sig'] = _sig_view(f['sigs'], read_on) if f['sigs'] is not None else None
+        e['sig_late'] = bool(set(read_on) & f['late'])
+        u = [udev.get(d) or {} for d in devs]
+        e['udev_cetrafs'] = next((x for x in u if x.get('ID_FS_TYPE') == 'cetrafs'), None)
+        e['udev_pttype'] = next((x['ID_PART_TABLE_TYPE'] for x in u if x.get('ID_PART_TABLE_TYPE')), None)
+    return out
+
+
+# the reasons a LUN cannot be picked, and the warnings that do not keep it from being picked
+LUN_REASONS = {
+    'node_unreadable': 'The node could not be read.',
+    'list_cut': 'The list of the node was cut: whether it sees the LUN was not read.',
+    'not_seen': 'The node does not see the LUN.',
+    'local_disk': 'Only one node sees it: a local disk, or a LUN the other nodes do not see.',
+    'no_stable_path': 'The node has no stable by-id link for the LUN.',
+    'path_differs': 'The nodes name the LUN under different stable paths: multipath on some of them only.',
+    'size_unknown': 'The size of the LUN could not be read.',
+    'size_differs': 'The nodes see different sizes: a node has not rescanned the LUN.',
+    'too_small': 'The LUN is smaller than 2 GiB.',
+    'mounted': 'The LUN is mounted, or swap, on the node.',
+    'holders': 'Something on the node holds the LUN (LVM, device-mapper, a multipath map of a path).',
+    'partitions': 'The LUN has partitions or a partition table.',
+    'signature': 'The LUN carries a filesystem or another signature.',
+    'lvm_pv': 'The LUN is an LVM physical volume.',
+    'ocfs2': 'The LUN holds OCFS2 or carries an OCFS2 heartbeat region.',
+    'ocfs2_domain': 'The LUN belongs to an OCFS2 domain of PegaProx.',
+    'used_elsewhere': 'Another cluster of PegaProx uses the LUN.',
+    'others_unread': 'The storages of another cluster of PegaProx could not be read.',
+    'in_storage_cfg': 'A storage of this cluster names the LUN.',
+    'pve_iscsi': 'The LUN sits on the target of an iSCSI storage that hands its LUNs to guests.',
+    'datastore': 'The LUN is a cetrafs datastore of PegaProx already.',
+    'state_differs': 'Some nodes read a cetrafs volume on the LUN, others do not.',
+    'uuid_differs': 'The nodes read different cetrafs volumes on the LUN.',
+    'tools_missing': 'The node has no cetrafs-tools: whether the LUN holds a cetrafs volume cannot be read there.',
+    'signature_unread': 'The signatures of the LUN could not be read on the node.',
+    'pvs_unread': 'The LVM physical volumes of the node could not be read.',
+}
+LUN_WARNINGS = {
+    'no_multipath': 'The node sees the LUN over two or more paths without multipath: no failover.',
+    'single_path': 'The multipath map of the LUN has one path on the node: no failover.',
+    'path_down': 'A path of the LUN is down on the node.',
+    'path_outside_map': 'A path of the LUN is outside its multipath map on the node.',
+    'few_writers': 'The LUN is too small for a volume every node of the cluster can write to.',
+    'pve_iscsi': 'The LUN sits on the target of an iSCSI storage of this cluster.',
+}
+LUN_STATES = ('cetrafs', 'empty', 'blocked')
+
+
+def _why_item(code, node, text):
+    return {'code': code, 'node': node, 'text': text}
+
+
+def _gib(n):
+    return f'{n / GIB:.1f} GiB'
+
+
+def lun_list(nodes, facts, storages=(), rows=(), ocfs2_luns=(), foreign=None, unread_clusters=(),
+             cluster_size=0, only=None):
+    """(luns, truncated) of the LUNs the nodes see, as GET .../cetrafs/luns answers them.
+
+    nodes the picked ones, facts {node: lun_facts()}; storages the storage list of this cluster;
+    rows [{'here', 'storage', 'device', 'uuid', 'where'}] of the cetrafs datastores PegaProx keeps
+    (here: of this cluster; where: how another one may be named); ocfs2_luns the WWIDs of every
+    OCFS2 domain of PegaProx, foreign {wwid: where else it is named} (ocfs2_flows.foreign_luns),
+    unread_clusters the clusters whose storages could not be read; cluster_size the number of
+    nodes of the cluster; only one WWID, the one a format asks for, when given. A LUN is cetrafs (a volume no datastore of PegaProx uses, the same on
+    every node: ready to add), empty (no signature on any node: it can be formatted) or blocked
+    (reasons say why)."""
+    nodes = sorted(set(nodes))
+    per = {n: _node_luns(facts[n]) if (facts.get(n) or {}).get('readable') else None for n in nodes}
+    wwids = sorted({w for v in per.values() if v for w in v if only is None or w == only})
+    cut = any((facts.get(n) or {}).get('cut') for n in nodes)
+    texts = [(e, ' '.join(str(v) for k, v in e.items() if k != 'digest').lower())
+             for e in storages or () if isinstance(e, dict)]
+    out = []
+    for wwid in wwids:
+        reasons, warnings = [], []
+        seen = [n for n in nodes if per[n] and wwid in per[n]]
+        lun = {'wwid': wwid, 'size': 0, 'vendor': '', 'model': '', 'path': '', 'multipath': False,
+               'seen_on': seen, 'state': 'blocked', 'uuid': None, 'label': None, 'max_writers': None,
+               'reasons': reasons, 'warnings': warnings}
+        for n in nodes:
+            f = facts.get(n) or {}
+            if not f.get('readable'):
+                reasons.append(_why_item('node_unreadable', n, f"{n} could not be read: {f.get('error') or 'no answer'}."))
+            elif wwid not in per[n]:
+                if f.get('cut'):
+                    reasons.append(_why_item('list_cut', n, f'The list of {n} was cut: whether it sees {wwid} was '
+                                                            f'not read.'))
+                elif len(seen) > 1:
+                    reasons.append(_why_item('not_seen', n, f'{n} does not see {wwid}.'))
+        if len(seen) == 1:
+            reasons.append(_why_item('local_disk', None, f'Only {seen[0]} sees {wwid}: a local disk, or a LUN the '
+                                                         f'other nodes do not see. cetrafs needs one LUN that every '
+                                                         f'node of the datastore sees.'))
+        ents = {n: per[n][wwid] for n in seen}
+        first = ents[seen[0]] if seen else {}
+        lun['vendor'] = next((e['vendor'] for e in ents.values() if e['vendor']), '')
+        lun['model'] = next((e['model'] for e in ents.values() if e['model']), '')
+        lun['multipath'] = bool(ents) and all(e['kind'] == 'map' for e in ents.values())
+        paths = {e['path'] for e in ents.values()}
+        for n, e in ents.items():
+            if e['path'] is None:
+                reasons.append(_why_item('no_stable_path', n, f'{n} has no stable by-id link for {wwid}.'))
+        if len(paths - {None}) == 1 and None not in paths:
+            lun['path'] = paths.pop()
+        elif len(paths - {None}) > 1:
+            reasons.append(_why_item('path_differs', None,
+                                     f"The nodes name {wwid} under different stable paths "
+                                     f"({', '.join(sorted(paths - {None}))}): use multipath on every node or on none."))
+        sizes = set().union(*(e['sizes'] for e in ents.values())) if ents else set()
+        if None in sizes:
+            reasons.append(_why_item('size_unknown', None, f'The size of {wwid} could not be read on every node.'))
+        elif len(sizes) > 1:
+            reasons.append(_why_item('size_differs', None,
+                                     f"{wwid} has different sizes on the nodes "
+                                     f"({', '.join(_gib(s) for s in sorted(sizes))}): a node has not rescanned it."))
+        elif sizes:
+            lun['size'] = sizes.pop()
+            lun['max_writers'] = min(MKFS_NODES_MAX, lun['size'] // GIB)
+            if lun['size'] < LUN_MIN_BYTES:
+                reasons.append(_why_item('too_small', None, f'{wwid} has {_gib(lun["size"])}: cetrafs needs 2 GiB '
+                                                            f'at least, one 1 GiB block group per writing node.'))
+        found = {}
+        for n, e in ents.items():
+            f = facts[n]
+            if e['mounted'] or e['swap']:
+                reasons.append(_why_item('mounted', n, f"{wwid} is {'swap' if e['swap'] else 'mounted'} on {n}."))
+            if e['holders']:
+                reasons.append(_why_item('holders', n, f"{wwid} is held by {', '.join(e['holders'][:5])} on {n}."))
+            pt = (e['sig'] or {}).get('pttype') or e['udev_pttype']
+            if e['parts'] or pt:
+                reasons.append(_why_item('partitions', n, f"{wwid} has " + (
+                    f"the partitions {', '.join(e['parts'][:5])}" if e['parts'] else f'a {pt} partition table') +
+                    f' on {n}.'))
+            if e['regions']:
+                reasons.append(_why_item('ocfs2', n, f"{wwid} carries an OCFS2 heartbeat region of the cluster "
+                                                     f"{', '.join(e['regions'])} on {n}."))
+            if e['vgs'] is None:
+                reasons.append(_why_item('pvs_unread', n, f'The LVM physical volumes of {n} could not be read.'))
+            elif e['vgs']:
+                reasons.append(_why_item('lvm_pv', n, f"{wwid} is in the volume group {', '.join(e['vgs'])} on {n}."))
+            s = e['sig']
+            if s is None or not s['read'] or e['sig_late']:
+                why = 'not read in time' if e['sig_late'] else f.get('sigs_error') or (
+                    'every path of it is down' if e['down'] and len(e['down']) == len(e['paths']) and
+                    e['kind'] == 'disk' else 'the read hangs or failed')
+                reasons.append(_why_item('signature_unread', n, f'The signatures of {wwid} on {n} could not be read '
+                                                                f'({why}).'))
+                continue
+            types = s['types'] - {'cetrafs'}
+            if 'ocfs2' in types:
+                reasons.append(_why_item('ocfs2', n, f"{wwid} holds an OCFS2"
+                                                     f"{' labelled ' + s['label'] if s['label'] else ''} on {n}."))
+            if 'LVM2_member' in types and not e['vgs']:
+                reasons.append(_why_item('lvm_pv', n, f'{wwid} is an LVM physical volume on {n}.'))
+            rest = sorted(t for t in types if t not in ('ocfs2', 'LVM2_member') and t not in ocfs2_eval.PTTYPES)
+            if rest:
+                reasons.append(_why_item('signature', n, f"{wwid} carries {', '.join(rest)} on {n}"
+                                                         f"{' (labelled ' + s['label'] + ')' if s['label'] else ''}."))
+            if s['label'] and not s['cetrafs'] and not lun['label']:
+                lun['label'] = s['label'][:64]
+            cet = s['cetrafs'] or bool(not s['cid'] and e['udev_cetrafs'])
+            if not s['cid'] and not cet:
+                # without cetrafs_id this node cannot read a cetrafs volume: its "nothing found" is no answer
+                reasons.append(_why_item('tools_missing', n, f'{n} has no cetrafs-tools: whether {wwid} holds a '
+                                                             f'cetrafs volume cannot be read there. Install cetrafs on '
+                                                             f'it first.'))
+                continue
+            if cet:
+                u = s['uuid'] or ((e['udev_cetrafs'] or {}).get('ID_FS_UUID') or '').lower() or None
+                found[n] = (u, s['clabel'] or (e['udev_cetrafs'] or {}).get('ID_FS_LABEL'))
+            else:
+                found[n] = None
+        # what the nodes read of a cetrafs volume
+        vols = {v[0] for v in found.values() if v}
+        if found and any(found.values()) and not all(found.values()):
+            on = sorted(n for n, v in found.items() if v)
+            reasons.append(_why_item('state_differs', None, f"{', '.join(on)} read a cetrafs volume on {wwid}, "
+                                                            f"{', '.join(sorted(set(found) - set(on)))} do not."))
+        elif len(vols) > 1 or None in vols:
+            reasons.append(_why_item('uuid_differs', None, f'The nodes read different cetrafs volumes on {wwid}, or '
+                                                           f'one without its UUID.'))
+        elif vols:
+            lun['uuid'] = vols.pop()
+            lab = next((v[1] for v in found.values() if v and v[1]), None)
+            lun['label'] = lab if lab and LABEL_RE.fullmatch(str(lab)) else None
+        # who uses it: this cluster's storages, PegaProx's datastores, OCFS2, other clusters
+        names = {wwid.lower()} | {f'/dev/disk/by-id/{x}'.lower() for e in ents.values() for x in e['links']}
+        for e, text in texts:
+            sid = e.get('storage') or '?'
+            if any(x in text for x in names):
+                reasons.append(_why_item('in_storage_cfg', None, f'The storage {sid} of this cluster names {wwid}.'))
+            if e.get('type') == 'iscsi' and e.get('target') in {t for x in ents.values() for t in x['targets']}:
+                content = {c.strip() for c in str(e.get('content') or '').split(',') if c.strip()}
+                (reasons if 'images' in content else warnings).append(_why_item(
+                    'pve_iscsi', None, f"{wwid} sits on the target {e.get('target')} of the iSCSI storage {sid}"
+                                       f"{', which hands its LUNs to guests' if 'images' in content else ''}."))
+        paths_of = {f'/dev/disk/by-id/{x}' for e in ents.values() for x in e['links']}
+        kn = {(n, d) for n, e in ents.items() for d in e['devs']}
+        for n in seen:
+            for c in facts[n]['confs']:
+                if (n, c['kname']) in kn or c['device'] in paths_of or (c['uuid'] and c['uuid'].lower() == lun['uuid']):
+                    reasons.append(_why_item('datastore', n, f"{wwid} is the cetrafs datastore {c['storage'] or '?'} "
+                                                             f"of PegaProx: {n} has its conf."))
+        for r in rows or ():
+            if r.get('device') in paths_of or (lun['uuid'] and str(r.get('uuid') or '').lower() == lun['uuid']):
+                if r.get('here'):
+                    reasons.append(_why_item('datastore', None, f"{wwid} is the cetrafs datastore {r.get('storage')} "
+                                                                f"of PegaProx in this cluster."))
+                else:
+                    reasons.append(_why_item('used_elsewhere', None, f"{wwid} is the cetrafs datastore "
+                                                                     f"{r.get('where')}."))
+        if wwid in set(ocfs2_luns or ()):
+            reasons.append(_why_item('ocfs2_domain', None, f'{wwid} is a LUN of an OCFS2 domain of PegaProx: '
+                                                           f'{(foreign or {}).get(wwid) or "in its database"}.'))
+        elif foreign and wwid in foreign:
+            reasons.append(_why_item('used_elsewhere', None, f'{wwid} is in use elsewhere: {foreign[wwid]}.'))
+        if unread_clusters:
+            reasons.append(_why_item('others_unread', None,
+                                     f"The storages of {', '.join(unread_clusters[:5])} could not be read: whether "
+                                     f"another cluster of PegaProx uses {wwid} is not known."))
+        # what does not keep it from being picked
+        for n, e in ents.items():
+            if e['kind'] == 'disk' and len(e['paths']) > 1:
+                warnings.append(_why_item('no_multipath', n, f"{n} sees {wwid} over {len(e['paths'])} paths without "
+                                                             f"multipath: a path that fails is not taken over by the "
+                                                             f"other one."))
+            if e['kind'] == 'map' and len(e['paths']) < 2:
+                warnings.append(_why_item('single_path', n, f"The multipath map of {wwid} has {len(e['paths'])} "
+                                                            f"path(s) on {n}: no failover."))
+            if e['down']:
+                warnings.append(_why_item('path_down', n, f"{', '.join(e['down'])} of {wwid} is down on {n}."))
+            if e['stray']:
+                warnings.append(_why_item('path_outside_map', n, f"{', '.join(e['stray'])} of {wwid} is outside its "
+                                                                 f"multipath map on {n}."))
+        if lun['max_writers'] is not None and cluster_size and lun['max_writers'] < cluster_size and \
+                lun['size'] >= LUN_MIN_BYTES:
+            warnings.append(_why_item('few_writers', None, f"{_gib(lun['size'])} make room for {lun['max_writers']} "
+                                                           f"writing nodes, the cluster has {cluster_size}."))
+        # one item per code, node and text is enough
+        for items in (reasons, warnings):
+            uniq, keep = set(), []
+            for i in items:
+                if (i['code'], i['node'], i['text']) not in uniq:
+                    uniq.add((i['code'], i['node'], i['text']))
+                    keep.append(i)
+            items[:] = keep
+        if reasons:
+            lun['uuid'] = lun['uuid'] if not any(r['code'] in ('uuid_differs', 'state_differs') for r in reasons) \
+                else None
+        else:
+            lun['state'] = 'cetrafs' if lun['uuid'] else 'empty'
+        out.append(lun)
+    rank = {s: i for i, s in enumerate(LUN_STATES)}
+    out.sort(key=lambda x: (rank[x['state']], -x['size'], x['wwid']))
+    truncated = cut or len(out) > LUNS_MAX
+    return out[:LUNS_MAX], truncated
+
+
+def lun_wwids(facts):
+    """The WWIDs the readable nodes of facts see."""
+    return sorted({w for f in facts.values() if (f or {}).get('readable') for w in _node_luns(f, only_ids=True)})
+
+
+# ---------------------------------------------------------------------------
+# the format of one empty LUN, and the volume read back
+# ---------------------------------------------------------------------------
+
+# MK Dec 2026 - mkfs.cetra on one node with the guards of the OCFS2 format (core/ocfs2_steps.py,
+# its mkfs step): the WWID behind the path, the size the read saw, the first and last 16 MiB
+# zero, and right before mkfs no holder, partition, mount, swap, LVM PV, signature or OCFS2
+# heartbeat region on the device or any path of it; then the same device behind the same path.
+# A dry run (-n) first, never -f, stdin from /dev/null. The device comes first on the command
+# line: mkfs.cetra takes no option before it (exit 2)
+FORMAT_CHECK_BUDGET = 150
+FORMAT_DRY_RUN = 120
+FORMAT_MKFS_RUN = 600
+# two dry runs: the first one counts the Block Groups for -M
+FORMAT_TIMEOUT = FORMAT_CHECK_BUDGET + 2 * FORMAT_DRY_RUN + FORMAT_MKFS_RUN + 30
+UUID_TIMEOUT = 90
+FORMAT_LOG_MAX = 30
+# the exit codes of mkfs.cetra
+MKFS_EXIT = {0: 'ok', 1: 'failed', 2: 'bad arguments', 3: 'the device is unusable or in use'}
+
+
+def _borrowed(text, name):
+    """The shell function `name` as the OCFS2 scripts have it, '' when it is not there."""
+    m = re.search(rf'^{re.escape(name)}\(\) \{{\n.*?^\}}\n', text or '', re.S | re.M)
+    return m.group(0) if m else ''
+
+
+def _bounded_reader():
+    from pegaprox.core import ocfs2_steps
+    return _borrowed(getattr(ocfs2_steps, '_FRAME', ''), '_bounded')
+
+
+# what the format and the read share: the request on stdin, the device behind the path and the
+# disks of the same WWID on this node
+_LUN_STEP = r"""set -uo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root and its own commands first; nothing on a node sets these
+ROOT=${PEGAPROX_CETRAFS_ROOT:-}
+PATH=${PEGAPROX_CETRAFS_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
+DEVICE_RX='^/dev/disk/by-id/(wwn-|scsi-|dm-uuid-mpath-)[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$'
+CID=$ROOT__CETRAFS_ID__
+_err() { echo "PP_ERR $1"; exit "${2:-3}"; }
+_safe() { local s=${1//[![:print:]]/?}; printf '%s' "${s:0:300}"; }
+_log() {
+  local l n=0
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    n=$((n + 1)); [ "$n" -le __LOG_MAX__ ] || break
+    printf 'log: %s\n' "$(_safe "$l")"
+  done
+}
+OUT=
+RC=0
+CUT=0
+# the bounded reader of the OCFS2 steps
+# shellcheck disable=SC2034 # CUT: the format reads it, the read back does not
+__BOUNDED__
+KEYS=' __KEYS__ '
+declare -A IN=()
+n=0
+while IFS= read -r line; do
+  n=$((n + 1)); [ "$n" -le 8 ] || _err bad-request
+  k=${line%%=*}; v=${line#*=}
+  [ "$k" != "$line" ] || _err bad-request
+  case $KEYS in *" $k "*) ;; *) _err bad-request ;; esac
+  [ -z "${IN[$k]+x}" ] || _err bad-request
+  IN[$k]=$v
+done
+for k in $KEYS; do [ -n "${IN[$k]+x}" ] || _err bad-request; done
+WWID=${IN[WWID]}; DEV=${IN[DEVICE]}
+[[ $WWID =~ $WWID_RX ]] || _err bad-request
+if ! [[ $DEV =~ $DEVICE_RX ]] || [[ $DEV == *..* ]]; then _err device-path; fi
+# K: the block device behind a by-id link, only one directly under /dev
+_kname() {
+  local d
+  K=
+  [ -L "$ROOT$1" ] || return 1
+  d=$(readlink -f -- "$ROOT$1") || return 1
+  K=${d##*/}
+  [ "$d" = "$ROOT/dev/$K" ] && [ "$(stat -L -c %F -- "$d" 2>/dev/null)" = 'block special file' ]
+}
+# the WWID of a SCSI disk as multipath names its map: udev's ID_SERIAL, else the kernel's naa or eui
+_serial() {
+  local dev='' l='' w=''
+  IFS= read -r dev 2>/dev/null < "$ROOT/sys/block/$1/dev" || true
+  if [ -n "$dev" ] && [ -r "$ROOT/run/udev/data/b$dev" ]; then
+    while IFS= read -r l; do case $l in E:ID_SERIAL=*) w=${l#E:ID_SERIAL=}; break ;; esac; done < "$ROOT/run/udev/data/b$dev"
+  fi
+  if [ -z "$w" ]; then
+    l=; IFS= read -r l 2>/dev/null < "$ROOT/sys/block/$1/device/wwid" || true
+    case $l in naa.*) w=3${l#naa.} ;; eui.*) w=2${l#eui.} ;; esac
+  fi
+  printf '%s' "$w"
+}
+_bytes() {
+  local s=
+  IFS= read -r s 2>/dev/null < "$ROOT/sys/block/$1/size" || true
+  case $s in ''|*[!0-9]*) echo 0 ;; *) echo $((s * 512)) ;; esac
+}
+_kname "$DEV" || _err device-missing
+DEVS=("$K")
+case $K in
+  dm-[0-9]*)
+    u=; IFS= read -r u 2>/dev/null < "$ROOT/sys/block/$K/dm/uuid" || true
+    [ "$u" = "mpath-$WWID" ] || _err wwid-differs
+    for s in "$ROOT/sys/block/$K/slaves/"*; do [ -e "$s" ] && DEVS+=("${s##*/}"); done ;;
+  sd[a-z]*)
+    [ "$(_serial "$K")" = "$WWID" ] || _err wwid-differs ;;
+  *) _err device-missing ;;
+esac
+# every SCSI disk of this WWID here: the other path without multipath, a path outside the map
+for b in "$ROOT/sys/block/sd"*; do
+  [ -e "$b" ] || continue
+  s=${b##*/}
+  case " ${DEVS[*]} " in *" $s "*) continue ;; esac
+  [ "$(_serial "$s")" = "$WWID" ] && DEVS+=("$s")
+done
+"""
+
+_FORMAT_BODY = r"""SIZE=${IN[SIZE]}; M=${IN[NODES]}; LABEL=${IN[LABEL]}
+[[ $SIZE =~ ^[1-9][0-9]{0,17}$ ]] || _err bad-request
+[[ $M =~ ^([2-9]|[1-5][0-9]|6[0-4])$ ]] || _err bad-request
+[ -z "$LABEL" ] || [[ $LABEL =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || _err bad-request
+CHECK_BUDGET=__BUDGET__
+FIRST=$K
+echo 'step check'
+command -v mkfs.cetra >/dev/null 2>&1 || _err tools-missing
+HAVE=$(_bytes "$K")
+printf 'dev %s %s\n' "$K" "$HAVE"
+[ "$HAVE" = "$SIZE" ] || _err size-differs
+[ "$HAVE" -ge 33554432 ] || _err size-differs
+HITS=0
+_hit() { printf 'hit %s\n' "$(_safe "$*")"; HITS=$((HITS + 1)); }
+# the slow reads first, so that what tells whether something uses the LUN is looked at last
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_zero() {
+  local o
+  # cmp says "differ" for data and "EOF" for a read that broke off (the size is checked above):
+  # only the first is a LUN that held data
+  o=$(dd if="$1" bs=1M iflag=direct,skip_bytes,count_bytes skip="$2" count=16777216 status=none |
+    cmp -n 16777216 - /dev/zero 2>&1) && return 0
+  case $o in *differ*) return 1 ;; *) return 3 ;; esac
+}
+for at in head tail; do
+  off=0
+  [ "$at" = tail ] && off=$((HAVE - 16777216))
+  _bounded 40 _zero "$ROOT$DEV" "$off"
+  case $RC in
+    0) ;;
+    1) _hit "$at: not zero" ;;
+    124) _hit "$at: the read hangs" ;;
+    *) _hit "$at: the read failed" ;;
+  esac
+done
+nums=()
+for d in "${DEVS[@]}"; do
+  for h in "$ROOT/sys/block/$d/holders/"*; do
+    [ -e "$h" ] || continue
+    h=${h##*/}
+    # the map holds its own paths
+    if [ "$h" = "$K" ] && [ "$d" != "$K" ]; then continue; fi
+    _hit "holder $h of $d"
+  done
+  for p in "$ROOT/sys/block/$d/$d"[0-9]*; do
+    [ -e "$p" ] || continue
+    _hit "partition ${p##*/}"
+  done
+  n=; IFS= read -r n 2>/dev/null < "$ROOT/sys/block/$d/dev" || true
+  [ -n "$n" ] && nums+=("$n")
+done
+# a mount or swap under any name counts: by device number and kernel name
+while read -r _ _ mm _; do
+  for n in "${nums[@]}"; do
+    [ "$mm" = "$n" ] && _hit "mounted $mm"
+  done
+done < "$ROOT/proc/self/mountinfo"
+while read -r sw _; do
+  [ "$sw" = Filename ] && continue
+  # by its name and by the device its path leads to (a map is listed as /dev/mapper/<name>)
+  rs=$(readlink -f -- "$ROOT$sw" 2>/dev/null) || rs=
+  for d in "${DEVS[@]}"; do
+    if [ "${sw##*/}" = "$d" ] || [ "${rs##*/}" = "$d" ]; then _hit "swap $sw"; fi
+  done
+done < "$ROOT/proc/swaps"
+_bounded 30 pvs --readonly --noheadings -o pv_name
+[ "$RC" = 0 ] || _err unreadable
+[ "$CUT" = 0 ] || _err unreadable
+while read -r pv; do
+  [ -n "$pv" ] || continue
+  r=$(readlink -f -- "$ROOT$pv" 2>/dev/null) || r=$pv
+  for d in "${DEVS[@]}"; do
+    [ "${r##*/}" = "$d" ] && _hit "lvm-pv $pv"
+  done
+done <<< "$OUT"
+# mkfs.cetra writes over what it does not know: these are the guard
+_bounded 30 wipefs -n -- "$ROOT$DEV"
+[ "$RC" = 0 ] || _err unreadable
+if [ -n "${OUT//[[:space:]]/}" ]; then
+  _hit "signature wipefs"
+  printf '%s' "$OUT" | _log
+fi
+_bounded 30 blkid -p -o export -- "$ROOT$DEV"
+case $RC in
+  2) ;;
+  0) _hit "signature blkid $(printf '%s' "$OUT" | sed -n 's/^TYPE=//p' | head -n 1)" ;;
+  *) _err unreadable ;;
+esac
+if [ -x "$CID" ]; then
+  _bounded 30 "$CID" "$ROOT$DEV"
+  # a timeout, a helper that cannot run (126, 127) or a signal says nothing of the LUN
+  if [ "$RC" -ge 124 ]; then _err unreadable; fi
+  if printf '%s\n' "$OUT" | grep -q '^ID_FS_TYPE=cetrafs$'; then _hit "signature cetrafs"; fi
+fi
+for r in "$ROOT"/sys/kernel/config/cluster/*/heartbeat/*/dev; do
+  [ -f "$r" ] || continue
+  v=; IFS= read -r v 2>/dev/null < "$r" || true
+  [ -n "$v" ] || continue
+  for d in "${DEVS[@]}"; do
+    [ "$v" = "$d" ] && _hit "ocfs2 heartbeat region on $d"
+  done
+done
+[ "$HITS" = 0 ] || _err refused
+# the last look: the same device behind the same link with the size the read saw, and time left
+{ _kname "$DEV" && [ "$K" = "$FIRST" ]; } || _err changed
+[ "$(_bytes "$K")" = "$SIZE" ] || _err changed
+[ "$SECONDS" -le "$CHECK_BUDGET" ] || _err too-slow
+echo 'step dry'
+# -M is the size of the node registry for the life of the volume (growfs.cetra keeps it): room
+# for as many nodes as the volume has Block Groups to write to, 64 at most, so that a node the
+# cluster gets later mounts it too. The first dry run counts them; M of the request when it says
+# no count
+rc=0
+out=$(timeout -k 10 __DRY__ mkfs.cetra "$ROOT$DEV" -M __SLOTS__ -n </dev/null 2>&1) || rc=$?
+printf 'dry rc %s\n' "$rc"
+printf '%s\n' "$out" | _log
+[ "$rc" = 0 ] || _err dry-failed 1
+bgs=$(printf '%s\n' "$out" | sed -n 's/.*[^A-Za-z]BGs: *\([0-9][0-9]*\).*/\1/p' | head -n 1)
+if [[ $bgs =~ ^[0-9]{1,9}$ ]] && [ "$bgs" -ge 2 ]; then
+  M=$bgs
+  [ "$M" -le __SLOTS__ ] || M=__SLOTS__
+fi
+printf 'slots %s\n' "$M"
+if [ "$M" != __SLOTS__ ]; then
+  rc=0
+  out=$(timeout -k 10 __DRY__ mkfs.cetra "$ROOT$DEV" -M "$M" -n </dev/null 2>&1) || rc=$?
+  printf 'dry rc %s\n' "$rc"
+  printf '%s\n' "$out" | _log
+  [ "$rc" = 0 ] || _err dry-failed 1
+fi
+echo 'step mkfs'
+rc=0
+if [ -n "$LABEL" ]; then
+  out=$(timeout -k 10 __MKFS__ mkfs.cetra "$ROOT$DEV" -M "$M" -L "$LABEL" </dev/null 2>&1) || rc=$?
+else
+  out=$(timeout -k 10 __MKFS__ mkfs.cetra "$ROOT$DEV" -M "$M" </dev/null 2>&1) || rc=$?
+fi
+printf 'mkfs rc %s\n' "$rc"
+printf '%s\n' "$out" | tail -n 20 | _log
+[ "$rc" = 0 ] || _err mkfs-failed 1
+timeout 25 udevadm settle -t 20 >/dev/null 2>&1 || true
+echo 'PP_OK formatted'
+"""
+
+# every node of the format reads the new volume: a node udev told nothing yet gets a change event
+# for the device, then udev settles and cetrafs_id (or udev's database) says the volume
+_UUID_BODY = r"""timeout 15 udevadm trigger --action=change -- "/dev/$K" >/dev/null 2>&1 || true
+timeout 25 udevadm settle -t 20 >/dev/null 2>&1 || true
+if [ -x "$CID" ]; then
+  _bounded 30 "$CID" "$ROOT$DEV"
+  if [ "$RC" -ge 124 ]; then _err unreadable; fi
+else
+  _bounded 15 udevadm info --query=property --name="/dev/$K"
+  [ "$RC" = 0 ] || _err unreadable
+fi
+fs=$(printf '%s' "$OUT" | sed -n 's/^ID_FS_TYPE=//p' | head -n 1)
+uu=$(printf '%s' "$OUT" | sed -n 's/^ID_FS_UUID=//p' | head -n 1)
+lb=$(printf '%s' "$OUT" | sed -n 's/^ID_FS_LABEL=//p' | head -n 1)
+# a label may be "-" itself: none is an empty value
+printf 'fstype=%s\nuuid=%s\nlabel=%s\n' "$(_safe "${fs:--}")" "$(_safe "${uu:--}")" "$(_safe "$lb")"
+l=none
+if [[ $uu =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] && \
+   [ -e "$ROOT/dev/disk/by-uuid/$uu" ]; then
+  if [ "$(readlink -f -- "$ROOT/dev/disk/by-uuid/$uu")" = "$ROOT/dev/$K" ]; then l=same; else l=other; fi
+fi
+printf 'link=%s\n' "$l"
+echo 'PP_OK read'
+"""
+
+
+def _lun_step(keys, body):
+    reader = _bounded_reader()
+    if not reader:
+        return None
+    text = _LUN_STEP + body
+    for key, val in (('BOUNDED', reader), ('KEYS', ' '.join(keys)), ('CETRAFS_ID', CETRAFS_ID),
+                     ('LOG_MAX', FORMAT_LOG_MAX), ('BUDGET', FORMAT_CHECK_BUDGET), ('DRY', FORMAT_DRY_RUN),
+                     ('MKFS', FORMAT_MKFS_RUN), ('SLOTS', MKFS_NODES_MAX)):
+        text = text.replace(f'__{key}__', str(val))
+    return text
+
+
+# None when the bounded reader of the OCFS2 steps is not there: the format then refuses to run
+FORMAT_SCRIPT = _lun_step(('WWID', 'DEVICE', 'SIZE', 'NODES', 'LABEL'), _FORMAT_BODY)
+UUID_SCRIPT = _lun_step(('WWID', 'DEVICE'), _UUID_BODY)
+if FORMAT_SCRIPT is None:
+    logging.getLogger(__name__).warning('[cetrafs] the bounded reader of the OCFS2 steps was not found: '
+                                        'PegaProx formats no cetrafs LUN')
+
+_FORMAT_ERRORS = {
+    'bad-request': 'the node refused the format request',
+    'device-path': 'the node refused the device path',
+    'device-missing': 'the node has no block device behind that path',
+    'wwid-differs': 'the device behind the path has another WWID on the node',
+    'size-differs': 'the LUN has another size on the node than the read saw',
+    'tools-missing': 'mkfs.cetra is not installed on the node (cetrafs-tools)',
+    'unreadable': 'pvs, wipefs, blkid or cetrafs_id did not answer on the node',
+    'refused': 'the LUN is in use or not empty on the node',
+    'changed': 'the device behind the path changed while it was checked',
+    'too-slow': 'the checks took too long to format inside the wait of PegaProx',
+    'dry-failed': 'the dry run of mkfs.cetra failed',
+    'mkfs-failed': 'mkfs.cetra failed',
+}
+# the step of the answer an error of the node belongs to
+_FORMAT_STEP = dict({c: 'check' for c in _FORMAT_ERRORS}, **{'dry-failed': 'dry', 'mkfs-failed': 'mkfs'})
+
+
+def mkfs_nodes(cluster_size):
+    """The -M a format sends: the nodes of the cluster, 2 to 64. The node takes the Block Groups
+    its first dry run counts instead (64 at most), and this one only when that run names none."""
+    return max(MKFS_NODES_MIN, min(MKFS_NODES_MAX, int(cluster_size or 0)))
+
+
+def format_params(wwid, body):
+    """({wwid, nodes, label}, None) of a format request, or (None, (status, error, code))."""
+    if not ack_given(body):
+        return None, (409, 'cetrafs is highly experimental in PegaProx and not recommended for production use; '
+                           'send experimental_ack: true to format the LUN anyway', 'cetrafs_experimental_needs_ack')
+
+    def bad(msg):
+        return None, (400, msg, 'cetrafs_bad_request')
+    if not isinstance(wwid, str) or not WWID_RE.fullmatch(wwid):
+        return bad('This is not a WWID')
+    nodes = body.get('nodes')
+    if not isinstance(nodes, list) or not nodes or len(nodes) > 512 or \
+            not all(isinstance(n, str) and _NODE.fullmatch(n) for n in nodes):
+        return bad('nodes is a list of the node names the LUN was picked for')
+    label = body.get('label')
+    if label is not None and (not isinstance(label, str) or not LABEL_RE.fullmatch(label)):
+        return bad('label: 1 to 32 of letters, digits, "_", "." and "-"')
+    # typed as the list shows it: a slip of the finger formats nothing
+    if body.get('confirm') != wwid:
+        return bad('confirm: type the WWID of the LUN, exactly as the list shows it')
+    return {'wwid': wwid, 'nodes': sorted(set(nodes)), 'label': label}, None
+
+
+def format_request(wwid, device, size, m, label=None):
+    """The stdin of FORMAT_SCRIPT."""
+    if not WWID_RE.fullmatch(wwid or ''):
+        raise ValueError('not a WWID')
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        raise ValueError('the size of the LUN is a number of bytes')
+    if not isinstance(m, int) or not MKFS_NODES_MIN <= m <= MKFS_NODES_MAX:
+        raise ValueError(f'-M is {MKFS_NODES_MIN} to {MKFS_NODES_MAX}')
+    if label is not None and not LABEL_RE.fullmatch(label):
+        raise ValueError('not a label')
+    dev = check_device(device)
+    if not dev.startswith('/dev/disk/by-id/') or dev.startswith('/dev/disk/by-id/dm-name-'):
+        raise ValueError('PegaProx formats through the by-id path it picked')
+    return f'WWID={wwid}\nDEVICE={dev}\nSIZE={size}\nNODES={m}\nLABEL={label or ""}\n'
+
+
+def uuid_request(wwid, device):
+    if not WWID_RE.fullmatch(wwid or ''):
+        raise ValueError('not a WWID')
+    return f'WWID={wwid}\nDEVICE={check_device(device)}\n'
+
+
+# "128 zone groups", "zone groups: 128", "zone_groups=128", the same for block groups; and the
+# summary of mkfs.cetra 0.11, "ZGs: 16, BGs: 39, BG size: 262144 blocks (1024 MiB)"
+_GROUPS = {k: re.compile(rf'(?i)\b(?:([0-9]{{1,9}})\s+{k}[ _-]?groups?\b|{k}[ _-]?groups?\s*[:=]\s*([0-9]{{1,9}})|'
+                         rf'{k[0]}gs\s*:\s*([0-9]{{1,9}}))')
+           for k in ('zone', 'block')}
+# what the format tells an admin when a LUN held data at either end
+ZERO_ADVICE = ('the LUN held data: PegaProx formats only a LUN whose first and last 16 MiB are zero. Clear the '
+               'LUN on the storage system (or delete it there and create it new), then read the LUNs again')
+
+
+def _groups(lines, kind):
+    """The count of the last line that says one: a second dry run says what mkfs.cetra makes."""
+    got = None
+    for ln in lines:
+        m = _GROUPS[kind].search(ln)
+        if m:
+            got = int(next(g for g in m.groups() if g))
+    return got
+
+
+def format_result(rc, out):
+    """{'ok', 'step', 'error_code', 'error', 'formatted', 'hits', 'log', 'dry_rc', 'mkfs_rc',
+    'zone_groups', 'block_groups', 'slots'} of a FORMAT_SCRIPT answer. formatted: True once
+    mkfs.cetra said 0, False where it never ran or refused before writing (exit 2 and 3), None
+    where it may have written (a failure, a timeout, an answer without its result line).
+    slots: the -M the node took, None before it said one."""
+    raw = [ln.rstrip('\r') for ln in str(out or '').splitlines()]
+    steps = [ln[5:] for ln in raw if ln.startswith('step ')]
+    res = {'ok': False, 'step': steps[-1] if steps and steps[-1] in ('check', 'dry', 'mkfs') else 'check',
+           'error_code': None, 'error': None, 'formatted': False, 'hits': [ln[4:][:300] for ln in raw
+                                                                             if ln.startswith('hit ')][:20],
+           'log': [ln[5:].strip()[:300] for ln in raw if ln.startswith('log: ')][-FORMAT_LOG_MAX:],
+           'dry_rc': None, 'mkfs_rc': None, 'zone_groups': None, 'block_groups': None, 'slots': None}
+    for ln in raw:
+        m = re.fullmatch(r'(dry|mkfs) rc ([0-9]{1,3})', ln)
+        if m:
+            res[f'{m.group(1)}_rc'] = int(m.group(2))
+        m = re.fullmatch(r'slots ([0-9]{1,2})', ln)
+        if m and MKFS_NODES_MIN <= int(m.group(1)) <= MKFS_NODES_MAX:
+            res['slots'] = int(m.group(1))
+    dry = []
+    if 'step dry' in raw:
+        tail = raw[raw.index('step dry') + 1:]
+        dry = [ln[5:] for ln in (tail[:tail.index('step mkfs')] if 'step mkfs' in tail else tail)
+               if ln.startswith('log: ')]
+    res['zone_groups'], res['block_groups'] = _groups(dry, 'zone'), _groups(dry, 'block')
+    if res['step'] == 'mkfs':
+        mrc = res['mkfs_rc']
+        res['formatted'] = True if mrc == 0 else False if mrc in (2, 3) else None
+    pp = [ln.split() for ln in raw if ln.startswith(('PP_OK ', 'PP_ERR '))]
+    last = pp[-1] if pp else []
+    if rc == 0 and last == ['PP_OK', 'formatted'] and res['mkfs_rc'] == 0:
+        res.update(ok=True, step='mkfs', formatted=True)
+        return res
+    if len(last) == 2 and last[0] == 'PP_ERR' and last[1] in _FORMAT_ERRORS:
+        code = last[1]
+        res.update(error_code=code, step=_FORMAT_STEP[code], error=_FORMAT_ERRORS[code])
+        if code == 'refused' and res['hits']:
+            res['error'] += ': ' + '; '.join(res['hits'][:5])
+            if any(h in ('head: not zero', 'tail: not zero') for h in res['hits']):
+                res['error'] += '. ' + ZERO_ADVICE[0].upper() + ZERO_ADVICE[1:]
+        elif code in ('dry-failed', 'mkfs-failed'):
+            r = res[f"{res['step']}_rc"]
+            res['error'] += f" (exit {r}: {MKFS_EXIT.get(r, 'killed at its time limit' if r in (124, 137) else '?')})"
+        return res
+    # MK Dec 2026 - no result line: the login broke off or timed out once the script ran, and the
+    # lines that came say nothing of what came after them. Whether mkfs.cetra wrote is not known,
+    # unless it said its exit before
+    said = res['step'] == 'mkfs' and res['mkfs_rc'] in (0, 2, 3)
+    res.update(error_code='unexpected', formatted=res['formatted'] if said else None,
+               error='the node did not answer in time' if rc in (124, 255) else
+               f'the format script ended with exit code {rc} and no result')
+    return res
+
+
+def uuid_result(rc, out):
+    """{'ok', 'fstype', 'uuid', 'label', 'link', 'error_code', 'error'} of a UUID_SCRIPT answer."""
+    raw = [ln.rstrip('\r') for ln in str(out or '').splitlines()]
+    kv = {}
+    for ln in raw:
+        k, sep, v = ln.partition('=')
+        if sep and k in ('fstype', 'uuid', 'label', 'link') and k not in kv:
+            kv[k] = v
+    uuid = kv.get('uuid')
+    res = {'ok': False, 'fstype': None if kv.get('fstype') in (None, '-') else kv['fstype'][:32],
+           'uuid': uuid.lower() if uuid and UUID_RE.fullmatch(uuid) else None,
+           'label': kv.get('label') if kv.get('label') and LABEL_RE.fullmatch(kv['label']) else None,
+           'link': kv.get('link') if kv.get('link') in ('same', 'other', 'none') else None,
+           'error_code': None, 'error': None}
+    pp = [ln.split() for ln in raw if ln.startswith(('PP_OK ', 'PP_ERR '))]
+    last = pp[-1] if pp else []
+    if rc == 0 and last == ['PP_OK', 'read']:
+        res['ok'] = True
+        return res
+    if len(last) == 2 and last[0] == 'PP_ERR' and last[1] in _FORMAT_ERRORS:
+        res.update(error_code=last[1], error=_FORMAT_ERRORS[last[1]])
+        return res
+    res.update(error_code='unexpected', error='the node did not answer in time' if rc in (124, 255) else
+               f'the read ended with exit code {rc} and no result')
     return res
