@@ -65044,7 +65044,7 @@
           }
         },
         "summary": "Add a cetrafs datastore: PegaProx mounts the LUN, Proxmox VE sees a directory storage (highly experimental)",
-        "description": "Body {experimental_ack: true, storage, device, nodes, snapshot_mode, preallocation}:\nstorage the new id; device a stable path of a LUN that holds a cetrafs volume already\n(POST .../luns/<wwid>/format makes one on an empty LUN); nodes the nodes of the datastore,\nleft out every online node that has the module for its running kernel (the others are\nnamed in skipped);\nsnapshot_mode qcow2 (default, snapshots inside the qcow2) or volume-chain; preallocation\noff, metadata (default), falloc or full, the last two not with volume-chain.\n\nChecked on every node first: the kernel, the module, the node scripts of this PegaProx,\nthe device with a cetrafs volume of one UUID on all nodes, used nowhere, and the\nmountpoint free; anything short of that is 409 cetrafs_precheck_failed with refusals and\nnothing done. Then on each node the conf /etc/pegaprox/cetrafs/<storage>.conf and the unit\npegaprox-cetrafs@<storage>, enabled and started (always nofilelock), the first node before\nthe others; then a directory storage on /mnt/pve/<storage> (content images, qcow2,\nis_mountpoint, shared, the nodes, snapshot-as-volume-chain only for volume-chain), read\nback. A failure takes back what was done (rollback) and answers 502 cetrafs_add_failed with\nthe step: mount, storage or verify.",
+        "description": "Body {experimental_ack: true, storage, device, nodes, snapshot_mode, preallocation, uuid}:\nstorage the new id; device a stable path of a LUN that holds a cetrafs volume already\n(POST .../luns/<wwid>/format makes one on an empty LUN); nodes the nodes of the datastore,\nleft out every online node that has the module for its running kernel (the others are\nnamed in skipped);\nsnapshot_mode qcow2 (default, snapshots inside the qcow2) or volume-chain; preallocation\noff, metadata (default), falloc or full, the last two not with volume-chain; uuid (optional)\nthe volume meant, as the LUN list or the format named it: another one at the path is refused\n(uuid_changed).\n\nChecked on every node first: the kernel, the module, the node scripts of this PegaProx,\nthe device with a cetrafs volume of one UUID on all nodes, used nowhere, and the\nmountpoint free; anything short of that is 409 cetrafs_precheck_failed with refusals and\nnothing done. Then on each node the conf /etc/pegaprox/cetrafs/<storage>.conf and the unit\npegaprox-cetrafs@<storage>, enabled and started (always nofilelock), the first node before\nthe others; then a directory storage on /mnt/pve/<storage> (content images, qcow2,\nis_mountpoint, shared, the nodes, snapshot-as-volume-chain only for volume-chain), read\nback. A failure takes back what was done (rollback) and answers 502 cetrafs_add_failed with\nthe step: mount, storage or verify.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -65109,6 +65109,11 @@
                     ],
                     "default": "metadata",
                     "description": "falloc and full do not go with volume-chain"
+                  },
+                  "uuid": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "the volume meant, as the LUN list or the format named it: another volume at the path is refused (uuid_changed)"
                   }
                 }
               }
@@ -65557,7 +65562,7 @@
         ],
         "responses": {
           "200": {
-            "description": "{success, wwid, path, uuid (the new volume), node (where mkfs.cetra ran), max_writers (the -M it was made with: the Block Groups of the volume, 64 at most), zone_groups, block_groups (as the dry run counts them), log, warnings (a node whose udev names the volume on another device)}"
+            "description": "{success, wwid, path, uuid (the new volume), node (where mkfs.cetra ran), max_writers (how many nodes can write to it: the -M it was made with, or fewer when the dry run counts fewer Block Groups or, without a count, the size of the LUN holds fewer; 64 at most), zone_groups, block_groups (as the dry run counts them), log, warnings (a node whose udev names the volume on another device)}"
           },
           "400": {
             "description": "A WWID, node list, label or confirm the route does not take, or a node the cluster does not list (error_code cetrafs_bad_request), or not a Proxmox VE cluster"
@@ -65585,7 +65590,7 @@
           }
         },
         "summary": "Format an empty LUN with mkfs.cetra (highly experimental)",
-        "description": "Body {nodes: [the nodes the LUN was picked for], label (optional, 1 to 32 of A-Z a-z 0-9 _ .\n-), experimental_ack: true, confirm: the WWID, typed}. Under the datastore mark of the cluster,\nas the add (409 cetrafs_datastore_busy). Every picked node is online (409\ncetrafs_node_offline) and read again right before: the LUN has to read empty on each (409\ncetrafs_lun_not_empty, cetrafs_lun_in_use, cetrafs_lun_unseen or cetrafs_lun_changed, with\nreasons). Then on the first of them: the WWID behind the path, the size, the first and last 16\nMiB zero, no holder, partition, mount, swap, LVM PV, signature or OCFS2 heartbeat region on it\nor a path of it, then mkfs.cetra <path> -M 64 -n, which counts the Block Groups, and with m\nthat count (64 at most; the nodes of the cluster when the dry run names none) mkfs.cetra\n<path> -M <m> -n and mkfs.cetra <path> -M <m> [-L label], never -f, stdin /dev/null. -M\nstays for the life of the volume, so a node the cluster gets later mounts it too. Then the volume\nis read back on every picked node. 200 {success, wwid, path, uuid, node, max_writers,\nzone_groups, block_groups, log}; 502 cetrafs_format_failed with the step (check, dry, mkfs or\nread), formatted (true, false, or null when mkfs.cetra may have written) and log.",
+        "description": "Body {nodes: [the nodes the LUN was picked for], label (optional, 1 to 32 of A-Z a-z 0-9 _ .\n-), experimental_ack: true, confirm: the WWID, typed}. Under the datastore mark of the cluster,\nas the add (409 cetrafs_datastore_busy), and with cluster.admin as the LUN list. Every picked\nnode is online (409 cetrafs_node_offline) and read again right before: the LUN has to read\nempty on each (409 cetrafs_lun_not_empty, cetrafs_lun_in_use, cetrafs_lun_unseen or\ncetrafs_lun_changed, with reasons). Then on the first of them: the WWID behind the path, the size, the first and last 16\nMiB zero, no holder, partition, mount, swap, LVM PV, signature or OCFS2 heartbeat region on it\nor a path of it, then mkfs.cetra <path> -M 64 -n, which counts the Block Groups, and with m\nthat count (64 at most; the nodes of the cluster when the dry run names none or fewer than 2)\nmkfs.cetra <path> -M <m> -n when m is below 64, and mkfs.cetra <path> -M <m> [-L label], never\n-f, stdin /dev/null. -M stays for the life of the volume, so a node the cluster gets later\nmounts it too. Then the volume is read back on every picked node. 200 {success, wwid, path, uuid, node, max_writers,\nzone_groups, block_groups, log}; 502 cetrafs_format_failed with the step (check, dry, mkfs or\nread), formatted (true, false, or null when mkfs.cetra may have written) and log.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -65653,7 +65658,8 @@
           }
         ],
         "x-pegaprox-permissions": [
-          "admin.settings"
+          "admin.settings",
+          "cluster.admin"
         ]
       }
     }

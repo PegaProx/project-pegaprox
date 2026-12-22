@@ -195,7 +195,7 @@ confined to pools or single guests.
 | `GET /api/clusters/{cluster_id}/storage/cetrafs/guests` | `storage.view`; only the guests the caller may see |
 | `POST /api/clusters/{cluster_id}/storage/cetrafs/datastores/{storage_id}/restart` | `admin.settings` |
 | `GET /api/clusters/{cluster_id}/storage/cetrafs/luns` | `cluster.admin` |
-| `POST /api/clusters/{cluster_id}/storage/cetrafs/luns/{wwid}/format` | `admin.settings` |
+| `POST /api/clusters/{cluster_id}/storage/cetrafs/luns/{wwid}/format` | `admin.settings` and `cluster.admin` |
 
 The install, the node scripts, the CAW check, the format, the datastore add and the restart
 all want `experimental_ack: true` in their body. Without it they answer 409 with `error_code`
@@ -377,13 +377,15 @@ remove (409 `cetrafs_datastore_busy`, also while a node step of an earlier chang
    most nodes that can ever mount the volume, and nothing changes it later (`growfs.cetra`
    keeps it): with one block group per writing node, `m` is as many nodes as the volume can
    take writes from, 64 at most, so a node the cluster gets later mounts it too. When the dry
-   run names no count, `m` is the number of nodes of the cluster, 2 at least. A count of 64 or
-   more needs no second dry run.
+   run names no count or a count below 2, `m` is the number of nodes of the cluster, 2 at least.
+   A count of 64 or more needs no second dry run.
 4. udev settles, and every node named reads the new volume: a change event for the device, then
    its UUID from `cetrafs_id` (or the database of udev).
 
 The answer: `success`, `wwid`, `path`, `uuid`, `node` (where mkfs.cetra ran), `max_writers`
-(the `m` the volume was made with, or fewer when the dry run counts fewer block groups),
+(how many nodes can write to the volume: the `m` it was made with, or fewer when the dry run
+counts fewer block groups or, without a count, the size of the LUN holds fewer, at one block
+group of 1 GiB per writing node),
 `zone_groups` and `block_groups` (as the last dry run counts them, null when it did not say)
 and `log`. A LUN refused for data in its first or last 16 MiB says so and how to clear it: on
 the storage system, or delete the LUN there and create it new. A failure answers 502
@@ -398,16 +400,17 @@ The body: `storage` (the new id), `device` (a stable path of the LUN), `nodes` (
 every online node that has the module for its running kernel; the others are named in
 `skipped`), `snapshot_mode` (`qcow2` or `volume-chain`, see [Snapshots](#snapshots)),
 `preallocation` (`metadata` by default, or `off`, `falloc`, `full`; the last two not with
-`volume-chain`) and `experimental_ack: true`.
+`volume-chain`), `uuid` (optional: the volume meant, as the LUN list or the format named it;
+the guided add sends it) and `experimental_ack: true`.
 
 1. Proxmox VE must not have a storage of that id (`cetrafs_storage_exists`), and every node
    named must be online (`cetrafs_node_offline`).
 2. Every node is checked: a kernel of 7.0 to 7.3, the module for it, the node scripts of this
    PegaProx, the device, a cetrafs volume on it whose `/dev/disk/by-uuid` link points at that
-   very device, the same volume UUID on every node, the device mounted nowhere, the
-   mountpoint free and no conf of that id left. Anything short of that answers 409
-   `cetrafs_precheck_failed` with `refusals` (a code and a text per node) and nothing is
-   done.
+   very device, the same volume UUID on every node (and the `uuid` of the request when it
+   names one), the device mounted nowhere, the mountpoint free and no conf of that id left.
+   Anything short of that answers 409 `cetrafs_precheck_failed` with `refusals` (a code and a
+   text per node) and nothing is done.
 3. The conf and the unit on the first node, enabled and started; once it mounted, on the
    others. Each mount is checked.
 4. The directory storage in Proxmox VE (as in [How PegaProx mounts it](#how-pegaprox-mounts-it),
@@ -638,6 +641,7 @@ A datastore add that refuses names per node one of these `refusals` codes:
 | `not_cetrafs` | The device holds no cetrafs volume: format it first ([Format a LUN](#format-a-lun)). |
 | `uuid_elsewhere` | The volume's UUID link points at another device, or there is none. |
 | `uuid_differs` | The nodes see different volumes at that path. |
+| `uuid_changed` | The nodes see another volume at that path than the `uuid` of the request (the one the LUN list showed or the format made). |
 | `device_in_use` | The device is mounted on the node already. |
 | `mountpoint_busy` | Something is mounted on the mountpoint already. |
 | `conf_exists` | A conf of that id is left on the node: remove the datastore of that id first. |
@@ -800,7 +804,6 @@ Proxmox VE, and add the same LUN as a datastore; the volume and its images stay 
 - **Move** datastores or guests from OCFS2 to cetrafs. The two have nothing in common on
   the disk.
 - Check the path failure timers, set `stale_secs`, or change the aio of guest disks.
-- List guest disks with `aio=threads` on a cetrafs datastore.
 - Guard a VM start the way the OCFS2 VM start guard does
   ([Live migration](#live-migration-and-a-guest-started-twice)).
 
