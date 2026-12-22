@@ -53,8 +53,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # box next to the inventory export in the Modern header, also behind an open dialog, and
 # 488988a8 the OCFS2 view of its own with Datacenter > Storage in the kit of the redesign, whose
 # hint under the Cloud storage config tabs now names Datacenter > OCFS2. MK Dec 2026 - b7092969
-# is the bump to 1.6.0, whose version shows in the footer and under the Settings title
-BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', 'b7092969')
+# is the bump to 1.6.0, whose version shows in the footer and under the Settings title, and
+# e0a36cd8 holds the edit button next to the delete of an image template (#1220) and the
+# compensating controls of the Compliance dashboard (#1442)
+BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', 'e0a36cd8')
 # the last bundle with classic Corporate in it (488988a8, before the layout went): what an account
 # on it saw there is what the counterproof below holds against the redesign it opens now
 CLASSIC_REV = '488988a8'
@@ -142,6 +144,10 @@ DRIFT_READS = {
 
 GUARD_READS = {
     ('GET', '/api/clusters/c1/tasks'): (200, TASKS),
+    # the compensating controls of the Compliance dashboard (#1442), none here: unanswered the
+    # dashboard says it could not read them, and the guard would hold that error in place
+    ('GET', '/api/clusters/c1/compliance/compensations'): (200, {'cluster_id': 'c1', 'today': '2026-10-30',
+                                                                 'can_manage': True, 'compensations': {}}),
     ('GET', '/api/clusters/c1/vms/pve1/qemu/100/config'): (200, VM_CONFIG),
     **DRIFT_READS,
 }
