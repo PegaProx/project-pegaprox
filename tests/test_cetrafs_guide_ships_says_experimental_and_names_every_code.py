@@ -71,9 +71,10 @@ def test_every_status_code_is_in_the_table_with_its_severity(guide):
 
 
 def test_every_error_code_a_node_or_route_can_answer_is_in_the_guide(guide):
-    rows = set(re.findall(r'^\| `([a-z_-]+)` \| [A-Z]', guide, re.M))
+    rows = set(re.findall(r'^\| `([a-z0-9_-]+)` \| [A-Z]', guide, re.M))
     for code in (list(cetrafs._INSTALL_ERRORS) + list(cetrafs._CAW_ERRORS) + list(cetrafs._BUNDLE_ERRORS)
-                 + list(cetrafs._NODE_ERRORS)):
+                 + list(cetrafs._NODE_ERRORS) + list(cetrafs._FORMAT_ERRORS) + list(cetrafs.LUN_REASONS)
+                 + list(cetrafs.LUN_WARNINGS)):
         assert code in rows, code
     for code in ('offline', 'no_login', 'timeout', 'not_started', 'unexpected', 'bundle-failed'):
         assert code in rows, code
@@ -99,7 +100,8 @@ def test_the_permission_table_is_what_the_routes_ask_for(guide, api):
             perms = api.app.view_functions[rule.endpoint]._pp_auth['perms']
             for method in rule.methods - {'HEAD', 'OPTIONS'}:
                 want[f'{method} {path}'] = perms
-    assert len(want) == 6
+    # MK Dec 2026 - the LUN list and the format of the guided add are two more
+    assert len(want) == 11
     for route, perms in want.items():
         row = next((ln for ln in guide.splitlines() if ln.startswith(f'| `{route}`')), None)
         assert row, route

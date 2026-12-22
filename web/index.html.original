@@ -1892,6 +1892,17 @@
         body[data-corp-theme="light"] .bg-black\/50 { background: rgba(0,0,0,0.25) !important; }
         body[data-corp-theme="light"] .bg-black\/60 { background: rgba(0,0,0,0.3) !important; }
         body[data-corp-theme="light"] .bg-black\/70 { background: rgba(0,0,0,0.35) !important; }
+        /* LW Dec 2026 - the tinted boxes made for the dark palette (the cetrafs add: its warning, the format, the
+           outcomes, the note on a storage of the plugin type) take a faint tint and the text shades above; only
+           there, other boxes pair these classes with other backgrounds */
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-red-900\/30, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-red-900\/30 { background: rgba(239,68,68,0.06) !important; }
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-yellow-900\/20, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-yellow-900\/20 { background: rgba(234,179,8,0.08) !important; }
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-blue-900\/30, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-blue-900\/30 { background: rgba(59,130,246,0.06) !important; }
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).text-red-200, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .text-red-200 { color: #dc2626 !important; }
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).text-blue-200, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .text-blue-200 { color: #2563eb !important; }
+        /* they hold the lines of a log or a probe */
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-black\/30, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-black\/30 { background: rgba(0,0,0,0.05) !important; }
+        body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]).bg-black\/40, body[data-corp-theme="light"] :is([data-cetra-form], [data-cetra-outcome], [data-cetra-banner]) .bg-black\/40 { background: rgba(0,0,0,0.05) !important; }
         /* badges */
         body[data-corp-theme="light"] .corp-badge-running { background: rgba(34,197,94,0.12) !important; color: #16a34a !important; border-color: rgba(34,197,94,0.3) !important; }
         body[data-corp-theme="light"] .corp-badge-stopped { background: #f0f0f0 !important; color: #888 !important; }
@@ -3721,6 +3732,12 @@
         /* a glyph in a badge has the size and the colour of its text: most icons of icons.js keep their own
            size, the triangle its own yellow */
         [data-bp] .bp-chip svg { width: 12px; height: 12px; flex-shrink: 0; color: inherit !important; }
+        /* LW Dec 2026 - the tones of the cetrafs panel (CLOUD_CETRA_TONE in cloud.js) on the white card of the light
+           theme: the darker shades of BP_CLOUD_TONE */
+        body[data-layout="cloud"][data-cloud-theme="light"] [data-cloud-cetrafs] {
+            --cloud-cetra-success: #047857; --cloud-cetra-warning: #854d0e; --cloud-cetra-error: #b91c1c;
+            --cloud-cetra-info: #0369a1; --cloud-cetra-neutral: #475569;
+        }
         /* in Cloud they take the controls of the shell (blueprints.js); what is left of the Modern look gets the
            surfaces, lines and muted text of the Cloud theme */
         body[data-layout="cloud"] [data-bp-layout="cloud"] .text-gray-500 { color: var(--cloud-text-muted); }

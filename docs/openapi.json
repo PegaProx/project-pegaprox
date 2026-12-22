@@ -64682,7 +64682,7 @@
         ],
         "responses": {
           "200": {
-            "description": "state (ok, unused, unknown, warning or critical), in_use, items, unknown, datastores, plugin_storages, orphans, bundle (the node scripts this PegaProx ships) and nodes; details false and no kernels, versions, devices, paths or errors without cluster.admin. Item codes: cetrafs_experimental (info), cetrafs_kernel_unsupported (critical), cetrafs_next_kernel_unsupported (warning), cetrafs_module_missing (critical), cetrafs_version_mixed (warning), cetrafs_mount_missing (critical), cetrafs_mount_waiting (warning), cetrafs_scripts_outdated (warning), cetrafs_mount_stopped (critical), cetrafs_mount_hung (critical), cetrafs_paths_down (critical), cetrafs_paths_degraded (warning), cetrafs_corruptions (critical), cetrafs_plugin_storage (info)"
+            "description": "state (ok, unused, unknown, warning or critical), in_use, items, unknown, datastores, plugin_storages, orphans, bundle (the node scripts this PegaProx ships) and nodes; per node default_headers (present, missing, or null when not read), read_at (the node's clock, seconds since the epoch, the reference of last_seen) and per mount cluster, the nodes the module sees on the volume ([{id, label, state, stale, departure, last_seen, this}], null when not read, hung or out of shape). details false and no kernels, versions, devices, paths or errors without cluster.admin: the mounts are a count then, and the cluster rows come per node as cluster {storage: rows}. Item codes: cetrafs_experimental (info), cetrafs_kernel_unsupported (critical), cetrafs_next_kernel_unsupported (warning), cetrafs_module_missing (critical), cetrafs_version_mixed (warning), cetrafs_mount_missing (critical), cetrafs_mount_waiting (warning), cetrafs_scripts_outdated (warning), cetrafs_mount_stopped (critical), cetrafs_mount_hung (critical), cetrafs_paths_down (critical), cetrafs_paths_degraded (warning), cetrafs_corruptions (critical), cetrafs_plugin_storage (info)"
           },
           "400": {
             "description": "Not a Proxmox VE cluster"
@@ -64707,7 +64707,7 @@
           }
         },
         "summary": "What every node has of cetrafs, and what is wrong with it",
-        "description": "cetrafs is highly experimental in PegaProx. One read-only login per online node: the\npackages cetrafs-dkms and cetrafs-tools (and whether the upstream plugin is there), the apt\nsource and keyring, what DKMS built for the running kernel and the one the node boots next,\nthe module, its version and its stale_secs and hb_interval_secs, the node scripts of\nPegaProx (their stamp), the datastore confs and the state of their units, whether the\nmodule watches a row of this node after an unclean departure, and per mount the fenced,\nstopped and corruptions lines of /proc/fs/cetrafs/<dev>/info (the device itself is never\nread). The datastores are the directory storages of the cluster API whose id and path a\nnode conf names; storages of the upstream plugin type cetrafs come from the API and from\nthe storage.cfg of the nodes, and are reported only.\n\nitems: {code, severity, node, storage, text, args} with the codes cetrafs_experimental\n(info, whenever cetrafs is there at all), cetrafs_kernel_unsupported (critical),\ncetrafs_next_kernel_unsupported (warning, reason outside_range or not_built),\ncetrafs_module_missing (critical), cetrafs_version_mixed (warning), cetrafs_mount_missing\n(critical, reason no_conf, unit_failed or not_mounted), cetrafs_mount_waiting (warning,\nreason registration or starting), cetrafs_scripts_outdated (warning, reason missing,\nversion or changed), cetrafs_mount_stopped (critical), cetrafs_corruptions (critical) and\ncetrafs_plugin_storage (info). What could not be read is listed in unknown and never counts\nas fine: state is ok only when everything was read.\n\nWithout cluster.admin the answer holds the codes, nodes, storages and fixed texts\n(details false). One read per cluster at a time: 409 cetrafs_read_busy otherwise.",
+        "description": "cetrafs is highly experimental in PegaProx. One read-only login per online node: the\npackages cetrafs-dkms and cetrafs-tools (and whether the upstream plugin is there), the apt\nsource and keyring, what DKMS built for the running kernel and the one the node boots next,\nthe module, its version and its stale_secs and hb_interval_secs, the node scripts of\nPegaProx (their stamp), the datastore confs and the state of their units, whether the\nmodule watches a row of this node after an unclean departure, and per mount the fenced,\nstopped and corruptions lines of /proc/fs/cetrafs/<dev>/info and the nodes its cluster file\nnames (cluster: id, label, state, stale, departure, last_seen, this; null when not read or\nout of shape), with the same 5 s guard against a hanging device (the device itself is never\nread). Per node default_headers: present or missing (proxmox-default-headers), null when\nnot read. The datastores are the directory storages of the cluster API whose id and path a\nnode conf names; storages of the upstream plugin type cetrafs come from the API and from\nthe storage.cfg of the nodes, and are reported only.\n\nitems: {code, severity, node, storage, text, args} with the codes cetrafs_experimental\n(info, whenever cetrafs is there at all), cetrafs_kernel_unsupported (critical),\ncetrafs_next_kernel_unsupported (warning, reason outside_range or not_built),\ncetrafs_module_missing (critical), cetrafs_version_mixed (warning), cetrafs_mount_missing\n(critical, reason no_conf, unit_failed or not_mounted), cetrafs_mount_waiting (warning,\nreason registration or starting), cetrafs_scripts_outdated (warning, reason missing,\nversion or changed), cetrafs_mount_stopped (critical), cetrafs_corruptions (critical) and\ncetrafs_plugin_storage (info). What could not be read is listed in unknown and never counts\nas fine: state is ok only when everything was read.\n\nWithout cluster.admin the answer holds the codes, nodes, storages and fixed texts\n(details false), per node default_headers and the cluster rows per storage (cluster:\n{storage: rows}). One read per cluster at a time: 409 cetrafs_read_busy otherwise.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -65052,7 +65052,7 @@
           }
         },
         "summary": "Add a cetrafs datastore: PegaProx mounts the LUN, Proxmox VE sees a directory storage (highly experimental)",
-        "description": "Body {experimental_ack: true, storage, device, nodes, snapshot_mode, preallocation}:\nstorage the new id; device a stable path of a LUN that holds a cetrafs volume already\n(PegaProx never formats one); nodes the nodes of the datastore, left out every online node\nthat has the module for its running kernel (the others are named in skipped);\nsnapshot_mode qcow2 (default, snapshots inside the qcow2) or volume-chain; preallocation\noff, metadata (default), falloc or full, the last two not with volume-chain.\n\nChecked on every node first: the kernel, the module, the node scripts of this PegaProx,\nthe device with a cetrafs volume of one UUID on all nodes, used nowhere, and the\nmountpoint free; anything short of that is 409 cetrafs_precheck_failed with refusals and\nnothing done. Then on each node the conf /etc/pegaprox/cetrafs/<storage>.conf and the unit\npegaprox-cetrafs@<storage>, enabled and started (always nofilelock), the first node before\nthe others; then a directory storage on /mnt/pve/<storage> (content images, qcow2,\nis_mountpoint, shared, the nodes, snapshot-as-volume-chain only for volume-chain), read\nback. A failure takes back what was done (rollback) and answers 502 cetrafs_add_failed with\nthe step: mount, storage or verify.",
+        "description": "Body {experimental_ack: true, storage, device, nodes, snapshot_mode, preallocation, uuid}:\nstorage the new id; device a stable path of a LUN that holds a cetrafs volume already\n(POST .../luns/<wwid>/format makes one on an empty LUN); nodes the nodes of the datastore,\nleft out every online node that has the module for its running kernel (the others are\nnamed in skipped);\nsnapshot_mode qcow2 (default, snapshots inside the qcow2) or volume-chain; preallocation\noff, metadata (default), falloc or full, the last two not with volume-chain; uuid (optional)\nthe volume meant, as the LUN list or the format named it: another one at the path is refused\n(uuid_changed).\n\nChecked on every node first: the kernel, the module, the node scripts of this PegaProx,\nthe device with a cetrafs volume of one UUID on all nodes, used nowhere, and the\nmountpoint free; anything short of that is 409 cetrafs_precheck_failed with refusals and\nnothing done. Then on each node the conf /etc/pegaprox/cetrafs/<storage>.conf and the unit\npegaprox-cetrafs@<storage>, enabled and started (always nofilelock), the first node before\nthe others; then a directory storage on /mnt/pve/<storage> (content images, qcow2,\nis_mountpoint, shared, the nodes, snapshot-as-volume-chain only for volume-chain), read\nback. A failure takes back what was done (rollback) and answers 502 cetrafs_add_failed with\nthe step: mount, storage or verify.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -65088,7 +65088,7 @@
                   "device": {
                     "type": "string",
                     "pattern": "^/dev/(?:disk/by-id/(?:wwn-|scsi-|dm-uuid-mpath-|dm-name-)|mapper/)[A-Za-z0-9][A-Za-z0-9_.:-]*$",
-                    "description": "a stable path of a LUN that holds a cetrafs volume already; PegaProx never formats one"
+                    "description": "a stable path of a LUN that holds a cetrafs volume already: the path the LUN list names (POST .../luns/{wwid}/format makes a volume on an empty LUN)"
                   },
                   "nodes": {
                     "type": "array",
@@ -65117,6 +65117,11 @@
                     ],
                     "default": "metadata",
                     "description": "falloc and full do not go with volume-chain"
+                  },
+                  "uuid": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "the volume meant, as the LUN list or the format named it: another volume at the path is refused (uuid_changed)"
                   }
                 }
               }
@@ -65135,6 +65140,59 @@
         "x-pegaprox-permissions": [
           "admin.settings",
           "storage.create"
+        ]
+      },
+      "get": {
+        "operationId": "cetrafs.list_cetrafs_datastores_get",
+        "tags": [
+          "cetrafs"
+        ],
+        "responses": {
+          "200": {
+            "description": "{datastores: [{storage, listed (Proxmox VE has a directory storage of that id on /mnt/pve/<id>), disabled}], plugin_storages: [ids of the upstream plugin type cetrafs], experimental}"
+          },
+          "400": {
+            "description": "Not a Proxmox VE cluster"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "502": {
+            "description": "Proxmox VE did not list the storages (error_code cetrafs_pve_unreadable)"
+          },
+          "503": {
+            "description": "The cluster is not connected, or the datastores PegaProx keeps could not be read (error_code cetrafs_rows_unreadable)"
+          }
+        },
+        "summary": "The cetrafs datastores PegaProx keeps in a cluster (highly experimental)",
+        "description": "No node login: the datastore rows of PegaProx and one storage list of Proxmox VE. Per\ndatastore listed (Proxmox VE has a directory storage of that id on /mnt/pve/<id>) and\ndisabled; plugin_storages are the storages of the upstream plugin type cetrafs, which\nPegaProx reports and never changes. 503 cetrafs_rows_unreadable when the rows could not be\nread, 502 cetrafs_pve_unreadable when Proxmox VE did not list the storages.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "storage.view"
         ]
       }
     },
@@ -65282,6 +65340,334 @@
           {
             "sessionId": []
           }
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/storage/cetrafs/guests": {
+      "get": {
+        "operationId": "cetrafs.cetrafs_guests_get",
+        "tags": [
+          "cetrafs"
+        ],
+        "responses": {
+          "200": {
+            "description": "{datastores: [{storage, read (false: a content list or a config could not be read), guests: [{vmid, name, node, type (qemu or lxc), status, disks: [{key, aio (io_uring, native, threads, or null when not set)}], threads}]}], truncated (more than 400 guests), experimental}: only the guests the caller may see; a container has no aio and disks []"
+          },
+          "400": {
+            "description": "Not a Proxmox VE cluster"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "Another guest read of this cluster runs (error_code cetrafs_read_busy)"
+          },
+          "502": {
+            "description": "Proxmox VE did not list the storages, the nodes or the guests (error_code cetrafs_pve_unreadable)"
+          },
+          "503": {
+            "description": "The cluster is not connected, or the datastores PegaProx keeps could not be read (error_code cetrafs_rows_unreadable)"
+          }
+        },
+        "summary": "The guests with a disk on a cetrafs datastore of PegaProx (highly experimental)",
+        "description": "Per datastore Proxmox VE lists, one content list on an online node of it (the next one when\nthat fails), then the configs of those guests only, 8 at a time and 400 in all (truncated\ntrue past that). Only the guests the caller may see. Per guest vmid, name, node, type\n(qemu or lxc), status and its disks there with their aio (io_uring, native, threads, or\nnull when the config does not set it: Proxmox VE then uses io_uring); threads true when\none of them has aio=threads, which cetrafs images do not take well (docs/cetrafs.md, Guest\ndisks and aio). A container has no aio. read false: the content or a config could not be\nread, the list of that datastore is not complete. One read per cluster at a time: 409\ncetrafs_read_busy otherwise.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "storage.view"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/storage/cetrafs/datastores/{storage_id}/restart": {
+      "post": {
+        "operationId": "cetrafs.restart_cetrafs_datastore_post",
+        "tags": [
+          "cetrafs"
+        ],
+        "responses": {
+          "200": {
+            "description": "{success, storage, node, result: mounted}"
+          },
+          "400": {
+            "description": "A storage id or node name the route does not take, a node the cluster does not list (error_code cetrafs_bad_request), or not a Proxmox VE cluster"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found, or PegaProx keeps no datastore of that id, or the node has no conf of it (error_code cetrafs_not_a_datastore)"
+          },
+          "409": {
+            "description": "experimental_ack is not true (error_code cetrafs_experimental_needs_ack): cetrafs is highly experimental in PegaProx, nothing was done; cetrafs_node_offline, cetrafs_node_unreachable (the node could not be read), cetrafs_not_stopped (the mount runs, its unit is starting, or its info hangs), cetrafs_in_use_on_node (guests [{vmid, name}] with a disk on it run on that node), cetrafs_guests_unread (whether one does could not be read) or cetrafs_datastore_busy (another change runs, or steps of an earlier one are not back on the nodes it names)"
+          },
+          "500": {
+            "description": "The restart broke off (error_code cetrafs_restart_failed)"
+          },
+          "502": {
+            "description": "Proxmox VE did not list the nodes, or a step failed: {success false, error_code cetrafs_restart_failed, step (stop or start), error, holders (what keeps a mount busy)}"
+          },
+          "503": {
+            "description": "The cluster is not connected, or the datastores PegaProx keeps could not be read (error_code cetrafs_rows_unreadable)"
+          }
+        },
+        "summary": "Mount a cetrafs datastore again on one node (highly experimental)",
+        "description": "Body {node, experimental_ack: true}. For a mount cetrafs stopped (its lease ran out, it was\nfenced) or whose unit failed: every I/O on such a mount fails until it is mounted again.\nRefused while the mount runs (409 cetrafs_not_stopped, also while its unit is starting or\nits info hangs), while a guest with a disk on it runs on that node (409\ncetrafs_in_use_on_node with guests) or that cannot be read (409 cetrafs_guests_unread), for\na node that is offline (409 cetrafs_node_offline) or could not be read (409\ncetrafs_node_unreachable) and for an id PegaProx keeps no datastore of, or that node has no\nconf of (404 cetrafs_not_a_datastore). Then the unit is stopped (never with -l or -f: a\nmount that stays busy answers with its holders) and started; the start waits up to 300 s,\nthe module watches the row of the node for 120 s first. Under the datastore mark of the\ncluster, as the add and the remove.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "storage_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "experimental_ack",
+                  "node"
+                ],
+                "properties": {
+                  "experimental_ack": {
+                    "type": "boolean",
+                    "const": true,
+                    "description": "true, and only true: the caller knows cetrafs is highly experimental in PegaProx and not recommended for production use"
+                  },
+                  "node": {
+                    "type": "string",
+                    "description": "the node whose mount of the datastore cetrafs stopped, or whose unit failed"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "admin.settings"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/storage/cetrafs/luns": {
+      "get": {
+        "operationId": "cetrafs.cetrafs_luns_get",
+        "tags": [
+          "cetrafs"
+        ],
+        "responses": {
+          "200": {
+            "description": "{nodes: {node: {readable, error}}, luns: [{wwid, size (bytes), vendor, model, path (the stable path PegaProx picks: /dev/disk/by-id/dm-uuid-mpath-<wwid> for a multipath map, else the wwn or scsi link, the same on every node), multipath, seen_on, state (cetrafs: a volume no datastore of PegaProx uses, ready to add; empty: no signature on any node, it can be formatted; blocked), uuid, label, max_writers (one 1 GiB block group per writing node, 64 at most), reasons and warnings: [{code, node, text}]}], truncated (a node's list or the answer was cut), experimental}; sorted cetrafs, empty, blocked, the largest first. Reasons: node_unreadable, list_cut, not_seen, local_disk, no_stable_path, path_differs, size_unknown, size_differs, too_small, mounted, holders, partitions, signature, lvm_pv, ocfs2, ocfs2_domain, used_elsewhere, others_unread, in_storage_cfg, pve_iscsi, datastore, state_differs, uuid_differs, tools_missing, signature_unread, pvs_unread. Warnings: no_multipath, single_path, path_down, path_outside_map, few_writers, pve_iscsi"
+          },
+          "400": {
+            "description": "A node list the route does not take or a node the cluster does not list (error_code cetrafs_bad_request), or not a Proxmox VE cluster"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "Proxmox VE lists no node as online (error_code cetrafs_no_node), or another LUN read of this cluster runs (cetrafs_read_busy)"
+          },
+          "502": {
+            "description": "Proxmox VE did not list the nodes of the cluster, or the storages (error_code cetrafs_pve_unreadable)"
+          },
+          "503": {
+            "description": "The cluster is not connected, or the datastores PegaProx keeps or the OCFS2 domains could not be read (error_code cetrafs_rows_unreadable)"
+          }
+        },
+        "summary": "The LUNs the nodes see, and whether each can take a cetrafs datastore (highly experimental)",
+        "description": "?nodes=a,b (default: every online node). One read-only login per node, 8 at a time: the\nmultipath maps and the SCSI disks (a LUN without multipath is one disk per path), their\nby-id links, holders, partitions, mounts, swap and LVM PVs, the signatures of each (wipefs\n-n, blkid -p, cetrafs_id), the OCFS2 heartbeat regions and the datastore confs of PegaProx.\nPer LUN: wwid, size (bytes), vendor, model, path (the stable path PegaProx picks: the\ndm-uuid-mpath link of a multipath map, else the wwn or scsi link, the same on every node),\nmultipath, seen_on, state (cetrafs: a volume no datastore of PegaProx uses, ready to add;\nempty: no signature on any node, it can be formatted; blocked), uuid and label of the\nvolume, max_writers (one 1 GiB block group per writing node, 64 at most), reasons and\nwarnings ({code, node, text}). Sorted cetrafs, empty, blocked, the largest first.\ntruncated: a node's list or the answer was cut. One read per cluster at a time: 409\ncetrafs_read_busy.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "nodes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "the nodes to read, separated by commas; left out: every online node"
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/storage/cetrafs/luns/{wwid}/format": {
+      "post": {
+        "operationId": "cetrafs.format_cetrafs_lun_post",
+        "tags": [
+          "cetrafs"
+        ],
+        "responses": {
+          "200": {
+            "description": "{success, wwid, path, uuid (the new volume), node (where mkfs.cetra ran), max_writers (how many nodes can write to it: the -M it was made with, or fewer when the dry run counts fewer Block Groups or, without a count, the size of the LUN holds fewer; 64 at most), zone_groups, block_groups (as the dry run counts them), log, warnings (a node whose udev names the volume on another device)}"
+          },
+          "400": {
+            "description": "A WWID, node list, label or confirm the route does not take, or a node the cluster does not list (error_code cetrafs_bad_request), or not a Proxmox VE cluster"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "experimental_ack is not true (error_code cetrafs_experimental_needs_ack): cetrafs is highly experimental in PegaProx, nothing was done; cetrafs_node_offline; cetrafs_lun_unseen, cetrafs_lun_in_use, cetrafs_lun_not_empty, cetrafs_lun_unread, cetrafs_lun_unfit or cetrafs_lun_changed (with reasons [{code, node, text}]: the LUN does not read empty on every picked node now, nothing formatted); or cetrafs_datastore_busy (another change runs, or steps of an earlier one are not back on the nodes it names)"
+          },
+          "500": {
+            "description": "The format broke off, or its script could not be built (error_code cetrafs_format_failed)"
+          },
+          "502": {
+            "description": "Proxmox VE did not list the nodes or the storages (cetrafs_pve_unreadable), or a step failed: {success false, error_code cetrafs_format_failed, step (check, dry, mkfs or read), formatted (true, false, or null when mkfs.cetra may have written), error, log (30 lines at most)}"
+          },
+          "503": {
+            "description": "The cluster is not connected, or the datastores PegaProx keeps could not be read (error_code cetrafs_rows_unreadable)"
+          }
+        },
+        "summary": "Format an empty LUN with mkfs.cetra (highly experimental)",
+        "description": "Body {nodes: [the nodes the LUN was picked for], label (optional, 1 to 32 of A-Z a-z 0-9 _ .\n-), experimental_ack: true, confirm: the WWID, typed}. Under the datastore mark of the cluster,\nas the add (409 cetrafs_datastore_busy), and with cluster.admin as the LUN list. Every picked\nnode is online (409 cetrafs_node_offline) and read again right before: the LUN has to read\nempty on each (409 cetrafs_lun_not_empty, cetrafs_lun_in_use, cetrafs_lun_unseen or\ncetrafs_lun_changed, with reasons). Then on the first of them: the WWID behind the path, the size, the first and last 16\nMiB zero, no holder, partition, mount, swap, LVM PV, signature or OCFS2 heartbeat region on it\nor a path of it, then mkfs.cetra <path> -M 64 -n, which counts the Block Groups, and with m\nthat count (64 at most; the nodes of the cluster when the dry run names none or fewer than 2)\nmkfs.cetra <path> -M <m> -n when m is below 64, and mkfs.cetra <path> -M <m> [-L label], never\n-f, stdin /dev/null. -M stays for the life of the volume, so a node the cluster gets later\nmounts it too. Then the volume is read back on every picked node. 200 {success, wwid, path, uuid, node, max_writers,\nzone_groups, block_groups, log}; 502 cetrafs_format_failed with the step (check, dry, mkfs or\nread), formatted (true, false, or null when mkfs.cetra may have written) and log.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "wwid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "experimental_ack",
+                  "nodes",
+                  "confirm"
+                ],
+                "properties": {
+                  "experimental_ack": {
+                    "type": "boolean",
+                    "const": true,
+                    "description": "true, and only true: the caller knows cetrafs is highly experimental in PegaProx and not recommended for production use"
+                  },
+                  "nodes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "description": "the nodes the LUN was picked for, all online; each is read again, and the LUN has to read empty on every one"
+                  },
+                  "label": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.-]{1,32}$",
+                    "description": "the label of the new volume (mkfs.cetra -L); left out: none"
+                  },
+                  "confirm": {
+                    "type": "string",
+                    "description": "the WWID of the LUN, typed exactly as the list shows it"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "admin.settings",
+          "cluster.admin"
         ]
       }
     }
