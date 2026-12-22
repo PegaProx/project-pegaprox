@@ -37,6 +37,7 @@ The scripts:
 """
 
 import base64
+import collections
 import hashlib
 import logging
 import os
@@ -1915,12 +1916,29 @@ def public_view(answer):
     # MK Dec 2026 - which storage a mount is, by its path, without naming the path
     paths = {_norm(s.get('path')): s['storage'] for s in answer.get('plugin_storages') or () if s.get('path')}
     paths.update({_norm(d.get('path')): d['storage'] for d in answer.get('datastores') or () if d.get('path')})
-    # a volume another cluster mounts as well names its nodes too: only the rows of this cluster's
-    # nodes go out here, who else mounts it is no business of a caller who may only look
-    ours = set(answer.get('nodes') or ())
+    # a volume another cluster mounts as well names its nodes too, under labels that may be the
+    # names of nodes here. A row goes out when its label is a node of the storage; where a node read
+    # its own row ("this"), only that slot is it, and a label said twice that no node read as its
+    # own is nobody's here. Left: a node of another cluster under the name of one of the storage's
+    # nodes that is not in the file at all (the full answer has them all)
+    here = set(answer.get('nodes') or ())
+    of = {s['storage']: set(s.get('nodes') or here) & here
+          for s in list(answer.get('plugin_storages') or ()) + list(answer.get('datastores') or ())}
+    mine = {}
+    for n, f in (answer.get('nodes') or {}).items():
+        for m in (f.get('mounts') or ()) if f.get('readable') else ():
+            sid = paths.get(_norm(m.get('target')))
+            for r in m.get('cluster') or ():
+                if sid and r.get('this') is True and r.get('label') == n:
+                    mine.setdefault(sid, {})[n] = r.get('id')
 
-    def rows_of(rows):
-        return None if rows is None else [r for r in rows if r.get('label') in ours]
+    def rows_of(sid, rows):
+        if rows is None:
+            return None
+        said = collections.Counter(r.get('label') for r in rows)
+        own = mine.get(sid, {})
+        return [r for r in rows if r.get('label') in of.get(sid, ())
+                and (own[r['label']] == r.get('id') if r['label'] in own else said[r['label']] == 1)]
     for n, f in (answer.get('nodes') or {}).items():
         if not f.get('readable'):
             nodes[n] = {'readable': False}
@@ -1940,8 +1958,8 @@ def public_view(answer):
             'datastores': None if f.get('confs') is None else sorted(f['confs']),
             'mounts': None if mounts is None else len(mounts),
             'cluster': None if mounts is None else {
-                paths[_norm(m.get('target'))]: rows_of(m.get('cluster')) for m in mounts
-                if _norm(m.get('target')) in paths},
+                sid: rows_of(sid, m.get('cluster')) for m in mounts
+                for sid in [paths.get(_norm(m.get('target')))] if sid},
         }
     return {
         'state': answer.get('state'),
@@ -3442,8 +3460,10 @@ def format_result(rc, out):
             res['error'] += f" (exit {r}: {MKFS_EXIT.get(r, 'killed at its time limit' if r in (124, 137) else '?')})"
         return res
     # MK Dec 2026 - no result line: the login broke off or timed out once the script ran, and the
-    # lines that came say nothing of what came after them. Whether mkfs.cetra wrote is not known
-    res.update(error_code='unexpected', formatted=None,
+    # lines that came say nothing of what came after them. Whether mkfs.cetra wrote is not known,
+    # unless it said its exit before
+    said = res['step'] == 'mkfs' and res['mkfs_rc'] in (0, 2, 3)
+    res.update(error_code='unexpected', formatted=res['formatted'] if said else None,
                error='the node did not answer in time' if rc in (124, 255) else
                f'the format script ended with exit code {rc} and no result')
     return res
