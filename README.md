@@ -245,13 +245,25 @@ sudo ./deploy.sh
 ```
 
 ### Debian Repository
-This installation method uses the official APT repository provided by gyptazy. The repository and its associated build and packaging pipeline are fully hosted and maintained by <a href="https://github.com/gyptazy">gyptazy</a>, where PegaProx releases are automatically built and published as Debian packages. Unlike the automated installation script, which pulls the latest code directly from the repository branch, the APT repository distributes packaged and versioned releases. This generally provides a more stable and predictable installation, making it the recommended approach for production environments.
-```bash
-curl https://git.gyptazy.com/api/packages/gyptazy/debian/repository.key -o /etc/apt/keyrings/gyptazy.asc
-echo "deb [signed-by=/etc/apt/keyrings/gyptazy.asc] https://packages.gyptazy.com/api/packages/gyptazy/debian trixie main" | sudo tee -a /etc/apt/sources.list.d/gyptazy.list
-apt-get update
+PegaProx releases come as Debian packages (Debian 13 trixie, amd64 and arm64) from two signed APT repositories. Unlike the automated installation script, which pulls the latest code directly from the repository branch, they distribute packaged and versioned releases. This generally provides a more stable and predictable installation, making it the recommended approach for production environments. Use one of the two.
 
-apt-get -y install pegaprox
+**Primary: apt.pegaprox.com**, PegaProx's own repository, built and signed by this project's release pipeline (signing key `5E04 573B 4064 7A94 F0DE  28F8 493A F556 F30B 55C1`, see [packaging/apt](packaging/apt/README.md)). It also carries `python3-sqlcipher3`, so the database is encrypted as a whole.
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://apt.pegaprox.com/pegaprox-archive-keyring.asc -o /etc/apt/keyrings/pegaprox.asc
+echo "deb [signed-by=/etc/apt/keyrings/pegaprox.asc] https://apt.pegaprox.com trixie main" | sudo tee /etc/apt/sources.list.d/pegaprox.list
+sudo apt-get update
+
+sudo apt-get -y install pegaprox
+```
+
+**Second mirror: packages.gyptazy.com**, hosted and maintained by <a href="https://github.com/gyptazy">gyptazy</a>, where PegaProx releases are built and published as Debian packages as well.
+```bash
+sudo curl -fsSL https://git.gyptazy.com/api/packages/gyptazy/debian/repository.key -o /etc/apt/keyrings/gyptazy.asc
+echo "deb [signed-by=/etc/apt/keyrings/gyptazy.asc] https://packages.gyptazy.com/api/packages/gyptazy/debian trixie main" | sudo tee /etc/apt/sources.list.d/gyptazy.list
+sudo apt-get update
+
+sudo apt-get -y install pegaprox
 ```
 
 ## Installation from Source

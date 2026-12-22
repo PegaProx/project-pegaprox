@@ -203,12 +203,14 @@ For up to ten minutes after a deploy a client may get the new `InRelease` with a
 away by itself; run `apt-get update` again a few minutes later. The repository only changes
 on a release or a manual run, so this window is rare.
 
-The custom domain is set on the Pages site. Until the `apt.pegaprox.com` CNAME record exists
-in DNS and GitHub has issued the certificate for it, the URL above does not answer.
+The custom domain is set on the Pages site, with "Enforce HTTPS" on. GitHub renews its
+certificate itself. If HTTPS ever answers with the `*.github.io` certificate again (no
+certificate for the custom domain), remove the custom domain in the Pages settings and add it
+again: that requests a new one, which GitHub serves a minute later.
 
 ## Not switched over yet
 
-`README.md` and `release-images.yml` still install from the third-party repository (the
-images all but `python3-sqlcipher3`, see above). They move to this one once its maintainer
-and we have agreed how the two repositories relate (and with that, which way `SUFFIX`
-points).
+`README.md` names this repository first and the third-party one as the second mirror.
+`release-images.yml` still installs `pegaprox` from the third-party repository (the images
+all but `python3-sqlcipher3`, see above), and `SUFFIX` still sorts this repository's version
+below the third-party one.
