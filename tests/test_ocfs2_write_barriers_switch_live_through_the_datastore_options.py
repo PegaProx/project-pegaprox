@@ -522,6 +522,12 @@ def test_no_remount_starts_while_one_from_before_holds_the_lock(node):
         assert 'that an earlier step started still runs' in res['error'] and node.called('mount') == []
     res = _run(node, T.barrier(STOREID, True))
     assert res['ok'] and res['barrier'] is True and len(node.called('mount')) == 1, res
+    # the options say barrier=1 now, but a remount still held may turn them off yet: no "already"
+    with open(lock, 'a') as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        res = _run(node, T.barrier(STOREID, True))
+        assert not res['ok'] and res['remounting'] is True and not res.get('already'), res
+    assert len(node.called('mount')) == 1
 
 
 def test_the_step_gets_the_time_of_both_waits():
