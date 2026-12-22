@@ -528,10 +528,11 @@ and the node lines of `/proc/fs/cetrafs/<dev>/cluster`: the nodes the module see
 volume (`cluster`: id, label, state, whether it is stale, how it departed, when it was last
 seen, and which one is this node; a line of another shape is left out, and the list is null
 when it was not read or names more than 64 nodes or one node twice; without `cluster.admin`
-it comes per node and storage instead of per mount, with the lines of the storage's own nodes
-only: a volume another cluster mounts too names that cluster's nodes as well, and where a node
-read its own line only that slot is it, a name said twice that no node read as its own is left
-out). Each node also says its own clock
+it comes per node and storage instead of per mount, and only lines under the name of a node of
+that storage: a volume another cluster mounts too names that cluster's nodes as well. Where a
+node read its own line only that slot counts for its name, and a name said twice that no node
+read as its own is left out. A node of another cluster under the name of one of the storage's
+nodes that is not in the file at all still passes; the full answer has every line). Each node also says its own clock
 (`read_at`, seconds since the epoch): the age of a `last_seen` is that node's view of it, not
 the browser's. It never reads the device itself. The module reads a
 block of the device for these files, though, so while the I/O of the device hangs (a path
