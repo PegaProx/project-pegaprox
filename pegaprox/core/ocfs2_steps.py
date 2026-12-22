@@ -1420,14 +1420,16 @@ if [ "${DOC[ACTION]}" = barrier ]; then
   _only_ours
   _mount_opts || _fail "the mount options of $MP cannot be read"
   [ "$RO" = 0 ] || _fail "$MP is mounted read-only, as OCFS2 does after an error; its barriers stay as they are"
-  if [ "$BAR" = "$want" ]; then
-    printf 'barrier %s %s already\n' "$ID" "$want"
-    _end ok 0
-  fi
+  # MK Dec 2026 - a remount of an earlier step that still runs may change the options yet: what
+  # they say now is no answer until it has ended, "already" included
   mkdir -p -- "${LOCK%/*}" 2>/dev/null || true
   if _remounting; then
     printf 'remounting %s\n' "$ID"
     _fail "a remount of $MP that an earlier step started still runs; none starts here until it has ended"
+  fi
+  if [ "$BAR" = "$want" ]; then
+    printf 'barrier %s %s already\n' "$ID" "$want"
+    _end ok 0
   fi
   _bounded "$REMOUNT_WAIT" _remount "$want"
   printf '%s' "$OUT" | _log
