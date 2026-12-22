@@ -4,6 +4,7 @@
 Four parts, each plugged in where the OCFS2 code takes such parts:
 
   the status   items(look) for ocfs2_eval.health (ocfs2_eval._ITEM_MODULES): whether a
+               datastore runs without write barriers where the array caches writes, whether a
                storage still has the preallocation its datastore was given, the disk
                images that still grow at their end (shorter than their virtual size, which
                the current kernels can lose writes of) and the VMs whose internal snapshots
@@ -16,8 +17,9 @@ Four parts, each plugged in where the OCFS2 code takes such parts:
                asks. Pure: it reads the look and nothing else
   the options  start_datastore_options() and set_preallocation() for
                PUT .../ocfs2/datastores/<storeid>/options (api/ocfs2.py): the reclaim file
-               on every node through a job, the storage's preallocation in Proxmox VE first
-               and the database second
+               and the write barriers on every node through a job (the barriers: the fstab
+               line, then a remount of each node that has it mounted, never an unmount),
+               the storage's preallocation in Proxmox VE first and the database second
   snapshots    snapshot_warning() for the answer of a snapshot just taken
                (POST .../snapshots, api/vms.py): the same word as the status item
   recovery     the op guests-recover (ocfs2_flows._OP_MODULES): guests of a node that
@@ -38,7 +40,7 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 from pegaprox.globals import cluster_managers
-from pegaprox.core import ha, nodejobs, ocfs2_eval, ocfs2_files, ocfs2_jobs, ocfs2_state, start_tasks
+from pegaprox.core import ha, nodejobs, ocfs2_eval, ocfs2_files, ocfs2_jobs, ocfs2_state, ocfs2_steps, start_tasks
 from pegaprox.utils.sanitization import valid_upid
 
 log = logging.getLogger(__name__)
@@ -85,6 +87,7 @@ TITLES = {
     'mp_group_switching': 'path groups keep switching',
     'paths_differ_between_nodes': 'the nodes see a LUN on different numbers of paths',
     'datastore_no_unwritten': 'a datastore has no unwritten extents',
+    'write_barrier_off': 'a datastore runs without write barriers on an array that caches writes',
 }
 INFO_TITLES = {
     'datastore_disks_without_discard': 'guest disks pass no discards to a datastore with guest TRIM',
@@ -105,6 +108,7 @@ INFO_TITLES = {
     'mp_failback_manual': 'path groups fail back by hand only',
     'mp_differs_from_array': "multipath runs otherwise than the array's device entry asks",
     'mp_no_device_entry': 'no device entry matches the array',
+    'write_barrier_off_acknowledged': 'a datastore runs without write barriers, as acknowledged',
 }
 
 DISK_TEXT = {
@@ -174,6 +178,11 @@ def items(look):
             'affected': []}
     stores = _store_of(look)
     if look.managed:
+        b_items, b_unknown, barriers = barrier_items(look)
+        out.extend(b_items)
+        unknown.extend(b_unknown)
+        for sid, b in barriers.items():
+            view['datastores'].setdefault(sid, {})['barrier'] = b
         out.extend(prealloc_items(domain.get('datastores') or [], look.on_mounts or {}))
         found, fixable = disk_option_items(look.guests, stores, bool(domain.get('pause_on_error')),
                                            {n: p.get('qemu') for n, p in (look.readable or {}).items()})
@@ -222,6 +231,86 @@ def public(view):
     return {'datastores': stores, 'apd': view.get('apd'),
             'ha_coverage': None if cov is None else {k: cov.get(k) for k in ('running_without_ha',
                                                                              'stopped_without_ha')}}
+
+
+# the cache sysfs names for a device whose block layer passes cache flushes down to it
+WRITE_BACK = 'write back'
+
+
+def _other_volume(p, m, uuid):
+    """Whether debugfs shows another OCFS2 than `uuid` at the mount `m`: no datastore of ours
+    (datastore_wrong_device says so)."""
+    fs = p.get('fs_state') or {}
+    vols = (fs.get('volumes') or {}) if fs.get('state') == 'ok' else {}
+    held = next((u for u, v in vols.items() if v.get('device') == m.get('maj_min')), None)
+    return bool(uuid and held and held != uuid)
+
+
+def barrier_items(look):
+    """(items, unknown, {storeid: view}) of the write barriers of a managed domain's
+    datastores. A node that has one mounted without barrier=1 while its map of the LUN reports
+    write back (a volatile cache that only a flush makes stable) is named in the warning of
+    that datastore, or in a note where an admin acknowledged running without them
+    (barrier_ack). A map that reports write through drops the flushes anyway: nothing to say.
+    One whose cache cannot be read is unknown, unless the acknowledgement covers it either way.
+    The view: {'want', 'ack', 'nodes': {node: {'barrier', 'write_cache', 'fua'}}} of the nodes
+    that have it mounted, for the options route."""
+    out, unknown, views = [], [], {}
+    for ds in look.domain.get('datastores') or []:
+        sid, wwid = ds.get('storeid'), ds.get('wwid')
+        mp = ocfs2_eval._mountpoint(ds)
+        want = ds.get('write_barrier') is True
+        ack = ds.get('barrier_ack') is True and not want
+        uuid = str(ds.get('uuid') or '').replace('-', '').upper()
+        nodes, exposed = {}, []
+        for n, p in sorted((look.readable or {}).items()):
+            mt = p.get('mounts') or {}
+            # a mount list that was not read is unknown already (ocfs2_eval._datastore_health)
+            if mt.get('state') != 'ok':
+                continue
+            m = next((x for x in mt['mounts'] if x['target'] == mp), None)
+            if m is None or _other_volume(p, m, uuid):
+                continue
+            bd = p.get('blockdev') or {}
+            lun = (bd.get('maps') or {}).get(wwid) if bd.get('state') == 'ok' else None
+            cache = (lun or {}).get('write_cache')
+            on = (m.get('options') or {}).get('barrier') is True
+            nodes[n] = {'barrier': on, 'write_cache': cache, 'fua': (lun or {}).get('fua')}
+            if on:
+                continue
+            if cache == WRITE_BACK:
+                exposed.append(n)
+            elif cache is None and not ack:
+                why = (bd.get('error') or 'the block devices were not read') if bd.get('state') != 'ok' else \
+                    'no multipath map of its LUN' if lun is None else 'sysfs gives no write cache for its map'
+                unknown.append(_unknown(n, f'write cache of {sid}', why))
+        views[sid] = {'want': want, 'ack': ack, 'nodes': nodes}
+        if not exposed:
+            continue
+        where = ', '.join(exposed)
+        if ack:
+            out.append(item('write_barrier_off_acknowledged', 'info',
+                            f'{sid} runs without write barriers on {where}, where the map of its LUN reports a '
+                            f'volatile write cache (write back), as an administrator acknowledged: writes the guests '
+                            f'flushed there can be lost with a power loss of the array. Write barriers on in the '
+                            f'datastore options changes that.', storage=sid, nodes=exposed))
+        elif want:
+            out.append(item('write_barrier_off', 'warning',
+                            f'{sid} runs without write barriers on {where} although its fstab line has barrier=1 '
+                            f'(a mount from before the change, or one made by hand), and the map of its LUN there '
+                            f'reports a volatile write cache (write back): a write a guest flushed there is not safe '
+                            f'from a power loss of the array. Write barriers on in the datastore options remounts '
+                            f'it there with barrier=1, and it stays mounted.', storage=sid, nodes=exposed))
+        else:
+            out.append(item('write_barrier_off', 'warning',
+                            f'{sid} runs without write barriers on {where}, where the map of its LUN reports a '
+                            f'volatile write cache (write back): neither the flush of a guest nor a journal commit '
+                            f'reaches the array as a cache flush, so writes the guests were told are stable, and '
+                            f'the order of the journal, can be lost with a power loss of the array. Write barriers '
+                            f'on in the datastore options remounts it with barrier=1 on every node, and it stays '
+                            f'mounted; keeping it as it is takes your acknowledgement there.',
+                            storage=sid, nodes=exposed))
+    return out, unknown, views
 
 
 def prealloc_items(datastores, on_mounts):
@@ -1230,10 +1319,49 @@ def _set_preallocation(mgr, cid, ds, mode, user, ip):
         raise OptionRefused(f'{text}: set it again', 500)
 
 
-def start_datastore_options(cid, d, storeid, space_reclaim, user='', ip=None):
+# what keeps a remount off a datastore in the last look: one that hangs would take the remount
+# with it, one OCFS2 made read-only after an error would be asked to write again
+BARRIER_BLOCKERS = ('datastore_hanging', 'datastore_read_only')
+
+
+def _barrier_seen(cid, domain, storeid):
+    from pegaprox.background import ocfs2_health
+    e = ocfs2_health.cached(cid, domain) or {}
+    v = (((e.get('views') or {}).get(KEY) or {}).get('datastores') or {}).get(storeid) or {}
+    return e, v.get('barrier') if isinstance(v.get('barrier'), dict) else None
+
+
+def barrier_differs(cid, domain, storeid, on):
+    """The nodes the last look of the status saw with `storeid` mounted otherwise than `on`
+    (True: with write barriers), sorted; None before a look that read it. A node whose mounts
+    that look did not read is not among them: the status has it unknown until one does."""
+    _e, b = _barrier_seen(cid, domain, storeid)
+    if b is None:
+        return None
+    return sorted(n for n, v in (b.get('nodes') or {}).items() if bool((v or {}).get('barrier')) is not on)
+
+
+def barrier_refusals(cid, domain, storeid):
+    """[{'code', 'message', 'node'}] of what the last look shows that keeps a remount of
+    `storeid` from running (BARRIER_BLOCKERS), the look's own sentence with it."""
+    e, _b = _barrier_seen(cid, domain, storeid)
+    return [{'code': i['code'], 'node': i.get('node'),
+             'message': f"{i.get('message') or i['code']} Its write barriers change once that is put right."}
+            for i in e.get('items') or () if i.get('code') in BARRIER_BLOCKERS and i.get('storage') == storeid]
+
+
+# what tells one datastore from another one later made under the same id
+_DS_IDENTITY = ('wwid', 'fs_uuid', 'created_at')
+
+
+def start_datastore_options(cid, d, storeid, space_reclaim, user='', ip=None, barrier=None, expect=None):
     """The job that writes the reclaim file of the domain with the datastore's new daily trim
-    on every node, then keeps it. The domain's claim: domain.conf and the reclaim file are
-    written by one job at a time. Returns the job view; raises ocfs2_jobs.Refused."""
+    on every node, and with barrier (True or False, None leaves them) the fstab line of the
+    datastore with or without barrier=1 and a remount of every node that has it mounted; then
+    it keeps them. space_reclaim None leaves the trim. The domain's claim: domain.conf, the
+    reclaim file and the fstab lines are written by one job at a time. expect: the datastore
+    row the request was decided on; under another one by the same id the job does not start.
+    Returns the job view; raises ocfs2_jobs.Refused."""
     refused = ocfs2_jobs.write_refusal()
     if refused:
         raise refused
@@ -1246,40 +1374,150 @@ def start_datastore_options(cid, d, storeid, space_reclaim, user='', ip=None):
         log.warning(f"[OCFS2] domain {d['name']} could not be read again: {e}")
         run.finish('failed', 'The domain could not be read again')
         raise ocfs2_jobs.Refused('The OCFS2 domain could not be read again', 500)
-    if fresh is None or not any(s['storeid'] == storeid for s in fresh['datastores']):
+    now = next((s for s in fresh['datastores'] if s['storeid'] == storeid), None) if fresh else None
+    if now is None:
         run.finish('failed', 'The datastore is gone')
         raise ocfs2_jobs.Refused(f'{storeid} is gone from the database', 409, 'datastore_gone')
-    ocfs2_jobs.launch(run, run_datastore_options, fresh, storeid, space_reclaim)
+    # MK Dec 2026 - removed and made again under the same id before the claim: the word for
+    # barriers off was given for the other one
+    if expect is not None and any(now.get(k) != expect.get(k) for k in _DS_IDENTITY):
+        run.finish('failed', 'The datastore was replaced')
+        raise ocfs2_jobs.Refused(f'{storeid} is another datastore now than the one this change was asked for: '
+                                 f'read its options again', 409, 'datastore_changed')
+    ocfs2_jobs.launch(run, run_datastore_options, fresh, storeid, space_reclaim, barrier)
     return ocfs2_jobs.view(run.row())
 
 
-def run_datastore_options(run, d, storeid, space_reclaim):
+def run_datastore_options(run, d, storeid, space_reclaim, barrier=None):
     from pegaprox.core import ocfs2_flows as FL
     mgr = cluster_managers.get(run.cluster_id)
     nodes = [n['node'] for n in d['nodes']]
-    row = dict(next(s for s in d['datastores'] if s['storeid'] == storeid), space_reclaim=space_reclaim)
-    what = f'OCFS2 datastore {storeid}: daily trim {space_reclaim}'
+    before = next(s for s in d['datastores'] if s['storeid'] == storeid)
+    row, keep, said = dict(before), {}, []
+    if space_reclaim is not None:
+        row['space_reclaim'] = keep['space_reclaim'] = space_reclaim
+        said.append(f'daily trim {space_reclaim}')
+    if barrier is not None:
+        # the acknowledgement goes with barriers off: the route took it before the job
+        row['write_barrier'] = keep['write_barrier'] = barrier
+        row['barrier_ack'] = keep['barrier_ack'] = not barrier
+        said.append(f"write barriers {'on' if barrier else 'off (acknowledged)'}")
+    what = f"OCFS2 datastore {storeid}: {', '.join(said)}"
     shells = {}
     trail = FL._Trail(run)
+    step = 'login'
     try:
         if mgr is None:
             raise nodejobs.StepFailed('login', 'The cluster is gone from PegaProx')
         shells = FL._open(run, mgr, nodes)
-        FL._reclaim_step(run, trail, shells, nodes, d, row)
-        run.check('database')
-        if not ocfs2_state.update_datastore(run.cluster_id, storeid, space_reclaim=space_reclaim):
-            raise nodejobs.StepFailed('database', f'{storeid} is gone from the database')
-        run.log('database', 'ok', 'Option kept')
+        step = 'reclaim'
+        if space_reclaim is not None:
+            FL._reclaim_step(run, trail, shells, nodes, d, row)
+        # MK Dec 2026 - off keeps the row before the fstab lines, on after them: a stop of
+        # PegaProx between the two, which no undo outlives, leaves barrier=1 on the fstab line,
+        # so the next mount has them, and either change sent once more finds the node to put right
+        if barrier is False:
+            step = 'database'
+            _keep_options(run, storeid, keep)
+            trail.add(f'the options of {storeid} back in the database',
+                      _undo_options(run, storeid, {k: before.get(k) for k in keep}))
+        if barrier is not None:
+            step = 'fstab'
+            _barrier_fstab_step(run, trail, shells, nodes, d, before, row)
+        if barrier is not False:
+            step = 'database'
+            _keep_options(run, storeid, keep)
+        left, still = [], None
+        if barrier is not None:
+            # the fstab lines and the row agree from here: a node that does not remount runs
+            # on as it was until its next mount, and the status names it
+            trail.undo = []
+            trail.settled = f'the fstab line of {storeid} and the database have the new write barriers'
+            step = 'remount'
+            left, still = _barrier_remount_step(run, shells, nodes, storeid, barrier)
+        if left:
+            text = (f"Write barriers {'on' if barrier else 'off'} in the fstab line of {storeid} on every node, "
+                    f"not switched on the mount of {', '.join(left)}: "
+                    f"{'it runs without them' if barrier else 'it keeps them'} there until it is remounted "
+                    f"(the same change once more) or mounted anew")
+            if still:
+                text += (f"; the remount on {still} may still run, so no node after it was remounted: send the change "
+                         f"once more when it has ended")
+            FL._audit(run, 'ocfs2.datastore.options', f'{what}; {text}')
+            run.finish('partial', text)
+            return
         FL._audit(run, 'ocfs2.datastore.options', what)
         run.finish('done')
-    except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError) as e:
-        FL._end(run, trail, getattr(e, 'step', 'database'), getattr(e, 'message', str(e)),
+    except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError,
+            ocfs2_steps.StepError) as e:
+        FL._end(run, trail, getattr(e, 'step', step), getattr(e, 'message', str(e)),
                 'ocfs2.datastore.options', what)
     except Exception as e:
         log.error(f"[OCFS2] datastore options {run.id} broke off: {type(e).__name__}: {e}", exc_info=True)
-        FL._end(run, trail, 'reclaim', f'{type(e).__name__} - see the PegaProx log', 'ocfs2.datastore.options', what)
+        FL._end(run, trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.datastore.options', what)
     finally:
         nodejobs.close_all(shells)
+
+
+def _keep_options(run, storeid, keep):
+    run.check('database')
+    if not ocfs2_state.update_datastore(run.cluster_id, storeid, **keep):
+        raise nodejobs.StepFailed('database', f'{storeid} is gone from the database')
+    run.log('database', 'ok', 'Option kept')
+
+
+def _undo_options(run, storeid, back):
+    def fn():
+        if not ocfs2_state.update_datastore(run.cluster_id, storeid, **back):
+            raise nodejobs.StepFailed('rollback', f'{storeid} is gone from the database')
+    return fn
+
+
+def _barrier_fstab_step(run, trail, shells, nodes, d, before, after):
+    """The fstab line of the datastore with its new write barriers on every node, or on none:
+    a node that does not take it fails the step, and the line goes back where it was written."""
+    from pegaprox.core import ocfs2_flows as FL
+    sid = after['storeid']
+    old = ocfs2_files.datastore_files(d['name'], before)[1]
+    new = ocfs2_files.datastore_files(d['name'], after)[1]
+    run.check('fstab')
+    res = FL._install(run, 'fstab', shells, nodes, fstab_set={sid: new})
+    trail.add(f'fstab line of {sid} back as it was',
+              FL._undo_install(run, shells, nodes, 'fstab line', fstab_set={sid: old}))
+    FL._require(run, 'fstab', res, f"fstab line of {sid} {'with' if after['write_barrier'] else 'without'} barrier=1")
+
+
+def _barrier_remount_step(run, shells, nodes, sid, on):
+    """The remount of each node that has the datastore mounted, one node after the other: each
+    remount writes out what the node holds of it first. Returns (the nodes it did not switch,
+    each named in the job log; the node whose remount may still run, None). A node where it is
+    not mounted takes the line at its next mount."""
+    from pegaprox.core import ocfs2_flows as FL
+    want = 1 if on else 0
+    order = sorted(nodes)
+    left = []
+    for i, n in enumerate(order):
+        run.check('remount')
+        r = FL._on(shells, [n], ocfs2_steps.barrier(sid, on)).get(n) or {}
+        if not r.get('ok'):
+            left.append(n)
+            run.log('remount', 'failed', f"{n}: {r.get('error') or 'no answer'}")
+            # MK Dec 2026 - one that still runs there, or no answer to tell it ended: the next
+            # node waits, one remount at a time holds across the nodes
+            if r.get('remounting') or r.get('status') is None:
+                rest = order[i + 1:]
+                if rest:
+                    left += rest
+                    run.log('remount', 'failed', f"{', '.join(rest)}: not remounted while the remount on {n} may "
+                                                 f"still run")
+                return left, n
+        elif r.get('mounted') is False:
+            run.log('remount', 'ok', f'{n}: {sid} is not mounted; its next mount takes barrier={want}')
+        elif r.get('already'):
+            run.log('remount', 'ok', f'{n}: mounted with barrier={want} already')
+        else:
+            run.log('remount', 'ok', f'{n}: remounted with barrier={want}, still mounted')
+    return left, None
 
 
 # ---------------------------------------------------------------------------

@@ -170,7 +170,8 @@ def test_without_cluster_admin_the_status_carries_no_san_detail(world):
                                 'mounts_unread': [], 'size_bytes': 100 * N.GIB, 'used_bytes': None,
                                 'snapshot_mode': 'internal', 'offline': None,
                                 'options': {'preallocation': 'metadata', 'guest_trim': False, 'space_reclaim': 'daily',
-                                            'fill_limit': 90, 'subclusters': False, 'overcommit_warn': None},
+                                            'fill_limit': 90, 'subclusters': False, 'overcommit_warn': None,
+                                            'write_barrier': False, 'barrier_ack': False},
                                 # no figure the lock could go by yet, and no look at the LUN
                                 'fill_limit': 90, 'effective_pct': None, 'locked': None, 'reserve_bytes': None,
                                 'lun_size_bytes': None, 'can_grow': False,

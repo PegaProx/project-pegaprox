@@ -585,16 +585,30 @@ FSTAB_OPTIONS = ('_netdev', 'noauto', 'noatime', 'nointr', 'errors=remount-ro', 
                  'x-systemd.requires=o2cb.service', 'x-systemd.after=o2cb.service',
                  'x-systemd.before=pve-guests.service', 'x-systemd.before=pve-ha-lrm.service',
                  'X-fstrim.notrim')
+# MK Dec 2026 - OCFS2 mounts with barrier=0 unless told: no journal commit and no fsync of a guest
+# then ends in a cache flush of the LUN. A datastore with write barriers gets the option right
+# after its window; one without keeps the line older versions wrote, byte for byte. A remount
+# reads the options of this line again, so the line is what a live switch rests on
+BARRIER_OPTION = 'barrier=1'
 
 
-def fstab_line(storeid, wwid, localalloc_mb):
+def fstab_options(localalloc_mb, barrier=False):
+    opts = list(FSTAB_OPTIONS)
+    if barrier:
+        opts.insert(opts.index('localalloc={la}') + 1, BARRIER_OPTION)
+    return ','.join(opts).format(la=localalloc_mb)
+
+
+def fstab_line(storeid, wwid, localalloc_mb, barrier=False):
     """The /etc/fstab entry of a datastore, without line end. noauto keeps it out of
     remote-fs.target (its unit mounts it), the before= options order its mount unit ahead
-    of the guests, so systemd stops them first at shutdown."""
+    of the guests, so systemd stops them first at shutdown. barrier: the datastore's
+    write barriers (ocfs2_state write_barrier)."""
     if type(localalloc_mb) is not int or not LOCALALLOC_MIN_MB <= localalloc_mb <= S.LOCALALLOC_MAX_MB:
         _err(f'localalloc is {LOCALALLOC_MIN_MB} to {S.LOCALALLOC_MAX_MB} MB', 'localalloc_mb')
-    opts = ','.join(FSTAB_OPTIONS).format(la=localalloc_mb)
-    return f'{device_path(wwid)} {mountpoint(storeid)} ocfs2 {opts} 0 0'
+    if not isinstance(barrier, bool):
+        _err('write barriers are on or off', 'write_barrier')
+    return f'{device_path(wwid)} {mountpoint(storeid)} ocfs2 {fstab_options(localalloc_mb, barrier)} 0 0'
 
 
 _FSTAB_RE = re.compile(r'(/dev/disk/by-id/dm-uuid-mpath-(\S+)) (/mnt/pve/(\S+)) ocfs2 (\S+) 0 0')
@@ -607,9 +621,9 @@ def _fstab_fields(storeid, line):
     m = _FSTAB_RE.fullmatch(line) if isinstance(line, str) else None
     if not m or m.group(4) != storeid:
         _err(f'that is no fstab entry of {storeid}', 'fstab')
-    la = re.fullmatch(','.join(re.escape(o) for o in FSTAB_OPTIONS).replace(re.escape('{la}'), '([0-9]+)'),
-                      m.group(5))
-    if not la or fstab_line(storeid, m.group(2), int(la.group(1))) != line:
+    la = re.fullmatch(','.join(re.escape(o) for o in FSTAB_OPTIONS).replace(
+        re.escape('{la}'), f'([0-9]+)(,{re.escape(BARRIER_OPTION)})?'), m.group(5))
+    if not la or fstab_line(storeid, m.group(2), int(la.group(1)), barrier=la.group(2) is not None) != line:
         _err(f'the fstab entry of {storeid} has options other than PegaProx sets', 'fstab')
     return line
 
@@ -696,13 +710,14 @@ def generation(domain):
 def datastore_files(cluster, datastore, offline=None):
     """({path: text}, fstab line) of one datastore row of ocfs2_state in the domain named
     `cluster`. MIN_SIZE is the size the datastore row records; offline as datastore_conf
-    takes it."""
+    takes it. A row without write_barrier has none, as the rows from before it."""
     if not isinstance(datastore, dict):
         _err('a datastore is a dict', 'datastore')
     sid = datastore.get('storeid')
     conf = datastore_conf(sid, wwid=datastore.get('wwid'), fs_uuid=datastore.get('fs_uuid'), cluster=cluster,
                           min_size=datastore.get('size_bytes'), offline=offline)
-    return {datastore_conf_path(sid): conf}, fstab_line(sid, datastore.get('wwid'), datastore.get('localalloc_mb'))
+    return {datastore_conf_path(sid): conf}, fstab_line(sid, datastore.get('wwid'), datastore.get('localalloc_mb'),
+                                                        barrier=bool(datastore.get('write_barrier', False)))
 
 
 # ---------------------------------------------------------------------------
