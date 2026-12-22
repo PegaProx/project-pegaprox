@@ -473,7 +473,7 @@
                   } },
             ];
             // per node what to do: the advice of its status item where there is one, the pin of the
-            // running kernel (full answer only), and the default headers when they are missing
+            // running kernel (full answer only), and the default headers where cetrafs is and they are missing
             const advice = rows.filter(n => n.readable).map(n => {
                 const said = cetraList(data.items).filter(i => i && i.node === n.name && i.code === 'cetrafs_next_kernel_unsupported');
                 const out = said.map(i => cetraItemText(i, t)[0]);
@@ -483,7 +483,9 @@
                     else if ((n.dkms || {}).next === false) out.push(crFill(t('crCetraPinBuild'), { node: n.name, kernel: nxt }));
                 }
                 const pin = out.length && details && n.kernel ? `proxmox-boot-tool kernel pin ${n.kernel}` : '';
-                if (n.default_headers === 'missing') out.push(crFill(t('crCetraHeadersAdvice'), { node: n.name }));
+                // the install again brings the headers: no such advice for a node known to be without cetrafs
+                const dkms = (n.packages || {})['cetrafs-dkms'];
+                if (n.default_headers === 'missing' && !(dkms && dkms.installed === false)) out.push(crFill(t('crCetraHeadersAdvice'), { node: n.name }));
                 return { node: n.name, out, pin };
             }).filter(a => a.out.length);
             return (

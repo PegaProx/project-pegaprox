@@ -2428,15 +2428,18 @@
             // LW Dec 2026 - cetrafs: the status lives here so Storage of either layout shows the same read
             const cetra = useCetrafsStatus(clusterId, authFetch, t);
             const cetraMay = cetraGate(user, haReadOnly);
-            // a datastore of PegaProx is a directory storage: known as one only once the status was read
-            const cetraIds = cetraDatastoreIds(cetra, clusterId);
+            // LW Dec 2026 - the datastore rows of PegaProx (GET .../cetrafs/datastores, no node login), read
+            // in either layout. The CetraFS entry of Corporate Redesigned (cr_cetrafs.js) is there while the
+            // cluster has a row or a storage of the plugin type; Storage stands in for it otherwise
+            const cetraMenu = useCrCetraMenu(clusterId, authFetch, cetraMay.view);
+            const cetraView = isCorpRedesigned && cetraMenu.shown;
+            // a datastore of PegaProx is a directory storage: known by its row (Proxmox VE lists it on
+            // /mnt/pve/<id>) or by the last status read, so its row never offers the generic edit and delete
+            const cetraIds = [...new Set([...cetraDatastoreIds(cetra, clusterId),
+                ...cetraMenu.datastores.filter(d => d.listed === true).map(d => d.storage)])];
             const cetraManaged = (sid) => cetraIds.includes(sid);
             const cetraShown = cetraMay.view && (cetra.asked || (Array.isArray(storage) && storage.some(s => s.type === 'cetrafs'
                 || cetraManaged(s.storage) || (cetraMountShaped(s) && !ocfs2Managed(s.storage)))));
-            // LW Dec 2026 - the CetraFS entry of Corporate Redesigned (cr_cetrafs.js), there while the
-            // cluster has a datastore row or a storage of the plugin type; Storage stands in for it otherwise
-            const cetraMenu = useCrCetraMenu(clusterId, authFetch, isCorpRedesigned && cetraMay.view);
-            const cetraView = cetraMenu.shown;
             useEffect(() => { if (activeSection === 'cetrafs' && cetraMenu.known && !cetraView) setActiveSection('storage'); },
                 [cetraView, cetraMenu.known, activeSection]);
             const cetraRm = useCetraRemove(clusterId, authFetch, t, addToast, () => { refreshStorage(); cetra.read(); });
