@@ -7,8 +7,11 @@ moves the credential comes back as CREDENTIAL_REQUIRED and the section then asks
 password rather than losing what was typed. A standby that does not hand writes on shows
 the section locked.
 """
+import json
 import os
 import re
+import shutil
+import subprocess
 
 import pytest
 
@@ -154,7 +157,6 @@ def test_a_saved_map_is_put_back_on_the_selected_cluster():
 def test_the_link_no_longer_pins_8006():
     tables = _read('web', 'src', 'tables.js')
     assert ':8006/#v1' not in tables
-    assert "const port = ep.port || target.api_port || 8006;" in tables
 
 
 def test_a_node_with_an_address_of_its_own_is_linked_there():
@@ -162,7 +164,59 @@ def test_a_node_with_an_address_of_its_own_is_linked_there():
     tables = _read('web', 'src', 'tables.js')
     fn = tables[tables.index('function getProxmoxObjectUrl('):]
     assert "const ep = target.node_endpoint || {};" in fn
-    assert "const host = ep.host || (" in fn
+    assert "const raw = ep.host || (" in fn
+
+
+@pytest.fixture(scope='module')
+def links():
+    """The links getProxmoxObjectUrl builds, run in node as web/index.html ships it."""
+    if not shutil.which('node'):
+        pytest.skip('node runs the link builder of the bundle')
+    page = _read('web', 'index.html')
+    start = page.index('function getProxmoxNodeHost(')
+    src = page[start:page.index('function openProxmoxObject(', start)]
+
+    def run(targets):
+        script = (src + '\nconst targets = JSON.parse(process.argv[1]);\n'
+                  'process.stdout.write(JSON.stringify(targets.map(t => getProxmoxObjectUrl(t))));\n')
+        p = subprocess.run(['node', '-e', script, json.dumps(targets)], capture_output=True, text=True,
+                           timeout=60)
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout)
+    return run
+
+
+NODE_TAIL = ':4:=aptrepositories:=contentIso:::9::'
+
+
+def test_an_ipv6_address_is_linked_in_brackets(links):
+    """The server keeps an IPv6 endpoint bare; https://2001:db8::10:8007/ is no URL."""
+    assert links([
+        {'kind': 'node', 'name': 'node02', 'node_endpoint': {'host': '2001:db8::10', 'port': 8007}},
+        {'kind': 'qemu', 'node': 'node02', 'vmid': 101, 'node_ip': '[2001:db8::12]', 'api_port': 8006},
+    ]) == [f'https://[2001:db8::10]:8007/#v1:0:=node%2Fnode02{NODE_TAIL}',
+           'https://[2001:db8::12]:8006/#v1:0:=qemu%2F101:4:::::::']
+
+
+def test_the_port_of_a_link_is_a_port_or_the_default(links):
+    ep = lambda port: {'kind': 'node', 'name': 'node02', 'api_port': 8010,
+                       'node_endpoint': {'host': '203.0.113.9', 'port': port}}
+    got = links([ep('8007'), ep(70000), ep('gui'), ep(2201.5), ep(0)])
+    assert [u.split('/#')[0] for u in got] == [
+        'https://203.0.113.9:8007', 'https://203.0.113.9:8006', 'https://203.0.113.9:8006',
+        'https://203.0.113.9:8006', 'https://203.0.113.9:8010']
+
+
+@pytest.mark.parametrize('host', ['pve2@203.0.113.9', 'pve2.example.net/x', 'pve2 x', 'pve2?x', 'pve2#x',
+                                  '2001:db8::10]:22#[x'])
+def test_an_address_that_would_end_the_host_part_gets_no_link(links, host):
+    assert links([{'kind': 'node', 'name': 'node02', 'node_ip': host}]) == [None]
+
+
+def test_a_name_with_the_suffix_is_linked_as_before(links):
+    assert links([{'kind': 'node', 'name': 'pve1', 'node_ui_suffix': 'example.net',
+                   'node_endpoint': {'host': '', 'port': 8006}}]) == [
+        f'https://pve1.example.net:8006/#v1:0:=node%2Fpve1{NODE_TAIL}']
 
 
 @pytest.mark.parametrize('component', ['NodeCard', 'NodeCompactRow'])
