@@ -7,11 +7,13 @@ node, however the binary itself was permissioned.
 import subprocess
 from pathlib import Path
 
+import pytest
 
-def test_the_compiler_check_reads_the_binary_behind_the_gcc_symlink(tmp_path):
+
+def _check(tmp_path, mode):
     binary = tmp_path / 'gcc-12'
     binary.write_text('')
-    binary.chmod(0o750)
+    binary.chmod(mode)
     link = tmp_path / 'gcc'
     link.symlink_to(binary)
 
@@ -21,5 +23,16 @@ def test_the_compiler_check_reads_the_binary_behind_the_gcc_symlink(tmp_path):
     cmd = line.strip()
     cmd = cmd.replace('$(which gcc)', str(link))
 
-    result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-    assert result.stdout.strip() == 'OK'
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_the_compiler_check_reads_the_binary_behind_the_gcc_symlink(tmp_path):
+    assert _check(tmp_path, 0o750) == 'OK'
+
+
+# the mode as a whole: a gcc others may run (755), or one with a setuid, setgid or sticky bit
+# (4750, 2700, 1750), is no restricted compiler, though its digits hold 750 or 700
+@pytest.mark.parametrize('mode,want', [(0o700, 'OK'), (0o755, 'FAIL'), (0o4750, 'FAIL'),
+                                       (0o2700, 'FAIL'), (0o1750, 'FAIL')])
+def test_only_the_mode_750_or_700_passes(tmp_path, mode, want):
+    assert _check(tmp_path, mode) == want
