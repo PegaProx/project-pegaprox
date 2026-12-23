@@ -35,7 +35,7 @@ def _manager(api_answer, ssh_ok=True):
         return ssh_ok
     m._api_put = put
     m._ssh_run_command = m._ssh_run_command_with_key = m._ssh_run_command_with_password = ssh
-    m.ssh_password_to_offer = lambda ip: None
+    m.ssh_password_to_offer = lambda ip, node=None: None
     m._get_node_ip = lambda node: '10.0.0.7'
     m.get_node_status = lambda: {'pve1': {'status': 'online'}, 'pve2': {'status': 'online'}}
     return m

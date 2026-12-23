@@ -633,7 +633,7 @@ def test_a_transfer_address_gets_the_password_of_its_node(known_hosts, monkeypat
     m = _ssh_manager(port)
     asked = []
 
-    def own(addr):
+    def own(addr, node=None, kind='ssh_port'):
         asked.append(addr)
         return 'node-pw' if addr == '10.0.0.12' else ''
     m._own_password_at = own

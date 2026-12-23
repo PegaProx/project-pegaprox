@@ -351,7 +351,7 @@ def _deep_rescan(api, admin, monkeypatch, client):
     api.set_manager(CID, m)
     import pegaprox.api.storage as storage_api
     monkeypatch.setattr(storage_api, 'ssh_blocked_for', lambda mgr: None)
-    monkeypatch.setattr(storage_api, 'ssh_password_to', lambda mgr, host: None)
+    monkeypatch.setattr(storage_api, 'ssh_password_to', lambda mgr, host, node=None: None)
 
     r = admin.post(f'{BASE}/datacenter/storage/lun1/rescan', json={'deep_scan': True})
     assert r.status_code == 200, r.get_data(as_text=True)[:300]

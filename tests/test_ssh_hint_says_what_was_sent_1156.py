@@ -79,9 +79,9 @@ def _manager(password=None, key=''):
     m.ha_config = {}
     m._get_node_ip = lambda node: NODE_IP
     m.ssh_blocked_reason = lambda *a, **k: None
-    m.ssh_password_to_offer = lambda host=None: password
+    m.ssh_password_to_offer = lambda host=None, node=None: password
     m._withheld_from_sshd = lambda pw: False
-    m._step_password = lambda host, pw: pw
+    m._step_password = lambda host, pw, node=None: pw
     return m
 
 
