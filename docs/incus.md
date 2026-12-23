@@ -127,7 +127,9 @@ ID. Each instance gets one, kept in PegaProx's database and tied to the instance
 - The live view, alerts on CPU and memory of the cluster, its members and guests, the
   reports, the search, the Prometheus exporter and the 5-minute history take the cluster
   like any other. A load Incus' metrics did not give (a guest that just started, a member
-  whose metrics fail) is no value for an alert rule, not a 0, and a gap in the charts.
+  whose guests' metrics fail or whose guests sit in a project that went unread) is no value
+  for an alert rule of the guest, the member or the cluster, not a 0, and a gap in the
+  charts. The memory of a member comes from its own state and is read on.
 - What could not be read is said, not shown as empty: a cluster whose instance list or
   members were not read yet, or a project of a restricted certificate whose list keeps
   failing (its guests stay listed, with status unknown).
