@@ -412,9 +412,11 @@
 
         // ── side nav (collapsible, grouped) ────────────────────────
         // LW Dec 2026 - the pages of a cluster that only Proxmox VE (and XCP-ng) fill: an Incus cluster
-        // answers their routes with NOT_ON_INCUS (#542), so they are not offered while one is selected
+        // answers their routes with NOT_ON_INCUS (#542), so they are not offered while one is selected.
+        // Monitoring (health, metric servers) and the node scripts as well
         const CLOUD_TOOL_PAGES = ['apps', 'datastores', 'storage', 'pools', 'ceph', 'networks', 'sdn', 'firewall', 'backups',
-            'replication', 'siterecovery', 'snapshotpolicies', 'templates', 'mappings', 'ha', 'updates', 'whatif'];
+            'replication', 'siterecovery', 'snapshotpolicies', 'templates', 'mappings', 'ha', 'updates', 'whatif',
+            'monitoring', 'scripts'];
 
         function CloudSideNav({ active, onSelect, isAdmin, canAutoInstall, canChanges, collapsed, onToggle, hidden }) {
             const { t } = useTranslation();

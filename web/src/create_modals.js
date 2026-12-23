@@ -3003,6 +3003,10 @@
                 setIncusProbe({ answer: body });
             };
             const incusBody = connectionType === 'incus' ? incusClusterBody(incusConfig, incusProbe, !!reconfigureConfig) : null;
+            // LW Dec 2026 - a token of nothing but blanks passed `required` and the trim dropped it: the submit
+            // did nothing. The field refuses it with a message, as the browser does an empty one
+            const incusTokenBlank = connectionType === 'incus' && !reconfigureConfig && !incusConfig.manual
+                && !!incusConfig.trust_token && !incusConfig.trust_token.trim();
 
             const handleSubmit = (e) => {
                 e.preventDefault();
@@ -3292,6 +3296,7 @@
                                     <p className="text-xs text-gray-400">{reconfigureConfig ? t('incusTokenReenrolHint') : t('incusTokenHint')}</p>
                                     <code className="block my-2 p-2 bg-proxmox-darker border border-proxmox-border rounded text-xs font-mono text-gray-200 select-all">incus config trust add pegaprox</code>
                                     <textarea value={incusConfig.trust_token} onChange={e => setIncusConfig({...incusConfig, trust_token: e.target.value})}
+                                        ref={el => { if (el) el.setCustomValidity(incusTokenBlank ? t('incusTokenBlank') : ''); }}
                                         required={!reconfigureConfig} rows={3} autoComplete="off" spellCheck={false} data-incus-token=""
                                         className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors font-mono text-xs break-all"
                                         placeholder={reconfigureConfig ? t('incusTokenKeepPlaceholder') : t('incusTokenPlaceholder')} />

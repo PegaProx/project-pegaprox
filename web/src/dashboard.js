@@ -23471,8 +23471,13 @@
                     // LW Dec 2026 - an Incus guest has its power actions here and no more (#542): console,
                     // settings, migrate, pools, clone, snapshots and delete ask routes it answers with NOT_ON_INCUS
                     if (!clusterHasTools(allClusters.find(cl => cl.id === cId))) {
+                        // LW Dec 2026 - a frozen guest (paused) is resumed: Incus starts only a stopped one
+                        const incusPower = vm.status !== 'paused' ? powerItems : [
+                            { perm: 'vm.start', label: t('resume') || 'Resume', icon: <Icons.PlayCircle className="w-3.5 h-3.5" style={{color: '#60b515'}} />, onClick: () => handleVmAction(vm, 'resume') },
+                            ...powerItems.slice(1),
+                        ];
                         return [
-                            { label: t('power') || 'Power', icon: <Icons.Power className="w-3.5 h-3.5" />, submenu: powerItems },
+                            { label: t('power') || 'Power', icon: <Icons.Power className="w-3.5 h-3.5" />, submenu: incusPower },
                             { separator: true },
                             ...favMenuItems(isFavorite('vm', cId, vm.vmid), () => toggleGuestFavorite(vm), cId),
                         ];

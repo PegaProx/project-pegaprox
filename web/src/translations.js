@@ -13995,6 +13995,8 @@
                 incusSettingsNa: 'Balancing, seine Optionen, der Update-Manager und SMBIOS sind für einen Incus-Cluster in dieser Version nicht verfügbar.',
                 capacityOutlookIncusNa: 'für Incus noch nicht verfügbar',
                 incusTrustLeft: 'Das Zertifikat {name} von PegaProx bleibt im Trust Store des Incus-Clusters: Incus lässt ein eingeschränktes Zertifikat sich nicht selbst entfernen. Auf einem Mitglied: incus config trust remove {fingerprint}',
+                incusTokenBlank: 'Das Token besteht nur aus Leerzeichen: füge das ganze Token ein, das incus config trust add ausgibt.',
+                incusGuestsUnread: 'Nicht alle Gäste konnten gelesen werden: Zahlen werden erst nach einem erfolgreichen Lesen angezeigt.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Ziel maßgeblich, Kopien auf {cluster} abgeschottet ({n}/{total})",
                 srFenceWaiting: "Warten auf {cluster}: {n} abzuschotten",
@@ -28578,6 +28580,8 @@
                 incusSettingsNa: 'Balancing, its options, the update manager and SMBIOS are not available for an Incus cluster in this version.',
                 capacityOutlookIncusNa: 'not available for Incus yet',
                 incusTrustLeft: 'PegaProx\'s certificate {name} stays in the trust store of the Incus cluster: Incus does not let a restricted certificate remove itself. On a member: incus config trust remove {fingerprint}',
+                incusTokenBlank: 'The token is nothing but blanks: paste the whole token that incus config trust add prints.',
+                incusGuestsUnread: 'Not every guest could be read: no counts are shown until a read succeeds.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Target counts, copies at {cluster} fenced ({n}/{total})",
                 srFenceWaiting: "Waiting for {cluster}: {n} to fence",
@@ -42934,6 +42938,8 @@
                 incusSettingsNa: '此版本中 Incus 集群不支持平衡及其选项、更新管理器和 SMBIOS。',
                 capacityOutlookIncusNa: 'Incus 暂不支持',
                 incusTrustLeft: 'PegaProx 的证书 {name} 仍保留在 Incus 集群的信任存储中：Incus 不允许受限证书自行删除。在任一成员上执行：incus config trust remove {fingerprint}',
+                incusTokenBlank: '令牌只有空白字符:请粘贴 incus config trust add 输出的完整令牌。',
+                incusGuestsUnread: '并非所有客户机都能读取:读取成功之前不显示数量。',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "目标为准，{cluster} 上的副本已隔离 ({n}/{total})",
                 srFenceWaiting: "等待 {cluster}：{n} 个待隔离",
@@ -57287,6 +57293,8 @@
                 incusSettingsNa: 'Balansowanie, jego opcje, menedżer aktualizacji i SMBIOS nie są dostępne dla klastra Incus w tej wersji.',
                 capacityOutlookIncusNa: 'jeszcze niedostępne dla Incus',
                 incusTrustLeft: 'Certyfikat {name} PegaProx pozostaje w magazynie zaufania klastra Incus: Incus nie pozwala, by ograniczony certyfikat sam się usunął. Na członku klastra: incus config trust remove {fingerprint}',
+                incusTokenBlank: 'Token składa się tylko ze spacji: wklej cały token, który wypisuje incus config trust add.',
+                incusGuestsUnread: 'Nie wszystkich gości udało się odczytać: liczby pojawią się dopiero po udanym odczycie.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Cel jest wiodący, kopie na {cluster} odcięte ({n}/{total})",
                 srFenceWaiting: "Oczekiwanie na {cluster}: {n} do odcięcia",
@@ -71837,6 +71845,8 @@
                 incusSettingsNa: 'L\'équilibrage, ses options, le gestionnaire de mises à jour et SMBIOS ne sont pas disponibles pour un cluster Incus dans cette version.',
                 capacityOutlookIncusNa: 'pas encore disponible pour Incus',
                 incusTrustLeft: 'Le certificat {name} de PegaProx reste dans le magasin de confiance du cluster Incus : Incus ne laisse pas un certificat restreint se retirer lui-même. Sur un membre : incus config trust remove {fingerprint}',
+                incusTokenBlank: 'Le jeton ne contient que des espaces : collez le jeton complet qu\'affiche incus config trust add.',
+                incusGuestsUnread: 'Tous les invités n\'ont pas pu être lus : aucun nombre n\'est affiché tant qu\'une lecture n\'a pas réussi.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "La cible fait foi, copies sur {cluster} isolées ({n}/{total})",
                 srFenceWaiting: "En attente de {cluster} : {n} à isoler",
@@ -86413,6 +86423,8 @@
                 incusSettingsNa: 'El balanceo, sus opciones, el gestor de actualizaciones y SMBIOS no están disponibles para un clúster Incus en esta versión.',
                 capacityOutlookIncusNa: 'aún no disponible para Incus',
                 incusTrustLeft: 'El certificado {name} de PegaProx sigue en el almacén de confianza del clúster Incus: Incus no deja que un certificado restringido se elimine a sí mismo. En un miembro: incus config trust remove {fingerprint}',
+                incusTokenBlank: 'El token solo contiene espacios: pega el token completo que muestra incus config trust add.',
+                incusGuestsUnread: 'No se pudieron leer todos los invitados: no se muestran cifras hasta que una lectura tenga éxito.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "El destino manda, copias en {cluster} aisladas ({n}/{total})",
                 srFenceWaiting: "Esperando a {cluster}: {n} por aislar",
@@ -100968,6 +100980,8 @@
                 incusSettingsNa: 'O balanceamento, suas opções, o gerenciador de atualizações e o SMBIOS não estão disponíveis para um cluster Incus nesta versão.',
                 capacityOutlookIncusNa: 'ainda não disponível para Incus',
                 incusTrustLeft: 'O certificado {name} do PegaProx continua no repositório de confiança do cluster Incus: o Incus não deixa um certificado restrito remover a si mesmo. Em um membro: incus config trust remove {fingerprint}',
+                incusTokenBlank: 'O token contém apenas espaços: cole o token completo que o incus config trust add exibe.',
+                incusGuestsUnread: 'Nem todos os convidados puderam ser lidos: nenhuma contagem é exibida até que uma leitura tenha sucesso.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "O destino vale, cópias em {cluster} isoladas ({n}/{total})",
                 srFenceWaiting: "Aguardando {cluster}: {n} a isolar",
@@ -115509,6 +115523,8 @@
                 incusSettingsNa: '이 버전에서는 Incus 클러스터에 밸런싱과 그 옵션, 업데이트 관리자, SMBIOS를 사용할 수 없습니다.',
                 capacityOutlookIncusNa: 'Incus에서는 아직 사용할 수 없음',
                 incusTrustLeft: 'PegaProx 인증서 {name}이(가) Incus 클러스터의 신뢰 저장소에 남아 있습니다. Incus는 제한된 인증서가 스스로를 제거하지 못하게 합니다. 멤버에서 실행: incus config trust remove {fingerprint}',
+                incusTokenBlank: '토큰이 공백뿐입니다: incus config trust add가 출력하는 토큰 전체를 붙여 넣으세요.',
+                incusGuestsUnread: '일부 게스트를 읽지 못했습니다: 읽기에 성공할 때까지 개수를 표시하지 않습니다.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "대상 기준, {cluster}의 사본 격리됨 ({n}/{total})",
                 srFenceWaiting: "{cluster} 대기 중: 격리할 사본 {n}개",
@@ -130040,6 +130056,8 @@
                 incusSettingsNa: 'Il bilanciamento, le sue opzioni, il gestore degli aggiornamenti e SMBIOS non sono disponibili per un cluster Incus in questa versione.',
                 capacityOutlookIncusNa: 'non ancora disponibile per Incus',
                 incusTrustLeft: 'Il certificato {name} di PegaProx resta nel trust store del cluster Incus: Incus non permette a un certificato limitato di rimuoversi da solo. Su un membro: incus config trust remove {fingerprint}',
+                incusTokenBlank: 'Il token contiene solo spazi: incolla il token completo che stampa incus config trust add.',
+                incusGuestsUnread: 'Non è stato possibile leggere tutti i guest: nessun conteggio viene mostrato finché una lettura non riesce.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "La destinazione conta, copie su {cluster} isolate ({n}/{total})",
                 srFenceWaiting: "In attesa di {cluster}: {n} da isolare",
@@ -144443,6 +144461,8 @@
                 incusSettingsNa: 'Балансировка, её параметры, менеджер обновлений и SMBIOS недоступны для кластера Incus в этой версии.',
                 capacityOutlookIncusNa: 'для Incus пока недоступно',
                 incusTrustLeft: 'Сертификат {name} PegaProx остаётся в хранилище доверия кластера Incus: Incus не позволяет ограниченному сертификату удалить самого себя. На участнике кластера: incus config trust remove {fingerprint}',
+                incusTokenBlank: 'Токен состоит только из пробелов: вставьте весь токен, который выводит incus config trust add.',
+                incusGuestsUnread: 'Не все гости прочитаны: числа не показываются, пока чтение не удастся.',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Целевая копия основная, копии на {cluster} изолированы ({n}/{total})",
                 srFenceWaiting: "Ожидание {cluster}: {n} к изоляции",

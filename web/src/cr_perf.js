@@ -666,8 +666,8 @@
             // system, no pressure stall and no interface counters
             const incus = kind === 'incus';
             const state = crPfState(p, loading);
-            // the alert rules are a route the gate of an Incus cluster refuses: no threshold lines there
-            const rules = crPfUseRules(authFetch, incus ? null : clusterId);
+            // the alert rules of an Incus cluster are read as well: its gate lets them through (#542)
+            const rules = crPfUseRules(authFetch, clusterId);
             const liveAt = crPfUseSeen(live);
             const sumAt = crPfUseSeen(summary);
             const c = crSeriesColors();
@@ -790,7 +790,7 @@
                         more={<CrPfMore groups={groups} t={t} id="cr-pf-node" />}
                         footer={<CrPfNotCollected text={incus ? t('incusPerfNotReported') : t('crPfNotCollectedNode')} />}
                         charts={charts} />
-                    <CrPfInsights items={obs} window={window} t={t} rulesNote={incus ? null : crPfRulesNote(rules, own, t, t('crPfThisNode'))} />
+                    <CrPfInsights items={obs} window={window} t={t} rulesNote={crPfRulesNote(rules, own, t, t('crPfThisNode'))} />
                 </div>
             );
         }
@@ -804,8 +804,9 @@
             const xcp = kind === 'xcpng';
             const state = !isRunning ? 'empty' : failed && !loading ? 'error' : p == null ? 'loading'
                 : p.error !== undefined ? 'error' : crAnySamples(p) ? 'ready' : loading ? 'loading' : 'empty';
-            // a stopped guest draws nothing a rule could apply to: no read; an Incus cluster has no rule route yet (#542)
-            const rules = crPfUseRules(authFetch, isRunning && kind !== 'incus' ? clusterId : null);
+            // a stopped guest draws nothing a rule could apply to: no read. LW Dec 2026 - an Incus guest's rules
+            // are read like any other, the gate of its cluster lets them through (#542)
+            const rules = crPfUseRules(authFetch, isRunning ? clusterId : null);
             const c = crSeriesColors();
             const rangeLabel = crPfRange(range, t);
             const ts = (p && p.timestamps) || [];
@@ -870,7 +871,7 @@
                         more={isRunning ? <CrPfMore groups={groups} t={t} id="cr-pf-guest" /> : null}
                         footer={isRunning ? <CrPfNotCollected text={t('crPfNotCollectedGuest')} /> : null}
                         charts={charts} />
-                    <CrPfInsights items={obs} window={window} t={t} rulesNote={kind === 'incus' ? null : crPfRulesNote(rules, own, t, t('crPfThisGuest'))} />
+                    <CrPfInsights items={obs} window={window} t={t} rulesNote={crPfRulesNote(rules, own, t, t('crPfThisGuest'))} />
                 </div>
             );
         }
