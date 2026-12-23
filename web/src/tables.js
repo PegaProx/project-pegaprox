@@ -31,21 +31,27 @@
             // a node with an address of its own (node_endpoints) is linked there, with its port:
             // the two only go together
             const ep = target.node_endpoint || {};
-            const host = ep.host || ((suffix && nodeName) ? `${nodeName}.${suffix}`
+            const raw = ep.host || ((suffix && nodeName) ? `${nodeName}.${suffix}`
                                               : getProxmoxNodeHost(target, target.node || target.name));
-            if (!host) return null;
+            // bare, and nothing in it that ends the host part of a URL: the server
+            // stores no such address, and a value that has one gets no link
+            const host = String(raw || '').trim().replace(/^\[(.*)\]$/, '$1');
+            if (!host || /[\s\/\\@?#[\]]/.test(host)) return null;
+            // an IPv6 address goes in brackets in front of the port, the server keeps it bare
+            const authority = host.includes(':') ? `[${host}]` : host;
             // the node's own GUI port where it has one, else the cluster's, else the default.
             // The literal 8006 here was wrong for every cluster on another port.
-            const port = ep.port || target.api_port || 8006;
+            const wanted = Number(ep.port || target.api_port);
+            const port = Number.isInteger(wanted) && wanted >= 1 && wanted <= 65535 ? wanted : 8006;
 
             if (kind === 'node') {
                 if (!nodeName) return null;
-                return `https://${host}:${port}/#v1:0:=${encodeURIComponent(`node/${nodeName}`)}:4:=aptrepositories:=contentIso:::9::`;
+                return `https://${authority}:${port}/#v1:0:=${encodeURIComponent(`node/${nodeName}`)}:4:=aptrepositories:=contentIso:::9::`;
             }
 
             if (kind === 'qemu' || kind === 'lxc') {
                 if (target.vmid == null || target.vmid === '') return null;
-                return `https://${host}:${port}/#v1:0:=${encodeURIComponent(`${kind}/${target.vmid}`)}:4:::::::`;
+                return `https://${authority}:${port}/#v1:0:=${encodeURIComponent(`${kind}/${target.vmid}`)}:4:::::::`;
             }
 
             return null;
