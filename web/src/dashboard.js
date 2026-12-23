@@ -22386,9 +22386,19 @@
                 try {
                     const response = await authFetch(`${API_URL}/clusters/${clusterId}`, { method: 'DELETE' });
                     if (response && response.ok) {
+                        const done = await response.json().catch(() => ({}));
                         await fetchClusters();
                         if (selectedCluster?.id === clusterId) setSelectedCluster(null);
                         addToast(t('clusterDeleted') || 'Cluster deleted');
+                        // LW Dec 2026 - what the delete could not clean up on the cluster itself was
+                        // only in the server log: a certificate Incus keeps, the claim of PegaProx HA
+                        const left = done && done.incus_trust_left;
+                        if (left) {
+                            addToast(t('incusTrustLeft').replace('{name}', left.cert_name || '')
+                                .replace('{fingerprint}', left.fingerprint || ''), { type: 'warning', sticky: true });
+                        } else if (done && typeof done.warning === 'string' && done.warning) {
+                            addToast(done.warning, { type: 'warning', sticky: true });
+                        }
                     }
                 } catch (error) {
                     addToast(t('deleteError') || 'Delete error', 'error');

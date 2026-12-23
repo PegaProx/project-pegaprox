@@ -13994,6 +13994,7 @@
                 incusGuestPreview: 'Tech Preview: Power-Aktionen, Last und Verlauf dieser Instanz. Konsole, Konfiguration, Snapshots, Migration, Klonen und Löschen sind für Incus in dieser Version nicht verfügbar.',
                 incusSettingsNa: 'Balancing, seine Optionen, der Update-Manager und SMBIOS sind für einen Incus-Cluster in dieser Version nicht verfügbar.',
                 capacityOutlookIncusNa: 'für Incus noch nicht verfügbar',
+                incusTrustLeft: 'Das Zertifikat {name} von PegaProx bleibt im Trust Store des Incus-Clusters: Incus lässt ein eingeschränktes Zertifikat sich nicht selbst entfernen. Auf einem Mitglied: incus config trust remove {fingerprint}',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Ziel maßgeblich, Kopien auf {cluster} abgeschottet ({n}/{total})",
                 srFenceWaiting: "Warten auf {cluster}: {n} abzuschotten",
@@ -28576,6 +28577,7 @@
                 incusGuestPreview: 'Tech Preview: power actions, load and history of this instance. Console, configuration, snapshots, migration, clone and delete are not available for Incus in this version.',
                 incusSettingsNa: 'Balancing, its options, the update manager and SMBIOS are not available for an Incus cluster in this version.',
                 capacityOutlookIncusNa: 'not available for Incus yet',
+                incusTrustLeft: 'PegaProx\'s certificate {name} stays in the trust store of the Incus cluster: Incus does not let a restricted certificate remove itself. On a member: incus config trust remove {fingerprint}',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Target counts, copies at {cluster} fenced ({n}/{total})",
                 srFenceWaiting: "Waiting for {cluster}: {n} to fence",
@@ -42931,6 +42933,7 @@
                 incusGuestPreview: 'Tech Preview:此实例的电源操作、负载和历史记录。控制台、配置、快照、迁移、克隆和删除在此版本中暂不支持 Incus。',
                 incusSettingsNa: '此版本中 Incus 集群不支持平衡及其选项、更新管理器和 SMBIOS。',
                 capacityOutlookIncusNa: 'Incus 暂不支持',
+                incusTrustLeft: 'PegaProx 的证书 {name} 仍保留在 Incus 集群的信任存储中：Incus 不允许受限证书自行删除。在任一成员上执行：incus config trust remove {fingerprint}',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "目标为准，{cluster} 上的副本已隔离 ({n}/{total})",
                 srFenceWaiting: "等待 {cluster}：{n} 个待隔离",
@@ -57283,6 +57286,7 @@
                 incusGuestPreview: 'Tech Preview: akcje zasilania, obciążenie i historia tej instancji. Konsola, konfiguracja, migawki, migracja, klonowanie i usuwanie nie są w tej wersji dostępne dla Incus.',
                 incusSettingsNa: 'Balansowanie, jego opcje, menedżer aktualizacji i SMBIOS nie są dostępne dla klastra Incus w tej wersji.',
                 capacityOutlookIncusNa: 'jeszcze niedostępne dla Incus',
+                incusTrustLeft: 'Certyfikat {name} PegaProx pozostaje w magazynie zaufania klastra Incus: Incus nie pozwala, by ograniczony certyfikat sam się usunął. Na członku klastra: incus config trust remove {fingerprint}',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Cel jest wiodący, kopie na {cluster} odcięte ({n}/{total})",
                 srFenceWaiting: "Oczekiwanie na {cluster}: {n} do odcięcia",
@@ -71832,6 +71836,7 @@
                 incusGuestPreview: 'Tech Preview : actions d\'alimentation, charge et historique de cette instance. La console, la configuration, les instantanés, la migration, le clonage et la suppression ne sont pas disponibles pour Incus dans cette version.',
                 incusSettingsNa: 'L\'équilibrage, ses options, le gestionnaire de mises à jour et SMBIOS ne sont pas disponibles pour un cluster Incus dans cette version.',
                 capacityOutlookIncusNa: 'pas encore disponible pour Incus',
+                incusTrustLeft: 'Le certificat {name} de PegaProx reste dans le magasin de confiance du cluster Incus : Incus ne laisse pas un certificat restreint se retirer lui-même. Sur un membre : incus config trust remove {fingerprint}',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "La cible fait foi, copies sur {cluster} isolées ({n}/{total})",
                 srFenceWaiting: "En attente de {cluster} : {n} à isoler",
@@ -86407,6 +86412,7 @@
                 incusGuestPreview: 'Tech Preview: acciones de energía, carga e historial de esta instancia. La consola, la configuración, las instantáneas, la migración, la clonación y la eliminación no están disponibles para Incus en esta versión.',
                 incusSettingsNa: 'El balanceo, sus opciones, el gestor de actualizaciones y SMBIOS no están disponibles para un clúster Incus en esta versión.',
                 capacityOutlookIncusNa: 'aún no disponible para Incus',
+                incusTrustLeft: 'El certificado {name} de PegaProx sigue en el almacén de confianza del clúster Incus: Incus no deja que un certificado restringido se elimine a sí mismo. En un miembro: incus config trust remove {fingerprint}',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "El destino manda, copias en {cluster} aisladas ({n}/{total})",
                 srFenceWaiting: "Esperando a {cluster}: {n} por aislar",
@@ -100961,6 +100967,7 @@
                 incusGuestPreview: 'Tech Preview: ações de energia, carga e histórico desta instância. Console, configuração, snapshots, migração, clonagem e exclusão não estão disponíveis para o Incus nesta versão.',
                 incusSettingsNa: 'O balanceamento, suas opções, o gerenciador de atualizações e o SMBIOS não estão disponíveis para um cluster Incus nesta versão.',
                 capacityOutlookIncusNa: 'ainda não disponível para Incus',
+                incusTrustLeft: 'O certificado {name} do PegaProx continua no repositório de confiança do cluster Incus: o Incus não deixa um certificado restrito remover a si mesmo. Em um membro: incus config trust remove {fingerprint}',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "O destino vale, cópias em {cluster} isoladas ({n}/{total})",
                 srFenceWaiting: "Aguardando {cluster}: {n} a isolar",
@@ -115501,6 +115508,7 @@
                 incusGuestPreview: 'Tech Preview: 이 인스턴스의 전원 작업, 부하 및 기록. 콘솔, 구성, 스냅샷, 마이그레이션, 복제, 삭제는 이 버전에서 Incus에 사용할 수 없습니다.',
                 incusSettingsNa: '이 버전에서는 Incus 클러스터에 밸런싱과 그 옵션, 업데이트 관리자, SMBIOS를 사용할 수 없습니다.',
                 capacityOutlookIncusNa: 'Incus에서는 아직 사용할 수 없음',
+                incusTrustLeft: 'PegaProx 인증서 {name}이(가) Incus 클러스터의 신뢰 저장소에 남아 있습니다. Incus는 제한된 인증서가 스스로를 제거하지 못하게 합니다. 멤버에서 실행: incus config trust remove {fingerprint}',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "대상 기준, {cluster}의 사본 격리됨 ({n}/{total})",
                 srFenceWaiting: "{cluster} 대기 중: 격리할 사본 {n}개",
@@ -130031,6 +130039,7 @@
                 incusGuestPreview: 'Tech Preview: azioni di alimentazione, carico e cronologia di questa istanza. Console, configurazione, snapshot, migrazione, clonazione ed eliminazione non sono disponibili per Incus in questa versione.',
                 incusSettingsNa: 'Il bilanciamento, le sue opzioni, il gestore degli aggiornamenti e SMBIOS non sono disponibili per un cluster Incus in questa versione.',
                 capacityOutlookIncusNa: 'non ancora disponibile per Incus',
+                incusTrustLeft: 'Il certificato {name} di PegaProx resta nel trust store del cluster Incus: Incus non permette a un certificato limitato di rimuoversi da solo. Su un membro: incus config trust remove {fingerprint}',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "La destinazione conta, copie su {cluster} isolate ({n}/{total})",
                 srFenceWaiting: "In attesa di {cluster}: {n} da isolare",
@@ -144433,6 +144442,7 @@
                 incusGuestPreview: 'Tech Preview: действия с питанием, нагрузка и история этого экземпляра. Консоль, конфигурация, снимки, миграция, клонирование и удаление для Incus в этой версии недоступны.',
                 incusSettingsNa: 'Балансировка, её параметры, менеджер обновлений и SMBIOS недоступны для кластера Incus в этой версии.',
                 capacityOutlookIncusNa: 'для Incus пока недоступно',
+                incusTrustLeft: 'Сертификат {name} PegaProx остаётся в хранилище доверия кластера Incus: Incus не позволяет ограниченному сертификату удалить самого себя. На участнике кластера: incus config trust remove {fingerprint}',
                 // LW Dec 2026 (#806) - which copy counts after a failover, the way back, the guest views
                 srFenceOk: "Целевая копия основная, копии на {cluster} изолированы ({n}/{total})",
                 srFenceWaiting: "Ожидание {cluster}: {n} к изоляции",
