@@ -3111,6 +3111,7 @@
                 oidc_auto_create_users: true,
                 oidc_button_text: 'Sign in with Microsoft',
                 oidc_group_mappings: [],
+                oidc_groups_claim: '',
                 oidc_skip_jwt_verification: false,
                 oidc_skip_ssl_verify: false,
                 oidc_allow_private_ip: false,   // MK May 2026 (#412)
@@ -4379,6 +4380,7 @@
                             oidc_skip_ssl_verify: data.oidc_skip_ssl_verify || false,
                             oidc_allow_private_ip: data.oidc_allow_private_ip || false,
                             oidc_audiences: data.oidc_audiences || '',
+                            oidc_groups_claim: data.oidc_groups_claim || '',
                             oidc_group_mappings: data.oidc_group_mappings || [],
                         }));
                     }
@@ -8568,6 +8570,17 @@
                                             </button>
                                         </div>
                                         <p className="text-xs text-gray-500">{oidcConfig.oidc_provider === 'entra' ? 'Map Entra groups to PegaProx roles. Use group Object IDs (Azure Portal ↑ Groups ↑ Overview).' : 'Map provider groups to PegaProx roles (including custom roles).'}</p>
+                                        <div className="space-y-1.5">
+                                            <label htmlFor="oidc-groups-claim" className="block text-sm text-gray-400">{t('oidcGroupsClaim')}</label>
+                                            <input type="text" id="oidc-groups-claim" data-oidc="groups-claim" aria-describedby="oidc-groups-claim-hint"
+                                                value={oidcConfig.oidc_groups_claim || ''}
+                                                onChange={e => setOidcConfig(prev => ({...prev, oidc_groups_claim: e.target.value}))}
+                                                placeholder="groups"
+                                                className="w-full bg-proxmox-darker border border-proxmox-border rounded p-2 text-sm font-mono text-white" />
+                                            <p id="oidc-groups-claim-hint" className="text-[11px] text-gray-500 leading-snug">
+                                                {t('oidcGroupsClaimHint')}
+                                            </p>
+                                        </div>
                                         
                                         {oidcConfig.oidc_group_mappings.length === 0 ? (
                                             <p className="text-gray-600 text-sm text-center py-4 border border-dashed border-proxmox-border rounded-lg">No group mappings configured. Click "Add Mapping" to map a group to a role.</p>

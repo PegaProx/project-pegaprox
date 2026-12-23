@@ -89,8 +89,44 @@ _ENTRA_TENANT_ID = re.compile(r'[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]
 # among them: AD FS fills it with DOMAIN\user, and the name filter would drop the backslash
 # and run domain and user together.
 OIDC_USERNAME_CLAIMS = ('preferred_username', 'email', 'upn')
+# MK Dec 2026 (#1199) - claims that name or describe the person, or the token itself, never a
+# list of directory groups. A user sets several of them at the provider (name, nickname,
+# preferred_username in a self-service profile): as the groups claim one of them handed the
+# role of a group to whoever renamed themselves after it. Compared lower-cased
+OIDC_GROUPS_CLAIM_REFUSED = frozenset((
+    'sub', 'name', 'given_name', 'family_name', 'middle_name', 'nickname', 'preferred_username',
+    'profile', 'picture', 'website', 'email', 'email_verified', 'gender', 'birthdate',
+    'zoneinfo', 'locale', 'phone_number', 'phone_number_verified', 'address', 'updated_at',
+    'iss', 'aud', 'exp', 'iat', 'nbf', 'nonce', 'azp', 'auth_time', 'acr', 'amr', 'at_hash',
+    'c_hash', 'sid', 'jti', 'upn', 'unique_name', 'oid', 'tid', 'idp', 'ver',
+    '_claim_names', '_claim_sources'))
+# a claim name as providers write them, namespaced ones (https://example.org/groups) too
+_GROUPS_CLAIM_RE = re.compile(r'^[A-Za-z0-9_.:/-]{1,256}$')
+
+
+def groups_claim_error(name):
+    """None when `name` may be the groups claim ('' is the standard `groups`), else why not."""
+    name = str(name or '').strip()
+    if not name:
+        return None
+    if not _GROUPS_CLAIM_RE.match(name):
+        return 'the groups claim is a claim name of letters, digits and _ . : / - (at most 256)'
+    if name.lower() in OIDC_GROUPS_CLAIM_REFUSED:
+        return (f'{name} names the person or the token, not their groups: a user could set it '
+                'to the name of a group')
+    return None
 # what a picked claim may hold, after lower-casing; anything else refuses the sign-in
 _OIDC_NAME_CHARS = frozenset('abcdefghijklmnopqrstuvwxyz0123456789._-@+')
+
+
+def _groups_claim_of(settings):
+    # a stored name the save would refuse (an older version, a restored backup) is not read
+    name = str(settings.get('oidc_groups_claim') or '').strip()
+    if groups_claim_error(name):
+        logging.warning("[OIDC] the stored groups claim is not one a save takes, the standard "
+                        "'groups' is read instead")
+        return 'groups'
+    return name or 'groups'
 
 
 def get_oidc_settings() -> dict:
@@ -143,6 +179,9 @@ def get_oidc_settings() -> dict:
         # NS Oct 2026 (#1149) - the claim that names the account, '' = the old order
         'username_claim': (settings.get('oidc_username_claim') or '')
                           if settings.get('oidc_username_claim') in OIDC_USERNAME_CLAIMS else '',
+        # #1199 - the ID-token claim that carries directory groups. Exact and
+        # case-sensitive; '' keeps the standard 'groups'.
+        'groups_claim': _groups_claim_of(settings),
     }
 
 
@@ -1006,10 +1045,10 @@ def oidc_map_groups_to_role(config: dict, groups: list, id_token_claims: dict = 
 
     NS Sep 2026 - `_authoritative` says whether this mapping may be used to REVOKE, not
     just to grant. It is true only when we know the full group set: either the Entra
-    fetch completed (groups_complete=True), or the validated ID token actually carried a
-    `groups` claim. A provider that sends no groups claim at all is indistinguishable
-    from a user who lost every group, so that case stays non-authoritative and
-    provisioning leaves existing grants alone.
+    fetch completed (groups_complete=True), or the validated ID token actually carried the
+    groups claim (the configured name, `groups` by default). A provider that sends no
+    groups claim at all is indistinguishable from a user who lost every group, so that
+    case stays non-authoritative and provisioning leaves existing grants alone.
     """
     result = {
         'role': config.get('default_role', ROLE_VIEWER),
@@ -1019,24 +1058,36 @@ def oidc_map_groups_to_role(config: dict, groups: list, id_token_claims: dict = 
         'groups': [],
         '_authoritative': False,
     }
+    # #1199 - the ID-token claim that carries groups. Exact and case-sensitive: a
+    # configured name is used as given, with no fallback to 'groups'.
+    groups_claim = config.get('groups_claim') or 'groups'
     if groups_complete:
         result['_authoritative'] = True
-    elif id_token_claims is not None and 'groups' in id_token_claims:
+    elif id_token_claims is not None and groups_claim in id_token_claims:
         # The ID token is signature-checked before it gets here, so a groups claim in it
         # is as good a source as the Graph call - including when it is an empty list.
         #
         # Except when the provider says it truncated it. Entra stops embedding the full
-        # list once a user is in more groups than fit the token and emits _claim_names /
-        # _claim_sources pointing at Graph instead ("groups overage"). The claim is then
-        # present but partial, and deciding a revocation on a partial list is the thing
-        # this whole mechanism exists to avoid. Grant from it, never revoke.
+        # list once a user is in more groups than fit in the token and emits _claim_names /
+        # _claim_sources pointing at Graph instead ("groups overage"). Entra keys that
+        # marker by the claim it truncated: `groups`, or the configured name. The claim is
+        # then present but partial, and deciding a revocation on a partial list is the
+        # thing this whole mechanism exists to avoid. Grant from it, never revoke. A
+        # marker of another claim (an address kept elsewhere) says nothing of the groups,
+        # and on it no login would ever revoke a group again
         _names = id_token_claims.get('_claim_names')
-        if isinstance(_names, dict) and 'groups' in _names:
+        # a marker that is no object is none a provider writes: it may mean anything, so it
+        # counts as one
+        if (_names and not isinstance(_names, dict)) or \
+                (isinstance(_names, dict) and ('groups' in _names or groups_claim in _names)):
             logging.warning(
                 "[OIDC] the ID token signals a groups overage - the claim is truncated, "
                 "so this login can grant but not revoke. Give the app Graph group-read "
                 "permission if you need memberships to be authoritative.")
-        else:
+        elif isinstance(id_token_claims.get(groups_claim), (str, list, tuple)):
+            # Only a value the group list is actually built from may decide a revocation.
+            # A dict/int/null claim is dropped below, so calling it authoritative with an
+            # empty list would wipe the role, permissions and stored groups.
             result['_authoritative'] = True
     
     # Build list of group identifiers (IDs for Entra, names for generic)
@@ -1061,21 +1112,33 @@ def oidc_map_groups_to_role(config: dict, groups: list, id_token_claims: dict = 
         elif isinstance(g, str):
             group_ids.add(g.lower())
     
-    # NS: Also check ID token 'groups' claim (Entra can embed group IDs in token)
-    if id_token_claims:
-        for gid in id_token_claims.get('groups', []):
-            group_ids.add(str(gid).lower())
+    # NS: Also check the ID token's groups claim (Entra can embed group IDs in token).
+    # #1199 - the claim name is configurable; a string claim is one group.
+    _claim = (id_token_claims or {}).get(groups_claim) or []
+    if isinstance(_claim, str):
+        _claim = [_claim]
+    elif not isinstance(_claim, (list, tuple)):
+        _claim = []
+
+    def _member(g):
+        # MK Dec 2026 - one reading for the match and the stored groups: a name, a whole number
+        # as its digits, the id of an object. A bool, null or float is no group: as text
+        # ('true', 'none', '5.0') it met a mapping of that name without being stored
+        v = g.get('id') if isinstance(g, dict) else g
+        if isinstance(v, int) and not isinstance(v, bool):
+            v = str(v)
+        return v.strip() if isinstance(v, str) and v.strip() else None
+    _claim = [m for m in map(_member, _claim) if m]
+    for gid in _claim:
+        group_ids.add(gid.lower())
 
     # MK Oct 2026 (#940) - the groups oidc_build_user_row stores on the user, which is what
     # a pool grant on a group is matched against. Entra groups go in by object id only: the
     # display name is the squattable identifier the name-match warning further down is
     # about, and a pool grant must not be claimable by creating a group of the right name.
     # A generic provider's groups claim is taken as the signed token carries it.
-    _claim = (id_token_claims or {}).get('groups') or []
-    if isinstance(_claim, str):
-        _claim = [_claim]
     _seen = set()
-    for g in list(groups or []) + (list(_claim) if isinstance(_claim, (list, tuple)) else []):
+    for g in list(groups or []) + list(_claim):
         v = g.get('id') if isinstance(g, dict) else g
         if isinstance(v, int) and not isinstance(v, bool):
             v = str(v)

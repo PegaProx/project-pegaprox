@@ -1038,7 +1038,7 @@ def _source_value(key, before):
         return not before.get(key)
     return {'ldap_server': 'dc2.example.org', 'ldap_port': 6363, 'ldap_ca_cert': _ca_pem(),
             'ldap_username_attribute': 'uid', 'oidc_provider': 'okta',
-            'oidc_cloud_environment': 'gcc', 'oidc_username_claim': 'upn',
+            'oidc_cloud_environment': 'gcc', 'oidc_username_claim': 'upn', 'oidc_groups_claim': 'groups_ops',
             'oidc_authority': 'https://idp.example.org'}.get(key, 'CN=ops,DC=example,DC=org')
 
 
