@@ -573,6 +573,9 @@
             // the snapshot writes this instance's own metrics: the classic rule (#625)
             const canSnap = isAdmin && !haStandby;
             const cid = cluster && cluster.id;
+            // LW Dec 2026 - forecast and right-sizing read the cluster's routes, which an Incus cluster does not
+            // serve yet (#542); the top talkers and the rollups work from the guest list as for any cluster
+            const incus = clusterKind(cluster) === 'incus';
             const [days, setDays] = useState(30);
             const [fc, setFc] = useState(null);
             const [rs, setRs] = useState(null);
@@ -585,19 +588,19 @@
             const key = `${cid}|${days}`;
 
             const readFc = useCallback(async () => {
-                if (!cid) return;
+                if (!cid || incus) return;
                 const mine = ++seqF.current;
                 setFc(prev => (prev && prev.key === key && prev.state === 'ok' ? { ...prev, busy: true } : { key, state: 'loading' }));
                 const r = await crVmRead(authFetch, `${API_URL}/clusters/${cid}/insights/forecast?days=${days}`);
                 if (mine === seqF.current) setFc({ ...r, key });
-            }, [authFetch, cid, days, key]);
+            }, [authFetch, cid, days, key, incus]);
             const readRs = useCallback(async () => {
-                if (!cid) return;
+                if (!cid || incus) return;
                 const mine = ++seqR.current;
                 setRs(prev => (prev && prev.key === key && prev.state === 'ok' ? { ...prev, busy: true } : { key, state: 'loading' }));
                 const r = await crVmRead(authFetch, `${API_URL}/clusters/${cid}/insights/right-sizing?days=${days}`);
                 if (mine === seqR.current) setRs({ ...r, key });
-            }, [authFetch, cid, days, key]);
+            }, [authFetch, cid, days, key, incus]);
             useEffect(() => { readFc(); readRs(); }, [cid, days]);
             // the server builds the report off the hub and says when it is still at it: the
             // classic follow-up asks again a few times
@@ -686,8 +689,10 @@
                     {snap && snap.state === 'error' && <CrRpNote tone="error" id="snap">{crFill(t('crInsSnapFailed'), { why: snap.text })}</CrRpNote>}
                     {snap && snap.state === 'ok' && <CrRpNote tone="success" id="snap-ok">{crFill(t('crInsSnapDone'), { at: crVmWhen(snap.at) })}</CrRpNote>}
 
+                    {incus ? <CrRpNote id="incus">{t('incusInsightsNa')}</CrRpNote> : (<>
                     <CrInsForecast read={fcNow} cid={cid} nav={nav} onRetry={readFc} narrow={narrow} />
                     <CrInsRightSizing read={rsNow} cid={cid} nav={nav} authFetch={authFetch} onOpenConfig={onOpenConfig} onRetry={readRs} narrow={narrow} />
+                    </>)}
                     <CrInsTalkers opts={tt} setOpts={setTt} cluster={cluster} clusters={clusters} nav={nav} narrow={narrow} />
                     <CrInsRollups opts={ru} setOpts={setRu} cluster={cluster} clusters={clusters} nav={nav} narrow={narrow} />
                 </div>

@@ -13,6 +13,8 @@
                            ['io', 'pressureiosome', 'pressureiofull']];
         // what the XCP-ng adapter fills with a constant 0 (xcpng.py get_node_rrddata): left out, not drawn
         const CR_PF_XCP_DROP = ['iowait', 'swap', 'rootfs', 'loadavg', 'net_in', 'net_out'];
+        // LW Dec 2026 - what an Incus member never reports (incus_metrics.py node_rrd sends gaps, #542)
+        const CR_PF_INCUS_DROP = ['iowait', 'rootfs'];
         // the names of the interfaces of guests and of the firewall bridges on a Proxmox VE node
         const CR_PF_VIRT_IF = /^(?:tap|veth|fwbr|fwpr|fwln)\d/;
         // the year before a year is never stored (retention is 365 days at most, metrics.py)
@@ -38,7 +40,7 @@
             if (!a.metrics || !Array.isArray(a.timestamps)) return { error: typeof a.error === 'string' ? a.error : '' };
             const ts = a.timestamps;
             const keys = Object.keys(a.metrics).filter(k => Array.isArray(a.metrics[k]) && a.metrics[k].length === ts.length
-                && !(kind === 'xcpng' && CR_PF_XCP_DROP.includes(k)));
+                && !(kind === 'xcpng' && CR_PF_XCP_DROP.includes(k)) && !(kind === 'incus' && CR_PF_INCUS_DROP.includes(k)));
             const step = crPfStep(ts);
             const out = { ...a, metrics: {}, timestamps: [], step, holes: 0, xcp: kind === 'xcpng' };
             keys.forEach(k => { out.metrics[k] = []; });
@@ -660,8 +662,12 @@
             const { t } = useTranslation();
             const now = crPfUseTick();
             const xcp = kind === 'xcpng';
+            // LW Dec 2026 - an Incus member (#542): CPU and network are what its guests use, no IO wait, no root file
+            // system, no pressure stall and no interface counters
+            const incus = kind === 'incus';
             const state = crPfState(p, loading);
-            const rules = crPfUseRules(authFetch, clusterId);
+            // the alert rules are a route the gate of an Incus cluster refuses: no threshold lines there
+            const rules = crPfUseRules(authFetch, incus ? null : clusterId);
             const liveAt = crPfUseSeen(live);
             const sumAt = crPfUseSeen(summary);
             const c = crSeriesColors();
@@ -679,12 +685,14 @@
             const tiles = [];
             // CPU: live, with the loaded range under it
             const cpuS = st('cpu');
+            const cpuLabel = incus ? t('incusGuestCpu') : t('cpu');
+            const cpuTip = incus ? t('incusGuestCpuHint') : undefined;
             if (liveOk && crPfNum(lv.cpu_percent)) {
-                tiles.push({ id: 'cpu', label: t('cpu'), value: pct1(lv.cpu_percent), meter: lv.cpu_percent, tone: crTone(lv.cpu_percent),
-                             sub: avgPeak(cpuS, pct1), basis: liveRange(cpuS) });
+                tiles.push({ id: 'cpu', label: cpuLabel, value: pct1(lv.cpu_percent), meter: lv.cpu_percent, tone: crTone(lv.cpu_percent),
+                             sub: avgPeak(cpuS, pct1), basis: liveRange(cpuS), title: cpuTip });
             } else if (cpuS) {
-                tiles.push({ id: 'cpu', label: t('cpu'), value: pct1(cpuS.last), meter: cpuS.last, tone: crTone(cpuS.last), sub: avgPeak(cpuS, pct1), basis: rrdBasis(cpuS) });
-            } else tiles.push({ id: 'cpu', label: t('cpu'), value: '-', state: 'none', sub: live && !liveOk ? t('crPfNodeOffline') : notRead });
+                tiles.push({ id: 'cpu', label: cpuLabel, value: pct1(cpuS.last), meter: cpuS.last, tone: crTone(cpuS.last), sub: avgPeak(cpuS, pct1), basis: rrdBasis(cpuS), title: cpuTip });
+            } else tiles.push({ id: 'cpu', label: cpuLabel, value: '-', state: 'none', sub: live && !liveOk ? t('crPfNodeOffline') : notRead });
             // load: the three averages of the node's status, only when all three are numbers
             const load = !xcp && liveOk && Array.isArray(lv.loadavg) && lv.loadavg.length === 3
                 ? lv.loadavg.map(x => (typeof x === 'string' && x.trim() !== '' ? Number(x) : x)) : null;
@@ -693,7 +701,7 @@
                 tiles.push({ id: 'load', label: t('loadAverage'), value: load.map(v => v.toFixed(2)).join(' / '),
                              sub: cpus ? crFill(t('crPfLoadSubCpus'), { n: cpus }) : t('crPfLoadSub'), basis: liveBasis });
             }
-            if (!xcp) {
+            if (!xcp && !incus) {
                 const io = st('iowait');
                 tiles.push(io ? { id: 'iowait', label: t('crIoWait'), value: pct1(io.last), sub: avgPeak(io, pct1), basis: rrdBasis(io), title: t('crPfNoThresholdTip') }
                     : { id: 'iowait', label: t('crIoWait'), value: '-', state: 'none', sub: notRead });
@@ -749,7 +757,7 @@
             const netOut = useMemo(() => toRate(net.metrics && net.metrics.net_out), [net.metrics && net.metrics.net_out]);
             const xcpNone = xcp ? t('crPfXcpNone') : undefined;
             const charts = [
-                { id: 'cpu', label: t('cpu'), series: zoom.series('cpu'), color: c.cpu, unit: '%', yMin: 0, yMax: 100, thresholds: cpuLines.lines, caption: cpuLines.caption, ...base },
+                { id: 'cpu', label: cpuLabel, series: zoom.series('cpu'), color: c.cpu, unit: '%', yMin: 0, yMax: 100, thresholds: cpuLines.lines, caption: cpuLines.caption, ...base },
                 { id: 'memory', label: t('memory'), series: zoom.series('memory'), color: c.ram, unit: '%', yMin: 0, yMax: 100, thresholds: memLines.lines, caption: memLines.caption, ...base },
                 { id: 'iowait', label: t('crIoWait'), series: zoom.series('iowait'), color: c.net, unit: '%', formatValue: v => v.toFixed(1), none: xcpNone, caption: xcp ? null : t('crPfNoThresholdCap'), ...base },
                 { id: 'loadavg', label: crFill(t('crPfLoad1'), { what: t('loadAverage') }), series: zoom.series('loadavg'), color: c.disk, unit: ' ', formatValue: v => v.toFixed(2), none: xcpNone, ...base },
@@ -758,7 +766,7 @@
                 { id: 'swap', label: t('swap'), series: zoom.series('swap'), color: c.ram, unit: '%', yMin: 0, yMax: 100, none: xcpNone,
                   caption: swap && swap.state === 'none' ? t('crPfSwapNoneSub') : null, ...base },
                 { id: 'rootfs', label: t('crRootFs'), series: zoom.series('rootfs'), color: c.disk, unit: '%', yMin: 0, yMax: 100, none: xcpNone, ...base },
-            ];
+            ].filter(ch => !(incus && CR_PF_INCUS_DROP.includes(ch.id)));
             const q = state === 'ready' ? crPfQuality(p, ['cpu', 'memory'], now / 1000) : null;
             const groups = [
                 { id: 'psi', label: t('crPfGroupPsi'), render: () => <CrPfPsi prepped={p} zoom={state === 'ready' ? zoom : null} colors={c} t={t} base={base} /> },
@@ -767,7 +775,7 @@
                         histUrl={(from, to) => `${API_URL}/clusters/${clusterId}/nodes/${node}/metrics-history?from=${Math.floor(from)}&to=${Math.ceil(to)}`} />) },
                 { id: 'nics', label: t('crPfGroupNics'), render: () => (
                     <CrPfNics url={`${API_URL}/clusters/${clusterId}/nodes/${node}/netstats`} authFetch={authFetch} t={t} xcp={xcp} />) },
-            ];
+            ].filter(g => !(incus && (g.id === 'psi' || g.id === 'nics')));
             const own = crPfObjectRules(rules, 'node', node, 'cpu').length + crPfObjectRules(rules, 'node', node, 'memory').length;
             const obs = state === 'ready' ? crPfObservations({ p, rules, type: 'node', id: node, swap }, t) : [];
             const window = q ? crFill(t('crPfWindow'), { range: rangeLabel, n: q.slots, step: crPfStepText(q.step, t) }) : '';
@@ -780,9 +788,9 @@
                         tools={<CrButton icon={<Icons.RotateCw />} onClick={onReload} disabled={loading} data-cr-pf-refresh="" title={t('crPfRefreshTip')}>{t('refresh')}</CrButton>}
                         quality={<CrPfQuality q={q} range={rangeLabel} fromHistory={zoom.fromHistory} filled={crPfFilled(zoom)} xcp={xcp} t={t} />}
                         more={<CrPfMore groups={groups} t={t} id="cr-pf-node" />}
-                        footer={<CrPfNotCollected text={t('crPfNotCollectedNode')} />}
+                        footer={<CrPfNotCollected text={incus ? t('incusPerfNotReported') : t('crPfNotCollectedNode')} />}
                         charts={charts} />
-                    <CrPfInsights items={obs} window={window} t={t} rulesNote={crPfRulesNote(rules, own, t, t('crPfThisNode'))} />
+                    <CrPfInsights items={obs} window={window} t={t} rulesNote={incus ? null : crPfRulesNote(rules, own, t, t('crPfThisNode'))} />
                 </div>
             );
         }
@@ -796,8 +804,8 @@
             const xcp = kind === 'xcpng';
             const state = !isRunning ? 'empty' : failed && !loading ? 'error' : p == null ? 'loading'
                 : p.error !== undefined ? 'error' : crAnySamples(p) ? 'ready' : loading ? 'loading' : 'empty';
-            // a stopped guest draws nothing a rule could apply to: no read
-            const rules = crPfUseRules(authFetch, isRunning ? clusterId : null);
+            // a stopped guest draws nothing a rule could apply to: no read; an Incus cluster has no rule route yet (#542)
+            const rules = crPfUseRules(authFetch, isRunning && kind !== 'incus' ? clusterId : null);
             const c = crSeriesColors();
             const rangeLabel = crPfRange(range, t);
             const ts = (p && p.timestamps) || [];
@@ -847,7 +855,8 @@
                 { id: 'compare', label: t('crPfGroupCompare'), render: () => (
                     <CrPfCompare range={range} authFetch={authFetch} colors={c} t={t} base={base} objKey={`${clusterId}/${vm.vmid}`}
                         histUrl={(from, to) => `${API_URL}/clusters/${clusterId}/vms/${vm.vmid}/metrics-history?from=${Math.floor(from)}&to=${Math.ceil(to)}`} />) },
-            ];
+            // LW Dec 2026 - Incus has no pressure stall figures of an instance (#542)
+            ].filter(g => !(kind === 'incus' && g.id === 'psi'));
             const own = crPfObjectRules(rules, 'vm', vm.vmid, 'cpu').length + crPfObjectRules(rules, 'vm', vm.vmid, 'memory').length;
             const obs = state === 'ready' ? crPfObservations({ p, rules, type: 'vm', id: vm.vmid }, t) : [];
             const window = q ? crFill(t('crPfWindow'), { range: rangeLabel, n: q.slots, step: crPfStepText(q.step, t) }) : '';
@@ -861,7 +870,7 @@
                         more={isRunning ? <CrPfMore groups={groups} t={t} id="cr-pf-guest" /> : null}
                         footer={isRunning ? <CrPfNotCollected text={t('crPfNotCollectedGuest')} /> : null}
                         charts={charts} />
-                    <CrPfInsights items={obs} window={window} t={t} rulesNote={crPfRulesNote(rules, own, t, t('crPfThisGuest'))} />
+                    <CrPfInsights items={obs} window={window} t={t} rulesNote={kind === 'incus' ? null : crPfRulesNote(rules, own, t, t('crPfThisGuest'))} />
                 </div>
             );
         }

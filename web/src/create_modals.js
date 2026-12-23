@@ -2350,6 +2350,39 @@
             name: '', host: '', port: 443, username: 'root', password: '',
             ssl_verify: false, notes: '',
         });
+        // LW Dec 2026 (#542) - an Incus cluster comes with a trust token of `incus config trust add`, or
+        // the manual way: the certificate a probe made for PegaProx, trusted on a member, and the server
+        // certificate the admin confirmed. enrol_id keeps that certificate when the host is probed again
+        const emptyIncusConfig = () => ({
+            name: '', host: '', api_port: 8443, trust_token: '', manual: false, enrol_id: '', confirmed: false,
+        });
+        // what the admin can do something about, said in their language; the server's text follows
+        const INCUS_ERROR_KEYS = {
+            INCUS_TOKEN_INVALID: 'incusErrTokenInvalid', INCUS_TOKEN_REFUSED: 'incusErrTokenRefused',
+            INCUS_FINGERPRINT_MISMATCH: 'incusErrFingerprint', INCUS_UNTRUSTED: 'incusErrUntrusted',
+            INCUS_VERSION_TOO_OLD: 'incusErrVersionTooOld', INCUS_UNSUPPORTED_SERVER: 'incusErrNotIncus',
+            INCUS_BAD_HOST: 'incusErrBadHost', INCUS_ENROL_EXPIRED: 'incusErrEnrolExpired',
+            INCUS_UNREACHABLE: 'incusErrUnreachable', INCUS_TIMEOUT: 'incusErrUnreachable', INCUS_TLS: 'incusErrTls',
+            INCUS_CERT_CHANGED: 'incusErrCertChanged', cluster_already_added: 'incusErrAddedAlready',
+        };
+        function incusErrorText(t, body) {
+            const b = body || {};
+            const key = INCUS_ERROR_KEYS[b.code];
+            if (!key) return b.error || t('connectionFailed');
+            return b.error ? `${t(key)} (${b.error})` : t(key);
+        }
+        // the body of the add or re-configure; null while the manual way is not confirmed or no token is there
+        function incusClusterBody(cfg, probe, reconfigure) {
+            const body = { cluster_type: 'incus', name: cfg.name.trim(), host: cfg.host.trim(), api_port: cfg.api_port };
+            if (cfg.manual && !reconfigure) {
+                const seen = probe && probe.answer;
+                if (!seen || !cfg.confirmed) return null;
+                return { ...body, enrol_id: seen.enrol_id, server_fingerprint: seen.fingerprint };
+            }
+            const token = cfg.trust_token.trim();
+            if (!token) return reconfigure ? body : null;
+            return { ...body, trust_token: token };
+        }
 
         // LW Oct 2026 (#1136) - the root password of single nodes, for clusters whose nodes do
         // not share one. Each save, clear and check is a request of its own, apart from the
@@ -2801,6 +2834,72 @@
             );
         }
 
+        // LW Dec 2026 (#542) - the manual way of adding an Incus cluster: the certificate the server
+        // presents, to compare, and the one PegaProx made, to trust on a member. probe is null,
+        // {busy}, {error} or {answer} of POST /api/clusters/incus/probe
+        function IncusManualPanel({ probe, onProbe, confirmed, onConfirm }) {
+            const { t } = useTranslation();
+            const [copied, setCopied] = useState(false);
+            const seen = probe && probe.answer;
+            const busy = !!(probe && probe.busy);
+            useEffect(() => { setCopied(false); }, [seen && seen.client_certificate]);
+            const copy = () => {
+                if (!seen || !navigator.clipboard) return;
+                navigator.clipboard.writeText(seen.client_certificate).then(() => setCopied(true), () => {});
+            };
+            const codeCls = 'block mt-1 p-2 bg-proxmox-darker border border-proxmox-border rounded text-xs font-mono text-gray-200 break-all select-all';
+            return (
+                <div className="mt-4 space-y-3 p-4 bg-proxmox-dark/50 rounded-lg" data-incus-manual="">
+                    <p className="text-xs text-gray-400">{t('incusManualIntro')}</p>
+                    <button type="button" data-incus-probe="" onClick={onProbe} disabled={busy}
+                        className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium bg-purple-500/20 text-purple-300 border border-purple-500/40 hover:bg-purple-500/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                        {busy ? <Icons.Loader className="w-3.5 h-3.5 animate-spin" /> : <Icons.Shield className="w-3.5 h-3.5" />}
+                        {busy ? t('incusProbing') : seen ? t('incusProbeAgain') : t('incusProbe')}
+                    </button>
+                    {probe && probe.error && (
+                        <div className="p-2 bg-red-500/10 border border-red-500/30 rounded text-red-400 text-xs" data-incus-probe-error="">{probe.error}</div>
+                    )}
+                    {seen && (<>
+                        <div data-incus-server-cert="">
+                            <div className="text-xs font-medium text-gray-300">{t('incusServerCert')}</div>
+                            <code className={codeCls} data-incus-fingerprint="">{seen.fingerprint}</code>
+                            {(seen.subject || seen.not_after) && (
+                                <p className="mt-1 text-xs text-gray-500">
+                                    {t('incusServerCertWho').replace('{subject}', seen.subject || '-').replace('{date}', seen.not_after ? fmtDate(seen.not_after) : '-')}
+                                </p>
+                            )}
+                            <p className="mt-1 text-xs text-gray-500">{t('incusCompareHint')}</p>
+                            <code className={codeCls}>incus info | grep certificate_fingerprint</code>
+                        </div>
+                        <div data-incus-client-cert="">
+                            <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-medium text-gray-300">{t('incusPegaproxCert')}</span>
+                                <button type="button" onClick={copy} data-incus-copy=""
+                                    className="flex items-center gap-1 text-xs text-gray-400 hover:text-white transition-colors">
+                                    {copied ? <Icons.Check className="w-3 h-3" /> : <Icons.Copy className="w-3 h-3" />}
+                                    {copied ? t('copied') : t('copy')}
+                                </button>
+                            </div>
+                            <textarea readOnly value={seen.client_certificate || ''} rows={4} spellCheck={false} data-incus-client-pem=""
+                                className="w-full mt-1 px-3 py-2 bg-proxmox-darker border border-proxmox-border rounded text-xs font-mono text-gray-300" />
+                            <p className="mt-1 text-xs text-gray-500">{t('incusPegaproxCertHint')}</p>
+                            <code className={codeCls}>incus config trust add-certificate pegaprox.crt</code>
+                        </div>
+                        <div data-incus-auth={seen.auth === 'trusted' ? 'trusted' : 'untrusted'}
+                            className={`p-2 rounded text-xs border ${seen.auth === 'trusted' ? 'bg-green-500/10 border-green-500/30 text-green-400' : 'bg-yellow-500/10 border-yellow-500/30 text-yellow-300/80'}`}>
+                            {seen.auth === 'trusted'
+                                ? t('incusTrusted').replace('{name}', seen.server_name || '-').replace('{version}', seen.server_version || '-')
+                                : t('incusNotTrusted')}
+                        </div>
+                        <label className="flex items-start gap-2 text-xs text-gray-300 cursor-pointer">
+                            <input type="checkbox" data-incus-confirm="" className="mt-0.5" checked={!!confirmed} onChange={e => onConfirm(e.target.checked)} />
+                            <span>{t('incusConfirmFingerprint')}</span>
+                        </label>
+                    </>)}
+                </div>
+            );
+        }
+
         // onEsxi: Corporate Redesigned adds an ESXi host in its own connection dialog (cr_esxi_source.js), the ESXi tab opens it
         function AddClusterModal({ isOpen, onClose, onSubmit, onAddPBS, onAddVMware, onEsxi, loading, error, initialType = 'proxmox', reconfigureConfig = null }) {
             const { t } = useTranslation();
@@ -2817,6 +2916,9 @@
                     const rc = reconfigureConfig;
                     if (rc.cluster_type === 'xcpng') {
                         setXcpConfig(prev => ({ ...prev, name: rc.name || '', host: rc.host || '', user: rc.user || '', pass: '', ssl_verification: rc.ssl_verification || false, migration_threshold: rc.migration_threshold || 20, check_interval: rc.check_interval || 300, auto_migrate: rc.auto_migrate || false, dry_run: rc.dry_run || false }));
+                    } else if (rc.cluster_type === 'incus') {
+                        // the certificate stays; a token typed here enrols PegaProx anew
+                        setIncusConfig({ ...emptyIncusConfig(), name: rc.name || '', host: rc.host || '', api_port: rc.api_port || 8443 });
                     } else {
                         // #762 — carry EVERY persisted cluster setting into the reconfigure form, not
                         // just this subset. The omitted toggles (HA, ProxLB tags, predictive balancing +
@@ -2845,6 +2947,11 @@
             // VMware config
             const [vmwConfig, setVmwConfig] = useState(emptyVmwareConfig);
 
+            // Incus config, and the probe of its manual way; an answer for a host typed before is dropped
+            const [incusConfig, setIncusConfig] = useState(emptyIncusConfig);
+            const [incusProbe, setIncusProbe] = useState(null);
+            const incusProbeSeq = useRef(0);
+
             // Clear every form on close so a later Add does not inherit the previous
             // cluster's name, host or password, and no credential lingers in state.
             useEffect(() => {
@@ -2853,6 +2960,9 @@
                 setXcpConfig(emptyXcpConfig());
                 setPbsConfig(emptyPbsConfig());
                 setVmwConfig(emptyVmwareConfig());
+                setIncusConfig(emptyIncusConfig());
+                setIncusProbe(null);
+                incusProbeSeq.current++;
                 setShowSshSettings(false);
                 setShowPbsSshSettings(false);
                 setShowRoleRecipe(false);
@@ -2861,10 +2971,44 @@
 
             if (!isOpen) return null;
 
+            // a new host or port is another server: what the probe saw and the confirmation go
+            const moveIncus = (patch) => {
+                incusProbeSeq.current++;
+                setIncusProbe(null);
+                setIncusConfig(c => ({ ...c, ...patch, confirmed: false }));
+            };
+            const probeIncus = async () => {
+                const host = incusConfig.host.trim();
+                if (!host) { setIncusProbe({ error: t('incusProbeNeedsHost') }); return; }
+                const my = ++incusProbeSeq.current;
+                setIncusProbe({ busy: true });
+                setIncusConfig(c => ({ ...c, confirmed: false }));
+                let res = null, body = {};
+                try {
+                    res = await fetch(`${API_URL}/clusters/incus/probe`, {
+                        method: 'POST', credentials: 'include',
+                        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                        body: JSON.stringify({ host, api_port: incusConfig.api_port, ...(incusConfig.enrol_id ? { enrol_id: incusConfig.enrol_id } : {}) }),
+                    });
+                    body = await res.json().catch(() => ({}));
+                } catch (err) {
+                    res = null;
+                }
+                if (my !== incusProbeSeq.current) return;
+                if (!res || !res.ok || !body.fingerprint) {
+                    setIncusProbe({ error: res ? incusErrorText(t, body) : t('connectionError') });
+                    return;
+                }
+                setIncusConfig(c => ({ ...c, enrol_id: body.enrol_id || '' }));
+                setIncusProbe({ answer: body });
+            };
+            const incusBody = connectionType === 'incus' ? incusClusterBody(incusConfig, incusProbe, !!reconfigureConfig) : null;
+
             const handleSubmit = (e) => {
                 e.preventDefault();
                 if (connectionType === 'proxmox') onSubmit(config);
                 else if (connectionType === 'xcpng') onSubmit({...xcpConfig, cluster_type: 'xcpng'});
+                else if (connectionType === 'incus') { if (incusBody) onSubmit(incusBody); }
                 else if (connectionType === 'pbs') onAddPBS(pbsConfig);
                 else if (connectionType === 'vmware') onAddVMware(vmwConfig);
             };
@@ -2877,15 +3021,16 @@
                     >
                         <div className="p-6 border-b border-proxmox-border">
                             <h2 className="text-xl font-bold text-white">{reconfigureConfig ? (t('reconfigureCluster') || 'Re-configure Cluster') : t('addCluster')}</h2>
-                            <div className="flex gap-2 mt-3">
+                            <div className="flex flex-wrap gap-2 mt-3">
                                 {[
                                     { id: 'proxmox', label: 'Proxmox VE', icon: Icons.Server, active: 'bg-orange-500/20 text-orange-400 border-orange-500/40', inactive: 'bg-proxmox-dark text-gray-500 border-transparent hover:text-gray-300 hover:border-proxmox-border' },
                                     { id: 'xcpng', label: 'XCP-ng (TP)', icon: Icons.Cpu, active: 'bg-cyan-500/20 text-cyan-400 border-cyan-500/40', inactive: 'bg-proxmox-dark text-gray-500 border-transparent hover:text-gray-300 hover:border-proxmox-border' },
                                     { id: 'pbs', label: 'PBS', icon: Icons.Shield, active: 'bg-blue-500/20 text-blue-400 border-blue-500/40', inactive: 'bg-proxmox-dark text-gray-500 border-transparent hover:text-gray-300 hover:border-proxmox-border' },
                                     { id: 'vmware', label: 'ESXi', icon: Icons.Cloud, active: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40', inactive: 'bg-proxmox-dark text-gray-500 border-transparent hover:text-gray-300 hover:border-proxmox-border' },
+                                    { id: 'incus', label: 'Incus (Tech Preview)', icon: Icons.Container, active: 'bg-purple-500/20 text-purple-400 border-purple-500/40', inactive: 'bg-proxmox-dark text-gray-500 border-transparent hover:text-gray-300 hover:border-proxmox-border' },
                                 ].map(tab => (
                                     <button
-                                        key={tab.id}
+                                        key={tab.id} data-add-tab={tab.id}
                                         onClick={() => (tab.id === 'vmware' && onEsxi ? onEsxi() : setConnectionType(tab.id))}
                                         className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all ${
                                             connectionType === tab.id ? tab.active : tab.inactive
@@ -3106,6 +3251,74 @@
                             </div>
                             </>)}
 
+                            {/* ===== INCUS FORM ===== LW Dec 2026 (#542): no password, PegaProx gets a certificate
+                                of its own and pins the server's. The token goes to our server only, never back */}
+                            {connectionType === 'incus' && (<>
+                            <div className="grid grid-cols-2 gap-4">
+                                <div>
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('clusterName')}</label>
+                                    <input type="text" value={incusConfig.name} onChange={e => setIncusConfig({...incusConfig, name: e.target.value})} required data-incus-name=""
+                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors"
+                                        placeholder={t('incusNamePlaceholder')} />
+                                </div>
+                                <div>
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('host')}</label>
+                                    <input type="text" value={incusConfig.host} onChange={e => moveIncus({ host: e.target.value })} required data-incus-host=""
+                                        autoComplete="off" spellCheck={false}
+                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors"
+                                        placeholder="incus1.example.com" />
+                                </div>
+                            </div>
+                            <div className="grid grid-cols-2 gap-4">
+                                <div>
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('port')}</label>
+                                    <input type="number" value={incusConfig.api_port} onChange={e => moveIncus({ api_port: parseInt(e.target.value) || 8443 })}
+                                        min="1" max="65535" data-incus-port=""
+                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white focus:outline-none focus:border-proxmox-orange transition-colors" />
+                                    <p className="mt-1 text-xs text-gray-500">{t('incusPortHint')}</p>
+                                </div>
+                            </div>
+
+                            {reconfigureConfig && reconfigureConfig.incus && reconfigureConfig.incus.server_fingerprint && (
+                                <div className="text-xs text-gray-400" data-incus-pinned="">
+                                    <div>{t('incusPinnedCert')}</div>
+                                    <code className="block mt-1 font-mono text-gray-300 break-all">{reconfigureConfig.incus.server_fingerprint}</code>
+                                </div>
+                            )}
+
+                            {(!incusConfig.manual || reconfigureConfig) && (
+                                <div data-incus-token-section="">
+                                    <label className="block text-sm font-medium text-gray-300 mb-2">{t('incusTrustToken')}</label>
+                                    <p className="text-xs text-gray-400">{reconfigureConfig ? t('incusTokenReenrolHint') : t('incusTokenHint')}</p>
+                                    <code className="block my-2 p-2 bg-proxmox-darker border border-proxmox-border rounded text-xs font-mono text-gray-200 select-all">incus config trust add pegaprox</code>
+                                    <textarea value={incusConfig.trust_token} onChange={e => setIncusConfig({...incusConfig, trust_token: e.target.value})}
+                                        required={!reconfigureConfig} rows={3} autoComplete="off" spellCheck={false} data-incus-token=""
+                                        className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-proxmox-orange transition-colors font-mono text-xs break-all"
+                                        placeholder={reconfigureConfig ? t('incusTokenKeepPlaceholder') : t('incusTokenPlaceholder')} />
+                                    <p className="mt-1 text-xs text-gray-500">{t('incusTokenPinHint')}</p>
+                                </div>
+                            )}
+
+                            {!reconfigureConfig && (
+                                <div className="pt-4 border-t border-proxmox-border">
+                                    <button type="button" data-incus-manual-toggle="" onClick={() => setIncusConfig({...incusConfig, manual: !incusConfig.manual, confirmed: false})}
+                                        className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors">
+                                        <Icons.ChevronRight className={`w-3 h-3 transform transition-transform ${incusConfig.manual ? 'rotate-90' : ''}`} />
+                                        <Icons.Key className="w-3.5 h-3.5" />
+                                        {t('incusManualToggle')}
+                                    </button>
+                                    {incusConfig.manual && (
+                                        <IncusManualPanel probe={incusProbe} onProbe={probeIncus} confirmed={incusConfig.confirmed}
+                                            onConfirm={v => setIncusConfig(c => ({ ...c, confirmed: v }))} />
+                                    )}
+                                </div>
+                            )}
+
+                            <div className="p-3 bg-purple-500/10 border border-purple-500/20 rounded-lg">
+                                <p className="text-xs text-amber-400/80 font-medium">{t('incusTechPreviewNote')}</p>
+                            </div>
+                            </>)}
+
                             {/* ===== PBS FORM ===== */}
                             {connectionType === 'pbs' && (<>
                             <div className="grid grid-cols-2 gap-4">
@@ -3243,17 +3456,19 @@
                                     className="flex-1 px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-gray-300 font-medium hover:bg-proxmox-hover transition-colors">
                                     {t('cancel')}
                                 </button>
-                                <button type="submit" disabled={loading}
+                                <button type="submit" disabled={loading || (connectionType === 'incus' && incusConfig.manual && !reconfigureConfig && !incusBody)}
                                     className={`flex-1 px-4 py-2.5 rounded-lg text-white font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                                         connectionType === 'pbs' ? 'bg-blue-500 hover:bg-blue-600'
                                         : connectionType === 'vmware' ? 'bg-emerald-500 hover:bg-emerald-600'
                                         : connectionType === 'xcpng' ? 'bg-cyan-500 hover:bg-cyan-600'
+                                        : connectionType === 'incus' ? 'bg-purple-500 hover:bg-purple-600'
                                         : 'bg-proxmox-orange hover:bg-orange-600'
                                     }`}>
                                     {loading ? t('connecting') : reconfigureConfig ? (t('reconfigure') || 'Re-configure')
                                         : connectionType === 'pbs' ? (t('addPbsServer') || 'Add Backup Server')
                                         : connectionType === 'vmware' ? t('addEsxiServer')
                                         : connectionType === 'xcpng' ? (t('addXcpngPool') || 'Add XCP-ng Pool')
+                                        : connectionType === 'incus' ? t('addIncusCluster')
                                         : t('addCluster')}
                                 </button>
                             </div>

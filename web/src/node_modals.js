@@ -3519,6 +3519,86 @@
             );
         }
 
+        // LW Dec 2026 - the summary of an Incus member (#542), as get_node_summary of the Incus manager answers it.
+        // Incus reports no root file system of a member, and no host CPU: the CPU is what its guests use of its cores
+        function IncusMemberSummary({ s, t, formatBytes, formatUptime }) {
+            const online = s.status === 'online';
+            const roles = Array.isArray(s.roles) ? s.roles.filter(r => typeof r === 'string') : [];
+            const pools = Array.isArray(s.storage_pools) ? s.storage_pools.filter(p => p && typeof p.pool === 'string') : [];
+            const cpu = s.cpuinfo || {};
+            const share = (used, total) => `${Math.min(100, ((used || 0) / (total || 1)) * 100)}%`;
+            const tiles = [
+                { id: 'status', label: t('status'), value: online ? t('online') : t('offline'), color: online ? 'text-green-400' : 'text-red-400' },
+                { id: 'uptime', label: t('uptime'), value: online ? formatUptime(s.uptime) : '-', color: 'text-white' },
+                { id: 'cpu', label: t('incusGuestCpu'), value: online ? `${((s.cpu || 0) * 100).toFixed(1)}%` : '-', color: 'text-proxmox-orange', title: t('incusGuestCpuHint') },
+                { id: 'load', label: t('loadAverage'), value: (s.loadavg || []).join(', ') || '-', color: 'text-white' },
+            ];
+            const facts = [
+                ['version', t('incusVersion'), s.incus_version || '-'],
+                ['state', t('incusMemberStatus'), [s.incus_status, s.message].filter(Boolean).join(': ') || '-'],
+                ['roles', t('roles'), roles.length ? roles.join(', ') : '-'],
+                ['kernel', t('kernelVersion'), s.kversion || '-'],
+                ['os', 'OS', s.os || '-'],
+                ['arch', t('incusArchitecture'), s.architecture || '-'],
+                ['cpu', 'CPU', cpu.model || '-'],
+                ['cores', t('cores'), cpu.cpus ? `${cpu.cores || '-'} (${cpu.cpus} CPUs)` : '-'],
+                ['processes', t('incusProcesses'), s.processes ? String(s.processes) : '-'],
+            ];
+            return (
+                <div className="space-y-6" data-incus-member-summary="">
+                    <div className="grid grid-cols-4 gap-4">
+                        {tiles.map(item => (
+                            <div key={item.id} className="p-4 bg-proxmox-dark rounded-lg border border-proxmox-border" title={item.title} data-incus-tile={item.id}>
+                                <div className="text-xs text-gray-500 mb-1">{item.label}</div>
+                                <div className={`text-lg font-semibold ${item.color}`}>{item.value}</div>
+                            </div>
+                        ))}
+                    </div>
+                    <div className="grid grid-cols-2 gap-4">
+                        {[
+                            { id: 'memory', label: t('memory'), used: s.memory?.used, total: s.memory?.total, color: 'bg-proxmox-orange' },
+                            { id: 'swap', label: t('swap'), used: s.swap?.used, total: s.swap?.total, color: 'bg-blue-500' },
+                        ].map(item => (
+                            <div key={item.id} className="p-4 bg-proxmox-dark rounded-lg border border-proxmox-border" data-incus-usage={item.id}>
+                                <div className="text-sm font-medium text-white mb-3">{item.label}</div>
+                                <div className="space-y-2">
+                                    <div className="flex justify-between text-sm"><span className="text-gray-400">{t('used')}</span><span className="text-white">{formatBytes(item.used)}</span></div>
+                                    <div className="flex justify-between text-sm"><span className="text-gray-400">{t('total')}</span><span className="text-white">{formatBytes(item.total)}</span></div>
+                                    <div className="w-full bg-proxmox-hover rounded-full h-2">
+                                        <div className={`${item.color} h-2 rounded-full`} style={{ width: share(item.used, item.total) }}></div>
+                                    </div>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                    {pools.length > 0 && (
+                        <div className="p-4 bg-proxmox-dark rounded-lg border border-proxmox-border" data-incus-pools="">
+                            <div className="text-sm font-medium text-white mb-3">{t('incusStoragePools')}</div>
+                            <div className="space-y-2">
+                                {pools.map(p => (
+                                    <div key={p.pool} data-incus-pool={p.pool}>
+                                        <div className="flex justify-between text-sm"><span className="text-gray-400 font-mono">{p.pool}</span><span className="text-white">{formatBytes(p.used)} / {formatBytes(p.total)}</span></div>
+                                        <div className="w-full bg-proxmox-hover rounded-full h-2">
+                                            <div className="bg-green-500 h-2 rounded-full" style={{ width: share(p.used, p.total) }}></div>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                    <div className="p-4 bg-proxmox-dark rounded-lg border border-proxmox-border">
+                        <div className="text-sm font-medium text-white mb-3">{t('incusMember')}</div>
+                        <div className="grid grid-cols-2 gap-4 text-sm">
+                            {facts.map(([id, label, value]) => (
+                                <div key={id} data-incus-fact={id}><span className="text-gray-400">{label}:</span><span className="ml-2 text-white">{value}</span></div>
+                            ))}
+                        </div>
+                        <p className="text-xs text-gray-500 mt-3">{t('incusNoRootFs')} {t('incusNodePreview')}</p>
+                    </div>
+                </div>
+            );
+        }
+
         // Node Management Modal Component
         // NS: Full node management - shell, network, disks, etc.
         // Shell tab uses xterm.js (web terminal), pretty cool
@@ -3534,6 +3614,10 @@
             // one of its tab was sent is dropped
             const tabSeq = useRef({});
             const isXcpng = clusterType === 'xcpng';
+            // LW Dec 2026 - a member of an Incus cluster (#542): its summary, load, tasks and timeline. The
+            // other tabs need SSH or an API Incus does not have
+            const isIncus = clusterType === 'incus';
+            const kindLabel = isXcpng ? 'XCP-ng Host' : isIncus ? t('incusMember') : 'Proxmox Node';
 
             // NS: Disk creation modal state - Dec 2025
             const [diskModal, setDiskModal] = useState({ open: false, type: null });
@@ -3569,7 +3653,12 @@
             };
 
             // LW: XCP-ng doesn't have Ceph, repos differ, subscription not applicable
-            const allTabs = isXcpng ? [
+            const allTabs = isIncus ? [
+                { id: 'summary', label: t('summary'), icon: Icons.Activity },
+                { id: 'performance', label: t('performance'), icon: Icons.BarChart },
+                { id: 'tasks', label: t('tasks'), icon: Icons.Play },
+                { id: 'timeline', label: t('tlTab'), icon: Icons.Clock },
+            ] : isXcpng ? [
                 { id: 'summary', label: t('summary'), icon: Icons.Activity },
                 { id: 'performance', label: t('performance'), icon: Icons.BarChart },
                 { id: 'shell', label: t('shell'), icon: Icons.Terminal },
@@ -4170,10 +4259,10 @@
                         {isCorporate ? (
                         <div className="corp-vm-modal-header">
                             <div className="flex items-center gap-3 min-w-0 flex-1">
-                                <Icons.Server className="w-5 h-5" style={{color: isXcpng ? '#f97316' : '#60b515'}} />
+                                <Icons.Server className="w-5 h-5" style={{color: isXcpng ? '#f97316' : isIncus ? '#a855f7' : '#60b515'}} />
                                 <div className="min-w-0">
                                     <div className="corp-vm-modal-title truncate">{node}</div>
-                                    <div className="corp-vm-modal-meta">{isXcpng ? 'XCP-ng Host' : 'Proxmox Node'}</div>
+                                    <div className="corp-vm-modal-meta" data-node-kind={clusterType || 'proxmox'}>{kindLabel}</div>
                                 </div>
                             </div>
                             <div className="corp-vm-modal-actions">
@@ -4186,7 +4275,7 @@
                         <div className="flex items-center justify-between px-6 py-4 border-b border-proxmox-border bg-proxmox-dark">
                             <div className="flex items-center gap-3">
                                 <div className="p-2 rounded-lg bg-green-500/10"><Icons.Server /></div>
-                                <div><h2 className="font-semibold text-white">{node}</h2><p className="text-xs text-gray-400">Proxmox Node</p></div>
+                                <div><h2 className="font-semibold text-white">{node}</h2><p className="text-xs text-gray-400" data-node-kind={clusterType || 'proxmox'}>{kindLabel}</p></div>
                             </div>
                             <button onClick={onClose} className="p-2 rounded-lg hover:bg-red-500/20 text-gray-400 hover:text-red-400"><Icons.X /></button>
                         </div>
@@ -4217,7 +4306,10 @@
                                 <div className="flex items-center justify-center h-64"><div className="animate-spin w-8 h-8 border-2 border-proxmox-orange border-t-transparent rounded-full"></div></div>
                             ) : (
                                 <>
-                                    {activeTab === 'summary' && data.summary && (
+                                    {activeTab === 'summary' && isIncus && data.summary && (
+                                        <IncusMemberSummary s={data.summary} t={t} formatBytes={formatBytes} formatUptime={formatUptime} />
+                                    )}
+                                    {activeTab === 'summary' && !isIncus && data.summary && (
                                         <div className="space-y-6">
                                             <div className="grid grid-cols-4 gap-4">
                                                 {[
@@ -4301,7 +4393,7 @@
                                                     <div className="grid grid-cols-2 gap-4">
                                                         <LineChart
                                                             {...perfZoom.series('cpu')}
-                                                            label="CPU Usage"
+                                                            label={isIncus ? t('incusGuestCpu') : 'CPU Usage'}
                                                             color="#f97316"
                                                             unit="%"
                                                             yMin={0}
@@ -4315,12 +4407,15 @@
                                                             yMin={0}
                                                             yMax={100}
                                                         />
+                                                        {/* LW Dec 2026 - an Incus member reports no IO wait and no root file system (#542) */}
+                                                        {!isIncus && (
                                                         <LineChart
                                                             {...perfZoom.series('iowait')}
                                                             label="IO Wait"
                                                             color="#eab308"
                                                             unit="%"
                                                         />
+                                                        )}
                                                         <LineChart
                                                             {...perfZoom.series('loadavg')}
                                                             label="Load Average"
@@ -4346,6 +4441,7 @@
                                                             yMin={0}
                                                             yMax={100}
                                                         />
+                                                        {!isIncus && (
                                                         <LineChart
                                                             {...perfZoom.series('rootfs')}
                                                             label="Root FS Usage"
@@ -4354,6 +4450,7 @@
                                                             yMin={0}
                                                             yMax={100}
                                                         />
+                                                        )}
                                                     </div>
 
                                                     {data.performance.metrics.pressurecpusome && (
@@ -7447,6 +7544,10 @@
             // LW Nov 2026 - the redesign draws the in-band (BMC) rows with the other sensors: the panel hands up what it read
             const [crBmc, setCrBmc] = useState(null);
             const crHw = isCorpRedesigned && crKind === 'proxmox';
+            // LW Dec 2026 - an Incus member (#542): summary, monitor and its guests. No node actions, no shell, no
+            // configure or hardware tab: they need SSH or an API Incus does not have
+            const crIncus = isCorpRedesigned && crKind === 'incus';
+            const nodeTabs = crIncus ? ['summary', 'monitor', 'vms'] : ['summary', 'monitor', 'configure', 'hardware', 'vms', 'shell', 'subscription'];
             // ... and keeps it until the view shows another node
             useEffect(() => { setCrBmc(null); setUpdAsk(null); }, [clusterId, node]);
             // LW Nov 2026 - unsaved edits of a configure card in the redesign: the cards report them, and a
@@ -7480,7 +7581,7 @@
             const metrics = clusterMetrics?.[node] || {};
             const nodeOnline = metrics.status !== 'offline';
             const isMaint = metrics.maintenance_mode;
-            const proxmoxUrl = getNodeProxmoxUrl(nodeIp, node, nodeUiSuffix);
+            const proxmoxUrl = crIncus ? null : getNodeProxmoxUrl(nodeIp, node, nodeUiSuffix);
 
             const authFetch = async (url, opts = {}) => {
                 try { return await fetch(url, { ...opts, credentials: 'include', headers: { ...opts.headers, ...getAuthHeaders() } }); }
@@ -7738,6 +7839,8 @@
                 let cancelled = false;
                 setNodeIp('');
                 setNodeIpSource('');
+                // the address route reads the node over the PVE API; an Incus member has none of it
+                if (crIncus) return () => { cancelled = true; };
                 authFetch(`${API_URL}/clusters/${clusterId}/nodes/${node}/ip`)
                     .then(r => r && r.ok ? r.json() : null)
                     .then(ipData => {
@@ -7845,6 +7948,8 @@
                     </button>
                     {showActionsMenu && (
                         <div className="corp-dropdown absolute right-0 top-full mt-1 w-52 z-50 py-1" onClick={(e) => e.stopPropagation()}>
+                            {/* LW Dec 2026 - an Incus member has none of these node actions in phase 1 (#542) */}
+                            {!crIncus && (<>
                             {!haReadOnly && (<>
                             <button onClick={() => { if (!isMaint) { setMaintOptions({}); setShowMaintConfirm(true); setShowActionsMenu(false); return; } if(!confirm(`${isMaint ? 'Disable' : 'Enable'} maintenance mode on "${node}"?`)) return; onMaintenanceToggle(node, !isMaint); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}}>
                                 <Icons.Wrench className="w-3.5 h-3.5" /> {isMaint ? t('disableMaintenance') || 'Disable Maintenance' : t('maintenance')}
@@ -7861,12 +7966,13 @@
                             </button>
                             <div className="my-1" style={{borderTop: '1px solid var(--corp-border-medium)'}}></div>
                             </>)}
+                            </>)}
                             <button onClick={() => { onOpenNodeConfig(node); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}}>
                                 <Icons.Settings className="w-3.5 h-3.5" /> {t('nodeSettings')}
                             </button>
                             {/* LW Apr 2026 (#250) - open PVE web UI on this cluster in a new tab.
                                 We use the cluster API host; PVE auto-routes to the right node. */}
-                            {clusterHost && (
+                            {clusterHost && !crIncus && (
                                 <button
                                     onClick={() => {
                                         const h = (clusterHost || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '').split(':')[0];
@@ -7896,7 +8002,9 @@
                                 { key: 'cluster', label: t('cluster'), value: clusterName },
                                 { key: 'ip', label: t('ipAddress'), mono: true, value: nodeIp && crIpStandIn
                                     ? <span data-cr-node-ip-standin="" title={t('crNcIpStandIn')}>{nodeIp} <span className="cr-muted">({t('crNcIpStandIn')})</span></span> : nodeIp },
-                                { key: 'pve', label: t('pveVersion'), value: data.summary?.pveversion || metrics.pveversion },
+                                crIncus ? { key: 'incus', label: t('incusVersion'), value: data.summary?.incus_version || null }
+                                    : { key: 'pve', label: t('pveVersion'), value: data.summary?.pveversion || metrics.pveversion },
+                                crIncus && { key: 'kind', label: t('type'), value: t('incusMember') },
                                 { key: 'cpu', label: t('cpu'), value: crLive.live && crNsNum(metrics.cpu_percent) != null ? `${cpuPercent}%` : null },
                                 { key: 'mem', label: t('memory'), value: crLive.live && ramTotal > 0 ? `${ramPercent}% (${formatBytes(ramUsed)} / ${formatBytes(ramTotal)})` : null },
                                 { key: 'guests', label: t('guests'), value: `${runningVms}/${nodeVms.length} ${t('running').toLowerCase()}` },
@@ -7944,7 +8052,7 @@
                     {/* Tab Strip */}
                     {isCorpRedesigned ? (
                         <CrTabs id="node" active={activeDetailTab} onChange={tab => { if (tab !== activeDetailTab) crGuard(() => setActiveDetailTab(tab)); }} label={node}
-                            tabs={['summary', 'monitor', 'configure', 'hardware', 'vms', 'shell', 'subscription'].map(tab => ({ id: tab, label: nodeTabLabel(tab) }))} />
+                            tabs={nodeTabs.map(tab => ({ id: tab, label: nodeTabLabel(tab) }))} />
                     ) : (
                     <div className="corp-tab-strip px-4">
                         {['summary', 'monitor', 'configure', 'hardware', 'vms', 'shell', 'subscription'].map(tab => (
@@ -7966,7 +8074,7 @@
                         {/* LW Nov 2026 - the redesign: the node's health from what the view holds (cr_node.js), for a
                             PVE node the system information and the guests under it in the same cards (cr_nodecfg.js) */}
                         {activeDetailTab === 'summary' && isCorpRedesigned && (
-                            <div className={crHw ? 'cr-nc-page' : undefined}>
+                            <div className={crHw || crIncus ? 'cr-nc-page' : undefined}>
                                 <CrBoundary key={navKey} id="node-health">
                                     <CrNodeHealth node={node} clusterId={clusterId} kind={crKind} metrics={clusterMetrics?.[node]} summary={data.summary}
                                         hw={crHw ? { read: data.sensorsRead, readAt: data.sensorsAt, bmc: crBmc } : null} loading={loading}
@@ -7980,10 +8088,15 @@
                                             onOpenNetwork={() => { setConfigSubTab('network'); setActiveDetailTab('configure'); }} />
                                     </CrBoundary>
                                 )}
+                                {crIncus && (
+                                    <CrBoundary key={`${navKey}/incus`} id="node-incus">
+                                        <CrNodeIncusInfo node={node} summary={data.summary} guests={nodeVms} onOpenGuests={() => setActiveDetailTab('vms')} />
+                                    </CrBoundary>
+                                )}
                             </div>
                         )}
                         {/* Summary Tab */}
-                        {activeDetailTab === 'summary' && !crHw && (
+                        {activeDetailTab === 'summary' && !crHw && !crIncus && (
                             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                                 {/* Host Details card */}
                                 <div style={{border: '1px solid var(--corp-border-medium)'}}>

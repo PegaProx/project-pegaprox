@@ -2130,7 +2130,7 @@
         }
 
         // Datacenter Tab Component
-        function DatacenterTab({ clusterId, addToast, initialSection, onSectionShown, crDc }) {
+        function DatacenterTab({ clusterId, addToast, initialSection, onSectionShown, crDc, summaryOnly }) {
             const { t } = useTranslation();
             const { getAuthHeaders, user, haReadOnly } = useAuth();
             const { isCorporate, isCorpRedesigned } = useLayout();
@@ -2537,6 +2537,9 @@
                 { id: 'ceph', labelKey: 'ceph', icon: Icons.Database, descKey: 'ceph' },
                 { id: 'metricserver', labelKey: 'metricServer', icon: Icons.BarChart, descKey: 'metricserver' },
             ].filter(Boolean);
+            // LW Dec 2026 - an Incus cluster has the summary here (it comes first) and none of the Proxmox VE sections (#542)
+            if (summaryOnly) sections.splice(1);
+            useEffect(() => { if (summaryOnly && activeSection !== 'summary') setActiveSection('summary'); }, [summaryOnly, activeSection]);
 
             const storageTypes = [
                 { id: 'dir', label: 'Directory', icon: '📁' },

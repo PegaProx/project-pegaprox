@@ -1225,3 +1225,39 @@
                 </div>
             );
         }
+
+        // LW Dec 2026 - the summary of an Incus instance (#542): usage from the guest list, what Incus and the guest
+        // say of it and the last hour of its metrics. None of the health lines of a PVE guest: lock, QEMU agent, HA,
+        // backups and the migration check are Proxmox VE's, or not there for Incus in phase 1
+        function CrVmIncusSummary(p) {
+            const { t } = useTranslation();
+            const { vm, isQemu, isRunning } = p;
+            const cfg = p.config && p.config.state === 'ok' ? p.config.body : null;
+            const facts = incusGuestFacts(vm, cfg, p.guestInfo, t);
+            const desc = cfg && cfg.incus && typeof cfg.incus.description === 'string' ? cfg.incus.description.trim() : '';
+            const ar = p.agentRead;
+            const agentDown = isQemu && isRunning && !!ar && ar.state !== 'loading' && ar.state !== 'ok';
+            const cfgFail = p.config && p.config.state !== 'ok' && p.config.state !== 'loading';
+            return (
+                <div className="cr-vm" data-cr-vm-summary={isQemu ? 'vm' : 'ct'} data-cr-vm-incus="">
+                    <div className="cr-vm-top">
+                        <div className="cr-vm-topmain">
+                            <CrVmUsage vm={vm} isQemu={isQemu} isRunning={isRunning} />
+                        </div>
+                    </div>
+                    <CrPanel title={t('incusInstance')} className="cr-vm-incus" data-cr-vm-incus-facts="">
+                        <dl className="cr-vm-facts">
+                            {facts.map(f => (
+                                <div key={f.k} data-cr-incus-fact={f.k}><dt>{f.label}</dt><dd className={f.mono ? 'cr-mono' : undefined}>{f.value || '-'}</dd></div>
+                            ))}
+                            {desc && <div className="cr-vm-desc"><dt>{t('description')}</dt><dd>{desc}</dd></div>}
+                        </dl>
+                        {agentDown && <p className="cr-vm-note" data-cr-incus-agent="down">{t('incusAgentDown')}</p>}
+                        {cfgFail && <p className="cr-vm-note" data-cr-incus-cfg={p.config.state}>{crVmReadText(p.config, t)}</p>}
+                        <p className="cr-vm-note">{t('incusGuestPreview')}</p>
+                    </CrPanel>
+                    <CrVmSparks isRunning={isRunning} metrics={p.metrics} />
+                    {isQemu && isRunning && <CrVmAgentInfo guestInfo={p.guestInfo} agentRead={p.agentRead} />}
+                </div>
+            );
+        }

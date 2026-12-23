@@ -109,7 +109,7 @@
                     Object.keys(by).forEach(sev => out.push({ ...base, sev, kind: 'incident', count: by[sev].length,
                                                               rows: by[sev], at: inc.at, basis: 'alerts' }));
                     if (odd.length) out.push({ ...base, sev: 'state', kind: 'oddsev', count: odd.length, rows: odd, at: inc.at, basis: 'alerts' });
-                } else if (inc.state) {
+                } else if (inc.state && inc.state !== 'na') {
                     out.push({ ...base, sev: 'state', kind: 'alertsunread', at: inc.at || null, basis: 'alerts', reason: inc.state, code: inc.code || 0 });
                 }
             }
@@ -329,6 +329,9 @@
             if (r.state === 'ok' && r.body && Array.isArray(r.body.active_alerts)) {
                 return { cid: e.cid, rows: r.body.active_alerts, at: e.at, state: 'ok' };
             }
+            // LW Dec 2026 - the route gate of an Incus cluster refuses what it does not serve yet (#542): no
+            // read that failed, none to have
+            if (r.errCode === 'NOT_ON_INCUS') return { cid: e.cid, rows: null, at: e.at, state: 'na' };
             return { cid: e.cid, rows: null, at: e.at, state: r.state === 'away' ? 'away' : 'error', code: r.code || 0 };
         }
 

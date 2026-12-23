@@ -501,7 +501,9 @@
             const store = useCrHd();
             const cid = selectedCluster && selectedCluster.id;
             const xcp = !!selectedCluster && (selectedCluster.cluster_type === 'xcpng' || selectedCluster.type === 'xcpng');
-            const live = !haReadOnly && !xcp;
+            // LW Dec 2026 - the checks run over SSH on a node; an Incus member has no way for them yet (#542)
+            const incus = clusterKind(selectedCluster) === 'incus';
+            const live = !haReadOnly && !xcp && !incus;
             const nodeOk = node && (nodes || []).includes(node) ? node : '';
             const [modePick, setMode] = useState('apply');
             // Profile: the pick of Save selection as profile, any control of the catalog (classic ticks any)
@@ -576,7 +578,7 @@
                 return v !== '' && v !== String(((catalog[id] && catalog[id].defaults) || {})[k] ?? '');
             });
             const why = (m, r) => {
-                if (!live) return xcp ? 'crHdWhyXcp' : 'crHdWhyStandby';
+                if (!live) return incus ? 'incusHardenNa' : xcp ? 'crHdWhyXcp' : 'crHdWhyStandby';
                 if (!may) return 'crHdNoPerm';
                 if (m === 'profile') return catalog && catalog[r.id] ? null : 'crHdWhyNoCatalog';
                 if (m === 'apply') {
@@ -606,7 +608,7 @@
                 if (outcomes[r.id]) showCounts.session++;
             });
 
-            const check = () => { if (cid && nodeOk && may && !read.loading) crHdCheck(authFetch, cid, nodeOk, profile); };
+            const check = () => { if (cid && nodeOk && may && !incus && !read.loading) crHdCheck(authFetch, cid, nodeOk, profile); };
             const ctx = { authFetch, cid, node: nodeOk, profile, params };
             // newest first for the two SSH controls, when this session saw both applied
             const orderFor = (ids) => {
@@ -802,7 +804,7 @@
                             </select>
                         </label>
                         <CrButton variant="primary" icon={read.loading ? <span className="cr-spinner" /> : <Icons.Shield />} onClick={check}
-                            disabled={!nodeOk || !may || !!read.loading || !!run} data-cr-hd-check-btn=""
+                            disabled={!nodeOk || !may || incus || !!read.loading || !!run} data-cr-hd-check-btn=""
                             title={!may ? t('crHdNoPerm') : undefined}>
                             {read.loading ? t('checking') : t('checkStatus')}
                         </CrButton>
@@ -819,7 +821,12 @@
                             <Icons.Info className="w-4 h-4" /><div><p>{t('crHdXcp')}</p></div>
                         </div>
                     )}
-                    {haReadOnly && !xcp && (
+                    {incus && (
+                        <div className="cr-callout cr-callout-info" role="status" data-cr-hd-state="incus">
+                            <Icons.Info className="w-4 h-4" /><div><p>{t('incusHardenNa')}</p></div>
+                        </div>
+                    )}
+                    {haReadOnly && !xcp && !incus && (
                         <div className="cr-callout cr-callout-info" role="status" data-cr-hd-state="standby">
                             <Icons.Info className="w-4 h-4" /><div><p>{t('crHdStandby')}</p></div>
                         </div>

@@ -69,6 +69,7 @@
             switch (ct) {
                 case 'esxi': return 'ESXi';
                 case 'xcpng': return 'XCP-ng';
+                case 'incus': return 'Incus';
                 default: return 'Proxmox';
             }
         }
@@ -392,7 +393,7 @@
                 has('snapshot') && { label: t('snapshots') || 'Snapshot', icon: 'Camera', onClick: () => act.snapshot(r) },
                 { label: t('metrics') || 'Metrics', icon: 'BarChart', onClick: () => act.openMetrics(r) },
                 { divider: true },
-                { label: t('edit') || 'Edit / Hardware', icon: 'Cog', onClick: () => act.openConfig(r) },
+                has('openConfig') && { label: t('edit') || 'Edit / Hardware', icon: 'Cog', onClick: () => act.openConfig(r) },
                 has('migrate') && { label: t('migrate') || 'Migrate', icon: 'Send', onClick: () => act.migrate(r) },
                 has('crossMigrate') && act.multiCluster && { label: t('cloud.crossMigrate') || 'Migrate to cluster…', icon: 'Send', onClick: () => act.crossMigrate(r) },
                 has('clone') && { label: t('clone') || 'Clone', icon: 'Copy', onClick: () => act.clone(r) },
@@ -410,7 +411,12 @@
         }
 
         // ── side nav (collapsible, grouped) ────────────────────────
-        function CloudSideNav({ active, onSelect, isAdmin, canAutoInstall, canChanges, collapsed, onToggle }) {
+        // LW Dec 2026 - the pages of a cluster that only Proxmox VE (and XCP-ng) fill: an Incus cluster
+        // answers their routes with NOT_ON_INCUS (#542), so they are not offered while one is selected
+        const CLOUD_TOOL_PAGES = ['apps', 'datastores', 'storage', 'pools', 'ceph', 'networks', 'sdn', 'firewall', 'backups',
+            'replication', 'siterecovery', 'snapshotpolicies', 'templates', 'mappings', 'ha', 'updates', 'whatif'];
+
+        function CloudSideNav({ active, onSelect, isAdmin, canAutoInstall, canChanges, collapsed, onToggle, hidden }) {
             const { t } = useTranslation();
             const groups = [
                 { label: t('cloudNavDashboard'), items: [{ id: 'overview', label: t('overview'), icon: 'Grid' }] },
@@ -484,6 +490,10 @@
                     { id: 'users', label: t('users'), icon: 'Users' },
                     { id: 'settings', label: t('settings'), icon: 'Settings' },
                 ] });
+            }
+            if (hidden && hidden.length) {
+                groups.forEach(g => { g.items = g.items.filter(it => !hidden.includes(it.id)); });
+                for (let i = groups.length - 1; i >= 0; i--) if (!groups[i].items.length) groups.splice(i, 1);
             }
             return (
                 <nav className={'cloud-nav' + (collapsed ? ' cloud-nav-collapsed' : '')}>
@@ -796,7 +806,7 @@
                                         <button type="button" className="cloud-btn cloud-btn-sm" onClick={() => bulk('shutdown')}><Icons.Power /> {t('shutdown') || 'Shutdown'}</button>
                                         <button type="button" className="cloud-btn cloud-btn-sm" onClick={() => bulk('reboot')}><Icons.RotateCw /> {t('reboot') || 'Reboot'}</button>
                                         <button type="button" className="cloud-btn cloud-btn-sm cloud-btn-danger" onClick={() => bulk('stop')}><Icons.Square /> {t('stop') || 'Stop'}</button>
-                                        {act.has('bulkGuests') && (<>
+                                        {act.has('bulkGuests') && act.has('snapshot') && (<>
                                             <button type="button" className="cloud-btn cloud-btn-sm" onClick={() => bulk('snapshot')}><Icons.Camera /> {t('snapshot')}</button>
                                             <button type="button" className="cloud-btn cloud-btn-sm" onClick={() => bulk('tags')}><Icons.Tag /> {t('tags')}</button>
                                         </>)}
@@ -1044,7 +1054,7 @@
                                 )}
                                 <CloudKVRow label={t('cloud.colNode') || 'Host'} value={r.node} />
                             </div>
-                            <button type="button" className="cloud-btn" onClick={() => act.openConfig(r)} style={{ marginTop: 'var(--space-md)' }}><Icons.Cog /> {t('cloud.editHardware') || 'Edit network hardware'}</button>
+                            {act.has('openConfig') && <button type="button" className="cloud-btn" onClick={() => act.openConfig(r)} style={{ marginTop: 'var(--space-md)' }}><Icons.Cog /> {t('cloud.editHardware') || 'Edit network hardware'}</button>}
                         </div>
                     )}
                 </div>
@@ -2768,15 +2778,19 @@
                     setBpWant({ cid: id, vmid: guest.vmid, type: guest.type });
                 },
             };
-            const pveCluster = !!selectedCluster && (!selectedCluster.cluster_type || selectedCluster.cluster_type === 'proxmox');
+            const pveCluster = isPveCluster(selectedCluster);
             const toBlueprints = canBp && !haReadOnly && pveCluster ? () => selectSection('templates') : undefined;
 
             // detail crumb when open
             const crumbs = ['Cloud', sectionLabels[section] || 'Overview'];
             if (detailRes && (section === 'vms' || section === 'containers')) crumbs.push(detailRes.name || ('#' + detailRes.vmid));
 
+            const hiddenPages = selectedCluster && !clusterHasTools(selectedCluster) ? CLOUD_TOOL_PAGES : null;
             let body;
-            if (detailRes && (section === 'vms' || section === 'containers')) {
+            if (hiddenPages && hiddenPages.includes(section)) {
+                // picked on another cluster, then this one was selected
+                body = <CloudDashboard clusters={safeClusters} resources={safeResources} metrics={clusterMetrics} dcStatus={dcStatus} tasks={tasks} onNav={selectSection} t={T} />;
+            } else if (detailRes && (section === 'vms' || section === 'containers')) {
                 body = <CloudInstanceDetail resource={stamp(detailRes)} act={act} onBack={() => setDetailRes(null)} t={T} />;
             } else {
                 switch (section) {
@@ -2951,7 +2965,7 @@
 
             return (
                 <div className="cloud-shell">
-                    <CloudSideNav active={section} onSelect={selectSection} isAdmin={!!isAdmin} canAutoInstall={canAutoInstall} canChanges={canChanges} collapsed={collapsed} onToggle={() => setCollapsed(c => !c)} />
+                    <CloudSideNav active={section} onSelect={selectSection} isAdmin={!!isAdmin} canAutoInstall={canAutoInstall} canChanges={canChanges} collapsed={collapsed} onToggle={() => setCollapsed(c => !c)} hidden={hiddenPages} />
                     <div className="cloud-content">
                         <CloudTopbar
                             crumbs={crumbs}

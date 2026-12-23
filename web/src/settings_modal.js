@@ -6507,7 +6507,7 @@
                                                                 <div className="text-xs text-gray-500 flex items-center gap-2">
                                                                     <span>{c.host}</span>
                                                                     {grp && <span className="px-1.5 py-0.5 rounded text-xs" style={{ backgroundColor: (grp.color || '#E86F2D') + '30', color: grp.color }}>{grp.name}</span>}
-                                                                    {c.cluster_type && c.cluster_type !== 'proxmox' && <span className="text-yellow-500">{c.cluster_type.toUpperCase()}</span>}
+                                                                    {!isPveCluster(c) && <span className="text-yellow-500" data-cluster-kind={clusterKind(c)}>{clusterKindLabel(c)}</span>}
                                                                 </div>
                                                             </div>
                                                         </div>
