@@ -69,7 +69,7 @@ def test_no_dash_in_what_this_change_added():
              if re.match(r'^ +(%s):' % '|'.join(KEYS), line)]
     assert len(lines) == len(KEYS) * len(LANGS)
     for text in [_all()] + lines:
-        assert '—' not in text and '–' not in text
+        assert '\u2014' not in text and '\u2013' not in text
 
 
 def test_every_class_is_in_the_static_tailwind_build():
@@ -141,7 +141,8 @@ def test_the_section_is_mounted_for_proxmox_clusters_with_cluster_view():
     mount = _mount()
     assert "(selectedCluster.cluster_type || 'proxmox') === 'proxmox' && can('cluster.view')" in mount
     assert "canEdit={can('cluster.config')}" in mount
-    assert "nodes={Object.keys(clusterMetrics)}" in mount
+    # the offline nodes as well: a node that is down still gets its first entry
+    assert "nodes={Object.keys({ ...knownNodes, ...clusterMetrics })}" in mount
 
 
 def test_a_saved_map_is_put_back_on_the_selected_cluster():
@@ -214,3 +215,21 @@ def test_a_save_that_drops_node_passwords_says_so():
 def test_a_late_save_answer_only_updates_the_cluster_it_saved():
     src = _read('web', 'src', 'dashboard.js')
     assert 'prev && prev.id === selectedCluster.id ? {...prev, node_endpoints: v} : prev' in src
+
+
+def test_the_description_tells_an_empty_address_from_an_empty_port():
+    """An empty address is discovered as before, it is not the cluster host."""
+    blocks = _blocks()
+    desc = {lang: re.search(r'^ +nodeEpDesc: (.*)$', block, re.M).group(1) for lang, block in blocks.items()}
+    assert "An empty address is found as before, an empty port is the cluster's." in desc['en']
+    assert 'Eine leere Adresse wird wie bisher ermittelt' in desc['de']
+    for lang, text in desc.items():
+        assert 'as the cluster' not in text and 'wie der Cluster' not in text, lang
+
+
+def test_a_guest_link_takes_the_endpoint_of_its_node():
+    """The guest rows linked to 8006 whatever the cluster or the node had."""
+    tables = _read('web', 'src', 'tables.js')
+    target = tables[tables.index('const getVmProxmoxTarget = (resource) => ({'):]
+    target = target[:target.index('});')]
+    assert 'node_endpoint: nodeUiEndpointOf(sourceCluster, resource.node)' in target
