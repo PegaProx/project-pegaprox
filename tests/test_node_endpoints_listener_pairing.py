@@ -161,6 +161,18 @@ def test_each_node_behind_the_forward_logs_in_with_its_own_password(own, offered
     assert offered == [(PUBLIC, 2201, PW_1), (PUBLIC, 2202, PW_2)]
 
 
+def test_the_connection_check_names_the_password_the_login_sent(own, offered):
+    """The check logs in to each node at the forward with its own password, and said
+    'cluster' for both: it asked by the address alone, the cluster's port there."""
+    from pegaprox.core import conncheck
+    m = _mgr(NAT)
+    m.ssh_diagnose = lambda n: None
+    got = [conncheck.probe_ssh(m, n) for n in ('node01', 'node02')]
+    assert offered == [(PUBLIC, 2201, PW_1), (PUBLIC, 2202, PW_2)]
+    assert [(i['node'], i['code'], i['credential']) for i in got] == [
+        ('node01', 'OK', 'node'), ('node02', 'OK', 'node')]
+
+
 def test_the_api_login_at_the_forward_sends_the_password_of_the_node_on_its_port(own):
     for node in ('node01', 'node02'):
         node_creds.note_address(CID, node, PUBLIC)

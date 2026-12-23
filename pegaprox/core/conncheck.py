@@ -396,15 +396,17 @@ def _ssh_user(mgr):
     return node_login(mgr.config)
 
 
-def _credential_at(mgr, ip):
+def _credential_at(mgr, ip, node=None):
     """Which login the node at `ip` gets: 'key', its own password ('node', #1136) or the
-    cluster's ('cluster'). The key goes first, so with one stored the answer is the key."""
+    cluster's ('cluster'). The key goes first, so with one stored the answer is the key.
+    `node` as the login below dials it: where one address stands for several nodes, the
+    address alone answered for whoever sits on the cluster's port there."""
     if getattr(mgr.config, 'ssh_key', ''):
         return 'key'
     own = getattr(mgr, '_own_password_at', None)
     if callable(own):
         try:
-            if own(ip):
+            if own(ip, node):
                 return 'node'
         except Exception:
             pass
@@ -427,7 +429,7 @@ def probe_ssh(mgr, node):
     if not ip:
         return _item('ssh', 'fail', item_id=iid, hint='ssh_no_ip', code='NO_IP', **base)
     base['ip'] = ip
-    base['credential'] = _credential_at(mgr, ip)
+    base['credential'] = _credential_at(mgr, ip, node)
     failure = {}
     client = mgr._ssh_connect(ip, retries=1, connect_timeout=SSH_TIMEOUT, failure=failure, node=node)
     if client is None:
