@@ -123,3 +123,43 @@ def test_blank_restores_the_standard_claim(admin):
     assert r.status_code == 200, r.get_data(as_text=True)
     assert admin.get('/api/settings/server').get_json()['oidc_groups_claim'] == ''
     assert oidc.get_oidc_settings()['groups_claim'] == 'groups'
+
+
+# --- review round: which name may be the groups claim, and which marker is an overage ------
+
+@pytest.mark.parametrize('name', ['name', 'preferred_username', 'email', 'Email', 'nickname', 'sub',
+                                  'upn', '_claim_names', 'with space', 'x' * 257, 'grp;rm'])
+def test_a_claim_that_names_the_person_or_the_token_is_refused(admin, name):
+    # a user who sets their own display name at the provider would hold any group's role
+    before = admin.get('/api/settings/server').get_json().get('oidc_groups_claim')
+    r = admin.post('/api/settings/server', json={'oidc_groups_claim': name})
+    assert r.status_code == 400, r.get_data(as_text=True)
+    assert admin.get('/api/settings/server').get_json().get('oidc_groups_claim') == before
+
+
+@pytest.mark.parametrize('name', ['groups_proxmox', 'https://example.org/claims/groups', 'roles', 'groups'])
+def test_a_claim_of_groups_is_taken(admin, name):
+    r = admin.post('/api/settings/server', json={'oidc_groups_claim': name})
+    assert r.status_code == 200, r.get_data(as_text=True)
+    assert oidc.get_oidc_settings()['groups_claim'] == name
+
+
+def test_a_stored_name_a_save_refuses_is_not_read(admin, db):
+    # an older version or a restored backup may hold one
+    db.save_server_setting('oidc_groups_claim', 'preferred_username')
+    assert oidc.get_oidc_settings()['groups_claim'] == 'groups'
+
+
+def test_a_marker_of_another_claim_is_no_groups_overage():
+    # with any marker counting, a provider that keeps an address elsewhere would never
+    # let a login take a group away again
+    claims = {'groups': ['lab'], '_claim_names': {'address': 'src1'}}
+    m = oidc_map_groups_to_role(_cfg(), [], claims)
+    assert m['_authoritative'] is True and m['groups'] == ['lab']
+
+
+def test_the_change_of_the_claim_is_in_the_audit_line(admin, db):
+    admin.post('/api/settings/server', json={'oidc_groups_claim': 'groups_proxmox'})
+    rows = db.conn.execute("SELECT details FROM audit_log WHERE action = 'settings.oidc' "
+                           "ORDER BY rowid DESC LIMIT 1").fetchall()
+    assert rows and 'groups_claim=groups->groups_proxmox' in rows[0][0], rows

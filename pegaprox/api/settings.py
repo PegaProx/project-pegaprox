@@ -2081,6 +2081,13 @@ def update_server_settings():
                 if _claim and _claim not in OIDC_USERNAME_CLAIMS:
                     return jsonify({'error': 'oidc_username_claim is empty or one of '
                                              + ', '.join(OIDC_USERNAME_CLAIMS)}), 400
+            # MK Dec 2026 (#1199) - a groups claim that names the person or the token is refused
+            # before anything is saved: a user who may set it holds the role of any group
+            if 'oidc_groups_claim' in data:
+                from pegaprox.utils.oidc import groups_claim_error
+                _gerr = groups_claim_error(data.get('oidc_groups_claim'))
+                if _gerr:
+                    return jsonify({'error': _gerr}), 400
             # email from Entra is the mail attribute, which any admin of a tenant can set and
             # Entra does not verify: it never names an Entra account, whichever of the two
             # this save changes
@@ -2495,6 +2502,7 @@ def update_server_settings():
             }
             
             _old_claim = settings.get('oidc_username_claim') or ''
+            _old_groups_claim = settings.get('oidc_groups_claim') or ''
             for key, transform in oidc_keys.items():
                 if key in data:
                     settings[key] = transform(data[key])
@@ -2520,7 +2528,8 @@ def update_server_settings():
             if any(k in data for k in oidc_keys):
                 log_audit(request.session.get('user', 'admin'), 'settings.oidc', 
                          f"OIDC settings updated (enabled={settings.get('oidc_enabled', False)}, provider={settings.get('oidc_provider', 'entra')}, "
-                         f"username_claim={_old_claim or 'auto'}->{settings.get('oidc_username_claim') or 'auto'})")
+                         f"username_claim={_old_claim or 'auto'}->{settings.get('oidc_username_claim') or 'auto'}, "
+                         f"groups_claim={_old_groups_claim or 'groups'}->{settings.get('oidc_groups_claim') or 'groups'})")
             
         else:
             # form-data (for file uploads). The lock is checked first: further down this branch
