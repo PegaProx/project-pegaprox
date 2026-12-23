@@ -387,27 +387,44 @@ def _resolved_provider(data, plan=None):
     return _provider_choice(kind, provider_id)
 
 
-# MK Dec 2026 - provider_ref is served to every reader of the plan: names a credential goes by
-_REF_SECRET_WORDS = ('password', 'passwd', 'secret', 'token', 'apikey', 'api_key', 'private_key', 'privatekey')
+# MK Dec 2026 - provider_ref is served to every reader of the plan: names a credential goes by,
+# read with camelCase, dashes and dots as underscores (apiKey, api-key, X-Auth-Token)
+_REF_SECRET_WORDS = ('password', 'passwd', 'passphrase', 'pwd', 'secret', 'token', 'apikey', 'api_key',
+                     'private_key', 'privatekey', 'access_key', 'accesskey', 'credential', 'authoriz',
+                     'bearer', 'cookie', 'signature')
+# and as a word of their own: auth, smtp_pass, pw, ssh_key (not author, passive or keyspace)
+_REF_SECRET_PARTS = re.compile(r'(?<![a-z0-9])(?:auth|pass|pw|key)(?![a-z0-9])')
+# a value that carries one under any name: user:pw@ in a url, Password= of a connection string,
+# an Authorization header value
+_REF_SECRET_VALUE = re.compile(
+    r'^\s*[A-Za-z][A-Za-z0-9+.-]*://[^/@\s]*:[^@\s]*@'
+    r'|(?:^|;)\s*[A-Za-z0-9 _.-]*?(?:password|pwd|secret|token|key)\s*=\s*[^;\s]'
+    r'|^\s*(?:bearer|basic)\s+\S', re.IGNORECASE)
+
+
+def _ref_secret_name(name):
+    n = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', str(name)).lower()
+    n = re.sub(r'[^a-z0-9]+', '_', n)
+    return any(w in n for w in _REF_SECRET_WORDS) or bool(_REF_SECRET_PARTS.search(n))
 
 
 def _ref_secret_key(obj, depth=0):
-    """The first key in obj (nested dicts and lists too) that names a credential, else None."""
+    """The first key in obj (nested dicts and lists too) that names a credential or holds a
+    value that carries one, else None."""
     if depth > 20:
         return '(nested too deep)'
     if isinstance(obj, dict):
-        for k, v in obj.items():
-            low = str(k).lower()
-            if any(w in low for w in _REF_SECRET_WORDS):
-                return str(k)
-            found = _ref_secret_key(v, depth + 1)
-            if found:
-                return found
+        items = obj.items()
     elif isinstance(obj, list):
-        for v in obj:
-            found = _ref_secret_key(v, depth + 1)
-            if found:
-                return found
+        items = (('(a list entry)', v) for v in obj)
+    else:
+        return None
+    for k, v in items:
+        if (isinstance(obj, dict) and _ref_secret_name(k)) or (isinstance(v, str) and _REF_SECRET_VALUE.search(v)):
+            return str(k)
+        found = _ref_secret_key(v, depth + 1)
+        if found:
+            return found
     return None
 
 

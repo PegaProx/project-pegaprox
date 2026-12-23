@@ -218,6 +218,23 @@ def test_a_provider_ref_with_a_credential_in_it_is_refused():
             sr._provider_ref_text(bad)
 
 
+def test_a_credential_is_refused_however_it_is_spelt_or_carried():
+    """api-key and privateKey slipped past a list of snake_case names, and a value under a
+    harmless name carried the password itself."""
+    import pegaprox.api.site_recovery as sr
+
+    for bad in ({'api-key': 'k'}, {'privateKey': 'k'}, {'X-Auth-Token': 't'}, {'authorization': 'x'},
+                {'pwd': 'x'}, {'passphrase': 'x'}, {'access_key': 'x'}, {'credentials': {'user': 'u'}},
+                {'smtp_pass': 'x'}, {'target': 'iscsi://admin:hunter2@10.0.0.5/iqn.x'},
+                {'conn': 'Server=fa1;User Id=pegaprox;Password=hunter2'}, {'header': 'Bearer abc.def'},
+                {'paths': ['https://u:p@array.example/api']}):
+        with pytest.raises(ValueError, match='credential'):
+            sr._provider_ref_text(bad)
+    assert sr._provider_ref_text({'volume': 'pod1::vol107', 'passive_volume': 'v2', 'author': 'ops',
+                                  'keyspace': 'k1', 'url': 'https://array.example:8443/api/2.x',
+                                  'iqn': 'iqn.2010-06.com.example:array.1', 'note': 'password in the vault'})
+
+
 # --- what a provider answers ----------------------------------------------------------------
 
 def test_a_provider_error_is_one_readiness_issue():
