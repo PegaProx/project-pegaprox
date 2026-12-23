@@ -906,10 +906,11 @@ def _readiness_issues(issues):
         if not issues.get('msg'):
             return [{'severity': 'error', 'msg': _UNUSABLE}]
         issues = [issues]
-    if not issues:
-        return []
+    # only an empty list says ready: None (a provider that forgot its return) does not
     if not isinstance(issues, (list, tuple)):
         return [{'severity': 'error', 'msg': _UNUSABLE}]
+    if not issues:
+        return []
     out = []
     for item in issues:
         if not isinstance(item, dict) or not item.get('msg'):
@@ -3241,6 +3242,14 @@ def _heartbeat_check():
             if run_alive(plan_id):
                 logger.info(f"[SR] Auto-failover for '{_sl(plan['name'])}' waits: a run of it is still under way")
                 continue
+            # MK Dec 2026 - the provider's readiness is its answer for the plan and guests read
+            # at the top of this pass, and it may take READ_TIMEOUT: an edit meanwhile (another
+            # provider, a guest or its provider_ref) is weighed by the next pass, not failed
+            # over on this one's say. Nothing yields from here to the claim below
+            if plan_is_external(plan) and _binding_moved(db, plan, vms):
+                logger.warning(f"[SR] Auto-failover for '{_sl(plan['name'])}' waits: the plan was edited "
+                               f"while its provider was asked")
+                continue
 
             logger.error(f"[SR] AUTO-FAILOVER triggered for '{_sl(plan['name'])}' after {int(elapsed)}s")
             down_since = _last_fail_times.pop(plan_id, None)
@@ -3276,6 +3285,19 @@ def _heartbeat_check():
                           f"Auto-failover triggered for '{_sl(plan['name'])}' - source unreachable for {int(elapsed)}s")
             except Exception as e:
                 logger.error(f"[SR] Auto-failover spawn failed: {e}")
+
+
+def _binding_moved(db, plan, vms):
+    """Whether the plan's provider, its guests or their provider_ref are no longer what
+    plan and vms were read as."""
+    now = db.query_one('SELECT replication_provider, provider_id FROM site_recovery_plans WHERE id = ?',
+                       (plan['id'],))
+    if not now or ((now['replication_provider'] or 'native'), (now['provider_id'] or '')) != \
+            ((plan.get('replication_provider') or 'native'), (plan.get('provider_id') or '')):
+        return True
+    refs = {r['id']: r['provider_ref'] or '' for r in
+            db.query('SELECT id, provider_ref FROM site_recovery_vms WHERE plan_id = ?', (plan['id'],)) or []}
+    return refs != {v['id']: v.get('provider_ref') or '' for v in vms}
 
 
 def heartbeat_loop():

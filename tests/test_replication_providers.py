@@ -243,6 +243,13 @@ def test_a_provider_error_is_one_readiness_issue():
     assert srw._readiness_issues([{'severity': 'warning', 'msg': 'lag'}])[0]['msg'] == 'lag'
 
 
+def test_a_readiness_answer_of_none_is_not_ready():
+    """A provider that forgot its return said ready, and the heartbeat failed over on it."""
+    for nothing in (None, False, 0, ''):
+        assert srw._readiness_issues(nothing) == [{'severity': 'error', 'msg': srw._UNUSABLE}], nothing
+    assert srw._readiness_issues([]) == [] and srw._readiness_issues(()) == []
+
+
 def test_an_issue_without_a_known_severity_counts_as_an_error():
     """The readiness route reads i['severity'] and the heartbeat blocks on 'error' only:
     {'msg': 'not ready'} broke the one and slipped through the other."""
@@ -546,6 +553,42 @@ def test_the_failback_goes_by_the_vmid_the_provider_named(two):
     assert b.guests[9100].status == 'stopped'
 
 
+@pytest.mark.parametrize('edit', [
+    "UPDATE site_recovery_plans SET provider_id = 'other'",
+    "UPDATE site_recovery_vms SET provider_ref = '{\"volume\":\"pod2::vol9\"}'",
+    "INSERT INTO site_recovery_vms (id, plan_id, vmid, vm_name, vm_type, boot_group, boot_delay) "
+    "VALUES ('p1-101', 'p1', 101, 'guest101', 'qemu', 0, 0)",
+])
+def test_the_heartbeat_does_not_fail_over_a_plan_edited_while_its_provider_was_asked(two, monkeypatch, edit):
+    """The provider's readiness covers the plan the pass read: an edit while it was asked
+    made one provider's yes start another binding's failover."""
+    db, a, b, arr = two
+    a.add(100, status='stopped')
+    db.execute("UPDATE site_recovery_plans SET auto_failover = 1, failover_timeout = 0")
+    monkeypatch.setattr(srw, '_last_fail_times', {})
+    monkeypatch.setattr(srw, '_cooldowns', {})
+    asked = []
+
+    def readiness(ctx, vms):
+        if not asked:
+            db.execute(edit)
+        asked.append(len(vms))
+        return []
+
+    arr.readiness_check = readiness
+    a.go_dark()
+    srw._heartbeat_check()
+    srw._heartbeat_check()
+    assert asked, 'the provider was not asked'
+    assert db.query_one("SELECT status FROM site_recovery_plans WHERE id = 'p1'")['status'] == 'ready'
+    for _ in range(200):
+        if not srw.run_alive('p1'):
+            break
+        gevent.sleep(0.02)
+    assert not db.query("SELECT id FROM site_recovery_events WHERE event_type = 'emergency'")
+    assert arr.calls == [] and row(db, 100)['failed_over'] == ''
+
+
 # --- the test failover and its cleanup ----------------------------------------------------------
 
 class _TestMgr:
@@ -814,6 +857,48 @@ def test_the_replication_of_a_plan_is_not_switched_while_a_guest_is_failed_over(
     r = admin.put('/api/site-recovery/plans/p1', json={'replication_provider': 'native'})
     assert r.status_code == 200, r.get_json()
     assert any('replication native' in d for d in audit(db, 'site_recovery.plan_updated'))
+
+
+def test_provider_ref_is_not_changed_while_its_guest_is_failed_over(routes):
+    """The failback asks the provider about the reference: a new one there reached the
+    reprotect of storage the old one was promoted by."""
+    db, a, b, arr, admin = routes
+    db.execute("UPDATE site_recovery_vms SET provider_ref = '{\"volume\":\"pod1::vol100\"}', "
+               "failed_over = 'planned', fence_state = 'owed'")
+    r = admin.put('/api/site-recovery/plans/p1/vms/p1-100', json={'provider_ref': {'volume': 'pod1::vol200'}})
+    assert r.status_code == 409 and 'failed over' in r.get_json()['error'], r.get_json()
+    assert 'vol100' in row(db, 100)['provider_ref']
+    # the same reference and the guest's other fields still go
+    r = admin.put('/api/site-recovery/plans/p1/vms/p1-100', json={'provider_ref': {'volume': 'pod1::vol100'},
+                                                                  'notes': 'array fa1'})
+    assert r.status_code == 200, r.get_json()
+    db.execute("UPDATE site_recovery_vms SET failed_over = '', fence_state = ''")
+    db.execute("UPDATE site_recovery_plans SET status = 'running'")
+    r = admin.put('/api/site-recovery/plans/p1/vms/p1-100', json={'provider_ref': {'volume': 'pod1::vol200'}})
+    assert r.status_code == 409, r.get_json()
+    db.execute("UPDATE site_recovery_plans SET status = 'ready'")
+    r = admin.put('/api/site-recovery/plans/p1/vms/p1-100', json={'provider_ref': {'volume': 'pod1::vol200'}})
+    assert r.status_code == 200 and 'vol200' in row(db, 100)['provider_ref']
+
+
+def test_a_run_admitted_after_the_check_keeps_the_provider_it_was_admitted_with(routes, monkeypatch):
+    """The refusal read the plan before a run claimed it; the write went through behind
+    the claim."""
+    import pegaprox.api.site_recovery as sr
+
+    db, a, b, arr, admin = routes
+    real = sr._provider_switch_refusal
+
+    def claimed_meanwhile(plan):
+        refused = real(plan)
+        db.execute("UPDATE site_recovery_plans SET status = 'running'")
+        return refused
+
+    monkeypatch.setattr(sr, '_provider_switch_refusal', claimed_meanwhile)
+    r = admin.put('/api/site-recovery/plans/p1', json={'replication_provider': 'native'})
+    assert r.status_code == 409, r.get_json()
+    got = db.query_one("SELECT replication_provider, provider_id FROM site_recovery_plans WHERE id = 'p1'")
+    assert (got['replication_provider'], got['provider_id']) == ('external', 'pure')
 
 
 def test_a_plan_whose_test_copies_are_not_cleaned_up_is_not_deleted_with_them(routes):

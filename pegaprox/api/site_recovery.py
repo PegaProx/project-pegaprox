@@ -461,6 +461,24 @@ def _provider_ref_refusal(user):
                              'on the DR site from it'}), 403
 
 
+def _ref_object(text):
+    try:
+        got = json.loads(text) if isinstance(text, str) and text.strip() else (text or {})
+    except (ValueError, TypeError):
+        return text
+    return got if got else {}
+
+
+def _ref_change_refusal(plan, row):
+    """A 409 while a new provider_ref would reach a failback the old one went out by."""
+    if row['failed_over'] or row['sr_phase']:
+        return jsonify({'error': f"provider_ref of {row['vmid']} is not changed while it is failed over: the "
+                                 f"failback asks the provider about the reference it was promoted by"}), 409
+    if plan.get('status') in ('running', 'cancelling', 'testing'):
+        return jsonify({'error': 'provider_ref is not changed while a run or a test of the plan is on'}), 409
+    return _run_under_way(plan['id'])
+
+
 def _replication_job_refusal(plan, vmid, job_id):
     """Why `job_id` cannot be linked to guest `vmid` of `plan`, None when it can (or is empty).
 
@@ -708,6 +726,7 @@ def update_plan(plan_id):
         return err
 
     data = request.json or {}
+    switches = False
     if 'replication_provider' in data or 'provider_id' in data:
         _perr, provider_kind, provider_id = _resolved_provider(data, plan)
         if _perr:
@@ -716,6 +735,7 @@ def update_plan(plan_id):
             refused = _provider_switch_refusal(plan)
             if refused:
                 return refused
+            switches = True
         data['replication_provider'] = provider_kind
         data['provider_id'] = provider_id
     allowed = {'name', 'network_mappings', 'storage_mappings', 'auto_failover',
@@ -741,7 +761,20 @@ def update_plan(plan_id):
     params.append(plan_id)
 
     db = get_db()
-    db.execute(f"UPDATE site_recovery_plans SET {', '.join(updates)} WHERE id = ?", params)
+    held = ''
+    if switches:
+        # MK Dec 2026 - a run claims the plan by its status and a failover marks its guests:
+        # the switch asks both again in its own write, a run admitted since the check keeps
+        # the provider it was admitted with
+        held = (" AND status NOT IN ('running', 'cancelling', 'testing') AND NOT EXISTS (SELECT 1 FROM "
+                "site_recovery_vms v WHERE v.plan_id = site_recovery_plans.id AND (v.failed_over > '' "
+                "OR v.sr_phase > ''))")
+    cur = db.conn.cursor()
+    cur.execute(f"UPDATE site_recovery_plans SET {', '.join(updates)} WHERE id = ?{held}", params)
+    db.conn.commit()
+    if switches and cur.rowcount != 1:
+        return jsonify({'error': 'Its replication is not switched: a run of the plan started or a guest '
+                                 'failed over meanwhile'}), 409
 
     usr = getattr(request, 'session', {}).get('user', 'system')
     changed = [k for k in allowed if k in data]
@@ -959,6 +992,7 @@ def update_plan_vm(plan_id, vm_id):
     allowed = {'boot_group', 'boot_delay', 'replication_job_id', 'notes', 'vm_name', 'provider_ref'}
     updates = []
     params = []
+    ref_moves = False
     for key in allowed:
         if key in data:
             value = data[key]
@@ -967,11 +1001,24 @@ def update_plan_vm(plan_id, vm_id):
                     value = _provider_ref_text(value)
                 except ValueError as exc:
                     return jsonify({'error': str(exc)}), 400
+                ref_moves = _ref_object(value) != _ref_object(row['provider_ref'])
             updates.append(f"{key} = ?")
             params.append(value)
+    if ref_moves:
+        # MK Dec 2026 - the failback asks the provider about the reference the promote went by:
+        # a new one is not taken while the guest is failed over or a run of the plan is on
+        refused = _ref_change_refusal(plan, row)
+        if refused:
+            return refused
     if updates:
         params.append(vm_id)
-        db.execute(f"UPDATE site_recovery_vms SET {', '.join(updates)} WHERE id = ?", params)
+        # the mark may go in between the check and this write: the write asks again
+        held = " AND COALESCE(failed_over, '') = '' AND COALESCE(sr_phase, '') = ''" if ref_moves else ''
+        cur = db.conn.cursor()
+        cur.execute(f"UPDATE site_recovery_vms SET {', '.join(updates)} WHERE id = ?{held}", params)
+        db.conn.commit()
+        if ref_moves and cur.rowcount != 1:
+            return jsonify({'error': 'provider_ref is not changed while the guest is failed over'}), 409
 
         usr = getattr(request, 'session', {}).get('user', 'system')
         log_audit(usr, 'site_recovery.vm_updated', f"VM {row['vmid']} config changed in plan {plan_id}")
