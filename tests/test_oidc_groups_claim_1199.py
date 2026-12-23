@@ -163,3 +163,22 @@ def test_the_change_of_the_claim_is_in_the_audit_line(admin, db):
     rows = db.conn.execute("SELECT details FROM audit_log WHERE action = 'settings.oidc' "
                            "ORDER BY rowid DESC LIMIT 1").fetchall()
     assert rows and 'groups_claim=groups->groups_proxmox' in rows[0][0], rows
+
+
+def test_a_marker_that_is_no_object_is_an_overage_too():
+    for marker in (['groups'], 'groups', 1):
+        m = oidc_map_groups_to_role(_cfg(), [], {'groups': ['lab'], '_claim_names': marker})
+        assert m['_authoritative'] is False, marker
+        assert m['groups'] == ['lab']
+
+
+def test_the_members_of_the_claim_are_read_one_way_for_the_match_and_the_stored_groups():
+    # a bool, null or float is no group: as text ('true', 'none', '5.0') it met a mapping
+    # of that name without being stored; an object counts by its id for both
+    claims = {'groups': [True, None, 5.0, {'id': 'ops'}, 7, ' lab ']}
+    m = oidc_map_groups_to_role(_cfg(admin_group_id='true', user_group_id='ops'), [], claims)
+    assert m['groups'] == ['ops', '7', 'lab']
+    assert m['role'] == 'user'
+    for name in ('true', 'none', '5.0'):
+        m = oidc_map_groups_to_role(_cfg(admin_group_id=name), [], claims)
+        assert m['role'] == 'viewer', name

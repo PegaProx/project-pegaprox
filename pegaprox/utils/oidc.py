@@ -1076,7 +1076,10 @@ def oidc_map_groups_to_role(config: dict, groups: list, id_token_claims: dict = 
         # marker of another claim (an address kept elsewhere) says nothing of the groups,
         # and on it no login would ever revoke a group again
         _names = id_token_claims.get('_claim_names')
-        if isinstance(_names, dict) and ('groups' in _names or groups_claim in _names):
+        # a marker that is no object is none a provider writes: it may mean anything, so it
+        # counts as one
+        if (_names and not isinstance(_names, dict)) or \
+                (isinstance(_names, dict) and ('groups' in _names or groups_claim in _names)):
             logging.warning(
                 "[OIDC] the ID token signals a groups overage - the claim is truncated, "
                 "so this login can grant but not revoke. Give the app Graph group-read "
@@ -1116,8 +1119,18 @@ def oidc_map_groups_to_role(config: dict, groups: list, id_token_claims: dict = 
         _claim = [_claim]
     elif not isinstance(_claim, (list, tuple)):
         _claim = []
+
+    def _member(g):
+        # MK Dec 2026 - one reading for the match and the stored groups: a name, a whole number
+        # as its digits, the id of an object. A bool, null or float is no group: as text
+        # ('true', 'none', '5.0') it met a mapping of that name without being stored
+        v = g.get('id') if isinstance(g, dict) else g
+        if isinstance(v, int) and not isinstance(v, bool):
+            v = str(v)
+        return v.strip() if isinstance(v, str) and v.strip() else None
+    _claim = [m for m in map(_member, _claim) if m]
     for gid in _claim:
-        group_ids.add(str(gid).lower())
+        group_ids.add(gid.lower())
 
     # MK Oct 2026 (#940) - the groups oidc_build_user_row stores on the user, which is what
     # a pool grant on a group is matched against. Entra groups go in by object id only: the

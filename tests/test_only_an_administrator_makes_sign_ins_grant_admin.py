@@ -205,3 +205,26 @@ def test_a_tenant_limited_admin_keeps_its_own_refusal(api, seed):
                        tenant_permissions={'t_ta': {'role': 'admin'}})
     r = api.as_user(tadmin).post('/api/settings/server', json={'oidc_default_role': 'admin'})
     assert r.status_code == 403 and 'not limited to a tenant' in r.get_json()['error'], r.data
+
+
+# --- the OIDC groups claim (#1199) ------------------------------------------------------------
+
+def test_another_groups_claim_while_a_group_makes_an_admin_is_refused(root, keeper):
+    """Who is in the admin group is read from that claim: another one, picked by a holder of
+    admin.settings, decides who is an administrator."""
+    stored = [{'group_id': GROUP_ID, 'role': 'admin'}]
+    assert root.post('/api/settings/server', json={'oidc_group_mappings': stored}).status_code == 200
+    r = keeper.post('/api/settings/server', json={'oidc_groups_claim': 'groups_ops'})
+    assert _refused(r), r.get_data(as_text=True)[:300]
+    assert r.get_json()['grants'] == ['the OIDC groups claim while a group makes an admin']
+    assert _stored(['oidc_groups_claim']) == {'oidc_groups_claim': ''}
+    # the same claim sent back with the form is no change, and an administrator picks another
+    assert keeper.post('/api/settings/server', json={'oidc_groups_claim': ''}).status_code == 200
+    assert root.post('/api/settings/server', json={'oidc_groups_claim': 'groups_ops'}).status_code == 200
+    assert _stored(['oidc_groups_claim']) == {'oidc_groups_claim': 'groups_ops'}
+
+
+def test_the_groups_claim_without_an_admin_group_stays_with_admin_settings(keeper):
+    r = keeper.post('/api/settings/server', json={'oidc_groups_claim': 'groups_ops'})
+    assert r.status_code == 200, r.get_data(as_text=True)[:300]
+    assert _stored(['oidc_groups_claim']) == {'oidc_groups_claim': 'groups_ops'}

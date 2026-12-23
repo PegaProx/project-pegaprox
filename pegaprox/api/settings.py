@@ -1935,6 +1935,12 @@ def _directory_admin_grants(data, settings):
             grants.append(f'the {kind} admin group')
         if any(m['role'] == ROLE_ADMIN and m[map_key].lower() not in held for m in mappings or []):
             grants.append(f'an {kind} group mapping onto admin')
+        # MK Dec 2026 (#1199) - and the claim the OIDC groups are read from: while a group makes
+        # an admin, another claim decides who is in that group
+        if kind == 'OIDC' and held and 'oidc_groups_claim' in data:
+            new = str(data.get('oidc_groups_claim') or '').strip() or 'groups'
+            if new != (str(settings.get('oidc_groups_claim') or '').strip() or 'groups'):
+                grants.append('the OIDC groups claim while a group makes an admin')
     return grants
 
 
