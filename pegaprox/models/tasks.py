@@ -4,6 +4,7 @@ PegaProx Task Models - Layer 0
 No pegaprox imports allowed.
 """
 
+import ipaddress
 import math
 from datetime import datetime
 
@@ -107,12 +108,18 @@ def node_endpoint_of(config, node_name) -> dict:
 
 
 def same_host(a, b):
-    """Whether two spellings of an address are the same one: case and URL brackets aside."""
+    """Whether two spellings of an address are the same one: case, URL brackets, the
+    trailing dot of a name and the spellings of one IP literal (2001:db8::10 and
+    2001:DB8:0::10) aside. A miss here dials the node's address on the cluster's port,
+    which behind a forward is another listener."""
     def norm(h):
         h = str(h or '').strip()
         if h.startswith('[') and h.endswith(']'):
             h = h[1:-1]
-        return h.lower()
+        try:
+            return ipaddress.ip_address(h).compressed
+        except ValueError:
+            return h.rstrip('.').lower()
     return bool(norm(a)) and norm(a) == norm(b)
 
 
