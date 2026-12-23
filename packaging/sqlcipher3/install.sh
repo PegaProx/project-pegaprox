@@ -4,6 +4,7 @@
 # a wheel.
 #
 #   install.sh [--from-source] <python>   SQLCipher into the Python PegaProx runs with
+#                                         (--from-source: the build, on any Linux machine)
 #   install.sh --check <python>           only say whether that one loads SQLCipher
 #
 # <python> is the interpreter of the install (venv/bin/python, or the image's python3).
@@ -103,8 +104,14 @@ if [ "$mode" = check ]; then
   exit 1
 fi
 
-# requirements.txt has a package for every machine but these (tests/test_sqlcipher_on_every_platform.py)
-if ! "$py" -I -c 'import platform, sys; sys.exit(0 if sys.platform == "linux" and platform.machine() not in ("x86_64", "aarch64") else 1)'; then
+# requirements.txt has a package for every machine but these (tests/test_sqlcipher_on_every_platform.py);
+# --from-source is the admin asking for the build on any Linux machine
+if [ "$mode" = source ]; then
+  if ! "$py" -I -c 'import sys; sys.exit(0 if sys.platform == "linux" else 1)'; then
+    say "the source build is for Linux; requirements.txt brings SQLCipher for this platform"
+    exit 1
+  fi
+elif ! "$py" -I -c 'import platform, sys; sys.exit(0 if sys.platform == "linux" and platform.machine() not in ("x86_64", "aarch64") else 1)'; then
   say "requirements.txt brings SQLCipher for this machine: run pip install -r requirements.txt with $py"
   exit 1
 fi
@@ -119,6 +126,7 @@ for name in ("sqlcipher3", "sqlcipher3-binary"):
 if [ -n "$installed" ]; then
   say "${installed//$'\n'/, } is installed but does not load SQLCipher; left as it is:"
   loads >/dev/null || true
+  say "remove it with: $py -m pip uninstall sqlcipher3 sqlcipher3-binary, then run this again"
   exit 1
 fi
 

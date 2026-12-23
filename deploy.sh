@@ -344,7 +344,7 @@ main() {
     if [ ! -f "$SQLCIPHER_SH" ]; then
         print_warning "packaging/sqlcipher3/install.sh is missing: full database encryption not checked"
     elif bash "$SQLCIPHER_SH" --check "$INSTALL_DIR/venv/bin/python" > /dev/null; then
-        print_success "SQLCipher loads: the database is encrypted at rest (AES-256)"
+        print_success "SQLCipher loads (AES-256): a plain database is encrypted at the next start, unless PEGAPROX_DISABLE_AUTO_ENCRYPT is set"
     elif [ "$(uname -m)" = x86_64 ] || [ "$(uname -m)" = aarch64 ]; then
         # requirements.txt has the package for these: the pip run above did not get it
         print_warning "SQLCipher does not load: run $INSTALL_DIR/venv/bin/pip install -r $INSTALL_DIR/requirements.txt"
