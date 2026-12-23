@@ -287,9 +287,10 @@ class IncusNodesMixin:
 
     def _compose_nodes(self, guest_sums):
         """The node rows and the node status map from the cache. guest_sums: member ->
-        {'cpu': cores in use, 'netin', 'netout': bytes/s, 'rated'} of its running guests;
-        a member whose running guests have no fresh rate (the metrics fail) has load_unread
-        in its status, its CPU and network 0 are no reading."""
+        {'cpu': cores in use, 'netin', 'netout': bytes/s, 'rated', 'unread'} of its running
+        guests; a member whose running guests have no fresh rate (the metrics fail), or with
+        guests of a project that went unread (their load is not known), has load_unread in
+        its status, its CPU and network are no reading."""
         now = self._mono()
         states = self._cache.get('member_state') or {}
         resources = self._cache.get('resources') or {}
@@ -344,7 +345,7 @@ class IncusNodesMixin:
                 'is_updating': name in self.nodes_updating, 'update_task': None,
                 'offline': not online, 'cpu_basis': 'guests',
                 'incus_status': m['status'], 'message': m['message'],
-                'load_unread': bool(online and sums and not sums.get('rated', True)),
+                'load_unread': bool(online and sums and (sums.get('unread') or not sums.get('rated', True))),
                 'swap_total': (st or {}).get('swap_total', 0) if online else 0,
                 'swap_used': max(0, (st or {}).get('swap_total', 0) - (st or {}).get('swap_free', 0)) if online else 0,
             }
@@ -527,6 +528,8 @@ class IncusNodesMixin:
             'storage_pools': [{'pool': p, 'used': u, 'total': t}
                               for p, (u, t) in sorted((state.get('pools') or {}).items())],
             'maintenance_mode': st.get('maintenance_mode', False),
+            # its CPU is what its guests use: none of them had a fresh rate (the alert rules)
+            'load_unread': bool(st.get('load_unread')),
         }
 
     def get_node_details(self, node) -> dict:

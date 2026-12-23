@@ -565,10 +565,19 @@ def _nonpve_storage_totals(mgr, out):
         elif s.get('node') and not s.get('shared'):
             held['used'] += used
             held['total'] += total
+    # a label of its own stays the name; two SRs of one label are told by their uuid, by the
+    # whole one where the short form is taken (by a label that reads like it, or another SR)
+    taken = {k[0] if isinstance(k, tuple) else k for k in got if not isinstance(k, tuple) or len(labels[k[0]]) == 1}
     for key, v in got.items():
         name = key
         if isinstance(key, tuple):
-            name = key[0] if len(labels[key[0]]) == 1 else f'{key[0]} ({key[1][:8]})'
+            if len(labels[key[0]]) == 1:
+                name = key[0]
+            else:
+                name = f'{key[0]} ({key[1][:8]})'
+                if name in taken:
+                    name = f'{key[0]} ({key[1]})'
+                taken.add(name)
         out[name] = dict(v, pct=round(v['used'] / v['total'] * 100, 1))
 
 

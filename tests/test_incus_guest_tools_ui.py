@@ -359,6 +359,7 @@ def test_runtime_a_certificate_the_delete_left_on_incus_is_said(open_app):
         return !!b;
     }''')
     assert clicked
-    want = ("PegaProx's certificate pegaprox-tenant stays in the trust store of the Incus cluster: Incus does "
-            "not let a restricted certificate remove itself. On a member: incus config trust remove 5c2d9bbec374")
+    want = ("PegaProx's certificate pegaprox-tenant may be left in the trust store of the Incus cluster: removing "
+            "it did not work (a restricted certificate cannot remove itself, and a cluster that is not reached "
+            "removes nothing). Check on a member and remove it there: incus config trust remove 5c2d9bbec374")
     assert _wait(page, lambda: page.get_by_text(want).count() > 0, timeout=8.0), page.inner_text('body')[:2000]

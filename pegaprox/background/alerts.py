@@ -497,7 +497,11 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                     per_node = manager.get_node_status() or {}
                     online = [n for n in per_node.values()
                               if (n.get('status') or '').lower() == 'online']
-                    if metric == 'cpu' and online:
+                    if metric == 'cpu' and online and any(n.get('load_unread') for n in online):
+                        # MK Dec 2026 - an Incus member whose guests gave no fresh rate has a 0
+                        # there that is no reading: the average of the cluster is none either (#542)
+                        no_value = 'the CPU of a node of this cluster is not measured right now'
+                    elif metric == 'cpu' and online:
                         current_value = sum(n.get('cpu_percent', 0) for n in online) / len(online)
                     elif metric == 'memory':
                         used = sum(n.get('mem_used', 0) for n in online)
@@ -554,7 +558,9 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
 
                 elif target_type == 'node':
                     node_summary = manager.get_node_summary(target_id) or {}
-                    if metric == 'cpu':
+                    if metric == 'cpu' and node_summary.get('load_unread'):
+                        no_value = f"cpu of node '{target_id}' is not measured right now"
+                    elif metric == 'cpu':
                         current_value = node_summary.get('cpu', 0) * 100
                     elif metric == 'memory':
                         mem = node_summary.get('memory', {}) or {}

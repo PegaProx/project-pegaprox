@@ -412,6 +412,9 @@ class IncusGuestsMixin:
             # a project not read for a while: its guests keep their vmids, not their state
             unread = g.project in stale
             status = 'unknown' if unread else STATUS.get(g.status, 'unknown')
+            if unread:
+                # what such a guest uses is not known, so neither is the sum of its member
+                sums.setdefault(node, {'cpu': 0.0, 'netin': 0.0, 'netout': 0.0, 'rated': False})['unread'] = True
             running = status == 'running' or status == 'paused'
             key = (g.project, g.name)
             v = None

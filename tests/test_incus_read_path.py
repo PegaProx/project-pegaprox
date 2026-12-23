@@ -184,6 +184,42 @@ def test_a_load_that_was_not_measured_is_no_reading_for_the_alert_rules(api, mgr
     assert said[2].startswith('below threshold (cpu=0.0%'), said
 
 
+def test_a_member_load_that_was_not_measured_is_no_reading_for_the_node_and_cluster_rules(api, mgr, lab, clock,
+                                                                                        monkeypatch):
+    """MK Dec 2026 - a member's CPU is what its guests use. With their metrics failing it is
+    a 0 with load_unread: the node rule read the 0 through the summary and the cluster rule
+    averaged it, so `cpu < 10` fired on what was not measured. Memory still comes."""
+    from pegaprox.background import alerts
+    api.set_manager(CID, mgr)
+    _step(mgr, clock, lab)
+    rules = [dict(id='inc-n1', cluster_id=CID, metric='cpu', target_type='node', target_id='incus1', operator='<',
+                  threshold=-1, enabled=True, name='inc-n1'),
+             dict(id='inc-c1', cluster_id=CID, metric='cpu', target_type='cluster', target_id=CID, operator='<',
+                  threshold=-1, enabled=True, name='inc-c1'),
+             dict(id='inc-n2', cluster_id=CID, metric='memory', target_type='node', target_id='incus1', operator='<',
+                  threshold=-1, enabled=True, name='inc-n2')]
+    monkeypatch.setattr(alerts, 'load_alerts_config', lambda: {'alerts': rules, 'enabled': True})
+    monkeypatch.setattr(alerts, 'send_alert_email', lambda *a, **k: None, raising=False)
+
+    def reasons():
+        alerts._last_eval.clear()
+        alerts.check_and_send_alerts()
+        return [alerts._last_eval[r['id']].get('reason', '') for r in rules]
+    # measured: every rule is evaluated
+    said = reasons()
+    assert all(said) and not any('not measured' in s for s in said), said
+
+    lab.fail('/1.0/metrics', status=500, times=100)
+    for _ in range(4):
+        clock.t += 15
+        assert mgr.refresh_cache(force=True)
+    assert mgr.get_node_status()['incus1']['load_unread'] is True
+    said = reasons()
+    assert said[0] == "cpu of node 'incus1' is not measured right now", said
+    assert said[1] == 'the CPU of a node of this cluster is not measured right now', said
+    assert 'not measured' not in said[2], said
+
+
 def test_a_member_load_that_was_not_measured_is_a_gap_in_its_chart(mgr, lab, clock):
     """MK Dec 2026 - a member's CPU and network are what its guests use. With the metrics
     failing the member state still comes, and the 0s of guests without a rate went into the

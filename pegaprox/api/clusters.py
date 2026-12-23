@@ -543,11 +543,29 @@ def _incus_identity_of(result):
             'projects': list(result.projects or [])}
 
 
-def _incus_save_identity(cluster_id, ident):
+def _incus_save_identity(cluster_id, ident, commit=True):
     get_db().incus_save_identity(cluster_id, ident['client_cert_pem'], ident['client_key_pem'],
                                  ident['server_cert_pem'], ident['server_fingerprint'],
                                  cert_name=ident.get('cert_name', ''), restricted=ident.get('restricted'),
-                                 projects=ident.get('projects') or ())
+                                 projects=ident.get('projects') or (), commit=commit)
+
+
+def _incus_settle(commit):
+    """MK Dec 2026 - the end of the transaction an identity written without its commit opened
+    (_incus_save_identity commit=False): the cluster row's write commits the two together, a
+    failure rolls both back. Committed one after the other, a stop between the two left a new
+    certificate and pin beside the old address and settings. True when that worked."""
+    conn = get_db().conn
+    try:
+        if not commit:
+            conn.rollback()
+        elif conn.in_transaction:
+            conn.commit()
+        return True
+    except Exception as e:
+        logging.error(f"[INCUS] the identity and the row of a cluster could not be "
+                      f"{'committed' if commit else 'rolled back'}: {type(e).__name__}")
+        return False
 
 
 def _incus_cert_in_use(manager):
@@ -589,6 +607,17 @@ def _incus_restore_identity(cluster_id, ident):
         logging.error(f"[INCUS] the old certificate of {_sl(cluster_id)} could not be stored again: "
                       f"{type(e).__name__}")
         return False
+
+
+def _incus_holds_identity(cluster_id, fingerprint):
+    """True when the identity stored for the cluster is the one of `fingerprint`, or the
+    stored one cannot be read (a certificate that may be in use is not taken back)."""
+    try:
+        got = get_db().incus_get_identity(cluster_id)
+    except Exception:
+        return True
+    return bool(got) and incus_identity.same_fingerprint(
+        incus_identity.fingerprint(got['client_cert_pem']), fingerprint or '')
 
 
 def _incus_take_back(ident, host, port, cluster_id):
@@ -669,6 +698,22 @@ def _incus_pending_for(enrol_id, user, claim=False):
         return got
 
 
+def _incus_pending_touch(enrol_id, user, host, port):
+    """The pending certificate of an earlier probe of `user`, its host, port and time set
+    anew, in one step under the lock; None when there is none (any more). Looked up and
+    updated apart, an add could claim it in between and the probe put it back for a second
+    add to claim."""
+    now = time.monotonic()
+    with _incus_pending_lock:
+        for key in [k for k, v in _incus_pending.items() if now - v['at'] > INCUS_PENDING_TTL]:
+            _incus_pending.pop(key, None)
+        got = _incus_pending.get(enrol_id) if isinstance(enrol_id, str) else None
+        if got is None or got['user'] != user:
+            return None
+        got.update(host=host, port=port, at=now)
+        return got
+
+
 def _incus_release_pending(enrol_id, pending):
     """A claimed certificate back with the pending ones, after an add refused before Incus
     was found to trust it: the same enrol_id may be tried again."""
@@ -737,17 +782,22 @@ def _incus_enter(cluster_id, manager, ident):
     the answer when either one was not stored, the entry and the identity taken out again
     (the certificate is the caller's to take back). Under _adding."""
     try:
-        _incus_save_identity(cluster_id, ident)
+        _incus_save_identity(cluster_id, ident, commit=False)
     except Exception as e:
+        _incus_settle(False)
         logging.error(f"[INCUS] the certificate of the new cluster could not be stored: {type(e).__name__}")
         return jsonify({'error': 'The Incus certificate could not be stored, so the cluster '
                                  'was not added - check the server logs'}), 500
     cluster_managers[cluster_id] = manager
     try:
+        # the identity goes with the row's commit
         save_config(only=cluster_id)
+        if not _incus_settle(True):
+            raise RuntimeError('the commit failed')
     except Exception as e:
         logging.error(f"[INCUS] the new cluster could not be stored: {type(e).__name__}")
         cluster_managers.pop(cluster_id, None)
+        _incus_settle(False)
         try:
             get_db().incus_delete_identity(cluster_id)
         except Exception as e2:
@@ -855,13 +905,13 @@ def probe_incus_server():
     except IncusError as e:
         return _incus_answer(e)
     enrol_id = data.get('enrol_id')
-    pending = _incus_pending_for(enrol_id, user) if enrol_id else None
+    pending = _incus_pending_touch(enrol_id, user, host, port) if enrol_id else None
     if pending is None:
+        # a new id: nothing an add holds is ever put back under it
         enrol_id = secrets.token_urlsafe(18)
-        pending = {'identity': incus_identity.generate_identity(), 'user': user}
-    with _incus_pending_lock:
-        pending.update(host=host, port=port, at=time.monotonic())
-        if enrol_id not in _incus_pending:
+        pending = {'identity': incus_identity.generate_identity(), 'user': user,
+                   'host': host, 'port': port, 'at': time.monotonic()}
+        with _incus_pending_lock:
             # the oldest go first, the caller's own before anybody else's
             mine = [k for k, v in _incus_pending.items() if v['user'] == user]
             for key in mine[:max(0, len(mine) - INCUS_PENDING_PER_USER + 1)]:
@@ -1373,8 +1423,10 @@ def _reconfigure_incus(cluster_id, data, username):
             refused = _incus_added_refusal(ident['server_fingerprint'], exclude=cluster_id)
         if not refused and token:
             try:
-                _incus_save_identity(cluster_id, ident)
+                # committed with the row below, or rolled back with it
+                _incus_save_identity(cluster_id, ident, commit=False)
             except Exception as e:
+                _incus_settle(False)
                 logging.error(f"[INCUS] the new certificate of {_sl(cluster_id)} could not be stored: "
                               f"{type(e).__name__}")
                 refused = (jsonify({'error': 'The new Incus certificate could not be stored, nothing was '
@@ -1385,12 +1437,18 @@ def _reconfigure_incus(cluster_id, data, username):
             cluster_managers[cluster_id] = new_mgr
             try:
                 save_config(only=cluster_id)
+                if not _incus_settle(True):
+                    raise RuntimeError('the commit failed')
             except Exception as e:
                 logging.error(f"[INCUS] the new settings of {_sl(cluster_id)} could not be stored: "
                               f"{type(e).__name__}")
                 cluster_managers[cluster_id] = old_mgr
-                # the new certificate stays trusted when it is still the stored one
-                keep_new = bool(token) and not _incus_restore_identity(cluster_id, old_ident)
+                # the new identity went with the row's rollback; the old one is stored again in
+                # case it did not, and the new certificate stays trusted while it is the stored one
+                _incus_settle(False)
+                if token:
+                    _incus_restore_identity(cluster_id, old_ident)
+                    keep_new = _incus_holds_identity(cluster_id, new_mgr.client_fingerprint)
                 refused = (jsonify({'error': 'The re-configured Incus cluster could not be stored, nothing '
                                              'was re-configured - check the server logs'}), 500)
         if not refused:

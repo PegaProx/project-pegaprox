@@ -5825,7 +5825,9 @@ class PegaProxDB:
     # cluster (#542). The key is sealed like every credential here (rotate_encryption_key,
     # ha.ENCRYPTED_COLUMNS); the certificates and the fingerprint are public.
     def incus_save_identity(self, cluster_id, cert_pem, key_pem, server_cert_pem, server_fingerprint,
-                            cert_name='', restricted=False, projects=()):
+                            cert_name='', restricted=False, projects=(), commit=True):
+        """commit=False leaves the write in the open transaction, for the cluster row's commit
+        to take both (api/clusters.py _incus_settle)."""
         if not cluster_id or not cert_pem or not key_pem or not server_cert_pem:
             raise ValueError('An Incus identity needs both certificates and the key')
         fp = str(server_fingerprint or '').strip().lower()
@@ -5850,7 +5852,8 @@ class PegaProxDB:
                 updated_at = excluded.updated_at
         ''', (cluster_id, str(cert_name or '')[:255], str(cert_pem).strip() + '\n', self._encrypt(key_pem),
               str(server_cert_pem).strip() + '\n', fp, 1 if restricted else 0, json.dumps(names), now, now))
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def incus_get_identity(self, cluster_id):
         """The identity of an Incus cluster with its key opened, None when it has none.

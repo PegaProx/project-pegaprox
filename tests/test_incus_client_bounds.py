@@ -112,6 +112,30 @@ def test_a_slow_body_runs_into_the_total_deadline(fake, client):
     assert took < 1.5, f'the call took {took:.2f} s for a total of 0.5 s'
 
 
+def test_without_gevent_a_slow_body_ends_with_the_piece_past_the_deadline(fake, client, monkeypatch):
+    """PEGAPROX_NO_GEVENT: the sockets are not gevent's and no timer stops a read. The body is
+    read as it comes and the clock looked at between two pieces: with pieces of 64 KiB the
+    drip was read whole first, some 5 s for a total of 0.5 s."""
+    import time
+    from pegaprox.core import incus_client as ic
+    monkeypatch.setattr(ic, '_sockets_yield', lambda: False)
+    fake.fail('/1.0/instances', kind='slow', chunk=8, interval=0.2)
+    began = time.monotonic()
+    with pytest.raises(IncusError) as e:
+        client.request('GET', api_path('instances'), total=0.5)
+    took = time.monotonic() - began
+    assert e.value.code == 'INCUS_TIMEOUT'
+    assert took < 1.5, f'the call took {took:.2f} s for a total of 0.5 s'
+
+
+def test_without_gevent_an_answer_in_time_reads_whole(fake, client, monkeypatch):
+    from pegaprox.core import incus_client as ic
+    monkeypatch.setattr(ic, '_sockets_yield', lambda: False)
+    for i in range(300):
+        fake.add_instance(f'web{i}')
+    assert len(client.get(api_path('instances'), recursion=1)) == 300
+
+
 def test_a_call_in_time_leaves_no_timer_behind(fake, client):
     """The timer of the total is cancelled with the call: a later sleep of the same greenlet
     is not cut short by it."""

@@ -491,6 +491,47 @@ def test_two_adds_of_one_enrol_id_leave_the_one_added_trusted(incus_api, seed, f
     assert p['client_fingerprint'] in fake.trusted and ppglobals.cluster_managers[cid].is_connected
 
 
+def test_a_probe_does_not_put_back_a_certificate_an_add_claimed(incus_api, seed, fake, monkeypatch):
+    """A probe again with the enrol id while an add claims it: the probe looked the
+    certificate up, the add claimed it, and the probe put it back under the same id, for a
+    second add to build a manager on the certificate the first one holds."""
+    import pegaprox.api.clusters as clusters_api
+    admin = _admin(incus_api, seed)
+    p = admin.post('/api/clusters/incus/probe', json={'host': fake.host, 'api_port': fake.port}).get_json()
+    claimed = []
+    real_for = clusters_api._incus_pending_for
+
+    def an_add_claims_it_meanwhile(enrol_id, user, claim=False):
+        got = real_for(enrol_id, user, claim=claim)
+        if not claim and got is not None:
+            claimed.append(real_for(enrol_id, user, claim=True))
+        return got
+    monkeypatch.setattr(clusters_api, '_incus_pending_for', an_add_claims_it_meanwhile)
+    real_touch = clusters_api._incus_pending_touch
+
+    def touch_after_a_claim(enrol_id, user, host, port):
+        claimed.append(real_for(enrol_id, user, claim=True))
+        return real_touch(enrol_id, user, host, port)
+    monkeypatch.setattr(clusters_api, '_incus_pending_touch', touch_after_a_claim)
+
+    again = admin.post('/api/clusters/incus/probe', json={'host': fake.host, 'api_port': fake.port,
+                                                           'enrol_id': p['enrol_id']}).get_json()
+
+    assert claimed and claimed[0] is not None
+    # the claimed one stays the add's: a new id and certificate for this probe
+    assert again['enrol_id'] != p['enrol_id']
+    assert again['client_fingerprint'] != p['client_fingerprint']
+    assert p['enrol_id'] not in clusters_api._incus_pending
+
+
+def test_a_probe_again_keeps_its_certificate(incus_api, seed, fake):
+    admin = _admin(incus_api, seed)
+    p = admin.post('/api/clusters/incus/probe', json={'host': fake.host, 'api_port': fake.port}).get_json()
+    again = admin.post('/api/clusters/incus/probe', json={'host': fake.host, 'api_port': fake.port,
+                                                           'enrol_id': p['enrol_id']}).get_json()
+    assert (again['enrol_id'], again['client_fingerprint']) == (p['enrol_id'], p['client_fingerprint'])
+
+
 def test_an_add_refused_before_incus_trusts_it_keeps_its_enrol_id(incus_api, seed, fake):
     """Counterproof of the claim: an add refused because Incus does not trust the certificate
     yet gives it back, the admin trusts it and adds with the same enrol id."""
@@ -524,6 +565,66 @@ def _unwritable_rows(db, monkeypatch):
     def unwritable(*a, **k):
         raise RuntimeError('database is locked')
     monkeypatch.setattr(db, 'save_cluster', unwritable)
+
+
+def test_a_stop_between_the_two_writes_finds_the_old_pair(incus_api, seed, fake, db, monkeypatch):
+    """The new identity and the row of a re-enrolment are one transaction: what another
+    connection sees (a start after the process stopped there) while the row is written is the
+    old certificate. Committed first, the new certificate and pin stood beside the old address."""
+    import gevent
+    admin = _admin(incus_api, seed)
+    cid = _added(admin, fake)
+    old_fp = ppglobals.cluster_managers[cid].client_fingerprint
+    real = db.save_cluster
+    seen = []
+
+    def save_cluster(cluster_id, data):
+        # a connection of its own: the greenlet's is another one
+        seen.append(gevent.spawn(lambda: idn.fingerprint(db.incus_get_identity(cid)['client_cert_pem'])).get())
+        return real(cluster_id, data)
+    monkeypatch.setattr(db, 'save_cluster', save_cluster)
+    r = admin.post(f'/api/clusters/{cid}/reconfigure', json={
+        'current_password': ADMIN_PW, 'host': fake.host, 'api_port': fake.port, 'name': 'lab2',
+        'trust_token': fake.issue_token('pegaprox-new')})
+
+    assert r.status_code == 200, r.data
+    assert seen == [old_fp]
+    new_fp = ppglobals.cluster_managers[cid].client_fingerprint
+    assert new_fp != old_fp and idn.fingerprint(db.incus_get_identity(cid)['client_cert_pem']) == new_fp
+
+
+def test_a_new_cluster_is_not_seen_before_its_row(incus_api, seed, fake, db, monkeypatch):
+    import gevent
+    admin = _admin(incus_api, seed)
+    real = db.save_cluster
+    seen = []
+
+    def save_cluster(cluster_id, data):
+        seen.append(gevent.spawn(lambda: db.incus_server_fingerprints()).get())
+        return real(cluster_id, data)
+    monkeypatch.setattr(db, 'save_cluster', save_cluster)
+
+    assert _add(admin, fake).status_code == 201
+    assert seen == [{}]
+
+
+def test_a_failed_row_and_a_failed_restore_still_leave_the_old_certificate(incus_api, seed, fake, db,
+                                                                          monkeypatch):
+    """The rollback alone takes the new identity out: with the row and the restore of the old
+    one failing, the old certificate is stored and trusted, the new one taken back."""
+    import pegaprox.api.clusters as clusters_api
+    admin = _admin(incus_api, seed)
+    cid = _added(admin, fake)
+    old_fp = ppglobals.cluster_managers[cid].client_fingerprint
+    _unwritable_rows(db, monkeypatch)
+    monkeypatch.setattr(clusters_api, '_incus_restore_identity', lambda *a, **k: False)
+    r = admin.post(f'/api/clusters/{cid}/reconfigure', json={
+        'current_password': ADMIN_PW, 'host': fake.host, 'api_port': fake.port, 'name': 'lab2',
+        'trust_token': fake.issue_token('pegaprox-new')})
+
+    assert r.status_code == 500, r.data
+    assert idn.fingerprint(db.incus_get_identity(cid)['client_cert_pem']) == old_fp
+    assert list(fake.trusted) == [old_fp]
 
 
 def test_an_add_whose_row_is_not_stored_is_undone(incus_api, seed, fake, db, monkeypatch):

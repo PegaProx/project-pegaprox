@@ -127,6 +127,8 @@ def test_a_project_that_keeps_failing_is_said_and_its_guests_are_no_live_state(a
     from test_ha_api import _admin
     lab.add_project('tenant-b')
     lab.add_instance('db2', project='tenant-b', location='incus2')
+    # a guest of a project that is read, beside it on the same member: its rate is fresh
+    lab.add_instance('app2', project='tenant-a', location='incus2')
     store(db, CID, lab, trusted_identity(lab, restricted=True, projects=('tenant-a', 'tenant-b')))
     mgr = manager_from_db(db, CID)
     mgr._mono = clock
@@ -152,6 +154,12 @@ def test_a_project_that_keeps_failing_is_said_and_its_guests_are_no_live_state(a
         st = mgr.get_cluster_status()
         assert st['guests_unread'] is True and st['guests_unread_projects'] == ['tenant-b']
         assert st['refresh_errors'] == {'instances:tenant-b': 'Internal server error'}
+        # what db2 uses is not known, so neither is what its member's guests use together,
+        # although app2 beside it was measured
+        assert _rows(mgr)[('tenant-a', 'app2')]['status'] == 'running'
+        nodes = mgr.get_node_status()
+        assert nodes['incus2']['load_unread'] is True, nodes['incus2']
+        assert mgr.get_node_summary('incus2')['load_unread'] is True
         api.set_manager(CID, mgr)
         body = _admin(api, seed).get(f'/api/clusters/{CID}/datacenter/status').get_json()
         assert body['guests_unread'] is True and body['guests_unread_projects'] == ['tenant-b']
@@ -162,6 +170,7 @@ def test_a_project_that_keeps_failing_is_said_and_its_guests_are_no_live_state(a
         assert _rows(mgr)[('tenant-b', 'db2')]['status'] == 'running'
         st = mgr.get_cluster_status()
         assert st['refresh_errors'] == {} and st['guests_unread'] is False and st['guests_unread_projects'] == []
+        assert mgr.get_node_status()['incus2']['load_unread'] is False
     finally:
         mgr.stop()
 
@@ -348,6 +357,32 @@ def test_a_client_keeps_the_newest_websocket_secrets_only(lab):
         assert c.scrub(f'boom {newest}') == 'boom ***'
         # the key stays a secret whatever came after it
         assert ident['client_key_pem'].strip() in c._all_secrets()
+    finally:
+        c.close()
+
+
+def test_the_secrets_a_server_names_are_kept_within_a_size(lab):
+    """PEG-FD-44: a server that answers its operations with long strings in fds or secret
+    does not fill the process: a string longer than any secret Incus makes is not kept, and
+    all of them together stay within OP_SECRETS_BYTES."""
+    ident = trusted_identity(lab)
+    c = ic.IncusClient(lab.host, lab.port, ident['client_cert_pem'], ident['client_key_pem'], lab.cert_pem)
+    try:
+        c._remember_op_secrets({'metadata': {'secret': 'x' * 1_000_000, 'fds': {'0': 'y' * 100_000}}})
+        assert len(c._op_secrets) == 0 and c._op_secrets_bytes == 0
+        # longer than a secret of Incus, though within the bytes: not one either
+        c._remember_op_secrets({'metadata': {'secret': 'w' * (ic.OP_SECRET_LEN_MAX + 1)}})
+        assert len(c._op_secrets) == 0 and c._op_secrets_bytes == 0
+        for i in range(ic.OP_SECRETS_KEPT):
+            c._remember_op_secrets({'metadata': {'fds': {'0': f'{i:06d}'.ljust(ic.OP_SECRET_LEN_MAX, 'z')}}})
+        assert sum(len(v) for v in c._op_secrets) == c._op_secrets_bytes <= ic.OP_SECRETS_BYTES
+        assert 0 < len(c._op_secrets) < ic.OP_SECRETS_KEPT
+        # the newest is kept and scrubbed, a 64-character one as Incus makes them as well
+        newest = f'{ic.OP_SECRETS_KEPT - 1:06d}'.ljust(ic.OP_SECRET_LEN_MAX, 'z')
+        assert c.scrub(f'boom {newest}') == 'boom ***'
+        real = 'ab12' * 16
+        c._remember_op_secrets({'metadata': {'secret': real}})
+        assert c.scrub(f'boom {real}') == 'boom ***'
     finally:
         c.close()
 

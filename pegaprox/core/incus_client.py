@@ -60,6 +60,10 @@ def _env_mb(name, default):
 BODY_CAP = _env_mb('PEGAPROX_INCUS_BODY_MB', 16)
 LIST_CAP = _env_mb('PEGAPROX_INCUS_LIST_MB', 128)
 OP_SECRETS_KEPT = 256           # websocket secrets of operations a client keeps for its scrub
+# MK Dec 2026 - and their size: a websocket or token secret of Incus is 64 hex characters. A
+# server that answered with long strings there filled the process with them otherwise
+OP_SECRET_LEN_MAX = 256
+OP_SECRETS_BYTES = 32 * 1024
 ERROR_TEXT_MAX = 500
 
 CONNECT_TIMEOUT = 5.0
@@ -113,6 +117,27 @@ def scrub(text, secrets=()):
     text = _SECRET_QS_RE.sub(r'\1' + HIDDEN, text)
     text = _SECRET_JSON_RE.sub(r'\1' + HIDDEN + r'\2', text)
     return _B64_RUN_RE.sub(lambda m: m.group(0) if _HEX_ONLY_RE.match(m.group(0)) else '[blob]', text)
+
+
+def _sockets_yield():
+    """True where the sockets are gevent's: a timer of the hub stops a read that blocks."""
+    try:
+        from gevent import monkey
+        return bool(monkey.is_module_patched('socket'))
+    except Exception:
+        return False
+
+
+def _as_it_comes(resp):
+    """The body of a streamed answer in the pieces it comes in, each at most one read of the
+    socket (read1): a piece of 64 KiB waited for its last byte, a drip of a few bytes took
+    that long between two looks at the clock."""
+    raw = resp.raw
+    while True:
+        piece = raw.read1(65536, decode_content=True)
+        if not piece:
+            return
+        yield piece
 
 
 def _short(text, limit=ERROR_TEXT_MAX):
@@ -541,6 +566,7 @@ class IncusClient:
             self._secrets.add(str(client_key_pem).strip())
         # the websocket secrets of the operations this client started, the newest OP_SECRETS_KEPT
         self._op_secrets = OrderedDict()
+        self._op_secrets_bytes = 0
         self._pool_maxsize = pool_maxsize
         self._lock = threading.Lock()
         self._session = None
@@ -769,6 +795,11 @@ class IncusClient:
         # a time never runs into it, and the check after each chunk comes only once a chunk is
         # whole. The whole exchange, connect and body read included, runs under a gevent
         # timer of the total (the app runs under gevent, a blocked read yields to the hub)
+        if not _sockets_yield():
+            # PEGAPROX_NO_GEVENT: no timer stops a blocked read. The body is read as it comes
+            # and the clock looked at between two pieces (_read_capped), so a drip ends with
+            # the piece past the deadline; the connect and the head have the socket timeouts
+            return self._exchange(method, url, kwargs, cap, deadline, where, text)
         import gevent
         timer = gevent.Timeout(max(0.001, float(total)))
         timer.start()
@@ -833,7 +864,7 @@ class IncusClient:
                               status=resp.status_code, code='INCUS_TOO_LARGE')
         chunks, got = [], 0
         try:
-            for chunk in resp.iter_content(65536):
+            for chunk in (resp.iter_content(65536) if _sockets_yield() else _as_it_comes(resp)):
                 got += len(chunk)
                 if got > cap:
                     raise self._error(f'Incus answer to {where} is larger than {cap} bytes',
@@ -892,10 +923,16 @@ class IncusClient:
             found.append(md['secret'])
         kept = self._op_secrets
         for v in filter(None, found):
+            # longer than any secret Incus makes: not one, and never kept
+            if len(v) > OP_SECRET_LEN_MAX:
+                continue
+            if v not in kept:
+                self._op_secrets_bytes += len(v)
             kept[v] = None
             kept.move_to_end(v)
-        while len(kept) > OP_SECRETS_KEPT:
-            kept.popitem(last=False)
+        while kept and (len(kept) > OP_SECRETS_KEPT or self._op_secrets_bytes > OP_SECRETS_BYTES):
+            old, _ = kept.popitem(last=False)
+            self._op_secrets_bytes -= len(old)
 
     # -- verbs ---------------------------------------------------------------
 

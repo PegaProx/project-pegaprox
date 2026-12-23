@@ -152,6 +152,17 @@ def test_the_storage_totals_tell_xcpng_srs_by_uuid_and_sum_incus_pools():
                    'Local storage (bbbbbbbb)': {'used': 150 * G, 'total': 200 * G, 'pct': 75.0},
                    'nfs-iso': {'used': 5 * G, 'total': 50 * G, 'pct': 10.0}}
 
+    # a label that reads like the short form of another SR does not take its place
+    out = {}
+    metrics._nonpve_storage_totals(rows_of('xcpng', [
+        {'storage': 'Data', 'uuid': '11111111-aaaa', 'total': 10 * G, 'used': 1 * G},
+        {'storage': 'Data', 'uuid': '22222222-bbbb', 'total': 20 * G, 'used': 2 * G},
+        {'storage': 'Data (11111111)', 'uuid': '33333333-cccc', 'total': 30 * G, 'used': 3 * G},
+    ]), out)
+    assert out == {'Data (11111111-aaaa)': {'used': 1 * G, 'total': 10 * G, 'pct': 10.0},
+                   'Data (22222222)': {'used': 2 * G, 'total': 20 * G, 'pct': 10.0},
+                   'Data (11111111)': {'used': 3 * G, 'total': 30 * G, 'pct': 10.0}}
+
     out = {}
     metrics._nonpve_storage_totals(rows_of('incus', [
         {'storage': 'local', 'node': 'incus1', 'total': 100 * G, 'used': 10 * G, 'shared': False},
