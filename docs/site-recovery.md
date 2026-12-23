@@ -219,6 +219,31 @@ A standby fences nothing.
   with the update, so nothing automatic changes by it: switch it on again in the plan's
   settings.
 
+## External replication
+
+A plan can leave the copying to a replication provider a plugin registers, a storage array's
+own replication for instance. Such a plan has `replication_provider` `external` and names the
+provider in `provider_id`; a plan without them stays `native` and never asks a provider. The
+provider prepares and promotes the storage, names the guest it brings up on the target, and
+reverses the storage on failback. There is no replica on the target before the failover.
+
+| Run | What happens to the guest | What is left at the source |
+| --- | --- | --- |
+| Planned failover | stopped at the source, the provider prepares, promotes and brings it up on the target | the stopped copy, fenced like after an emergency failover |
+| Emergency failover | the provider promotes without prepare and brings it up on the target | the old copy, fenced as soon as its cluster takes a write |
+| Failback | the copy on the target is stopped, the provider reverses the storage, the copy at home gets its fence undone and starts | the provider's copy, stopped, `onboot` off, tagged `pegaprox-sr-detached` |
+
+A failback waits until the copy at home was seen fenced, as on a native plan. An answer of the
+provider that refuses a step before the storage moved takes the guest back, and the source
+copy runs again if the run stopped it. Once promote was asked the guest stays failed over
+whatever follows, and the failback is the way back; an undo of the failover is refused for
+such a guest. Every call to the provider is cut off (20 s for its status and readiness, 15
+minutes for a step), and a provider unloaded during a run is not asked for the next step.
+
+`provider_ref` of a plan guest is the provider's own reference (its volume, its cached
+config). Only an admin sets it, it holds no credential, and readers of the plan see it. The
+replication of a plan is not switched while one of its guests is failed over.
+
 ## Permissions
 
 The fence writes on the source cluster: network cards and options (`VM.Config.Network`,
