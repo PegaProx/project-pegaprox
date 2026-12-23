@@ -29668,8 +29668,9 @@
                                                         for a cluster reached through one forward per node */}
                                                     {(selectedCluster.cluster_type || 'proxmox') === 'proxmox' && can('cluster.view') && (
                                                         <div className="pt-4 border-t border-proxmox-border">
+                                                            {/* the offline nodes too: a node that is down still gets its first entry */}
                                                             <NodeEndpointsSection key={selectedCluster.id} cluster={selectedCluster}
-                                                                nodes={Object.keys(clusterMetrics)}
+                                                                nodes={Object.keys({ ...knownNodes, ...clusterMetrics })}
                                                                 authFetch={authFetch} addToast={addToast} t={t}
                                                                 canEdit={can('cluster.config')} haReadOnly={haReadOnly}
                                                                 onSaved={(v, cleared) => {

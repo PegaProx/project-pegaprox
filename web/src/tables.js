@@ -2071,7 +2071,10 @@
                 type: resource.type,
                 node: resource.node,
                 node_ip: resource.node_ip || resource.nodeIp || sourceCluster?.current_host || sourceCluster?.host,
-                node_ui_suffix: sourceCluster?.node_ui_suffix || ''   // #689
+                node_ui_suffix: sourceCluster?.node_ui_suffix || '',   // #689
+                // the guest's node: its own address and GUI port where node_endpoints has them,
+                // the cluster's port otherwise (not the literal 8006)
+                node_endpoint: nodeUiEndpointOf(sourceCluster, resource.node)
             });
             
             // old version for reference
