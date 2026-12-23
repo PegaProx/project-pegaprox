@@ -601,11 +601,13 @@ member's 256-bit federation field key and stay as they are.
 - **Key rotation** (`POST /api/security/key-rotate`) seals the remaining Fernet values with AES-256-GCM
   first and then takes them to the new key with the rest. A rotation used to leave them on
   Fernet.
-- **HA:** a standby keeps the shared tables of its active. It counts the Fernet values in
-  them but does not write them: the next sync replaces them, and the active seals a Fernet
-  value again on its way into the snapshot. Its own values and files are sealed again at its
-  start. A federation member works the same way with values still in the old format: they are
-  read as before.
+- **HA:** a standby keeps the shared tables of its active. It counts the Fernet values and
+  the values in the clear in them but does not write them: the first sync after the active
+  sealed them replaces them, and the active seals a Fernet value again on its way into the
+  snapshot. Its own values and files are sealed again at its start, and so are the settings
+  of its own host (`acme_*` and the others the sync keeps per host): no sync replaces those.
+  A federation member works the same way with values still in the old format: they are read
+  as before.
 - **Without SQLCipher** (32-bit ARM without a package, a SQLCipher package that does not load
   here) PegaProx starts all the same, on plain SQLite. The start logs it once, after logging
   is set up: `[SECURITY] ... is plain SQLite, not encrypted as a whole: ...`. The sealed fields
@@ -613,10 +615,18 @@ member's 256-bit federation field key and stay as they are.
   the file. A database encrypted before never goes back to plain: without SQLCipher it does
   not open and the start stops (section 2). `PEGAPROX_DISABLE_AUTO_ENCRYPT` keeps a plain
   database plain on purpose; the status says so.
+- **Going back to an older image on 32-bit ARM:** the arm/v7 images before SQLCipher came to
+  every platform have none. Once a newer one has encrypted the database, an older one does not
+  open it, and setting `PEGAPROX_DISABLE_AUTO_ENCRYPT` afterwards changes nothing. The way back
+  is the plain backup of the conversion (above), which holds nothing written since. To keep
+  the older image as a way back, set `PEGAPROX_DISABLE_AUTO_ENCRYPT` before the first start of
+  the newer one.
 - **An earlier version** reads the fields (AES-256-GCM since January 2026), but not the legacy
   files once they are sealed again. Those only serve the one-time import of an install from
   before the database: after a rollback that version finds them unreadable and does not
-  import them again, the database already holds what was in them. They are sealed under a
+  import them again, the database already holds what was in them. If you might go back to a
+  database from before their import, keep a copy of the config directory from before the
+  update: the files are sealed again in place. They are sealed under a
   key derived from the master key, so a new master key (section 1) leaves them unreadable as
   well, as it did with Fernet before.
 - **Values stored in the clear** by a version before field encryption (cluster passwords and
