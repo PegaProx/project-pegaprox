@@ -626,7 +626,9 @@ enrolled anew; it never leaves the host it was made on except sealed.
 **The trust token** goes only to the host the admin typed, and only after the certificate
 that host presents matched the fingerprint in the token. It is neither stored nor logged
 nor answered. The other addresses in the token are probed and kept as fallback hosts only
-where they present the same certificate. Hosts follow the rule of the PBS and ESXi hosts:
+where they present the same certificate. The addresses of the members the cluster
+lists become fallback hosts as well, by the same rule of what PegaProx dials; every
+connection to them holds the same pin. Hosts follow the rule of the PBS and ESXi hosts:
 no link-local address, no metadata service, loopback for an admin only.
 
 **The pin.** The certificate of the cluster (its members share one) is the only trust

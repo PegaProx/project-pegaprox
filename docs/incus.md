@@ -35,9 +35,10 @@ route written for Proxmox VE.
 
 What PegaProx then does:
 
-- It dials only the host you typed. The token also lists the addresses of the members;
-  those that answer with the same certificate become the cluster's fallback hosts, and the
-  answer of the add says which did and why the others did not.
+- It dials only the host you typed. Other addresses the token lists that answer with the
+  same certificate become the cluster's fallback hosts, and the answer of the add says which
+  did and why the others did not. Incus 7.0 names only the member the token was made on;
+  the addresses of the other members are learnt once PegaProx is connected.
 - It compares the server certificate with the fingerprint in the token. Another one is
   refused (`INCUS_FINGERPRINT_MISMATCH`) before the token is sent, so a token never goes to
   a server it was not made for.
@@ -99,9 +100,11 @@ ID. Each instance gets one, kept in PegaProx's database and tied to the instance
   store where Incus still answers; otherwise the log says so, and `incus config trust list`
   shows the one to remove.
 - Members as nodes: online or offline, memory, swap, load, uptime, the storage pools of
-  each member. Incus reports no CPU figure of a host: a member's CPU is the share of its
-  cores its guests use, and so is its network traffic. A standalone server is one node
-  named after its host.
+  each member. Their addresses become fallback hosts of the cluster: a trust token names
+  only the member it was made on, and with that member down PegaProx connects through
+  another, which presents the same certificate. Incus reports no CPU figure of a host: a
+  member's CPU is the share of its cores its guests use, and so is its network traffic. A
+  standalone server is one node named after its host.
 - VMs and containers of every project in one list, with CPU, memory, disk and network
   from Incus' metrics, sampled every 15 seconds. Charts of the last hour and day come from
   that sampling, longer ones from PegaProx's 5-minute history.
