@@ -1878,6 +1878,15 @@ def ocfs2_datastore_options(cluster_id, storeid):
         if view:
             body.update(job_id=view['id'], job=view)
         return jsonify(body), e.status
+    except ocfs2_state.Ocfs2StateError as e:
+        # MK Dec 2026 - the row changed between the checks above and this write: a job that started
+        # in between turned the barriers on under the word alone, which goes with barriers off
+        # only. The write refused it; that was a 500
+        body = {'error': f'{storeid} changed while this was saved ({e}): read it again',
+                'code': 'datastore_changed'}
+        if view:
+            body.update(job_id=view['id'], job=view)
+        return jsonify(body), 409
     # the job audits what it does itself
     said = {k: v for k, v in changed.items() if k not in ('space_reclaim', 'write_barrier')}
     if said:

@@ -818,7 +818,8 @@ def _datapath():
                        'or read-only on a node, which a remount waits for (datastore_hanging, datastore_read_only); '
                        'another job works on the domain (domain_job_running, claim_held, jobs_unreadable), also for '
                        'a write_barrier with nothing to do; the datastore left the database meanwhile '
-                       '(datastore_gone) or was made again under the same id (datastore_changed)',
+                       '(datastore_gone), was made again under the same id or changed while the request was saved '
+                       '(datastore_changed)',
                 '500': 'The datastores could not be read, or the database did not keep the change (the storage '
                        'is put back, or both values are named)',
                 '502': 'Proxmox VE did not read or did not take the preallocation of the storage',

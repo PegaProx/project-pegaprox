@@ -295,6 +295,24 @@ def test_nothing_to_do_is_told_only_while_no_job_works_on_the_domain(world, monk
     assert row()['barrier_ack'] is False and world.c.called('install') == []
 
 
+def test_a_job_that_turns_them_on_between_the_check_and_the_word_is_a_409(world, monkeypatch):
+    """The word alone is written after the check that no job works on the domain. A job that
+    starts in between and turns the barriers on makes the write refuse the word, which goes
+    with barriers off only: the answer is that the datastore changed, not a 500, and the row
+    keeps what the job wrote. Found by the daily scan, 23.12.2026."""
+    real = R._domain_job
+
+    def checked_then_a_job_writes(cid, domain):
+        busy = real(cid, domain)
+        ocfs2_state.update_datastore(CID, 'ocfsdata', write_barrier=True)
+        return busy
+    monkeypatch.setattr(R, '_domain_job', checked_then_a_job_writes)
+    got = _put(world, {'write_barrier': False, 'barrier_ack': True}, 409)
+    assert got['code'] == 'datastore_changed' and 'read it again' in got['error'], got
+    assert (row()['write_barrier'], row()['barrier_ack']) == (True, False)
+    assert world.c.called('install') == [] and world.c.called('barrier') == []
+
+
 def test_a_datastore_made_again_under_the_same_id_is_not_the_one_the_request_was_for(world):
     # MK Dec 2026 - removed and made again before the job took the claim: the word for barriers
     # off was given for the datastore the route read
