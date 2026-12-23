@@ -266,8 +266,10 @@ def test_the_tag_answers_304_until_the_bytes_change(api, seed, whole_lists):
 
 
 def test_rows_that_are_not_the_snapshot_go_out_as_they_are(api, seed, whole_lists):
-    """A failed read answers an empty list the read-cache never holds, a manager of another
-    kind builds its list fresh: neither is the body of the snapshot asked for before."""
+    """A failed read answers a list the read-cache never holds, a manager of another kind
+    builds its list fresh: neither is the body of the snapshot asked for before.
+    MK Dec 2026 - the failed read is an error answer now (test_resources_route_says_an_unread_list),
+    no longer 200 []: still not the snapshot's body."""
     from pegaprox.core.manager import UnreadList
     root = seed.user('root', role='admin')
     rows = _guests(40)
@@ -277,7 +279,7 @@ def test_rows_that_are_not_the_snapshot_go_out_as_they_are(api, seed, whole_list
 
     mgr.get_vm_resources.return_value = UnreadList()
     failed = client.get(RES)
-    assert failed.status_code == 200 and failed.get_json() == []
+    assert failed.status_code == 502 and failed.get_json().get('error'), failed.data
     fresh = _guests(5, start=900)
     mgr.get_vm_resources.return_value = fresh
     assert client.get(RES).get_json() == fresh
