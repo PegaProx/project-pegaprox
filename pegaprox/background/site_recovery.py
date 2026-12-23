@@ -812,19 +812,21 @@ def _external_test_guest(provider, plan, tgt_mgr, vm):
         return {'success': False, 'error': 'provider test_prepare returned nothing usable'}, None
     if handle.get('error'):
         return {'success': False, 'error': str(handle['error'])}, handle
-    test_vmid = handle.get('test_vmid')
+    test_vmid = _test_vmid_of(handle.get('test_vmid'))
     node = handle.get('node')
     vm_type = handle.get('vm_type') or vm.get('vm_type') or 'qemu'
     if vm_type not in ('qemu', 'lxc'):
         return {'success': False, 'error': f'unsupported test guest type {vm_type}'}, handle
-    name = str(handle.get('name') or '')
-    if name and not name.startswith('SR-TEST-'):
-        return {'success': False, 'error': 'a test guest must be named SR-TEST-<guest>'}, handle
-    if not test_vmid or not node:
+    if not test_vmid or test_vmid <= 0 or not node:
         return {'success': False, 'error': 'provider did not return a test guest'}, handle
+    # MK Dec 2026 - the cleanup removes a test guest by that name only: one without it would run
+    # on after the cleanup, and its provider copy go from under it
+    if not str(handle.get('name') or '').startswith('SR-TEST-'):
+        return {'success': False, 'test_vmid': test_vmid, 'vm_type': vm_type,
+                'error': 'a test guest must be named SR-TEST-<guest>, not started'}, handle
     warning = ''
     if plan.get('test_disconnect_nics'):
-        isolated = _disconnect_test_nics(tgt_mgr, node, int(test_vmid), vm_type)
+        isolated = _disconnect_test_nics(tgt_mgr, node, test_vmid, vm_type)
         if not isolated.get('ok'):
             return {
                 'success': False,
@@ -838,7 +840,7 @@ def _external_test_guest(provider, plan, tgt_mgr, vm):
             warning = f'NIC isolation was asked for, but a container has no link_down: CT {test_vmid} is on the live network'
             logger.warning(f"[SR] Test failover: {warning}")
     try:
-        started = tgt_mgr.vm_action(node, int(test_vmid), vm_type, 'start')
+        started = tgt_mgr.vm_action(node, test_vmid, vm_type, 'start')
     except Exception as exc:
         return {'success': False, 'test_vmid': test_vmid, 'vm_type': vm_type, 'error': str(exc)}, handle
     if isinstance(started, dict) and not started.get('success'):
@@ -848,6 +850,20 @@ def _external_test_guest(provider, plan, tgt_mgr, vm):
     if warning:
         out['warning'] = warning
     return out, handle
+
+
+def _journal_test(event_id, plan, test_vmids, provider_handles):
+    """What a test made so far, on its running event (recover_orphan_runs keeps it)."""
+    try:
+        get_db().execute("UPDATE site_recovery_events SET details = ? WHERE id = ? AND status = 'running'",
+                         (json.dumps({'test_vmids': test_vmids, 'provider_handles': provider_handles,
+                                      'provider_id': plan.get('provider_id') or ''}), event_id))
+    except Exception as e:
+        logger.error(f"[SR] what the test of '{_sl(plan.get('name') or '')}' made so far is not on its event: {e}")
+
+
+# what a test event that a restart cut short keeps for its cleanup
+_TEST_LEFTOVERS = ('test_vmids', 'provider_handles', 'provider_id')
 
 
 def _abort_before_move(plan_id, event_id, plan, message):
@@ -2508,9 +2524,13 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None, ba
                 stored = _json_handle(handle)
                 if stored:
                     provider_handles.append(stored)
-            if handle and handle.get('test_vmid'):
-                test_vmids.append({'vmid': handle['test_vmid'],
-                                   'vm_type': outcome.get('vm_type') or handle.get('vm_type') or vm.get('vm_type') or 'qemu'})
+                hv = _test_vmid_of(handle.get('test_vmid'))
+                if hv and hv > 0:
+                    test_vmids.append({'vmid': hv, 'vm_type': outcome.get('vm_type') or handle.get('vm_type')
+                                       or vm.get('vm_type') or 'qemu'})
+                # MK Dec 2026 - on the event before the next guest: a restart in between would
+                # take the only record of this copy, which no guest list can be read back from
+                _journal_test(event_id, plan, test_vmids, provider_handles)
             if outcome.get('success'):
                 booted.append(sr_boot_shots.booted(
                     vm, outcome['test_vmid'], outcome.get('vm_type') or 'qemu', outcome.get('node')))
@@ -2692,8 +2712,9 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None, ba
     logger.info(f"[SR] Test failover complete for '{_sl(plan['name'])}': {len(test_vmids)} clones created")
 
 
-def _release_test_guests(tgt_mgr, test_vmids):
-    """Stop and delete the test guests this cleanup still owns. The rest stay listed."""
+def _release_test_guests(tgt_mgr, test_vmids, foreign=None):
+    """Stop and delete the test guests this cleanup still owns. The rest stay listed. An
+    entry whose VMID holds a guest under another name now goes to foreign (a list) instead."""
     left = []
     for entry in test_vmids:
         # LW: entry can be dict {vmid, vm_type} or int (legacy)
@@ -2734,6 +2755,8 @@ def _release_test_guests(tgt_mgr, test_vmids):
             if target_node and not current_name.startswith('SR-TEST-'):
                 logger.warning(f"[SR] VMID {test_vmid} now belongs to '{_sl(current_name)}', "
                                f"not a test clone - left alone")
+                if foreign is not None:
+                    foreign.append(entry)
                 continue
 
             if target_node:
@@ -2770,16 +2793,22 @@ def _clean_test_event(plan, tgt_mgr, details):
     not the provider's to take). details is updated in place. Returns (guests left, provider
     handles left)."""
     test_vmids = details.get('test_vmids', [])
+    handles = details.get('provider_handles') or []
+    foreign = []
     if not tgt_mgr:
         left = list(test_vmids)
         if test_vmids:
             logger.error(f"[SR] test cleanup for '{_sl(plan['name'])}': target cluster is not configured")
     else:
-        left = _release_test_guests(tgt_mgr, test_vmids)
+        left = _release_test_guests(tgt_mgr, test_vmids, foreign)
+    # MK Dec 2026 - a test guest renamed since is not removed, and may still sit on its
+    # provider copy: whether it is ours cannot be told, so both stay for a later cleanup
+    named = {_test_vmid_of(h.get('test_vmid')) for h in handles if isinstance(h, dict)}
+    left = left + [e for e in foreign if _test_vmid_of(e) in named]
     if left != test_vmids:
         details['test_vmids'] = left
-    handles = details.get('provider_handles') or []
     if not handles:
+        details.pop('provider_handles', None)
         return left, []
     from pegaprox.core import replication_providers as rp
     pending = {_test_vmid_of(e) for e in left}
@@ -2804,7 +2833,10 @@ def _clean_test_event(plan, tgt_mgr, details):
         if err:
             provider_left.append(handle)
             logger.error(f"[SR] provider test cleanup failed: {err}")
-    if provider_left != handles:
+    if not provider_left:
+        # an event with nothing left drops out of the search for pending copies
+        details.pop('provider_handles', None)
+    elif provider_left != handles:
         details['provider_handles'] = provider_left
     return left, provider_left
 
@@ -2843,9 +2875,10 @@ def cleanup_test(plan_id):
                    (json.dumps(details), event['id']))
     # MK Dec 2026 - a test that failed for every guest leaves the plan failed, and the next
     # test hid the provider copies of the one before from this cleanup, which reads the
-    # newest event: an earlier external test that still lists some is cleaned up here too
+    # newest event: every earlier external test that still lists some is cleaned up here too.
+    # An event keeps provider_handles only while one is left, so done ones are not read again
     for older in db.query("SELECT id, details FROM site_recovery_events WHERE plan_id = ? AND event_type = 'test' "
-                          "AND id != ? AND details LIKE '%provider_handles%' ORDER BY started_at DESC LIMIT 20",
+                          "AND id != ? AND details LIKE '%provider_handles%' ORDER BY started_at DESC",
                           (plan_id, event['id'])) or []:
         try:
             old = json.loads(older['details'] or '{}')
@@ -3299,14 +3332,20 @@ def recover_orphan_runs():
         # is the actual "did this finish?" signal — status alone is insufficient
         # because completed rows can be 'failed' too.
         ev_rows = db.query(
-            "SELECT id, plan_id, event_type FROM site_recovery_events "
+            "SELECT id, plan_id, event_type, details FROM site_recovery_events "
             "WHERE status = 'running' AND (completed_at IS NULL OR completed_at = '')"
         ) or []
         for row in ev_rows:
-            details = json.dumps({
+            # what a test journaled it made stays for the cleanup
+            try:
+                was = json.loads(row['details'] or '{}')
+            except (ValueError, TypeError):
+                was = {}
+            kept = {k: was[k] for k in _TEST_LEFTOVERS if isinstance(was, dict) and k in was}
+            details = json.dumps(dict(kept, **{
                 'reason': 'pegaprox_restart',
                 'note': 'event was in flight when the service restarted; auto-aborted at boot',
-            })
+            }))
             db.execute(
                 "UPDATE site_recovery_events SET status = 'aborted', "
                 "completed_at = ?, details = ? WHERE id = ?",

@@ -596,6 +596,67 @@ def test_a_container_test_guest_says_it_is_on_the_live_network():
     assert handle['test_vmid'] == 90107
 
 
+def test_a_test_guest_without_its_name_is_not_started_and_its_handle_is_kept():
+    """The cleanup deletes a test guest by its SR-TEST- name only: one started without it
+    would run on, and its provider copy go from under it."""
+    class Provider:
+        def test_prepare(self, ctx, ref):
+            return {'test_vmid': 90107, 'node': 'pve1', 'vm_type': 'qemu', 'vol': 'v1'}
+
+    mgr = _TestMgr()
+    outcome, handle = srw._external_test_guest(Provider(), _plan_ext(), mgr, _vm())
+    assert outcome['success'] is False and 'SR-TEST-' in outcome['error']
+    assert mgr.started == [] and handle['vol'] == 'v1' and outcome['test_vmid'] == 90107
+
+
+@pytest.mark.parametrize('isolate', [True, False])
+def test_a_test_vmid_that_is_no_number_fails_that_guest_only(isolate):
+    class Provider:
+        def test_prepare(self, ctx, ref):
+            return {'test_vmid': 'vol-107', 'node': 'pve1', 'vm_type': 'qemu', 'name': 'SR-TEST-db'}
+
+    mgr = _TestMgr()
+    outcome, handle = srw._external_test_guest(Provider(), _plan_ext(test_disconnect_nics=isolate), mgr, _vm())
+    assert outcome['success'] is False and 'did not return a test guest' in outcome['error']
+    assert mgr.started == [] and handle['test_vmid'] == 'vol-107'
+
+
+def test_what_a_test_made_is_on_its_event_before_the_next_guest(two):
+    """A restart in the middle of a test took the provider handles it kept in memory, and
+    with them the only record of the copies."""
+    db, a, b, arr = two
+    db.execute("INSERT INTO site_recovery_vms (id, plan_id, vmid, vm_name, vm_type, boot_group, boot_delay) "
+               "VALUES ('p1-101', 'p1', 101, 'guest101', 'qemu', 0, 0)")
+    seen = []
+
+    def test_prepare(ctx, ref):
+        ev = db.query_one("SELECT details FROM site_recovery_events WHERE plan_id = 'p1' AND event_type = 'test'")
+        seen.append(json.loads(ev['details'] or '{}').get('provider_handles'))
+        b.add(90000 + ref['vmid'], status='stopped', name=f"SR-TEST-guest{ref['vmid']}")
+        return {'test_vmid': 90000 + ref['vmid'], 'node': 'n1', 'name': f"SR-TEST-guest{ref['vmid']}",
+                'vol': f"snap{ref['vmid']}"}
+
+    arr.test_prepare = test_prepare
+    srw.execute_test_failover('p1')
+    done(db, 'test')
+    assert seen[0] is None and seen[1] == [{'test_vmid': 90100, 'node': 'n1', 'name': 'SR-TEST-guest100',
+                                            'vol': 'snap100'}], seen
+
+
+def test_a_restart_keeps_what_a_test_made_for_its_cleanup(two, monkeypatch):
+    db, a, b, arr = two
+    monkeypatch.setattr(srw.ha, 'is_active', lambda: True)
+    db.execute("INSERT INTO site_recovery_events (id, plan_id, event_type, status, started_at, details) "
+               "VALUES ('e1', 'p1', 'test', 'running', '2026-12-20T10:00:00', ?)",
+               (json.dumps({'test_vmids': [{'vmid': 90100, 'vm_type': 'qemu'}], 'provider_id': 'pure',
+                            'provider_handles': [{'test_vmid': 90100, 'vol': 'snap100'}]}),))
+    srw.recover_orphan_runs()
+    left = _details(db, 'e1')
+    assert left['reason'] == 'pegaprox_restart'
+    assert left['provider_handles'] == [{'test_vmid': 90100, 'vol': 'snap100'}]
+    assert left['test_vmids'] == [{'vmid': 90100, 'vm_type': 'qemu'}] and left['provider_id'] == 'pure'
+
+
 def test_a_test_failover_passes_over_a_failed_over_guest(two):
     db, a, b, arr = two
     a.add(100, status='running')
@@ -640,6 +701,42 @@ def test_a_provider_copy_waits_while_its_test_guest_is_still_there(two):
     assert left['provider_handles'] == [{'test_vmid': 90100}] and 90100 in b.guests
 
 
+def test_a_test_guest_renamed_since_keeps_its_provider_copy(two):
+    """Under another name it is not removed, so whether its copy is still under it cannot be
+    told: neither goes, on this cleanup or the next."""
+    db, a, b, arr = two
+    cleaned = []
+    arr.test_cleanup = lambda handle: cleaned.append(handle['test_vmid']) or {}
+    b.add(90100, status='running', name='db-copy-kept')
+    _test_event(db, 'e1', '2026-12-20T10:00:00', {
+        'test_vmids': [{'vmid': 90100, 'vm_type': 'qemu'}], 'provider_id': 'pure',
+        'provider_handles': [{'test_vmid': 90100}]})
+    srw.cleanup_test('p1')
+    srw.cleanup_test('p1')
+    assert cleaned == [], 'the copy under a guest that runs on was released'
+    left = _details(db, 'e1')
+    assert left['provider_handles'] == [{'test_vmid': 90100}]
+    assert left['test_vmids'] == [{'vmid': 90100, 'vm_type': 'qemu'}] and b.guests[90100].status == 'running'
+    assert audit(db, 'site_recovery.test_cleanup_incomplete')
+
+
+def test_an_old_copy_is_reached_behind_any_number_of_cleaned_tests(two):
+    """Cleaned events kept provider_handles: [] and filled the window of 20 the older
+    events were read in, so the copy of the 22nd test back was never asked for again."""
+    db, a, b, arr = two
+    cleaned = []
+    arr.test_cleanup = lambda handle: cleaned.append(handle['vol']) or {}
+    _test_event(db, 'e00', '2026-12-01T10:00:00', {
+        'test_vmids': [], 'provider_id': 'pure', 'provider_handles': [{'vol': 'oldest'}]})
+    for i in range(1, 23):
+        _test_event(db, f'e{i:02d}', f'2026-12-{1 + i:02d}T10:00:00', {
+            'test_vmids': [], 'provider_id': 'pure', 'provider_handles': []})
+    srw.cleanup_test('p1')
+    assert cleaned == ['oldest']
+    assert 'provider_handles' not in _details(db, 'e00')
+    assert audit(db, 'site_recovery.test_cleanup_complete')
+
+
 def test_the_copies_of_an_earlier_test_are_cleaned_up_too(two):
     db, a, b, arr = two
     cleaned = []
@@ -650,7 +747,8 @@ def test_the_copies_of_an_earlier_test_are_cleaned_up_too(two):
         'test_vmids': [], 'provider_id': 'pure', 'provider_handles': [{'vol': 'second'}]})
     srw.cleanup_test('p1')
     assert sorted(cleaned) == ['first', 'second']
-    assert _details(db, 'e1')['provider_handles'] == [] and _details(db, 'e2')['provider_handles'] == []
+    # nothing left, so neither is read by the next cleanup
+    assert 'provider_handles' not in _details(db, 'e1') and 'provider_handles' not in _details(db, 'e2')
 
 
 def test_test_copies_go_back_to_the_provider_that_made_them(two):
@@ -716,6 +814,20 @@ def test_the_replication_of_a_plan_is_not_switched_while_a_guest_is_failed_over(
     r = admin.put('/api/site-recovery/plans/p1', json={'replication_provider': 'native'})
     assert r.status_code == 200, r.get_json()
     assert any('replication native' in d for d in audit(db, 'site_recovery.plan_updated'))
+
+
+def test_a_plan_whose_test_copies_are_not_cleaned_up_is_not_deleted_with_them(routes):
+    """The handles are on its test events, which go with the plan: nothing could clean the
+    copies up after."""
+    db, a, b, arr, admin = routes
+    _test_event(db, 'e1', '2026-12-20T10:00:00', {
+        'test_vmids': [], 'provider_id': 'pure', 'provider_handles': [{'vol': 'v'}]})
+    r = admin.delete('/api/site-recovery/plans/p1')
+    assert r.status_code == 409 and r.get_json()['code'] == 'SR_TEST_COPIES_LEFT', r.get_json()
+    assert db.query_one("SELECT id FROM site_recovery_plans WHERE id = 'p1'")
+    r = admin.delete('/api/site-recovery/plans/p1?force=1')
+    assert r.status_code == 200, r.get_json()
+    assert any('1 test copies' in d for d in audit(db, 'site_recovery.plan_deleted'))
 
 
 def test_the_events_route_does_not_hand_out_provider_handles(routes):

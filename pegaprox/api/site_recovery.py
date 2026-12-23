@@ -498,6 +498,19 @@ def _provider_switch_refusal(plan):
     return None
 
 
+def _pending_test_copies(plan_id):
+    """How many provider handles the plan's test events still list for a cleanup."""
+    n = 0
+    for ev in get_db().query("SELECT details FROM site_recovery_events WHERE plan_id = ? AND event_type = 'test' "
+                             "AND details LIKE '%provider_handles%'", (plan_id,)) or []:
+        try:
+            handles = (json.loads(ev['details'] or '{}') or {}).get('provider_handles')
+        except (ValueError, TypeError, AttributeError):
+            continue
+        n += len(handles) if isinstance(handles, list) else 0
+    return n
+
+
 def _run_under_way(plan_id):
     """A 409 while a worker of this process is still on the plan, else None. MK Oct 2026 -
     a cancelled run finishes the guest it is on first, and nothing may start beside it."""
@@ -768,6 +781,14 @@ def delete_plan(plan_id):
             return jsonify({'error': 'Plan is currently active. Use force=1 to delete anyway.'}), 409
         logging.warning(f"[SR] Force-deleting plan '{_sl(plan['name'])}' while status={_sl(plan['status'])}")
 
+    # MK Dec 2026 - the copies a test had a replication provider make are known to the plan's
+    # test events only, which go with it: cleaned up first, or left behind on purpose
+    copies = _pending_test_copies(plan_id)
+    if copies and request.args.get('force', '').lower() not in ('1', 'true'):
+        return jsonify({'error': f"{copies} test cop{'y' if copies == 1 else 'ies'} of its replication provider "
+                                 f"are not cleaned up yet: run the test cleanup first, or force=1 to leave "
+                                 f"them behind", 'code': 'SR_TEST_COPIES_LEFT'}), 409
+
     # MK Dec 2026 (#806) - a guest failed over has a copy at the source the plan keeps from
     # running; without the plan nothing would. Fail back or discard first, or force with the
     # plan's name typed
@@ -790,7 +811,8 @@ def delete_plan(plan_id):
 
     usr = getattr(request, 'session', {}).get('user', 'system')
     log_audit(usr, 'site_recovery.plan_deleted', f"Deleted recovery plan '{plan['name']}'"
-              + (f", {held} replication job(s) of failed-over guests disabled" if held else ''))
+              + (f", {held} replication job(s) of failed-over guests disabled" if held else '')
+              + (f", {copies} test copies of its replication provider left behind" if copies else ''))
 
     return jsonify({'message': 'Plan deleted', 'replications_disabled': held})
 
