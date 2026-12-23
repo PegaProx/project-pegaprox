@@ -151,26 +151,25 @@ def _plan_with_vms(plan):
     db = get_db()
     from pegaprox.core.replication_providers import plan_is_external
     external = plan_is_external(plan)
-    provider = None
+    statuses = {}
     if external:
-        from pegaprox.background.site_recovery import _provider_for, _vm_ref
-        provider = _provider_for(plan)
+        # one time budget for the plan, and only the guests at home: a failed-over guest's
+        # replication waits for its failback, as on a native plan
+        from pegaprox.background.site_recovery import provider_statuses
+        statuses = provider_statuses(plan, [v for v in plan['vms'] if not v.get('failed_over')])
     for vm in plan['vms']:
         if external:
             # An unloaded provider must not fall through to a native job this plan
             # used to have. The status stays unavailable until the plugin is back.
-            if provider is None:
-                vm['replication_status'] = 'unavailable'
-                vm['last_replication'] = ''
-                continue
-            try:
-                status = provider.get_status(_vm_ref(vm)) or {}
-            except Exception:
-                status = {}
-            vm['replication_status'] = status.get('state') or 'unavailable'
+            status = statuses.get(vm['id']) or {}
+            vm['replication_status'] = ('held' if vm.get('failed_over') else
+                                        'unavailable' if status.get('error') else
+                                        str(status.get('state') or 'unavailable'))
             vm['last_replication'] = status.get('last_sync') or ''
             if status.get('rpo_seconds') is not None:
                 vm['rpo_seconds'] = status.get('rpo_seconds')
+            if status.get('error'):
+                vm['replication_error'] = str(status['error'])[:300]
             continue
         if vm.get('replication_job_id'):
             repl = db.query_one('SELECT last_run, last_status FROM cross_cluster_replications WHERE id = ?',
@@ -388,8 +387,33 @@ def _resolved_provider(data, plan=None):
     return _provider_choice(kind, provider_id)
 
 
+# MK Dec 2026 - provider_ref is served to every reader of the plan: names a credential goes by
+_REF_SECRET_WORDS = ('password', 'passwd', 'secret', 'token', 'apikey', 'api_key', 'private_key', 'privatekey')
+
+
+def _ref_secret_key(obj, depth=0):
+    """The first key in obj (nested dicts and lists too) that names a credential, else None."""
+    if depth > 20:
+        return '(nested too deep)'
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            low = str(k).lower()
+            if any(w in low for w in _REF_SECRET_WORDS):
+                return str(k)
+            found = _ref_secret_key(v, depth + 1)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _ref_secret_key(v, depth + 1)
+            if found:
+                return found
+    return None
+
+
 def _provider_ref_text(value):
-    """JSON object text, or '' . Raises ValueError when it is not an object or is too large."""
+    """JSON object text, or '' . Raises ValueError when it is not an object, is too large or
+    holds a credential: a provider keeps those in its plugin config, which is masked."""
     if value in (None, ''):
         return ''
     if isinstance(value, str):
@@ -404,7 +428,20 @@ def _provider_ref_text(value):
     text = json.dumps(parsed, separators=(',', ':'))
     if len(text) > 65536:
         raise ValueError('provider_ref is too large')
+    secret = _ref_secret_key(parsed)
+    if secret:
+        raise ValueError(f"provider_ref holds no credential ('{secret[:60]}'): keep it in the provider's plugin config")
     return text
+
+
+def _provider_ref_refusal(user):
+    """MK Dec 2026 - what a provider builds on the DR site at failover comes from provider_ref,
+    and it does so with PegaProx's own access there: written by an admin only."""
+    from pegaprox.utils.rbac import acts_as_admin
+    if acts_as_admin(user):
+        return None
+    return jsonify({'error': 'Only an admin sets provider_ref: a replication provider builds the guest '
+                             'on the DR site from it'}), 403
 
 
 def _replication_job_refusal(plan, vmid, job_id):
@@ -423,6 +460,24 @@ def _replication_job_refusal(plan, vmid, job_id):
     if not job or str(job['vmid']) != str(vmid) or job['source_cluster'] != plan['source_cluster'] \
             or job['target_cluster'] != plan['target_cluster']:
         return "replication_job_id names no replication job of this guest between the plan's clusters"
+    return None
+
+
+def _provider_switch_refusal(plan):
+    """MK Dec 2026 - a 409 while switching the plan's replication would strand something:
+    a failed-over guest comes back the way it went (a failback of a native one migrates, of
+    an external one asks the provider that promoted it), and a test's copies are cleaned up
+    by the provider that made them."""
+    if plan.get('status') in ('running', 'cancelling', 'testing'):
+        return jsonify({'error': 'Its replication is not switched while a run or a test of the plan is on'}), 409
+    busy = _run_under_way(plan['id'])
+    if busy:
+        return busy
+    away = get_db().query("SELECT vmid FROM site_recovery_vms WHERE plan_id = ? AND (failed_over > '' "
+                          "OR sr_phase > '')", (plan['id'],)) or []
+    if away:
+        return jsonify({'error': f"Its replication is not switched while guests are failed over: "
+                                 f"{_vmid_list(r['vmid'] for r in away)}. Fail them back first"}), 409
     return None
 
 
@@ -627,6 +682,10 @@ def update_plan(plan_id):
         _perr, provider_kind, provider_id = _resolved_provider(data, plan)
         if _perr:
             return jsonify({'error': _perr}), 400
+        if (provider_kind, provider_id) != (plan.get('replication_provider') or 'native', plan.get('provider_id') or ''):
+            refused = _provider_switch_refusal(plan)
+            if refused:
+                return refused
         data['replication_provider'] = provider_kind
         data['provider_id'] = provider_id
     allowed = {'name', 'network_mappings', 'storage_mappings', 'auto_failover',
@@ -656,6 +715,11 @@ def update_plan(plan_id):
 
     usr = getattr(request, 'session', {}).get('user', 'system')
     changed = [k for k in allowed if k in data]
+    if 'replication_provider' in data:
+        # which code fails the plan over is worth more than the field name
+        changed = [k for k in changed if k not in ('replication_provider', 'provider_id')]
+        changed.append(f"replication {data['replication_provider']}"
+                       + (f" ({data['provider_id']})" if data.get('provider_id') else ''))
     log_audit(usr, 'site_recovery.plan_updated', f"Updated plan '{plan['name']}': {', '.join(changed)}")
 
     return jsonify({'message': 'Plan updated'})
@@ -790,6 +854,10 @@ def add_plan_vm(plan_id):
         provider_ref = _provider_ref_text(data.get('provider_ref', ''))
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
+    if provider_ref:
+        refused = _provider_ref_refusal(user)
+        if refused:
+            return refused
 
     vm_id = str(uuid.uuid4())[:8]
     db = get_db()
@@ -844,6 +912,11 @@ def update_plan_vm(plan_id, vm_id):
         _jerr = _replication_job_refusal(plan, row['vmid'], data['replication_job_id'])
         if _jerr:
             return jsonify({'error': _jerr}), 400
+    if 'provider_ref' in data:
+        from pegaprox.utils.auth import build_authz_user
+        refused = _provider_ref_refusal(build_authz_user(request.session['user'], request.session))
+        if refused:
+            return refused
     allowed = {'boot_group', 'boot_delay', 'replication_job_id', 'notes', 'vm_name', 'provider_ref'}
     updates = []
     params = []
@@ -1050,6 +1123,10 @@ def check_readiness(plan_id):
 
     has_errors = any(i['severity'] == 'error' for i in issues)
     status = 'failed' if has_errors else 'passed'
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    log_audit(usr, 'site_recovery.readiness_check',
+              f"Readiness of plan '{_sl(plan['name'])}': {status}, {sum(1 for i in issues if i['severity'] == 'error')} "
+              f"error(s), {len(issues)} issue(s)")
 
     return jsonify({
         'status': status,
@@ -1772,6 +1849,13 @@ def _say_authority(plan, picked, side, rows):
                   f"{_vmid_list(v['vmid'] for v in rows)}; their copies at the source are fenced")
         return jsonify({'message': 'The target copies count; the copies at the source are fenced', 'vmids': picked})
     # undo: only a copy on the target that never ran since its failover
+    from pegaprox.core.replication_providers import plan_is_external
+    if plan_is_external(plan):
+        # MK Dec 2026 - the undo makes the target copy a replica again and gives the source
+        # copy back its say; the provider that promoted the storage is not asked. Its way
+        # back is the failback, which asks it to reprotect
+        return jsonify({'error': 'A guest of an external plan goes back by failback: its replication provider '
+                                 'has to turn the storage around', 'code': 'SR_EXTERNAL_UNDO'}), 409
     refused = _refuse_unleased(plan['target_cluster'])
     if refused:
         return refused
@@ -1951,6 +2035,10 @@ def get_plan_events(plan_id):
             ev['details'] = json.loads(ev.get('details', '{}') or '{}')
         except Exception:
             ev['details'] = {}
+        # MK Dec 2026 - what a provider gets back for its test cleanup is the provider's, not
+        # the reader's: how many are left is enough here
+        if isinstance(ev['details'], dict) and 'provider_handles' in ev['details']:
+            ev['details']['provider_handles'] = len(ev['details'].get('provider_handles') or [])
         events.append(ev)
     return jsonify(events)
 

@@ -249,6 +249,14 @@ def _execute_drill(drill_id):
         details = []
         worst_status = 'pass'
         c2 = get_db().conn.cursor()
+        from pegaprox.core.replication_providers import plan_is_external
+        external = plan_is_external(plan)
+        statuses = {}
+        if external:
+            # MK Dec 2026 - the provider says how fresh its copy is; a job link the plan kept
+            # from when it was native says nothing about it
+            from pegaprox.background.site_recovery import provider_statuses
+            statuses = provider_statuses(plan, [v for v in vms if not v.get('failed_over')])
         for vm in vms:
             if vm.get('failed_over'):
                 # running on the target already; its replication waits for the failback, so
@@ -256,11 +264,30 @@ def _execute_drill(drill_id):
                 details.append(f"vmid {vm['vmid']}: failed over, replication waits for its failback")
                 if worst_status != 'fail': worst_status = 'warn'
                 continue
+            if external:
+                from pegaprox.background.site_recovery import status_age
+                st = statuses.get(vm['id']) or {}
+                by = plan.get('provider_id') or 'its provider'
+                age = None if st.get('error') else status_age(st)
+                if st.get('error'):
+                    details.append(f"vmid {vm['vmid']}: {by} gave no status ({str(st['error'])[:120]})")
+                    if worst_status != 'fail': worst_status = 'warn'
+                elif age is None:
+                    details.append(f"vmid {vm['vmid']}: {by} reports no sync age (state {st.get('state') or '?'})")
+                    if worst_status != 'fail': worst_status = 'warn'
+                elif age > 7200:
+                    details.append(f"vmid {vm['vmid']}: {by} last synced {int(age/60)} min ago (>2× RPO)")
+                    worst_status = 'fail'
+                    rpo_breach_seconds = max(rpo_breach_seconds, int(age - 3600))
+                elif age > 3600:
+                    details.append(f"vmid {vm['vmid']}: {by} last synced {int(age/60)} min ago (>RPO)")
+                    if worst_status != 'fail': worst_status = 'warn'
+                    rpo_breach_seconds = max(rpo_breach_seconds, int(age - 3600))
+                else:
+                    details.append(f"vmid {vm['vmid']}: {by} last synced {int(age/60)} min ago, fresh")
+                continue
             jid = vm.get('replication_job_id') or ''
             if not jid:
-                if str(plan.get('replication_provider') or 'native') == 'external':
-                    details.append(f"vmid {vm['vmid']}: replicated by {plan.get('provider_id') or 'its provider'}")
-                    continue
                 details.append(f"vmid {vm['vmid']}: NO replication job linked")
                 if worst_status != 'fail': worst_status = 'warn'
                 continue

@@ -1,12 +1,19 @@
 """External replication: a plan whose replication_provider is 'external' hands its
 failover to a plugin's provider (#680). Native plans do not resolve one.
 
-A provider is plugin code: it belongs to the load that registered it, and every call to it
-is cut off.
+The failover of such a guest does not move it: its copy at the source is stopped and owed
+its fence like an emergency one (#806), the failback releases that fence before the guest
+starts at home and leaves the provider's copy on the DR site stopped and detached. A
+provider is plugin code: every call is cut off, it is looked up again before each step,
+and what it is handed or hands back is checked.
 """
+import json
+
 import gevent
 import pytest
 
+import pegaprox.background.site_recovery as srw
+import pegaprox.background.sr_fence as sr_fence
 from pegaprox.core import replication_providers as rp
 from pegaprox.core.replication_providers import (
     bind_plugin,
@@ -18,6 +25,8 @@ from pegaprox.core.replication_providers import (
     unbind_plugin,
     unregister_replication_provider,
 )
+
+from _sr_two_sites import audit, done, pair, plan, row
 
 
 @pytest.fixture(autouse=True)
@@ -165,7 +174,7 @@ def test_a_provider_call_that_hangs_is_cut_off():
         rp.call(Slow(), 'reprotect_or_failback', {}, {})
 
 
-# --- the failover as the plan carries it -------------------------------------------------------
+# --- the API's checks -------------------------------------------------------------------------
 
 def test_setting_a_plan_back_to_native_clears_its_provider():
     import pegaprox.api.site_recovery as sr
@@ -191,107 +200,67 @@ def test_setting_a_plan_back_to_native_clears_its_provider():
     assert err and 'external' in err
 
 
-class _Mgr:
-    is_connected = True
+def test_a_provider_id_that_is_not_text_is_rejected():
+    import pegaprox.api.site_recovery as sr
+
+    err, _kind, _provider_id = sr._provider_choice('external', 123)
+    assert err and 'string' in err
+    err, kind, provider_id = sr._provider_choice('native', None)
+    assert err is None and kind == 'native' and provider_id == ''
 
 
-def _guest():
-    return {
-        'id': 'p', 'name': 'prod', 'source_cluster': 'a', 'target_cluster': 'b',
-        'network_mappings': {}, 'storage_mappings': {}, 'provider_id': 'pure',
-    }
+def test_a_provider_ref_with_a_credential_in_it_is_refused():
+    import pegaprox.api.site_recovery as sr
+
+    assert sr._provider_ref_text({'volume': 'pod1::vol107', 'config': {'sshkeys': 'ssh-ed25519 AAA'}})
+    for bad in ({'config': {'cipassword': '$5$x'}}, {'array': [{'api_token': 't'}]}, {'Secret': 1}):
+        with pytest.raises(ValueError, match='credential'):
+            sr._provider_ref_text(bad)
 
 
-def _vm():
-    return {'id': 'row', 'vmid': 107, 'vm_type': 'qemu', 'vm_name': 'db', 'provider_ref': ''}
+# --- what a provider answers ----------------------------------------------------------------
+
+def test_a_provider_error_is_one_readiness_issue():
+    assert srw._readiness_issues({'error': 'pod is stretched'}) == [
+        {'severity': 'error', 'msg': 'pod is stretched'}]
+    assert srw._readiness_issues([{'severity': 'warning', 'msg': 'lag'}])[0]['msg'] == 'lag'
 
 
-def test_a_prepare_error_does_not_promote_or_start(monkeypatch):
-    from pegaprox.background import site_recovery as sr
-
-    class Provider:
-        def prepare_failover(self, ctx, ref, mode):
-            return {'error': 'link down'}
-
-        def promote(self, ctx, ref, mode):
-            raise AssertionError('promote ran after prepare failed')
-
-        def ensure_target_vm(self, ctx, ref, mode):
-            raise AssertionError('ensure ran after prepare failed')
-
-    started = []
-    monkeypatch.setattr(sr, '_stop_guest_for_recovery', lambda *args, **kwargs: (True, ''))
-    monkeypatch.setattr(sr, '_start_replicated_vm', lambda *args, **kwargs: started.append(args) or (True, ''))
-    ok, err, moved, started_vmid = sr._external_failover_guest(
-        Provider(), _guest(), 'planned', _Mgr(), _Mgr(), 'a', 'b', _vm(), {}, {})
-    assert ok is False
-    assert err == 'link down'
-    assert moved is False
-    assert started_vmid is None
-    assert started == []
+def test_an_issue_without_a_known_severity_counts_as_an_error():
+    """The readiness route reads i['severity'] and the heartbeat blocks on 'error' only:
+    {'msg': 'not ready'} broke the one and slipped through the other."""
+    assert srw._readiness_issues({'msg': 'not ready'}) == [{'severity': 'error', 'msg': 'not ready'}]
+    assert srw._readiness_issues([{'msg': 'lag', 'severity': 'bad'}, {'msg': 'ok', 'severity': 'info'}]) == [
+        {'severity': 'error', 'msg': 'lag'}, {'severity': 'info', 'msg': 'ok'}]
 
 
-def test_emergency_promotes_without_prepare_and_failback_reprotects(monkeypatch):
-    from pegaprox.background import site_recovery as sr
-
-    calls = []
-
-    class Provider:
-        def prepare_failover(self, ctx, ref, mode):
-            calls.append('prepare')
-
-        def promote(self, ctx, ref, mode):
-            calls.append('promote:' + mode)
-            return {}
-
-        def reprotect_or_failback(self, ctx, ref):
-            calls.append('reprotect')
-            return {}
-
-        def ensure_target_vm(self, ctx, ref, mode):
-            calls.append('ensure:' + mode)
-            return {'vmid': 107, 'vm_type': 'qemu'}
-
-    monkeypatch.setattr(sr, '_stop_guest_for_recovery', lambda *args, **kwargs: (True, ''))
-    monkeypatch.setattr(sr, '_start_replicated_vm', lambda *args, **kwargs: (True, ''))
-    ok, err, moved, started_vmid = sr._external_failover_guest(
-        Provider(), _guest(), 'emergency', _Mgr(), _Mgr(), 'a', 'b', _vm(), {}, {})
-    assert ok is True and err == ''
-    assert moved is True and started_vmid == 107
-    assert calls == ['promote:emergency', 'ensure:emergency']
-
-    calls.clear()
-    ok, err, moved, started_vmid = sr._external_failover_guest(
-        Provider(), _guest(), 'failback', _Mgr(), _Mgr(), 'b', 'a', _vm(), {}, {})
-    assert ok is True and err == ''
-    assert moved is True and started_vmid == 107
-    assert calls == ['reprotect', 'ensure:failback']
+def test_a_test_handle_keeps_only_what_json_can_store():
+    stored = srw._json_handle({'test_vmid': 90107, 'node': 'pve1', 'client': object()})
+    assert stored == {'test_vmid': 90107, 'node': 'pve1'}
+    assert srw._json_handle(None) is None
 
 
-def test_a_missing_target_id_does_not_start_the_source_guest(monkeypatch):
-    from pegaprox.background import site_recovery as sr
+def test_the_status_of_a_plan_has_one_time_budget():
+    """A slow array API makes the plan detail slow once, not once per guest."""
+    asked = []
 
-    class Provider:
-        def promote(self, ctx, ref, mode):
-            return {}
+    class Slow:
+        provider_id = 'pure'
 
-        def ensure_target_vm(self, ctx, ref, mode):
-            return {}
+        def get_status(self, ref):
+            asked.append(ref['vmid'])
+            gevent.sleep(0.2)
+            return {'state': 'ok'}
 
-    started = []
-    monkeypatch.setattr(sr, '_start_replicated_vm', lambda *args, **kwargs: started.append(args) or (True, ''))
-    ok, err, moved, started_vmid = sr._external_failover_guest(
-        Provider(), _guest(), 'emergency', _Mgr(), _Mgr(), 'a', 'b', _vm(), {}, {})
-    assert ok is False
-    assert 'name the guest' in err
-    assert moved is True
-    assert started == []
-    assert started_vmid is None
+    register_replication_provider(Slow())
+    p = {'replication_provider': 'external', 'provider_id': 'pure', 'name': 'p'}
+    vms = [{'id': f'r{i}', 'vmid': 100 + i} for i in range(6)]
+    out = srw.provider_statuses(p, vms, budget=0.3)
+    assert len(asked) <= 2, asked
+    assert sum(1 for v in out.values() if 'not asked' in str(v.get('error'))) >= 4
 
 
 def test_an_unknown_power_state_is_not_treated_as_stopped():
-    from pegaprox.background.site_recovery import _stop_guest_for_recovery
-
     class Response:
         status_code = 200
 
@@ -306,56 +275,505 @@ def test_an_unknown_power_state_is_not_treated_as_stopped():
         def _api_get(self, url, params=None):
             return Response()
 
-    ok, err = _stop_guest_for_recovery(Mgr(), 107, 'qemu')
-    assert ok is False
+    ok, err, was_running = srw._stop_guest_for_recovery(Mgr(), 107, 'qemu')
+    assert ok is False and was_running is False
     assert 'unknown' in err
 
 
-def test_a_provider_error_is_one_readiness_issue():
-    from pegaprox.background.site_recovery import _readiness_issues
+# --- the failover, on two sites ---------------------------------------------------------------
 
-    assert _readiness_issues({'error': 'pod is stretched'}) == [
-        {'severity': 'error', 'msg': 'pod is stretched'}]
-    assert _readiness_issues([{'severity': 'warning', 'msg': 'lag'}])[0]['msg'] == 'lag'
+class Array:
+    """A provider on the two in-memory sites: its copy on the DR site is made by
+    ensure_target_vm from what it has of the guest."""
+    provider_id = 'pure'
+
+    def __init__(self, home, dr, at=None):
+        self.home, self.dr, self.at = home, dr, at
+        self.calls = []
+        self.refuse = {}
+
+    def _step(self, name):
+        self.calls.append(name)
+        return {'error': self.refuse[name]} if name in self.refuse else {}
+
+    def get_status(self, ref):
+        return {'state': 'replicating', 'rpo_seconds': 30}
+
+    def readiness_check(self, ctx, vms):
+        return []
+
+    def prepare_failover(self, ctx, ref, mode):
+        return self._step('prepare')
+
+    def promote(self, ctx, ref, mode):
+        return self._step('promote:' + mode)
+
+    def reprotect_or_failback(self, ctx, ref):
+        self.calls.append(f"recovery_vmid={ref.get('recovery_vmid')}")
+        return self._step('reprotect')
+
+    def ensure_target_vm(self, ctx, ref, mode):
+        self.calls.append('ensure:' + mode)
+        if 'ensure' in self.refuse:
+            return {'error': self.refuse['ensure']}
+        if mode == 'failback':
+            return {'vmid': ref['vmid'], 'vm_type': 'qemu'}
+        at = self.at or ref['vmid']
+        if at not in self.dr.guests:
+            g = self.dr.add(at, status='stopped', onboot=1, nics=0)
+            g.config.update({k: v for k, v in self.home.guests[ref['vmid']].config.items() if k.startswith('net')})
+        return {'vmid': at, 'vm_type': 'qemu'}
 
 
-def test_a_test_guest_of_the_wrong_type_is_not_started(monkeypatch):
-    from pegaprox.background import site_recovery as sr
+@pytest.fixture
+def two(db, monkeypatch):
+    a, b, clock = pair(monkeypatch)
+    monkeypatch.setattr(srw.time, 'sleep', lambda s: gevent.sleep(0))
+    arr = Array(a, b)
+    register_replication_provider(arr)
+    plan(db, [(100, 'qemu', '')])
+    db.execute("UPDATE site_recovery_plans SET replication_provider = 'external', provider_id = 'pure'")
+    return db, a, b, arr
 
+
+def test_a_planned_failover_leaves_the_source_copy_owed_its_fence_and_the_loop_fences_it(two):
+    db, a, b, arr = two
+    g = a.add(100, status='running', onboot=1)
+    srw.execute_failover('p1', 'planned')
+    ev = done(db, 'planned')
+    assert ev['status'] == 'completed', ev
+    assert arr.calls == ['prepare', 'promote:planned', 'ensure:planned']
+    r = row(db, 100)
+    assert (r['failed_over'], r['failed_over_vmid'], r['fence_state'], r['target_started']) == \
+           ('planned', 100, 'owed', 1)
+    assert g.status == 'stopped' and b.guests[100].status == 'running'
+    assert sr_fence.TAG_ACTIVE in b.guests[100].tags
+    # the copy at the source is fenced by the loop, and nothing brings it back
+    sr_fence.tick()
+    assert row(db, 100)['fence_state'] == 'fenced'
+    assert g.config['onboot'] == 0 and g.link_up() == [] and sr_fence.TAG_FENCED in g.tags
+    a.boot()
+    assert g.status == 'stopped', 'the copy at the source came back beside the one on the DR site'
+
+
+def test_a_prepare_refusal_takes_the_mark_back_and_starts_the_source_again(two):
+    db, a, b, arr = two
+    g = a.add(100, status='running')
+    arr.refuse['prepare'] = 'link down'
+    srw.execute_failover('p1', 'planned')
+    ev = done(db, 'planned')
+    assert ev['details']['100']['error'] == 'link down'
+    assert arr.calls == ['prepare']
+    r = row(db, 100)
+    assert (r['failed_over'], r['fence_state']) == ('', '')
+    assert g.status == 'running' and 100 not in b.guests
+
+
+def test_a_source_that_does_not_start_again_is_said(two):
+    db, a, b, arr = two
+    a.add(100, status='running')
+    arr.refuse['prepare'] = 'link down'
+    a.refuse[('POST', '/qemu/100/status/start')] = (500, 'no free memory')
+    srw.execute_failover('p1', 'planned')
+    err = done(db, 'planned')['details']['100']['error']
+    assert err.startswith('link down') and 'could not be started again' in err and 'no free memory' in err
+
+
+def test_the_restart_goes_by_what_the_stop_saw(two, monkeypatch):
+    """A first look at the source that fails must not make the rollback skip the restart
+    of a guest the stop then found running and shut down."""
+    db, a, b, arr = two
+    g = a.add(100, status='running')
+    arr.refuse['prepare'] = 'link down'
+    real = srw._guest_observed
+    looks = []
+
+    def flaky(mgr, vmid):
+        looks.append(vmid)
+        return ('unknown', None) if len(looks) == 1 and mgr is a else real(mgr, vmid)
+
+    monkeypatch.setattr(srw, '_guest_observed', flaky)
+    srw.execute_failover('p1', 'planned')
+    done(db, 'planned')
+    assert g.status == 'running', 'the guest was left stopped after the refusal'
+
+
+def test_a_provider_unloaded_during_the_run_is_not_called_again(two):
+    db, a, b, arr = two
+    g = a.add(100, status='running')
+
+    def prepare(ctx, ref, mode):
+        arr.calls.append('prepare')
+        unregister_replication_provider('pure')
+        return {}
+
+    arr.prepare_failover = prepare
+    srw.execute_failover('p1', 'planned')
+    err = done(db, 'planned')['details']['100']['error']
+    assert 'not loaded any more' in err
+    assert arr.calls == ['prepare'], 'the unloaded provider was asked to promote'
+    assert row(db, 100)['failed_over'] == '' and g.status == 'running'
+
+
+def test_a_step_after_promote_keeps_the_mark_and_tells_an_admin(two):
+    db, a, b, arr = two
+    a.add(100, status='stopped')
+    arr.refuse['ensure'] = 'pod is offline'
+    srw.execute_failover('p1', 'emergency')
+    ev = done(db, 'emergency')
+    assert 'pod is offline' in ev['details']['100']['error']
+    r = row(db, 100)
+    assert r['failed_over'] == 'emergency' and r['fence_state'] in ('owed', 'fenced')
+    assert any('pod is offline' in d for d in audit(db, 'site_recovery.external_incomplete'))
+
+
+def test_a_promote_that_hangs_is_cut_off_and_the_guest_stays_failed_over(two, monkeypatch):
+    db, a, b, arr = two
+    a.add(100, status='stopped')
+    monkeypatch.setattr(rp, 'STEP_TIMEOUT', 0.05)
+
+    def promote(ctx, ref, mode):
+        gevent.sleep(5)
+        return {}
+
+    arr.promote = promote
+    srw.execute_failover('p1', 'emergency')
+    ev = done(db, 'emergency', timeout=4)
+    assert 'did not answer' in ev['details']['100']['error']
+    assert row(db, 100)['failed_over'] == 'emergency'
+
+
+def test_an_emergency_failover_fences_a_reachable_stopped_source_before_promote(two):
+    db, a, b, arr = two
+    g = a.add(100, status='stopped', onboot=1)
+    fenced_at_promote = []
+
+    def promote(ctx, ref, mode):
+        fenced_at_promote.append((g.config.get('onboot'), sr_fence.TAG_FENCED in g.tags))
+        arr.calls.append('promote:' + mode)
+        return {}
+
+    arr.promote = promote
+    srw.execute_failover('p1', 'emergency')
+    assert done(db, 'emergency')['status'] == 'completed'
+    assert arr.calls == ['promote:emergency', 'ensure:emergency'], 'emergency asked for prepare'
+    assert fenced_at_promote == [(0, True)], 'the source copy was not fenced before promote'
+    assert row(db, 100)['fence_state'] == 'fenced'
+
+
+def test_another_plans_guest_is_not_failed_over_by_an_external_plan(two):
+    db, a, b, arr = two
+    a.add(100, status='running')
+    plan(db, [(100, 'qemu', '')], plan_id='p2', name='other plan')
+    db.execute("UPDATE site_recovery_vms SET failed_over = 'planned', fence_state = 'gone' WHERE plan_id = 'p2'")
+    srw.execute_failover('p1', 'planned')
+    err = done(db, 'planned')['details']['100']['error']
+    assert "'other plan' has this guest failed over" in err
+    assert arr.calls == []
+
+
+def test_a_failback_waits_for_the_source_copy_to_be_seen_fenced(two):
+    db, a, b, arr = two
+    a.add(100, status='running')
+    srw.execute_failover('p1', 'planned')
+    done(db, 'planned')
+    arr.calls.clear()
+    srw.execute_failover('p1', 'failback')
+    err = done(db, 'failback')['details']['100']['error']
+    assert 'fenced first' in err
+    assert arr.calls == [] and b.guests[100].status == 'running'
+
+
+def test_a_failback_releases_the_fence_at_home_and_leaves_the_dr_copy_detached(two):
+    db, a, b, arr = two
+    g = a.add(100, status='running', onboot=1)
+    a.add_ha(100, state='started')
+    srw.execute_failover('p1', 'planned')
+    done(db, 'planned')
+    sr_fence.tick()
+    assert row(db, 100)['fence_state'] == 'fenced' and g.link_up() == []
+    arr.calls.clear()
+    srw.execute_failover('p1', 'failback')
+    ev = done(db, 'failback')
+    assert ev['status'] == 'completed', ev
+    assert arr.calls == ['recovery_vmid=100', 'reprotect', 'ensure:failback']
+    r = row(db, 100)
+    assert (r['failed_over'], r['fence_state'], r['source_restore']) == ('', '', '')
+    # home: as it was before the fence, and running
+    assert g.status == 'running' and g.config['onboot'] == 1 and g.link_up() == ['net0']
+    assert sr_fence.TAG_FENCED not in g.tags and a.ha['vm:100']['state'] == 'started'
+    # the provider's copy on the DR site: stopped, and nothing brings it back by itself
+    dr = b.guests[100]
+    assert dr.status == 'stopped' and dr.config['onboot'] == 0
+    assert sr_fence.TAG_DETACHED in dr.tags and sr_fence.TAG_ACTIVE not in dr.tags
+    b.boot()
+    assert dr.status == 'stopped'
+    assert any('is home' in d for d in audit(db, 'site_recovery.failback_guest'))
+
+
+def test_the_failback_goes_by_the_vmid_the_provider_named(two):
+    """The provider made the DR copy as 9100: that is the one the failback stops and asks
+    about, not a guest 100 on the DR site that is somebody else's."""
+    db, a, b, arr = two
+    a.add(100, status='running')
+    other = b.add(100, status='running')
+    arr.at = 9100
+    srw.execute_failover('p1', 'planned')
+    assert done(db, 'planned')['status'] == 'completed'
+    assert row(db, 100)['failed_over_vmid'] == 9100 and b.guests[9100].status == 'running'
+    sr_fence.tick()
+    srw.execute_failover('p1', 'failback')
+    assert done(db, 'failback')['status'] == 'completed'
+    assert 'recovery_vmid=9100' in arr.calls
+    assert other.status == 'running', 'the failback stopped another guest on the DR site'
+    assert b.guests[9100].status == 'stopped'
+
+
+# --- the test failover and its cleanup ----------------------------------------------------------
+
+class _TestMgr:
+    is_connected = True
+
+    def __init__(self):
+        self.started = []
+
+    def vm_action(self, node, vmid, vm_type, action):
+        self.started.append((vmid, vm_type))
+        return {'success': True}
+
+
+def _plan_ext(**kw):
+    p = {'id': 'p', 'name': 'prod', 'source_cluster': 'a', 'target_cluster': 'b', 'network_mappings': {},
+         'storage_mappings': {}, 'provider_id': 'pure', 'replication_provider': 'external'}
+    p.update(kw)
+    return p
+
+
+def _vm():
+    return {'id': 'row', 'vmid': 107, 'vm_type': 'qemu', 'vm_name': 'db', 'provider_ref': ''}
+
+
+def test_a_test_guest_whose_isolation_failed_is_not_started_and_its_handle_is_kept(monkeypatch):
+    class Provider:
+        def test_prepare(self, ctx, ref):
+            return {'test_vmid': 90107, 'node': 'pve1', 'vm_type': 'qemu', 'name': 'SR-TEST-db', 'vol': 'v1'}
+
+    monkeypatch.setattr(srw, '_disconnect_test_nics', lambda *a, **k: {'ok': False, 'error': 'config unreadable'})
+    mgr = _TestMgr()
+    outcome, handle = srw._external_test_guest(Provider(), _plan_ext(test_disconnect_nics=True), mgr, _vm())
+    assert outcome['success'] is False and 'isolation failed' in outcome['error']
+    assert mgr.started == [] and handle['vol'] == 'v1'
+
+
+def test_a_container_test_guest_says_it_is_on_the_live_network():
+    """As on the native path: link_down has no counterpart for a container, the test CT
+    starts and the result says so."""
     class Provider:
         def test_prepare(self, ctx, ref):
             return {'test_vmid': 90107, 'node': 'pve1', 'vm_type': 'lxc', 'name': 'SR-TEST-web'}
 
-    started = []
-    monkeypatch.setattr(sr, '_disconnect_test_nics', lambda *a, **k: {'ok': True})
-
-    class Mgr:
-        is_connected = True
-
-        def vm_action(self, node, vmid, vm_type, action):
-            started.append(vm_type)
-            return {'success': True}
-
-    plan = _guest()
-    plan['test_disconnect_nics'] = True
-    outcome, handle = sr._external_test_guest(Provider(), plan, Mgr(), _vm())
-    assert outcome['success'] is True
-    assert started == ['lxc']
+    mgr = _TestMgr()
+    outcome, handle = srw._external_test_guest(Provider(), _plan_ext(test_disconnect_nics=True), mgr, _vm())
+    assert outcome['success'] is True and mgr.started == [(90107, 'lxc')]
+    assert 'live network' in outcome['warning']
     assert handle['test_vmid'] == 90107
 
 
-def test_a_provider_id_that_is_not_text_is_rejected():
-    import pegaprox.api.site_recovery as sr
+def test_a_test_failover_passes_over_a_failed_over_guest(two):
+    db, a, b, arr = two
+    a.add(100, status='running')
+    db.execute("UPDATE site_recovery_vms SET failed_over = 'planned', fence_state = 'owed'")
+    prepared = []
+    arr.test_prepare = lambda ctx, ref: prepared.append(ref['vmid']) or {'error': 'should not be asked'}
+    srw.execute_test_failover('p1')
+    ev = done(db, 'test')
+    assert ev['details']['results']['100']['skipped'] is True
+    assert prepared == [], 'a test copy of a guest that runs on the DR site was asked for'
 
-    err, _kind, _provider_id = sr._provider_choice('external', 123)
-    assert err and 'string' in err
-    err, kind, provider_id = sr._provider_choice('native', None)
-    assert err is None and kind == 'native' and provider_id == ''
+
+def _test_event(db, ev_id, at, details):
+    db.execute("INSERT INTO site_recovery_events (id, plan_id, event_type, status, started_at, details) "
+               "VALUES (?, 'p1', 'test', 'completed', ?, ?)", (ev_id, at, json.dumps(details)))
 
 
-def test_a_test_handle_keeps_only_what_json_can_store():
-    from pegaprox.background.site_recovery import _json_handle
+def _details(db, ev_id):
+    return json.loads(db.query_one('SELECT details FROM site_recovery_events WHERE id = ?', (ev_id,))['details'])
 
-    stored = _json_handle({'test_vmid': 90107, 'node': 'pve1', 'client': object()})
-    assert stored == {'test_vmid': 90107, 'node': 'pve1'}
-    assert _json_handle(None) is None
+
+def test_a_provider_copy_waits_while_its_test_guest_is_still_there(two):
+    db, a, b, arr = two
+    cleaned = []
+    arr.test_cleanup = lambda handle: cleaned.append(handle['test_vmid']) or {}
+    b.add(90100, status='stopped', name='SR-TEST-guest100')
+    b.add(90101, status='stopped', name='SR-TEST-guest101')
+
+    def delete_vm(node, vmid, vm_type, purge=True):
+        if vmid == 90100:
+            return {'success': False, 'error': 'locked'}
+        b.guests.pop(vmid)
+        return {'success': True}
+
+    b.delete_vm = delete_vm
+    _test_event(db, 'e1', '2026-12-20T10:00:00', {
+        'test_vmids': [{'vmid': 90100, 'vm_type': 'qemu'}, {'vmid': 90101, 'vm_type': 'qemu'}],
+        'provider_id': 'pure', 'provider_handles': [{'test_vmid': 90100}, {'test_vmid': 90101}]})
+    srw.cleanup_test('p1')
+    assert cleaned == [90101], 'the copy under a test guest that is still there was released'
+    left = _details(db, 'e1')
+    assert left['provider_handles'] == [{'test_vmid': 90100}] and 90100 in b.guests
+
+
+def test_the_copies_of_an_earlier_test_are_cleaned_up_too(two):
+    db, a, b, arr = two
+    cleaned = []
+    arr.test_cleanup = lambda handle: cleaned.append(handle['vol']) or {}
+    _test_event(db, 'e1', '2026-12-20T10:00:00', {
+        'test_vmids': [], 'provider_id': 'pure', 'provider_handles': [{'vol': 'first'}]})
+    _test_event(db, 'e2', '2026-12-20T11:00:00', {
+        'test_vmids': [], 'provider_id': 'pure', 'provider_handles': [{'vol': 'second'}]})
+    srw.cleanup_test('p1')
+    assert sorted(cleaned) == ['first', 'second']
+    assert _details(db, 'e1')['provider_handles'] == [] and _details(db, 'e2')['provider_handles'] == []
+
+
+def test_test_copies_go_back_to_the_provider_that_made_them(two):
+    db, a, b, arr = two
+    asked = []
+    arr.test_cleanup = lambda handle: asked.append(handle) or {}
+    db.execute("UPDATE site_recovery_plans SET provider_id = 'other'")
+    _test_event(db, 'e1', '2026-12-20T10:00:00', {
+        'test_vmids': [], 'provider_id': 'pure', 'provider_handles': [{'vol': 'v'}]})
+    srw.cleanup_test('p1')
+    assert asked == [{'vol': 'v'}]
+    unregister_replication_provider('pure')
+    _test_event(db, 'e2', '2026-12-20T11:00:00', {
+        'test_vmids': [], 'provider_id': 'pure', 'provider_handles': [{'vol': 'w'}]})
+    srw.cleanup_test('p1')
+    assert _details(db, 'e2')['provider_handles'] == [{'vol': 'w'}]
+    assert audit(db, 'site_recovery.test_cleanup_incomplete')
+
+
+# --- the routes -------------------------------------------------------------------------------
+
+@pytest.fixture
+def routes(api, seed, monkeypatch):
+    a, b, clock = pair(monkeypatch)
+    arr = Array(a, b)
+    register_replication_provider(arr)
+    db = seed.db
+    plan(db, [(100, 'qemu', '')])
+    db.execute("UPDATE site_recovery_plans SET replication_provider = 'external', provider_id = 'pure'")
+    admin = api.as_user(seed.user('root', role='admin'))
+    return db, a, b, arr, admin
+
+
+def test_only_an_admin_writes_provider_ref(routes, api, seed):
+    db, a, b, arr, admin = routes
+    a.add(101, status='stopped')
+    a.add(102, status='stopped')
+    op = api.as_user(seed.user('drop', role='user',
+                               permissions=['site_recovery.manage', 'site_recovery.view', 'vm.view']))
+    ref = {'volume': 'pod1::vol101', 'config': {'args': '-device foo'}}
+    r = op.post('/api/site-recovery/plans/p1/vms', json={'vmid': 101, 'provider_ref': ref})
+    assert r.status_code == 403 and 'Only an admin sets provider_ref' in r.get_json()['error'], r.get_json()
+    r = op.put('/api/site-recovery/plans/p1/vms/p1-100', json={'provider_ref': ref})
+    assert r.status_code == 403 and 'Only an admin sets provider_ref' in r.get_json()['error'], r.get_json()
+    assert row(db, 100)['provider_ref'] == ''
+    # the same operator adds a guest without one, and an admin sets it
+    assert op.post('/api/site-recovery/plans/p1/vms', json={'vmid': 102}).status_code == 201
+    r = admin.put('/api/site-recovery/plans/p1/vms/p1-100', json={'provider_ref': {'volume': 'pod1::vol100'}})
+    assert r.status_code == 200, r.get_json()
+    assert 'vol100' in row(db, 100)['provider_ref']
+
+
+def test_the_replication_of_a_plan_is_not_switched_while_a_guest_is_failed_over(routes):
+    db, a, b, arr, admin = routes
+    db.execute("UPDATE site_recovery_vms SET failed_over = 'planned', fence_state = 'owed'")
+    r = admin.put('/api/site-recovery/plans/p1', json={'replication_provider': 'native'})
+    assert r.status_code == 409 and 'failed over' in r.get_json()['error']
+    r = admin.put('/api/site-recovery/plans/p1', json={'provider_id': 'other'})
+    assert r.status_code == 409
+    # a field of its own still goes
+    assert admin.put('/api/site-recovery/plans/p1', json={'name': 'DR plan 2'}).status_code == 200
+    db.execute("UPDATE site_recovery_vms SET failed_over = '', fence_state = ''")
+    r = admin.put('/api/site-recovery/plans/p1', json={'replication_provider': 'native'})
+    assert r.status_code == 200, r.get_json()
+    assert any('replication native' in d for d in audit(db, 'site_recovery.plan_updated'))
+
+
+def test_the_events_route_does_not_hand_out_provider_handles(routes):
+    db, a, b, arr, admin = routes
+    _test_event(db, 'e1', '2026-12-20T10:00:00', {
+        'test_vmids': [], 'provider_id': 'pure', 'provider_handles': [{'vol': 'v', 'array': 'fa1'}]})
+    r = admin.get('/api/site-recovery/plans/p1/events')
+    assert r.status_code == 200
+    details = r.get_json()[0]['details']
+    assert details['provider_handles'] == 1 and 'fa1' not in r.get_data(as_text=True)
+
+
+def test_an_external_failover_is_not_undone_behind_its_provider(routes):
+    db, a, b, arr, admin = routes
+    db.execute("UPDATE site_recovery_vms SET failed_over = 'emergency', fence_state = 'owed'")
+    r = admin.post('/api/site-recovery/plans/p1/authority',
+                   json={'vmids': [100], 'side': 'source', 'confirm': 'DR plan'})
+    assert r.status_code == 409 and r.get_json().get('code') == 'SR_EXTERNAL_UNDO', r.get_json()
+    assert row(db, 100)['failed_over'] == 'emergency'
+
+
+def test_a_readiness_check_is_audited_with_what_the_provider_said(routes):
+    db, a, b, arr, admin = routes
+    a.add(100, status='running')
+    arr.readiness_check = lambda ctx, vms: [{'msg': 'pod not in sync'}]
+    r = admin.post('/api/site-recovery/plans/p1/readiness')
+    assert r.status_code == 200, r.get_json()
+    body = r.get_json()
+    assert body['status'] == 'failed'
+    assert {'severity': 'error', 'msg': 'pod not in sync'} in body['issues']
+    assert any("'DR plan': failed" in d for d in audit(db, 'site_recovery.readiness_check'))
+
+
+def test_the_plan_detail_shows_what_the_provider_says_and_not_an_old_job(routes):
+    db, a, b, arr, admin = routes
+    db.execute("UPDATE site_recovery_vms SET replication_job_id = 'old-native-job'")
+    r = admin.get('/api/site-recovery/plans/p1')
+    assert r.status_code == 200, r.get_json()
+    vm = r.get_json()['vms'][0]
+    assert (vm['replication_status'], vm['rpo_seconds']) == ('replicating', 30)
+    unregister_replication_provider('pure')
+    vm = admin.get('/api/site-recovery/plans/p1').get_json()['vms'][0]
+    assert vm['replication_status'] == 'unavailable' and 'not loaded' in vm['replication_error']
+
+
+# --- the DR drill -----------------------------------------------------------------------------
+
+@pytest.mark.parametrize('status,check,line', [
+    ({'state': 'replicating', 'rpo_seconds': 120}, 'pass', 'last synced 2 min ago, fresh'),
+    ({'state': 'replicating', 'rpo_seconds': 9000}, 'fail', '(>2× RPO)'),
+    ({'state': 'replicating'}, 'warn', 'reports no sync age'),
+    (None, 'warn', 'gave no status'),
+])
+def test_a_drill_asks_the_provider_how_fresh_its_copy_is(db, status, check, line):
+    """A job link the plan kept from when it was native says nothing about it, and an
+    unloaded provider is no pass."""
+    import pegaprox.api.dr_drill as drill
+
+    class Provider:
+        provider_id = 'pure'
+
+        def get_status(self, ref):
+            return status
+
+    if status is not None:
+        register_replication_provider(Provider())
+    db.execute("INSERT INTO site_recovery_plans (id, group_id, name, source_cluster, target_cluster, "
+               "replication_provider, provider_id) VALUES ('p1', 'g1', 'Plan p1', 'cluster_1', 'cluster_2', "
+               "'external', 'pure')")
+    db.execute("INSERT INTO site_recovery_vms (id, plan_id, vmid, vm_name, boot_group, replication_job_id) "
+               "VALUES ('p1-100', 'p1', 100, 'vm100', 0, 'old-native-job')")
+    db.execute("INSERT INTO dr_drills (id, plan_id, plan_name, started_at, status, started_by) "
+               "VALUES ('d1', 'p1', 'Plan p1', datetime('now'), 'running', 'root')")
+    drill._execute_drill('d1')
+    got = db.query_one("SELECT status, detail FROM dr_drill_checks WHERE drill_id = 'd1' "
+                       "AND name = 'freshness_per_vm'")
+    assert got['status'] == check, got['detail']
+    assert line in got['detail'] and 'not found' not in got['detail']
