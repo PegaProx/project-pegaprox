@@ -58,6 +58,21 @@ INCUS_ENDPOINTS = frozenset((
     'nodes.get_node_tasks_api',
     'nodes.get_node_task_log_api',
     'nodes.get_node_task_status_api',
+    # MK Dec 2026 - the alerts of the cluster and its top guests: rows of our own database
+    # (rules, firing incidents, mutes, channels) and the guest list of the cache, so the
+    # alerts the background engine raises for an Incus cluster are seen, set and muted
+    # like any other cluster's. The affinity rules are the balancer's and stay out
+    'alerts.get_cluster_alerts',
+    'alerts.create_cluster_alert',
+    'alerts.update_cluster_alert',
+    'alerts.delete_cluster_alert',
+    'alerts.get_active_alerts',
+    'alerts.ack_active_alert',
+    'alerts.list_alert_mutes',
+    'alerts.create_alert_mute',
+    'alerts.delete_alert_mute',
+    'alerts.list_cluster_alert_channels',
+    'alerts.get_cluster_top_vms',
 ))
 
 # cluster id -> the IncusManagers built for it that are still alive. The gate asks the

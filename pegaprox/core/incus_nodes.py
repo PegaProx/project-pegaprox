@@ -24,8 +24,8 @@ use of its cores (cpu_basis 'guests'), and so are its network rates.
 from urllib.parse import unquote
 
 from pegaprox.core.incus_client import (
-    IncusCertChanged, IncusError, LIST_CAP, api_path, bare_host, member_path, target_refusal, valid_host,
-    valid_member, valid_project,
+    IncusCertChanged, IncusError, LIST_CAP, api_path, bare_host, member_path, parse_address, target_refusal,
+    url_host, valid_host, valid_member, valid_project,
 )
 
 STANDALONE = 'none'                 # what Incus calls the member of a standalone server
@@ -131,6 +131,49 @@ class IncusNodesMixin:
                 held = self._cache.get(key) or {}
                 for gone in [n for n in held if n not in names]:
                     held.pop(gone, None)
+        self._learn_member_hosts(members)
+
+    def _learn_member_hosts(self, members):
+        """MK Dec 2026 - a trust token names the member it was made on and no other, so a
+        cluster added with one knew a single address and went offline with that member while
+        the others served on (lab, 23.12.). Every member answers with the cluster certificate
+        the pin holds, so their addresses become fallback hosts, as the nodes of a Proxmox VE
+        cluster do (manager._auto_discover_fallback_hosts): added, never dropped (one the admin
+        set stays where it is), by member_node_ip's rule of what PegaProx dials, up to the
+        hosts a connect tries, and stored where this instance acts (save_config writes
+        nothing on a standby)."""
+        if not self._clustered():
+            return
+        from pegaprox.core.incus import MAX_HOSTS
+        port = self._port()
+        have = [h for h in (getattr(self.config, 'fallback_hosts', None) or []) if isinstance(h, str)]
+        known = set()
+        for item in [getattr(self.config, 'host', '')] + have:
+            hp = parse_address(item, default_port=port) if isinstance(item, str) else None
+            if hp is not None:
+                known.add(hp)
+        new = []
+        for m in members:
+            host = self.member_node_ip(m['name'])
+            url = m.get('url') or ''
+            if not host or not url.startswith('https://'):
+                continue
+            hp = parse_address(url[len('https://'):].split('/', 1)[0], default_port=port)
+            if hp is None or hp[0] != host or hp in known:
+                continue
+            known.add(hp)
+            new.append(host if hp[1] == port else f'{url_host(host)}:{hp[1]}')
+        new = new[:max(0, MAX_HOSTS - 1 - len(have))]
+        if not new:
+            return
+        self.config.fallback_hosts = have + new
+        self.logger.info(f"Members as fallback hosts: {', '.join(new)}")
+        try:
+            from pegaprox.core.config import save_config
+            save_config(only=self.id)
+        except Exception as e:
+            # a standby, or a manager no registry holds: they are used from memory
+            self.logger.debug(f'the fallback hosts are not stored: {e}')
 
     def _reachable_members(self):
         return [m for m in self._cache.get('members') or () if m['status'] != 'Offline']

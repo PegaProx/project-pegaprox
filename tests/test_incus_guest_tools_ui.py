@@ -291,3 +291,33 @@ def test_runtime_cloud_a_guest_and_a_host_of_an_incus_cluster(open_app, kind):
     else:
         assert 'Reboot Node' in items and 'Maintenance mode' in items, items
     assert not app.errors, app.errors
+
+
+# --- found in the lab (23.12.): what the balancer and the forecast say of an Incus cluster -----
+
+def test_runtime_corporate_redesigned_the_capacity_outlook_says_not_yet_and_asks_nothing(open_app):
+    """The forecast route refuses an Incus cluster, and the card of the overview said
+    loading for good, asking again every minute."""
+    app = open_app(layout='corporate-redesigned')
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Lab').first.click()
+    card = page.locator('.corp-overview-card', has_text='Capacity Outlook').first
+    card.wait_for(timeout=10000)
+    assert _wait(page, lambda: 'not available for Incus yet' in card.inner_text()), card.inner_text()
+    page.wait_for_timeout(500)
+    assert not [p for m, p in app.server.refused if p.endswith('/insights/forecast')], app.server.refused
+
+
+def test_runtime_modern_the_balancer_badges_are_not_on_an_incus_cluster(open_app):
+    """Dry and Auto are the balancer's: shown for the Proxmox VE cluster, not for Incus."""
+    from test_ha_ui import CLUSTER
+    from test_incus_cluster_views_ui import INCUS
+    app = open_app(layout='modern', clusters=[dict(CLUSTER, dry_run=True, auto_migrate=True),
+                                              dict(INCUS, dry_run=True, auto_migrate=True)])
+    page = app.page
+    page.get_by_text('Lab', exact=True).first.wait_for(timeout=8000)
+    badges = page.evaluate('''() => Array.from(document.querySelectorAll('span'))
+        .filter(s => ['Dry', 'Auto'].includes(s.textContent.trim()) && s.offsetParent)
+        .map(s => { let c = s; while (c && !/Testi|Lab/.test(c.textContent.replace(/Dry|Auto/g, ''))) c = c.parentElement;
+                    return [s.textContent.trim(), /Lab/.test(c ? c.textContent : '') && !/Testi/.test(c ? c.textContent : '') ? 'Lab' : 'Testi']; })''')
+    assert sorted(badges) == [['Auto', 'Testi'], ['Dry', 'Testi']], badges
