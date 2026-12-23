@@ -508,6 +508,7 @@ def test_every_ocfs2_route_has_the_ha_rule_and_the_permissions_it_documents(worl
         f'{p}/datastores/<storeid>/evacuate': {'POST'}, f'{p}/domain/nodes/<node>/rejoin': {'POST'},
         '/api/ocfs2/kernels': {'GET', 'POST'}, '/api/ocfs2/kernels/<kernel>': {'DELETE'},
         f'{p}/datastores/<storeid>/options': {'PUT'}, f'{p}/drive-fix': {'POST'}, f'{p}/guests-recover': {'POST'},
+        f'{p}/vm-guard': {'POST'},
         f'{p}/fast-clone': {'GET'}, f'{p}/fast-clone/<job_id>': {'GET'},
         f'{p}/datastores/<storeid>/locks': {'GET'}, f'{p}/datastores/<storeid>/volumes': {'GET'},
         f'{p}/datastores/<storeid>/fsck': {'POST'}, f'{p}/datastores/<storeid>/slots': {'POST'},

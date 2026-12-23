@@ -52,7 +52,8 @@ NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$')
 
 VOLUME_KEYS = {'qemu': re.compile(r'^(?:(?:ide|sata|scsi|virtio)\d+|efidisk0|tpmstate0|unused\d+)$'),
                'lxc': re.compile(r'^(?:rootfs|mp\d+|unused\d+)$')}
-PATH_STORAGES = ('dir', 'nfs', 'cifs', 'glusterfs', 'cephfs', 'btrfs')
+# cetrafs: the experimental plugin is a directory storage on a shared LUN, its qcow2 keep their snapshots
+PATH_STORAGES = ('dir', 'nfs', 'cifs', 'glusterfs', 'cephfs', 'btrfs', 'cetrafs')
 _SIZE_RE = re.compile(r'^(\d+(?:\.\d+)?)([KMGT]?)$', re.I)
 _UNITS = {'': 1, 'K': 1024, 'M': 1024 ** 2, 'G': 1024 ** 3, 'T': 1024 ** 4}
 
@@ -100,6 +101,53 @@ def guest_volumes(cfg, vm_type):
                     'flagged_shared': opts.get('shared') in ('1', 'on', 'yes', 'true'),
                     'size': size_bytes(opts.get('size'))})
     return out
+
+
+# MK Dec 2026 - pve-manager 9.2.33 brought the guest identity: a guest that ran on such a node
+# carries a uid in its meta, and Proxmox VE moves it to a node below that version neither live
+# nor offline ("node 'pve1' runs Proxmox VE 9.2.25, keeping the guest identity requires 9.2.33 or
+# newer - upgrade the node first", from the source node). The node versions come from the node
+# status the live view keeps (pveversion), so no node is asked for it
+GUEST_IDENTITY_PVE = (9, 2, 33)
+_PVE_MANAGER = re.compile(r'pve-manager/(\d+)\.(\d+)[.-](\d+)')
+
+
+def node_pve_version(row):
+    """(major, minor, patch) of pve-manager a node status row names, None where it names none."""
+    m = _PVE_MANAGER.search(str((row or {}).get('pveversion') or '')) if isinstance(row, dict) else None
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def identity_targets(source, nodes):
+    """{node: version} of the nodes in `nodes` (node status rows) below GUEST_IDENTITY_PVE, where
+    `source` runs it or newer: the ones a guest of `source` with an identity cannot move to."""
+    nodes = nodes if isinstance(nodes, dict) else {}
+    have = node_pve_version(nodes.get(source))
+    if have is None or have < GUEST_IDENTITY_PVE:
+        return {}
+    out = {}
+    for n, row in nodes.items():
+        v = node_pve_version(row)
+        if n != source and v is not None and v < GUEST_IDENTITY_PVE:
+            out[n] = v
+    return out
+
+
+def has_guest_identity(cfg):
+    """Whether a guest config carries the guest identity of pve-manager 9.2.33 and newer."""
+    meta = (cfg or {}).get('meta') if isinstance(cfg, dict) else None
+    return any(p.strip().startswith('uid=') for p in str(meta or '').split(','))
+
+
+def identity_refusal(cfg, source, target, nodes):
+    """Why Proxmox VE refuses to move the guest of `cfg` from `source` to `target`, live and
+    offline alike, None where it does not or the versions in `nodes` do not tell."""
+    v = identity_targets(source, nodes).get(target)
+    if v is None or not has_guest_identity(cfg):
+        return None
+    return (f"It carries the guest identity of Proxmox VE {'.'.join(map(str, GUEST_IDENTITY_PVE))} and newer, and "
+            f"{target} runs {'.'.join(map(str, v))}: Proxmox VE refuses to move it there, live and offline alike - "
+            f"upgrade {target} first")
 
 
 def guest_nics(cfg):
@@ -1018,6 +1066,10 @@ def _intra_checks(side, sim, gv, t, online, with_local_disks, override=()):
                                  'not checked', args={})
         _place(sim, gv, t, (), override)
         return
+    # Proxmox VE refuses it in the call, live and offline alike
+    why = identity_refusal(gv.cfg, gv.node, t, nodes)
+    if why:
+        gv.block('guest_identity', why, args={'detail': why})
 
     src_st, tgt_st = side.storages(gv.node), side.storages(t)
     local, room = [], []

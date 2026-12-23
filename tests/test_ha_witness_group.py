@@ -22,7 +22,7 @@ from pegaprox.core import ha_wire
 from _ha_lease_harness import T, auto  # noqa: F401  (the fixture)
 from test_ha_api import ADMIN_PW, _audit
 from test_ha_lease_members import _restore
-from test_ha_members import IDS, URLS, _post, _sync, group  # noqa: F401  (the fixture)
+from test_ha_members import IDS, URLS, _post, _promote, _sync, group  # noqa: F401  (the fixture)
 
 WURL = 'https://witness.example:5005'
 
@@ -674,6 +674,38 @@ def test_a_pending_switch_is_not_taken_back_while_the_witness_keeps_a_promise(au
         assert ha._switch_taken_back(ha._load()) is None
         ha._rt().seen[wid] = dict(seen, holder=IDS['b'], mode=hv.MODE_MANUAL)
         assert ha._switch_taken_back(ha._load())['mode'] == 'manual'
+
+
+def test_the_witness_takes_the_chain_of_a_member_promoted_by_hand(auto, host, seed, caplog):
+    """The witness paired under a's chain. b is promoted by hand and founds a chain of its
+    own when it switches the group on: nothing of it hangs off the config the witness
+    holds. It takes b's chain as a data member does, by the config it holds (b is a data
+    voter of it), and the switch goes through without pairing it again."""
+    auto.pair(seed, 'b')
+    _pair(auto, host)
+    assert _sync(auto.g, auto.admin, 'b') == 'applied'
+    held = host.file()
+    assert held['cfg']['by'] == IDS['a'] and held['cfg']['body']['mode'] == 'manual'
+    r = _promote(auto.g, auto.admin, 'b')
+    assert r.status_code == 200, r.data
+    assert ('a', 'stepped down to standby') in auto.g.restarts
+    auto.watch()
+    r = auto.put('b', '/api/ha/mode', {'mode': 'auto', 'lease_s': 20, 'user_password': ADMIN_PW})
+    assert r.status_code == 200 and r.get_json()['mode'] == 'auto_pending', r.data
+    chain = auto.node('b').chain
+    assert chain[0]['by'] == IDS['b'] and chain[0]['prev'] == ''
+    auto.run(4 * T.R, dt=1.0, until=lambda: all(auto.mode(n) == 'auto' for n in 'ab'))
+    auto.step('b')
+
+    assert all(auto.mode(n) == 'auto' for n in 'ab'), {n: auto.mode(n) for n in 'ab'}
+    assert host.node.view.mode == hv.MODE_AUTO and host.node.view.cfg['by'] == IDS['b']
+    w = host.file()
+    assert w['cfg'] == auto.file('b')['lease']['cfg']
+    assert all(cfg['by'] == IDS['b'] for cfg in w['cfg_chain'])
+    # its vote and its count of writes went on from where they were
+    assert w['gen'] > held['gen'] and w['epoch'] >= held['epoch']
+    assert auto.active() == ['b'] and auto.holders() == ['b'] and host.node.promise_to == IDS['b']
+    assert any('took the voter config' in rec.getMessage() for rec in caplog.records)
 
 
 # --- leaving ------------------------------------------------------------------------------------

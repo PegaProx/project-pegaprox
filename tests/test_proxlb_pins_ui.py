@@ -9,6 +9,10 @@ Runtime tests drive the built bundle in headless Chromium against the fake serve
 tests/test_ha_ui.py; they skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 import time
@@ -198,7 +202,7 @@ def _switch(page, field):
     return page.locator(f'[data-pin-switch="{field}"]')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_switches_show_under_the_tags_and_save(open_app, layout):
     app = open_app(layout=layout)
     page = _open_settings(app)
@@ -246,7 +250,7 @@ def test_runtime_the_guests_off_their_pin_with_the_reason(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_move_back_now_reconciles_and_reads_the_list_again(open_app, layout):
     app = open_app(layout=layout)
     page = _open_settings(app)
@@ -349,7 +353,7 @@ def test_runtime_a_list_the_save_has_not_reached_yet_is_read_again(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_standby_shows_the_switches_locked_and_moves_nothing(open_app, layout):
     app = open_app(layout=layout, role='standby', reconcile=False)
     page = _open_settings(app)

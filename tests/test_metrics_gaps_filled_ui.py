@@ -74,7 +74,10 @@ def test_every_language_has_both_keys_before_the_banner_block():
             line = block[at:block.index('\n', at + 1)]
             assert '{n}' in line and chr(0x2014) not in line, (lang, line)
     de = src[starts[0]:starts[1]]
-    assert 'aus dem RRD von Proxmox VE nachgetragen' in de and ' Sie ' not in de[de.index('crPfFilled'):de.index(BANNER)]
+    assert 'aus dem RRD von Proxmox VE nachgetragen' in de
+    for key in KEYS:
+        at = de.index(f'\n                {key}: ')
+        assert ' Sie ' not in de[at:de.index('\n', at + 1)], key
 
 
 def test_the_bundle_and_the_language_files_carry_it():

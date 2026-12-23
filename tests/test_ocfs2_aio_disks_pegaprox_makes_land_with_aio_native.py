@@ -156,6 +156,38 @@ def test_create_puts_aio_on_every_disk_on_ocfs2_and_nothing_elsewhere(rig):
     assert data['efidisk0'] == 'ocfsdata:1,efitype=4m'
 
 
+@pytest.mark.parametrize('off', [False, 0, 'false', 'off'])
+def test_an_iothread_the_create_turned_off_stays_off_on_ocfs2(rig, off):
+    """MK Dec 2026 - the builder leaves an iothread that is off out, and the OCFS2 helper gave a
+    SCSI disk there without the option one: the request said off, the disk got iothread=1."""
+    m = _manager(rig)
+    res = m.create_vm('node1', dict(VM, storage='ocfsdata', disk_format='qcow2', disk_iothread=off,
+                                    additional_disks=[{'type': 'scsi', 'storage': 'ocfsdata', 'size': '4',
+                                                       'discard': False, 'iothread': off},
+                                                      {'type': 'scsi', 'storage': 'ocfsdata', 'size': '4',
+                                                       'discard': False}]))
+    assert res['success'] is True, res
+    data = rig.posts[0][1]
+    assert data['scsihw'] == 'virtio-scsi-single'
+    assert data['scsi0'] == 'ocfsdata:16,format=qcow2,iothread=0,aio=native'
+    assert data['scsi1'] == 'ocfsdata:4,iothread=0,aio=native'
+    # a disk whose request said nothing of it gets the default there
+    assert data['scsi2'] == 'ocfsdata:4,aio=native,iothread=1'
+
+
+def test_add_disk_keeps_an_iothread_turned_off_off_on_ocfs2(rig):
+    rig.add(153, config={'scsihw': 'virtio-scsi-single', 'scsi0': DISK.format(v=153)})
+    m = _manager(rig)
+    res = m.add_disk('node1', 153, 'qemu', {'disk_id': 'scsi1', 'storage': 'ocfsdata', 'size': 8,
+                                            'iothread': False})
+    assert res['success'] is True, res
+    assert rig.guests[153]['config']['scsi1'] == 'ocfsdata:8,iothread=0,aio=native'
+    # elsewhere an off option stays left out, as before
+    res = m.add_disk('node1', 153, 'qemu', {'disk_id': 'scsi2', 'storage': 'local-lvm', 'size': 8,
+                                            'iothread': False})
+    assert rig.guests[153]['config']['scsi2'] == 'local-lvm:8'
+
+
 def test_create_on_another_storage_is_sent_as_before(rig):
     m = _manager(rig)
     m.create_vm('node1', dict(VM, storage='local-lvm', bios='seabios'))
@@ -320,6 +352,9 @@ def test_a_cloud_image_template_attaches_with_aio_on_ocfs2(rig, monkeypatch, pol
     monkeypatch.setattr(tpl, '_update_dep', lambda *a, **kw: None)
     monkeypatch.setattr(tpl, '_read_capped', lambda f: '')
     monkeypatch.setattr(us, 'sanitize_outbound_url', lambda url, **kw: url)
+    # Proxmox VE lists its storages: local-lvm is none below an OCFS2 mount
+    monkeypatch.setattr(H, 'pve_list', lambda m, path, timeout=None: [dict(e) for e in N.STORAGES]
+                        if path == '/storage' else None)
     tpl._run_deploy('d1', CID, 'node1', 'debian-13', 'ocfsdata', 9101, 'tpl-debian-13')
     tpl._run_deploy('d2', CID, 'node1', 'debian-13', 'local-lvm', 9102, 'tpl-debian-13')
     sets = [c for c in cmds if c.startswith('qm set')]

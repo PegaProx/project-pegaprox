@@ -16,6 +16,10 @@ what the select shows.
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
@@ -44,7 +48,7 @@ def _disk_format(page, title=r'Disk 0 \('):
     return select_of(card(page, title), 'raw')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_vm_disk_is_offered_the_storages_that_take_vm_disks(open_app, layout):
     app = open_app(layout)
     page = _to_vm_disks(app, layout)
@@ -83,7 +87,7 @@ def test_runtime_a_node_without_a_disk_storage_says_so(open_app):
     assert page.get_by_text('Disk 0 (scsi0)').count() > 0
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_container_volume_is_offered_the_storages_that_take_one(open_app, layout):
     app = open_app(layout)
     page = open_wizard(app, layout, 'Container')

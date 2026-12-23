@@ -308,7 +308,8 @@ def test_corporate_does_not_overrule_a_system_choice_on_restore():
     unguarded turns "follow my desktop" back into whatever the toggle last was."""
     body = _src('contexts.js')
     import re
-    guards = re.findall(r"ui_layout === 'corporate'[^\n]*", body)
+    # the redesign since 1.6 retired classic Corporate, whose 'corporate' reads as it
+    guards = re.findall(r"ui_layout === 'corporate(?:-redesigned)?'[^\n]*", body)
     assert len(guards) >= 2, guards
     for g in guards:
         assert "!== 'system'" in g, f'unguarded corporate override: {g}'

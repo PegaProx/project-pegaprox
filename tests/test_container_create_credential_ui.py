@@ -9,6 +9,10 @@ gate their own Create button.
 The runtime tests drive the built bundle against the fake server of tests/test_ha_ui.py in
 headless Chromium and skip where Playwright is not installed.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
@@ -132,7 +136,7 @@ def _create_button(page):
         'xpath=following-sibling::button[1]')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_create_waits_for_a_password_or_a_key(open_app, layout):
     app = open_app(layout)
     page = _open_wizard(app, layout)

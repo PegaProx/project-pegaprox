@@ -14,6 +14,7 @@ import time
 import pytest
 
 import pegaprox.core.v2p as v2p
+import gevent
 
 DRIVE = 'sshfs-disk1'
 
@@ -60,7 +61,7 @@ class Monitor:
 
 @pytest.fixture(autouse=True)
 def no_waits(monkeypatch):
-    monkeypatch.setattr(time, 'sleep', lambda s: None)
+    monkeypatch.setattr(time, 'sleep', lambda s: gevent.sleep(0))
 
 
 def _start(monkeypatch, mon):

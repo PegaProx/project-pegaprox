@@ -92,7 +92,7 @@ def test_709_clone_vm_forwards_snapname(monkeypatch):
 
 def test_709_test_failover_snapshots_running_lxc(monkeypatch):
     # a running-LXC test-failover must: create a temp snapshot, clone FROM it, then delete it.
-    plan = {'name': 'p', 'target_cluster': 'dr', 'test_disconnect_nics': False}
+    plan = {'id': 'plan1', 'name': 'p', 'source_cluster': 'src', 'target_cluster': 'dr', 'test_disconnect_nics': False}
     monkeypatch.setattr(srmod, '_get_plan', lambda pid: plan)
     monkeypatch.setattr(srmod, '_get_plan_vms', lambda pid: [{'vmid': 100, 'vm_name': 'ct1', 'vm_type': 'lxc'}])
     monkeypatch.setattr(srmod, '_create_event', lambda *a, **k: 'evt1')

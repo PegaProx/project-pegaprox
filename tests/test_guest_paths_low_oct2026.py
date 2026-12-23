@@ -252,7 +252,10 @@ def test_a_guest_added_while_the_route_checks_the_plan_is_not_handed_on(api, see
     r = api.as_user(boss).post(f'/api/site-recovery/plans/p1/{route}', json={})
     assert r.status_code == 200, r.get_data(as_text=True)
     args, = spawned
-    assert [int(v) for v in args[-1]] == [100], 'the worker was handed a guest nobody checked'
+    # the guests the worker may act on: the last list it gets (a test failover also gets the
+    # plan's state to go back to after them)
+    approved = next(a for a in reversed(args) if isinstance(a, (list, tuple, set)))
+    assert [int(v) for v in approved] == [100], 'the worker was handed a guest nobody checked'
 
 
 # --- incremental replica args (#1058) ----------------------------------------------------

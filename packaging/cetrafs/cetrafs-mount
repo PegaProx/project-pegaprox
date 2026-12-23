@@ -1,0 +1,184 @@
+#!/bin/bash
+# PegaProx cetrafs node bundle 1
+#
+# pegaprox-cetrafs@<storeid>.service: mounts one cetrafs datastore of PegaProx, which Proxmox
+# VE sees as a directory storage on /mnt/pve/<storeid> (is_mountpoint). What to mount comes
+# from /etc/pegaprox/cetrafs/<storeid>.conf, which PegaProx writes on each node of the
+# datastore and nothing else does. The start waits for the device, mounts only the volume the
+# conf names (its UUID link, which the udev rule of cetrafs-tools makes, has to point at the
+# same block device as DEVICE) and always with nofilelock: the module refuses a cluster whose
+# nodes mount with different lock modes. A volume this node left uncleanly is watched by the
+# module for 120 s before it mounts; the unit waits for that, so pvestatd does not.
+#
+# The stop unmounts without -l or -f and never kills a process: a mount that stays busy is
+# left mounted and the processes holding it are listed.
+#
+# NS Dec 2026
+set -euo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root and its own commands first; no unit sets these
+ROOT=${PEGAPROX_CETRAFS_ROOT:-}
+PATH=${PEGAPROX_CETRAFS_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+WAIT=120
+STOP_FOR=90
+case ${PEGAPROX_CETRAFS_WAIT:-} in ''|*[!0-9]*) ;; *) WAIT=$((10#$PEGAPROX_CETRAFS_WAIT)); STOP_FOR=$WAIT ;; esac
+
+STOREID_RX='^[a-z][a-z0-9_.-]{0,62}[a-z0-9]$'
+DEVICE_RX='^/dev/(disk/by-id/(wwn-|scsi-|dm-uuid-mpath-|dm-name-)[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}|mapper/[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})$'
+UUID_RX='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+
+ACTION=${1:-}
+ID=${2:-}
+log() { printf 'pegaprox-cetrafs@%s: %s\n' "$ID" "$*"; }
+die() { log "$*"; exit 1; }
+
+case $ACTION in start|stop) ;; *) echo "usage: cetrafs-mount start|stop <storeid>"; exit 2 ;; esac
+if ! [[ $ID =~ $STOREID_RX ]] || [ "$ID" = bundle ]; then
+    ID='?'
+    echo "pegaprox-cetrafs: that is no datastore id"
+    exit 2
+fi
+MP=/mnt/pve/$ID
+CONF=$ROOT/etc/pegaprox/cetrafs/$ID.conf
+
+conf_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        STORAGE) echo "$STOREID_RX" ;;
+        DEVICE) echo "$DEVICE_RX" ;;
+        UUID) echo "$UUID_RX" ;;
+        MOUNTPOINT) echo '^/mnt/pve/[a-z][a-z0-9_.-]{0,62}[a-z0-9]$' ;;
+        *) return 1 ;;
+    esac
+}
+
+declare -A C=()
+read_conf() {
+    local line k v n=0 rx
+    C=()
+    if [ -L "$CONF" ] || [ ! -f "$CONF" ]; then die "$CONF is missing"; fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        if [ "$n" -gt 50 ] || [ "${#line}" -gt 1024 ]; then die "$CONF is longer than PegaProx writes it"; fi
+        case $line in ''|'#'*) continue ;; esac
+        k=${line%%=*}
+        v=${line#*=}
+        if [ "$k" = "$line" ] || ! [[ $k =~ ^[A-Z][A-Z0-9_]{0,31}$ ]]; then die "line $n of $CONF is no KEY=value"; fi
+        rx=$(conf_key "$k") || die "$CONF has the key $k, which this version does not know"
+        [ -z "${C[$k]+x}" ] || die "$CONF has $k twice"
+        [[ $v =~ $rx ]] || die "$CONF has a value for $k that is not one"
+        C[$k]=$v
+    done < "$CONF"
+    for k in FORMAT STORAGE DEVICE UUID MOUNTPOINT; do
+        [ -n "${C[$k]:-}" ] || die "$CONF has no $k"
+    done
+    case ${C[DEVICE]} in *..*|/dev/mapper/control) die "$CONF names a device that is none" ;; esac
+    [ "${C[STORAGE]}" = "$ID" ] || die "$CONF is the description of another datastore"
+    [ "${C[MOUNTPOINT]}" = "$MP" ] || die "$CONF names a mountpoint other than $MP"
+}
+
+# a block device on this node; stat answers for the node a test stands in for as well
+is_block() { [ "$(stat -L -c %F -- "$1" 2>/dev/null)" = 'block special file' ]; }
+
+# the device node a path ends at, for comparing two names of one device
+canon() { readlink -f -- "$1" 2>/dev/null; }
+
+# FSTYPE and SOURCE of what is mounted at $MP, empty when nothing is
+MT=
+MSRC=
+at_mp() {
+    local row
+    MT=; MSRC=
+    row=$(findmnt -rn -o FSTYPE,SOURCE --mountpoint "$MP" 2>/dev/null | head -n 1) || return 0
+    read -r MT MSRC <<< "$row" || true
+}
+
+# the cetrafs at $MP sits on the device $1 names
+mounted_from() {
+    local a b
+    [ "$MT" = cetrafs ] && [ -n "$MSRC" ] || return 1
+    a=$(canon "$ROOT$MSRC") || return 1
+    b=$(canon "$ROOT$1") || return 1
+    [ -n "$a" ] && [ "$a" = "$b" ]
+}
+
+do_start() {
+    local dev uuid link d l deadline out rc
+    read_conf
+    dev=${C[DEVICE]}; uuid=${C[UUID]}
+    link=$ROOT/dev/disk/by-uuid/$uuid
+    at_mp
+    if [ -n "$MT" ]; then
+        if mounted_from "$dev"; then
+            log "$MP is mounted already"
+            return 0
+        fi
+        die "$MP holds ${MT//[![:graph:]]/?} from ${MSRC//[![:graph:]]/?}, not the cetrafs volume on $dev; it stays as it is"
+    fi
+    deadline=$((SECONDS + WAIT))
+    until is_block "$ROOT$dev"; do
+        [ "$SECONDS" -lt "$deadline" ] || die "$dev did not show up within ${WAIT}s"
+        sleep 2
+    done
+    d=$(canon "$ROOT$dev")
+    if [ -z "$d" ] || ! is_block "$d"; then die "$dev does not end at a block device"; fi
+    # udev names a cetrafs volume once cetrafs-tools is there; a device it saw before that
+    # gets one more look
+    if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+        udevadm trigger --action=change -- "${d#"$ROOT"}" >/dev/null 2>&1 || true
+        udevadm settle -t 20 >/dev/null 2>&1 || true
+    fi
+    if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+        die "no cetrafs volume $uuid on this node: udev names none with that UUID (format it with mkfs.cetra, by hand)"
+    fi
+    l=$(canon "$link")
+    # a copy of the LUN (a snapshot of the array, a second path outside multipath) carries the
+    # same UUID: the conf names the device, the UUID only says it is still the same volume
+    [ "$l" = "$d" ] || die "the cetrafs volume $uuid is on ${l#"$ROOT"}, not on $dev (${d#"$ROOT"}); not mounted"
+    if [ ! -d "$ROOT/sys/module/cetrafs" ]; then
+        out=$(modprobe cetrafs 2>&1) || die "the cetrafs module could not be loaded for kernel $(uname -r): $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
+    fi
+    mkdir -p -- "$ROOT$MP"
+    # the mount waits as long as the module watches a row this node left uncleanly (120 s);
+    # the unit's start timeout allows for that and for the device wait above
+    rc=0
+    out=$(mount -t cetrafs -o nofilelock -- "$dev" "$MP" 2>&1) || rc=$?
+    [ "$rc" = 0 ] || die "mount of $dev on $MP failed (exit $rc): $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+    at_mp
+    mounted_from "$dev" || die "$MP is no cetrafs mount of $dev after mounting"
+    log "mounted $dev on $MP"
+}
+
+do_stop() {
+    local until left rc
+    at_mp
+    if [ "$MT" != cetrafs ]; then
+        log "$MP is not mounted"
+        return 0
+    fi
+    # TimeoutStopSec of the unit (120 s) has to hold the tries, the last one and the list of
+    # what holds a busy mount: each try gets what is left of STOP_FOR, 5 s at least and 60 s
+    # at most, and no try starts after it
+    until=$((SECONDS + STOP_FOR))
+    while :; do
+        left=$((until - SECONDS))
+        [ "$left" -le 60 ] || left=60
+        [ "$left" -ge 5 ] || left=5
+        rc=0
+        timeout -k 5 "$left" umount -- "$MP" >/dev/null 2>&1 || rc=$?
+        at_mp
+        if [ "$MT" != cetrafs ]; then
+            log "unmounted $MP"
+            return 0
+        fi
+        { [ "$rc" != 124 ] && [ $((SECONDS + 3)) -lt "$until" ]; } || break
+        sleep 3
+    done
+    log "$MP is still busy, it stays mounted; using it:"
+    timeout -k 2 10 fuser -vm "$MP" 2>&1 | head -n 40 || true
+    return 1
+}
+
+if [ "$ACTION" = start ]; then do_start; else do_stop; fi

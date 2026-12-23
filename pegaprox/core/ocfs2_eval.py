@@ -36,6 +36,7 @@ import time
 from datetime import datetime
 
 from pegaprox.core import ocfs2_probe
+from pegaprox.core.preflight import GUEST_IDENTITY_PVE
 
 SEVERITIES = ('critical', 'warning', 'info', 'refusal')
 
@@ -91,6 +92,12 @@ RECOVERY_MARGIN_S = 30
 # guest discard stays off on a new datastore until it has been proven under load and through
 # a node crash
 GUEST_TRIM_DEFAULT = False
+# the node scripts that bring the journal fence (pegaprox-ocfs2-jfence.service), its unit, and
+# how long a fence it left a marker of is a warning, then a note
+JFENCE_BUNDLE = 14
+JFENCE_UNIT = 'pegaprox-ocfs2-jfence.service'
+JFENCE_WARN_S = 24 * 3600
+JFENCE_NOTE_S = 7 * 24 * 3600
 # the key under which kmsg_items keeps, per node, the slab leak of ocfs2_dlm it saw in a boot
 KMSG_CARRY = 'kmsg'
 # and the end of the newest repair of a datastore of the domain it saw (orphans_repaired)
@@ -183,6 +190,21 @@ def pve_versions(probes, versions=None):
 
 def _vstr(v):
     return '.'.join(str(x) for x in v) if v else 'unknown'
+
+
+def mixed_versions_text(known):
+    """The text of mixed_pve_versions for {node: (major, minor, patch)} of more than one version.
+    MK Dec 2026 - a guest that ran on pve-manager 9.2.33 or newer keeps its guest identity, and
+    Proxmox VE moves it to an older node neither live nor offline (core/preflight.py)."""
+    text = ('Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
+            + '): live migration to the older ones is refused and HA can move a guest back and forth.')
+    older = sorted(n for n, v in known.items() if v < GUEST_IDENTITY_PVE)
+    if older and max(known.values()) >= GUEST_IDENTITY_PVE:
+        text += (f" A guest that ran on a node of {_vstr(GUEST_IDENTITY_PVE)} or newer keeps its guest identity, and "
+                 f"Proxmox VE refuses to move it to {', '.join(older)} offline as well, until "
+                 f"{'that node runs' if len(older) == 1 else 'they run'} {_vstr(GUEST_IDENTITY_PVE)} or newer; HA "
+                 f"cannot place it there either.")
+    return text
 
 
 def _node_entry(cluster_nodes, node):
@@ -291,9 +313,13 @@ def effective_budget(probes, wwids=None):
             loose.append(f'{node}: multipathd did not tell its polling_interval, {DEFAULT_POLLING} s assumed')
         # {path device: (seconds, what, (why the time to notice a silent path is missing, session) or None)}
         transport, nop_off, nop_untold = {}, set(), set()
+        # MK Dec 2026 - {path device: why its timeout is not known}: a gap only where a map of the
+        # domain runs over that path, never for a session or port that carries none of them
+        untimed = {}
         for sid, s in p['iscsi_sys']['sessions'].items():
             if s['recovery_tmo'] is None and s['devices']:
-                gap(node, f'{node}: recovery_tmo of {sid} could not be read')
+                for dev in s['devices']:
+                    untimed.setdefault(dev, f'{node}: recovery_tmo of {sid} could not be read')
                 continue
             if not s['devices']:
                 continue
@@ -313,12 +339,20 @@ def effective_budget(probes, wwids=None):
             if t is None:
                 t, label = rp['dev_loss_tmo'], f'FC dev_loss_tmo of {rp_name} (fast_io_fail_tmo is off)'
             if t is None and rp['devices']:
-                gap(node, f'{node}: {rp_name} has neither fast_io_fail_tmo nor dev_loss_tmo')
+                for dev in rp['devices']:
+                    untimed.setdefault(dev, f'{node}: {rp_name} has neither fast_io_fail_tmo nor dev_loss_tmo')
                 continue
             for dev in rp['devices']:
                 if t > transport.get(dev, (-1,))[0]:
                     transport[dev] = (t, label, None)
+        told = set()
         for wwid, m in sorted(maps.items()):
+            missing = sorted({untimed[sl['name']] for sl in m['slaves'] if sl['name'] in untimed} - told)
+            if missing or any(sl['name'] in untimed for sl in m['slaves']):
+                for text in missing:
+                    told.add(text)
+                    gap(node, text)
+                continue
             q = mpx['queueing'].get(wwid)
             if q is None:
                 gap(node, f'{node}: multipathd did not say how {wwid} queues')
@@ -676,11 +710,8 @@ def preflight(nodes, probes, cluster_nodes, *, cluster_name=None, max_nodes=MAX_
             items.append(item('pve_version_too_old', 'refusal',
                               f'{node} runs Proxmox VE {_vstr(v)}; OCFS2 datastores need 9.0 or newer.', node=node))
     if len(set(known.values())) > 1:
-        lo = min(known.values())
-        items.append(item('mixed_pve_versions', 'warning',
-                          'Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
-                          + f'): live migration from a newer node to {_vstr(lo)} is refused and HA can move a guest back '
-                          f'and forth.', versions={n: _vstr(v) for n, v in known.items()}))
+        items.append(item('mixed_pve_versions', 'warning', mixed_versions_text(known),
+                          versions={n: _vstr(v) for n, v in known.items()}))
 
     series = {n: _kernel_series(p['host']['kernel']) for n, p in readable.items() if _ok(p, 'host')}
     if len(set(s for s in series.values() if s)) > 1:
@@ -976,7 +1007,8 @@ def lun_candidates(nodes, probes, *, storages=(), foreign=None, domain_wwids=(),
         if foreign and wwid in foreign:
             refs.append(item('lun_used_elsewhere', 'refusal', f'{wwid} is in use elsewhere: {foreign[wwid]}.',
                              wwid=wwid))
-        lun['eligible'] = not refs
+        # a warning stays visible, it does not keep the LUN from being picked
+        lun['eligible'] = not refused(refs)
         out.append(lun)
     return out
 
@@ -1229,11 +1261,15 @@ PREALLOC_SAID = {
     'metadata': 'with their qcow2 tables written and the data thin: each image has its full length from the start, '
                 'which keeps the guests clear of the kernel issue of growing images. A first write into empty '
                 'space costs a little more that way, measured on the lab on 06.12.2026 1.2 to 1.4 times thin for '
-                'small writes',
+                'small writes. Until a kernel carries its fix, a write into that empty space can be lost when its '
+                'node crashes although the guest flushed it (kernel_known_issue); guests that must not lose one '
+                'belong on full',
     'falloc': 'with their whole size reserved on the datastore while the array stays thin: the datastore cannot run '
               'full under a guest and each image has its full length from the start. A first write into the '
               'reserved space costs about as much as with metadata, measured on the lab on 06.12.2026 1.3 times '
-              'thin for small writes',
+              'thin for small writes. Until a kernel carries its fix, a write into the reserved space can be lost '
+              'when its node crashes although the guest flushed it (kernel_known_issue); guests that must not lose '
+              'one belong on full',
     'full': 'with their whole size written (thick): the guests only overwrite, which needs no new space and sees '
             'only the short pause after a node crash; the array allocates the whole size unless it detects zeros',
 }
@@ -1847,7 +1883,7 @@ def _whole(value, high=10 ** 12):
         else None
 
 
-def fsck_verdict(res, mode=None, own=None):
+def fsck_verdict(res, mode=None, own=None, own_unread=False):
     """(clean, problems, fixed) of a result an fsck unit left of a run: problems the lines
     fsck.ocfs2 asked about (PROBLEMS), fixed those a repair said yes to (FIXED), None where
     the node scripts did not count them (before bundle 6, or a log that could not be read),
@@ -1858,8 +1894,9 @@ def fsck_verdict(res, mode=None, own=None):
     nothing asked, a repair with exit 0 or 1. Without the counts a check goes by its exit, as
     before. own: the errors fsck.ocfs2 printed of its own in the log of the run
     (ocfs2_probe.FSCK_OWN_ERROR), None where they were not read; a run with any is not clean,
-    whatever it exited with. clean is False for a run refused or stopped, None for one that
-    did not end."""
+    whatever it exited with. own_unread: the log of the run is there but could not be read
+    for them, so a run that ended done is not clean either: that check did not run. clean is
+    False for a run refused or stopped, None for one that did not end."""
     res = res or {}
     rc = _whole(res.get('RC'), 256)
     problems, fixed = _whole(res.get('PROBLEMS'), 10 ** 9), _whole(res.get('FIXED'), 10 ** 9)
@@ -1875,6 +1912,8 @@ def fsck_verdict(res, mode=None, own=None):
         return False, problems, fixed
     if res.get('STATE') != 'done' or rc is None:
         return None, problems, fixed
+    if own_unread:
+        return False, problems, fixed
     if (res.get('MODE') or mode) == 'check':
         return rc == 0 and not problems and not own, problems, fixed
     return rc in (0, 1) and not own, problems, fixed
@@ -1946,16 +1985,20 @@ def offline_of(ds, readable):
            'differs': len(set(holds.values())) > 1 or bool(holds and without),
            'mixed': len(set(holds.values())) > 1,
            'running': running, 'result': None, 'clean': None, 'rc': None, 'problems': None, 'fixed': None,
-           'own_errors': None, 'ended_at': None, 'log': f'/var/log/pegaprox/ocfs2-fsck-{sid}.log', 'unread': unread}
+           'own_errors': None, 'own_unread': False, 'ended_at': None,
+           'log': f'/var/log/pegaprox/ocfs2-fsck-{sid}.log', 'unread': unread}
     at = readable.get(node) if node else None
     if at is not None and (at.get('pp_conf') or {}).get('state') == 'ok':
         res = (at['pp_conf'].get('results') or {}).get(sid)
         # an older run's result says nothing about this hold
         if res and oid and res.get('OFFLINE_ID') == oid:
-            own = (at['pp_conf'].get('own_errors') or {}).get(sid)
-            clean, problems, fixed = fsck_verdict(res, mode, own)
+            counted = at['pp_conf'].get('own_errors') or {}
+            own = counted.get(sid)
+            # MK Dec 2026 - a log the probe found but could not read ("-") is no count of 0
+            unread_own = sid in counted and own is None and res.get('STATE') == 'done'
+            clean, problems, fixed = fsck_verdict(res, mode, own, unread_own)
             out.update(result=res, rc=_whole(res.get('RC'), 256), ended_at=_whole(res.get('END')), clean=clean,
-                       problems=problems, fixed=fixed, own_errors=own)
+                       problems=problems, fixed=fixed, own_errors=own, own_unread=unread_own)
     return out
 
 
@@ -1967,7 +2010,8 @@ def offline_view(off):
             'running': bool(off['running']), 'rc': off['rc'], 'ended_at': off['ended_at'],
             'remount': off['remount'], 'log': off['log'], 'clean': off['clean'], 'differs': off['differs'],
             'id': off['id'], 'problems': off.get('problems'), 'fixed': off.get('fixed'),
-            'own_errors': off.get('own_errors'), 'mixed': bool(off.get('mixed'))}
+            'own_errors': off.get('own_errors'), 'own_unread': bool(off.get('own_unread')),
+            'mixed': bool(off.get('mixed'))}
 
 
 def datastore_held(d, readable, storeid):
@@ -2075,6 +2119,7 @@ _ITEM_MODULES = (
     'pegaprox.core.ocfs2_guest_timeouts',
     'pegaprox.core.ocfs2_kq',
     'pegaprox.core.ocfs2_provision',
+    'pegaprox.core.ocfs2_vmguard',
 )
 
 
@@ -2153,7 +2198,9 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
     the database keeps them (managed domains), 'managed' bool, 'pending' (an unfinished node or
     region change with 'job_running', 'old_set', 'new_set') | None,
     'datastores': [{'storeid', 'wwid', 'uuid', 'size_bytes', 'slots'?, 'localalloc_mb'?,
-    'fill_limit_pct'?, 'mountpoint'? (default /mnt/pve/<storeid>)}]}. now: the Unix time the age
+    'fill_limit_pct'?, 'mountpoint'? (default /mnt/pve/<storeid>)}], 'journal_fence'? and
+    'vm_start_guard'? (the switches the nodes of a managed domain should run, None where they
+    could not be read)}. now: the Unix time the age
     of a kernel message is told by, this host's clock by default (the nodes keep NTP time).
     carry, since, lists, maintenance and kernels: see Look.
 
@@ -2174,6 +2221,7 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
     look.disks = disk_scan(guests, look.on_mounts) if guests is not None else None
     items.extend(kmsg_items(look))
     items.extend(_unit_items(look))
+    items.extend(jfence_items(look))
     items.extend(module_items(look))
     items.extend(_version_items(look))
     if look.readable:
@@ -2462,12 +2510,25 @@ def _slab_leak(look, n, k, count, last, span, seen):
 
 def _journal_items(look):
     """kmsg_journal_aborted: a node that aborted its journal of a datastore keeps its cluster
-    locks there until it is rebooted, and does not fence while its heartbeat runs on other
-    LUNs."""
+    locks there until it is rebooted. Its heartbeat runs on other LUNs, so o2cb does not fence
+    it; the journal fence of its node scripts does, while it is on and runs."""
     items = []
     for sid, by in sorted(journal_aborts(look).items()):
         for n, e in sorted(by.items()):
             at = e['at']
+            fence = jfence_state(look, n)
+            if fence == 'on':
+                way = (f"its heartbeat runs on other LUNs, so o2cb does not fence it, but its journal fence is on: "
+                       f"{n} fences itself as o2cb would, within seconds of the abort, and the others replay its "
+                       f"journal and go on. Still up, the fence did not take: migrate what can still move off {n}, "
+                       f"then reboot it")
+            else:
+                why = {'off': ', and its journal fence is off (ocfs2_journal_fence)',
+                       'stopped': ', and its journal fence does not run',
+                       'old': ', and its node scripts have no journal fence'}.get(fence, '')
+                way = (f"its heartbeat runs on other LUNs, so it does not fence{why}. Only a reboot of {n} releases "
+                       f"them: migrate what can still move off {n}, then reboot it; the others replay its journal "
+                       f"and go on")
             items.append(item(
                 'kmsg_journal_aborted', 'critical',
                 f"{n} aborted its journal of {sid}: {e['count']} kernel line(s) since its boot, the last "
@@ -2475,11 +2536,107 @@ def _journal_items(look):
                 f"file, a delete, a size change) could not reach the LUN, most likely because its paths of {sid} were "
                 f"gone when the queueing gave up. {n} cannot write metadata to {sid} any more and keeps every cluster "
                 f"lock it holds there, so the other nodes wait on the files and directories it touched, without "
-                f"limit; its heartbeat runs on other LUNs, so it does not fence. Only a reboot of {n} releases them: "
-                f"migrate what can still move off {n}, then reboot it; the others replay its journal and go on "
-                f"(Runbooks: A node aborted its journal). Last: {e['last'][:160]}",
+                f"limit; {way} (Runbooks: A node aborted its journal). Last: {e['last'][:160]}",
                 node=n, storage=sid, count=e['count'], at=at))
     return items
+
+
+def _bundle_of(p):
+    pp = (p or {}).get('pp_conf') or {}
+    v = ((pp.get('files') or {}).get('bundle.conf') or {}).get('VERSION') if pp.get('state') == 'ok' else None
+    return int(v) if isinstance(v, str) and v.isdigit() and len(v) <= 6 else None
+
+
+def jfence_state(look, n):
+    """What the journal fence of node n does about an aborted journal: 'on' (it fences the node),
+    'off' (its switch file says so), 'stopped' (its unit is not active), 'old' (node scripts
+    without it), or None where that cannot be told or the domain is not PegaProx's."""
+    p = look.readable.get(n)
+    if not look.managed or not p:
+        return None
+    v = _bundle_of(p)
+    if v is None:
+        return None
+    if v < JFENCE_BUNDLE:
+        return 'old'
+    units, jf = p.get('units') or {}, p.get('jfence') or {}
+    if units.get('state') != 'ok' or jf.get('state') != 'ok':
+        return None
+    if (units['units'].get(JFENCE_UNIT) or {}).get('active') != 'active':
+        return 'stopped'
+    return 'on' if jf['switch'] else 'off'
+
+
+def jfence_items(look):
+    """The journal fence of the nodes of a managed domain: journal_fence_fenced for a node that
+    left its marker (a warning for a day, then a note for a week; critical while it is of the
+    boot the node still runs, as the fence did not take), journal_fence_not_running for a node
+    whose unit is not active while the switch is on, and journal_fence_differs for a node whose
+    switch file says other than this PegaProx. Nodes with older node scripts are left to
+    scripts_outdated."""
+    items = []
+    if not look.managed:
+        return items
+    want = look.domain.get('journal_fence')
+    names = {ds.get('storeid') for ds in look.domain.get('datastores') or []}
+    for n, p in sorted(look.readable.items()):
+        v = _bundle_of(p)
+        if v is None or v < JFENCE_BUNDLE:
+            continue
+        jf = p.get('jfence') or {}
+        if jf.get('state') != 'ok':
+            look.unknown.append(_unknown(n, 'journal fence', jf.get('error')))
+            continue
+        if jf['marker'] is not None:
+            got = _jfence_marker(look, n, jf, names)
+            if got:
+                items.append(got)
+        units = p.get('units') or {}
+        if want is True and units.get('state') == 'ok':
+            u = units['units'].get(JFENCE_UNIT) or {}
+            if u.get('active') != 'active':
+                items.append(item('journal_fence_not_running', 'warning',
+                                  f"The journal fence of {n} does not run (its unit is "
+                                  f"{u.get('active') or 'not known to systemd'}): should {n} abort its journal of a "
+                                  f"datastore, it keeps its cluster locks there and the other nodes wait on them until "
+                                  f"someone reboots it. Restart {JFENCE_UNIT} on {n}, or update the node scripts.",
+                                  node=n))
+        if isinstance(want, bool) and jf['switch'] != want:
+            items.append(item('journal_fence_differs', 'warning',
+                              f"The journal fence is {'on' if want else 'off'} on this PegaProx (ocfs2_journal_fence), "
+                              f"but {'off' if want else 'on'} on {n}: \"Update node scripts\" writes it to the nodes.",
+                              node=n))
+    return items
+
+
+def _jfence_marker(look, n, jf, names):
+    """journal_fence_fenced of the marker the journal fence of node n left, None once it is
+    older than JFENCE_NOTE_S or cannot be read."""
+    m = jf['marker']
+    at = _whole(m.get('AT'))
+    if m.get('FORMAT') != '1' or at is None:
+        return None
+    sid = m.get('STOREID') if m.get('STOREID') in names else None
+    where = sid or str(m.get('MOUNTPOINT') or 'a datastore')[:80]
+    dev = str(m.get('DEVICE') or '?')[:32]
+    how = 'a panic' if m.get('METHOD') == 'panic' else 'a reset'
+    kw = {'node': n, 'at': at}
+    if sid:
+        kw['storage'] = sid
+    if jf['boot_id'] and m.get('BOOT') == jf['boot_id']:
+        return item('journal_fence_fenced', 'critical',
+                    f"{n} tried to fence itself at {_when(at)}, as its journal of {where} ({dev}) aborted, but it "
+                    f"still runs the same boot: the SysRq write did not take. It keeps its cluster locks on {where} "
+                    f"and the other nodes wait on them: migrate what can still move off {n}, then reboot it "
+                    f"(Runbooks: A node aborted its journal).", **kw)
+    age = look.now - at
+    if age >= JFENCE_NOTE_S:
+        return None
+    return item('journal_fence_fenced', 'warning' if age < JFENCE_WARN_S else 'info',
+                f"{n} fenced itself by {how} at {_when(at)}: its journal of {where} ({dev}) aborted, which leaves a "
+                f"node holding its cluster locks there, and the others replayed its journal once it was gone. Most "
+                f"likely its paths of {where} were lost while it wrote metadata there: look at its paths and the "
+                f"array before it takes load again (Runbooks: A node aborted its journal).", **kw)
 
 
 def journal_aborts(look):
@@ -2712,9 +2869,7 @@ def _version_items(look):
             look.unknown.append(_unknown(n, 'Proxmox VE version', look.readable[n]['packages'].get('error')))
     known = {n: v for n, v in vers.items() if v}
     if len(set(known.values())) > 1:
-        return [item('mixed_pve_versions', 'warning',
-                     'Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
-                     + '): live migration to the older ones is refused and HA can loop.')]
+        return [item('mixed_pve_versions', 'warning', mixed_versions_text(known))]
     return []
 
 
@@ -2905,7 +3060,7 @@ def _datastore_health(look):
         held = set(off['on']) if off and off['held'] else set()
         # a node PegaProx took out for maintenance unmounted them on purpose: maint_node_out says so
         held |= _out_for_maintenance(look)
-        filled, df, claimed = False, None, set()
+        df, claimed = None, set()
         for n, p in sorted(readable.items()):
             mt = p['mounts']
             if mt['state'] != 'ok':
@@ -2958,13 +3113,13 @@ def _datastore_health(look):
                 unknown.append(_unknown(n, f'mount of {sid}', f"the check {m['check']}"))
                 continue
             # df of a cluster filesystem reads the same on every node: the first that answers it
-            # speaks for all, whichever node has it unmounted or hanging
-            if not filled:
-                filled = True
-                if not m['size_bytes']:
-                    unknown.append(_unknown(n, f'fill level of {sid}', 'df gave no size'))
-                else:
+            # speaks for all, whichever node has it unmounted or hanging. MK Dec 2026 - one
+            # without a size is named and is no answer: the next node's is taken
+            if df is None:
+                if m['size_bytes']:
                     df = m
+                else:
+                    unknown.append(_unknown(n, f'fill level of {sid}', 'df gave no size'))
             vol = vols.get(vol_uuid) if vol_uuid else None
             # a node with a window on this volume has it in df's used space already
             if vol and isinstance(vol.get('la_win_moves'), int) and vol['la_win_moves'] >= 1:

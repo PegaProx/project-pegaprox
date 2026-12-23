@@ -22,7 +22,7 @@ from pegaprox.utils.auth import require_auth, load_users, build_authz_user
 from pegaprox.utils.rbac import has_permission
 from pegaprox.utils.audit import log_audit
 from pegaprox.api.helpers import (check_cluster_access, safe_error, require_unconfined, evacuation_options,
-                                  evacuation_options_said)
+                                  evacuation_options_said, kept_at_its_site)
 from pegaprox.api.nodes import cleanup_deleted_scripts, cleanup_orphaned_excluded_vms
 
 bp = Blueprint('schedules', __name__)
@@ -553,6 +553,17 @@ def execute_scheduled_action(action):
                       f"{action.get('created_by')!r} may no longer do it", **where)
             return
 
+        # MK Dec 2026 (#806) - a scheduled start never brings back the copy a failover left at
+        # the source, a detached copy or a replica
+        if action_type == 'start':
+            from pegaprox.background.sr_fence import start_refusals
+            refused = start_refusals(cluster_id, [vmid]).get(int(vmid))
+            if refused:
+                logging.warning(f"[SCHEDULER] Not starting {vm_type}/{vmid}: {refused[1]}")
+                log_audit('scheduler', 'scheduled.refused',
+                          f"Scheduled start of VM {vmid} in {cluster_id} not run: {refused[1]}", **where)
+                return
+
         # Find the node where the VM is running
         resources = mgr.get_vm_resources()
         vm = next((r for r in resources if r.get('vmid') == vmid), None)
@@ -593,6 +604,15 @@ def execute_scheduled_action(action):
         logging.info(f"[SCHEDULER] {action_type} result: {response.status_code}")
         
         _audit_scheduled(action_type, vmid, cluster_id, response, where)
+        if action_type == 'start' and response.status_code == 200:
+            # MK Dec 2026 - a start whose task fails (the VM start guard of the OCFS2 datastores
+            # refuses there) is audited once the task ended
+            from pegaprox.core import start_tasks
+            try:
+                upid = (response.json() or {}).get('data')
+            except Exception:
+                upid = None
+            start_tasks.follow(mgr, cluster_id, vm.get('node'), vmid, vm_type, upid, 'scheduler', 'scheduled start')
         
     except Exception as e:
         logging.error(f"[SCHEDULER] Failed to execute {action_type}: {e}")
@@ -848,6 +868,11 @@ def create_schedule():
     # NS: Feb 2026 - verify tenant has access to this cluster
     ok, err = check_cluster_access(data['cluster_id'])
     if not ok: return err
+    # MK Dec 2026 - another site's cluster runs its schedules at that site; one stored here
+    # was never run
+    there = kept_at_its_site(data['cluster_id'])
+    if there:
+        return there
 
     # Validate time format
     time_str = data.get('time', '')
@@ -957,6 +982,9 @@ def update_schedule(schedule_id):
     # NS: Feb 2026 - verify tenant has access to this schedule's cluster
     ok, err = check_cluster_access(schedule.get('cluster_id', ''))
     if not ok: return err
+    there = kept_at_its_site(schedule.get('cluster_id', ''))
+    if there:
+        return there
 
     # Validate action if being updated
     if 'action' in data:
@@ -1264,6 +1292,30 @@ def update_schedule_last_run(cluster_id: str, last_run: str, next_run: str):
         logging.error(f"Error updating schedule last_run: {e}")
 
 
+def _skip_update_slot(cluster_id: str, once: bool, next_run: str):
+    """A slot skipped while the cluster is paused, used up like one that ran: a one-time
+    schedule switches off (it ran a week later at the same time after the resume), a
+    recurring one shows its next run. last_run stays the last real run."""
+    try:
+        db = get_db()
+        cursor = db.conn.cursor()
+        now = datetime.now().isoformat()
+        if once:
+            cursor.execute('UPDATE update_schedules SET enabled = 0, updated_at = ? WHERE cluster_id = ?',
+                           (now, cluster_id))
+        else:
+            cursor.execute('UPDATE update_schedules SET next_run = ?, updated_at = ? WHERE cluster_id = ?',
+                           (next_run, now, cluster_id))
+        db.conn.commit()
+    except Exception as e:
+        logging.error(f"Error recording the skipped update of {cluster_id}: {e}")
+        return
+    log_audit('scheduler', 'update.schedule_skipped',
+              'Scheduled rolling update skipped: the cluster is paused'
+              + (' - the one-time schedule is switched off' if once else ''),
+              cluster=getattr(getattr(cluster_managers.get(cluster_id), 'config', None), 'name', None) or cluster_id)
+
+
 def load_all_update_schedules() -> dict:
     """Load all enabled update schedules from SQLite"""
     schedules = {}
@@ -1523,6 +1575,8 @@ def check_scheduled_updates(minutes=None):
                 if paused:
                     logging.info(f"[SCHEDULER] Scheduled update of {cluster_id} skipped: the "
                                  f"cluster is paused")
+                    _skip_update_slot(cluster_id, schedule_type == 'once',
+                                      calculate_next_update_run(day, time_str))
                     continue
                 
                 # Check if rolling update already running, or paused (one a restart interrupted

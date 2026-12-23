@@ -218,6 +218,9 @@
             const [fastAnswer, setFastAnswer] = useState(askFast ? 'checking' : null);
             const [useFast, setUseFast] = useState(false);
             const [fastRefused, setFastRefused] = useState(null);
+            // LW Dec 2026 - a storage picked while the check was out is the user's: the fast clone is
+            // not ticked over it when the answer comes
+            const storagePicked = useRef(false);
             useEffect(() => {
                 if (!askFast) return;
                 let gone = false;
@@ -227,7 +230,7 @@
                     if (gone) return;
                     setFastAnswer(d);
                     // ticked from the start where it can be done, as the source storage
-                    if (fastCloneOffer(d).offer) {
+                    if (fastCloneOffer(d).offer && !storagePicked.current) {
                         setUseFast(true);
                         setCloneConfig(prev => ({ ...prev, target_storage: '' }));
                     }
@@ -239,6 +242,7 @@
             const fastOn = fastView.offer && useFast && cloneConfig.full;
             // another storage than the one the disks are on is a copy, so picking it unticks the fast clone
             const pickStorage = (name) => {
+                storagePicked.current = true;
                 if (name && name !== fastView.storage) setUseFast(false);
                 setCloneConfig(prev => ({ ...prev, target_storage: name }));
             };
@@ -944,6 +948,9 @@
             const { getAuthHeaders, haReadOnly, haConsolesElsewhere } = useAuth();
             const acts = !haReadOnly;  // #625: a standby shows this VM, the active acts on it
             const consoles = !haConsolesElsewhere;  // a standby opens the console on the active, unless it serves users
+            // LW Dec 2026 (#806) - the copy a failover left here is not started from PegaProx
+            const srRole = useSrRole(clusterId, vm.vmid);
+            const srBlocked = srStartBlocked(srRole, t);
             
             // some quick helpers
             const isQemu = vm.type === 'qemu';
@@ -1184,6 +1191,7 @@
 
             return (
                 <div className="bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden" data-vm-detail-panel={`${clusterId}:${vm.vmid}`}>
+                    <SrGuestBanner vm={vm} role={srRole} t={t} />
                     {/* Header */}
                     <div className="p-6 border-b border-proxmox-border bg-gradient-to-r from-proxmox-dark to-proxmox-card">
                         <div className="flex items-center justify-between">
@@ -1498,7 +1506,8 @@
                             {!acts ? null : vm.status === 'stopped' ? (
                                 <button
                                     onClick={() => handleAction('start')}
-                                    disabled={actionLoading?.[`${vm.vmid}-start`]}
+                                    disabled={actionLoading?.[`${vm.vmid}-start`] || !!srBlocked}
+                                    title={srBlocked || undefined} data-sr-start-blocked={srBlocked ? '' : undefined}
                                     className="flex items-center justify-center gap-2 p-3 bg-green-500/10 hover:bg-green-500/20 border border-green-500/30 rounded-lg text-green-400 transition-all disabled:opacity-50"
                                 >
                                     {actionLoading?.[`${vm.vmid}-start`] ? <Icons.RotateCw /> : <Icons.PlayCircle />}
@@ -1728,6 +1737,9 @@
             // the node) on every one
             const acts = !haReadOnly;
             const consoles = !haConsolesElsewhere;
+            // LW Dec 2026 (#806) - which copy of a failed-over guest this is; a held copy starts from nowhere here
+            const srRole = useSrRole(clusterId, vm.vmid);
+            const srBlocked = srStartBlocked(srRole, t);
             const [activeDetailTab, setActiveDetailTab] = useState('summary');
             // LW Oct 2026 - Monitor is a tab of Corporate Redesigned only; switched back to classic, show the summary
             useEffect(() => {
@@ -1874,7 +1886,8 @@
                         // LW Dec 2026 - a snapshot inside a qcow2 on OCFS2 comes back with a warning: its images grow again
                         const body = await r.json().catch(() => null);
                         addToast?.(t('snapshotCreated') || 'Snapshot created');
-                        if (body && typeof body.warning === 'string' && body.warning) addToast?.(body.warning, 'warning');
+                        const warn = snapshotWarningText(body, t);
+                        if (warn) addToast?.(warn, { type: 'warning', sticky: true });
                         setShowCreateSnap(false); setSnapName(''); setSnapDesc(''); setSnapRam(false); fetchSnapshots();
                     }
                     else addToast?.(await PegaProxApiErrors.message(r, t('snapshotFailed')), 'error');
@@ -2239,7 +2252,8 @@
             const vmToolbar = (
                 <>
                     {acts && !isRunning && (
-                        <button onClick={() => handleAction('start')} disabled={actionLoading?.[`${vm.vmid}-start`]}>
+                        <button onClick={() => handleAction('start')} disabled={actionLoading?.[`${vm.vmid}-start`] || !!srBlocked}
+                            title={srBlocked || undefined} data-sr-start-blocked={srBlocked ? '' : undefined}>
                             {actionLoading?.[`${vm.vmid}-start`] ? <Icons.RotateCw className="w-3 h-3 animate-spin" /> : <Icons.PlayCircle className="w-3 h-3" style={{color: '#60b515'}} />} {t('start')}
                         </button>
                     )}
@@ -2401,6 +2415,8 @@
                     </div>
                     )}
 
+                    {!isCorpRedesigned && <SrGuestBanner vm={vm} role={srRole} t={t} />}
+
                     {/* Tab Strip - Clarity style */}
                     {isCorpRedesigned ? (
                         <CrTabs id="guest" active={activeDetailTab} label={displayName}
@@ -2439,7 +2455,7 @@
                     {activeDetailTab === 'summary' && isCorpRedesigned && (
                         <div className="p-4">
                             <CrBoundary key={`${clusterId}:${vm.vmid}`} id="vm-summary">
-                            <CrVmSummary vm={vm} clusterId={clusterId} clusterName={clusterName} kind={clusterType || 'proxmox'} onLockChanged={rereadLock}
+                            <CrVmSummary vm={vm} clusterId={clusterId} clusterName={clusterName} kind={clusterType || 'proxmox'} onLockChanged={rereadLock} srRole={srRole}
                                 isQemu={isQemu} isRunning={isRunning} acts={acts} consoles={consoles} authFetch={authFetch}
                                 guestInfo={guestInfo} agentRead={agentRead} config={crConfig}
                                 lockInfo={lockInfo} lockRead={lockRead} onUnlock={() => setShowUnlockConfirm(true)}
@@ -3271,7 +3287,7 @@
         // LW: This thing was a nightmare to debug. ISO detection finally works now!
         // See also: CrossClusterMigrateModal below (similar logic)
         // storages that keep a qcow2 file, which carries its snapshots along
-        const MIG_SNAP_FILE_STORAGES = ['dir', 'nfs', 'cifs', 'glusterfs', 'cephfs', 'btrfs'];
+        const MIG_SNAP_FILE_STORAGES = ['dir', 'nfs', 'cifs', 'glusterfs', 'cephfs', 'btrfs', 'cetrafs'];
 
         function MigrateModal({ vm, nodes, clusterId, onMigrate, onClose }) {
             const { t } = useTranslation();
@@ -3432,6 +3448,12 @@
                 return () => { gone = true; };
             }, [vm && vm.vmid, vm && vm.node, vm && vm.type, clusterId]);
 
+            // LW Dec 2026 - a guest with the guest identity of Proxmox VE 9.2.33 and newer moves to an
+            // older node neither live nor offline: Proxmox VE refuses it, so the move is not sent there
+            // own entries only: a node named constructor or toString is no refused target of Object's
+            const idRefused = targetNode && snapCheck && snapCheck.refused_targets && typeof snapCheck.refused_targets === 'object'
+                && Object.prototype.hasOwnProperty.call(snapCheck.refused_targets, targetNode) ? (snapCheck.refused_targets[targetNode] || null) : null;
+
             const snapVols = snapCheck && snapCheck.snapshot_count > 0 ? (snapCheck.volumes || []) : [];
             const snapLive = !isContainer && vm.status === 'running' && online;
             const snapNotThere = snapLive
@@ -3559,6 +3581,16 @@
                                                 </p>
                                             )}
                                         </div>
+                                    </div>
+                                </div>
+                            )}
+                            {idRefused && (
+                                <div className="p-3 rounded-lg border bg-red-500/10 border-red-500/30" data-mig-identity>
+                                    <div className="flex items-start gap-2">
+                                        <Icons.AlertTriangle />
+                                        <p className="flex-1 min-w-0 text-xs text-red-400">
+                                            {t('migIdentityRefused').replace(/\{node\}/g, () => targetNode).replace(/\{version\}/g, () => String(idRefused.version || '?'))}
+                                        </p>
                                     </div>
                                 </div>
                             )}
@@ -3702,7 +3734,7 @@
                             <button onClick={onClose} className="px-4 py-2 text-gray-300 hover:text-white">{t('cancel')}</button>
                             <button
                                 onClick={handleMigrate}
-                                disabled={!targetNode || loading || vfsRunning || vfsMissing.length > 0}
+                                disabled={!targetNode || loading || vfsRunning || vfsMissing.length > 0 || !!idRefused}
                                 className="flex items-center gap-2 px-4 py-2 bg-blue-600 rounded-lg text-white hover:bg-blue-700 disabled:opacity-50"
                             >
                                 {loading && <Icons.RotateCw />}
@@ -5553,10 +5585,42 @@
             const [prereqError, setPrereqError] = useState(null);
             // an answer from before the last selection change is stale and dropped
             const prereqSeq = useRef(0);
+            // LW Dec 2026 - the checks between the nodes (ping, TCP 179, UDP 4789, MTU, the PVE
+            // firewall) run beside the ones above and land in the same list per node. They take
+            // longer, so they keep a spinner of their own; the same sequence drops a late answer (#1154)
+            const [underlayData, setUnderlayData] = useState(null);
+            const [underlayLoading, setUnderlayLoading] = useState(false);
+            const [underlayError, setUnderlayError] = useState(null);
+            const [vnetMtu, setVnetMtu] = useState('1500');
+            // LW Dec 2026 - the peers as one key (order, case and repeats do not count) and the
+            // MTU as entered: what a result was asked with, so it reads as stale once either
+            // changes. An empty MTU is the server's 1500; anything else goes as typed and the
+            // server says what is wrong with it, a 0 never turns into 1500 here (#1154)
+            const peerKey = (s) => [...new Set(String(s || '').split(/[\s,]+/).filter(Boolean).map(x => x.toLowerCase()))].sort().join(',');
+            const mtuSent = () => { const m = String(vnetMtu).trim(); return m === '' ? undefined : (/^\d+$/.test(m) ? Number(m) : m); };
+            const runUnderlay = async (mine) => {
+                setUnderlayLoading(true); setUnderlayError(null); setUnderlayData(null);
+                const askedPeers = peerKey(form.peers);
+                try {
+                    const r = await authFetch(`${API_URL}/multi-sdn/underlay-checks`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ cluster_ids: form.cluster_ids, peers: form.peers, vnet_mtu: mtuSent() }),
+                    });
+                    if (mine !== prereqSeq.current) return;
+                    const j = r ? await r.json().catch(() => null) : null;
+                    if (mine !== prereqSeq.current) return;
+                    if (r?.ok && j) setUnderlayData({ ...j, askedPeers });
+                    else setUnderlayError((j && j.error) || t('mcevpnUnderlayFailed'));
+                } catch (e) { if (mine === prereqSeq.current) setUnderlayError(String(e?.message || e)); }
+                finally { if (mine === prereqSeq.current) setUnderlayLoading(false); }
+            };
             const runPrereqs = async () => {
                 if (!form.cluster_ids.length) { setPrereqError(t('mcevpnPrereqPickFirst') || 'Select at least one cluster first.'); return; }
                 const mine = ++prereqSeq.current;
-                setPrereqLoading(true); setPrereqError(null);
+                // LW Dec 2026 - the last list goes with a new run: one that fails must not
+                // count with the new list between the nodes (#1154)
+                setPrereqLoading(true); setPrereqError(null); setPrereqData(null);
+                runUnderlay(mine);
                 try {
                     const r = await authFetch(`${API_URL}/multi-sdn/prerequisites`, {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -5573,6 +5637,37 @@
             };
             // another cluster selection invalidates the previous result
             useEffect(() => { prereqSeq.current++; setPrereqData(null); setPrereqError(null); }, [form.cluster_ids]);
+            useEffect(() => { setUnderlayData(null); setUnderlayError(null); setUnderlayLoading(false); }, [form.cluster_ids]);
+            // one row per node: its own items first, then those between the nodes
+            const checkRows = (() => {
+                const rows = [], at = {};
+                (prereqData?.checks || []).forEach(nc => { at[`${nc.cluster_id}:${nc.node}`] = rows.length; rows.push({ ...nc, items: [...nc.items] }); });
+                (underlayData?.checks || []).forEach(uc => {
+                    const k = `${uc.cluster_id}:${uc.node}`;
+                    if (k in at) rows[at[k]].items.push(...uc.items);
+                    else { at[k] = rows.length; rows.push({ ...uc, items: [...uc.items] }); }
+                });
+                return rows;
+            })();
+            // LW Dec 2026 - a node is ready only once both lists are in and both have it: nothing
+            // failed or unknown, its own probes all made (planned = probed), no node it could not
+            // probe for want of an address (left_out), and not a node the others could not probe
+            // (item address). Until both are in, and while they are stale, there is no count (#1154)
+            const checksDone = !prereqLoading && !underlayLoading && !!prereqData && !!underlayData;
+            const checkRowsReady = (() => {
+                const own = new Set((prereqData?.checks || []).map(nc => `${nc.cluster_id}:${nc.node}`));
+                const between = {};
+                (underlayData?.checks || []).forEach(uc => { between[`${uc.cluster_id}:${uc.node}`] = uc; });
+                return checkRows.filter(r => {
+                    const k = `${r.cluster_id}:${r.node}`, u = between[k];
+                    return own.has(k) && !!u && (u.planned || 0) === (u.probed || 0) && !(u.left_out > 0)
+                        && !u.items.some(i => i.id === 'address')
+                        && r.items.every(i => i.status === 'ok' || i.status === 'warn');
+                }).length;
+            })();
+            // the peers or the MTU typed since the check are not the ones it probed with
+            const underlayStale = !!underlayData && (peerKey(form.peers) !== underlayData.askedPeers
+                || String(mtuSent() ?? 1500) !== String(underlayData.vnet_mtu));
             const useNodeIps = () => {
                 const ips = [...new Set(Object.values(prereqData?.node_ips || {}))];
                 if (!ips.length) return;
@@ -5600,6 +5695,9 @@
                     if (r?.ok) setVnets(await r.json());
                 } catch (e) { /* silent */ }
                 finally { setLoading(false); }
+                // LW Dec 2026 - the open span's check after the apply with it: Refresh, and a
+                // member added or removed, show what the server keeps now (#1154)
+                if (expanded && canManage) loadVerify(expanded);
             };
             const loadSetting = async () => {
                 if (!canAdminSettings) return; // /settings/server is admin.settings-gated
@@ -5747,6 +5845,91 @@
                 finally { setBusy(false); }
             };
 
+            // LW Dec 2026 - the check after the apply, per span: what the server kept, a new read
+            // of every node (BGP sessions, VTEPs), the peer alerts it switches on, the runbook (#1154)
+            const [verifyBy, setVerifyBy] = useState({});
+            const setVerify = (vid, patch) => setVerifyBy(m => ({ ...m, [vid]: { ...(m[vid] || {}), ...patch } }));
+            // LW Dec 2026 - per span, only the answer of the last request counts: a read sent
+            // before a Verify or a Stop and answered after it would put the old check back
+            // (and hide Stop while the alerts are on). While one of those runs, no read starts
+            // for that span at all; it brings the fresh state itself. Verify and Stop never run
+            // side by side either: the answer of the one sent first would be dropped (#1154)
+            const verifySeq = useRef({});
+            const verifyWriting = useRef({});
+            const nextVerify = (vid) => (verifySeq.current[vid] = (verifySeq.current[vid] || 0) + 1);
+            const lastVerify = (vid, n) => verifySeq.current[vid] === n;
+            const loadVerify = async (vid) => {
+                if (verifyWriting.current[vid]) return;
+                const n = nextVerify(vid);
+                try {
+                    const r = await authFetch(`${API_URL}/multi-sdn/vnets/${vid}/verify`);
+                    const j = r ? await r.json().catch(() => null) : null;
+                    if (!lastVerify(vid, n)) return;
+                    if (r?.ok && j) setVerify(vid, { data: j, error: null });
+                    else setVerify(vid, { error: (j && j.error) || t('mcevpnVerifyFailed') });
+                } catch (e) { if (lastVerify(vid, n)) setVerify(vid, { error: String(e?.message || e) }); }
+            };
+            const runVerify = async (vid) => {
+                if (verifyWriting.current[vid]) return;
+                const n = nextVerify(vid);
+                verifyWriting.current[vid] = true;
+                setVerify(vid, { busy: true, error: null });
+                try {
+                    const r = await authFetch(`${API_URL}/multi-sdn/vnets/${vid}/verify`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                    const j = r ? await r.json().catch(() => null) : null;
+                    if (!lastVerify(vid, n)) return;
+                    if (r?.ok && j) setVerify(vid, { data: j });
+                    else if (r?.status === 409 && !(j && j.code)) {
+                        // LW Dec 2026 - the members changed meanwhile (a 409 without a code, unlike
+                        // a standby's): the check shown is of the old ones, what the server keeps
+                        // for the span now replaces it (#1154)
+                        const g = await authFetch(`${API_URL}/multi-sdn/vnets/${vid}/verify`).catch(() => null);
+                        const kept = g?.ok ? await g.json().catch(() => null) : null;
+                        if (lastVerify(vid, n)) setVerify(vid, { data: kept, error: (j && j.error) || t('mcevpnVerifyFailed') });
+                    } else setVerify(vid, { error: (j && j.error) || t('mcevpnVerifyFailed') });
+                } catch (e) { if (lastVerify(vid, n)) setVerify(vid, { error: String(e?.message || e) }); }
+                finally { verifyWriting.current[vid] = false; setVerify(vid, { busy: false }); }
+            };
+            const stopWatch = async (vid) => {
+                if (verifyWriting.current[vid]) return;
+                if (!window.confirm(t('mcevpnWatchStopConfirm'))) return;
+                const n = nextVerify(vid);
+                verifyWriting.current[vid] = true;
+                setVerify(vid, { stopping: true });
+                try {
+                    const r = await authFetch(`${API_URL}/multi-sdn/vnets/${vid}/verify`, { method: 'DELETE' });
+                    const j = r ? await r.json().catch(() => null) : null;
+                    if (r?.ok && j) { if (lastVerify(vid, n)) setVerify(vid, { data: j, error: null }); }
+                    else addToast(t('error'), (j && j.error) || t('mcevpnVerifyFailed'), 'error');
+                } catch (e) { addToast(t('error'), e.message, 'error'); }
+                finally { verifyWriting.current[vid] = false; setVerify(vid, { stopping: false }); }
+            };
+            const downloadRunbook = async (v) => {
+                try {
+                    const r = await authFetch(`${API_URL}/multi-sdn/vnets/${v.id}/runbook`);
+                    if (!r?.ok) {
+                        const d = r ? await r.json().catch(() => null) : null;
+                        addToast(t('error'), (d && d.error) || t('mcevpnRunbookFailed'), 'error');
+                        return;
+                    }
+                    const blob = await r.blob();
+                    const a = document.createElement('a');
+                    a.href = URL.createObjectURL(blob);
+                    a.download = `evpn-${v.name}-runbook.md`;
+                    document.body.appendChild(a);
+                    a.click();
+                    setTimeout(() => { a.remove(); URL.revokeObjectURL(a.href); }, 150);
+                } catch (e) { addToast(t('error'), e.message, 'error'); }
+            };
+            // a span that opens shows its last check without reading the nodes again, read anew
+            // each time it opens: the watch reads it every 15 minutes, another admin may have
+            // stopped the alerts
+            useEffect(() => { if (expanded && canManage) loadVerify(expanded); }, [expanded]);
+            const checkMark = (s) => s === 'fail' ? '✗' : s === 'unknown' ? '?' : '⚠';
+            const verifyWord = (s) => s === 'ok' ? t('mcevpnVerifyOk') : s === 'issues' ? t('mcevpnVerifyIssues') : t('mcevpnVerifyUnknown');
+            const verifyChip = (s) => s === 'ok' ? 'bg-green-500/20 text-green-400' : s === 'issues' ? 'bg-red-500/20 text-red-400' : 'bg-gray-500/20 text-gray-400';
+            const when = (iso) => { const d = iso ? new Date(iso) : null; return d && !isNaN(d) ? d.toLocaleString() : (iso || ''); };
+
             const evpnClusters = clusters; // any cluster could host an EVPN SDN; membership is user-chosen
             const canCreate = form.name && form.zone && form.controller && form.vni && form.asn && form.cluster_ids.length >= 1;
 
@@ -5823,6 +6006,61 @@
                                                 })}
                                             </div>
                                             {canManage && (() => {
+                                                const vs = verifyBy[v.id] || {};
+                                                const d = vs.data;
+                                                const done = d && d.status !== 'not_checked';
+                                                const sm = (d && d.summary) || {};
+                                                return (
+                                                    <div data-evpn-verify={v.id} className="p-3 rounded-lg bg-proxmox-dark/40 border border-proxmox-border space-y-2">
+                                                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                                                            <span className="text-xs font-medium text-gray-300 flex items-center gap-2">
+                                                                {t('mcevpnVerifyTitle')}
+                                                                {done && <span data-evpn-verify-status={d.status} className={`px-1.5 py-0.5 rounded text-[11px] font-semibold ${verifyChip(d.status)}`}>{verifyWord(d.status)}</span>}
+                                                            </span>
+                                                            <div className="flex items-center gap-2">
+                                                                <button disabled={vs.busy || vs.stopping} onClick={() => runVerify(v.id)} className="px-2.5 py-1.5 rounded-lg text-xs bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25 border border-cyan-500/30 disabled:opacity-50">{vs.busy ? t('mcevpnVerifyChecking') : t('mcevpnVerify')}</button>
+                                                                <button onClick={() => downloadRunbook(v)} className="px-2.5 py-1.5 rounded-lg text-xs bg-proxmox-dark text-gray-300 hover:text-white border border-proxmox-border flex items-center gap-1.5"><Icons.Download />{t('mcevpnRunbook')}</button>
+                                                            </div>
+                                                        </div>
+                                                        {vs.error && <p className="text-xs text-red-400">{vs.error}</p>}
+                                                        {d && !done && <p className="text-xs text-gray-500">{t('mcevpnVerifyNever')}</p>}
+                                                        {done && (
+                                                            <>
+                                                                <p className="text-[11px] text-gray-500">{t('mcevpnVerifySummary')
+                                                                    .replace('{at}', when(d.checked_at)).replace('{by}', d.checked_by || '')
+                                                                    .replace('{est}', sm.established || 0).replace('{sessions}', sm.sessions || 0)
+                                                                    .replace('{ok}', sm.nodes_ok || 0).replace('{nodes}', sm.nodes || 0)}</p>
+                                                                <div className="space-y-1.5 max-h-64 overflow-y-auto">
+                                                                    {(d.clusters || []).map(c => (
+                                                                        <div key={c.cluster_id} className="text-xs">
+                                                                            <div className="text-gray-300">{c.cluster_name}{c.error && <span className="text-red-400 ml-1">({c.error})</span>}</div>
+                                                                            {(c.nodes || []).map(n => (
+                                                                                <div key={n.node} data-evpn-verify-node={n.node} className="pl-3">
+                                                                                    <span className="text-gray-400">{n.node}</span>
+                                                                                    <span className={`ml-2 text-[11px] ${n.status === 'ok' ? 'text-green-400' : n.status === 'issues' ? 'text-red-400' : 'text-gray-400'}`}>{verifyWord(n.status)}</span>
+                                                                                    {(n.items || []).filter(i => i.status !== 'ok').map(i => (
+                                                                                        <div key={i.id} className="flex items-start gap-1.5 pl-3 text-[11px] min-w-0">
+                                                                                            <span className={i.status === 'fail' ? 'text-red-400' : 'text-yellow-400'}>{checkMark(i.status)}</span>
+                                                                                            <span className="text-gray-400 min-w-0 break-words">{i.label}: <span className="text-gray-500">{i.detail}</span></span>
+                                                                                        </div>
+                                                                                    ))}
+                                                                                </div>
+                                                                            ))}
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            </>
+                                                        )}
+                                                        {d && (
+                                                            <div data-evpn-watch={d.watch ? 'on' : 'off'} className="text-[11px] text-gray-500 flex items-center gap-2 flex-wrap">
+                                                                <span>{d.watch ? t('mcevpnWatchOn').replace('{at}', when(d.watch.at)).replace('{by}', d.watch.by || '') : t('mcevpnWatchOff')}</span>
+                                                                {d.watch && <button disabled={vs.busy || vs.stopping} onClick={() => stopWatch(v.id)} className="text-cyan-300 hover:text-white underline disabled:opacity-50">{t('mcevpnWatchStop')}</button>}
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                );
+                                            })()}
+                                            {canManage && (() => {
                                                 const nonMembers = clusters.filter(c => !(v.member_clusters || []).includes(c.id));
                                                 return nonMembers.length > 0 ? (
                                                     <div className="flex items-center gap-2">
@@ -5895,16 +6133,24 @@
                                     </div>
 
                                     {canManage && layout !== 'corporate' && (
-                                        <div className="mb-4 p-3 bg-blue-500/5 border border-blue-500/20 rounded-lg">
-                                            <div className="flex items-center justify-between mb-2">
+                                        <div data-evpn-checks="" className="mb-4 p-3 bg-blue-500/5 border border-blue-500/20 rounded-lg">
+                                            <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
                                                 <span className="text-sm font-medium text-gray-300 flex items-center gap-2">
                                                     <svg className="w-4 h-4 text-blue-400" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="10"/></svg>
-                                                    {t('mcevpnPrereqTitle') || 'EVPN Prerequisites'} {prereqData && <span className="text-xs text-green-400">({prereqData.summary?.nodes_ok || 0}/{prereqData.summary?.nodes_checked || 0} {t('mcevpnPrereqReady') || 'nodes ready'})</span>}
+                                                    {t('mcevpnPrereqTitle') || 'EVPN Prerequisites'} {checksDone && !underlayStale && checkRows.length > 0 && <span data-evpn-ready="" className="text-xs text-green-400">({checkRowsReady}/{checkRows.length} {t('mcevpnPrereqReady') || 'nodes ready'})</span>}
                                                 </span>
-                                                <button onClick={runPrereqs} disabled={prereqLoading || !form.cluster_ids.length}
-                                                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg text-white text-sm">
-                                                    {prereqLoading ? (t('mcevpnPrereqChecking') || 'Checking…') : (t('mcevpnPrereqRun') || 'Run checks')}
-                                                </button>
+                                                <div className="flex items-center gap-2">
+                                                    {/* LW Dec 2026 - what the guests send; the underlay has to carry it plus VXLAN (#1154) */}
+                                                    <label className="text-xs text-gray-400 flex items-center gap-1.5" title={t('mcevpnUnderlayMtuHint')}>
+                                                        {t('mcevpnUnderlayMtu')}
+                                                        <input type="number" min="1280" max="9216" value={vnetMtu} onChange={e => setVnetMtu(e.target.value)}
+                                                            className="w-20 px-2 py-1 bg-proxmox-dark border border-proxmox-border rounded text-white text-xs" />
+                                                    </label>
+                                                    <button onClick={runPrereqs} disabled={prereqLoading || underlayLoading || !form.cluster_ids.length}
+                                                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg text-white text-sm">
+                                                        {(prereqLoading || underlayLoading) ? (t('mcevpnPrereqChecking') || 'Checking…') : (t('mcevpnPrereqRun') || 'Run checks')}
+                                                    </button>
+                                                </div>
                                             </div>
                                             {prereqError && <p className="text-xs text-red-400">{prereqError}</p>}
                                             {prereqData?.errors?.length > 0 && prereqData.errors.map(err => (
@@ -5914,14 +6160,30 @@
                                                         .replace('{reason}', err.reason)}
                                                 </p>
                                             ))}
-                                            {prereqData?.checks && (
+                                            {underlayError && <p className="text-xs text-red-400">{underlayError}</p>}
+                                            {underlayData?.errors?.length > 0 && underlayData.errors.map(err => (
+                                                <p key={'u' + err.cluster_id} className="text-xs text-red-400">
+                                                    {t('mcevpnPrereqMemberErr').replace('{name}', clusterName(err.cluster_id)).replace('{reason}', err.reason)}
+                                                </p>
+                                            ))}
+                                            {underlayLoading && !prereqLoading && <p className="text-xs text-gray-500">{t('mcevpnUnderlayChecking')}</p>}
+                                            {underlayData && (
+                                                <p data-evpn-underlay-targets="" className="text-xs text-gray-500">
+                                                    {t('mcevpnUnderlayTargets')
+                                                        .replace('{count}', (underlayData.targets || []).length)
+                                                        .replace('{source}', underlayData.source === 'peers' ? t('mcevpnUnderlayFromPeers') : t('mcevpnUnderlayFromNodes'))
+                                                        .replace('{mtu}', underlayData.vnet_mtu)}
+                                                </p>
+                                            )}
+                                            {underlayStale && <p data-evpn-underlay-stale="" className="text-xs text-yellow-400">{t('mcevpnUnderlayStale')}</p>}
+                                            {checkRows.length > 0 && (
                                                 <details className="mt-2">
                                                     <summary className="text-xs text-gray-400 cursor-pointer hover:text-gray-200">
-                                                        {prereqData.checks.length} {t('mcevpnPrereqChecked') || 'nodes checked - click to expand'}
+                                                        {checkRows.length} {t('mcevpnPrereqChecked') || 'nodes checked - click to expand'}
                                                     </summary>
                                                     <div className="mt-2 space-y-2 max-h-64 overflow-y-auto">
-                                                        {prereqData.checks.map((nc, ni) => (
-                                                            <div key={ni} className="text-xs">
+                                                        {checkRows.map((nc, ni) => (
+                                                            <div key={ni} data-evpn-check-node={`${nc.cluster_id}:${nc.node}`} className="text-xs min-w-0">
                                                                 <div className="flex items-center gap-2 mb-1">
                                                                     <span className="font-medium text-gray-300">{nc.cluster_name}/{nc.node}</span>
                                                                     {nc.mgmt_ip && <code className="text-blue-400 text-[10px]">{nc.mgmt_ip}</code>}
@@ -5930,10 +6192,10 @@
                                                                     </span>
                                                                 </div>
                                                                 {nc.items.filter(i => i.status !== 'ok').map(it => (
-                                                                    <div key={it.id} className="flex items-start gap-1.5 pl-4 text-[11px]">
-                                                                        <span className={it.status === 'fail' ? 'text-red-400' : 'text-yellow-400'}>{it.status === 'fail' ? '✗' : '⚠'}</span>
-                                                                        <span className="text-gray-400">{it.label}: <span className="text-gray-500">{it.detail}</span>
-                                                                            {it.fix_hint && <code className="text-blue-400 ml-1">{it.fix_hint}</code>}
+                                                                    <div key={it.id} data-evpn-check-item={it.id} data-status={it.status} className="flex items-start gap-1.5 pl-4 text-[11px] min-w-0">
+                                                                        <span className={it.status === 'fail' ? 'text-red-400' : 'text-yellow-400'}>{checkMark(it.status)}</span>
+                                                                        <span className="text-gray-400 min-w-0 break-words">{it.label}: <span className="text-gray-500">{it.detail}</span>
+                                                                            {it.fix_hint && <code className="text-blue-400 ml-1 break-words">{it.fix_hint}</code>}
                                                                         </span>
                                                                     </div>
                                                                 ))}
@@ -5952,7 +6214,10 @@
                                                 </div>
                                             )}
                                             {!prereqData && !prereqLoading && (
-                                                <p className="text-xs text-gray-500 mt-1">{t('mcevpnPrereqHint') || 'Checks FRR/BGP, ifupdown2, interfaces.d, IP-forwarding and NTP on every node via read-only SSH.'}</p>
+                                                <>
+                                                    <p className="text-xs text-gray-500 mt-1">{t('mcevpnPrereqHint') || 'Checks FRR/BGP, ifupdown2, interfaces.d, IP-forwarding and NTP on every node via read-only SSH.'}</p>
+                                                    <p className="text-xs text-gray-500 mt-1">{t('mcevpnUnderlayHint')}</p>
+                                                </>
                                             )}
                                         </div>
                                     )}
@@ -6913,7 +7178,8 @@
             ].filter(Boolean).join('\n');
             const checkedText = (h) => h.checked_at ? new Date(h.checked_at * 1000).toLocaleString() : '-';
             const rowKey = (h) => `${h.cluster_id}:${h.kind}:${h.kind === 'pbs' ? h.pbs_id : h.name}`;
-            const go = (cid) => { if (onOpen) onOpen(cid); };
+            // LW Dec 2026 (#1444) - a host row hands its host along, the update manager opens at it
+            const go = (cid, h) => { if (onOpen) onOpen(cid, h); };
             const columns = [
                 { by: 'cluster', label: t('cluster') }, { by: 'host', label: t('allUpdatesHost') },
                 { by: 'count', label: t('allUpdatesPending') }, { by: 'security', label: t('allUpdatesSecurity') },
@@ -7031,7 +7297,7 @@
                                                 const note = repoNote(h);
                                                 return (
                                                     <tr key={rowKey(h)} data-updates-overview-row={rowKey(h)} className={onOpen ? 'table-row-hover cursor-pointer' : ''}
-                                                        title={onOpen ? t('allUpdatesOpen') : undefined} onClick={() => go(h.cluster_id)}>
+                                                        title={onOpen ? t('allUpdatesOpen') : undefined} onClick={() => go(h.cluster_id, h)}>
                                                         <td style={{fontWeight: 500}}>
                                                             {where(h)}
                                                             {rolling[h.cluster_id] && !anyCluster(h) && <>{' '}<span data-updates-overview-rolling className="ml-1 text-[11px]" style={{color: '#49afd9'}}>{rollingText(h.cluster_id)}</span></>}
@@ -7112,7 +7378,7 @@
                                             {shown.map(h => {
                                                 const note = repoNote(h);
                                                 return (
-                                                    <tr key={rowKey(h)} data-updates-overview-row={rowKey(h)} onClick={() => go(h.cluster_id)}
+                                                    <tr key={rowKey(h)} data-updates-overview-row={rowKey(h)} onClick={() => go(h.cluster_id, h)}
                                                         title={onOpen ? t('allUpdatesOpen') : undefined}
                                                         className={`hover:bg-proxmox-hover/50 transition-colors ${onOpen ? 'cursor-pointer' : ''}`}>
                                                         <td className="px-4 py-2 text-sm text-gray-300">
@@ -7989,9 +8255,9 @@
             const [cpuHistory, setCpuHistory] = useState({});
             const [ramHistory, setRamHistory] = useState({});
             // LW Oct 2026 - a row of the update and Ceph panels opens that place in its cluster
-            const openIn = (tab, section) => onOpenClusterTab ? (cid) => {
+            const openIn = (tab, section) => onOpenClusterTab ? (cid, focus) => {
                 const cluster = clusters.find(c => c.id === cid);
-                if (cluster) onOpenClusterTab(cluster, tab, section);
+                if (cluster) onOpenClusterTab(cluster, tab, section, focus);
             } : null;
 
             // sparkline history
@@ -8509,6 +8775,14 @@
                             </div>
                         )}
 
+                        {/* LW Dec 2026 - linked mode: the coverage, storage, Ceph and update checks below read
+                            this site's clusters; the other sites' clusters in the counts above are checked at their site */}
+                        {!topologyOnly && clusters.some(c => c.fed) && (
+                            <p className="text-xs text-gray-400 flex items-center gap-1.5" data-fed-overview-scope>
+                                <span className="flex" style={{zoom: 0.7}}><Icons.Globe /></span>{t('linkedOverviewScope')}
+                            </p>
+                        )}
+
                         {!topologyOnly && clusters.length > 0 && <GuestsWithoutBackup clusters={clusters} onSelectVm={onSelectVm} />}
 
                         {!topologyOnly && clusters.length > 0 && <StorageOverview clusters={clusters} />}
@@ -8960,6 +9234,13 @@
                                 </table>
                             </div>
                         </div>
+                    )}
+
+                    {/* LW Dec 2026 - linked mode: what the checks below read is this site's */}
+                    {clusters.some(c => c.fed) && (
+                        <p className="text-xs text-gray-400 flex items-center gap-1.5" data-fed-overview-scope>
+                            <span className="flex" style={{zoom: 0.7}}><Icons.Globe /></span>{t('linkedOverviewScope')}
+                        </p>
                     )}
 
                     {clusters.length > 0 && <GuestsWithoutBackup clusters={clusters} onSelectVm={onSelectVm} />}

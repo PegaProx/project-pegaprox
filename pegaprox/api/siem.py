@@ -511,7 +511,7 @@ _DISPATCH = {
 }
 
 
-def _deliver_one(target, event):
+def _deliver_one(target, event, note=''):
     """Try once. Updates last_ok / last_error stats."""
     fn = _DISPATCH.get(target['type'])
     if not fn:
@@ -522,8 +522,68 @@ def _deliver_one(target, event):
         _record_result(target['id'], True)
         return True
     except Exception as e:
-        _record_result(target['id'], False, e)
+        _record_result(target['id'], False, f"{e}{note}")
         return False
+
+
+# MK Dec 2026 - the targets share one worker, and a send to a host that drops its packets or
+# is gone behind a router waits out its timeout (syslog_tcp 5 s, the HTTP types 10 s). Tried
+# for every event, such a target held each one back from the targets that answer: a few audit
+# events a minute already put a healthy SIEM an hour behind. A send that failed slowly now
+# holds its target back for a while, doubling from the first to the last of these, and the
+# events of that time are not sent to it (it would most likely have failed them as well).
+# A send that fails fast (refused, an HTTP error) cost no time and is tried for every event.
+_SLOW_FAIL_S = 1.0
+_HOLD_FIRST_S = 5.0
+_HOLD_MAX_S = 300.0
+_held = {}      # target id -> {'until': monotonic, 'wait': seconds, 'skipped': events}
+# MK Dec 2026 - a test that got through, or a new endpoint or login, ends the hold: the events
+# of the next five minutes were dropped for a target that had just answered. A send that was
+# on its way with the old settings and fails after that does not set the hold again
+_hold_epoch = {}    # target id -> how often its hold was ended that way
+_held_lock = threading.Lock()
+
+
+def _release_hold(tid):
+    with _held_lock:
+        _held.pop(tid, None)
+        _hold_epoch[tid] = _hold_epoch.get(tid, 0) + 1
+
+
+def _deliver_or_hold(target, event):
+    """_deliver_one unless the target is held back after a slow failure. True when sent,
+    False when the send failed, None when it was not tried."""
+    tid = target['id']
+    held = _held.get(tid)
+    epoch = _hold_epoch.get(tid, 0)
+    start = time.monotonic()
+    if held is not None and start < held['until']:
+        held['skipped'] += 1
+        return None
+    skipped = held['skipped'] if held else 0
+    if skipped:
+        ok = _deliver_one(target, event, f" ({skipped} events not sent to it while it did not answer)")
+    else:
+        ok = _deliver_one(target, event)
+    if ok:
+        if held is not None:
+            _held.pop(tid, None)
+            if skipped:
+                logging.warning(f"[siem] target {target.get('name') or tid} answers again; "
+                                f"{skipped} events were not sent to it meanwhile")
+        return True
+    if time.monotonic() - start >= _SLOW_FAIL_S:
+        wait = min(_HOLD_MAX_S, held['wait'] * 2) if held else _HOLD_FIRST_S
+        with _held_lock:
+            if _hold_epoch.get(tid, 0) != epoch:
+                return False
+            _held[tid] = {'until': time.monotonic() + wait, 'wait': wait, 'skipped': skipped}
+        logging.warning(f"[siem] target {target.get('name') or tid} did not answer, "
+                        f"not tried for {wait:.0f} s")
+    elif held is not None:
+        # it answers again, if with an error: tried for every event from now on
+        _held.pop(tid, None)
+    return False
 
 
 def _worker_loop():
@@ -542,8 +602,11 @@ def _worker_loop():
             # pull replaces the table: the standby asks with If-None-Match and the stats
             # are no part of the etag, so that is when the active changes something
             # else or this process restarts. Counters of our own sends, so harmless.
-            for t in _list_enabled():
-                _deliver_one(t, evt)
+            targets = _list_enabled()
+            for tid in [k for k in _held if k not in {t['id'] for t in targets}]:
+                _held.pop(tid, None)        # deleted or turned off meanwhile
+            for t in targets:
+                _deliver_or_hold(t, evt)
         except Exception as e:
             logging.debug(f"[siem] dispatch loop err: {e}")
         finally:
@@ -663,6 +726,8 @@ def update_target(tid):
         get_db().conn.commit()
         if c.rowcount == 0:
             return jsonify({'error': 'not found'}), 404
+        if any(k in body for k in ('endpoint', 'type', 'settings', 'enabled')):
+            _release_hold(tid)
         c.execute('SELECT * FROM siem_targets WHERE id = ?', (tid,))
         row = c.fetchone()
         return jsonify({'target': _row_to_target(row) if row else None})
@@ -706,6 +771,8 @@ def test_target(tid):
             'details': f'Test event from PegaProx for target {target["name"]}',
         }
         ok = _deliver_one(target, evt)
+        if ok:
+            _release_hold(tid)
         c.execute('SELECT * FROM siem_targets WHERE id = ?', (tid,))
         return jsonify({'ok': ok, 'target': _row_to_target(c.fetchone())})
     except Exception as e:

@@ -296,7 +296,8 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
            listen=1, link_iface='vmbr0', extra_maps=(), connected=None, hold='-', fsck_units=(), offline=None,
            fsck_result=None, conf_extra=None, incompat='0xF750', rocompat='0x1', alua=None, fc=None, hbwatch=True,
            trim=True, boot=None, mp_extra=0, mtu=1500, mtu_route=None, pings=None, fs_stats='1', waiters=(),
-           lockres=1520, override=None):
+           lockres=1520, jfence=None, jfence_unit='enabled active', vmlock=None, vmlock_unit='enabled active',
+           write_cache='write through', override=None):
     """The section bodies of node i (1..3), as lists of lines. The keywords change one
     thing each against the healthy domain; override replaces whole sections.
 
@@ -308,7 +309,10 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     (False: no state directory), boot {nextpin, pin, grubdefault, grubenv, kernels {release:
     (initrd, missing)}}, mp_extra (that many more maps of four paths in mp_policy only), mtu
     (of every interface), mtu_route {ip: route mtu}, pings {ip: (small, large)}, fs_stats,
-    waiters [(name, age_us, level, requested)], lockres."""
+    waiters [(name, age_us, level, requested)], lockres, jfence (the journal fence section:
+    {'switch': [lines of its file] or None, 'marker': {KEY: value} or None}) and jfence_unit
+    ("<enabled> <active>" of its unit), vmlock (the VM start guard section, as vmlock_lines()
+    takes it) and vmlock_unit (its reconcile timer)."""
     name = hostname or f'node{i}'
     ip, num = list(NODES.values())[i - 1]
     kernel = kernel or KERNELS[i]
@@ -351,6 +355,7 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
                   'unit pegaprox-ocfs2-san.service enabled active', 'unit pegaprox-ocfs2-gate.service enabled active',
                   'unit pegaprox-ocfs2-retry.timer enabled active', f'unit fstrim.timer {fstrim} active',
                   'unit pegaprox-ocfs2-hbwatch.service enabled active', 'unit pegaprox-ocfs2-trim.timer enabled active',
+                  f'unit pegaprox-ocfs2-jfence.service {jfence_unit}', f'unit pegaprox-ocfs2-vmlock.timer {vmlock_unit}',
                   'inst pegaprox-ocfs2@ocfsdata.service loaded active exited enabled', 'inst_rc 0'] + \
         [f'fsckinst pegaprox-ocfs2-fsck@{sid}.service loaded {act} {sub}' for sid, act, sub in fsck_units] + \
         ['fsckinst_rc 0', f'hold {hold}', f'dropin o2cb {dropins[0]}', f'dropin ocfs2 {dropins[1]}',
@@ -408,11 +413,13 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     for w in LUNS:
         dm = dm_of(i, w)
         bd.append(f'map {dm} {w} 252:{dm.split("-")[1]} {SIZES[w] // 512} 268435456')
+        # the made-up array drops cache flushes unless a test gives it a volatile cache
+        bd.append(f'wcache {dm} 1 {write_cache}')
         for pth in PATHS[w][:paths]:
             dh, ac, pref = (alua or {}).get(pth, ('alua', 'active/optimized', '0'))
             bd += [f'slave {dm} {pth} running unmap', f'vendor {dm} {pth} {VENDOR} ',
                    f'model {dm} {pth} {MODEL}      ', f'serial {dm} {pth} {serial(w)}',
-                   f'alua {dm} {pth} {MAJMIN[pth]} {dh} {ac} {pref}']
+                   f'alua {dm} {pth} {MAJMIN[pth]} {dh} {ac} {pref}', f'swcache {dm} {pth} 1 {write_cache}']
     bd += ['mnt 0:22', 'mnt 252:2', f'mnt 252:{dmn}' if mounted else 'mnt 0:25', 'swap /dev/dm-1', 'done']
     b['blockdev'] = bd
     b['kmsg'] = KMSG + list(kmsg_extra) + ['~~klog 0']
@@ -468,8 +475,31 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     b['images'] = (['mount /mnt/pve/ocfsdata', 'img rc 0', 'walked 1'] if mounted else ['walked 0'])
     b.update(_later(i, name, ip, kernel, mounted, hbwatch, trim, boot, mp_extra, mtu, mtu_route, pings, fs_stats,
                     waiters, lockres, luns))
+    b['jfence'] = jfence_lines(**(jfence or {}))
+    b['vmlock'] = vmlock_lines(**(vmlock or {}))
     b.update(override or {})
     return b
+
+
+def vmlock_lines(switch=None, holders=None, running=None, now=CLOCK, snippet='ok'):
+    """The vmlock section: no switch file (the guard is on), the snippet in place, no holder and
+    no QEMU by default. holders {vmid: (alive, {KEY: value} of its state)}, running {vmid: start
+    epoch or None}."""
+    out = ['switch 0'] if switch is None else ['switch 1'] + [f's {ln}' for ln in switch]
+    out += [f'now {now}', f'snippet {snippet}']
+    for v, (alive, kv) in sorted((holders or {}).items()):
+        out.append(f'holder {v} {1 if alive else 0}')
+        out += [f'kv {k}={val}' for k, val in kv.items()]
+    out += [f"run {v} {'-' if at is None else at}" for v, at in sorted((running or {}).items())]
+    return out + ['done']
+
+
+def jfence_lines(switch=None, marker=None, boot=BOOT_ID):
+    """The jfence section: no switch file (the fence is on) and no marker by default."""
+    out = [f'boot {boot}']
+    out += ['switch 0'] if switch is None else ['switch 1'] + [f's {ln}' for ln in switch]
+    out += ['marker 0'] if marker is None else ['marker 1'] + [f'kv {k}={v}' for k, v in marker.items()]
+    return out + ['done']
 
 
 def _later(i, name, ip, kernel, mounted, hbwatch, trim, boot, mp_extra, mtu, mtu_route, pings, fs_stats, waiters,
@@ -617,7 +647,7 @@ REAL_TOOLS = ('bash', 'sh', 'awk', 'head', 'tail', 'sed', 'grep', 'tr', 'cut', '
               'timeout', 'sleep', 'seq', 'wc', 'readlink', 'stat', 'dd', 'perl', 'env', 'mkdir', 'touch')
 _ROOTED = re.compile(r'(?<![A-Za-z0-9_.])/(sys|etc|lib/modules|proc|run/udev|var/lib/iscsi|boot|run/pegaprox'
                      r'|run/pegaprox-ocfs2|var/lib/pegaprox|var/lib/pegaprox-ocfs2|var/log/pegaprox|dlm'
-                     r'|run/qemu-server)/')
+                     r'|run/qemu-server|usr/lib/pegaprox)/')
 
 
 def dirs(path):

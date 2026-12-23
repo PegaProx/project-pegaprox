@@ -701,7 +701,10 @@
             useEffect(() => {
                 if (initRef.current || !containerRef.current) return;
                 initRef.current = true;
-                let term = null, ws = null, fitAddon = null, cleanup = false;
+                // LW Dec 2026 - closed means closed: the resize listener goes with the terminal (each
+                // closed one kept its listener, the disposed xterm and its scrollback until a reload),
+                // and a terminal closed while it still connects opens no socket afterwards
+                let term = null, ws = null, fitAddon = null, cleanup = false, handleResize = null;
 
                 const _airGap = (() => {
                     try { return localStorage.getItem('pegaprox-air-gap') === '1'; }
@@ -786,10 +789,12 @@
                             termInfo = await r.json();
                             if (!termInfo.success) throw new Error(termInfo.error || 'termproxy failed');
                         } catch (e) {
+                            if (cleanup) return;
                             term.write(`\r\n\x1b[31mFailed to get termproxy ticket: ${e.message}\x1b[0m\r\n`);
                             setStatus('error');
                             return;
                         }
+                        if (cleanup) return;
 
                         // Step 2: get short-lived WS token (avoids leaking session in URL)
                         let wsToken = '';
@@ -800,6 +805,7 @@
                             });
                             if (r.ok) wsToken = (await r.json()).token;
                         } catch (_) {}
+                        if (cleanup) return;
 
                         // Step 3: open the WS on the page's own address. LW Nov 2026 - the
                         // terminal used to live on the SSH console server at port+2 only, so a
@@ -876,7 +882,7 @@
                         term.onData((d) => {
                             if (ws.readyState === WebSocket.OPEN) ws.send(d);
                         });
-                        const handleResize = () => {
+                        handleResize = () => {
                             if (!fitAddon) return;
                             fitAddon.fit();
                             if (ws.readyState === WebSocket.OPEN) {
@@ -892,6 +898,8 @@
                 start();
                 return () => {
                     cleanup = true;
+                    if (handleResize) window.removeEventListener('resize', handleResize);
+                    handleResize = null;
                     if (ws) try { ws.close(); } catch (_) {}
                     if (term) try { term.dispose(); } catch (_) {}
                 };
@@ -2383,7 +2391,8 @@
         // LW Oct 2026 - Set up QDevice next to Continue anyway of a rolling update held for its quorum,
         // where the cluster has no QDevice and an even node count. The gate counts the vote of a
         // connected QDevice, so the plain Continue goes on once it is set up.
-        function QdeviceQuorumButton({ clusterId, clusterName, held, onChanged }) {
+        // LW Dec 2026 - cr: the button of the Corporate Redesigned updates page, in its kit
+        function QdeviceQuorumButton({ clusterId, clusterName, held, onChanged, cr = false }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const access = useQnetdAccess();
@@ -2403,12 +2412,16 @@
             const close = () => { setOpen(false); qnetdAccess.at = 0; if (onChanged) onChanged(); };
             return (
                 <>
-                    {access && absent && even && (
+                    {access && absent && even && (cr ? (
+                        <CrButton icon={<Icons.Scale />} onClick={() => setOpen(true)} title={t('qdevQuorumHint')} data-cr-upd-act="qdevice">
+                            {t('qdevSetup')}
+                        </CrButton>
+                    ) : (
                         <button type="button" onClick={() => setOpen(true)} data-testid="rolling-qdevice-setup" title={t('qdevQuorumHint')}
                             className="px-4 py-2 bg-proxmox-orange hover:bg-orange-600 text-white rounded-lg text-sm font-medium flex items-center gap-2 transition-colors">
                             <Icons.Scale />{t('qdevSetup')}
                         </button>
-                    )}
+                    ))}
                     {open && <QdeviceSetupDialog clusterId={clusterId} clusterName={clusterName} nodeCount={nodes} onClose={close} />}
                 </>
             );
@@ -3478,6 +3491,34 @@
             );
         }
 
+        // LW Dec 2026 (#1222) - the link speed of an interface of a node as GET .../netstats gives it
+        // (speed_mbps of its row, what /sys/class/net/<interface>/speed says): "10 Gbit/s",
+        // "2.5 Gbit/s", "100 Mbit/s". null where the kernel gave none (-1 of a virtual interface, a
+        // file nobody can read) or the number is no number. Nothing is added up: a bond shows what
+        // its own row says.
+        function formatLinkSpeed(mbps) {
+            if (typeof mbps !== 'number' || mbps <= 0) return null;
+            return mbps >= 1000 ? `${mbps / 1000} Gbit/s` : `${mbps} Mbit/s`;
+        }
+
+        // the speed_mbps of the row of an interface in the answer of .../netstats: undefined where
+        // the answer has no row for it
+        function nicLinkSpeed(rows, name) {
+            const row = (rows || []).find(r => r && r.iface === name);
+            return row ? row.speed_mbps : undefined;
+        }
+
+        // the badge of the link speed in the head of the card of an interface: the speed where the
+        // node gave one, a muted "unknown" where it gave none
+        function NicSpeed({ rows, name }) {
+            const { t } = useTranslation();
+            const said = formatLinkSpeed(nicLinkSpeed(rows, name));
+            return (
+                <span className={`text-xs bg-proxmox-card px-2 py-0.5 rounded ${said ? 'text-gray-300' : 'text-gray-500'}`}
+                      title={t('linkSpeed')} data-nic-speed={name}>{said || t('unknown')}</span>
+            );
+        }
+
         // Node Management Modal Component
         // NS: Full node management - shell, network, disks, etc.
         // Shell tab uses xterm.js (web terminal), pretty cool
@@ -3489,6 +3530,9 @@
             const [activeTab, setActiveTab] = useState('summary');
             const [loading, setLoading] = useState(true);
             const [data, setData] = useState({});
+            // LW Dec 2026 - the newest request of each tab: a read that comes back after a newer
+            // one of its tab was sent is dropped
+            const tabSeq = useRef({});
             const isXcpng = clusterType === 'xcpng';
 
             // NS: Disk creation modal state - Dec 2025
@@ -3566,6 +3610,8 @@
                 // unmounted its terminal right after it mounted: two sessions per visit
                 // the timeline loads itself (TimelineView)
                 if (tab === 'shell' || tab === 'timeline') return;
+                const mine = (tabSeq.current[tab] || 0) + 1;
+                tabSeq.current[tab] = mine;
                 setLoading(true);
                 try {
                     const endpoints = {
@@ -3609,7 +3655,9 @@
                         ? fetch(u, { credentials: 'include', headers: authHeaders }).catch(() => null).then(readNodeDns)
                         : fetch(u, { credentials: 'include', headers: authHeaders }).then(r => { statuses[i] = r.status; return r.ok ? r.json() : null; }).catch(() => null)));
 
-                    const newData = { ...data };
+                    // what this tab read, merged into the state as it is when the answer comes:
+                    // a copy taken when the request left would put back what another tab read since
+                    const newData = {};
                     if (tab === 'summary') newData.summary = results[0];
                     else if (tab === 'network') {
                         newData.network = results[0];
@@ -3649,7 +3697,7 @@
                             denied: statuses[0] === 403
                         };
                     }
-                    setData(newData);
+                    if (tabSeq.current[tab] === mine) setData(d => ({ ...d, ...newData }));
                 } catch (e) { console.error(e); }
                 setLoading(false);
             };
@@ -4436,6 +4484,8 @@
                                                                 <span className="font-medium text-white">{iface.iface}</span>
                                                                 <span className="text-xs text-gray-500 bg-proxmox-card px-2 py-0.5 rounded">{iface.type}</span>
                                                                 {iface.active && <span className="text-xs text-green-400 bg-green-500/10 px-2 py-0.5 rounded">Active</span>}
+                                                                {/* LW Dec 2026 (#1222) - the link speed beside the type, where the counters were read; classic Corporate as before */}
+                                                                {!isCorporate && data.netstats && <NicSpeed rows={data.netstats} name={iface.iface} />}
                                                             </div>
                                                             <div className="flex items-center gap-2">
                                                                 <button 
@@ -6284,6 +6334,10 @@
                             setConnectionStatus('refused');
                         });
                         let rfbInstance;
+                        // LW Dec 2026 - the RFB password is the ticket of the vncproxy session the socket
+                        // reaches: the polling fallback opens a session of its own (console?stable=1),
+                        // so it answers with that one's ticket, the WebSocket with the first
+                        let rfbPassword = vncPassword;
                         if (stableHandle && window.connectVnc) {
                             // MK Apr 2026 — fetch the polling-fallback ticket LAZILY (only if the
                             // WS leg actually fails). Pre-fetching a second console ticket up
@@ -6295,6 +6349,8 @@
                             const pollUrl = `${API_URL}/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/vnc-poll`;
                             const forcePolling = window.localStorage &&
                                                  window.localStorage.getItem('pegaprox-vnc-force-polling') === '1';
+                            let pollTicket = '';
+                            let transport = 'ws';
                             const fetchPollHandle = async () => {
                                 const pr = await fetch(
                                     `${API_URL}/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/console?stable=1`,
@@ -6303,6 +6359,7 @@
                                 if (!pr.ok) throw new Error('console ticket http=' + pr.status);
                                 const pj = await pr.json();
                                 if (!pj.success || !pj.stable) throw new Error('no stable handle in response');
+                                pollTicket = typeof pj.ticket === 'string' ? pj.ticket : '';
                                 return {
                                     ...pj.stable,
                                     pve_ticket: pj.ticket,
@@ -6317,8 +6374,9 @@
                                 getPollHandle: fetchPollHandle,
                                 wsTimeoutMs: 4000,
                                 forcePolling,
-                                onTransport: (t) => console.log('VNC: transport=' + t),
+                                onTransport: (t) => { transport = t; console.log('VNC: transport=' + t); },
                             });
+                            if (transport === 'poll' && pollTicket) rfbPassword = pollTicket;
                             // LW Nov 2026 - closed while it was connecting (the polling fallback takes
                             // seconds): the cleanup found no RFB to end, so the console stayed open
                             // behind the closed window, holding its PVE session
@@ -6332,7 +6390,7 @@
                             });
                             watchRefusal(secureSock);
                             rfbInstance = new window.RFB(canvasRef.current, secureSock, {
-                                credentials: { password: vncPassword }
+                                credentials: { password: rfbPassword }
                             });
                         } else {
                             // what noVNC does with a URL (new WebSocket(url) and attach), here so
@@ -6394,7 +6452,7 @@
                         // handle credentials request
                         rfbInstance.addEventListener('credentialsrequired', () => {
                             console.log('VNC: Credentials required, sending...');
-                            rfbInstance.sendCredentials({ password: vncPassword });
+                            rfbInstance.sendCredentials({ password: rfbPassword });
                         });
 
                         // clipboard sync from remote VM
@@ -6982,6 +7040,11 @@
                     setBmc(b);
                     if (b.configured) setBmcForm({ host: b.host || '', user: b.user || '', password: '********', verify_ssl: !!b.verify_ssl });
                     else setBmcForm({ host: '', user: '', password: '', verify_ssl: false });
+                } else if (r) {
+                    // LW Dec 2026 - linked mode: the BMC of another site's node is set at that site,
+                    // which refuses it here; its sentence stands in place of an empty form
+                    const b = await r.json().catch(() => null);
+                    if (b && b.code === 'FED_RELAY_RULE') setBmc({ refused: String(b.error || '') });
                 }
             };
             const loadRfConsent = async () => {
@@ -7221,7 +7284,10 @@
                                         )}
                                     </React.Fragment>
                                 )}
-                                {rfConsent.enabled && (
+                                {rfConsent.enabled && bmc && bmc.refused && (
+                                    <p className="text-[12px]" style={sub} data-bmc-refused>{bmc.refused}</p>
+                                )}
+                                {rfConsent.enabled && !(bmc && bmc.refused) && (
                                     <div className="space-y-2">
                                         <p className="text-[12px]" style={sub}>{t('redfishBmcHint') || 'BMC endpoint for this node. The password is stored encrypted and never shown again.'}</p>
                                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

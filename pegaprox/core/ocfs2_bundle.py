@@ -233,8 +233,9 @@ _b_units() {
   _have systemctl || return 69
   for u in o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service \
       pegaprox-ocfs2-retry.timer pegaprox-ocfs2-retry.service pegaprox-ocfs2-hbwatch.service \
-      pegaprox-ocfs2-trim.timer pegaprox-ocfs2-trim.service multipathd.service iscsid.service open-iscsi.service \
-      pve-ha-lrm.service pve-ha-crm.service corosync.service pve-cluster.service; do
+      pegaprox-ocfs2-jfence.service pegaprox-ocfs2-trim.timer pegaprox-ocfs2-trim.service pegaprox-ocfs2-vmlock.timer \
+      pegaprox-ocfs2-vmlock.service multipathd.service iscsid.service open-iscsi.service pve-ha-lrm.service \
+      pve-ha-crm.service corosync.service pve-cluster.service; do
     _h "$u"
     systemctl status --no-pager -l -n 0 -- "$u" 2>&1 | head -n 40
   done
@@ -445,8 +446,9 @@ _jfirst() {
   shift 2
   timeout -k 1 "$t" "$@" | head -n "$n"
   st=("${PIPESTATUS[@]}")
-  case ${st[0]} in 124|137) return "${st[0]}" ;; esac
-  return 0
+  # 141: head had its lines and closed the pipe, a read that went as far as it should
+  case ${st[0]} in 0|141) return 0 ;; esac
+  return "${st[0]}"
 }
 _b_journal() {
   local u f id
@@ -454,9 +456,9 @@ _b_journal() {
   local -A seen
   _have journalctl || return 69
   units=(o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service
-    pegaprox-ocfs2-retry.service pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.service
-    multipathd.service iscsid.service open-iscsi.service pve-ha-lrm.service
-    pve-ha-crm.service corosync.service pve-cluster.service)
+    pegaprox-ocfs2-retry.service pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-jfence.service
+    pegaprox-ocfs2-vmlock.service pegaprox-ocfs2-trim.service multipathd.service iscsid.service open-iscsi.service
+    pve-ha-lrm.service pve-ha-crm.service corosync.service pve-cluster.service)
   for f in /etc/pegaprox/ocfs2/*.conf; do
     id=${f##*/}
     id=${id%.conf}
@@ -657,8 +659,11 @@ def collect(mgr, nodes, online=None, opener=None):
         sections, whole, why = split_answer(text)
         if why or not sections:
             said = why or 'the answer holds no section'
+            # MK Dec 2026 - the view and MANIFEST.txt show this error: the node's stderr goes
+            # through the same rules as every text of the archive first
+            err = nodejobs.short(nodejobs.scrub(redact(err)[0]), 200) if err else ''
             out[n] = {'state': 'unreadable', 'bytes': len(text or ''), 'cut': False, 'sections': {},
-                      'error': f'{said} (exit {rc}{", " + nodejobs.short(err, 200) if err else ""})'}
+                      'error': f'{said} (exit {rc}{", " + err if err else ""})'}
             continue
         cut = not whole or len(text) >= limit
         out[n] = {'state': 'cut' if cut else 'read', 'error': None if not cut else
@@ -836,13 +841,20 @@ def _manifest(e, nodes, files, dropped, rules):
 _SHORT_READ = re.compile(r'^([A-Za-z0-9_.@:-]{1,64}) (hanging|noend|cut|rc 124|rc 137)$', re.M)
 
 
+# the journal reads end 0 when they read what they should; any other exit is a read that failed
+_JOURNAL_FAILED = re.compile(r'^(jn|jb) rc ([1-9][0-9]{0,2})$', re.M)
+
+
 def _short_reads(text):
     """[(tag, how)] of the bounded reads in a section's text that did not end with an exit
     code: 'hanging' (no line for their time), 'noend' or 'cut'; and 'timeout' for one whose
     own time limit ended it (exit 124, or 137 when it had to be killed), with what it read
-    until then in the section."""
-    return [(m.group(1), 'timeout' if m.group(2).startswith('rc ') else m.group(2))
-            for m in _SHORT_READ.finditer(text)]
+    until then in the section; and 'exit N' for a journal read that failed otherwise."""
+    out = [(m.group(1), 'timeout' if m.group(2).startswith('rc ') else m.group(2))
+           for m in _SHORT_READ.finditer(text)]
+    out += [(m.group(1), f'exit {m.group(2)}') for m in _JOURNAL_FAILED.finditer(text)
+            if m.group(2) not in ('124', '137')]
+    return out
 
 
 def _iso(epoch):
@@ -976,7 +988,20 @@ def start(cid, domain, user='', ip=None):
         _bundles[bid] = e
         _starts[cid] = recent + [now]
         out = _view(e)
-    _spawn(_run, bid, rec)
+    try:
+        _spawn(_run, bid, rec)
+    except Exception as exc:
+        # MK Dec 2026 - no worker: the entry would read running for good, and hold the cluster's
+        # bundle and a place of the instance's limit
+        log.error(f"[OCFS2] support bundle {bid} did not start: {type(exc).__name__}: {exc}")
+        with _lock:
+            _bundles.pop(bid, None)
+            left = [t for t in _starts.get(cid, ()) if t != now]
+            if left:
+                _starts[cid] = left
+            else:
+                _starts.pop(cid, None)
+        raise BundleRefused('The support bundle could not be started', 503, 'not_started') from exc
     return out
 
 
@@ -1047,18 +1072,21 @@ def sweep(now=None):
             _starts[cid] = [t for t in _starts[cid] if now - t < 3600]
             if not _starts[cid]:
                 del _starts[cid]
-        known = {f"{e['id']}.tar.gz" for e in _bundles.values()}
-        busy = {e['id'] for e in _bundles.values() if e['state'] == 'running'}
     try:
         path = _dir()
         for name in os.listdir(path):
-            # a bundle being packed has its temporary file here
-            if name in known or (name.endswith('.part') and name[1:17] in busy):
-                continue
-            try:
-                os.unlink(os.path.join(path, name))
-            except OSError as exc:
-                log.warning(f"[OCFS2] support bundle file {name} not deleted: {exc}")
+            # MK Dec 2026 - whose a file is, is told under the lock right before it goes: a
+            # bundle started since the listing has its temporary file or its archive here by now
+            with _lock:
+                known = {f"{e['id']}.tar.gz" for e in _bundles.values()}
+                busy = {e['id'] for e in _bundles.values() if e['state'] == 'running'}
+                # a bundle being packed has its temporary file here
+                if name in known or (name.endswith('.part') and name[1:17] in busy):
+                    continue
+                try:
+                    os.unlink(os.path.join(path, name))
+                except OSError as exc:
+                    log.warning(f"[OCFS2] support bundle file {name} not deleted: {exc}")
     except Exception as exc:
         log.warning(f"[OCFS2] support bundles not swept: {exc}")
     return [e['id'] for e in gone]

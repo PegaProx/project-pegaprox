@@ -140,7 +140,8 @@ def test_one_start_per_cluster_and_cycle(env, monkeypatch):
     monkeypatch.setattr(ocfs2_offline.FL, 'start_unattended',
                         lambda op, cid, params, user='system': started.append((op, cid, params, user)))
     H._follow()
-    assert started == [('datastore-mount', CID, {'storeid': SID}, 'system')]
+    # bound to the hold whose clean check asked for the mount
+    assert started == [('datastore-mount', CID, {'storeid': SID, 'expect_hold': OID}, 'system')]
 
 
 def test_a_follow_that_breaks_is_logged_and_the_next_cluster_goes_on(env, monkeypatch, caplog):

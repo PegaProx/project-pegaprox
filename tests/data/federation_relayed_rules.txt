@@ -6,6 +6,7 @@ POST /active-alerts/<fired_id>/ack
 GET /affinity-rules
 POST /affinity-rules
 DELETE /affinity-rules/<rule_id>
+GET /alert-channels
 GET /alert-mutes
 POST /alert-mutes
 DELETE /alert-mutes/<mute_id>
@@ -43,6 +44,8 @@ DELETE /ceph/mirror/pool/<pool>/schedule
 GET /ceph/mirror/pool/<pool>/schedule
 POST /ceph/mirror/pool/<pool>/schedule
 GET /ceph/mirror/pool/<pool>/status
+GET /compliance/compensations
+GET /compliance/compensations/<control_id>/history
 POST /console-token
 GET /costs/per-vm
 GET /costs/summary
@@ -156,6 +159,8 @@ POST /excluded-vms/<int:vmid>
 GET /fallback-hosts
 PUT /fallback-hosts
 GET /fingerprint
+GET /guest-notes
+GET /guest-permissions
 GET /ha
 GET /ha/status
 GET /hardware-options
@@ -364,6 +369,10 @@ DELETE /storage-clusters/<sc_id>
 PUT /storage-clusters/<sc_id>
 GET /storage-clusters/<sc_id>/status
 POST /storage-preflight
+GET /storage/cetrafs/datastores
+GET /storage/cetrafs/guests
+GET /storage/cetrafs/luns
+GET /storage/cetrafs/status
 POST /storage/scan
 GET /storage/starlvm/status
 GET /tags

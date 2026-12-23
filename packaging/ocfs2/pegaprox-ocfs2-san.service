@@ -1,9 +1,10 @@
-# PegaProx OCFS2 node bundle 13
+# PegaProx OCFS2 node bundle 19
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # The start allows what ocfs2-san waits one after the other: 15 s for the session list,
 # 90 s for the logins, 120 s for the region LUNs (what they leave over goes to the portals
-# without a session, at the end), 60 s for the superblocks and 30 s for the slot guard. At
-# shutdown it stops before blk-availability takes the maps down, like o2cb.
+# without a session, at the end), 60 s for the superblocks (read again after those logins,
+# within the same 60 s and 5 s more) and 30 s for the slot guard. At shutdown it stops before
+# blk-availability takes the maps down, like o2cb.
 [Unit]
 Description=PegaProx OCFS2 SAN login and region LUNs
 Wants=network-online.target

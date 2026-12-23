@@ -264,13 +264,19 @@
             // volumes, each row with the formats it takes. The whole list offered dir storages
             // without 'images', PBS and iSCSI for a container, and its first row as the default.
             // An iSCSI LUN is picked, not made (select_existing), so it is left out too.
+            // LW Dec 2026 - only the answer for the node picked last counts: one of a node left meanwhile
+            // put its storages (and its fallback for every disk, EFI and TPM) on the new node's form
+            const storageSeq = useRef(0);
             const fetchStorageList = async () => {
+                const my = ++storageSeq.current;
                 setStorageLoaded(false);
                 try {
                     const content = isXcpng ? '' : `?content=${isQemu ? 'images' : 'rootdir'}`;
                     const response = await authFetch(`${API_URL}/clusters/${clusterId}/nodes/${config.node}/storage${content}`);
+                    if (my !== storageSeq.current) return;
                     if(response && response.ok) {
                         const data = await response.json();
+                        if (my !== storageSeq.current) return;
                         const list = Array.isArray(data) ? data.filter(s => s && !(s.select_existing && !isXcpng)) : [];
                         setStorageList(list);
                         const names = new Set(list.map(s => s.storage));
@@ -296,7 +302,7 @@
                         setStorageList([]);
                     }
                 } catch (e) { console.error(e); }
-                setStorageLoaded(true);
+                if (my === storageSeq.current) setStorageLoaded(true);
             };
 
             // the "no ISO storage" hint asks for its own list, the one above holds disk storages only
@@ -2592,7 +2598,7 @@
             uploads: 'connCheckFeatUploads', nodeConfig: 'connCheckFeatNodeConfig', nodePower: 'connCheckFeatNodePower',
             syslog: 'connCheckFeatSyslog', sdn: 'connCheckFeatSdn', mappings: 'connCheckFeatMappings',
             replication: 'connCheckFeatReplication', haConfig: 'connCheckFeatHaConfig',
-            remoteMigration: 'connCheckFeatRemoteMigration',
+            remoteMigration: 'connCheckFeatRemoteMigration', esxiWindows: 'connCheckFeatEsxiWindows',
         };
         const PVE_ROLE_NEEDS = { ssh: 'pveRoleNeedSsh', root_pam: 'pveRoleNeedRoot', password_login: 'pveRoleNeedPassword' };
         // the features of GET /api/clusters/<id>/capabilities, and why one is not there
@@ -2604,6 +2610,7 @@
             replication: 'capabFeatReplication', crossCluster: 'capabFeatCrossCluster', siteRecovery: 'capabFeatSiteRecovery',
             nodeCredentials: 'capabFeatNodeCredentials', transferCheck: 'capabFeatTransferCheck',
             fileRestoreVm: 'capabFeatFileRestoreVm', fileRestoreCt: 'capabFeatFileRestoreCt', esxiMigration: 'capabFeatEsxiMigration',
+            esxiWindows: 'capabFeatEsxiWindows',
         };
         const CAPAB_NEEDS = {
             not_checked: 'capabNeedNotChecked', not_connected: 'capabNeedNotConnected', priv_unread: 'capabNeedPrivUnread', ssh_disabled: 'capabNeedSshDisabled',
@@ -2794,13 +2801,15 @@
             );
         }
 
-        function AddClusterModal({ isOpen, onClose, onSubmit, onAddPBS, onAddVMware, loading, error, initialType = 'proxmox', reconfigureConfig = null }) {
+        // onEsxi: Corporate Redesigned adds an ESXi host in its own connection dialog (cr_esxi_source.js), the ESXi tab opens it
+        function AddClusterModal({ isOpen, onClose, onSubmit, onAddPBS, onAddVMware, onEsxi, loading, error, initialType = 'proxmox', reconfigureConfig = null }) {
             const { t } = useTranslation();
             const { isCorporate } = useLayout();
             const [connectionType, setConnectionType] = useState(initialType);
             
             // Sync with initialType when modal opens with different type
             useEffect(() => {
+                if (isOpen && initialType === 'vmware' && onEsxi && !reconfigureConfig) { onEsxi(); return; }
                 if (isOpen) setConnectionType(initialType);
                 // #256: pre-fill config for re-configure
                 if (isOpen && reconfigureConfig) {
@@ -2877,7 +2886,7 @@
                                 ].map(tab => (
                                     <button
                                         key={tab.id}
-                                        onClick={() => setConnectionType(tab.id)}
+                                        onClick={() => (tab.id === 'vmware' && onEsxi ? onEsxi() : setConnectionType(tab.id))}
                                         className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all ${
                                             connectionType === tab.id ? tab.active : tab.inactive
                                         }`}
@@ -3222,7 +3231,7 @@
                                 <Toggle checked={vmwConfig.ssl_verify} onChange={v => setVmwConfig({...vmwConfig, ssl_verify: v})} label={t('sslVerification')} />
                             </div>
                             <div>
-                                <label className="block text-sm font-medium text-gray-300 mb-2">{t('notes') || 'Notes'} ({t('optional') || 'Optional'})</label>
+                                <label className="block text-sm font-medium text-gray-300 mb-2">{t('notes')} ({t('optional')})</label>
                                 <input type="text" value={vmwConfig.notes} onChange={e => setVmwConfig({...vmwConfig, notes: e.target.value})}
                                     className="w-full px-4 py-2.5 bg-proxmox-dark border border-proxmox-border rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-emerald-400 transition-colors"
                                     placeholder={t('esxiServerNotesPlaceholder')} />
@@ -3834,9 +3843,8 @@
                                         <p className="text-xs text-gray-400 mb-3">
                                             {t('layoutStyleDesc') || 'Choose between modern dashboard or corporate enterprise style.'}
                                         </p>
-                                        {/* LW Nov 2026 - Corporate Redesigned takes the place of classic Corporate,
-                                            whose card only someone already on it still sees */}
-                                        <div className={`grid grid-cols-2 ${user?.ui_layout === 'corporate' ? 'md:grid-cols-4' : 'md:grid-cols-3'} gap-3`}>
+                                        {/* LW Dec 2026 - Corporate Redesigned took the place of classic Corporate, which is gone with 1.6 */}
+                                        <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
                                             {/* Modern layout card */}
                                             <button
                                                 onClick={async () => {
@@ -3871,47 +3879,6 @@
                                                     <p className="text-[10px] text-gray-500 mt-0.5">{t('layoutModernDesc') || 'Cards, animations, gradients'}</p>
                                                 </div>
                                             </button>
-                                            {/* Corporate layout card */}
-                                            {user?.ui_layout === 'corporate' && (
-                                                <button
-                                                    onClick={async () => {
-                                                        const corpTheme = localStorage.getItem('corp-theme') === 'light' ? 'corporateLight' : 'corporateDark';
-                                                        const result = await updatePreferences({ ui_layout: 'corporate', theme: corpTheme });
-                                                        if (result.success) addToast(`${t('layoutStyle')}: ${t('layoutCorporate') || 'Corporate'}`, 'success');
-                                                    }}
-                                                    className={`p-3 rounded-xl border-2 transition-all hover:scale-105 text-left ${
-                                                        user?.ui_layout === 'corporate'
-                                                            ? 'border-proxmox-orange ring-2 ring-proxmox-orange/30'
-                                                            : 'border-proxmox-border hover:border-gray-500'
-                                                    }`}
-                                                >
-                                                    <div className="h-16 rounded mb-2 relative overflow-hidden bg-proxmox-dark border border-proxmox-border">
-                                                        {/* Corporate preview: flat sidebar, tree lines, underline tabs */}
-                                                        <div className="absolute left-0 top-0 bottom-0 w-5 bg-proxmox-card border-r border-proxmox-border">
-                                                            <div className="mt-2 ml-1 space-y-1">
-                                                                <div className="w-3 h-0.5 bg-gray-500" />
-                                                                <div className="w-2.5 h-0.5 bg-gray-600 ml-1" />
-                                                                <div className="w-2.5 h-0.5 bg-gray-600 ml-1" />
-                                                            </div>
-                                                        </div>
-                                                        <div className="absolute right-1.5 top-1.5 left-7 h-2 bg-proxmox-card border-b border-proxmox-border flex items-end gap-1 px-1">
-                                                            <div className="w-3 h-0.5 bg-proxmox-orange" />
-                                                            <div className="w-3 h-0.5 bg-gray-600" />
-                                                            <div className="w-3 h-0.5 bg-gray-600" />
-                                                        </div>
-                                                        <div className="absolute right-1.5 top-5 left-7 bottom-1.5 bg-proxmox-card border border-proxmox-border" />
-                                                        {user?.ui_layout === 'corporate' && (
-                                                            <div className="absolute top-1 right-1 bg-proxmox-orange rounded-full p-0.5">
-                                                                <Icons.Check className="w-3 h-3 text-white" />
-                                                            </div>
-                                                        )}
-                                                    </div>
-                                                    <div className="text-center">
-                                                        <span className="text-xs font-medium">{t('layoutCorporate') || 'Corporate'}</span>
-                                                        <p className="text-[10px] text-gray-500 mt-0.5">{t('layoutCorporateDesc') || 'Enterprise style, dense'}</p>
-                                                    </div>
-                                                </button>
-                                            )}
                                             {/* LW Oct 2026 - Corporate Redesigned: Corporate with the redesigned skin */}
                                             <button
                                                 data-layout-pick="corporate-redesigned"

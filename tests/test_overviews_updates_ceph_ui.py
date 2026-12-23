@@ -89,7 +89,7 @@ def test_placeholders_survive_translation():
 
 def test_no_em_dash_in_what_this_change_added():
     dash = _read('web', 'src', 'dashboard.js')
-    wiring = _block(dash, 'onOpenClusterTab={(cluster, tab, section) => {', 'onAutoInstall=')
+    wiring = _block(dash, 'onOpenClusterTab={(cluster, tab, section, focus) => {', 'onAutoInstall=')
     for block in (_panels(), wiring, _block(_read('web', 'src', 'datacenter.js'), 'function DatacenterTab(', 'const [loading')):
         assert '\u2014' not in block and '\u2013' not in block, block[:120]
     tr = _read('web', 'src', 'translations.js')
@@ -133,7 +133,7 @@ def test_both_are_on_the_overview_in_both_layouts_and_open_their_place():
     assert body.count("<PendingUpdatesOverview clusters={clusters} onOpen={openIn('settings', 'updates')} />") == 2
     assert body.count("<CephOverview clusters={clusters} onOpen={openIn('datacenter', 'ceph')} />") == 2
     dash = _read('web', 'src', 'dashboard.js')
-    wiring = _block(dash, 'onOpenClusterTab={(cluster, tab, section) => {', 'onAutoInstall=')
+    wiring = _block(dash, 'onOpenClusterTab={(cluster, tab, section, focus) => {', 'onAutoInstall=')
     assert "setDatacenterSection(tab === 'datacenter' ? section : null);" in wiring and 'setActiveTab(tab);' in wiring
     assert '<div className="lg:col-span-2" data-update-manager>' in dash
     assert 'initialSection={datacenterSection} onSectionShown={() => setDatacenterSection(null)}' in dash
@@ -368,7 +368,9 @@ def test_runtime_every_host_up_to_date(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+# classic Corporate opened its Settings section the same way until 1.6 retired it; Corporate
+# Redesigned opens its Updates tab (tests/test_corp_redesigned_updates_ui.py)
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_row_opens_the_update_manager_of_its_cluster(open_app, layout):
     app = open_app(layout=layout, extra={('GET', '/api/clusters/c1/updates/status'): (200, {'success': True})})
     page = app.page

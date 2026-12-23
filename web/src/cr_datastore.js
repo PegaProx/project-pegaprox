@@ -239,7 +239,7 @@
                 const open = !!q || isOpen('esxi');
                 // a host list that could not be read has no count and is not "no hosts"
                 const failed = !!esxiErr && !hosts.length;
-                out.push({ kind: 'group', key: 'g:esxi', id: 'esxi', h: CR_DS.groupH, label: t('esxiHosts'), count: failed ? '-' : hosts.length, open, icon: 'esxi' });
+                out.push({ kind: 'group', key: 'g:esxi', id: 'esxi', h: CR_DS.groupH, label: t('crEsxiImportGroup'), count: failed ? '-' : hosts.length, open, icon: 'esxi' });
                 if (open) {
                     if (!hostHits.length) out.push({ kind: 'note', key: 'note:esxi', h: CR_DS.noteH, text: failed ? t('crDsEsxiNotRead') : t('noEsxiHosts'), group: 'g:esxi' });
                     hostHits.forEach(h => out.push({ kind: 'esxi', key: `e:${h.id}`, h: CR_DS.noteH, host: h, group: 'g:esxi' }));
@@ -425,6 +425,7 @@
                                         <span className="cr-ico cr-ds-ico" aria-hidden="true">{crDsIcon(s.content)}</span>
                                         <span className="cr-ds-name">{s.storage}</span>
                                         <span className="cr-ds-type">{s.type}</span>
+                                        {s.type === 'cetrafs' && <CrBadge tone="warning" dot={false}><span data-cr-ds-cetra="">{t('cetraBadge')}</span></CrBadge>}
                                         <CrDsBadges st={st} />
                                         <CrDsWarn st={st} />
                                         <CrDsFree st={st} />
@@ -466,6 +467,7 @@
                         <span className="cr-ico cr-ds-head-ico" aria-hidden="true">{crDsIcon(def?.content)}</span>
                         <h2 className="cr-ds-title" data-cr-ds-title="">{sel.name}</h2>
                         {def?.type && <span className="cr-ds-type">{def.type}</span>}
+                        {def?.type === 'cetrafs' && <CrBadge tone="warning" dot={false}><span data-cr-ds-cetra="head">{t('cetraBadge')}</span></CrBadge>}
                         {!shared && sel.node && <span className="cr-ds-where">{crFill(t('crDsOnNode'), { node: sel.node })}</span>}
                         {viewFrom && (
                             <label className="cr-ds-where">
@@ -669,8 +671,9 @@
             );
         }
 
-        // error: why the VM list of this host could not be read (never the list of another host)
-        function CrEsxiVms({ host, vms, loading, error, isAdmin, onClose, onDisconnect, onRetry }) {
+        // error: why the VM list of this host could not be read (never the list of another host). page: the ESXi
+        // host of PegaProx at the same address migrates its guests live (LW Dec 2026), else the way to connect it
+        function CrEsxiVms({ host, vms, loading, error, isAdmin, onClose, onDisconnect, onRetry, page }) {
             const { t } = useTranslation();
             const columns = useMemo(() => [
                 { key: 'name', label: t('name'), flex: true, min: 160, render: v => <span className="cr-strong">{v.name}</span> },
@@ -693,7 +696,7 @@
                         </div>
                         <div className="cr-ds-head-side">
                             <span className="cr-ds-actions">
-                                <span className="cr-ds-count">{t('crDsEsxiHint')}</span>
+                                <CrEsxiImportLink host={host} page={page} />
                                 {isAdmin && host && (
                                     <CrButton variant="danger" icon={<Icons.X />} onClick={() => onDisconnect(host.id)} data-cr-ds-action="disconnect">
                                         {t('esxiDisconnect')}
@@ -715,6 +718,26 @@
                     )}
                 </>
             );
+        }
+
+        // Proxmox VE imports from this storage with the guest stopped; the ESXi host connected to PegaProx migrates the
+        // same guests live. Without the right to connect one, the hint says where that is
+        function CrEsxiImportLink({ host, page }) {
+            const { t } = useTranslation();
+            const vmw = page && host ? page.hostAt(host.host) : null;
+            if (vmw) {
+                return (
+                    <CrButton variant="primary" icon={<Icons.FolderInput />} onClick={() => page.open(vmw)} title={t('crEsxiImportMigrateHint')}
+                        data-cr-ds-esxi-migrate={vmw.id}>{t('crEsxiImportMigrate')}</CrButton>
+                );
+            }
+            if (page && host && page.connect) {
+                return (
+                    <CrButton icon={<Icons.Plug />} onClick={() => page.connect(host.host)} title={t('crEsxiImportMigrateHint')}
+                        data-cr-ds-esxi-connect="">{t('crEsxiImportConnect')}</CrButton>
+                );
+            }
+            return <span className="cr-ds-count">{t('crDsEsxiHint')}</span>;
         }
 
         // --- the Browse tab -------------------------------------------------------------
@@ -870,7 +893,7 @@
                         {esxi.selected ? (
                             <CrEsxiVms host={(esxi.hosts || []).find(h => h.id === esxi.selected)} vms={esxi.vms} loading={esxi.loading}
                                 error={esxi.vmsErr} onRetry={() => esxi.pick(esxi.selected)}
-                                isAdmin={isAdmin} onClose={esxi.close} onDisconnect={esxi.disconnect} />
+                                isAdmin={isAdmin} onClose={esxi.close} onDisconnect={esxi.disconnect} page={esxi.page} />
                         ) : !selected ? (
                             <div className="cr-ds-empty" data-cr-ds-empty="">
                                 <Icons.Database aria-hidden="true" />
@@ -963,6 +986,7 @@
                     onClick={onOpen} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); onOpen(); } else onWalk(e); }}>
                     <span className={`cr-dot${dot ? ` cr-dot-${dot}` : ''}`} aria-hidden="true" />
                     <span className="cr-ds-node-name">{s.storage}</span>
+                    {s.type === 'cetrafs' && <span className="cr-ds-node-flag" data-cr-ds-cetra="tree">{t('cetraBadge')}</span>}
                     {st.offline ? <span className="cr-ds-group-flag">{t('offline')}</span>
                         : st.disabled ? <span className="cr-ds-node-flag">{t('crDsDisabled')}</span>
                         : st.inactive ? <span className="cr-ds-group-flag">{t('crDsInactive')}</span> : null}

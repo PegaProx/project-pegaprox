@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 13
+# PegaProx OCFS2 node bundle 19
 #
 # pegaprox-ocfs2-retry.service, from its timer: starts again what did not come up at boot
 # (a SAN that came later than the node, a region LUN that was away), the SAN unit and o2cb
@@ -30,7 +30,9 @@
 # unit: a datastore PegaProx is removing, or o2cb during a teardown. Both disable first and
 # stop or unmount afterwards, so this script looks at what calls for a start (o2cb down, a
 # datastore not mounted) before it looks at whether the unit is enabled: whatever stop it
-# sees, it sees the disable that came before it as well.
+# sees, it sees the disable that came before it as well. It looks again after each step that
+# blocks (the new run of the SAN unit, the rescan): a disable that came meanwhile is seen
+# before the start, which a disabled unit would take all the same.
 #
 # NS Nov 2026
 set -euo pipefail
@@ -114,6 +116,9 @@ case $o2cb in
             # o2cb requires the SAN unit through its drop-in: this starts that one first
             if [ "$go" = 0 ]; then
                 failed=1
+            elif ! enabled pegaprox-ocfs2-san.service || ! enabled o2cb.service; then
+                log "the SAN unit or o2cb was disabled while the SAN unit ran, leaving o2cb as it is"
+                failed=1
             elif systemctl start pegaprox-ocfs2-san.service o2cb.service; then
                 log "o2cb is up again"
             else
@@ -149,8 +154,22 @@ if active o2cb.service; then
         done
         if [ "${#lost[@]}" -gt 0 ]; then
             "$SAN" rescan "${lost[@]}" || log "the rescan for ${lost[*]} failed, its lines say why"
+            # NS Dec 2026 - the rescan takes up to its budget: a datastore disabled meanwhile
+            # (a removal, an offline hold) is not started, one mounted meanwhile not restarted
+            all=("${ids[@]}")
+            ids=()
+            units=()
+            for id in "${all[@]}"; do
+                mounted "/mnt/pve/$id" && continue
+                if ! enabled "pegaprox-ocfs2@$id.service"; then
+                    log "$id was disabled during the rescan, it is not started"
+                    continue
+                fi
+                ids+=("$id")
+                units+=("pegaprox-ocfs2@$id.service")
+            done
         fi
-        systemctl restart "${units[@]}" || true
+        [ "${#units[@]}" -eq 0 ] || systemctl restart "${units[@]}" || true
         for id in "${ids[@]}"; do
             if mounted "/mnt/pve/$id"; then
                 log "mounted $id"

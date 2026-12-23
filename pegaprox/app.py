@@ -1692,6 +1692,12 @@ def _start_managers(config, only=None):
 
 def main(debug_mode=False):
     """Main entry point - starts PegaProx server."""
+    # MK Dec 2026 - the two capabilities of the group's virtual IP come in as ambient ones
+    # (the systemd drop-in, the compose override), which every program started from here
+    # would inherit: ssh, scp, qemu-img, pip. They stay with this process and go to none of
+    # those. Before the first thread: each thread has its own set (core/ha_vip_net.py)
+    from pegaprox.core import ha_vip_net
+    ha_vip_net.hold_back_from_children()
     from pegaprox.utils.auth import (load_users, load_sessions, backfill_initialized_marker,
                                      initialization_state, INIT_UNINITIALIZED, INIT_UNKNOWN,
                                      INIT_NO_ACCOUNTS, SETUP_REOPEN_FILE)
@@ -1760,6 +1766,11 @@ def main(debug_mode=False):
     except ha.HaError as e:
         print(f"\n[FATAL] {e}\n")
         sys.exit(1)
+    # MK Dec 2026 - the group's virtual IP this config directory added before a crash or a
+    # restart is still on its interface until its lifetime ends: it goes first, before this
+    # process could act in any role (core/ha_vip.py). Only what its note lists
+    from pegaprox.core import ha_vip
+    ha_vip.boot_cleanup()
 
     if debug_mode:
         print("=" * 50)
@@ -2049,6 +2060,13 @@ def main(debug_mode=False):
         from pegaprox.api.plugins import start_plugin_backgrounds
         start_plugin_backgrounds()
 
+        # MK Dec 2026 - classic Corporate is gone with 1.6: its accounts and its interface lock
+        # move to Corporate Redesigned. Asked right before it writes, as recover_orphan_runs
+        # does; a standby takes them with the next sync, and until then reads them as the redesign
+        if ha.is_active():
+            from pegaprox.core.db import get_db
+            get_db().retire_classic_corporate()
+
     # #625: pulls from the active on a standby, watches the peer on an active,
     # idles while unpaired
     ha.start_loop()
@@ -2208,14 +2226,37 @@ def main(debug_mode=False):
     except Exception as _e:
         logging.warning(f"[ws-patch] could not make simple-websocket write whole frames: {_e}")
 
-    if ssl_context:
-        print(f"HTTPS on https://{bind_host}:{port}")
-        from pegaprox.utils.served_pair import ServedPair
-        app.run(host=bind_host, port=port, debug=False, threaded=True,
-                ssl_context=ServedPair(ssl_context[0], ssl_context[1], _tls_server_context).context)
-    else:
-        print(f"HTTP on http://{bind_host}:{port}")
-        app.run(host=bind_host, port=port, debug=False, threaded=True)
+    # the group's virtual IP here as well, on threads (core/ha_vip.py), and given up on a
+    # stop the way the gevent server does it: first, before the server goes
+    from pegaprox.core import ha_vip
+    released = []
+
+    def _stop_dev_server(signum, frame):
+        # nothing but the delete in the handler; the lines follow once the server is gone
+        released.extend(ha_vip.release_now('shutting down', audit=False))
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(0)
+
+    try:
+        signal.signal(signal.SIGINT, _stop_dev_server)
+        signal.signal(signal.SIGTERM, _stop_dev_server)
+    except ValueError:
+        # not on the main thread: what it holds ends with its kernel lifetime
+        pass
+    ha_vip.start()
+    try:
+        if ssl_context:
+            print(f"HTTPS on https://{bind_host}:{port}")
+            from pegaprox.utils.served_pair import ServedPair
+            app.run(host=bind_host, port=port, debug=False, threaded=True,
+                    ssl_context=ServedPair(ssl_context[0], ssl_context[1], _tls_server_context).context)
+        else:
+            print(f"HTTP on http://{bind_host}:{port}")
+            app.run(host=bind_host, port=port, debug=False, threaded=True)
+    finally:
+        released.extend(ha_vip.release_now('shutting down', audit=False))
+        ha_vip.say_released(released, 'shutting down')
 
 
 # MK Nov 2026 - the consoles (VNC, node shell, VM terminal) are routes of the main port.
@@ -2254,6 +2295,9 @@ def legacy_console_ports_on():
         '0', 'false', 'no', 'off')
 
 
+_CONSOLES_ONLY_BODY = b'Not Found - this port only answers consoles\n'
+
+
 class _ConsolePathsOnly:
     """The WSGI app of a legacy console port: a websocket upgrade (a GET) of a console path
     goes to the app, anything else gets a 404 - a plain GET there would spend its console
@@ -2270,7 +2314,7 @@ class _ConsolePathsOnly:
         if (environ.get('REQUEST_METHOD') != 'GET'
                 or 'websocket' not in str(environ.get('HTTP_UPGRADE', '')).lower()
                 or not _CONSOLE_PATHS.fullmatch(environ.get('PATH_INFO') or '')):
-            body = b'Not Found - this port only answers consoles\n'
+            body = _CONSOLES_ONLY_BODY
             start_response('404 Not Found', [('Content-Type', 'text/plain'),
                                              ('Content-Length', str(len(body)))])
             return [body]
@@ -2548,6 +2592,26 @@ def _answer_plain_http(client, addr, https_port, domain='', same_port=False):
 
 # clients the extra redirect port serves at once; the next one waits in the backlog
 _REDIRECT_CLIENTS = 64
+
+
+def _refuse_plain_http(client):
+    """MK Dec 2026 - the plain-HTTP branch of a legacy console port with TLS: the 404 of
+    _ConsolePathsOnly, read and answered like the redirect of the main port. It sent that
+    redirect (and an ACME token) before, on a port that answers consoles only."""
+    try:
+        if _read_request_head(client) is None:
+            return
+        client.settimeout(5.0)
+        client.sendall(b'HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n'
+                       b'Content-Length: %d\r\nConnection: close\r\n\r\n' % len(_CONSOLES_ONLY_BODY)
+                       + _CONSOLES_ONLY_BODY)
+    except Exception:
+        pass
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
 
 
 def _start_http_redirect(bind_host, http_redirect_port, https_port, domain):
@@ -3274,8 +3338,9 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
     class DualProtocolWSGIServer(QuietWSGIServer):
         """WSGI Server that detects HTTP vs HTTPS and redirects HTTP to HTTPS"""
 
-        def __init__(self, *args, redirect_domain=None, **kwargs):
+        def __init__(self, *args, redirect_domain=None, consoles_only=False, **kwargs):
             self._redirect_domain = redirect_domain
+            self._consoles_only = consoles_only
             super().__init__(*args, **kwargs)
 
         def wrap_socket_and_handle(self, client_socket, address):
@@ -3330,6 +3395,9 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
 
         def _handle_http_redirect(self, client_socket, address):
             """Send HTTP 301 redirect to HTTPS version, under one deadline for the head"""
+            if self._consoles_only:
+                _refuse_plain_http(client_socket)
+                return
             _answer_plain_http(client_socket, address, self.server_port, self._redirect_domain,
                                same_port=True)
 
@@ -3397,7 +3465,7 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
                 if ssl_context:
                     extra_server = DualProtocolWSGIServer(
                         _create_listener(bind_host, extra), _ConsolePathsOnly(app, extra),
-                        ssl_context=ssl_ctx, redirect_domain=domain, **extra_kwargs)
+                        ssl_context=ssl_ctx, redirect_domain=domain, consoles_only=True, **extra_kwargs)
                 else:
                     extra_server = QuietWSGIServer(_create_listener(bind_host, extra),
                                                    _ConsolePathsOnly(app, extra), **extra_kwargs)
@@ -3422,9 +3490,22 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
         # long-lived SSE or WebSocket connection cannot hold shutdown open. serve_forever()
         # returns once stop() sets the stop event, so there is no sys.exit() to make here.
         from gevent import spawn
+        # MK Dec 2026 - the group's virtual IP goes first, on the hub and without waiting for
+        # anything: the next leader may claim it the moment this one is gone. The log and
+        # audit lines follow in a greenlet of their own
+        from pegaprox.core import ha_vip
+        gone = ha_vip.release_now('shutting down', audit=False)
+        if gone:
+            spawn(ha_vip.say_released, gone, 'shutting down')
         for extra_server in legacy_servers:
             spawn(lambda srv=extra_server: srv.stop(timeout=2))
         spawn(lambda: http_server.stop(timeout=10))
+
+    # MK Dec 2026 - the group's virtual IP (core/ha_vip.py; off until an admin sets one),
+    # started before the handlers: starting it yields to the hub, and a stop() that a
+    # SIGTERM queued in that gap would be undone when serve_forever binds its listener
+    from pegaprox.core import ha_vip
+    ha_vip.start()
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)

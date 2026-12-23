@@ -333,18 +333,22 @@ def test_the_two_site_strings_say_what_the_code_does():
     assert 'both sites write to the cluster until they reach each other again' in _value(en, 'fedTakeoverNote')
     assert 'With two sites' in _value(en, 'fedLeasesDesc') and 'With two sites' in _value(en, 'fedAdoptNote')
     assert 'only while a majority' not in _value(en, 'fedSwitchDesc')
-    assert 'both sites write to the cluster until they reach each other again' in _value(en, 'fedSwitchDesc')
-    assert 'with two by a takeover' not in _value(en, 'fedSwitchDesc')
+    # linked mode: each site leads its own clusters, nothing fails over between the sites
+    assert 'Each site leads its own clusters' in _value(en, 'fedSwitchDesc')
+    assert 'makes its clusters unreachable, nothing more' in _value(en, 'fedSwitchDesc')
+    assert 'takeover' not in _value(en, 'fedSwitchDesc') and 'taken over' not in _value(en, 'fedSwitchDesc')
     assert 'stays in effect and is not undone' in _value(en, 'fedTakeoverNote')
     assert _value(en, 'fedSwitchEndedUntold').startswith('A site this instance removed as gone for good has '
                                                          'not confirmed that it was told')
     assert _value(de, 'fedSwitchDesc') == (
-        'Verbindet diese Instanz mit bis zu sieben weiteren PegaProx-Instanzen: Konten werden zwischen den '
-        'Standorten gespiegelt, und mit der Disaster Recovery unten lassen sich die Cluster eines endgültig '
-        'ausgefallenen Standorts übernehmen. '
-        'Ab drei Standorten schützt die Mehrheit einen aufgenommenen Cluster vor zwei Schreibern. Bei zwei '
-        'Standorten übernimmt ein Admin einen Cluster von Hand, wenn der andere Standort nicht antwortet; läuft '
-        'dieser noch, schreiben beide Standorte auf den Cluster, bis sie einander wieder erreichen.')
+        'Verbindet diese Instanz mit bis zu drei weiteren PegaProx-Instanzen. Jeder Standort führt seine '
+        'eigenen Cluster; Konten werden zwischen den Standorten gespiegelt, und jeder Standort zeigt und '
+        'bedient die Cluster der anderen über den Standort, der sie führt und dort entscheidet, was ein Konto '
+        'darf. Ist ein Standort ausgefallen, sind seine Cluster nicht erreichbar, mehr nicht.')
+    # four sites at most: three others, in every language
+    for lang in LANGS:
+        assert not re.search(r'seven|sieben|sept|siete|sete|sette|семью|siedmioma|七|7개',
+                             _value(blocks[lang], 'fedSwitchDesc')), lang
     # the old owner stops once the takeover reached it, not when the sites merely see each other
     assert ('{site} hört erst auf, wenn er von der Übernahme erfahren hat; die Zeile des Clusters hier zeigt, '
             'wann er aufgehört hat zu schreiben. Was er inzwischen auf dem Cluster getan hat, bleibt bestehen '
@@ -494,7 +498,7 @@ def test_the_new_strings_say_what_the_code_does():
 
 def test_the_fed_block_sits_before_the_pinned_banner_block():
     for lang, block in _blocks().items():
-        head = block.index('// LW Nov 2026 - federation of instances, experimental: the tab carries the switch')
+        head = block.index('// LW Nov 2026 - federation of instances: the tab carries the switch')
         banner = block.index(' - the banners of a group that fails over automatically, for every user')
         last_fed = max(m.start() for m in re.finditer(r'^ {16}fed[A-Z]\w*: ', block, re.M))
         assert head < last_fed < banner, lang
@@ -848,10 +852,11 @@ def test_runtime_off_shows_the_switch_alone_and_switching_on_asks_first(open_fed
     assert app.open_tab()
     assert page.locator('[data-fed-panel="off"]').count() == 1
     assert page.locator('[data-fed-switch="off"]').count() == 1
-    assert 'Federation (experimental)' in page.locator('[data-fed-switch]').inner_text()
-    # the risk of two sites is read before the switch, not only once paired
-    assert 'both sites write to the cluster until they reach each other again' in \
-        page.locator('[data-fed-switch]').inner_text()
+    card = page.locator('[data-fed-switch]').inner_text()
+    assert 'Federation' in card and 'experimental' not in card.lower()
+    # what linked mode is, read before the switch; nothing fails over between the sites
+    assert 'A site that is down makes its clusters unreachable, nothing more.' in card
+    assert 'it switches off only after it has left the federation' in card
     assert page.locator('[data-fed-pairing]').count() == 0
     # off, nothing but the status was asked
     assert app.fed_calls('leases') == 0 and app.fed_calls('clusters') == 0
@@ -1103,7 +1108,7 @@ def test_runtime_no_raw_key_in_other_languages(open_fed, lang):
         text = app.page.locator('[data-fed-panel]').inner_text()
         raw = sorted(set(re.findall(r'\bfed[A-Z]\w+', text)))
         assert not raw, (lang, raw)
-        assert 'Federation (experimental)' not in text, lang
+        assert 'Federation (experimental)' not in text and not re.search('xperiment|实验', text), lang
         assert not app.errors, app.errors
 
 
@@ -1132,12 +1137,13 @@ def test_the_guide_keeps_the_house_rules(guide):
         assert chr(0x2014) not in text and chr(0x2013) not in text
         # the hypervisor is ESXi, never its vendor or its managers
         assert not re.search('vm' + 'ware|v' + 'center|v' + 'sphere', text, re.I)
-    # with two sites nothing fences the owner: the takeover is the admin's risk, said where
-    # the feature is first named
+    # linked mode: a site that is down makes its clusters unreachable, nothing more, said where
+    # the feature is first named; no takeover and no failover between the sites
     intro = guide[:guide.index('## Switch it on')]
     for text in (intro, readme_line):
-        assert 'until they reach each other again' in text
-    assert 'with two by a takeover an admin confirms' not in readme_line
+        assert 'makes its clusters unreachable, nothing more' in text
+        assert 'experimental' not in text.lower()
+    assert 'taken over' not in readme_line and 'takes a cluster over' not in readme_line
 
 
 def test_the_numbers_of_the_guide_are_the_codes():
@@ -1145,7 +1151,7 @@ def test_the_numbers_of_the_guide_are_the_codes():
     from pegaprox.core import federation, federation_lease, ha_wire
     guide = _read('docs', 'federation.md')
     assert federation.MAX_SITES == 4 and 'up to four PegaProx instances' in guide and '**Four sites**' in guide
-    assert federation_lease.MIN_SITES_TO_ENROLL == 2 and '**Two sites**' in guide
+    assert federation_lease.MIN_SITES_TO_ENROLL == 2 and '- two or more sites.' in guide
     assert federation.PAIRING_TTL == 15 * 60 and 'valid for 15\n   minutes and one join' in guide
     assert federation.SYNC_INTERVAL == 60 and 'the identity sync, every 60\nseconds' in guide
     assert federation.LEASE_RENEW_AFTER == 10 and federation_lease.LEASE_SECONDS == 30
@@ -1626,23 +1632,28 @@ def test_runtime_a_mirrored_admin_cannot_take_over(open_fed):
 # --- the disaster recovery has a switch of its own --------------------------------------------
 
 def test_runtime_with_disaster_recovery_off_the_tab_offers_none_of_it(open_fed):
-    """Off, the enrollment, the leases and the takeover are not offered; the card switches
-    it on, and then they are."""
+    """Off, the enrollment, the leases and the takeover are not offered, and no card offers to
+    switch it on: it is no part of the federation any more (the server refuses it)."""
     app = open_fed(fed={'enabled': True, 'members': [_member(2, 'hamburg'), _member(3, 'berlin')],
                         'dr': False})
     assert app.open_tab()
     page = app.page
-    card = page.locator('[data-fed-dr="off"]')
-    card.wait_for(timeout=5000)
+    page.locator('[data-fed-members]').wait_for(timeout=5000)
+    page.wait_for_timeout(500)
+    assert page.locator('[data-fed-dr]').count() == 0
+    assert page.locator('[data-fed-dr-flip]').count() == 0
     assert page.locator('[data-fed-unenrolled], [data-fed-own-leases], [data-fed-shadows]').count() == 0
     assert not page.locator('[data-fed-leases-error]').count()
-    before = app.fed_calls('leases')
-    page.locator('[data-fed-dr-flip]').click()
+    assert '/api/federation/dr' not in app.server.bodies
+
+
+def test_runtime_disaster_recovery_on_from_before_says_it_is_retired(open_fed):
+    app = open_fed(fed={'enabled': True, 'members': [_member(2, 'hamburg'), _member(3, 'berlin')]})
+    assert app.open_tab()
+    page = app.page
     page.locator('[data-fed-dr="on"]').wait_for(timeout=5000)
-    assert app.server.bodies['/api/federation/dr'] == [{'enabled': True}]
-    # switched on, the leases are read at once, and what they hold is shown again
-    page.wait_for_timeout(800)
-    assert app.fed_calls('leases') > before
+    note = page.locator('[data-fed-dr-retired]').inner_text()
+    assert 'cannot be switched on again' in note and 'then switch it off' in note
 
 
 def test_runtime_disaster_recovery_that_holds_clusters_does_not_switch_off(open_fed):

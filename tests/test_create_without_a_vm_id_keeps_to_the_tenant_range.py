@@ -164,3 +164,36 @@ def test_without_a_range_the_create_takes_pves_next_id(rig, kind, base):
     assert r.status_code == 200, r.get_data(as_text=True)
     assert _vmid_of(m, r, False) == PVE_NEXT
     assert m.asked == []
+
+
+# --- the hold of a picked ID (MK Dec 2026) -------------------------------------------------------
+
+@pytest.mark.parametrize('kind, base, bad', [('qemu', VM, {'cores': 'many'}), ('lxc', CT, {'disk_size': 'huge'})],
+                         ids=['vm', 'ct'])
+def test_a_create_refused_after_the_pick_gives_its_id_back(rig, kind, base, bad):
+    """A tenant with one free ID sent a create the builder refuses: the ID stayed held for two
+    minutes, and the corrected create found the range full."""
+    m, post, tenant, _plain = rig
+    tenant(5000, 5002)
+    r = post(kind, dict(_without_id(base), **bad))
+    assert r.status_code == 400, r.get_data(as_text=True)
+    assert target_vmid.claimed(CID) == set()
+    r = post(kind, _without_id(base))
+    assert r.status_code == 200, r.get_data(as_text=True)
+    assert _vmid_of(m, r, False) == 5002
+
+
+@pytest.mark.parametrize('kind, base', KINDS, ids=['vm', 'ct'])
+def test_an_accepted_create_keeps_its_id_held(rig, kind, base):
+    m, post, tenant, _plain = rig
+    r = post(kind, _without_id(base))
+    assert r.status_code == 200, r.get_data(as_text=True)
+    assert target_vmid.claimed(CID) == {5002}
+
+
+def test_a_create_proxmox_ve_refused_gives_its_id_back(rig):
+    m, post, tenant, _plain = rig
+    m.create_vm = lambda node, config, **kw: {'success': False, 'error': 'storage full'}
+    r = post('qemu', _without_id(VM))
+    assert r.status_code == 400, r.get_data(as_text=True)
+    assert target_vmid.claimed(CID) == set()

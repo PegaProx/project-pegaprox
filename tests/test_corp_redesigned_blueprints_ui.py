@@ -18,6 +18,10 @@ tests/test_corp_redesigned_guard_ui.py with the blueprint routes as the server a
 The counterproof runs this file against an older bundle: PEGAPROX_CR_BUNDLE=<path to index.html>.
 LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import json
 import os
@@ -27,6 +31,8 @@ import time
 import pytest
 
 from test_corp_redesigned_guard_ui import DETERMINISTIC, _GuardApp, _GuardServer
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAYOUT = 'corporate-redesigned'
@@ -490,7 +496,9 @@ def test_runtime_create_sends_the_body_the_server_takes(open_app):
                                         {'bridge': 'vmbr1', 'vlan': None, 'model': 'e1000', 'firewall': True}],
                     'ciuser': 'ops', 'sshkeys': 'ssh-ed25519 AAAAC3Nza key1@lab\necdsa-sha2-nistp256 AAAAE2Vj key2@lab',
                     'ip_mode': 'static', 'nameserver': '10.0.0.53', 'searchdomain': '', 'ciupgrade': True,
-                    'tags': ['app', 'prod'], 'start': False}
+                    'tags': ['app', 'prod'], 'start': False,
+                    # HA off and nothing locked, as a new blueprint starts (#1220)
+                    'ha_enabled': False, 'ha_max_restart': 1, 'ha_max_relocate': 1, 'ha_group': '', 'locked': []}
     assert _wait(page, lambda: page.locator('[data-cr-bp-editor]').count() == 0)
     assert _wait(page, lambda: page.locator('[data-cr-bp-row="n7"]').count() == 1)
 
@@ -667,7 +675,8 @@ def test_runtime_a_windows_template_blueprint_leaves_out_what_windows_ignores(op
     body = app.server.bodies['/api/blueprints'][-1]
     assert body == {'name': 'win-server', 'description': '', 'source_kind': 'template', 'os': 'windows', 'template_id': '',
                     'cores': 4, 'memory': 8192, 'disk_gb': 0, 'cpu': '', 'nics': [], 'ciuser': '', 'sshkeys': '',
-                    'ip_mode': 'dhcp', 'nameserver': '', 'searchdomain': '', 'ciupgrade': True, 'tags': [], 'start': True}
+                    'ip_mode': 'dhcp', 'nameserver': '', 'searchdomain': '', 'ciupgrade': True, 'tags': [], 'start': True,
+        'ha_enabled': False, 'ha_max_restart': 1, 'ha_max_relocate': 1, 'ha_group': '', 'locked': []}
 
 
 def test_runtime_editing_a_windows_blueprint_reads_no_catalog(open_app):
@@ -1166,6 +1175,7 @@ def test_runtime_prefill_template_opens_a_new_blueprint_of_that_image(open_app):
 # --- only in Corporate Redesigned --------------------------------------------------------------
 
 # Modern draws its own blueprints since (#1220): tests/test_blueprints_modern_cloud_ui.py
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_draws_the_library_without_blueprints(open_app):
     layout = 'corporate'
     app = open_app(layout=layout)

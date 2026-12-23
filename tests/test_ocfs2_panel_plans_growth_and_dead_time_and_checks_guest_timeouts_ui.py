@@ -443,10 +443,10 @@ def test_a_check_answer_is_taken_only_whole(mod, ops):
                              "{ vmid: 6, os: 'linux', disks: [], ok: 'yes' }], unchecked: [] }).checked.map(g => g.ok)")
     assert bare == [False, False]
     assert got[1:] == [None, None, None, None, None]
-    # the guests one check left over are the next check's, fifty at most
-    rest = _ops_js(mod, ops, '''[crOcsTimeoutRest(crOcsTimeouts(%s)), crOcsTimeoutRest(null),
-        crOcsTimeoutRest({ unchecked: Array.from({ length: 70 }, (_, i) => ({ vmid: 400 + i, code: 'over_limit' })) }).length]''' % json.dumps(ANSWER))
-    assert rest == [[106, 107], [], 50]
+    # the guests one check left over are the next check's (the section asks fifty of them at a time)
+    rest = _ops_js(mod, ops, '''[crOcsTimeoutPending([], null, crOcsTimeouts(%s)), crOcsTimeoutPending([1, 2], null, null),
+        crOcsTimeoutPending([], null, { unchecked: Array.from({ length: 70 }, (_, i) => ({ vmid: 400 + i, code: 'over_limit' })) }).length]''' % json.dumps(ANSWER))
+    assert rest == [[106, 107], [], 70]
 
 
 def test_the_fix_takes_only_guests_found_short_and_the_password(mod, ops):
@@ -596,7 +596,8 @@ def test_the_section_reads_only_on_a_click_and_shows_only_where_it_may(mod, ops)
     # one read and one write, both from a click; no effect asks the guests
     assert sec.count('crOcCall(') == 2 and 'useEffect(() => { read' not in sec and 'useEffect(read' not in sec
     assert "`${crOcBase(clusterId)}/guest-timeouts?domain=${encodeURIComponent(d.domain)}${only}`" in sec
-    assert "const only = Array.isArray(rest) && rest.length ? `&guests=${rest.slice(0, CR_OCS_TIMEOUT_MAX).join(',')}` : '';" in sec
+    assert "const asked = Array.isArray(rest) && rest.length ? rest.slice(0, CR_OCS_TIMEOUT_MAX) : null;" in sec
+    assert "const only = asked ? `&guests=${asked.join(',')}` : '';" in sec
     assert "crOcCall(getAuthHeaders, 'POST', `${crOcBase(clusterId)}/guest-timeouts`, body, CR_OC_LIVE_MS)" in sec
     assert 'if (busy || !body || !can.timeoutsFix || check.state !== \'ok\') return;' in sec
     assert 'if (d.managed !== true || !full || !can.timeouts) return null;' in sec

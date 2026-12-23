@@ -21,6 +21,7 @@ import requests
 
 import pegaprox.core.xhm as xhm
 from test_xhm_target_volumes_are_allocated_raw_on_every_storage import _Node, _Pve
+import gevent
 
 NIL = ['INTERNAL_ERROR', 'Failure("Expected string, got \'N\'")']
 LOGIN_1, LOGIN_2 = 'OpaqueRef:login-1', 'OpaqueRef:login-2'
@@ -156,7 +157,7 @@ def _xcpng_to_pve(monkeypatch, how):
     monkeypatch.setattr(xhm, '_next_pve_vmid', lambda m: 900)
     monkeypatch.setattr(xhm, '_connect_ssh', lambda *a, **kw: node)
     monkeypatch.setattr(xhm, 'ssh_password_to', lambda m, h: 'pw')
-    monkeypatch.setattr(xhm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(xhm.time, 'sleep', lambda s: gevent.sleep(0))
     exports = []
 
     def get(url, headers=None, **kw):
@@ -297,7 +298,7 @@ def _pve_to_xcpng(monkeypatch, how):
     shell = types.SimpleNamespace(exec_command=lambda cmd, timeout=None: (
         MagicMock(), _Export(), types.SimpleNamespace(read=lambda: b'')), close=lambda: None)
     monkeypatch.setattr(xhm, '_connect_ssh', lambda *a, **k: shell)
-    monkeypatch.setattr(xhm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(xhm.time, 'sleep', lambda s: gevent.sleep(0))
     urls = _uploads(monkeypatch, mgr, how)
     task = xhm.XHMigrationTask('5e551012', 'pve_to_xcpng', 'pve-c1', 'pve-a', '100', 'xcp1', '', 'sr1',
                                config={'network_map': {'vmbr0': 'net-uuid-0'}})

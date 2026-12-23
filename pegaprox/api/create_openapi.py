@@ -13,6 +13,7 @@ what a part may hold, and run
 
 after a change here.
 """
+import copy
 
 NODE = '/api/clusters/{cluster_id}/nodes/{node}'
 
@@ -20,7 +21,8 @@ _INVALID_400 = ("code INVALID_CREATE: a value Proxmox VE would not take, with 'f
                 "about ('disk_size', 'additional_disks[1].size'); code UNSUPPORTED: a container on XCP-ng or "
                 "ESXi, a preview off Proxmox VE; or what Proxmox VE answered, in 'error'")
 _REFUSED_403 = ("Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, "
-                "ha.config for ha_enabled, pool.assign for pool, storage.view for an import); code "
+                "ha.config for ha_enabled, pool.assign for pool, storage.view for an import, vm.config for "
+                "what only root@pam may set); code "
                 "TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code "
                 "PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may "
                 "set; or the caller does not reach the whole cluster")
@@ -39,8 +41,15 @@ def _s(kind, text, **more):
     return {'type': kind, 'description': text, **more}
 
 
+# MK Dec 2026 - a switch of the create is read as the dialogs and older clients send it
+# (manager._switched_on/_switched_off): a schema of booleans only refused what the server takes
+_SWITCH_FORMS = ("; true or false, or 1 or 0, or text: '0', 'false', 'off' and 'no' are off, "
+                 "any other text is on")
+
+
 def _flag(text):
-    return _s('boolean', text)
+    return {'description': text + _SWITCH_FORMS,
+            'oneOf': [{'type': 'boolean'}, {'type': 'integer', 'enum': [0, 1]}, {'type': 'string'}]}
 
 
 def _general():
@@ -134,8 +143,8 @@ def vm_body():
         'vga': _s('string', 'a display type like std, qxl, virtio or serial0 (serialN gets its port)'),
         'agent': _flag('agent=1'),
         'scsihw': _s('string', 'SCSI controller, sent whenever a SCSI disk is there', enum=list(QEMU_SCSI_HW)),
-        'cd_mode': _s('string', 'the CD drive: an ISO, the node\'s drive, or no media; left out, iso when an '
-                                'ISO is given', enum=['iso', 'cdrom', 'none']),
+        'cd_mode': _s('string', 'the CD drive: an ISO, the node\'s drive (administrators only), or no media; '
+                                'left out, iso when an ISO is given', enum=['iso', 'cdrom', 'none']),
         'iso': _s('string', 'storage:iso/name.iso'),
         'virtio_iso': _s('string', 'a second CD drive (ide3) with this ISO, for the VirtIO drivers'),
         'storage': _s('string', "the first disk's storage, one with 'images' content"),
@@ -189,10 +198,14 @@ def ct_body():
         'hostname': _s('string', 'a DNS name; empty: ct-<id>'),
         'name': _s('string', 'the hostname where hostname is missing (the client portal sends it so)'),
         'template': _s('string', 'storage:vztmpl/name of the template'),
-        'password': _s('string', 'root password, 5 characters at least; it or a key is needed', minLength=5),
+        # MK Dec 2026 - an empty password counts as none (ct_root_credentials), so it does not
+        # stand in the way of a key; one that is set has 5 characters at least and no NUL
+        'password': _s('string', 'root password, 5 characters at least, empty for none; it or a key is needed',
+                       anyOf=[{'maxLength': 0}, {'minLength': 5, 'pattern': '^[^\\u0000]*$'}]),
         'ssh_public_keys': _s('string', 'one OpenSSH public key a line, 64 KiB at most'),
         'ssh_key': _s('string', 'ssh_public_keys by its older name; the first that holds a key counts'),
-        'unprivileged': _flag('default true; always sent'),
+        # not a switch like the others: only false, 0 and '0' make it privileged
+        'unprivileged': _s('boolean', "default true; always sent; false, 0 or '0' make a privileged container"),
         'nesting': _flag('nesting=1'),
         'keyctl': _flag('keyctl=1; root@pam only'),
         'fuse': _flag('fuse=1; root@pam only'),
@@ -227,9 +240,17 @@ def ct_body():
         'dns_domain': _s('string', 'DNS names, separated by spaces'),
         'dns_servers': _s('string', 'IP addresses, separated by spaces'),
     })
-    # a template, and a root password or an SSH key to get in with (ct_root_credentials)
+    # a template, and a root password or an SSH key to get in with (ct_root_credentials): a field
+    # that is there counts only with something in it, a key only with more than blanks
     return {'type': 'object', 'properties': props, 'required': ['template'],
-            'anyOf': [{'required': ['password']}, {'required': ['ssh_public_keys']}, {'required': ['ssh_key']}]}
+            'anyOf': copy.deepcopy(CT_CREDENTIAL)}
+
+
+CT_CREDENTIAL = [
+    {'required': ['password'], 'properties': {'password': {'minLength': 1}}},
+    {'required': ['ssh_public_keys'], 'properties': {'ssh_public_keys': {'pattern': '\\S'}}},
+    {'required': ['ssh_key'], 'properties': {'ssh_key': {'pattern': '\\S'}}},
+]
 
 
 def _body(schema):

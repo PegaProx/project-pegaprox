@@ -51,10 +51,24 @@ def _mod():
     return smart_history
 
 
+def _cluster(db, cid):
+    """The row of a cluster: a sample lands in the table only while the row of its cluster
+    is there, so that no history of a removed one waits for a cluster of the same id."""
+    if db.query_one('SELECT 1 FROM clusters WHERE id = ?', (cid,)) is None:
+        db.execute("INSERT OR IGNORE INTO clusters (id, name, host, user, pass_encrypted) "
+                   "VALUES (?, ?, '10.0.0.1', 'root@pam', 'x')", (cid, cid))
+
+
 def _add(db):
+    """db.add_smart_samples, with the row of every cluster it is asked for: a sample lands in
+    the table only while the row of its cluster is there."""
     add = getattr(db, 'add_smart_samples', None)
     assert add, 'the database has no add_smart_samples()'
-    return add
+
+    def storing(cluster_id, node, rows):
+        _cluster(db, cluster_id)
+        return add(cluster_id, node, rows)
+    return storing
 
 
 def _history(db):
@@ -128,11 +142,11 @@ def test_samples_are_stored_and_read_oldest_first(db):
     add, history = _add(db), _history(db)
     assert add('c1', 'n1', [_row('serial:d2', 50, '/dev/sdb', wearout=None, reallocated=1, pending=2,
                                  media_errors=3, temperature=40, hours=9),
-                            _row('serial:d1', 300), _row('serial:d1', 100), _row('serial:d1', 200)]) is None
+                            _row('serial:d1', 300), _row('serial:d1', 100), _row('serial:d1', 200)]) == 4
     add('c1', 'n2', [_row('serial:d1', 150)])
     add('c2', 'n1', [_row('serial:d1', 160)])
-    # nothing to store is no statement
-    assert add('c1', 'n1', []) is None
+    # nothing to store is no statement, and nothing stored
+    assert add('c1', 'n1', []) == 0
 
     rows = history('c1', 'n1', 'serial:d1', 0)
     assert [r['ts'] for r in rows] == [100, 200, 300]
@@ -304,15 +318,50 @@ def test_the_retention_deletes_an_hour_at_a_time(db, monkeypatch):
     assert len(breaths) == 72
 
 
+def test_a_sample_lands_only_while_its_cluster_is_there(db):
+    """The row of the cluster is looked at in the statement that stores, where no read of
+    the collector can lie between the look and the insert: a cluster removed while its nodes
+    were being read keeps no history, which a cluster added later under the same id would
+    inherit. What was stored is the answer, so that nobody counts what landed nowhere."""
+    add, history = db.add_smart_samples, _history(db)
+    rows = [_row('serial:d1', NOW), _row('serial:d2', NOW, '/dev/sdb')]
+    assert add('gone', 'n1', rows) == 0 and history('gone', 'n1', 'serial:d1', 0) == []
+    _cluster(db, 'c1')
+    assert add('c1', 'n1', rows) == 2
+    assert len(history('c1', 'n1', 'serial:d1', 0)) == 1 and len(history('c1', 'n1', 'serial:d2', 0)) == 1
+    # gone in between: the next sample lands nowhere, the ones before stay
+    db.execute("DELETE FROM clusters WHERE id = 'c1'")
+    assert add('c1', 'n1', [_row('serial:d1', NOW + 60)]) == 0
+    assert [r['ts'] for r in history('c1', 'n1', 'serial:d1', 0)] == [NOW]
+
+
+def test_a_database_without_the_table_still_loses_its_cluster(db):
+    """The table is made at the start of PegaProx, and a database that could not make it logs
+    that and runs on. A cluster of it can be deleted all the same."""
+    _cluster(db, 'c1')
+    _cluster(db, 'c2')
+    db.execute('DROP TABLE smart_history')
+    try:
+        gone = db.delete_cluster('c1')
+    except Exception as e:                 # noqa: BLE001 - the failure is said by the assertion
+        gone = e
+    assert gone is None, f'a cluster cannot be deleted without the table: {gone!r}'
+    assert db.query_one("SELECT id FROM clusters WHERE id = 'c1'") is None
+    assert db.query_one("SELECT id FROM clusters WHERE id = 'c2'") is not None
+
+
 # --- what the table refuses and what it looks at --------------------------------------------
 
 def _lands(db, node, row):
+    """Whether the table took the row: one row stored, and no error. A call that returns 0
+    without one stored nothing all the same, as the schema may refuse a row silently."""
+    _cluster(db, 'c1')
     try:
-        db.add_smart_samples('c1', node, [row])
+        stored = db.add_smart_samples('c1', node, [row])
     except Exception as e:
         assert type(e).__name__ == 'IntegrityError', e
         return False
-    return True
+    return stored == 1
 
 
 def test_the_table_takes_no_name_longer_than_it_keeps(db):
@@ -504,6 +553,24 @@ def test_the_window_is_counted_on_the_clock_of_the_samples_and_ends_now(estate, 
     monkeypatch.setattr(smart_history, '_now', lambda: float(NOW + 3 * 3600))
     got = _body(stored.admin, query='key=serial:ahead&hours=4')
     assert [s['ts'] for s in got['samples']] == [NOW - 600, NOW - 60, NOW + 3600, NOW + 7200]
+
+
+def test_a_sample_dated_ahead_does_not_pick_the_disk_of_a_path_or_the_path_of_a_key(estate, monkeypatch):
+    """MK Dec 2026 - the disk of a device path, and the device path of a key, came from the
+    newest sample under it, one dated ahead included: after the clock went back the history
+    of that disk then came back empty, though another disk had samples under the path."""
+    stored = _sampled(estate)
+    _add(stored.db)('c1', 'n1', [_row('serial:now', NOW - 120, '/dev/sdf'),
+                                 _row('serial:ahead', NOW + 7 * DAY, '/dev/sdf'),
+                                 _row('serial:moved', NOW - 600, '/dev/sdg'),
+                                 _row('serial:moved', NOW + 2 * DAY, '/dev/sdz')])
+    body = _body(stored.admin, query='disk=sdf')
+    assert (body['disk'], body['devpath'], body['count']) == ('serial:now', '/dev/sdf', 1), body
+    body = _body(stored.admin, query='key=serial:moved')
+    assert (body['devpath'], body['count']) == ('/dev/sdg', 1), body
+    # once the clock passed it, the sample counts like any other
+    monkeypatch.setattr(smart_history, '_now', lambda: float(NOW + 8 * DAY))
+    assert _body(stored.admin, query='disk=sdf&hours=48')['disk'] == 'serial:ahead'
 
 
 def test_a_health_nobody_said_is_null(estate):
@@ -773,9 +840,13 @@ def test_an_admin_the_tenant_gate_confines_may_not_change_the_history(api, seed,
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: True)
     r = admin.post('/api/settings/server', json={'smart_history_enabled': True})
     assert r.status_code == 200 and _settings()[0] is True, r.data[:300]
-    # confined again: the switch as it stands goes through, off is refused as on was
+    # confined again: the switch as it stands is not what refuses the save, off is refused
+    # as on was. The save itself is refused all the same: none of the server settings is
+    # for an admin a tenant or a cluster list limits (test_a_tenant_limited_admin_changes_no_server_settings.py)
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: False)
-    assert admin.post('/api/settings/server', json={'smart_history_enabled': True, 'app_name': 'X'}).status_code == 200
+    r = admin.post('/api/settings/server', json={'smart_history_enabled': True, 'app_name': 'X'})
+    assert r.status_code == 403 and r.get_json().get('code') != 'SMART_HISTORY_ADMIN_ONLY', r.data[:300]
+    assert 'server settings' in r.get_json()['error'] and _settings()[0] is True
     for sent in (lambda: admin.post('/api/settings/server', json={'smart_history_enabled': False}),
                  lambda: admin.post('/api/settings/server', content_type='multipart/form-data',
                                     data={'smart_history_enabled': 'off'})):
@@ -952,7 +1023,7 @@ def test_a_deleted_cluster_drops_its_history_over_the_index_of_the_cluster(db):
     lookups = [sql for sql in statements if 'SELECT rowid FROM smart_history WHERE cluster_id =' in sql]
     assert len(lookups) == 2, statements
     plan = ' '.join(r['detail'] for r in db.query(
-        'EXPLAIN QUERY PLAN SELECT rowid FROM smart_history WHERE cluster_id = ? LIMIT 2000', ('c1',)))
+        'EXPLAIN QUERY PLAN SELECT rowid FROM smart_history WHERE cluster_id = ? LIMIT ?', ('c1', 2000)))
     assert ('idx_smart_history_disk' in plan or 'idx_smart_history_path' in plan) and 'SCAN' not in plan, plan
 
 
@@ -1063,7 +1134,8 @@ def test_a_restore_whose_settings_did_not_land_changes_and_audits_nothing(api, s
 def test_every_change_of_the_interval_asks_the_administrator_switching_on_asks(api, seed, monkeypatch):
     """A shorter interval is more SMART reads on every cluster of the installation, and a
     longer one fewer for every tenant: neither is for an administrator a tenant or a cluster
-    list limits. The interval as it stands is, and the gate open all are."""
+    list limits. The interval as it stands is not what refuses them, and the gate open all
+    are."""
     import pegaprox.api.ha as ha_api
     admin = api.as_user(seed.user('root', role='admin'))
 
@@ -1079,8 +1151,14 @@ def test_every_change_of_the_interval_asks_the_administrator_switching_on_asks(a
         for other in (10, '5', 1, 30, '120', 999):
             r = sent(other)
             assert (r.status_code, r.get_json().get('code')) == (403, 'SMART_HISTORY_ADMIN_ONLY'), (other, r.data[:200])
-        # the interval as it stands is theirs, also written another way
-        assert sent('15').status_code == 200 and sent(15.4).status_code == 200
+        # the interval as it stands, also written another way, is not what refuses the save.
+        # The save is refused all the same, as every save of the server settings is to an
+        # admin a tenant or a cluster list limits: the form branch writes the domain, TLS
+        # and the proxy settings it carries or their defaults with it
+        for same in ('15', 15.4):
+            r = sent(same)
+            assert r.status_code == 403 and r.get_json().get('code') != 'SMART_HISTORY_ADMIN_ONLY', (same, r.data[:200])
+            assert 'server settings' in r.get_json()['error'], (same, r.data[:200])
         assert _settings() == (False, 15)
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: True)
     assert json(30).status_code == 200 and form('40').status_code == 200

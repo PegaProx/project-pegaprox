@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 13
+# PegaProx OCFS2 node bundle 19
 #
 # pegaprox-ocfs2-fsck@<storeid>.service: one fsck.ocfs2 of a datastore PegaProx took offline
 # on every node of the domain, on the one node its .conf names. The hold in
@@ -16,7 +16,8 @@
 # whole, and only while root alone can change that directory and every one above it), the
 # output of fsck.ocfs2 to /var/log/pegaprox/ocfs2-fsck-<storeid>.log, the one before kept as
 # .log.1. A refusal writes STATE=refused with the reason and exits 2; fsck
-# exits 0 for a clean filesystem and 1 for one it fixed, which both end this with 0.
+# exits 0 for a clean filesystem and 1 for one it fixed, which both end this with 0, unless
+# the result of the run cannot be written.
 # Never -F (it skips the cluster check) and never -p.
 #
 # The exit code alone does not tell: ocfs2-tools 1.8.8 exits 0 after a check that declined
@@ -356,13 +357,17 @@ if [ ! -d "$logdir" ]; then
 fi
 if [ -e "$LOG" ]; then mv -f -T -- "$LOG" "$LOG.1" || refuse "the log before could not be kept as ${LOG#"$ROOT"}.1"; fi
 START=$(date +%s)
+# NS Dec 2026 - the log is opened once, here, and fsck writes through that descriptor. An
+# open for each write could fail at fsck's own (the filesystem of the log gone read-only):
+# bash then runs no fsck and answers 1, which read as a repair that found nothing
+lfd=
 umask 027
-if ! printf 'fsck.ocfs2 -f %s %s on %s, %s, started %s\n' "$answer" "$DEV$WWID" "$HOST" "$MODE" \
-        "$(date -d "@$START" '+%F %T' 2>/dev/null || echo "$START")" > "$LOG"; then
-    umask 022
+exec {lfd}> "$LOG" || lfd=
+umask 022
+if [ -z "$lfd" ] || ! printf 'fsck.ocfs2 -f %s %s on %s, %s, started %s\n' "$answer" "$DEV$WWID" "$HOST" "$MODE" \
+        "$(date -d "@$START" '+%F %T' 2>/dev/null || echo "$START")" >&"$lfd"; then
     refuse "${LOG#"$ROOT"} cannot be written"
 fi
-umask 022
 put_result running '' '' || refuse "the result could not be written to ${RESULT#"$ROOT"}"
 # a stop of the unit (a shutdown) reaches only this wrapper, KillMode=mixed, and bash runs
 # the trap once fsck has ended: a repair cut off halfway leaves more than it found. systemd
@@ -371,7 +376,7 @@ STOPPED=
 trap 'STOPPED=1' TERM INT HUP
 log "fsck.ocfs2 -f $answer of $WWID ($MODE), the output goes to ${LOG#"$ROOT"}"
 rc=0
-fsck.ocfs2 -f "$answer" "$DEV$WWID" < /dev/null >> "$LOG" 2>&1 || rc=$?
+fsck.ocfs2 -f "$answer" "$DEV$WWID" < /dev/null >&"$lfd" 2>&1 || rc=$?
 # what fsck.ocfs2 asked about, before the line below joins the log
 problems=$(grep -c -E '^\[[A-Z][A-Z0-9_]*\] ' -- "$LOG" 2>/dev/null) || true
 case $problems in ''|*[!0-9]*) problems=- ;; esac
@@ -381,20 +386,29 @@ case $problems in ''|*[!0-9]*) problems=- ;; esac
 cosmetic=$(grep -c -E '^\[(CHAIN_EMPTY|DX_TREE_MISSING)\] ' -- "$LOG" 2>/dev/null) || true
 case $cosmetic in ''|*[!0-9]*) cosmetic=- ;; esac
 if [ "$problems" = - ]; then fixed=-; elif [ "$MODE" = repair ]; then fixed=$problems; else fixed=0; fi
-printf 'fsck.ocfs2 ended with exit %s at %s\n' "$rc" "$(date '+%F %T' 2>/dev/null || true)" >> "$LOG" || true
+printf 'fsck.ocfs2 ended with exit %s at %s\n' "$rc" "$(date '+%F %T' 2>/dev/null || true)" >&"$lfd" || true
 if [ -n "$STOPPED" ] && [ "$rc" != 0 ]; then
-    printf 'the unit was stopped while fsck.ocfs2 ran: exit %s proves no finished run\n' "$rc" >> "$LOG" || true
+    printf 'the unit was stopped while fsck.ocfs2 ran: exit %s proves no finished run\n' "$rc" >&"$lfd" || true
     put_result stopped "$rc" "the unit was stopped while fsck ran, which then ended with exit $rc" "$(date +%s)" ||
         log "the result could not be written to ${RESULT#"$ROOT"}"
     log "the unit was stopped while fsck ran on $ID (exit $rc); it needs another check"
     exit 1
 fi
-put_result 'done' "$rc" '' "$(date +%s)" "$problems" "$fixed" "$cosmetic" || log "the result could not be written to ${RESULT#"$ROOT"}"
+wrote=1
+put_result 'done' "$rc" '' "$(date +%s)" "$problems" "$fixed" "$cosmetic" || wrote=
+ok=1
 case $rc:$problems:$MODE in
-    0:0:*) log "$ID is clean"; exit 0 ;;
-    1:0:*) log "fsck fixed errors on $ID (exit 1)"; exit 0 ;;
-    [01]:-:*) log "fsck ended with exit $rc on $ID; how many problems it found cannot be told, ${LOG#"$ROOT"} can"; exit 0 ;;
-    [01]:*:check) log "fsck reported $problems problem(s) on $ID and changed nothing (check, exit $rc): a repair fixes them"; exit 0 ;;
-    [01]:*:repair) log "fsck repaired $problems problem(s) on $ID (exit $rc)"; exit 0 ;;
-    *) log "fsck ended with exit $rc on $ID"; exit 1 ;;
+    0:0:*) log "$ID is clean" ;;
+    1:0:*) log "fsck fixed errors on $ID (exit 1)" ;;
+    [01]:-:*) log "fsck ended with exit $rc on $ID; how many problems it found cannot be told, ${LOG#"$ROOT"} can" ;;
+    [01]:*:check) log "fsck reported $problems problem(s) on $ID and changed nothing (check, exit $rc): a repair fixes them" ;;
+    [01]:*:repair) log "fsck repaired $problems problem(s) on $ID (exit $rc)" ;;
+    *) log "fsck ended with exit $rc on $ID"; ok= ;;
 esac
+# the result is what PegaProx reads: a run it cannot read is no run that went well
+if [ -z "$wrote" ]; then
+    log "the result could not be written to ${RESULT#"$ROOT"}, so PegaProx cannot tell how fsck ended"
+    exit 1
+fi
+[ -n "$ok" ] || exit 1
+exit 0

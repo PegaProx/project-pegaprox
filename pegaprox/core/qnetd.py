@@ -1146,9 +1146,16 @@ def p12_import_script():
 START_SCRIPT = 'systemctl start corosync-qdevice && systemctl enable corosync-qdevice'
 RELOAD_SCRIPT = 'corosync-cfgtool -R'
 STORE_RESET_SCRIPT = f'rm -rf -- {NODE_STORE}'
+# MK Dec 2026 - the errors of stop and disable are swallowed (a node without the package has
+# no unit to stop), so the state they leave is asked afterwards: a daemon still running or
+# still enabled is a failure of that node, one without the unit is clean
 CLEANUP_SCRIPT = ('systemctl stop corosync-qdevice >/dev/null 2>&1; '
                   'systemctl disable corosync-qdevice >/dev/null 2>&1; '
-                  'rm -rf -- /etc/corosync/qdevice')
+                  'rm -rf -- /etc/corosync/qdevice || exit 1; '
+                  'if systemctl is-active --quiet corosync-qdevice 2>/dev/null; then '
+                  'echo "corosync-qdevice still runs" >&2; exit 3; fi; '
+                  'if systemctl is-enabled --quiet corosync-qdevice 2>/dev/null; then '
+                  'echo "corosync-qdevice is still enabled" >&2; exit 4; fi; exit 0')
 APT_SCRIPT = ('DEBIAN_FRONTEND=noninteractive apt-get install -y -q '
               '-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold corosync-qdevice')
 REMOVE_SCRIPT = 'pvecm qdevice remove'
@@ -2479,15 +2486,17 @@ def _drop_firewall(job, cid, att):
     _close_firewall(job, cid, rec, name, None, 'firewall')
 
 
-def _finish_remove(job, cid, mgr, nodes):
+def _finish_remove(job, cid, mgr, nodes, offline=()):
     """The part of `pvecm qdevice remove` that comes after corosync.conf, for a run that
     died in it: the QDevice state off every node, the daemon stopped and disabled (where
     there is one), corosync reloaded. The device is out of the config already, so a node
-    that does not take this is a warning with what to run there, not a failed removal."""
+    that does not take this is a warning with what to run there, not a failed removal.
+    offline: the members that are down now, named in that warning too."""
     shells, errors = _open_shells(mgr, nodes)
     try:
         res = _per_node(shells, lambda s: s.run(CLEANUP_SCRIPT, timeout=60), 60)
         done, bad = [], [f'{n}: {e}' for n, e in sorted(errors.items())]
+        bad += [f'{n}: offline' for n in sorted(offline)]
         for n in sorted(shells):
             r = res.get(n)
             if r is None:
@@ -2539,6 +2548,8 @@ def run_remove(job):
         return fail('remove', 'The cluster status cannot be read')
     nodes = sorted(e['name'] for e in entries if isinstance(e, dict) and e.get('type') == 'node'
                    and e.get('online') and isinstance(e.get('name'), str))
+    offline = sorted(e['name'] for e in entries if isinstance(e, dict) and e.get('type') == 'node'
+                     and not e.get('online') and isinstance(e.get('name'), str))
     shell, errors = None, []
     for n in nodes:
         try:
@@ -2570,7 +2581,14 @@ def run_remove(job):
     if halfway:
         job.log(cid, 'remove', 'warning', f'pvecm stopped after taking the QDevice out of corosync.conf '
                                           f'({_short(err or out, 200) or f"exit {rc}"}); PegaProx does the rest')
-        _finish_remove(job, cid, mgr, nodes)
+        _finish_remove(job, cid, mgr, nodes, offline)
+    elif absent and rc != 0 and get_db().list_qnetd_attachments(cluster_id=cid):
+        # MK Dec 2026 - no QDevice in corosync.conf, yet the attachment is still here: an
+        # earlier removal may have died after corosync.conf and before the nodes, whose
+        # daemons then still run. The same rest as for a pvecm that stopped halfway
+        job.log(cid, 'remove', 'warning', 'corosync.conf has no QDevice, the attachment is still here: '
+                                          'PegaProx clears what a removal before may have left on the nodes')
+        _finish_remove(job, cid, mgr, nodes, offline)
     job.log(cid, 'remove', 'ok', 'The cluster had no QDevice' if absent and rc != 0 else 'QDevice removed')
     att = get_db().list_qnetd_attachments(cluster_id=cid)
     get_db().delete_qnetd_attachment(cid)

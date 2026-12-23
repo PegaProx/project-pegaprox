@@ -423,6 +423,12 @@ class Ctx:
             self._commits[sha] = self.api.get(self.rp('commits', sha))
         return self._commits[sha]
 
+    def rate_low(self):
+        """Why a read that only widens a list (a further page, a commit one by one) does not
+        go out, '' while more than RATE_RESERVE calls are left."""
+        left = self.api.rate_left()
+        return f'the rate limit is down to {left}' if left is not None and left < RATE_RESERVE else ''
+
     def compare(self, base, head):
         k = (base, head)
         if k not in self._compares:
@@ -440,6 +446,9 @@ class Ctx:
             return [], 'no commit count in the answer' if r.ok else r.why()
         for page in range(1, MAX_COMPARE_PAGES + 1):
             if page > 1:
+                low = self.rate_low()
+                if low:
+                    return list(got.values()), f'{len(got)} of {total} commits listed, {low}'
                 r = self.api.get(self.rp('compare') + f'/{base}...{head}', {'per_page': 100, 'page': page})
             batch = r.data.get('commits') if (r.ok and isinstance(r.data, dict)) else None
             if not isinstance(batch, list):
@@ -876,18 +885,26 @@ def _paths(entries):
 
 def _commit_files(ctx, d):
     """(file names of a commit, why not all). GitHub lists 300 a page and Link pages the rest,
-    3000 at most."""
+    3000 at most. Each further page waits for the rate reserve, a commit read before in this
+    run included."""
     entries = list(d.data.get('files') or [])
     nxt = next_link(d.headers.get('link'))
-    if nxt:
+    for _ in range(9):
+        if not nxt:
+            break
         if not nxt.startswith(ctx.api.base + '/'):
             return _paths(entries), 'its file list goes on off the API host'
-        more, fail = ctx.api.pages(nxt, None, max_pages=9, key='files')
-        entries += more
-        if fail:
-            return _paths(entries), f'the rest of its files unreadable, {fail.why()}'
-        if ctx.api.truncated or len(entries) >= 3000:
-            return _paths(entries), 'more files than GitHub lists'
+        low = ctx.rate_low()
+        if low:
+            return _paths(entries), f'the rest of its files not read, {low}'
+        r = ctx.api.get(nxt)
+        batch = r.data.get('files') if (r.ok and isinstance(r.data, dict)) else None
+        if not isinstance(batch, list):
+            return _paths(entries), f'the rest of its files unreadable, {r.why() if not r.ok else "no file list"}'
+        entries += batch
+        nxt = next_link(r.headers.get('link'))
+    if nxt or len(entries) >= 3000:
+        return _paths(entries), 'more files than GitHub lists'
     return _paths(entries), None
 
 
@@ -942,19 +959,17 @@ def check_workflow_files(ctx):
             todo = sorted(commits, key=lambda c: _author(ctx, c)[0])
         for i, c in enumerate(todo):
             if c['sha'] not in ctx._commits:
-                left = ctx.api.rate_left()
                 stop = (f'{MAX_COMMIT_READS} read in this run already' if ctx.commit_reads >= MAX_COMMIT_READS
-                        else f'the rate limit is down to {left}' if left is not None and left < RATE_RESERVE
-                        else '')
+                        else ctx.rate_low())
                 if stop:
                     ctx.not_checked(f'{where}: {len(todo) - i} of its commits not read one by one, {stop}')
                     break
                 ctx.commit_reads += 1
-            read.add(c['sha'])
             d = ctx.commit(c['sha'])
             if not d.ok or not isinstance(d.data, dict):
                 ctx.not_checked(f'commit {c["sha"][:8]} unreadable, {d.why()}')
                 continue
+            read.add(c['sha'])
             names, gap = _commit_files(ctx, d)
             if gap:
                 ctx.not_checked(f'commit {c["sha"][:8]} ({where}): {gap}')

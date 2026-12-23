@@ -66,8 +66,9 @@ def test_unconfined_tenant_admin_can_delete_the_clusterwide_backup_job(api, seed
 
 
 def test_backup_operator_without_vm_backup_can_still_delete(api, seed):
-    # the backup_operator template holds backup.delete but NOT vm.backup, so the per-VM loop
-    # inside the write gate refused it every single job
+    # a role made from the backup_operator template before it carried vm.backup holds
+    # backup.delete but NOT vm.backup, so the per-VM loop inside the write gate refused it
+    # every single job
     seed.tenant('acme', clusters=['cluster_1'])
     u = seed.user('bkop', role='user', tenant_id='acme',
                   permissions=['backup.delete', 'backup.view', 'cluster.view', 'vm.view'])

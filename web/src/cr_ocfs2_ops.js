@@ -105,7 +105,8 @@
 
         // what this account may do here, on top of the panel's gate: the region routes and the node
         // routes take the Admin role (gate.domain), the array of a LUN, slots and fsck storage.config,
-        // a guest recovery vm.migrate, the kernel list the Admin role on an instance that acts. grow
+        // a guest recovery vm.migrate, vm.stop and vm.start (it stops each guest and starts it on the
+        // target), the kernel list the Admin role on an instance that acts. grow
         // is the gate's own word, it knows the online-grow switch. A kernel check takes a node out
         // and reboots it: the Admin role with the switch on, as the node routes
         function crOcsCan(gate, user) {
@@ -117,7 +118,7 @@
             return {
                 regions: g.domain === true, nodes: g.domain === true, qualify: g.domain === true, lun: config, config,
                 grow: config && g.grow === true, fix: g.write === true, rejoin: g.write === true,
-                recover: g.write === true && has('vm.migrate'),
+                recover: g.write === true && has('vm.migrate') && has('vm.stop') && has('vm.start'),
                 kernels: role && g.admin === true && g.live === true,
                 live: g.admin === true && g.live === true,
                 // the guest agent takes vm.config, as its own routes do; setting a timeout writes
@@ -558,8 +559,14 @@
                      stall: crOcsNum(basis.stall_s), dead: crOcsNum(basis.dead_time_s), budget: crOcsNum(basis.budget_s) };
         }
 
-        // the guests a check left for another call, which the next check names
-        const crOcsTimeoutRest = (v) => (v ? v.unchecked.filter(g => g.code === 'over_limit').map(g => g.vmid).slice(0, CR_OCS_TIMEOUT_MAX) : []);
+        // LW Dec 2026 - the guests no check has taken yet, after answer v: a check of the whole domain starts
+        // the list again, one of the next batch (asked) takes those out of it. Over the limit or out of time
+        // in this call: for a later one, behind those still waiting
+        function crOcsTimeoutPending(list, asked, v) {
+            const left = asked ? (Array.isArray(list) ? list : []).filter(x => !asked.includes(x)) : [];
+            const later = v ? v.unchecked.filter(g => g.code === 'over_limit' || g.code === 'no_time').map(g => g.vmid) : [];
+            return [...left, ...later.filter(x => !left.includes(x))];
+        }
 
         // a guest the fix can take: read, found short, and a Linux or Windows the agent can set
         const crOcsTimeoutFixable = (g) => !!g && g.ok !== true && (g.os === 'linux' || g.os === 'windows');
@@ -1900,6 +1907,9 @@
             const [result, setResult] = useState(null);
             // the check whose fix dialog is open: a new check or a result closes it
             const [asking, setAsking] = useState(null);
+            // LW Dec 2026 - the running guests no call has checked yet: a call for the next batch lists only
+            // those it was asked for, the rest stay here until a call takes them
+            const [pending, setPending] = useState([]);
             const seq = useRef(0);
             const alive = useRef(true);
             useEffect(() => () => { alive.current = false; }, []);
@@ -1910,7 +1920,8 @@
             const read = async (rest) => {
                 if (busy) return;
                 const my = ++seq.current;
-                const only = Array.isArray(rest) && rest.length ? `&guests=${rest.slice(0, CR_OCS_TIMEOUT_MAX).join(',')}` : '';
+                const asked = Array.isArray(rest) && rest.length ? rest.slice(0, CR_OCS_TIMEOUT_MAX) : null;
+                const only = asked ? `&guests=${asked.join(',')}` : '';
                 setCheck({ state: 'loading', body: null, why: '' });
                 setResult(null);
                 setWhy('');
@@ -1924,6 +1935,7 @@
                 }
                 setCheck({ state: 'ok', body: got, why: '' });
                 setSel(got.checked.filter(crOcsTimeoutFixable).map(g => g.vmid).slice(0, CR_OCS_TIMEOUT_MAX));
+                setPending(list => crOcsTimeoutPending(list, asked, got));
             };
             const fix = async () => {
                 if (busy || !body || !can.timeoutsFix || check.state !== 'ok') return;
@@ -1946,7 +1958,7 @@
                 : list.filter(x => x !== vmid)));
             if (d.managed !== true || !full || !can.timeouts) return null;
             const secs = (n) => (n != null ? crFill(t('ocfs2Seconds'), { n }) : t('ocfs2GuestTimeoutNa'));
-            const rest = crOcsTimeoutRest(v);
+            const rest = pending.slice(0, CR_OCS_TIMEOUT_MAX);
             const picked = fixable.filter(g => sel.includes(g.vmid));
             const open = !!v && asking === v && !result && fixable.length > 0 && can.timeoutsFix;
             const shut = () => { setAsking(null); setPassword(''); };
@@ -2092,7 +2104,9 @@
         // the kernel keeps no statistics. Explain reads them live on the node of the oldest wait
         function CrOcLockCell({ clusterId, d, ds, gate }) {
             const { t } = useTranslation();
-            const [open, setOpen] = useState(false);
+            // LW Dec 2026 - the node of the oldest wait at the click: a status refresh that finds the oldest
+            // elsewhere does not move an open dialog, a new Explain does
+            const [open, setOpen] = useState('');
             const s = crOcsLockSummary(crOcsLocks(d, ds));
             const live = !!gate && gate.admin === true && gate.live === true;
             return (
@@ -2107,10 +2121,10 @@
                         </CrBadge>
                     )}
                     {s.state === 'waiting' && live && s.node && (
-                        <CrButton className="cr-btn-xs" icon={<Icons.Search />} onClick={() => setOpen(true)} data-cr-oc-locks-explain={ds.storeid}
+                        <CrButton className="cr-btn-xs" icon={<Icons.Search />} onClick={() => setOpen(s.node)} data-cr-oc-locks-explain={ds.storeid}
                             title={t('ocfs2LocksExplain')} aria-label={t('ocfs2LocksExplain')} />
                     )}
-                    {open && <CrOcLocksDialog clusterId={clusterId} storeid={ds.storeid} node={s.node} onClose={() => setOpen(false)} />}
+                    {open && <CrOcLocksDialog clusterId={clusterId} storeid={ds.storeid} node={open} onClose={() => setOpen('')} />}
                 </span>
             );
         }
@@ -2392,7 +2406,9 @@
                     const r = await crOcCall(getAuthHeaders, 'GET', `${base}/support-bundles/${id}`, undefined, 15000);
                     if (stop) return;
                     if (r.status === 404) { setGone(true); return; }
-                    const b = r.ok ? crOcsBundle(r.data) : null;
+                    // LW Dec 2026 - a failed collection is a 200 with its error: crOcCall reads that as not ok,
+                    // the bundle view of the asked id is taken all the same
+                    const b = r.status === 200 && r.data ? crOcsBundle(r.data) : null;
                     if (b && b.id === id) {
                         setBundle(b);
                         if (b.state !== 'running') return;

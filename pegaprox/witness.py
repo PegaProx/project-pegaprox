@@ -13,8 +13,11 @@ It answers the few signed peer calls a voter needs, on one port:
   POST /api/ha/peer/renew           the leader's renewal, or a round of the switch
   POST /api/ha/peer/unpaired        the leader took it out of the group
   POST /api/ha/peer/witness-update  the leader runs a newer release (Witness.run_update)
+  POST /api/ha/peer/members-removed the leader names the members that are out of the group
 The rules are those of pegaprox/core/ha_vote.py, run by the same Node class every
-member runs; the signature and the sealed pairing answer are those of ha_wire.py.
+member runs; the signature and the sealed pairing answer are those of ha_wire.py. The
+orders (an update, leaving the group, who is out of it) and the code bundles it installs
+come from the leader it follows (Witness.leader), never from another member.
 
     pegaprox-witness run [--join <code> --url https://witness.example:5005] [--no-auto-update]
     pegaprox-witness join <code>|- --url https://witness.example:5005     (-: the code on stdin)
@@ -72,9 +75,10 @@ UPDATE_PATH = '/api/ha/peer/witness-update'
 PAIR_PATH = '/api/ha/peer/pair-witness'
 LEAVE_PATH = '/api/ha/peer/witness-leave'
 BUNDLE_PATH = '/api/ha/witness/bundle'
+REMOVED_PATH = '/api/ha/peer/members-removed'
 ROUTES = {(STATUS_PATH, 'GET'): 'status', (VOTE_PATH, 'POST'): 'vote',
           (RENEW_PATH, 'POST'): 'renew', (UNPAIRED_PATH, 'POST'): 'unpaired',
-          (UPDATE_PATH, 'POST'): 'update'}
+          (UPDATE_PATH, 'POST'): 'update', (REMOVED_PATH, 'POST'): 'removed'}
 MAX_BODY = 64 * 1024
 CALL_TIMEOUT = 15
 EXIT_CONFIG = 78
@@ -91,6 +95,10 @@ SOAK = witness_boot.SOAK
 BUNDLE_CALL_TIMEOUT = 60
 # the addresses of data voters this witness keeps, to fetch an update from (update_targets)
 KNOWN_MAX = 16
+# the members the leader said are out of the group, by id and key (_members_removed): its
+# tombstones and the members that left by themselves, 16 each at most there. The newest of
+# them, and on top every one the voter config held here still names
+REMOVED_KEEP = 32
 # what lies in a PegaProx config directory, or next to the state of a member: a witness
 # never keeps its vote there
 DATA_FILES = ('pegaprox.db', 'syslog.db', 'ha_state.json', '.ha-member',
@@ -650,6 +658,9 @@ class Witness:
         sender = headers.get(ha_wire.PEER_HEADER)
         node = self._node()
         key = self._key_of(sender, kind, data, node) if isinstance(sender, str) else None
+        if key and self._removed(sender, key):
+            # the leader said this member is out of the group: whatever config names it
+            key = None
         verdict = ''
         if key:
             verdict = ha_wire.signature_verdict(headers, method, path, body, sender, key,
@@ -676,11 +687,21 @@ class Witness:
             return 200, self._unpaired(sender, data)
         if kind == 'update':
             return 200, self._told(sender, data)
+        if kind == 'removed':
+            return 200, self._members_removed(sender, data)
         if kind == 'renew' and not ha_vote.takes_switch_back(data, node.view.mode):
             # the same rule a data member goes by (ha.py lease_request)
             ans = {'ok': False, 'granted': False, 'reason': 'NOT_PENDING', 'epoch': node.epoch}
         else:
             ans = node.on_request(sender, kind, data)
+            if (kind == 'renew' and ans.get('reason') == 'CFG_GAP' and data.get('switch') is True
+                    and data.get('taken_back') is not True and node.view.mode != ha_vote.MODE_AUTO):
+                # a switch of a member promoted by hand, whose chain hangs off nothing
+                # held here: ha.py lease_request takes it the same way (_lease_adopt)
+                again = self._adopt(sender, data, node)
+                if again is not None:
+                    node = again
+                    ans = node.on_request(sender, kind, data)
         if node.view.witness != self.instance_id():
             self.events.append(('not_named', {}))
         # with every answer: the leader shows a witness that cannot write as one that
@@ -704,6 +725,8 @@ class Witness:
             if rec is None:
                 return 'open' if kind in ('vote', 'renew') else ''
             if not isinstance(digest, str) or not ha_wire.DIGEST_RE.fullmatch(digest):
+                return ''
+            if self._removed(sender, rec.get('public_key')):
                 return ''
             verdict = ha_wire.signature_verdict(headers, method, path, None, sender, rec.get('public_key'),
                                                 self.instance_id(), self.wall(), self.started, digest=digest)
@@ -750,6 +773,89 @@ class Witness:
                 rec = ha_vote.CfgView(chain[-1]).records.get(sender)
                 return rec.get('public_key') if rec else None
         return None
+
+    # MK Dec 2026 - a member promoted by hand founds a chain of voter configs of its own
+    # (ha.py _lease_found) when it switches the group on, and nothing of it hangs off
+    # the config the witness paired under: every round of the switch came back CFG_GAP
+    # until the witness was paired again. A data member takes such a chain from the
+    # active it follows (ha.py _lease_adopt). The witness follows nobody, so whatever
+    # it takes has to stand on the config it holds.
+
+    def _adopt(self, sender, data, node):
+        """The chain of the switch round `data` in the place of the one held here, by
+        the rule of ha.py _lease_adopt: where the config held here gives way
+        (ha_vote.gives_way), `sender` is one of its data voters, and the oldest config
+        of the round that is newer than it holds together (_anchor_error). That config
+        and the ones after it are taken in one write; the epoch, the vote given in it,
+        the count of writes and the record of a promise go on. The floor goes, as it
+        does on a data member and at a pairing in manual mode: it is one of the chain
+        left behind. Returns the node, None when nothing was taken."""
+        view = node.view
+        if not ha_vote.gives_way(view.mode, view.cfg, sender, data.get('epoch')):
+            return None
+        chain = data.get('chain')
+        if not isinstance(chain, list) or not 0 < len(chain) <= ha_vote.CFG_KEEP + 1:
+            return None
+        cfgs = sorted((c for c in chain if isinstance(c, dict) and ha_vote.pair(c.get('id'))
+                       and ha_vote.pair(c['id']) > view.id), key=lambda c: ha_vote.pair(c['id']))
+        new, why = None, 'it carries no voter config newer than the one held here'
+        if view.witness != self.instance_id():
+            why, cfgs = 'the config held here does not name this witness', []
+        elif sender not in view.data:
+            # its key is in the config held here, its vote is not: no chain starts on its word
+            why, cfgs = 'its sender is no data voter of the config held here', []
+        for cfg in cfgs:
+            why = self._anchor_error(view, sender, cfg)
+            if why:
+                continue
+            try:
+                new = ha_vote.newer_chain([cfg], cfgs, ha_wire.cfg_signed) or [cfg]
+            except ha_vote.CfgRefused as e:
+                why = f'the configs after it do not chain ({e.code})'
+            break
+        if new is not None and new[-1]['body']['mode'] == ha_vote.MODE_AUTO:
+            new, why = None, 'a round of a switch carries no automatic config'
+        if new is None:
+            self.events.append(('adopt_refused', {'from': sender, 'why': why}))
+            return None
+        try:
+            self.write(dict(self.st, cfg=new[-1], cfg_chain=new[:-1][-ha_vote.CFG_KEEP:],
+                            floor_cv=list(ha_vote.ZERO)))
+        except Exception:
+            # write() said so; the round gets the answer it had
+            return None
+        self.events.append(('adopted', {'from': sender, 'held': list(view.id), 'cfg': list(new[-1]['id'])}))
+        self.node = None
+        return self._node()
+
+    def _anchor_error(self, view, sender, cfg):
+        """'' when the voter config `cfg` can be where the chain of this witness starts
+        over, going by the config held here (`view`): ha.py _anchor_error, with the keys
+        that config names in the place of a member list."""
+        body = cfg.get('body')
+        if ha_vote.body_error(body):
+            return 'it is no voter config'
+        if ha_vote.pair(cfg['id'])[0] <= view.id[0]:
+            # a promotion by hand founds its chain at an epoch above every one it saw
+            # (ha.py _promote, force_leader): one of the same epoch is no such chain
+            return 'its epoch is not above the one of the config held here'
+        records = {rec['id']: rec for rec in body['voters']}
+        by = cfg.get('by')
+        signer = records.get(by) if isinstance(by, str) else None
+        if (not signer or not signer.get('voter') or by not in view.data
+                or signer['public_key'] != view.records[by]['public_key']
+                or not ha_wire.cfg_signed(signer['public_key'], bytes.fromhex(ha_vote.cfg_digest(cfg)),
+                                          cfg.get('sig'))):
+            return 'none of the data voters of the config held here signed it'
+        mine, held = body.get('witness') or {}, view.cfg['body'].get('witness') or {}
+        if mine.get('id') != self.instance_id() or mine.get('public_key') != held.get('public_key'):
+            return 'it does not name this witness with its key'
+        if sender not in records:
+            return 'it does not name its sender'
+        for mid, rec in view.records.items():
+            if mid in records and records[mid]['public_key'] != rec['public_key']:
+                return f'it names member {mid[:8]} with another key than the config held here'
+        return ''
 
     def _note_skew(self, sender, headers, wall=None):
         """How far the caller's wall clock is from ours, from the time it signed (whole
@@ -798,15 +904,165 @@ class Witness:
             out['update']['back'] = last.get('back') is True
         return out
 
+    # --- the leader it takes orders from ---
+    #
+    # MK Dec 2026 - an update order, the word to leave the group and the bundles it
+    # installs were taken from any data voter of the config held here, while each of them
+    # is the leader's to give: a standby, a quarantined voter or a member the group took
+    # out could have the witness run code of its choice, or take its vote out of the
+    # group. They come from the leader this witness follows now, as it knows it itself:
+    # in automatic mode the one its lease backs, in manual mode the one that made the
+    # config it holds or that said since that it leads at a later epoch.
+
+    def _removed(self, iid, key):
+        """Whether the leader said the member `iid` with the key `key` is out of the group
+        (_members_removed). The same id under another key is another pairing."""
+        recs = self.st.get('removed_members')
+        if not isinstance(recs, list) or not isinstance(key, str) or not key:
+            return False
+        return any(isinstance(r, dict) and r.get('instance_id') == iid and r.get('public_key') == key
+                   for r in recs)
+
+    def _manual_lead(self, view):
+        """(epoch, id) of the instance this witness follows while the config held here is
+        not automatic: the data voter that made it at the epoch it carries, or one that
+        said since, in a signed order under this config, that it is the active at a later
+        epoch. The members of a manual group follow the active of the highest epoch the
+        same way. Only a later one: a standby is at the epoch of the active it follows."""
+        base = (ha_vote.pair(view.cfg['id'])[0], view.cfg.get('by') if isinstance(view.cfg.get('by'), str) else '')
+        said = self.st.get('follows')
+        if (isinstance(said, dict) and said.get('cfg') == ha_vote.cfg_digest(view.cfg)
+                and type(said.get('epoch')) is int and isinstance(said.get('id'), str)
+                and said['epoch'] > base[0]):
+            return said['epoch'], said['id']
+        return base
+
+    def leader(self, node=None):
+        """The instance this witness follows as the leader of its group, '' for none: in
+        automatic mode the one whose term its lease backs (its vote of record, and before
+        it gave one the leader it paired with); in manual mode and while a switch is
+        pending the one _manual_lead names. Only a data voter of the config held here,
+        never a member the leader said is out of the group."""
+        node = node or self._node()
+        if node is None:
+            return ''
+        view = node.view
+        if view.mode == ha_vote.MODE_AUTO:
+            lead = self.st.get('voted_for') or (self.st.get('paired') or {}).get('instance_id')
+        else:
+            lead = self._manual_lead(view)[1]
+        rec = view.records.get(lead) if isinstance(lead, str) else None
+        if rec is None or lead not in view.data or self._removed(lead, rec.get('public_key')):
+            return ''
+        return lead
+
+    def _leader_word(self, sender, data, node):
+        """(whether the order `data` of `sender` is the leader's, the follows record that
+        takes it for the leader from now on or None). Nothing is written: an order is
+        checked before what it says moves whom this witness follows (_note_follow).
+
+        In manual mode an order that names a later epoch than the leader followed so far is
+        that of the active the group follows now: a member promoted by hand, Force leader.
+        In automatic mode the lease alone says who leads."""
+        view = node.view
+        epoch = data.get('epoch')
+        rec = view.records.get(sender)
+        if (view.mode != ha_vote.MODE_AUTO and rec is not None and sender in view.data
+                and not self._removed(sender, rec.get('public_key'))
+                and type(epoch) is int and 0 <= epoch <= ha_vote.EPOCH_MAX
+                and epoch > self._manual_lead(view)[0]):
+            follow = {'id': sender, 'epoch': epoch, 'cfg': ha_vote.cfg_digest(view.cfg)}
+            held = self.st
+            self.st = dict(held, follows=follow)
+            try:
+                said = sender == self.leader(node)
+            finally:
+                self.st = held
+            return said, (follow if said else None)
+        return sender == self.leader(node), None
+
+    def _note_follow(self, sender, follow, node):
+        """The follows record of an order checked and found sound, noted for this config,
+        so an older active is not taken for the leader again. Whether `sender` leads after
+        it: a record that could not be written leaves the leader held so far."""
+        if follow is None:
+            return sender == self.leader(node)
+        try:
+            self.write(dict(self.st, follows=follow))
+        except Exception:
+            # write() said so; the order goes by the leader held so far
+            return sender == self.leader(node)
+        self.events.append(('follows', {'leader': follow['id'], 'epoch': follow['epoch']}))
+        return sender == self.leader(node)
+
+    def _from_leader(self, sender, data, node):
+        """Whether the order `data` of `sender` is the leader's, with a later epoch of a
+        member promoted by hand noted (_leader_word, _note_follow). For an order with no
+        more to check than this.
+
+        MK Dec 2026 - the orders with a body to check (removed members, the leader's code)
+        ask _leader_word first and note only once the body holds: a malformed order came
+        back BAD_REQUEST and still moved whom this witness follows."""
+        said, follow = self._leader_word(sender, data, node)
+        if not said:
+            return False
+        return self._note_follow(sender, follow, node)
+
+    def _members_removed(self, sender, data):
+        """The leader names the members that are out of the group ({epoch, removed:
+        [{instance_id, public_key}]}): taken out by an admin, or gone by themselves. Their
+        keys count for nothing here from then on, whatever config names them: no call, no
+        bundle, no word as the leader. A member paired again since comes with a new key,
+        and that one is not refused. Kept until this witness leaves its group: the newest
+        REMOVED_KEEP of them, and each the voter config held here names under that key. From
+        anybody but the leader nothing is taken."""
+        node = self._node()
+        said, follow = self._leader_word(sender, data, node)
+        if not said:
+            return {'success': False, 'reason': 'NOT_LEADER'}
+        entries = data.get('removed')
+        if not isinstance(entries, list):
+            return {'success': False, 'reason': 'BAD_REQUEST'}
+        if not self._note_follow(sender, follow, node):
+            return {'success': False, 'reason': 'NOT_LEADER'}
+        held = [r for r in (self.st.get('removed_members') or []) if isinstance(r, dict)]
+        have = {(r.get('instance_id'), r.get('public_key')) for r in held}
+        took = []
+        for e in entries[:2 * REMOVED_KEEP]:
+            mid = e.get('instance_id') if isinstance(e, dict) else None
+            key = e.get('public_key') if isinstance(e, dict) else None
+            if (not isinstance(mid, str) or not ha_wire.ID_RE.fullmatch(mid)
+                    or mid in (sender, self.instance_id()) or not ha_wire.public_key(key)
+                    or (mid, key) in have):
+                continue
+            have.add((mid, key))
+            took.append({'instance_id': mid, 'public_key': key, 'by': sender, 'at': _now_text()})
+        # MK Dec 2026 - only the newest were kept: 32 later removals dropped a member the
+        # config held here still names, and its key counted again. A config names a bounded
+        # number of members, so those stay on top of the newest
+        merged = held + took
+        named = node.view.records
+        kept = [r for i, r in enumerate(merged)
+                if i >= len(merged) - REMOVED_KEEP
+                or (named.get(r.get('instance_id')) or {}).get('public_key') == r.get('public_key')]
+        if took:
+            try:
+                self.write(dict(self.st, removed_members=kept))
+            except Exception:
+                return {'success': False, 'reason': 'WRITE_FAILED'}
+            self.events.append(('members_removed', {'by': sender, 'ids': [t['instance_id'] for t in took]}))
+        return {'success': True, 'held': len(kept)}
+
     # --- updates ---
     #
     # MK Oct 2026 (#625) - the witness host has no updater of its own, and the members
     # change the wire now and then. So the leader, once it runs a newer release and every
     # data voter renewed with it (they hold a majority without the witness), says so with
     # a signed call; the witness fetches the leader's code bundle with a signed call of
-    # its own, checks the signature of a data voter over it and its digest, unpacks it
-    # next to the code that runs and exits. witness_boot starts the new code, and goes
-    # back to the old one when it does not come up.
+    # its own, checks that it is the leader's code (its signature, or the name the
+    # leader gave it) and its digest, unpacks it next to the code that runs and exits.
+    # witness_boot starts the new code, and goes back to the old one when it does not
+    # come up.
 
     def updatable(self):
         """Whether this process takes the leader's word to update: switched on, and started
@@ -870,31 +1126,38 @@ class Witness:
                 'pegaprox-witness update --to-leader'}
 
     def _told(self, sender, data):
-        """A data voter runs other code ({release, wire, url, fingerprint, update, voters}):
-        kept, and with update: true, newer code and the updates on, fetched and put in
-        place by upkeep. url and fingerprint are the sender's own address; voters the
-        addresses of the other data voters, where an update is fetched when the sender
-        cannot be reached from here (update_targets)."""
+        """The leader runs other code ({release, wire, url, fingerprint, update, voters,
+        name, epoch}): kept, and with update: true, newer code and the updates on, fetched
+        and put in place by upkeep. url and fingerprint are the sender's own address;
+        voters the addresses of the other data voters, where an update is fetched when
+        the sender cannot be reached from here (update_targets); name the bundle of the
+        leader's code, which another data voter may serve for it (verify_bundle). From any
+        other member nothing is kept (NOT_LEADER)."""
         node = self._node()
-        if sender not in node.view.data:
-            return {'accepted': False, 'reason': 'NOT_VOTER'}
+        said, follow = self._leader_word(sender, data, node)
+        if not said:
+            return {'accepted': False, 'reason': 'NOT_LEADER'}
         release, wire = data.get('release'), data.get('wire')
         if not isinstance(release, str) or not witness_boot.RELEASE_RE.fullmatch(release) \
                 or type(wire) is not int or not 0 < wire < 1000:
             return {'accepted': False, 'reason': 'BAD_REQUEST'}
+        if not self._note_follow(sender, follow, node):
+            return {'accepted': False, 'reason': 'NOT_LEADER'}
         url, fp = self._address(data)
         paired = self.st.get('paired') or {}
         if not url and paired.get('instance_id') == sender:
             url, fp = paired.get('url') or '', paired.get('fingerprint') or ''
+        name = data.get('name') if isinstance(data.get('name'), str) and \
+            witness_boot.NAME_RE.fullmatch(data.get('name')) else ''
         leader = {'instance_id': sender, 'release': release, 'wire': wire, 'url': url, 'fingerprint': fp}
+        if name:
+            leader['name'] = name
         if {k: v for k, v in (self.update_state.get('leader') or {}).items() if k != 'at'} != leader:
             self.note_update(leader=dict(leader, at=_now_text()))
         others = data.get('voters') if isinstance(data.get('voters'), list) else []
         known = self._known(node, [dict(leader)] + [v for v in others[:KNOWN_MAX] if isinstance(v, dict)])
         if known != (self.update_state.get('voters') or {}):
             self.note_update(voters=known)
-        name = data.get('name') if isinstance(data.get('name'), str) and \
-            witness_boot.NAME_RE.fullmatch(data.get('name')) else ''
         theirs, mine = witness_boot.release_key(release, wire), witness_boot.release_key(RELEASE, WIRE)
         # the same release: other code only where both name the bundle it came from (a fix
         # pushed under the same release string), and that is the leader's
@@ -946,8 +1209,8 @@ class Witness:
         code (`first`, else the last one that did), the address this witness paired with
         (the leader's own address may be one only the members reach, and a member pairing
         code sets it anew), then the other data voters it knows the address of. Any data
-        voter serves the bundle, and it is checked against the voter config held here
-        (verify_bundle), whoever served it."""
+        voter serves the bundle, and it is taken only as the leader's code (verify_bundle),
+        whoever served it."""
         node = self._node()
         data = node.view.data if node is not None else frozenset()
         paired = self.st.get('paired') or {}
@@ -1043,11 +1306,15 @@ class Witness:
         release of the leader `job` names, older or not. Raises UpToDate when every place
         that answered serves no newer code, else the first error."""
         want = witness_boot.release_key(job.get('release'), job.get('wire')) if to_leader else None
+        # the bundle the leader named in its order: another data voter serves the very same
+        lead, said = self.leader(), self.update_state.get('leader')
+        named = next((r['name'] for r in (job, said) if isinstance(r, dict) and r.get('instance_id') == lead
+                      and isinstance(r.get('name'), str) and r['name']), '') if lead else ''
         errors = []
         for target in self.update_targets(job):
             try:
                 data = self.fetch_bundle(target)
-                manifest, archive = self.verify_bundle(data, older=to_leader, by_hand=by_hand)
+                manifest, archive = self.verify_bundle(data, older=to_leader, by_hand=by_hand, named=named)
                 if want is not None and witness_boot.release_key(manifest['release'], manifest.get('wire')) != want:
                     raise WitnessError(f"{target['url']} serves release {manifest['release']}, the leader "
                                        f"runs {job.get('release')}")
@@ -1081,9 +1348,11 @@ class Witness:
                                or f'The member refused the code bundle (HTTP {status})')
         return data
 
-    def verify_bundle(self, data, older=False, by_hand=False):
-        """(manifest, archive) of a bundle answer, checked: signed by a data voter of the
-        voter config held here, the archive as its manifest says (witness_boot.check_bundle),
+    def verify_bundle(self, data, older=False, by_hand=False, named=''):
+        """(manifest, archive) of a bundle answer, checked: the leader's code (signed by the
+        leader this witness follows, or by another data voter of the voter config held here
+        under the name the leader gave it in its order, `named`: the release and the
+        digest of the archive), the archive as its manifest says (witness_boot.check_bundle),
         and newer than the code that runs (`older`: other than it). Of the same release it
         is other code when the bundle names another one than the code that runs came from;
         code no bundle named (the image's own) is taken for other code only `by_hand`.
@@ -1094,7 +1363,7 @@ class Witness:
         node = self._node()
         by = manifest.get('by')
         rec = node.view.records.get(by) if isinstance(by, str) else None
-        if rec is None or by not in node.view.data:
+        if rec is None or by not in node.view.data or self._removed(by, rec.get('public_key')):
             raise WitnessError('The code bundle is not signed by a data voter of this group')
         if not ha_wire.cfg_signed(rec.get('public_key'), ha_wire.bundle_message(manifest), sig):
             raise WitnessError('The signature over the code bundle does not hold')
@@ -1105,6 +1374,12 @@ class Witness:
         except ValueError:
             raise WitnessError('The code bundle is damaged')
         name = witness_boot.check_bundle(archive, manifest)
+        lead = self.leader(node)
+        if by != lead and not (named and name == named):
+            raise WitnessError(f'The code bundle is signed by member {by[:8]}, which does not lead this group, '
+                               + ('and is not the code the leader named' if named else
+                                  'and the leader has not named its code yet - it does within a few minutes '
+                                  'of hearing from this witness'))
         theirs = witness_boot.release_key(manifest['release'], manifest.get('wire'))
         mine = witness_boot.release_key(RELEASE, WIRE)
         here = self.code_name()
@@ -1172,10 +1447,9 @@ class Witness:
                 self.wake.clear()
 
     def _unpaired(self, sender, data):
-        """The leader took this witness out of the group. Taken from a data voter of the
-        voter config held here; from anybody else nothing happens."""
-        rec = self._node().view.records.get(sender) or {}
-        if data.get('removed') is not True or not rec.get('voter'):
+        """The leader took this witness out of the group. Taken from the leader this
+        witness follows (leader); from anybody else nothing happens."""
+        if data.get('removed') is not True or not self._from_leader(sender, data, self._node()):
             return {'success': True, 'left_group': False}
         self.let_go(f'removed by member {sender[:8]}', by=sender)
         return {'success': True, 'left_group': True}
@@ -1208,6 +1482,19 @@ class Witness:
                 logging.warning(f"[witness] the state file {self.path} can be written again")
             elif name == 'cfg':
                 logging.info(f"[witness] voter config {(info.get('cfg') or {}).get('id')}")
+            elif name == 'adopted':
+                logging.warning(f"[witness] took the voter configs of member {str(info.get('from'))[:8]} up "
+                                f"to {info.get('cfg')}: their chain does not hang off the config "
+                                f"{info.get('held')} held here, which gave way to it (a member promoted by "
+                                "hand or forced to lead founded it)")
+            elif name == 'adopt_refused':
+                # a switch asks again every few seconds: said once per member and reason
+                key = ('adopt_refused', info.get('from'), info.get('why'))
+                if key not in self.said:
+                    self.said.add(key)
+                    logging.warning(f"[witness] the voter config from member {str(info.get('from'))[:8]} was "
+                                    f"not taken: {info.get('why')} - if that member leads the group now, "
+                                    "switch back to manual mode there, remove the witness and add it again")
             elif name == 'skew':
                 logging.warning(f"[witness] the clock of member {info['member'][:8]} is {info['skew']} s "
                                 f"off this one - automatic failover needs {ha_vote.SKEW_LIMIT} s or "
@@ -1217,6 +1504,13 @@ class Witness:
                                 f"{info.get('path')}")
             elif name == 'left':
                 logging.warning(f"[witness] out of the group: {info.get('why')}")
+            elif name == 'follows':
+                logging.warning(f"[witness] member {str(info.get('leader'))[:8]} says it is the active of "
+                                f"the group at epoch {info.get('epoch')}: its orders are the leader's from now on")
+            elif name == 'members_removed':
+                logging.warning(f"[witness] the leader {str(info.get('by'))[:8]} says member(s) "
+                                f"{', '.join(str(i)[:8] for i in info.get('ids') or ())} are out of the group: "
+                                "their keys count for nothing here from now on")
             elif name == 'not_named':
                 if 'not_named' not in self.said:
                     self.said.add('not_named')

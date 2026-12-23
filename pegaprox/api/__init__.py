@@ -49,6 +49,9 @@ def register_blueprints(app):
     from pegaprox.api.power import bp as power_bp
     from pegaprox.api.dr_drill import bp as dr_drill_bp
     from pegaprox.api.multi_sdn import bp as multi_sdn_bp, start_scanner as start_multi_sdn_scanner
+    from pegaprox.api.multi_sdn_checks import bp as multi_sdn_checks_bp, start_watch as start_evpn_watch
+    # MK Dec 2026 (#1194) - a fabric that exists already: discovered and adopted
+    from pegaprox.api.multi_sdn_adopt import bp as multi_sdn_adopt_bp
     from pegaprox.api.auto_install import bp as auto_install_bp
     from pegaprox.api.ha import bp as ha_bp
     from pegaprox.api.federation import bp as federation_bp
@@ -59,6 +62,8 @@ def register_blueprints(app):
     from pegaprox.api.changes import bp as changes_bp
     from pegaprox.api.qnetd import bp as qnetd_bp
     from pegaprox.api.ocfs2 import bp as ocfs2_bp
+    # MK Dec 2026 - the cetrafs storage plugin, highly experimental (docs/cetrafs.md)
+    from pegaprox.api.cetrafs import bp as cetrafs_bp
     from pegaprox.api.host_status import bp as host_status_bp
 
     app.register_blueprint(auth_bp)
@@ -99,6 +104,8 @@ def register_blueprints(app):
     app.register_blueprint(power_bp)
     app.register_blueprint(dr_drill_bp)
     app.register_blueprint(multi_sdn_bp)
+    app.register_blueprint(multi_sdn_checks_bp)
+    app.register_blueprint(multi_sdn_adopt_bp)
     app.register_blueprint(auto_install_bp)
     app.register_blueprint(ha_bp)
     app.register_blueprint(federation_bp)
@@ -109,6 +116,7 @@ def register_blueprints(app):
     app.register_blueprint(changes_bp)
     app.register_blueprint(qnetd_bp)
     app.register_blueprint(ocfs2_bp)
+    app.register_blueprint(cetrafs_bp)
     app.register_blueprint(host_status_bp)
 
     # Initialize WebSocket support for realtime blueprint
@@ -146,6 +154,13 @@ def register_blueprints(app):
         start_multi_sdn_scanner()
     except Exception as e:
         logging.warning(f"multi_sdn scanner start failed: {e}")
+
+    # MK Dec 2026 - the BGP sessions of the cross-cluster spans verified once, read again
+    # every 15 min on the active, an alert when one that was up goes down (#1154)
+    try:
+        start_evpn_watch()
+    except Exception as e:
+        logging.warning(f"EVPN peer watch start failed: {e}")
 
     # MK May 2026 — SIEM forwarder worker
     try:

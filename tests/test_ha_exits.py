@@ -372,6 +372,8 @@ EXITS = {
     ('pegaprox/core/manager.py', 'PegaProxManager._ha_get_node_ip', 'socket'): (1, 'read'),
     ('pegaprox/core/manager.py', 'PegaProxManager._ha_ping_host', 'socket'): (1, 'read'),
     ('pegaprox/utils/ssh.py', '_ssh_exec._make_sock', 'socket'): (1, 'guard'),
+    # and the one the keyboard-interactive Transport of _connect_ssh gets (MK Dec 2026)
+    ('pegaprox/core/xhm.py', '_connect_ssh', 'socket'): (1, 'guard'),
     ('pegaprox/core/xhm.py', '_connect_ssh', 'ssh-paramiko'): (3, 'guard'),
     ('pegaprox/core/xhm.py', '_run_xcpng_to_pve', 'ssh-exec'): (2, 'client'),
     ('pegaprox/core/xhm.py', '_run_pve_to_xcpng', 'ssh-exec'): (2, 'client'),
@@ -441,7 +443,7 @@ EXITS = {
     ('pegaprox/utils/vnc_tunnel.py', '_echo_server', 'socket'): (1, 'console'),
     ('pegaprox/utils/vnc_tunnel.py', '_ssh_server', 'socket'): (1, 'console'),
     # this host
-    ('pegaprox/api/settings.py', '_detect_install_method', 'subprocess'): (1, 'local'),
+    ('pegaprox/utils/install_kind.py', 'detect', 'subprocess'): (1, 'local'),
     ('pegaprox/api/settings.py', 'perform_pegaprox_update', 'subprocess'): (7, 'local'),
     # systemctl for the update, the rollback and the restart button
     ('pegaprox/api/settings.py', '_restart_through_systemd', 'subprocess'): (3, 'local'),
@@ -460,6 +462,8 @@ EXITS = {
     ('pegaprox/api/settings.py', '_get_healed_sponsor', 'http-direct'): (1, 'external'),
     ('pegaprox/background/alerts.py', 'check_update_available_alert', 'http-direct'): (1, 'external'),
     ('pegaprox/background/site_recovery.py', '_fire_webhook', 'http-direct'): (1, 'external'),
+    # whether a host of a cluster answers its API port at all, without a login (#806)
+    ('pegaprox/background/sr_fence.py', 'answers.one', 'http-direct'): (1, 'read'),
     ('pegaprox/utils/webhooks.py', '_post_ntfy', 'http-direct'): (1, 'external'),
     ('pegaprox/utils/webhooks.py', 'send_to_channel', 'http-direct'): (1, 'external'),
     ('plugins/notifications/__init__.py', '_send_ntfy', 'http-direct'): (1, 'external'),
@@ -497,6 +501,11 @@ EXITS = {
     # the QNetd helper on a Unix socket of this host: the root socket unit of the local kind
     # (/run/pegaprox-qnetd/local.sock) or the sidecar's volume. No cluster, no node
     ('pegaprox/core/qnetd.py', '_UnixHelper.call', 'socket'): (1, 'local'),
+    # the group's virtual IP: its probes and announcements on a link of this host, about the
+    # host's own address (ha_vip decides by the lease). Its netlink socket, made from the
+    # socket class as it was before gevent, is no exit the scan sees: it only changes an
+    # address of this host
+    ('pegaprox/core/ha_vip_net.py', '_frame_socket', 'socket'): (1, 'local'),
     # one command with a deadline, on the clients of NodeShell (the manager's _ssh_connect)
     # and SshTransport (secure_ssh_client): both guard_client'ed, every exec asks
     ('pegaprox/core/nodejobs.py', 'exec_bounded', 'ssh-exec'): (1, 'client'),
@@ -546,13 +555,16 @@ def test_the_inventory_counts_what_the_report_says():
     # less the three execs of the multipath routes, which go through NodeShell now, and the
     # three pvesm allocs of the legs onto Proxmox in one helper, with the test, map and unmap
     # of an RBD target image in three more, and the reboot of a node update in a helper of its
-    # own that the OCFS2 kernel check reboots through as well:
-    # 251 calls out of this process, 159 (function, kind) pairs in 145 functions; 43 of them
-    # guarded at the exit and 88 execs on a client from a guarded factory. No route relies on
-    # the write gate alone any more
-    assert sum(n for n, _v in EXITS.values()) == 251 and len(EXITS) == 159
-    assert len({(f, q) for f, q, _k in EXITS}) == 145
-    assert by['guard'] == 43 and by['client'] == 88
+    # own that the OCFS2 kernel check reboots through as well, the socket with a connect
+    # timeout the keyboard-interactive way of xhm._connect_ssh dials for its Transport, the frames
+    # of the group's virtual IP on a link of this host, and the probe of whether a cluster's hosts
+    # answer at all that Site Recovery asks before it calls a site away: 254 calls out of this
+    # process, 162 (function, kind) pairs in 147 functions; 44 of them guarded at the
+    # exit and 88 execs on a client from a guarded factory. No route relies on the write gate
+    # alone any more
+    assert sum(n for n, _v in EXITS.values()) == 254 and len(EXITS) == 162
+    assert len({(f, q) for f, q, _k in EXITS}) == 147
+    assert by['guard'] == 44 and by['client'] == 88
 
 
 @pytest.mark.parametrize('key', sorted(k for k, v in EXITS.items() if v[1] == 'guard'),
@@ -759,6 +771,8 @@ AUTOMATIONS = {
     # the metrics history and the guest list (an API GET), nothing else
     ('pegaprox/api/helpers.py', '_report_start'): (1, 'read'),
     ('pegaprox/api/multi_sdn.py', 'start_scanner'): (1, 'confirm'),
+    # the watch of the cross-cluster EVPN spans: vtysh reads in ha.reading() and the alerts (#1154)
+    ('pegaprox/api/multi_sdn_checks.py', 'start_watch'): (1, 'read'),
     ('pegaprox/api/realtime.py', 'update_sse_subscription'): (1, 'read'),
     ('pegaprox/api/reports.py', '<module>'): (2, 'read'),
     ('pegaprox/api/schedules.py', 'start_scheduler'): (1, 'confirm'),
@@ -788,8 +802,9 @@ AUTOMATIONS = {
     # bytes of a console that is open already
     ('pegaprox/api/vms.py', '_vnc_relay'): (2, 'console'),
     ('pegaprox/api/vms.py', '_terminal_relay'): (2, 'console'),
-    # the stop of the main server and of each legacy console port, the same app's listeners
-    ('pegaprox/app.py', '_start_gevent_server.signal_handler'): (2, 'local'),
+    # the stop of the main server and of each legacy console port, the same app's listeners,
+    # and the log and audit lines of the virtual IP the handler gave up first
+    ('pegaprox/app.py', '_start_gevent_server.signal_handler'): (3, 'local'),
     # one thread (a greenlet under gevent) per client of the extra HTTP redirect port
     ('pegaprox/app.py', '_start_http_redirect'): (1, 'local'),
     ('pegaprox/core/ha.py', 'pull_soon'): (1, 'peer'),
@@ -814,6 +829,9 @@ AUTOMATIONS = {
     ('pegaprox/core/ha_transport.py', '_watch_start'): (1, 'local'),
     # the lease loop, the etag tick and when_active (the deferred boot gates)
     ('pegaprox/core/ha.py', '_lease_spawn'): (1, 'lease'),
+    # the group's virtual IP: its tick, its probes and, in manual mode, a look at the group
+    # (watch_once). It changes an address of this host by the lease and nothing of a cluster
+    ('pegaprox/core/ha_vip.py', '_spawn'): (1, 'lease'),
     ('pegaprox/api/vms.py', 'cross_cluster_migrate_api'): (1, 'job'),
     ('pegaprox/api/vmware.py', 'start_vmware_migration'): (1, 'job'),
     # a guest of an ESXi bulk run, started as the single route starts one
@@ -823,7 +841,9 @@ AUTOMATIONS = {
     # the batch restore runs its restores in ha.as_job, like the server-side bulk migration
     ('pegaprox/core/batch_restore.py', 'launch'): (1, 'job'),
     ('pegaprox/background/alerts.py', 'start_alert_thread'): (1, 'read'),
-    ('pegaprox/background/broadcast.py', 'broadcast_resources_loop'): (4, 'read'),
+    ('pegaprox/background/broadcast.py', 'broadcast_resources_loop'): (1, 'read'),
+    # the ESXi pushes and keepalive of a tick, one thread per host and kind (MK Dec 2026)
+    ('pegaprox/background/broadcast.py', '_vmw_once'): (1, 'read'),
     ('pegaprox/background/broadcast.py', 'start_broadcast_thread'): (1, 'read'),
     ('pegaprox/background/cross_cluster_lb.py', 'run_cross_cluster_balance_check'): (1, 'job'),
     ('pegaprox/background/cross_cluster_lb.py', 'start_cross_cluster_lb_thread'): (1, 'confirm'),
@@ -861,12 +881,32 @@ AUTOMATIONS = {
     # the lease of a running OCFS2 job, pushed out every minute: this host's database only;
     # the job itself runs on the board of core/nodejobs.py (ha.as_job)
     ('pegaprox/core/ocfs2_jobs.py', 'Run.start'): (1, 'local'),
+    # the hookscript of the VM start guard on a VM PegaProx made or moved onto a datastore, once
+    # its task ended: started through ha.as_job by the request or job that made the VM
+    ('pegaprox/core/ocfs2_vmguard.py', '_launch'): (1, 'job'),
+    # the task of a start PegaProx sent, followed to its end: GETs of the PVE API, and a start
+    # that failed written to this host's audit log and live view (MK Dec 2026)
+    ('pegaprox/core/start_tasks.py', '_launch'): (1, 'read'),
     # the support bundle of an OCFS2 domain an admin asked for: one script per node that
     # only reads, in ha.reading() (READ_SITES), GETs of the PVE API and a file of this host
     ('pegaprox/core/ocfs2_bundle.py', '_spawn'): (1, 'read'),
     ('pegaprox/background/site_recovery.py', '_migrate_vm_cross_cluster'): (1, 'job'),
     ('pegaprox/background/site_recovery.py', 'start_heartbeat'): (1, 'confirm'),
+    # the fence loop of site recovery on the active (#806): each write to a cluster confirms
+    # on its own (Site.write in CONFIRM_SITES); a pass takes the source clusters side by side,
+    # each on ha.carry
+    ('pegaprox/background/sr_fence.py', 'start'): (1, 'confirm'),
+    ('pegaprox/background/sr_fence.py', 'tick'): (1, 'carry'),
+    # the login to a source cluster that is back, and the probe of its hosts (the heartbeat
+    # asks the other clusters the same way); a login and a GET of /version, nothing else
+    ('pegaprox/background/sr_fence.py', 'reconnect'): (1, 'job'),
+    ('pegaprox/background/sr_fence.py', 'answers'): (1, 'read'),
+    ('pegaprox/background/site_recovery.py', '_heartbeat_check.any_answers'): (1, 'read'),
+    # the copies a forced removal of a failed-over guest leaves at the source, detached
+    ('pegaprox/api/site_recovery.py', '_detach_left_copies'): (1, 'job'),
     ('pegaprox/background/syslog_server.py', '_tcp_listener'): (1, 'local'),
+    # the retention prune of syslog.db, beside the flushes (MK Dec 2026)
+    ('pegaprox/background/syslog_server.py', '_drain_loop'): (1, 'local'),
     ('pegaprox/background/syslog_server.py', '_syslog_loop'): (3, 'local'),
     ('pegaprox/background/syslog_server.py', 'start_syslog_server'): (1, 'local'),
     ('pegaprox/core/backup_verify.py', 'start_verification'): (1, 'job'),
@@ -889,6 +929,9 @@ AUTOMATIONS = {
     ('pegaprox/core/ha.py', 'start_loop'): (1, 'lease'),
     ('pegaprox/core/ha.py', '_lease_call_spawn'): (2, 'lease'),
     ('pegaprox/core/manager.py', 'PegaProxManager.enter_maintenance_mode'): (1, 'job'),
+    # the guests of an evacuation that move several at a time (#1216): one greenlet per guest,
+    # each started on ha.carry(one), with what the evacuation may send
+    ('pegaprox/core/manager.py', 'PegaProxManager._evacuate_together'): (1, 'carry'),
     ('pegaprox/core/manager.py', 'PegaProxManager.start_ha_monitor'): (4, 'job'),
     ('pegaprox/core/manager.py', 'PegaProxManager.stop_ha_monitor'): (1, 'job'),
     ('pegaprox/core/manager.py', 'PegaProxManager._ha_trigger_recovery'): (1, 'confirm'),
@@ -908,8 +951,9 @@ AUTOMATIONS = {
     # version, status and ca of the helper, in ha.reading() (READ_SITES)
     ('pegaprox/core/qnetd.py', 'kick_refresh'): (1, 'read'),
     # the deadline of one SSH command: it closes that channel of this process (the login,
-    # while the exec request is still unanswered), nothing is sent to anyone
-    ('pegaprox/core/nodejobs.py', 'exec_bounded'): (1, 'local'),
+    # while the exec request is still unanswered), nothing is sent to anyone; and the reader
+    # of its stderr beside stdout, on the same channel
+    ('pegaprox/core/nodejobs.py', 'exec_bounded'): (2, 'local'),
     ('pegaprox/core/v2p.py', '_ssh_pipe_transfer'): (1, 'read'),
     # verify=full: the md5 of the ESXi source file and of the node's copy side by side; the
     # node side runs on ha.carry, with the mark of the job it checks for
@@ -923,6 +967,9 @@ AUTOMATIONS = {
     ('pegaprox/utils/realtime.py', 'push_immediate_update'): (1, 'read'),
     ('pegaprox/utils/vnc_polling.py', 'VncPollSession.__init__'): (1, 'console'),
     ('pegaprox/utils/vnc_polling.py', '_start_reaper_once'): (1, 'console'),
+    # MK Dec 2026 - a polling console ended from outside (its session ended, or its next console
+    # needs the place) is dropped in a greenlet: the console registry is held there
+    ('pegaprox/utils/vnc_polling.py', 'end_later'): (1, 'console'),
     ('pegaprox/utils/vnc_tunnel.py', 'TunnelEndpoint.__init__'): (1, 'console'),
     ('pegaprox/utils/vnc_tunnel.py', '_echo_server'): (1, 'console'),
     ('pegaprox/utils/vnc_tunnel.py', '<module>'): (3, 'console'),
@@ -1100,8 +1147,12 @@ CONFIRM_SITES = [
      ['enter_maintenance_mode', 'start_node_update']),
     ('pegaprox/api/snapshots.py', '_execute_policy', ['create_snapshot']),
     ('pegaprox/api/snapshots.py', '_prune', ['delete_snapshot', '_api_delete']),
-    ('pegaprox/background/site_recovery.py', 'execute_failover',
-     ['_start_replicated_vm', '_migrate_vm_cross_cluster']),
+    # each guest of a failover in a step of its own since the fence of the copy left at the
+    # source (#806)
+    ('pegaprox/background/site_recovery.py', '_emergency_one', ['_start_replicated_vm']),
+    ('pegaprox/background/site_recovery.py', '_planned_one', ['_migrate_vm_cross_cluster']),
+    ('pegaprox/background/site_recovery.py', '_failback_one', ['_migrate_vm_cross_cluster']),
+    ('pegaprox/background/sr_fence.py', 'Site.write', ['_api_put', '_api_post', '_api_delete']),
     ('pegaprox/background/cross_cluster_replication.py', '_xcrepl_loop', ['Thread']),
     ('pegaprox/background/cross_cluster_lb.py', 'run_cross_cluster_balance_check',
      ['create_api_token', 'remote_migrate_vm']),
@@ -1279,6 +1330,9 @@ READ_SITES = [
     ('pegaprox/core/ocfs2_bundle.py', 'collect', {'open_shells': 1, 'per_node': 1}),
     # the disk timeouts inside a guest, read through its agent by a fixed script that writes nothing
     ('pegaprox/core/ocfs2_guest_timeouts.py', '_start_exec', {'_api_post': 1}),
+    # the EVPN checks of a node: ping, a TCP connect closed at once, one datagram and vtysh
+    # show commands, from a request and from the watch of the verified spans (#1154)
+    ('pegaprox/api/multi_sdn_checks.py', '_node_read', {'_pve_node_exec': 1}),
 ]
 
 

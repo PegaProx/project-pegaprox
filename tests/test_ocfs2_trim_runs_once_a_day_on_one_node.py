@@ -4,7 +4,9 @@ through a real bash with stub commands:
   * fstrim of a shared volume trims it for every node, so one node a night is enough: the one
     holding the cluster-wide flock trims, the others find it busy or find its stamp of the
     last 20 hours and are done
-  * the stamp goes onto the volume whole (written next to it, then renamed)
+  * the stamp goes onto the volume whole (written next to it, then renamed); the file next to
+    it is one mktemp made, so a link someone put on the volume under a name the run would use
+    is never written through, and a lock file that is a link stops the datastore's run
   * fstrim goes in parts of 8 GiB (at most 1024 of them); the next part waits as long as the
     last one took, and a part slower than SLOW_PART ends the run as slow. A night begins right
     after the last part the night before trimmed (.pegaprox-trim.next on the volume); without
@@ -21,6 +23,7 @@ MK Dec 2026
 """
 import fcntl
 import os
+import re
 import subprocess
 import time
 
@@ -79,11 +82,39 @@ def test_the_first_node_trims_and_leaves_its_stamp(node):
     # a whole pass: the next night begins where this one did
     assert node.read(NEXT) == 'FORMAT=1\nNEXT=1\nPARTS=2\n'
     # written next to their place, then renamed over it: a node reading one sees all of it or the old one
-    moves = [m for m in node.called('mv') if '.pegaprox-trim.' in m]
-    assert moves == [f'-f -T -- {node.path(NEXT)}.node1 {node.path(NEXT)}',
-                     f'-f -T -- {node.path(STAMP)}.node1 {node.path(STAMP)}']
+    moves = [m.split(' ') for m in node.called('mv') if '.pegaprox-trim.' in m]
+    assert [m[:3] + m[4:] for m in moves] == [['-f', '-T', '--', node.path(NEXT)], ['-f', '-T', '--', node.path(STAMP)]]
+    assert all(re.fullmatch(re.escape(m[4]) + r'\.[A-Za-z0-9]{6}', m[3]) for m in moves), moves
     assert sorted(os.listdir(node.path(f'mnt/pve/{STOREID}'))) == ['.pegaprox-trim.last', '.pegaprox-trim.lock',
                                                                   '.pegaprox-trim.next']
+
+
+def test_a_link_on_the_volume_is_never_written_through(node):
+    # whoever writes the LUN outside the cluster can leave links under the names a run used to
+    # write first; the run as root must not write what they point at
+    keep = {name: node.path(f'etc/keep-{name}') for name in ('last', 'next')}
+    for name, target in keep.items():
+        node.f(f'etc/keep-{name}', 'keep\n')
+        os.makedirs(node.path(f'mnt/pve/{STOREID}'), exist_ok=True)
+        os.symlink(target, node.path(f'mnt/pve/{STOREID}/.pegaprox-trim.{name}.node1'))
+    os.symlink(keep['last'], node.path(STAMP))
+    out = _trim(node)
+    assert out.returncode == 0 and _state(node)['RESULT'] == 'trimmed', out.stdout
+    assert all(open(t).read() == 'keep\n' for t in keep.values())
+    # the stamp the link stood for is a file of its own now
+    assert not os.path.islink(node.path(STAMP)) and node.read(STAMP).startswith('FORMAT=1\nAT=')
+    assert node.read(NEXT) == 'FORMAT=1\nNEXT=1\nPARTS=2\n'
+
+
+def test_a_lock_file_that_is_a_link_stops_that_datastore(node):
+    os.makedirs(node.path(f'mnt/pve/{STOREID}'), exist_ok=True)
+    os.makedirs(node.path('etc/cron.d'), exist_ok=True)
+    os.symlink(node.path('etc/cron.d/planted'), node.path(f'mnt/pve/{STOREID}/.pegaprox-trim.lock'))
+    out = _trim(node)
+    s = _state(node)
+    assert out.returncode == 1 and s['RESULT'] == 'failed' and 'is no regular file' in s['ERROR'], out.stdout
+    # nothing was made where the link points, and nothing was trimmed
+    assert not os.path.lexists(node.path('etc/cron.d/planted')) and node.called('fstrim') == []
 
 
 def test_a_node_after_it_finds_the_stamp_and_trims_nothing(node):
@@ -280,6 +311,26 @@ def test_a_slow_part_ends_the_run_as_slow_and_stamps_the_night(node):
     assert node.called('fstrim')[1:] == list(reversed(PARTS))
 
 
+def test_a_pass_the_time_limit_cut_notes_where_the_next_night_begins(node):
+    # MK Dec 2026 - parts under SLOW_PART that still add up past TRIM_FOR (4 s here instead of
+    # 7200): the pass failed and noted nothing, so the next night began on the part of its UTC day
+    # again and the end of a large volume never came round
+    with open(os.path.join(node.state, 'fstrim-sleep'), 'w') as fh:
+        fh.write('2\n')
+    res = _patched(node, 'TRIM_FOR=7200\n', 'TRIM_FOR=4\n')
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert node.called('fstrim') == PARTS[:1]
+    s = _state(node)
+    assert s['RESULT'] == 'failed' and s['ERROR'] == 'fstrim did not end within 4s', s
+    assert (s['PARTS'], s['FIRST'], s['DONE']) == ('2', '2', '1')
+    # the part it trimmed is behind the next night: it begins with the other one
+    assert node.read(NEXT) == 'FORMAT=1\nNEXT=0\nPARTS=2\n'
+    stub(node.bin, 'date', f'echo {NOW + 2 * 86400}\n')
+    os.unlink(os.path.join(node.state, 'fstrim-sleep'))
+    assert _trim(node).returncode == 0
+    assert node.called('fstrim')[1:] == list(reversed(PARTS))
+
+
 # --- a pass a slow part ended holds the others back for the rest of that night only ------------
 OPEN = f'mnt/pve/{STOREID}/.pegaprox-trim.open'
 
@@ -348,3 +399,56 @@ def test_a_state_directory_another_user_can_change_takes_no_state_and_no_link_is
     assert not os.path.exists(state)
     assert ('/var/lib/pegaprox-ocfs2/ocfs2-trim or a directory above it can be changed by another user than root; '
             f'the state of {STOREID} is not written there') in out.stdout
+
+
+def _second(node, sid='ocfsdb'):
+    # MK Dec 2026 - a second datastore, not mounted on this node: enough to see where it comes
+    node.f(f'etc/pegaprox/ocfs2/{sid}.conf', store_conf_v2(sid, offline=None, oid=None, since=None, mode=None,
+                                                           node=None, remount=None, reenable=None))
+
+
+@pytest.mark.parametrize('day, first', [(NOW, 'ocfsdb'), (NOW + 86400, STOREID)])
+def test_the_datastores_take_turns_at_going_first(node, day, first):
+    # one after the other in a fixed order, the last ones of a night that slow arrays filled
+    # never had their turn
+    _second(node)
+    stub(node.bin, 'date', f'echo {day}\n')
+    out = _trim(node)
+    assert out.returncode == 0, out.stdout
+    said = [ln.split(': ')[1] for ln in out.stdout.splitlines() if ln.split(': ')[1:2]]
+    assert said[0] == first and set(said) == {STOREID, 'ocfsdb'}, out.stdout
+
+
+def test_a_held_datastore_is_not_trimmed(node):
+    # PegaProx writes the hold before it unmounts: a trim begun in between kept the volume busy
+    node.f(f'etc/pegaprox/ocfs2/{STOREID}.conf', store_conf_v2())
+    out = _trim(node)
+    assert out.returncode == 0 and f'{STOREID}: offline' in out.stdout, out.stdout
+    assert node.called('fstrim') == [] and _state(node)['RESULT'] == 'offline'
+
+
+def test_a_hold_that_comes_during_a_pass_ends_it_before_the_next_part(node):
+    held = os.path.join(node.base, 'held.conf')
+    with open(held, 'w') as fh:
+        fh.write(store_conf_v2())
+    node.rec('fstrim', f'''\
+        for a; do mp=$a; done
+        cp "{held}" "{node.path(f'etc/pegaprox/ocfs2/{STOREID}.conf')}"
+        echo "$mp: 1 GiB (1073741824 bytes) trimmed"
+    ''')
+    out = _trim(node)
+    assert out.returncode == 0, out.stdout
+    assert node.called('fstrim') == PARTS[:1]
+    s = _state(node)
+    assert s['RESULT'] == 'offline' and s['DONE'] == '1' and not os.path.exists(node.path(STAMP))
+
+
+def test_a_note_that_cannot_be_taken_off_fails_no_other_datastore(node):
+    # MK Dec 2026 - with set -e a failed removal ended the whole run before this datastore's
+    # state and before every datastore after it
+    _second(node, 'ocfszz')
+    os.makedirs(node.path(f'mnt/pve/{STOREID}/.pegaprox-trim.open/x'))
+    stub(node.bin, 'date', f'echo {NOW + 86400}\n')
+    out = _trim(node)
+    assert out.returncode == 0 and 'could not be taken off' in out.stdout, out.stdout
+    assert _state(node)['RESULT'] == 'trimmed' and 'ocfszz: not-mounted' in out.stdout

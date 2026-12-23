@@ -67,8 +67,8 @@ jobs:
         id: pin
         run: |
           if sha256sum --strict --quiet -c - <<'PINS'
-          08d39489da39a97311bf11c952e89d1e1cfc1fe295dc87a7fe35d94e28a17cc4  .github/scripts/watchdog.py
-          b30075bd9dc35ca81af59db22f92c9752fc2184a712930d9bf21854dbe837bc0  .github/watchdog/baseline.json
+          b5ab17ce9f664cd8575d34bec60fb14000ea689364127f49f40c32897248d7dd  .github/scripts/watchdog.py
+          2f96f17b5d3e6968c839c7b1422dbe6d705f6394323ebc8e7c299f0b9f71802e  .github/watchdog/baseline.json
           PINS
           then
             echo 'tampered=false' >> "$GITHUB_OUTPUT"
@@ -115,8 +115,8 @@ jobs:
         id: pin
         run: |
           if sha256sum --strict --quiet -c - <<'PINS'
-          08d39489da39a97311bf11c952e89d1e1cfc1fe295dc87a7fe35d94e28a17cc4  .github/scripts/watchdog.py
-          b30075bd9dc35ca81af59db22f92c9752fc2184a712930d9bf21854dbe837bc0  .github/watchdog/baseline.json
+          b5ab17ce9f664cd8575d34bec60fb14000ea689364127f49f40c32897248d7dd  .github/scripts/watchdog.py
+          2f96f17b5d3e6968c839c7b1422dbe6d705f6394323ebc8e7c299f0b9f71802e  .github/watchdog/baseline.json
           PINS
           then
             echo 'tampered=false' >> "$GITHUB_OUTPUT"

@@ -160,6 +160,7 @@ def db():
     database = dbmod.get_db()
     _reset_rbac_caches()  # start each test with empty process-global caches
     _reset_storage_groups()
+    _forget_storage_looks()
     try:
         yield database
     finally:
@@ -181,6 +182,7 @@ def db():
         dbcrypto._HEAVY_CACHE.clear()
         _metrics_store.forget()
         _reset_storage_groups()
+        _forget_storage_looks()
         _forget_siem_events()
         shutil.rmtree(tmp, ignore_errors=True)
         _reset_rbac_caches()
@@ -268,6 +270,21 @@ def _ha_state_out_of_the_checkout(tmp_path, monkeypatch, request):
     monkeypatch.setattr(ha, '_guard_said', set())
     monkeypatch.setattr(ha, '_recovery_live', set())
     monkeypatch.setattr(ha, '_missed_said', {})
+    # The group's virtual IP: no test touches an interface of this machine. The backend sees
+    # nothing and may change nothing (a test that wants a network hands its own fake,
+    # tests/_ha_vip_fake_net.py), the runtime of each instance starts over, nothing starts in
+    # the background and what would is run inline, the note goes to the tmp dir, and neither
+    # the certificate, the install path nor DNS of this machine reach a test
+    from pegaprox.core import ha_vip
+    monkeypatch.setattr(ha_vip, 'NET_FACTORY', lambda instance: ha_vip._NoNet())
+    monkeypatch.setattr(ha_vip, '_runtimes', {})
+    monkeypatch.setattr(ha_vip, 'NOTE_FILE', str(ha_dir / 'ha_vip.json'))
+    monkeypatch.setattr(ha_vip, 'DROP_IN', str(ha_dir / 'no-drop-in.conf'))
+    monkeypatch.setattr(ha_vip, 'start', lambda: False)
+    monkeypatch.setattr(ha_vip, '_spawn', lambda fn, name: fn())
+    monkeypatch.setattr(ha_vip, '_install_kind', lambda: ('source', False))
+    monkeypatch.setattr(ha_vip, 'cert_names', lambda: None)
+    monkeypatch.setattr(ha_vip, '_resolve_host', lambda name: None)
     ha.reset_for_tests()
     yield
     # in a test, a background write without a confirmed lease is a failure even where
@@ -324,6 +341,16 @@ def _node_history_forgotten():
     node_history.forget()
     yield
     node_history.forget()
+
+
+@pytest.fixture(autouse=True)
+def _plugin_backgrounds_forgotten():
+    """Which plugins' background tasks run is kept for the life of the process (plugins.
+    _bg_running), and the next test's plugin of the same name is another module."""
+    from pegaprox.api import plugins
+    plugins._bg_running.clear()
+    yield
+    plugins._bg_running.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -443,12 +470,22 @@ def _reset_storage_groups():
         mod._storage_clusters_loaded = True
 
 
+def _forget_storage_looks():
+    """MK Dec 2026 - the /storage list on_ocfs2 read lives a few seconds in a module global
+    (ocfs2_aio._storage_looks): one test's cluster answered the next one's with the same id."""
+    looks = getattr(sys.modules.get('pegaprox.background.ocfs2_aio'), '_storage_looks', None)
+    if looks is not None:
+        looks.clear()
+
+
 def _forget_siem_events():
     """MK Dec 2026 - every audit row goes on the SIEM queue, a module global. A test that
     drives the app through the test client never yields, so the session app's forwarder took
     its rows at the first yield of a later test: it read that test's database for targets
     and kept the connection it opened there, which the idle connection tests counted as
-    theirs. What a test left on the queue goes with its database."""
+    theirs. What a test left on the queue goes with its database, and so do the targets
+    it left held back after a slow failure."""
+    getattr(sys.modules.get('pegaprox.api.siem'), '_held', {}).clear()
     q = getattr(sys.modules.get('pegaprox.api.siem'), '_queue', None)
     while q is not None:
         try:
@@ -460,8 +497,9 @@ def _forget_siem_events():
 
 
 def _seed_user(db, username, role='user', tenant_id=DEFAULT_TENANT, enabled=True,
-               portal_only=False, permissions=None, denied=None, tenant_permissions=None):
-    db.save_user(username, {
+               portal_only=False, permissions=None, denied=None, tenant_permissions=None,
+               directory_groups=None):
+    row = {
         'password_salt': 'x',
         'password_hash': 'x',
         'role': role,
@@ -471,7 +509,11 @@ def _seed_user(db, username, role='user', tenant_id=DEFAULT_TENANT, enabled=True
         'permissions': permissions or [],
         'denied_permissions': denied or [],
         'tenant_permissions': tenant_permissions or {},
-    })
+    }
+    if directory_groups is not None:
+        # MK Dec 2026 - a directory account, with the groups its last sign-in stored (#635)
+        row.update(auth_source='ldap', groups=list(directory_groups))
+    db.save_user(username, row)
     # Return the same shape the app hands to rbac. build_authz_user() always sets
     # user['username'] (auth.py:322); get_user() alone does not, so mirror it here
     # or rbac's `username in allowed_users` ACL check would never match.
@@ -484,9 +526,10 @@ def _seed_tenant(db, tenant_id, clusters):
     db.save_tenant(tenant_id, {'name': tenant_id, 'clusters': list(clusters)})
 
 
-def _seed_vm_acl(db, cluster_id, vmid, users, inherit_role=True, permissions=None):
+def _seed_vm_acl(db, cluster_id, vmid, users, inherit_role=True, permissions=None, groups=None):
     db.save_vm_acl(cluster_id, str(vmid), {
         'users': list(users),
+        'groups': list(groups or []),
         'inherit_role': inherit_role,
         'permissions': permissions or [],
     })

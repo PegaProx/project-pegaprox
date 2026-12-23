@@ -3745,6 +3745,18 @@ class XcpngManager:
                 # MK Oct 2026 - the rolling update waits for a node only when its task says it
                 # rebooted (#715); without these an XCP-ng host still booting was passed by
                 task.reboot_issued = True
+                # MK Dec 2026 (#1219) - PegaProx sent this reboot: the watcher of the node status is told
+                # how long this update waits for the host, and pages the host as down only after that.
+                # Told before the rolling update says the host reboots, whose webhooks may take a while
+                rolling = getattr(self, '_rolling_update', None) or {}
+                in_run = rolling.get('status') == 'running' and rolling.get('current_node') == node_name
+                try:
+                    from pegaprox.background.alerts import note_update_reboot
+                    note_update_reboot(self.id, node_name,
+                                      int((rolling.get('reboot_timeout') if in_run else None) or 300))
+                except Exception as alert_error:
+                    self.logger.debug(
+                        f"Could not tell the node watcher of the update reboot of {node_name}: {alert_error}")
                 if (getattr(self, '_rolling_update', None) or {}).get('status') == 'running':
                     try:
                         from pegaprox.background.alerts import emit_rolling_update_reboot_event
@@ -4086,7 +4098,17 @@ SSHEOF
       -e '/^IgnoreRhosts /d' -e '/^# CIS SSH Cryptographic Hardening/d' /etc/ssh/sshd_config
   } > "$NEW" && chown --reference=/etc/ssh/sshd_config -- "$NEW" && chmod --reference=/etc/ssh/sshd_config -- "$NEW" &&
     sshd -t -f "$NEW" 2>/dev/null && mv -f -- "$NEW" /etc/ssh/sshd_config; then
-  systemctl restart sshd
+  # MK Dec 2026 - as on Proxmox VE: an sshd that does not restart runs the old config while the
+  # file and the check say the new one, so the old file goes back and the apply fails
+  if ! { systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; }; then
+    cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config
+    if systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; then
+      echo "sshd did not restart with the hardened config: the previous config is back and sshd runs with it"
+    else
+      echo "sshd did not restart with the hardened config: the previous config is back, and sshd did not restart with it either"
+    fi
+    exit 1
+  fi
 else
   rm -f -- "$NEW"
 fi
@@ -4886,10 +4908,12 @@ echo DONE""",
     def vdi_on_iso_sr(self, uuid):
         """True when the VDI with this uuid sits on an ISO SR, False when not, None when it
         cannot be read. MK Nov 2026"""
-        api = self._api()
-        if not api:
-            return None
         try:
+            # MK Dec 2026 - a disconnect between _api()'s check and its proxy raised past the
+            # caller's refusal; unreadable is None like any other failed read
+            api = self._api()
+            if not api:
+                return None
             vdi_ref = api.VDI.get_by_uuid(uuid)
             return api.SR.get_type(api.VDI.get_SR(vdi_ref)) == 'iso'
         except Exception as e:

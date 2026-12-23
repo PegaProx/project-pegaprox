@@ -43,17 +43,31 @@ def test_the_https_pool_matches_the_fanout():
     assert NODE_FANOUT_CONCURRENCY >= 64
 
 
-def test_the_fanout_constant_honours_the_documented_env_var(monkeypatch):
-    """Operators tune PEGAPROX_NODE_POOL_SIZE; both pools must follow it together."""
-    import importlib, os
-    monkeypatch.setenv('PEGAPROX_NODE_POOL_SIZE', '160')
+def _imported_with(env, name):
+    """The value of manager.<name> in a process of its own that imports it with env set.
+    MK Dec 2026 - this used to reload the module here: every class in it was made anew, and a
+    test that had imported one before (CreateRefused in a pytest.raises) no longer caught what
+    the module raised, in whatever worker ran this file before it."""
+    import os
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out = subprocess.run([sys.executable, '-c', f'import pegaprox.core.manager as m; print(m.{name})'],
+                         cwd=root, env=dict(os.environ, **env), capture_output=True, text=True, timeout=180)
+    assert out.returncode == 0, out.stderr[-2000:]
+    return int(out.stdout.strip().splitlines()[-1])
+
+
+def _same_classes():
     import pegaprox.core.manager as m
-    importlib.reload(m)
-    try:
-        assert m.NODE_FANOUT_CONCURRENCY == 160
-    finally:
-        monkeypatch.delenv('PEGAPROX_NODE_POOL_SIZE', raising=False)
-        importlib.reload(m)
+    return m.CreateRefused, m.PegaProxManager
+
+
+def test_the_fanout_constant_honours_the_documented_env_var():
+    """Operators tune PEGAPROX_NODE_POOL_SIZE; both pools must follow it together."""
+    before = _same_classes()
+    assert _imported_with({'PEGAPROX_NODE_POOL_SIZE': '160'}, 'NODE_FANOUT_CONCURRENCY') == 160
+    assert _same_classes() == before
 
 
 def test_a_pool_smaller_than_the_fanout_really_does_churn():
@@ -98,16 +112,10 @@ def test_run_concurrent_still_defaults_to_the_shared_pool():
     assert '_pool = pool if pool is not None else GEVENT_POOL' in src
 
 
-def test_the_sweep_pool_is_tunable(monkeypatch):
-    import importlib
-    monkeypatch.setenv('PEGAPROX_IP_SWEEP_CONCURRENCY', '12')
-    import pegaprox.core.manager as m
-    importlib.reload(m)
-    try:
-        assert m.IP_SWEEP_CONCURRENCY == 12
-    finally:
-        monkeypatch.delenv('PEGAPROX_IP_SWEEP_CONCURRENCY', raising=False)
-        importlib.reload(m)
+def test_the_sweep_pool_is_tunable():
+    before = _same_classes()
+    assert _imported_with({'PEGAPROX_IP_SWEEP_CONCURRENCY': '12'}, 'IP_SWEEP_CONCURRENCY') == 12
+    assert _same_classes() == before
 
 
 def test_no_shadowed_methods_in_the_manager_class():

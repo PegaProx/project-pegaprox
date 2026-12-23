@@ -189,6 +189,16 @@ def test_skiplock_and_then_the_ha_refusal_are_both_dropped():
                                         {'timeout': 0, 'overrule-shutdown': 1}, {'timeout': 0}]
 
 
+def test_the_ha_refusal_and_then_skiplock_are_both_dropped():
+    """MK Dec 2026 - the other order: PVE answers for the first parameter it refuses, and the
+    retry without overrule-shutdown still carried skiplock, which a root API token may not send."""
+    m = _mgr(posts=[_Resp(400, None, HA_REFUSED), _Resp(500, None, ROOT_ONLY), _Resp(200)])
+    res = m.vm_action('pve1', 100, 'qemu', 'stop', force=True)
+    assert res['success'] is True, res
+    assert [d for _, d in _sent(m)] == [{'timeout': 0, 'skiplock': 1, 'overrule-shutdown': 1},
+                                        {'timeout': 0, 'skiplock': 1}, {'timeout': 0}]
+
+
 @pytest.mark.parametrize('status,text', [
     (500, "can't lock file '/var/lock/qemu-server/lock-100.conf' - got timeout"),
     (400, '{"errors":{"timeout":"value must have a minimum value of 0"}}'),

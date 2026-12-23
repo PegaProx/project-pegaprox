@@ -43,7 +43,11 @@ after "log "):
   mount       one datastore's unit started or stopped; never umount -l or -f, never a kill:
               a busy mount aborts with the processes that use it. Only the filesystem on
               the map of the LUN the datastore's conf names counts as the datastore; another
-              one at the mountpoint fails the step and stays mounted
+              one at the mountpoint fails the step and stays mounted. Its write barriers
+              switched on a live mount (mount -o remount,barrier=N), which never unmounts;
+              a datastore that is not mounted or mounted read-only is left as it is. A
+              remount that outlives its step is never killed: the step says it still runs,
+              and its lock keeps another one off the node until it has ended
   probe       O_DIRECT write and read on a datastore, and the io_uring growth test, which
               reports and never fails the step
   verify      the sha256 of cluster.conf and /etc/default/o2cb, the cluster in configfs as
@@ -62,6 +66,11 @@ after "log "):
   subdisk     a new qcow2 image of a VM on a datastore, made with 128 KiB clusters and
               subclusters (qemu-img create, which the PVE API cannot ask for), under a
               temporary name, read back and linked into place; never over a file that is there
+  vmguard     the hookscript of the VM start guard on VMs of the node: the snippet onto the
+              datastore through the node's guard (ocfs2-vmlock snippet), then qm set
+              --hookscript with the digest of the config read, only on a VM whose hookscript
+              is still the one PegaProx read (none, or the guard's on another datastore), and
+              read back. Only root may set a hookscript, so the API token cannot
 
 Builders return a Call; run(shell, call) sends it and parse(call, rc, out, err) reads the
 answer: {'step', 'ok', 'status', 'error', 'log', ...}. ok is True only for a whole answer
@@ -90,11 +99,12 @@ APT_RUN = 900
 Call = collections.namedtuple('Call', 'step data timeout limit values')
 
 STEPS = ('mkfs', 'superblock', 'region', 'units', 'mount', 'probe', 'verify', 'apt', 'member', 'slotwatch',
-         'san-setup', 'reach', 'grow', 'clone', 'locks', 'fsck', 'slots', 'subdisk', 'kernel', 'kq')
+         'san-setup', 'reach', 'grow', 'clone', 'locks', 'fsck', 'slots', 'subdisk', 'kernel', 'kq', 'vmguard')
 
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service',
          'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-retry.service', 'pegaprox-ocfs2-hbwatch.service',
-         'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-trim.service')
+         'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-trim.service', 'pegaprox-ocfs2-jfence.service',
+         'pegaprox-ocfs2-vmlock.timer', 'pegaprox-ocfs2-vmlock.service')
 UNIT_VERBS = ('enable', 'enable-now', 'disable', 'start', 'stop', 'restart', 'mask', 'unmask', 'trigger')
 PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'units-keep', 'units-restore', 'o2cb-stop', 'o2cb-start',
                  'o2cb-dropin-restore', 'o2cb-dropin-discard', 'leave-hold', 'leave-release', 'ha-maint-release',
@@ -122,9 +132,11 @@ HA_MARKER = f'{STATE_DIR}/ocfs2-ha-maint'
 # what the node scripts and steps keep for the status and their own next run; state-discard
 # takes it off a node the domain leaves. The logs and the SAN note stay, as the packages and
 # the iSCSI records they tell of do
+# the marker of the journal fence goes too: a later domain would report that fence as its own
+JFENCE_MARKER = f'{STATE_DIR}/ocfs2-jfence.marker'
 STATE_FILES = (f'{STATE_DIR}/ocfs2-trim/<storeid>.state', f'{STATE_DIR}/ocfs2-fsck-<storeid>.result',
                '/run/pegaprox-ocfs2/hbwatch', '/run/pegaprox-ocfs2-retry.stamp', MAINT_MARKER,
-               '/run/pegaprox-ocfs2-apt.rc', '/run/pegaprox-ocfs2-apt.pid')
+               '/run/pegaprox-ocfs2-apt.rc', '/run/pegaprox-ocfs2-apt.pid', JFENCE_MARKER)
 KEPT_RECORDS = (f'{STATE_DIR}/ocfs2-san-added', '/var/log/pegaprox/ocfs2-fsck-<storeid>.log',
                 '/var/log/pegaprox-ocfs2-apt.log')
 # ha-manager gets 30 s, the marker and the answer the rest
@@ -875,6 +887,7 @@ _unit() {
   case $1 in
     o2cb.service|ocfs2.service|pegaprox-ocfs2-san.service|pegaprox-ocfs2-gate.service|pegaprox-ocfs2-retry.timer|pegaprox-ocfs2-retry.service) return 0 ;;
     pegaprox-ocfs2-hbwatch.service|pegaprox-ocfs2-trim.timer|pegaprox-ocfs2-trim.service) return 0 ;;
+    pegaprox-ocfs2-jfence.service|pegaprox-ocfs2-vmlock.timer|pegaprox-ocfs2-vmlock.service) return 0 ;;
     pegaprox-ocfs2@*.service)
       id=${1#pegaprox-ocfs2@}; id=${id%.service}
       [[ $id =~ $RX_STOREID ]] || return 1
@@ -1221,7 +1234,8 @@ _act() {
       # node bundle left in /var/lib/pegaprox
       local f n=0 left=0
       local -a gone=("$TRIM_DIR"/*.state "$OLD_STATE"/ocfs2-trim/*.state "$STATE"/ocfs2-fsck-*.result
-                     "$OLD_STATE"/ocfs2-fsck-*.result "$WATCH_DIR/hbwatch" "$ROOT/run/pegaprox-ocfs2-retry.stamp" "$MAINT")
+                     "$OLD_STATE"/ocfs2-fsck-*.result "$WATCH_DIR/hbwatch" "$ROOT/run/pegaprox-ocfs2-retry.stamp" "$MAINT"
+                     "$STATE"/ocfs2-jfence.marker)
       # an install that still runs keeps its two: the next one waits for it by them
       [ ! -s "$APT_RC" ] || gone+=("$APT_RC" "$APT_PID")
       for f in "${gone[@]}"; do
@@ -1295,8 +1309,9 @@ _end ok 0
 
 _MOUNT = r'''_key() {
   case $1 in
-    ACTION) echo '^(mount|unmount|users)$' ;;
+    ACTION) echo '^(mount|unmount|users|barrier)$' ;;
     STOREID) echo "$RX_STOREID" ;;
+    BARRIER) echo '^[01]$' ;;
     *) return 1 ;;
   esac
 }
@@ -1360,9 +1375,85 @@ if [ "${DOC[ACTION]}" = users ]; then
   if [ "$rc" = 1 ]; then printf 'inuse %s\n' "$ID"; else printf 'idle %s\n' "$ID"; fi
   _end ok 0
 fi
+# MK Dec 2026 - BAR: 1 when the mount at $MP runs with write barriers (OCFS2 shows barrier=1 only
+# when set), RO: 1 when it is read-only
+BAR=
+RO=
+_mount_opts() {
+  local o
+  o=$(findmnt -rn -o OPTIONS --mountpoint "$MP" 2>/dev/null) || return 1
+  [ -n "$o" ] || return 1
+  BAR=0; RO=0
+  case ",$o," in *,barrier=1,*) BAR=1 ;; esac
+  case ",$o," in *,ro,*) RO=1 ;; esac
+}
+# a remount holds this lock while it runs, mount itself included: one that outlives the step
+# that started it still holds it, and no second remount of $ID starts here meanwhile
+LOCK=$ROOT/run/pegaprox-ocfs2/remount-$ID.lock
+REMOUNT_WAIT=60
+REMOUNT_LATE=30
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_remount() { flock -n 9 || return 75; mount -o "remount,barrier=$1" "$MP" 2>&1; } 9>>"$LOCK"
+# 0 while a remount of $ID holds the lock
+_remounting() {
+  local fd
+  exec {fd}>>"$LOCK" || _fail "the remount lock ${LOCK#"$ROOT"} cannot be opened"
+  if flock -n "$fd"; then exec {fd}>&-; return 1; fi
+  exec {fd}>&-
+}
+# whether this node's mount table can be read at all; reading it touches no filesystem
+_table() { IFS= read -r _ 2>/dev/null < /proc/self/mountinfo; }
+if [ "${DOC[ACTION]}" = barrier ]; then
+  # the fstab line has the option already: a remount reads it again, and this one says it
+  _need BARRIER
+  want=${DOC[BARRIER]}
+  if ! _mounted "$MP"; then
+    # MK Dec 2026 - "not mounted" only from a mount table that was read and has nothing else at
+    # $MP either: another filesystem there keeps $ID from its next mount
+    _table || _fail "the mounts of this node cannot be read"
+    if t=$(findmnt -rn -o FSTYPE --mountpoint "$MP" 2>/dev/null); then
+      _fail "$MP holds another filesystem ($(_safe "${t:-?}")), not $ID; it stays mounted"
+    fi
+    printf 'unmounted %s already\n' "$ID"
+    _end ok 0
+  fi
+  _only_ours
+  _mount_opts || _fail "the mount options of $MP cannot be read"
+  [ "$RO" = 0 ] || _fail "$MP is mounted read-only, as OCFS2 does after an error; its barriers stay as they are"
+  # MK Dec 2026 - a remount of an earlier step that still runs may change the options yet: what
+  # they say now is no answer until it has ended, "already" included
+  mkdir -p -- "${LOCK%/*}" 2>/dev/null || true
+  if _remounting; then
+    printf 'remounting %s\n' "$ID"
+    _fail "a remount of $MP that an earlier step started still runs; none starts here until it has ended"
+  fi
+  if [ "$BAR" = "$want" ]; then
+    printf 'barrier %s %s already\n' "$ID" "$want"
+    _end ok 0
+  fi
+  _bounded "$REMOUNT_WAIT" _remount "$want"
+  printf '%s' "$OUT" | _log
+  if [ "$RC" = 124 ]; then
+    # MK Dec 2026 - a remount writes out what the node holds first, which a slow array draws
+    # out. It is never killed: the step waits a little longer, and one that still runs is told
+    # apart, so the job starts no remount on another node while it may
+    stop=$((SECONDS + REMOUNT_LATE))
+    while [ "$SECONDS" -lt "$stop" ] && _remounting; do sleep 1; done
+    if _remounting; then
+      printf 'remounting %s\n' "$ID"
+      _fail "mount -o remount,barrier=$want of $MP still runs after $((REMOUNT_WAIT + REMOUNT_LATE)) s; it is left to finish"
+    fi
+  fi
+  _mount_opts || _fail "the mount options of $MP cannot be read after the remount (exit $RC)"
+  [ "$BAR" = "$want" ] || _fail "$MP runs with barrier=$BAR after mount -o remount,barrier=$want (exit $RC)"
+  printf 'barrier %s %s\n' "$ID" "$want"
+  _end ok 0
+fi
 if [ "${DOC[ACTION]}" = mount ]; then
   if _mounted "$MP"; then
     _only_ours
+    # and how it runs, for an import that takes the barriers over from the mounts
+    _mount_opts && printf 'barrier %s %s already\n' "$ID" "$BAR"
     printf 'mounted %s already\n' "$ID"
     _end ok 0
   fi
@@ -2598,8 +2689,10 @@ for pr in "${PAIRS[@]}"; do
   src=$SRC/$s; dst=$DST/$d; tmp=$DST/.pp-clone-$TAG-$d
   [[ -f $src && ! -L $src ]] || _refuse "src_missing $s is no regular file of VM $VMID"
   [[ ! -e $dst && ! -L $dst ]] || _refuse "exists $d is there already"
-  _bounded 20 qemu-img info -U --output=json -- "$src"
-  [ "$RC" = 0 ] || _refuse "image_unreadable qemu-img cannot read $s"
+  # the format the name says, as Proxmox VE opens it: a raw image that holds a qcow2 header of
+  # the guest's is not probed as one (FILES allows qcow2 and raw alone)
+  _bounded 20 qemu-img info -U -f "${s##*.}" --output=json -- "$src"
+  [ "$RC" = 0 ] || _refuse "image_unreadable qemu-img cannot read $s as ${s##*.}"
   case $OUT in *'"backing-filename"'*) _refuse "backing_file $s has a backing file (a linked clone)" ;; esac
   printf '%s' "$OUT" | grep -Eq "\"format\": *\"${s##*.}\"" || _refuse "format_differs $s is no ${s##*.} image"
   MADE+=("$tmp")
@@ -3011,6 +3104,71 @@ MADE_DIR=0
 _end ok 0
 '''
 
+# MK Dec 2026 - the hookscript of the VM start guard on VMs of this node. The snippet first, through
+# the node's own guard, which keeps it on this node in the storage pegaprox-snippets; then each
+# VM whose hookscript is still what PegaProx read: none (-) or the copy node bundle 15 kept on a
+# datastore (<storeid>)
+_VMGUARD = r'''_key() {
+  case $1 in
+    VMS) echo 'list:1:64:^[1-9][0-9]{0,8}=(-|[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9])$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need VMS
+GUARD=$ROOT/usr/lib/pegaprox/ocfs2-vmlock
+[[ -f $GUARD && -x $GUARD ]] || _refuse "no_guard the node scripts of this node have no VM start guard yet: update them first"
+# node bundle 15 would put the snippet onto the datastores
+V=$(sed -n '1,3s/^# PegaProx OCFS2 node bundle \([0-9]\{1,6\}\)$/\1/p' -- "$GUARD" 2>/dev/null | head -n 1)
+if ! [[ $V =~ ^[0-9]+$ ]] || [ "$V" -lt 16 ]; then
+  _refuse "no_guard the node scripts of this node (node bundle ${V:-?}) keep the snippet on the datastores: update them first"
+fi
+_bounded 30 "$GUARD" snippet
+SNIP=$ROOT/var/lib/pegaprox-ocfs2/hookscripts/snippets/pegaprox-ocfs2-vmlock.sh
+if [ "$RC" != 0 ] || [ ! -f "$SNIP" ] || [ -L "$SNIP" ] || [ ! -x "$SNIP" ] ||
+    ! cmp -s -- "$ROOT/usr/lib/pegaprox/pegaprox-ocfs2-vmlock.sh" "$SNIP"; then
+  _refuse "no_snippet the hookscript snippet could not be put in place: $(_safe "${OUT%%$'\n'*}")"
+fi
+HS=pegaprox-snippets:snippets/pegaprox-ocfs2-vmlock.sh
+# the storage of that name has to lead to this very file: one somewhere else is not PegaProx's
+_bounded 30 pvesm path "$HS"
+P=${OUT%%$'\n'*}
+if [ "$RC" != 0 ] || [ "$ROOT$P" != "$SNIP" ]; then
+  _refuse "storage_differs $HS is $(_safe "${P:-not there}") on this node, not the snippet of the guard"
+fi
+printf 'snippet ok\n'
+# the hookscript line of the config as it runs, above the first snapshot or pending section
+_hs() { sed -n -e '/^\[/q' -e 's/^hookscript: *//p' -- "$1" 2>/dev/null | head -n 1; }
+IFS=, read -r -a PAIRS <<< "${DOC[VMS]}"
+declare -A SEEN=()
+for pr in "${PAIRS[@]}"; do
+  v=${pr%%=*}; was=${pr#*=}
+  [ -z "${SEEN[$v]+x}" ] || _refuse "bad_name VM $v is named twice"
+  SEEN[$v]=1
+done
+for pr in "${PAIRS[@]}"; do
+  v=${pr%%=*}; was=${pr#*=}
+  CONF=$ROOT/etc/pve/local/qemu-server/$v.conf
+  if [[ ! -f $CONF || -L $CONF ]]; then printf 'vm %s gone\n' "$v"; continue; fi
+  cur=$(_hs "$CONF")
+  if [ "$cur" = "$HS" ]; then printf 'vm %s already\n' "$v"; continue; fi
+  want=
+  [ "$was" = - ] || want="$was:snippets/pegaprox-ocfs2-vmlock.sh"
+  if [ "$cur" != "$want" ]; then printf 'vm %s other %s\n' "$v" "$(_safe "${cur:-none}")"; continue; fi
+  SUM=$(sha1sum < "$CONF") || SUM=
+  SUM=${SUM%% *}
+  if ! [[ $SUM =~ ^[0-9a-f]{40}$ ]]; then printf 'vm %s failed %s\n' "$v" 'the digest of its config cannot be read'; continue; fi
+  _bounded 60 qm set "$v" --hookscript "$HS" --digest "$SUM"
+  if [ "$RC" != 0 ]; then
+    printf 'vm %s failed %s\n' "$v" "$(_safe "qm set ended with exit $RC: ${OUT%%$'\n'*}")"
+    continue
+  fi
+  cur=$(_hs "$CONF")
+  if [ "$cur" = "$HS" ]; then printf 'vm %s set\n' "$v"; else printf 'vm %s failed %s\n' "$v" 'it reads back otherwise'; fi
+done
+_end ok 0
+'''
+
 _KERNEL = r'''_key() {
   case $1 in
     ACTION) echo '^(list|read|pin|unpin)$' ;;
@@ -3325,12 +3483,13 @@ _USES = {
     'subdisk': ('rx_wwid', 'rx_storeid', 'dm', 'mounted'),
     'kernel': ('rx_kver',),
     'kq': ('rx_storeid', 'mounted', 'orphan'),
+    'vmguard': (),
 }
 
 _BODIES = {'mkfs': _MKFS, 'superblock': _SUPERBLOCK, 'region': _REGION, 'units': _UNITS, 'mount': _MOUNT,
            'probe': _PROBE, 'verify': _VERIFY, 'apt': _APT, 'member': _MEMBER, 'slotwatch': _SLOTWATCH,
            'san-setup': _SAN_SETUP, 'reach': _REACH, 'grow': _GROW, 'clone': _CLONE, 'locks': _LOCKS,
-           'fsck': _FSCK, 'slots': _SLOTS, 'subdisk': _SUBDISK, 'kernel': _KERNEL, 'kq': _KQ}
+           'fsck': _FSCK, 'slots': _SLOTS, 'subdisk': _SUBDISK, 'kernel': _KERNEL, 'kq': _KQ, 'vmguard': _VMGUARD}
 
 
 def _compose(step):
@@ -3537,6 +3696,16 @@ def mount(storeid):
 def unmount(storeid):
     sid = _checked(F.check_storeid, storeid)
     return _call('mount', [('ACTION', 'unmount'), ('STOREID', sid)], 300, {'action': 'unmount', 'storeid': sid})
+
+
+def barrier(storeid, on):
+    """The write barriers of a mounted datastore switched by a remount, as its fstab line has
+    them already; a node where it is not mounted answers so, and its next mount takes the line."""
+    sid = _checked(F.check_storeid, storeid)
+    if not isinstance(on, bool):
+        _err('write barriers are on or off')
+    return _call('mount', [('ACTION', 'barrier'), ('STOREID', sid), ('BARRIER', 1 if on else 0)], 120,
+                 {'action': 'barrier', 'storeid': sid, 'barrier': on})
 
 
 def probe(storeid, io_uring=True):
@@ -3913,6 +4082,31 @@ def subdisk(storeid, wwid, vmid, file, size_bytes, preallocation, tag):
                   'preallocation': preallocation})
 
 
+VMGUARD_MAX = 64
+VMGUARD_WAIT = 60
+
+
+def vmguard(vms):
+    """The hookscript of the VM start guard (ocfs2_files.HOOKSCRIPT, the snippet on the node) for
+    the VMs of this node `vms` {vmid: the hookscript PegaProx read: None for none, or the storeid
+    of the datastore whose copy of node bundle 15 it names}. A VM whose hookscript is no longer
+    that is left as it is and answered 'other'."""
+    if not isinstance(vms, dict) or not 1 <= len(vms) <= VMGUARD_MAX:
+        _err(f'1 to {VMGUARD_MAX} VMs at a time')
+    pairs = []
+    for vmid, was in sorted(vms.items()):
+        if type(vmid) is not int or not 1 <= vmid <= 999999999:
+            _err('a VM id is a whole number from 1 to 999999999')
+        if was is not None:
+            was = _checked(F.check_storeid, was)
+            if was == F.SNIPPET_STORAGE:
+                _err(f'VM {vmid} has the hookscript of {F.SNIPPET_STORAGE} already')
+        pairs.append(f"{vmid}={was or '-'}")
+    # the snippet and pvesm path, then each qm set with its read back
+    timeout = 60 + len(pairs) * (VMGUARD_WAIT + 5) + 20
+    return _call('vmguard', [('VMS', ','.join(pairs))], min(timeout, STEP_MAX), {'vms': dict(vms)})
+
+
 # a Proxmox VE kernel as uname -r prints it, the same rule the node scripts read it with
 KVER_RE = re.compile(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-[0-9]{1,6}-pve')
 # pin: the list, the two pins, a refresh where an ESP list exists, and the way back the same
@@ -4064,6 +4258,8 @@ _LINES = {
         'busy': re.compile(rf'^busy ({_SID})$'),
         'inuse': re.compile(rf'^inuse ({_SID})$'),
         'idle': re.compile(rf'^idle ({_SID})$'),
+        'barrier': re.compile(rf'^barrier ({_SID}) ([01])( already)?$'),
+        'remounting': re.compile(rf'^remounting ({_SID})$'),
     },
     'probe': {
         'odirect': re.compile(r'^odirect (ok|failed|hanging)$'),
@@ -4195,6 +4391,10 @@ _LINES = {
         'cleaned': re.compile(r'^(cleaned)$'),
         'module': re.compile(r'^module ([a-z0-9_]{1,32}) ([01])$'),
     },
+    'vmguard': {
+        'snippet': re.compile(r'^snippet (ok)$'),
+        'vm': re.compile(rf'^vm ([1-9][0-9]{{0,8}}) (set|already|gone|other|failed)( {_SAFE}{{1,300}})?$'),
+    },
     'slots': {
         'before': re.compile(r'^before ([0-9]{1,3})$'),
         'tunefs': re.compile(r'^tunefs (start|rc ([0-9]{1,3}))$'),
@@ -4228,7 +4428,9 @@ def _frame(step, rc, out, err):
     lines = str(out or '').split('\n')
     starts = [i for i, ln in enumerate(lines) if ln.rstrip('\r') == header]
     if not starts:
-        said = nodejobs.short(err, 200)
+        # MK Dec 2026 - this text reaches job logs and API answers: a key or a token the node's
+        # stderr carried goes first, as everywhere else node text is shown
+        said = nodejobs.short(nodejobs.scrub(err), 200)
         return None, None, None, f'the step did not start (exit code {rc})' + (f': {said}' if said else '')
     body = lines[starts[-1] + 1:]
     while body and not body[-1].strip():
@@ -4431,11 +4633,27 @@ def _p_units(call, res, got):
 
 
 def _p_mount(call, res, got):
-    res.update(mounted=None, already=False, busy=False, users=[], in_use=None)
+    res.update(mounted=None, already=False, busy=False, users=[], in_use=None, barrier=None, remounting=False)
     sid = call.values['storeid']
+    action = call.values['action']
     for v, m in got:
-        if v in ('mounted', 'unmounted', 'busy', 'inuse', 'idle') and m.group(1) != sid:
+        if v in ('mounted', 'unmounted', 'busy', 'inuse', 'idle', 'barrier', 'remounting') and m.group(1) != sid:
             raise _Odd('the answer is for another datastore')
+        if v == 'remounting':
+            # a remount that may still run there; the step fails with it
+            if action != 'barrier' or res['status'] == 'ok':
+                raise _Odd('a remount that still runs is told only by a barrier action that failed')
+            res['remounting'] = True
+            continue
+        if v == 'barrier':
+            # a mount found in place tells how it runs as well
+            if action not in ('barrier', 'mount') or res['barrier'] is not None or \
+                    (action == 'mount' and not m.group(3)):
+                raise _Odd('the barriers are told only once and only when asked')
+            res['barrier'] = m.group(2) == '1'
+            if action == 'barrier':
+                res['mounted'], res['already'] = True, bool(m.group(3))
+            continue
         if v in ('inuse', 'idle'):
             if call.values['action'] != 'users' or res['in_use'] is not None:
                 raise _Odd('who holds the mount is told only once and only when asked')
@@ -4454,10 +4672,16 @@ def _p_mount(call, res, got):
     if res['busy']:
         names = ', '.join(f"{u['command']} ({u['pid']}, {u['user']})" for u in res['users'][:10])
         res['error'] = f'{sid} is busy' + (f': {names}' if names else '')
-    if call.values['action'] == 'users':
+    if action == 'users':
         res['_complete'] = (res['mounted'] is False and res['already']) or res['in_use'] is not None
         return
-    want = call.values['action'] == 'mount'
+    if action == 'barrier':
+        # not mounted is done as well: its next mount reads the fstab line
+        res['_complete'] = (res['mounted'] is False and res['already']) or res['barrier'] is call.values['barrier']
+        return
+    if res['barrier'] is not None and not (res['mounted'] and res['already']):
+        raise _Odd('the barriers of a mount are told only for one in place')
+    want = action == 'mount'
     res['_complete'] = res['mounted'] is want and not res['busy']
 
 
@@ -4886,7 +5110,8 @@ FSCK_RUNNING = ('active', 'activating', 'deactivating', 'reloading', 'unknown')
 
 
 def _p_fsck(call, res, got):
-    res.update(free=False, started=False, unit=None, result=None, ours=False, own_errors=None, own_lines=[])
+    res.update(free=False, started=False, unit=None, result=None, ours=False, own_errors=None, own_lines=[],
+               own_unread=False)
     action, sid = call.values['action'], call.values['storeid']
     told, result, empty = collections.Counter(), {}, False
     for v, m in got:
@@ -4915,6 +5140,8 @@ def _p_fsck(call, res, got):
             result[m.group(1)] = m.group(2)
         elif v == 'ownerrs':
             res['own_errors'] = None if m.group(1) == '-' else int(m.group(1))
+            # the log is there and could not be read: no count, which is not 0
+            res['own_unread'] = m.group(1) == '-'
     # each action prints its own lines and none of another's
     mine = {'free': {'free'}, 'start': {'started', 'unit'},
             'status': {'unit', 'result', 'noresult', 'ownerrs', 'ownerr'}}[action]
@@ -4986,6 +5213,29 @@ def _p_subdisk(call, res, got):
         raise _Odd('it made the image and did not end ok')
     if res['status'] == 'ok' and not made:
         raise _Odd('it ended ok without the image')
+    res['_complete'] = res['status'] == 'ok'
+
+
+def _p_vmguard(call, res, got):
+    """res['vms'] {vmid: (set|already|gone|other|failed, text)} and res['snippet'] (bool). Every
+    VM asked about is answered once, after the snippet."""
+    res['snippet'], res['vms'] = False, {}
+    want = call.values['vms']
+    for verb, m in got:
+        if verb == 'snippet':
+            if res['snippet'] or res['vms']:
+                raise _Odd('the snippet line')
+            res['snippet'] = True
+            continue
+        vmid = int(m.group(1))
+        if not res['snippet'] or vmid not in want or vmid in res['vms']:
+            raise _Odd('a VM line')
+        text = (m.group(3) or '').strip()
+        if bool(text) != (m.group(2) in ('other', 'failed')):
+            raise _Odd('a VM line')
+        res['vms'][vmid] = (m.group(2), text)
+    if res['status'] == 'ok' and set(res['vms']) != set(want):
+        raise _Odd('a VM is not answered')
     res['_complete'] = res['status'] == 'ok'
 
 
@@ -5085,7 +5335,8 @@ def _p_kq(call, res, got):
 _PARSE = {'mkfs': _p_mkfs, 'superblock': _p_superblock, 'region': _p_region, 'units': _p_units, 'mount': _p_mount,
           'probe': _p_probe, 'verify': _p_verify, 'apt': _p_apt, 'member': _p_member, 'slotwatch': _p_slotwatch,
           'san-setup': _p_san, 'reach': _p_reach, 'grow': _p_grow, 'clone': _p_clone, 'locks': _p_locks,
-          'fsck': _p_fsck, 'slots': _p_slots, 'subdisk': _p_subdisk, 'kernel': _p_kernel, 'kq': _p_kq}
+          'fsck': _p_fsck, 'slots': _p_slots, 'subdisk': _p_subdisk, 'kernel': _p_kernel, 'kq': _p_kq,
+          'vmguard': _p_vmguard}
 
 
 def run(shell, call):

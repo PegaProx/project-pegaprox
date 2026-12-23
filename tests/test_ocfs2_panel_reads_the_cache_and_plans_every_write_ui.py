@@ -114,6 +114,7 @@ FORMS = {
     'guests-recover': {'guests': [101, 102], 'target': 'node3'},
     'dead-time': {'dead_time': 'fast'},
     'kernel-qualify': {'node': 'node2', 'kernel': '7.0.14-26-pve', 'soak_minutes': 90, 'return_guests': False},
+    'vm-guard': {},
 }
 STORE_BODY = {'wwid', 'storeid', 'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'region_pref', 'plan_nodes'}
 
@@ -147,6 +148,8 @@ WRITES = {
     # the fast one may want its word typed: the list goes along, empty where nothing was asked
     'dead-time': ('POST', '/domain/dead-time', {'dead_time', 'digest', 'password', 'typed'}),
     'kernel-qualify': ('POST', '/kernel-qualify', {'node', 'kernel', 'soak_minutes', 'return_guests', 'digest', 'password'}),
+    # the hookscript of the VM start guard on the VMs of the domain: the plan alone, with the password
+    'vm-guard': ('POST', '/vm-guard', {'digest', 'password'}),
 }
 PLAN_PARAMS = {
     'domain-create': {'nodes', 'name', 'packages', 'aio_autofix', 'ha_maintenance', 'wwid', 'array', 'storeid', 'slots', 'snapshot_mode',
@@ -174,6 +177,7 @@ PLAN_PARAMS = {
     'guests-recover': {'guests', 'target'},
     'dead-time': {'dead_time'},
     'kernel-qualify': {'node', 'kernel', 'soak_minutes', 'return_guests'},
+    'vm-guard': set(),
 }
 # the optional fields once they say something
 OPTIONAL = {
@@ -736,7 +740,8 @@ def test_the_module_is_built_shipped_and_plain(mod):
 
 def test_the_css_of_the_panel_is_scoped_to_the_redesign():
     html = _read('web', 'index.html.original')
-    block = _between(html, '/* LW Nov 2026 - the OCFS2 datastores of Datacenter > Storage (cr_ocfs2.js) */', '/* -- 14. phones')
+    # up to the next section of the redesign's block
+    block = _between(html, '/* LW Nov 2026 - the OCFS2 datastores of Datacenter > Storage (cr_ocfs2.js) */', '\n        /* -- ')
     rules = [ln.strip() for ln in block.split('\n')[1:] if ln.strip()]
     assert len(rules) >= 10
     for r in rules:

@@ -1,4 +1,4 @@
-Version:        1.5.1
+Version:        1.6.0
 Name:		pegaprox
 Release:        1%{?dist}
 Summary:        Multi-cluster Proxmox VE management dashboard
@@ -136,6 +136,9 @@ EOF
 %systemd_postun_with_restart pegaprox.service
 
 %changelog
+* Tue Dec 15 2026 MrMasterbay <gamesucht1236@gmail.com> - 1.6.0-1
+- Update to 1.6.0
+
 * Thu Nov 26 2026 MrMasterbay <gamesucht1236@gmail.com> - 1.5.1-1
 - Update to 1.5.1
 - Built for EL10 and current Fedora, and python3 >= 3.10 required: EL9 can

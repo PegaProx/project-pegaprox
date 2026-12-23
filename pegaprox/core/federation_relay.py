@@ -143,6 +143,7 @@ _EXCLUDED = {
         ('POST', '/ocfs2/datastores/<storeid>/evacuate'), ('POST', '/ocfs2/domain/nodes/<node>/rejoin'),
         ('PUT', '/ocfs2/datastores/<storeid>/options'), ('POST', '/ocfs2/drive-fix'),
         ('POST', '/ocfs2/guests-recover'), ('GET', '/ocfs2/fast-clone'), ('GET', '/ocfs2/fast-clone/<job_id>'),
+        ('POST', '/ocfs2/vm-guard'),
         # a live read on the nodes, one per cluster at a time, held where the cluster is led
         ('GET', '/ocfs2/datastores/<storeid>/locks'),
         # commands in the guests through their agent, and what they read feeds the status there
@@ -329,8 +330,15 @@ def take_slot(iid, user, wait=None):
 
 
 def give_slot(iid, user):
-    _out.give(iid)
     _out_users.give((user, iid))
+    _give_out(iid)
+
+
+def _give_out(iid):
+    """A site's slot back, and the calls that wait for one woken: the list poll takes its
+    slot apart from take_slot, and one freed silently left a waiter asleep until its time
+    ran out."""
+    _out.give(iid)
     with _slot_freed:
         _slot_freed.notify_all()
 
@@ -341,14 +349,28 @@ def _broken(iid):
         return bool(st and st.get('until', 0) > time.monotonic())
 
 
-def note_answer(iid, kind, started):
+def note_answer(iid, kind, started, listing=False):
     """What a relayed call says about the site, for the breaker: a signed or unsigned answer
     is a site that runs; no answer counts only when it came fast (a refused or unreachable
-    address), so a slow request of one user does not close the site for everybody."""
+    address), so a slow request of one user does not close the site for everybody.
+
+    `listing`: the call was the cluster list (LIST_RULE), the same small request for every
+    user, which no user can make slow. Without an answer to it the site took the connection
+    and hangs: it is not dialled for _BREAK_FOR seconds, and the calls to it are told so at
+    once rather than holding a slot until their own time runs out."""
     if kind not in _NO_ANSWER:
         _note_dial(iid, True)
+    elif listing:
+        _open_breaker(iid)
     elif time.monotonic() - started < fed.CONNECT_TIMEOUT + 2:
         _note_dial(iid, False)
+
+
+def _open_breaker(iid):
+    with _breaker_lock:
+        st = _breaker.setdefault(iid, {'fails': [], 'until': 0})
+        st['fails'] = []
+        st['until'] = time.monotonic() + _BREAK_FOR
 
 
 def _note_dial(iid, ok):
@@ -437,6 +459,20 @@ def session_handle(session_id):
     return hmac.new(key, (session_id or '').encode(), hashlib.sha256).hexdigest()[:32]
 
 
+# what a proxy answers for a backend that is down or slow
+_GATEWAY_STATUSES = (502, 503, 504)
+
+
+def _own_refusal(raw):
+    """True for an unsigned refusal a PegaProx sent itself (FED_STANDBY, an HA_ code): JSON
+    with a code of ours, which a proxy's error page never is."""
+    try:
+        code = (json.loads(raw or b'{}') or {}).get('code')
+    except Exception:
+        return False
+    return isinstance(code, str) and code.startswith(('FED_', 'HA_'))
+
+
 def relay_call(iid, method, path, query='', body=b'', ctype='', principal=None,
                read_timeout=READ_TIMEOUT, upload=None):
     """Send one request to member `iid` to run there as `principal`.
@@ -503,6 +539,10 @@ def relay_call(iid, method, path, query='', body=b'', ctype='', principal=None,
         if status == 200:
             logging.warning(f'[FED] the answer of {iid} to a relayed request carries no good '
                             'signature - taken as no answer')
+            return 'silent', 0, {}, b''
+        if status in _GATEWAY_STATUSES and not _own_refusal(raw):
+            # a reverse proxy in front of the site, whose backend is down or did not answer
+            # in the proxy's time: the site said nothing, and a write may have run there
             return 'silent', 0, {}, b''
         return 'refused', status, {}, raw[:4096]
     try:
@@ -814,10 +854,13 @@ def _dispatch(app, environ):
         if close:
             close()
     if too_large:
+        # a read did nothing there; a write ran, and is not to be sent again from here
+        error = ('The answer of the site that leads the cluster is too large to carry - '
+                 'look there' if environ.get('REQUEST_METHOD') in _SAFE_METHODS else
+                 'Done at the site that leads the cluster, but its answer is too large to '
+                 'carry - look there')
         return 502, {'Content-Type': 'application/json'}, json.dumps({
-            'code': 'FED_RELAY_TOO_LARGE',
-            'error': 'Done at the site that leads the cluster, but its answer is too large to '
-                     'carry - look there'}).encode()
+            'code': 'FED_RELAY_TOO_LARGE', 'error': error}).encode()
     status = int(str(started.get('status') or '500').split(' ', 1)[0])
     wanted = {name.lower(): name for name in _PASS_HEADERS}
     headers = {wanted[k.lower()]: v for k, v in started.get('headers') or ()
@@ -850,9 +893,13 @@ class UploadRefused(Exception):
 def upload_dir():
     """Where uploads are spooled: the directory the upload route of this instance uses
     (api/vms.py), not /tmp, which is often too small in a container."""
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tmp')
+    path = _upload_path()
     os.makedirs(path, mode=0o700, exist_ok=True)
     return path
+
+
+def _upload_path():
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tmp')
 
 
 def spool(stream, size):
@@ -875,10 +922,55 @@ def spool(stream, size):
     return _spool_into(where, stream, size)
 
 
+# the spooled uploads carry this prefix: a process killed while one was written or sent
+# leaves its file behind, and sweep_spooled takes those away
+SPOOL_PREFIX = 'fed-upload-'
+# a spooled file this old belongs to no upload any more: one is written and sent within
+# UPLOAD_TIMEOUT at each site
+SPOOL_MAX_AGE = 24 * 3600
+_spool_swept = {'at': None}
+
+
+def sweep_spooled(now=None):
+    """Remove the spooled uploads older than SPOOL_MAX_AGE (left by a process that was killed,
+    an OOM kill, a power loss). Returns how many went. Never raises."""
+    now = time.time() if now is None else now
+    gone = 0
+    where = _upload_path()
+    if not os.path.isdir(where):
+        return 0
+    try:
+        names = [n for n in os.listdir(where) if n.startswith(SPOOL_PREFIX)]
+    except OSError as e:
+        logging.warning(f'[FED] the spooled uploads could not be listed: {e}')
+        return 0
+    for name in names:
+        path = os.path.join(where, name)
+        try:
+            if now - os.stat(path).st_mtime > SPOOL_MAX_AGE:
+                os.unlink(path)
+                gone += 1
+        except OSError:
+            pass
+    if gone:
+        logging.warning(f'[FED] removed {gone} spooled upload(s) a stopped process left behind')
+    return gone
+
+
+def sweep_spooled_now_and_then():
+    """sweep_spooled at most once an hour (the sync tick asks every minute)."""
+    at = _spool_swept['at']
+    now = time.monotonic()
+    if at is not None and 0 <= now - at < 3600:
+        return 0
+    _spool_swept['at'] = now
+    return sweep_spooled()
+
+
 def _spool_into(where, stream, size):
     import tempfile
     import shutil
-    fd, path = tempfile.mkstemp(dir=where)
+    fd, path = tempfile.mkstemp(dir=where, prefix=SPOOL_PREFIX)
     digest, got = hashlib.sha256(), 0
     try:
         with os.fdopen(fd, 'wb') as out:
@@ -1096,9 +1188,9 @@ def site_list(iid, rec, principal, now=None):
             started = time.monotonic()
             kind, status, _h, body = relay_call(iid, 'GET', LIST_RULE, principal=principal,
                                                 read_timeout=LIST_TIMEOUT)
-            note_answer(iid, kind, started)
+            note_answer(iid, kind, started, listing=True)
         finally:
-            _out.give(iid)
+            _give_out(iid)
         entry.update(_list_state(kind, status, body, iid))
     if entry['state'] in _PASSING_STATES:
         # asked again at the next poll, not kept. A site that is busy runs, and its last good
@@ -1149,12 +1241,6 @@ def _list_state(kind, status, body, iid):
     perms = [p for p in (data.get('perms') or []) if isinstance(p, str) and len(p) <= 64][:256]
     return {'state': 'ok', 'clusters': rows, 'perms': perms, 'admin': data.get('admin') is True,
             'release': str(data.get('release') or '')[:32]}
-
-
-def forget_lists(iid=None):
-    with _list_lock:
-        for key in [k for k in _list_cache if iid is None or k[0] == iid]:
-            _list_cache.pop(key, None)
 
 
 # --- consoles --------------------------------------------------------------------------------

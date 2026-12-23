@@ -7,6 +7,10 @@ where Playwright or Chromium is not installed. The route behind the export is te
 tests/test_inventory_csv_disks_1404.py.
 LW Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import csv
 import io
 import json
@@ -18,6 +22,8 @@ import subprocess
 import pytest
 
 from test_ha_ui import CLUSTER, SSE_TOKEN, VM, _App, _FakeServer, _classes, _toasts, _wait_for_call, browser  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru']
@@ -478,6 +484,7 @@ def test_runtime_cluster_export_without_and_with_disks(open_app, layout):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_no_disks_checkbox(open_app):
     app = open_app(layout='corporate', plain=CLUSTER_PLAIN, with_disks=CLUSTER_DISKS)
     page = app.page

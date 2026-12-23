@@ -248,6 +248,22 @@ def _make(place, key, sid, gib, parts, d, ds, storages, picked):
     except ocfs2_steps.StepError as e:
         raise _Fallback('step_refused', str(e))
     res = _run_step(place.mgr, place.node, call)
+    if not res.get('ok') and res.get('status') is None:
+        # MK Dec 2026 - no answer to read: the node may have linked the image before the login
+        # went. The storage says whether it is there now; one there is this attempt's (the name
+        # was free right before), one missing may still come, and nothing is deleted on a guess
+        said = str(res.get('error') or 'no whole answer')
+        try:
+            now = _used_names(place.mgr, place.node, sid, place.vmid)
+        except _Fallback:
+            now = None
+        if now is not None and n in now:
+            log.warning(f"[OCFS2] {name} on {sid} for VM {place.vmid}: the answer was lost ({said}), the image is "
+                        f"there and taken")
+            picked.setdefault(sid, set()).add(n)
+            return f'{sid}:{place.vmid}/{name}'
+        raise _Fallback('step_failed', f'the node gave no answer ({said}); if {sid}:{place.vmid}/{name} shows up '
+                                       f'later, the status lists it as a volume without a guest')
     if not res.get('ok'):
         said = str(res.get('error') or 'no whole answer')
         code = said.split(' ', 1)[0] if res.get('status') == 'refused' else 'step_failed'
@@ -351,9 +367,15 @@ def _referenced(place):
     listed = ocfs2_health.pve_list(place.mgr, '/cluster/resources?type=vm', timeout=API_TIMEOUT)
     if listed is None:
         return None
-    if not any(str(r.get('vmid')) == str(place.vmid) for r in listed):
+    row = next((r for r in listed if str(r.get('vmid')) == str(place.vmid)), None)
+    if row is None:
         return set()
-    base = f"/nodes/{quote(place.node, safe='')}/qemu/{place.vmid}"
+    # MK Dec 2026 - read where the guest lives, not on the node of the call: the caller names
+    # that one, and a guest that is not there would read as unknown and keep every image
+    node, kind = row.get('node'), row.get('type')
+    if not isinstance(node, str) or not node or kind not in ('qemu', 'lxc'):
+        return None
+    base = f"/nodes/{quote(node, safe='')}/{kind}/{place.vmid}"
     st, cfg = _read(place.mgr, f'{base}/config')
     st2, rows = _read(place.mgr, f'{base}/pending')
     if st != 200 or not isinstance(cfg, dict) or st2 != 200 or not isinstance(rows, list):

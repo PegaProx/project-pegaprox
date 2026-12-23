@@ -19,6 +19,10 @@ firewall), pegaprox/core/xcpng.py (get_vms, get_vm_config) and pegaprox/api/clus
 (proxmox-ha/resources). PEGAPROX_CR_BUNDLE=<file> serves another bundle (the counterproof against
 the bundle before this round). Skips without Playwright. LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 
 import pytest
@@ -28,6 +32,8 @@ from test_corp_redesigned_guard_ui import _exact
 from test_corp_redesigned_vm_ui import (AGENT_DOWN, GIB, GUEST_INFO, LAYOUT, LOCK_BACKUP, LOCK_OK, WEB_RAW, _calls,  # noqa: F401
                                         _health, _no_errors, _open_guest, _read_guests_again, _settled_health,
                                         _vm_config, _wait, browser, open_app, playwright)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 Q100 = '/api/clusters/c1/vms/pve1/qemu/100'
 
@@ -248,6 +254,7 @@ def test_runtime_a_failed_snapshot_read_is_said_with_retry_not_no_snapshots(open
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_has_the_snapshot_hint_and_its_old_empty_tab(open_app):
     app = _failing(open_app, layout='corporate')
     page = app.page
@@ -315,6 +322,7 @@ def test_runtime_failed_reads_in_the_dialog_tabs_are_said_with_retry(open_app):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_its_dialog_tabs(open_app):
     app = _failing(open_app, layout='corporate')
     page = app.page

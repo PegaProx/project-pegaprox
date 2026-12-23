@@ -1707,6 +1707,34 @@ def test_an_end_record_is_taken_once_while_its_confirmation_is_on_the_way(tmp_pa
     assert len(said) == 1 and 'keeps c2:' in said[0]
 
 
+def test_an_end_record_that_could_not_be_applied_is_kept_for_the_next_try(tmp_path, clock, monkeypatch):
+    """The clusters table could not be read when b took the end record: nothing was applied,
+    and take_end said b left all the same (a leave then answered left without the wipe).
+    The record stays and the next try takes it."""
+    a, b = _gone_setup(tmp_path, clock)
+    with at(a):
+        federation.remove_member(iid(b), by='admin:test', gone=True, drop_clusters=True)
+        end = dict(federation.end_for(iid(b)))
+    _heal([a, b])
+    real = federation._take_end
+    tries = []
+
+    def unreadable_once(peer, rec):
+        tries.append(peer)
+        if len(tries) == 1:
+            return False
+        return real(peer, rec)
+    monkeypatch.setattr(federation, '_take_end', unreadable_once)
+    with at(b):
+        federation._runtime['ended_by'][iid(a)] = end
+        assert federation.take_end() is False
+        assert iid(a) in federation.members()
+        assert federation._runtime['ended_by'].get(iid(a)) == end
+        assert federation.take_end() is True
+        assert federation.members() == {}
+    assert tries == [iid(a), iid(a)]
+
+
 @pytest.mark.parametrize('tamper', ['base', 'epoch', 'sig', 'member', 'clusters', 'at'])
 def test_an_end_record_that_does_not_hold_changes_nothing(tmp_path, clock, tamper):
     """The removed site takes an end record only when it is the other member's signed word

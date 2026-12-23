@@ -71,7 +71,7 @@ BACKUPS_PER_GUEST = 20
 BACKUP_READS_MAX = 300       # storage listings of one cluster per read
 BACKUP_READS_PARALLEL = 8
 BACKUP_READ_TIMEOUT = 30
-_SHARED_TYPES = ('pbs', 'nfs', 'cifs', 'cephfs', 'glusterfs')
+_SHARED_TYPES = ('pbs', 'nfs', 'cifs', 'cephfs', 'glusterfs', 'cetrafs')
 
 SCHEDULE_KEY = 'pbs_verify_schedule'
 STATE_KEY = 'pbs_verify_schedule_state'

@@ -736,7 +736,16 @@
             if (e.key === 'ArrowDown') go(at + 1);
             else if (e.key === 'ArrowUp') go(at - 1);
             else if (e.key === 'Home') go(0);
-            else if (e.key === 'End') go(rows.length - 1);
+            else if (e.key === 'End') {
+                // a long guest list at the end of the tree draws its last rows first (SideRowWindow)
+                const held = tree.querySelectorAll('[data-tree-rest]');
+                const tail = held[held.length - 1];
+                if (tail && rows.length && (rows[rows.length - 1].compareDocumentPosition(tail) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                    tail.dispatchEvent(new Event('tree-end'));
+                    const now = tree.querySelectorAll('[role="treeitem"]');
+                    if (now.length) { e.preventDefault(); now[now.length - 1].focus(); }
+                } else go(rows.length - 1);
+            }
             else if (e.key === 'ArrowRight' && expanded === false && toggle) { e.preventDefault(); toggle(); }
             else if (e.key === 'ArrowRight' && expanded) go(at + 1);
             else if (e.key === 'ArrowLeft' && expanded && toggle) { e.preventDefault(); toggle(); }
@@ -764,7 +773,10 @@
                 const left = side ? side.getBoundingClientRect().left : 0;
                 let w = width;
                 let guide = null;
-                if (side && side.getElementsByClassName('corp-tree-child').length > CR_SIDEBAR.liveRows) {
+                // the rows a long guest list holds back count as rows of the tree
+                let rows = side ? side.getElementsByClassName('corp-tree-child').length : 0;
+                if (side) side.querySelectorAll('[data-tree-rest]').forEach(el => { rows += Number(el.getAttribute('data-tree-rest')) || 0; });
+                if (rows > CR_SIDEBAR.liveRows) {
                     guide = document.createElement('div');
                     guide.className = 'cr-side-guide';
                     guide.style.left = (left + width) + 'px';
@@ -807,6 +819,116 @@
                     aria-valuemin={CR_SIDEBAR.min} aria-valuemax={CR_SIDEBAR.max} tabIndex={0}
                     aria-label={t('crResizeSidebar')} title={t('crResizeSidebar')} data-cr-side-handle=""
                     onPointerDown={start} onKeyDown={onKey} onDoubleClick={() => !collapsed && onCommit(CR_SIDEBAR.def)} />
+            );
+        }
+
+        // LW Dec 2026 - a long guest list of the sidebar tree draws the rows in view and a margin
+        // around them. A spacer above and one below stand in for the rest at the height of their
+        // rows, so the scrollbar, the height of the tree and the place of every row stay as with
+        // all of them drawn. At 10k guests the full list was 60k elements, rebuilt with every
+        // frame of the event stream (up to a second each time). render(from, to) gives the rows of
+        // that range. A row is 24px until the drawn ones say otherwise. The spacers carry the
+        // number of rows they stand for (data-tree-rest, the sidebar handle counts them), and the
+        // one below draws the last rows on 'tree-end', for End on the tree (crTreeKey). They are no
+        // anchor of the scroll position: they change height as the list scrolls, and the browser
+        // kept a view that showed only a spacer on it, scrolling on with every range drawn.
+        // from: lists up to this long are drawn whole, as before; over: rows drawn past each edge
+        // of the view; step: the range moves in steps of this many rows, not with every pixel
+        const SIDE_ROWS = { from: 200, over: 30, step: 20, h: 24 };
+        function crScrollBox(el) {
+            for (let p = el && el.parentElement; p; p = p.parentElement) {
+                const y = getComputedStyle(p).overflowY;
+                if (y === 'auto' || y === 'scroll') return p;
+            }
+            return null;
+        }
+        function SideRowWindow({ count, render }) {
+            const above = React.useRef(null);
+            const below = React.useRef(null);
+            const box = React.useRef(null);
+            const pin = React.useRef(false);
+            const [h, setH] = React.useState(SIDE_ROWS.h);
+            const [range, setRange] = React.useState([0, Math.min(count, 4 * SIDE_ROWS.over)]);
+            const to = Math.min(range[1], count);
+            const from = Math.min(range[0], to);
+            // what the listeners below read: they are set up once
+            const now = React.useRef(null);
+            now.current = { count, h, range };
+            const place = () => {
+                const top = above.current;
+                if (!top || !top.isConnected) return;
+                const { count: n, h: rowH, range: r } = now.current;
+                const view = box.current ? box.current.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+                const y0 = top.getBoundingClientRect().top;
+                const lo = Math.floor((Math.max(view.top, 0) - y0) / rowH) - SIDE_ROWS.over;
+                const hi = Math.ceil((Math.min(view.bottom, window.innerHeight) - y0) / rowH) + SIDE_ROWS.over;
+                const b = Math.max(0, Math.min(n, Math.ceil(hi / SIDE_ROWS.step) * SIDE_ROWS.step));
+                const a = Math.min(b, Math.max(0, Math.floor(lo / SIDE_ROWS.step) * SIDE_ROWS.step));
+                if (r[0] !== a || r[1] !== b) setRange([a, b]);
+            };
+            React.useLayoutEffect(() => {
+                const on = () => place();
+                box.current = crScrollBox(above.current);
+                const scroller = box.current || window;
+                scroller.addEventListener('scroll', on, { passive: true });
+                if (scroller !== window) window.addEventListener('scroll', on, { passive: true });
+                window.addEventListener('resize', on);
+                // rows above that the browser lays out only once they come near the view change
+                // height on their own, with no render and no scroll here
+                const grow = window.ResizeObserver ? new ResizeObserver(() => requestAnimationFrame(on)) : null;
+                if (grow) grow.observe(above.current.parentElement);
+                const tail = below.current;
+                // the last rows stay drawn until the caller focused one and the view followed it
+                const end = () => {
+                    const n = now.current.count;
+                    pin.current = true;
+                    ReactDOM.flushSync(() => setRange(r => [Math.max(0, n - Math.max(r[1] - r[0], 2 * SIDE_ROWS.over)), n]));
+                };
+                tail.addEventListener('tree-end', end);
+                // LW Dec 2026 - one row by its place in the list (detail), drawn before the caller focuses it:
+                // Up and Down of a row at the edge of what is drawn
+                const show = (ev) => {
+                    const i = Number(ev.detail);
+                    const { count: n, range: r } = now.current;
+                    if (!Number.isInteger(i) || i < 0 || i >= n || (i >= r[0] && i < Math.min(r[1], n))) return;
+                    pin.current = true;
+                    ReactDOM.flushSync(() => setRange(cur => {
+                        const span = Math.max(cur[1] - cur[0], 2 * SIDE_ROWS.over);
+                        const a = Math.max(0, Math.min(i - SIDE_ROWS.over, n - span));
+                        return [a, Math.min(n, a + span)];
+                    }));
+                };
+                tail.addEventListener('tree-show', show);
+                return () => {
+                    scroller.removeEventListener('scroll', on);
+                    if (scroller !== window) window.removeEventListener('scroll', on);
+                    window.removeEventListener('resize', on);
+                    if (grow) grow.disconnect();
+                    tail.removeEventListener('tree-end', end);
+                    tail.removeEventListener('tree-show', show);
+                };
+            }, []);
+            // after every render: what moved above the list (a cluster opened, a filter typed)
+            // moves no scrollbar, so the range is checked here too. A new range renders again and
+            // comes back here; a few rounds in one go are fine, more would be a loop that runs into
+            // React's update limit and takes the page down, so then the next scroll decides
+            const rounds = React.useRef(0);
+            React.useLayoutEffect(() => {
+                if (pin.current) { pin.current = false; return; }
+                if (rounds.current > 4) return;
+                if (!rounds.current++) Promise.resolve().then(() => { rounds.current = 0; });
+                if (to > from && above.current && below.current) {
+                    const real = (below.current.getBoundingClientRect().top - above.current.getBoundingClientRect().bottom) / (to - from);
+                    if (real > 0 && Math.abs(real - h) > 0.5) { setH(real); return; }
+                }
+                place();
+            });
+            return (
+                <>
+                    <div ref={above} aria-hidden="true" data-tree-rest={from} style={{ height: from * h + 'px', overflowAnchor: 'none' }} />
+                    {render(from, to)}
+                    <div ref={below} aria-hidden="true" data-tree-rest={count - to} style={{ height: (count - to) * h + 'px', overflowAnchor: 'none' }} />
+                </>
             );
         }
 

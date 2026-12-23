@@ -155,3 +155,32 @@ def test_a_target_guest_list_that_cannot_be_read_is_no_free_vmid(run, kind, last
     assert status == 'error' and 'target' in error.lower(), error
     assert [c for c in seen['cleanup'] if c[0] == 's1']
     assert tgt.puts == [] and tgt.posts == []
+
+
+def test_a_failover_cut_off_closes_the_target_session_when_the_source_one_raises(run, monkeypatch):
+    """MK Dec 2026 - the cut-off a failover makes (abort_run) closed the source session and then
+    the target one in a single expression: a source close that raised left the target session
+    writing into the replica. Each is closed, and the cut-off says it failed."""
+    from pegaprox.background import cross_cluster_replication as xcr
+    go, seen = run
+    closed = []
+
+    class _Src:
+        def close(self):
+            closed.append('source')
+            raise OSError('Socket is closed')
+
+    class _Tgt:
+        def close(self):
+            closed.append('target')
+    monkeypatch.setattr(FakeMgr, '_ssh_connect', lambda self, ip, **kw: _Src() if self.node == 's1' else _Tgt())
+    cut = []
+    monkeypatch.setattr(xcr, 'on_abort', lambda job_id, fn: cut.append(fn))
+    go(OURS)
+    assert len(cut) == 1, 'the run handed no cut-off over'
+    closed.clear()
+    monkeypatch.setattr(xcr, '_xcrepl_inflight', {JOB})
+    monkeypatch.setattr(xcr, '_aborters', {JOB: cut[0]})
+    monkeypatch.setattr(xcr, '_abort_asked', set())
+    assert xcr.abort_run(JOB) == 'failed'
+    assert closed == ['source', 'target']

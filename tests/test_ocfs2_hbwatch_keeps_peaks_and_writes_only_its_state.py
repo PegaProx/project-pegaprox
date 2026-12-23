@@ -266,3 +266,14 @@ def test_a_racer_in_a_state_directory_another_user_can_change_gets_nowhere(node,
         out = _run(node, 3)
     assert untouched(v) and not os.path.lexists(node.path(STATE))
     assert 'can be changed by another user than root; the state is not written there' in out.stdout
+
+
+def test_a_clock_set_back_writes_the_state_at_once(node):
+    # MK Dec 2026 - an hour back right after a write: waiting for ten seconds past the last write
+    # would leave a file from the node's future, which PegaProx reads as stale, for that hour
+    _at(node, 1, f'echo {T0 - 3600} > "{node.state}/clock"')
+    _at(node, 2, f'cp "{node.path(STATE)}" "{node.state}/seen"')
+    out = _run(node, 4)
+    assert out.returncode == 0, out.stderr
+    with open(os.path.join(node.state, 'seen')) as fh:
+        assert f'now {T0 - 3600}\n' in fh.read()

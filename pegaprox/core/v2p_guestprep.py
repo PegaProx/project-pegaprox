@@ -29,6 +29,7 @@ not into the guest, not into pegaprox.json, never logged or returned; go() wipes
 """
 
 import json
+import logging
 import os
 import re
 import shlex
@@ -44,6 +45,8 @@ PROBE_SECONDS = 180
 START_SECONDS = 60
 STAGE1_SECONDS = 1800
 POLL_SECONDS = 10
+# how long go() waits for the guest's word after an upload of go.flag whose answer got lost
+GO_CONFIRM_SECONDS = 30
 OFF_SECONDS = 900
 GO_WAIT_SECONDS = 86400
 LOG_CAP = 1024 * 1024
@@ -159,7 +162,9 @@ def guest_state(vmware_mgr, vm_id):
     try:
         res = vmware_mgr.guest_state(vm_id)
     except Exception as e:
-        return {'error': str(e)[:200]}
+        # MK Dec 2026 - a Python error stays in the log, the review and the login check get its kind
+        logging.warning(f"[V2P] guest state of {vm_id}: {e}")
+        return {'error': f'the ESXi API call failed ({type(e).__name__})'}
     if not isinstance(res, dict):
         return {}
     if 'error' in res:
@@ -208,8 +213,10 @@ def plan_view(vmware_mgr, vm_id, vm_detail, data):
                                 'the guest comes up without network on a vmxnet3 NIC. Leave the network model on '
                                 'auto (VirtIO) or pick VirtIO.')
     if str(data.get('scsihw') or '') == 'pvscsi':
+        # (#1248) auto alone does not do for Windows 11 / Server 2025, the two-stage boot has to run
         view['warnings'].append('Prepare Windows uninstalls the ESXi guest tools, which bring the pvscsi driver: '
-                                'leave the SCSI controller on auto (VirtIO SCSI single).')
+                                'leave the SCSI controller on auto (VirtIO SCSI single), with the two-stage boot '
+                                'on for Windows 11 / Server 2025.')
     # MK Nov 2026 - no Live Mirror warning any more: it boots the prepared guest with the boot
     # disk on SATA first and keeps it there when vioscsi did not bind (v2p_twostage.live_switch)
     return view
@@ -217,9 +224,10 @@ def plan_view(vmware_mgr, vm_id, vm_detail, data):
 
 # --------------------------------------------------------------------------- planning
 
-def fallback(task, why, step='the check'):
+def fallback(task, why, step='the check', tail=None):
     """The in-guest preparation stops here, before anything destructive ran in the guest: the
-    guest is prepared offline after the copy instead. Never raises."""
+    guest is prepared offline after the copy instead. Never raises. tail replaces what the
+    warning says of the source."""
     from pegaprox.core.v2p import _result_warning
     st = state(task)
     st.update(on=False, state='fallback', why=str(why)[:300])
@@ -231,7 +239,8 @@ def fallback(task, why, step='the check'):
         if isinstance(wp, dict):
             wp.update(on=True, state='planned')
     # MK Nov 2026 - "keeps running" after "the source VM is not running" on a lab run
-    tail = 'The source VM was not changed by it.' if st.get('source_off') else KEEPS_RUNNING
+    if tail is None:
+        tail = 'The source VM was not changed by it.' if st.get('source_off') else KEEPS_RUNNING
     _result_warning(task, f"Windows preparation in the running guest left out at {step}: {why}. The guest is "
                           f"prepared on Proxmox VE after the copy instead. {tail}")
 
@@ -339,7 +348,11 @@ def _probe(vmware_mgr, pve_mgr, task):
         _refuse(task, _ops_why(e))
     finally:
         if tmp:
-            sess.remove_dir(tmp)
+            left = sess.remove_dir(tmp)
+            if left:
+                v2p._result_warning(task, f'The temporary folder {tmp} of the Windows check (it holds the '
+                                          f'preparation script) is still in the source guest ({left}): remove it '
+                                          f'there by hand')
         sess.close()
 
     build, arch = found.get('build'), str(found.get('arch') or '')
@@ -704,11 +717,26 @@ def go(vmware_mgr, pve_mgr, task):
     try:
         sess.put(st['work'] + '\\go.flag', b'go')
     except Exception as e:
+        # MK Dec 2026 - an upload whose answer got lost may have landed: the guest takes go.flag
+        # within 5 s and abort.flag after it does nothing then. Only the guest's own word that
+        # it called the switchover off makes this a go that never arrived
         _put_abort(sess, st, task)
+        seen = _stage_after_lost_go(sess, task, st)
         sess.close()
-        fallback(task, f'the go file did not reach the guest ({_ops_why(e)})', 'the switchover')
-        return 'skipped'
-    sess.close()
+        if seen == 'aborted':
+            fallback(task, f'the go file did not reach the guest ({_ops_why(e)})', 'the switchover')
+            return 'skipped'
+        if seen != 'stage2':
+            fallback(task, f'the go file may or may not have reached the guest ({_ops_why(e)}), and the guest '
+                           f'did not say that it called the switchover off', 'the switchover',
+                     tail='The guest may be releasing its static IPv4 and uninstalling its ESXi guest tools: '
+                          'should the migration fail, PegaProx brings the source back on ESXi with the '
+                          'installer of its guest tools mounted, as after a switchover.')
+            st['state'] = 'go_unknown'
+            return 'skipped'
+        task.log(f'  The answer to the go file was lost ({_ops_why(e)}), the guest started stage 2 all the same')
+    else:
+        sess.close()
     # no guest operation follows: the password is not needed any more
     st['state'] = 'shutting_down'
     task._guest_password, task.guest_user = '', ''
@@ -732,10 +760,28 @@ def go(vmware_mgr, pve_mgr, task):
     return 'stuck'
 
 
+def _stage_after_lost_go(sess, task, st):
+    """'aborted' or 'stage2' once the guest's status.json of this run says so, else None
+    after GO_CONFIRM_SECONDS. The guest looks for its flags every 5 s."""
+    deadline = time.monotonic() + GO_CONFIRM_SECONDS
+    while True:
+        try:
+            raw = sess.get(st['work'] + '\\status.json', 256 * 1024)
+            status = _parse_json(raw, 'status.json') if raw else {}
+        except (GuestOpsError, _StepFailed):
+            status = {}
+        if status.get('run') == str(task.id) and status.get('stage') in ('aborted', 'stage2'):
+            return status['stage']
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(POLL_SECONDS / 2)
+
+
 def ran(task):
-    """True once stage 2 started in the guest: its address is released, its tools are going"""
+    """True once stage 2 started in the guest: its address is released, its tools are going.
+    go_unknown: the go may have reached it, the way back stays open."""
     st = getattr(task, '_guest_prep', None)
-    return isinstance(st, dict) and st.get('state') in ('shutting_down', 'shut_down')
+    return isinstance(st, dict) and st.get('state') in ('shutting_down', 'shut_down', 'go_unknown')
 
 
 # --------------------------------------------------------------------------- the way back
@@ -764,13 +810,19 @@ def roll_back(vmware_mgr, pve_mgr, task):
                                   "and no guest tools. Look at the VM on Proxmox VE first; a backup of the source "
                                   "is the way back to ESXi.")
         return
-    try:
-        target = v2p._pve_vm_status(pve_mgr, task.target_node, task.proxmox_vmid) if (pve_mgr and task.proxmox_vmid) else None
-    except Exception:
-        target = None
+    target = _target_state(pve_mgr, task)
     if target == 'running':
         task.log('The target VM runs on Proxmox, the source VM stays off on ESXi; its first boot task puts its address '
                  'back when it is powered on there')
+        return
+    if target not in ('stopped', 'absent'):
+        # MK Dec 2026 - a target whose state nobody could read may run: the source powered on
+        # beside it would bring the same address up twice
+        v2p._result_warning(task, f"The state of the target VM {task.proxmox_vmid} on Proxmox VE could not be read "
+                                  f"({target or 'no answer'}), so the source VM stays off on ESXi: the two must never "
+                                  f"run side by side. Once the target VM is stopped or removed, power the source on in "
+                                  f"ESXi and mount the installer of its ESXi guest tools within 15 min: its first boot "
+                                  f"task reinstalls them and puts its address back.")
         return
     power = v2p._vm_power_state(vmware_mgr, task.vm_id)
     if power == 'POWERED_OFF':
@@ -808,8 +860,35 @@ def roll_back(vmware_mgr, pve_mgr, task):
                      args=(vmware_mgr, task), daemon=True).start()
 
 
+def _target_state(pve_mgr, task):
+    """'running' or 'stopped' (or another status Proxmox names) of the run's target VM,
+    'absent' when the target node lists no such VM, '' when neither could be read"""
+    if not (pve_mgr and task.proxmox_vmid):
+        return 'absent'
+    from pegaprox.core import v2p
+    try:
+        got = v2p._pve_vm_status(pve_mgr, task.target_node, task.proxmox_vmid)
+    except Exception:
+        got = ''
+    if got:
+        return got
+    # status/current answers an error for a VM that is not there and for a node that does not
+    # answer alike: only the node's list tells them apart
+    try:
+        r = pve_mgr._api_get(f"https://{pve_mgr.host}:{pve_mgr.api_port}/api2/json/nodes/{task.target_node}/qemu",
+                             timeout=20)
+        if r.status_code == 200:
+            ids = {str(v.get('vmid')) for v in (r.json().get('data') or []) if isinstance(v, dict)}
+            if str(task.proxmox_vmid) not in ids:
+                return 'absent'
+    except Exception:
+        pass
+    return ''
+
+
 def _unmount_when_back(vmware_mgr, task, wait=None, poll=15, remounts=6):
     deadline = time.monotonic() + (UNMOUNT_WAIT_SECONDS if wait is None else wait)
+    refused = ''
     while time.monotonic() < deadline:
         gs = guest_state(vmware_mgr, task.vm_id)
         if not gs.get('tools_running') and gs.get('installer_mounted') is False and \
@@ -829,12 +908,20 @@ def _unmount_when_back(vmware_mgr, task, wait=None, poll=15, remounts=6):
                 task.log('The guest tools run again on the source VM, ESXi took their installer out itself')
                 return True
             res = vmware_mgr.unmount_tools_installer(task.vm_id)
-            if isinstance(res, dict) and res.get('error'):
-                task.log(f"The guest tools run again; unmounting their installer failed ({str(res['error'])[:200]})")
-            else:
+            if not (isinstance(res, dict) and res.get('error')):
                 task.log('The guest tools run again on the source VM, their installer is unmounted')
-            return True
+                return True
+            # MK Dec 2026 - a refused unmount is tried again until the deadline (ESXi may also
+            # take the installer out itself in between), it was the end of the watch before
+            if not refused:
+                task.log(f"The guest tools run again; unmounting their installer failed "
+                         f"({str(res['error'])[:200]}), trying again")
+            refused = str(res['error'])[:200]
         time.sleep(poll)
+    if refused:
+        task.log(f'The guest tools run again, but their installer could not be unmounted ({refused}): '
+                 f'unmount it in ESXi')
+        return False
     task.log('The guest tools did not report back within 30 min; unmount their installer in ESXi once they run')
     return False
 

@@ -198,12 +198,17 @@ def items(look):
         if not isinstance(sid, str) or not sid:
             continue
         kept = dict(before.get(sid)) if isinstance(before.get(sid), dict) else {}
+        fs = _fs_of(ds)
+        if kept.get('fs') is not None and kept['fs'] != fs:
+            # MK Dec 2026 - the same storage id on another filesystem (deleted and made again
+            # between two looks): the rows and totals of the old one say nothing of it
+            kept = {}
         size = _capacity(look, ds)
         if _due(kept, now):
             got, why = _read(look, ds, order)
             if got is not None:
                 kept = dict(got, at=now, size_bytes=size)
-            kept.update(tried_at=now, why=why)
+            kept.update(tried_at=now, why=why, fs=fs)
         if not _fresh(kept, now):
             # figures that old tell nothing any more: neither they nor their rows are kept
             kept = {k: kept[k] for k in ('tried_at', 'why') if k in kept}
@@ -217,7 +222,8 @@ def items(look):
             off = ocfs2_eval.offline_of(ds, look.readable)
             if not (off and (off.get('held') or off.get('running'))):
                 unknown.append(ocfs2_eval._unknown(None, f'provisioned space of {sid}', v['provisioned_why']))
-        elif pct > warn:
+        # the bytes decide, not the percent rounded down for the view: 150.09 % is above 150
+        elif v['provisioned_bytes'] * 100 > warn * size:
             prov = v['provisioned_bytes']
             out.append(ocfs2_eval.item(
                 'overcommit_high', 'warning',
@@ -226,6 +232,12 @@ def items(look):
                 f"that space as their guests write; grow the LUN, move disks to another datastore or raise the "
                 f"warning.", storage=sid, percent=pct, limit=warn, provisioned_bytes=prov, size_bytes=size))
     return out, unknown, view, carry
+
+
+def _fs_of(ds):
+    """The filesystem of a datastore of the look, as one word, None when not known."""
+    u = str((ds or {}).get('uuid') or (ds or {}).get('fs_uuid') or '').replace('-', '').upper()
+    return u or None
 
 
 def public(view):
@@ -267,8 +279,20 @@ def volumes(cluster_id, storeid, now=None):
         e = ocfs2_health.cached(cluster_id, v['domain']) or {}
         # a domain the status shows as pending has no look of its own yet
         kept = ((e.get('carry') or {}).get(KEY) or {}).get(storeid) if e.get('managed') == v.get('managed') else None
-        out = dict(figures(kept, now), storeid=storeid, domain=v['domain'], limit=ROWS_MAX)
-        rows = kept.get('rows') if out['provisioned_at'] is not None else None
+        ds = next((x for x in v.get('datastores') or () if x.get('storeid') == storeid), {})
+        if isinstance(kept, dict) and kept.get('fs') is not None and kept['fs'] != _fs_of(ds):
+            # rows of a filesystem the datastore no longer is
+            kept = None
+        # MK Dec 2026 - the figures of the very look the status shows, with the capacity it
+        # took: a grow since the content scan left the two views with different percentages
+        f = ((e.get('views') or {}).get(KEY) or {}).get(storeid)
+        if isinstance(kept, dict) and isinstance(f, dict) and f.get('provisioned_at') == kept.get('at') \
+                and f.get('provisioned_at') is not None and 0 <= now - f['provisioned_at'] < KEEP_S:
+            fig = {k: f.get(k) for k in FIELDS}
+        else:
+            fig = figures(kept, now)
+        out = dict(fig, storeid=storeid, domain=v['domain'], limit=ROWS_MAX)
+        rows = kept.get('rows') if out['provisioned_at'] is not None and isinstance(kept, dict) else None
         out['volumes'] = [dict(r) for r in rows or ()]
         return out
     return None

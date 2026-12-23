@@ -201,7 +201,10 @@ CAN_CASES = [
     (('user', ['cluster.admin', 'storage.view'], _gate()), (False, False, False, False, False, False, True, True)),
     (('user', ['cluster.admin', 'storage.view', 'storage.config'], _gate()), (False, True, True, False, False, False, True, True)),
     (('user', ['cluster.admin', 'storage.view', 'storage.config'], _gate(grow=True)), (False, True, True, True, False, False, True, True)),
-    (('user', ['cluster.admin', 'storage.view', 'vm.migrate'], _gate()), (False, False, False, False, True, False, True, True)),
+    # a recovery stops each guest and starts it on the target: vm.migrate alone is not enough
+    (('user', ['cluster.admin', 'storage.view', 'vm.migrate'], _gate()), (False, False, False, False, False, False, True, True)),
+    (('user', ['cluster.admin', 'storage.view', 'vm.migrate', 'vm.stop', 'vm.start'], _gate()),
+     (False, False, False, False, True, False, True, True)),
     # switch off or a standby: nothing writes; the bundle and the lock reads still go on an instance that acts
     (('admin', [], _gate(domain=False, write=False, on=False, grow=True)), (False, False, False, False, False, True, True, False)),
     (('admin', [], _gate(domain=False, write=False, live=False)), (False, False, False, False, False, False, False, False)),
@@ -1313,9 +1316,10 @@ def test_every_new_key_is_in_each_language_once_before_the_pinned_tail():
             for ph in re.findall(r'\{[a-z]+\}', re.search(rf"^ {{16}}{key}: '((?:[^'\\]|\\.)*)',$", blocks['en'],
                                                             re.M).group(1)):
                 assert ph in value, (lang, key, ph)
-    # German says du, as its neighbours do
-    de = blocks['de']
-    assert 'Starte die abweichenden Nodes neu' in de and 'Starten Sie' not in de[de.index('ocfs2CodeNodeHeld'):de.index(TAIL)]
+    # German says du, as its neighbours do: in these keys (other features after them and before
+    # the tail speak for themselves)
+    said = ' '.join(re.search(rf"^ {{16}}{key}: '((?:[^'\\]|\\.)*)',$", blocks['de'], re.M).group(1) for key in keys)
+    assert 'Starte die abweichenden Nodes neu' in said and 'Starten Sie' not in said
 
 
 def _numbered(look, nums):

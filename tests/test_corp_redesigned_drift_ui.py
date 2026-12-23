@@ -1083,14 +1083,11 @@ def test_runtime_the_page_speaks_german(open_app):
     assert app.errors == []
 
 
-@pytest.mark.parametrize('layout', ['corporate', 'modern'])
-def test_runtime_classic_layouts_keep_the_classic_drift_tab(open_app, layout):
-    app = open_app(layout=layout)
+# classic Corporate kept it as well until 1.6 retired it
+def test_runtime_modern_keeps_the_classic_drift_tab(open_app):
+    app = open_app(layout='modern')
     page = app.page
-    if layout == 'corporate':
-        page.locator('.corp-tree-item', has_text='Testi').first.click()
-    else:
-        page.get_by_text('Testi').first.click()
+    page.get_by_text('Testi').first.click()
     page.locator('button', has_text=re.compile(r'^\s*Compliance\s*$')).first.click()
     page.locator('[data-compliance-sub="drift"]').click()
     page.locator('[data-drift-kind="vm_config"]').wait_for(timeout=10000)

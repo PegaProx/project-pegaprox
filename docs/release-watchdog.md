@@ -36,12 +36,18 @@ between runs.
 Runs of a fork's pull request are only noted: GitHub gives them a read-only token and no
 secrets, and anyone can open one, so they must not be able to freeze publishing.
 
-For workflow-files every commit of a push or a merge is listed, 100 a page through the
-compare API, up to 3000. The list carries each author, so a commit is read on its own (for
-its files) only when its author is not in `allowed_authors`, or every one of them when the
-pusher is not in `watchdog_maintainers`. That is at most 200 commits a run, none once fewer
-than 500 API calls are left; what that leaves out is not checked. A merge of 137 commits by
-the team costs two calls.
+For workflow-files a push or a merge is looked at when its compare (the change from the old
+head to the new one as a whole) shows a guarded path, or more files than the 300 the compare
+lists. A push that changes a guarded file and changes it back shows none and is not looked
+at, and a merge into `main` whose commit came from Testing counts as looked at on Testing.
+Of a push that is looked at, every commit is listed, 100 a page through the compare API, up
+to 3000. The list carries each author, so a commit is read on its own (for its files) only
+when its author is not in `allowed_authors`, or every one of them when the pusher is not in
+`watchdog_maintainers`. That is at most 200 commits a run; once fewer than 500 API calls are
+left, no further page (of the commit list or of the files of a commit) and no further commit
+is read. What that leaves out is not checked. A merge of 137 commits whose authors are all
+in `allowed_authors` costs two calls when a watchdog maintainer merges it; merged by anyone
+else of the team, each of the 137 is read as well.
 
 What it cannot read is listed as **not checked**, with the reason, and never counts as
 passed. Most of it fails the run (red, exit 2, no freeze), so the next run covers that time
@@ -164,7 +170,10 @@ Locally, report-only: `GITHUB_TOKEN=$(gh auth token) python3 .github/scripts/wat
   or an author is not on the list; a leaked token of the maintainer passes both.
 - A leaked token of a team member looks like that team member. The watchdog sees who
   pushed, not whether it was really them, and the author of a commit is whatever the pusher
-  wrote into it.
+  wrote into it, in a merged pull request whatever its contributor wrote. A commit whose
+  author line names someone in `allowed_authors` passes workflow-files, so a pull request
+  from outside the team that touches a guarded path has to be reviewed for that before it
+  is merged.
 - It comes after the fact. `apt-repo.yml` (about 2 minutes), `sbom.yml` (1),
   `mirror.yml` (a few minutes after a push to `main`) and `docker-testing.yml` (5 to 10)
   finish before the next run can freeze them. Scheduled runs

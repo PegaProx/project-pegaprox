@@ -98,12 +98,55 @@ def _failover_state(total, moved):
     return 'all' if moved >= total else 'partial'
 
 
+def _guest_view(vm):
+    """A plan guest as the API shows it: what the fence recorded stays inside (#806)."""
+    try:
+        prior = json.loads(vm.get('source_restore') or '{}')
+    except (TypeError, ValueError):
+        prior = {}
+    try:
+        task = json.loads(vm.get('sr_phase_task') or '{}')
+    except (TypeError, ValueError):
+        task = {}
+    vm.pop('source_restore', None)
+    vm.pop('sr_phase_task', None)
+    vm.pop('failback_base', None)
+    vm['ha_managed'] = bool((prior or {}).get('ha')) if isinstance(prior, dict) else False
+    vm['sr_phase_step'] = (task or {}).get('step', '') if isinstance(task, dict) else ''
+    if vm.get('failed_over') and not vm.get('fence_state'):
+        vm['fence_state'] = 'gone' if vm['failed_over'] == 'planned' else 'owed'
+    return vm
+
+
+# MK Dec 2026 - the plan list and the plan detail count the same states under the same keys:
+# an empty state reads as _guest_view reads it (gone after a planned failover, else owed)
+FENCE_COUNT_KEYS = ('owed', 'fenced', 'failed', 'gone', 'review', 'release')
+
+
+def _authority(plan, vms):
+    """What the plan says about which copy counts (#806), from its guests: the time the
+    target took over, the fence counts and whether the source cluster answers now."""
+    moved = [v for v in vms if v.get('failed_over')]
+    counts = {k: 0 for k in FENCE_COUNT_KEYS}
+    diverged = 0
+    for v in moved:
+        counts[v.get('fence_state') or 'owed'] = counts.get(v.get('fence_state') or 'owed', 0) + 1
+        diverged += 1 if v.get('source_diverged') else 0
+    src = cluster_managers.get(plan.get('source_cluster'))
+    return {'since': min((v.get('failed_over_at') or '' for v in moved), default='') or None,
+            'fence_counts': dict(counts, diverged=diverged),
+            'source_reachable': bool(src is not None and getattr(src, 'is_connected', False)
+                                     and getattr(getattr(src, 'config', None), 'paused', False) is not True),
+            'source_configured': src is not None}
+
+
 def _plan_with_vms(plan):
     """Enrich plan with VMs and replication status"""
-    plan['vms'] = _get_plan_vms(plan['id'])
+    plan['vms'] = [_guest_view(v) for v in _get_plan_vms(plan['id'])]
     moved = sum(1 for v in plan['vms'] if v.get('failed_over'))
     plan['failed_over_count'] = moved
     plan['failover_state'] = _failover_state(len(plan['vms']), moved)
+    plan['authority'] = _authority(plan, plan['vms'])
     # attach RPO info from replication jobs, or from the external provider
     db = get_db()
     from pegaprox.core.replication_providers import plan_is_external
@@ -292,9 +335,16 @@ def _release_held_replication(plan, vm):
         return 0
     db = get_db()
     cur = db.conn.cursor()
+    # MK Dec 2026 - the jobs HELD_JOB_SQL holds, each of them: a job from the DR site home
+    # that copies the guest's copy there (its VMID there, or the guest's for a mark from
+    # before failed_over_vmid) ran again once the guest left the plan
+    back = vm.get('failed_over_vmid')
+    back = vm['vmid'] if back in (None, '') else back
     cur.execute('UPDATE cross_cluster_replications SET enabled = 0 WHERE enabled = 1 AND (id = ? '
+                'OR (vmid = ? AND source_cluster = ? AND target_cluster = ?) '
                 'OR (vmid = ? AND source_cluster = ? AND target_cluster = ?))',
-                (vm.get('replication_job_id') or None, vm['vmid'], plan['source_cluster'], plan['target_cluster']))
+                (vm.get('replication_job_id') or None, vm['vmid'], plan['source_cluster'], plan['target_cluster'],
+                 back, plan['target_cluster'], plan['source_cluster']))
     db.conn.commit()
     return cur.rowcount
 
@@ -392,6 +442,15 @@ def _vmid_list(vmids, cap=20):
     return text + (f' and {len(vmids) - cap} more' if len(vmids) > cap else '')
 
 
+def _diverged_unacknowledged(body, diverged):
+    """The guests of `diverged` (both copies took writes) the caller did not acknowledge one by
+    one in accept_diverged_vmids. MK Dec 2026 - a plain accept_diverged covered every guest of
+    the request, also one that diverged after the admin read the dialog."""
+    said = body.get('accept_diverged_vmids')
+    said = {v for v in said if type(v) is int} if isinstance(said, list) else set()
+    return [v for v in diverged if v not in said]
+
+
 # ---- CRUD: Plans ----
 
 @bp.route('/api/site-recovery/plans', methods=['GET'])
@@ -430,12 +489,33 @@ def list_plans():
                 p[k] = json.loads(p[k] or '{}')
             except Exception:
                 p[k] = {}
-        # include vm count, and how many of them are failed over
-        cnt = db.query_one("SELECT COUNT(*) as c, SUM(CASE WHEN COALESCE(failed_over, '') != '' "
-                           "THEN 1 ELSE 0 END) as f FROM site_recovery_vms WHERE plan_id = ?", (p['id'],))
+        # include vm count, and how many of them are failed over; and what is owed to their
+        # copies at the source (#806), in the same one aggregate per plan
+        cnt = db.query_one(
+            "SELECT COUNT(*) as c, SUM(CASE WHEN COALESCE(failed_over, '') != '' THEN 1 ELSE 0 END) as f, "
+            "SUM(CASE WHEN failed_over > '' AND (fence_state = 'owed' OR (COALESCE(fence_state, '') = '' "
+            "AND failed_over != 'planned')) THEN 1 ELSE 0 END) as fo, "
+            "SUM(CASE WHEN failed_over > '' AND (fence_state = 'gone' OR (COALESCE(fence_state, '') = '' "
+            "AND failed_over = 'planned')) THEN 1 ELSE 0 END) as fg, "
+            "SUM(CASE WHEN failed_over > '' AND fence_state = 'failed' THEN 1 ELSE 0 END) as ff, "
+            "SUM(CASE WHEN failed_over > '' AND fence_state = 'fenced' THEN 1 ELSE 0 END) as fd, "
+            "SUM(CASE WHEN failed_over > '' AND fence_state = 'review' THEN 1 ELSE 0 END) as fr, "
+            "SUM(CASE WHEN failed_over > '' AND fence_state = 'release' THEN 1 ELSE 0 END) as frl, "
+            "SUM(CASE WHEN failed_over > '' AND source_diverged = 1 THEN 1 ELSE 0 END) as dv, "
+            "MIN(CASE WHEN failed_over > '' THEN failed_over_at END) as since "
+            "FROM site_recovery_vms WHERE plan_id = ?", (p['id'],))
         p['vm_count'] = cnt['c'] if cnt else 0
         p['failed_over_count'] = (cnt['f'] or 0) if cnt else 0
         p['failover_state'] = _failover_state(p['vm_count'], p['failed_over_count'])
+        _src = cluster_managers.get(p.get('source_cluster'))
+        p['authority'] = {
+            'since': cnt['since'] if cnt else None,
+            'fence_counts': {k: ((cnt[col] or 0) if cnt else 0)
+                             for k, col in (('owed', 'fo'), ('fenced', 'fd'), ('failed', 'ff'), ('gone', 'fg'),
+                                            ('review', 'fr'), ('release', 'frl'), ('diverged', 'dv'))},
+            'source_reachable': bool(_src is not None and getattr(_src, 'is_connected', False)
+                                     and getattr(getattr(_src, 'config', None), 'paused', False) is not True),
+            'source_configured': _src is not None}
         plans.append(p)
     return jsonify(plans)
 
@@ -607,8 +687,21 @@ def delete_plan(plan_id):
             return jsonify({'error': 'Plan is currently active. Use force=1 to delete anyway.'}), 409
         logging.warning(f"[SR] Force-deleting plan '{_sl(plan['name'])}' while status={_sl(plan['status'])}")
 
+    # MK Dec 2026 (#806) - a guest failed over has a copy at the source the plan keeps from
+    # running; without the plan nothing would. Fail back or discard first, or force with the
+    # plan's name typed
+    moved = [v for v in _get_plan_vms(plan_id) if v.get('failed_over')]
+    if moved:
+        refused = _refuse_unless_forced(plan, moved)
+        if refused:
+            return refused
+        denied = _lacks_to_detach(plan, moved)
+        if denied:
+            return denied
+
     db = get_db()
     held = sum(_release_held_replication(plan, vm) for vm in _get_plan_vms(plan_id))
+    _detach_left_copies(plan, moved)
     db.execute('DELETE FROM site_recovery_vms WHERE plan_id = ?', (plan_id,))
     db.execute('DELETE FROM site_recovery_events WHERE plan_id = ?', (plan_id,))
     db.execute('DELETE FROM site_recovery_screenshots WHERE plan_id = ?', (plan_id,))
@@ -643,7 +736,7 @@ def list_plan_vms(plan_id):
     if not ok:
         return err
 
-    return jsonify(_get_plan_vms(plan_id))
+    return jsonify([_guest_view(v) for v in _get_plan_vms(plan_id)])
 
 
 @bp.route('/api/site-recovery/plans/<plan_id>/vms', methods=['POST'])
@@ -795,7 +888,16 @@ def remove_plan_vm(plan_id, vm_id):
 
     db = get_db()
     row = db.query_one('SELECT * FROM site_recovery_vms WHERE id = ? AND plan_id = ?', (vm_id, plan_id))
+    if row and row['failed_over']:
+        refused = _refuse_unless_forced(plan, [dict(row)])
+        if refused:
+            return refused
+        denied = _lacks_to_detach(plan, [dict(row)])
+        if denied:
+            return denied
     held = _release_held_replication(plan, dict(row)) if row else 0
+    if row and row['failed_over']:
+        _detach_left_copies(plan, [dict(row)])
     db.execute('DELETE FROM site_recovery_vms WHERE id = ? AND plan_id = ?', (vm_id, plan_id))
 
     usr = getattr(request, 'session', {}).get('user', 'system')
@@ -848,6 +950,7 @@ def check_readiness(plan_id):
 
     # check replication status per VM. An external plan asks its provider instead of a copy job.
     db = get_db()
+    src_up = bool(src_mgr and src_mgr.is_connected)
     from pegaprox.core.replication_providers import plan_is_external
     from pegaprox.background.site_recovery import _external_issues
     if plan_is_external(plan):
@@ -859,6 +962,20 @@ def check_readiness(plan_id):
             # its replication is held until it is failed back, so its age says nothing here
             issues.append({'severity': 'info', 'msg': f"VM {vm['vmid']}: failed over ({vm['failed_over']}), "
                                                       f"replication waits for its failback"})
+            # MK Dec 2026 (#806) - and what is owed to its copy at the source
+            fs = _guest_view(dict(vm)).get('fence_state')
+            if fs == 'failed' or (fs == 'owed' and src_up):
+                issues.append({'severity': 'error', 'msg': f"VM {vm['vmid']}: its copy at the source is not fenced"
+                               + (f" ({vm.get('fence_note')})" if vm.get('fence_note') else '')})
+            elif fs == 'review':
+                issues.append({'severity': 'warning', 'msg': f"VM {vm['vmid']}: failed over by an earlier version, "
+                                                             f"say which copy counts"})
+            elif fs == 'owed':
+                issues.append({'severity': 'info', 'msg': f"VM {vm['vmid']}: its copy at the source is fenced "
+                                                          f"once the source cluster is back"})
+            if vm.get('source_diverged'):
+                issues.append({'severity': 'error', 'msg': f"VM {vm['vmid']}: both copies took writes after the "
+                                                           f"failover (the source copy ran through it)"})
             continue
         if plan_is_external(plan):
             continue
@@ -881,6 +998,16 @@ def check_readiness(plan_id):
         for vmid, (_there, why) in replica_vmids(plan, [v for v in vms if not v.get('failed_over')]).items():
             if why:
                 issues.append({'severity': 'error', 'msg': f"VM {vmid}: {why}"})
+
+    # a source cluster leased to another instance: no fence can be written from here
+    try:
+        from pegaprox.core import federation as _fed
+        if _fed.enabled() and not _fed.worker_takes_writes_for(plan['source_cluster']):
+            issues.append({'severity': 'warning', 'msg': 'Another PegaProx instance holds the federation lease '
+                                                         'on the source cluster: the copies left there after a '
+                                                         'failover are fenced from there only'})
+    except Exception:
+        pass
 
     # check target resources (basic: is there enough RAM?)
     # MK Apr 2026 (#350) — get_node_status() returns mem_total/mem_used, not the
@@ -1127,6 +1254,12 @@ def execute_test_failover(plan_id):
     busy = _run_under_way(plan_id)
     if busy:
         return busy
+    # MK Dec 2026 (#806) - a failed-over guest's copy on the target is the running guest: a
+    # test would clone and start its twin
+    _vms = _get_plan_vms(plan_id)
+    if _vms and all(v.get('failed_over') for v in _vms):
+        return jsonify({'error': 'Every guest of this plan is failed over: their copies on the target are '
+                                 'the running guests, a test would start their twins', 'code': 'SR_FAILED_OVER'}), 409
     # the test clones are made and started on the target
     refused = _refuse_unleased(plan['target_cluster'])
     if refused:
@@ -1147,7 +1280,8 @@ def execute_test_failover(plan_id):
         return jsonify({'error': 'Action already in progress'}), 409
 
     from pegaprox.background.site_recovery import execute_test_failover
-    if _safe_spawn_failover(execute_test_failover, plan_id, _console_vmids(plan), _approved_vmids(plan)) is False:
+    if _safe_spawn_failover(execute_test_failover, plan_id, _console_vmids(plan), _approved_vmids(plan),
+                            plan['status']) is False:
         return _held_elsewhere(plan_id, 'testing', plan['status'])
 
     usr = getattr(request, 'session', {}).get('user', 'system')
@@ -1201,7 +1335,8 @@ def execute_failback(plan_id):
     """Reverse direction - migrate VMs back to original source
 
     Only guests that are failed over go back: all of them, or the ones a body
-    {"vmids": [...]} names."""
+    {"vmids": [...]} names. A guest whose two copies both took writes goes only when
+    accept_diverged_vmids names it (400 SR_DIVERGED with the vmids that lack it)."""
     plan = _get_plan(plan_id)
     if not plan:
         return jsonify({'error': 'Plan not found'}), 404
@@ -1234,13 +1369,41 @@ def execute_failback(plan_id):
 
     # MK Oct 2026 - per guest: a guest still at the source has no copy to bring home, and
     # migrating its replica over it is what the worker refuses anyway
-    moved = {int(v['vmid']) for v in _get_plan_vms(plan_id) if v.get('failed_over')}
+    rows = {int(v['vmid']): _guest_view(v) for v in _get_plan_vms(plan_id) if v.get('failed_over')}
+    moved = set(rows)
     if picked is not None:
         home = [v for v in picked if v not in moved]
         if home:
             return jsonify({'error': f'Not failed over: {_vmid_list(home)}'}), 409
     elif not moved:
         return jsonify({'error': 'No guest of this plan is failed over'}), 409
+    going = [rows[v] for v in (picked if picked is not None else sorted(moved))]
+    body = request.get_json(silent=True, force=True) or {}
+    if not isinstance(body, dict):
+        body = {}
+    # MK Dec 2026 (#806) - PegaProx deletes the stale copy at home itself now, so it has to
+    # have seen it fenced; a guest whose two copies both took writes is acknowledged apart
+    from pegaprox.background.site_recovery import failback_refusal
+    not_fenced = [v['vmid'] for v in going if failback_refusal(v)]
+    if not_fenced:
+        return jsonify({'error': f"The copies at the source of {_vmid_list(not_fenced)} are not seen fenced yet: "
+                                 f"{failback_refusal(rows[not_fenced[0]])}",
+                        'code': 'SR_SOURCE_NOT_FENCED', 'vmids': not_fenced}), 409
+    replaced = [v['vmid'] for v in going if v.get('fence_state') == 'fenced']
+    if replaced and body.get('confirm') != plan['name']:
+        return jsonify({'error': f"The stale copies of {_vmid_list(replaced)} at the source are deleted by the "
+                                 f"failback: type the plan's name to confirm", 'code': 'SR_CONFIRM',
+                        'vmids': replaced}), 400
+    diverged = _diverged_unacknowledged(body, [v['vmid'] for v in going if v.get('source_diverged')])
+    if diverged:
+        return jsonify({'error': f"Both copies of {_vmid_list(diverged)} took writes after the failover; the "
+                                 f"failback keeps the one on the target and deletes the other. Acknowledge each "
+                                 f"in accept_diverged_vmids", 'code': 'SR_DIVERGED', 'vmids': diverged}), 400
+    offline = body.get('offline') is True
+    # the failback deletes the copies at home: vm.delete on each, for every caller
+    denied = _lacks_on_guests(plan['source_cluster'], replaced, 'vm.delete')
+    if denied:
+        return denied
 
     # for failback, the original target is now source and vice versa
     original_src = cluster_managers.get(plan['source_cluster'])
@@ -1262,12 +1425,16 @@ def execute_failback(plan_id):
         return jsonify({'error': 'Action already in progress'}), 409
 
     from pegaprox.background.site_recovery import execute_failover
-    if _safe_spawn_failover(execute_failover, plan_id, 'failback', _approved_vmids(plan), picked) is False:
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    if _safe_spawn_failover(execute_failover, plan_id, 'failback', _approved_vmids(plan), picked, offline,
+                            usr) is False:
         return _held_elsewhere(plan_id, 'running', plan['status'])
 
-    usr = getattr(request, 'session', {}).get('user', 'system')
     log_audit(usr, 'site_recovery.failback', f"Failback started: {plan['name']}"
-              + (f" (guests {_vmid_list(picked)})" if picked is not None else ''))
+              + (f" (guests {_vmid_list(picked)})" if picked is not None else '')
+              # the worker audits each delete once PVE confirmed it (site_recovery.stale_copy_deleted)
+              + (f", stale copies at the source to replace: {_vmid_list(replaced)}" if replaced else '')
+              + (', offline' if offline else ''))
 
     return jsonify({'message': 'Failback started', 'status': 'running', 'vmids': picked})
 
@@ -1314,6 +1481,441 @@ def cancel_action(plan_id):
     log_audit(usr, 'site_recovery.cancelled', f"Cancelled {prev_status} action on plan '{plan['name']}'")
 
     return jsonify({'message': 'Action cancelled'})
+
+
+# ---- Which copy counts (#806) ----
+
+def _refuse_unless_forced(plan, moved):
+    """409 while guests of `plan` are failed over, unless ?force=1 and the plan's name typed
+    as confirm (query or body). None when the caller forced it."""
+    force = request.args.get('force', '').lower() in ('1', 'true')
+    body = request.get_json(silent=True) or {}
+    confirm = request.args.get('confirm') or (body.get('confirm') if isinstance(body, dict) else None)
+    if force and confirm == plan['name']:
+        logging.warning(f"[SR] plan '{_sl(plan['name'])}': {len(moved)} failed-over guest(s) leave it by force")
+        return None
+    return jsonify({'error': f"{_vmid_list(v['vmid'] for v in moved)} failed over: fail back or discard first. "
+                             f"Forcing it (force=1 with the plan's name as confirm) leaves the copies at the "
+                             f"source without protection",
+                    'code': 'SR_FAILED_OVER', 'vmids': [v['vmid'] for v in moved]}), 409
+
+
+def _detach_left_copies(plan, moved):
+    """A forced removal: copies seen fenced become detached ones (best effort, in the
+    background), and a copy still owed is said loudly: nothing keeps it from running now."""
+    if not moved:
+        return
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    owed = [v['vmid'] for v in moved if (v.get('fence_state') or 'owed') in ('owed', 'failed', 'review')]
+    if owed:
+        log_audit(usr, 'site_recovery.fence_dropped',
+                  f"WARNING plan '{plan['name']}': the copies at the source of {_vmid_list(owed)} were not fenced "
+                  f"and nothing keeps them from running now")
+    fenced = [dict(v) for v in moved if v.get('fence_state') == 'fenced']
+    if not fenced:
+        return
+    import gevent
+    from pegaprox.core import ha
+
+    def said(left, why):
+        # MK Dec 2026 - the plan row that named the duty is gone by now: what did not go is
+        # said where an admin looks. Such a copy keeps pegaprox-sr-fenced, and the start gate
+        # asks for a confirmation before it starts one no plan holds (sr_fence.start_refusals)
+        from pegaprox.background import sr_fence
+        logging.warning(f"[SR] plan '{_sl(plan['name'])}': copies {left} not detached: {_sl(why)}")
+        log_audit(usr, 'site_recovery.detach_failed',
+                  f"WARNING plan '{plan['name']}': the copies at the source of {_vmid_list(left)} were not "
+                  f"detached ({why}). They keep the tag {sr_fence.TAG_FENCED} and stay out of service; detach them "
+                  f"by hand (out of PVE HA, the tag off)")
+
+    def detach():
+        from pegaprox.background import sr_fence
+        site = sr_fence.Site(plan['source_cluster'])
+        why = site.why_not()
+        if why is None:
+            try:
+                site.read()
+            except Exception as e:
+                logging.warning(f"[SR] source of plan '{_sl(plan['name'])}' not read: {_sl(str(e))}")
+                why = f"'{site.name}' could not be read"
+        if why:
+            said([v['vmid'] for v in fenced], why)
+            return
+        left = []
+        for v in fenced:
+            kind = 'lxc' if v.get('vm_type') == 'lxc' else 'qemu'
+            g = site.guests.get(int(v['vmid']))
+            if not g:
+                continue
+            try:
+                cfg = site.config(g.get('node'), kind, v['vmid'])
+                tags = [t for t in sr_fence._tags(cfg.get('tags')) if t != sr_fence.TAG_FENCED]
+                tags.append(sr_fence.TAG_DETACHED)
+                sid = f"{'ct' if kind == 'lxc' else 'vm'}:{int(v['vmid'])}"
+                if sid in (site.ha or {}):
+                    site.write('DELETE', f'/cluster/ha/resources/{sid}', what=f'HA off the detached copy of {v["vmid"]}')
+                site.put_config(g.get('node'), kind, v['vmid'], {'tags': ';'.join(tags)},
+                                what=f'detaching the copy of {v["vmid"]}')
+            except Exception as e:
+                logging.warning(f"[SR] the copy of {v['vmid']} was not detached: {e}")
+                left.append(v['vmid'])
+        sr_fence.forget_guest_list(plan['source_cluster'])
+        if left:
+            said(left, f"'{site.name}' refused the write")
+    gevent.spawn(ha.as_job(detach, f"detaching the copies of plan {plan['id']}"))
+
+
+def _lacks_on_guests(cluster_id, vmids, perm, kinds=None):
+    """403 when the caller lacks `perm` on one of `vmids` of `cluster_id`. Asked of every
+    caller, not only one confined to part of the cluster: site_recovery.failover lets a
+    role fail over, and the copies a failback or a discard deletes (vm.delete) or detaches
+    (vm.config) are guests like any other.
+
+    MK Dec 2026 - perm may be a tuple, every one of them is asked (a fence stops the copy and
+    changes its config); kinds is {vmid: 'qemu'|'lxc'} for the pool lookup."""
+    if not vmids:
+        return None
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import user_can_access_vm
+    user = build_authz_user(request.session['user'], request.session)
+    perms = (perm,) if isinstance(perm, str) else tuple(perm)
+    for v in vmids:
+        for p in perms:
+            if not user_can_access_vm(user, cluster_id, int(v), p, (kinds or {}).get(int(v))):
+                return jsonify({'error': f'Permission denied: {p} on {v}'}), 403
+    return None
+
+
+# what the fence pass does to a copy at the source: stops it, takes it out of PVE HA,
+# turns onboot off and cuts its NICs
+FENCE_PERMS = ('vm.stop', 'vm.config')
+
+
+def _kinds(rows):
+    return {int(v['vmid']): ('lxc' if v.get('vm_type') == 'lxc' else 'qemu') for v in rows}
+
+
+def _lacks_to_detach(plan, moved):
+    """A forced removal detaches the copies seen fenced at the source (_detach_left_copies):
+    out of PVE HA and retagged, a config change on each one. MK Dec 2026"""
+    fenced = [v for v in moved if v.get('fence_state') == 'fenced']
+    return _lacks_on_guests(plan['source_cluster'], [v['vmid'] for v in fenced], 'vm.config', _kinds(fenced))
+
+
+def _plan_gate(plan_id, starts_vms=False):
+    """(plan, None) for a caller the plan routes let through, else (None, response)."""
+    plan = _get_plan(plan_id)
+    if not plan:
+        return None, (jsonify({'error': 'Plan not found'}), 404)
+    for cid in (plan['source_cluster'], plan['target_cluster']):
+        ok, err = check_cluster_access(cid)
+        if not ok:
+            return None, err
+    ok, err = _authz_plan_vms(plan, starts_vms=starts_vms)
+    if not ok:
+        return None, err
+    return plan, None
+
+
+def _picked_rows(plan, picked):
+    rows = {int(v['vmid']): v for v in _get_plan_vms(plan['id'])}
+    return [rows[v] for v in (picked if picked is not None else sorted(rows)) if v in rows]
+
+
+@bp.route('/api/site-recovery/plans/<plan_id>/discard', methods=['POST'])
+@require_auth(perms=['site_recovery.failover'])
+def discard_failed_over(plan_id):
+    """The guests stay on the target for good. Body {vmids, mode: delete|keep, confirm:
+    <plan name>, accept_diverged_vmids?: each guest whose copies both took writes, else 400
+    SR_DIVERGED}: the copy at the source is deleted, or kept stopped and
+    detached (tag pegaprox-sr-detached, out of PVE HA, onboot 0, NICs down); the guest
+    leaves the plan and its replication job is switched off."""
+    plan, err = _plan_gate(plan_id)
+    if err:
+        return err
+    picked, err = _picked_vmids(plan)
+    if err:
+        return err
+    if picked is None:
+        return jsonify({'error': 'vmids names the guests to discard'}), 400
+    body = request.get_json(silent=True, force=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({'error': 'The body must be a JSON object'}), 400
+    mode = body.get('mode')
+    if mode not in ('delete', 'keep'):
+        return jsonify({'error': 'mode is delete or keep'}), 400
+    if body.get('confirm') != plan['name']:
+        return jsonify({'error': "Type the plan's name to confirm", 'code': 'SR_CONFIRM'}), 400
+    if plan['status'] in ('running', 'cancelling', 'testing'):
+        return jsonify({'error': 'Action already in progress'}), 409
+    busy = _run_under_way(plan_id)
+    if busy:
+        return busy
+    rows = [_guest_view(v) for v in _picked_rows(plan, picked)]
+    home = [v['vmid'] for v in rows if not v.get('failed_over')]
+    if home:
+        return jsonify({'error': f'Not failed over: {_vmid_list(home)}'}), 409
+    unseen = [v['vmid'] for v in rows if v.get('fence_state') not in ('fenced', 'gone')]
+    if unseen:
+        return jsonify({'error': f"The copies at the source of {_vmid_list(unseen)} are not seen fenced yet",
+                        'code': 'SR_SOURCE_NOT_FENCED', 'vmids': unseen}), 409
+    diverged = _diverged_unacknowledged(body, [v['vmid'] for v in rows if v.get('source_diverged')])
+    if diverged:
+        return jsonify({'error': f"Both copies of {_vmid_list(diverged)} took writes after the failover: "
+                                 f"acknowledge each in accept_diverged_vmids", 'code': 'SR_DIVERGED',
+                        'vmids': diverged}), 400
+    if any(v.get('fence_state') != 'gone' for v in rows):
+        src = cluster_managers.get(plan['source_cluster'])
+        if not src or not src.is_connected:
+            return jsonify({'error': 'The source cluster is not reachable'}), 503
+        refused = _refuse_unleased(plan['source_cluster'])
+        if refused:
+            return refused
+    denied = _lacks_on_guests(plan['source_cluster'], [v['vmid'] for v in rows if v.get('fence_state') == 'fenced'],
+                              'vm.delete' if mode == 'delete' else 'vm.config')
+    if denied:
+        return denied
+    db = get_db()
+    cur = db.conn.cursor()
+    cur.execute("UPDATE site_recovery_plans SET status = 'running', updated_at = ? "
+                "WHERE id = ? AND status IN ('ready', 'completed', 'failed')", (datetime.utcnow().isoformat(), plan_id))
+    db.conn.commit()
+    if cur.rowcount != 1:
+        return jsonify({'error': 'Action already in progress'}), 409
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    from pegaprox.background.site_recovery import execute_discard
+    if _safe_spawn_failover(execute_discard, plan_id, [v['vmid'] for v in rows], mode, usr, plan['status']) is False:
+        return _held_elsewhere(plan_id, 'running', plan['status'])
+    log_audit(usr, 'site_recovery.discard_started',
+              f"Discard ({mode}) started on plan '{plan['name']}': {_vmid_list(v['vmid'] for v in rows)}")
+    return jsonify({'message': 'Discard started', 'status': 'running', 'vmids': [v['vmid'] for v in rows]})
+
+
+@bp.route('/api/site-recovery/plans/<plan_id>/authority', methods=['POST'])
+@require_auth(perms=['site_recovery.failover'])
+def set_authority(plan_id):
+    """Which copy counts, said by an admin. Body {vmids, side: target|source, confirm}.
+    target: a mark from an earlier version (review) is confirmed, its copy at the source
+    gets fenced. source: the failover is undone - only for a copy on the target that never
+    started (an interrupted run, a click by mistake), or a review mark whose copy there is
+    stopped; the copy at the source is released from its fence."""
+    plan, err = _plan_gate(plan_id)
+    if err:
+        return err
+    picked, err = _picked_vmids(plan)
+    if err:
+        return err
+    if picked is None:
+        return jsonify({'error': 'vmids names the guests'}), 400
+    body = request.get_json(silent=True, force=True) or {}
+    side = body.get('side')
+    if side not in ('target', 'source'):
+        return jsonify({'error': 'side is target or source'}), 400
+    if body.get('confirm') != plan['name']:
+        return jsonify({'error': "Type the plan's name to confirm", 'code': 'SR_CONFIRM'}), 400
+    if plan['status'] in ('running', 'cancelling', 'testing'):
+        return jsonify({'error': 'Action already in progress'}), 409
+    busy = _run_under_way(plan_id)
+    if busy:
+        return busy
+    from pegaprox.background import sr_fence
+    # MK Dec 2026 - the guests are this request's alone while it decides: a pass of the fence
+    # loop on one of them wrote its outcome over the one said here (an undo's release became
+    # fenced again, and nothing looked at it after). Refused while a pass is on them; the rows
+    # are read again once they are held
+    held = []
+    try:
+        for v in _picked_rows(plan, picked):
+            if not sr_fence.claim(v['id']):
+                return jsonify({'error': 'The fence pass is on these guests right now: try again in a moment',
+                                'code': 'SR_FENCE_BUSY'}), 409
+            held.append(v['id'])
+        return _say_authority(plan, picked, side, [_guest_view(v) for v in _picked_rows(plan, picked)])
+    finally:
+        for row_id in held:
+            sr_fence.let_go(row_id)
+
+
+def _say_authority(plan, picked, side, rows):
+    """set_authority once the guests' rows are held and read again."""
+    from pegaprox.background import sr_fence
+    home = [v['vmid'] for v in rows if not v.get('failed_over')]
+    if home:
+        return jsonify({'error': f'Not failed over: {_vmid_list(home)}'}), 409
+    open_step = [v['vmid'] for v in rows if v.get('sr_phase')]
+    if open_step:
+        return jsonify({'error': f'A step is still open on {_vmid_list(open_step)}'}), 409
+    # MK Dec 2026 - what each side does to the guests, asked before anything is written:
+    # target fences the copies at the source; source releases them (their config and HA
+    # back) and turns the copies on the target into replicas again (a config write there)
+    if side == 'target':
+        denied = _lacks_on_guests(plan['source_cluster'], [v['vmid'] for v in rows], FENCE_PERMS, _kinds(rows))
+    else:
+        denied = _lacks_on_guests(plan['source_cluster'], [v['vmid'] for v in rows], 'vm.config', _kinds(rows))
+        if not denied:
+            dr = {int(v.get('failed_over_vmid') or v['vmid']): ('lxc' if v.get('vm_type') == 'lxc' else 'qemu')
+                  for v in rows}
+            denied = _lacks_on_guests(plan['target_cluster'], list(dr), 'vm.config', dr)
+    if denied:
+        return denied
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    if side == 'target':
+        wrong = [v['vmid'] for v in rows if v.get('fence_state') != 'review']
+        if wrong:
+            return jsonify({'error': f'Only guests waiting for review are confirmed this way: {_vmid_list(wrong)}'}), 409
+        for v in rows:
+            sr_fence.save(v['id'], fence_state='owed', fence_note='confirmed by an admin: the target copy counts')
+        sr_fence.synced('the authority of recovery guests')
+        sr_fence.kick()
+        log_audit(usr, 'site_recovery.authority',
+                  f"Plan '{plan['name']}': the copies on '{plan['target_cluster']}' count for "
+                  f"{_vmid_list(v['vmid'] for v in rows)}; their copies at the source are fenced")
+        return jsonify({'message': 'The target copies count; the copies at the source are fenced', 'vmids': picked})
+    # undo: only a copy on the target that never ran since its failover
+    refused = _refuse_unleased(plan['target_cluster'])
+    if refused:
+        return refused
+    site = sr_fence.Site(plan['target_cluster'])
+    why = site.why_not()
+    if why is None:
+        try:
+            site.read(ha_res=False)
+        except Exception as e:
+            logging.warning(f"[SR] undo on plan '{_sl(plan['name'])}': '{_sl(site.name)}' not read: {_sl(str(e))}")
+            why = f"'{site.name}' could not be read: nothing was changed"
+    if why:
+        return jsonify({'error': why}), 503
+    ran, unread = [], []
+    for v in rows:
+        dr = int(v.get('failed_over_vmid') or v['vmid'])
+        kind = 'lxc' if v.get('vm_type') == 'lxc' else 'qemu'
+        g = site.guests.get(dr)
+        if g is not None and g.get('status') == 'running':
+            ran.append(v)
+            continue
+        if v.get('fence_state') == 'review':
+            continue
+        # MK Dec 2026 (#806) - a start PegaProx saw go through is no question for a task list
+        # (whose times are the node's clock, not PegaProx's): such a copy ran, full stop. For
+        # the others the list is read from well before the mark, see start_outcome
+        if v.get('target_started'):
+            ran.append(v)
+            continue
+        since = sr_fence._epoch(v.get('failed_over_at'))
+        seen = sr_fence.start_outcome(site, kind, dr, since) if since else None
+        if seen is None:
+            unread.append(v['vmid'])
+        elif seen != 'none':
+            ran.append(v)
+    if ran:
+        return jsonify({'error': f"The copies on '{site.name}' of {_vmid_list(v['vmid'] for v in ran)} ran since "
+                                 f"their failover: use failback or discard", 'code': 'SR_TARGET_RAN',
+                        'vmids': [v['vmid'] for v in ran]}), 409
+    if unread:
+        return jsonify({'error': f"Whether the copies of {_vmid_list(unread)} ran could not be read from "
+                                 f"'{site.name}': nothing was changed"}), 503
+    from pegaprox.background.site_recovery import _mark_guest
+    undone, kept = [], []
+    for v in rows:
+        full = sr_fence.row(v['id']) or v
+        ok, note = sr_fence.retag_as_replica(site, full, sr_fence.job_of(full), ran=v.get('fence_state') == 'review')
+        if not ok:
+            # MK Dec 2026 - the copy on the target may keep onboot 1 and the active tag: the
+            # mark stays (it holds the job and the copy at the source), the undo can be asked again
+            logging.warning(f"[SR] undo of {v['vmid']} on plan '{_sl(plan['name'])}' held back: {_sl(note)}")
+            kept.append(v['vmid'])
+            continue
+        had = bool(full.get('source_restore'))
+        _mark_guest(v, '', send=True, sr_phase='', sr_phase_task='', source_diverged=0,
+                    fence_state='release' if had else '', fence_note='')
+        undone.append(v['vmid'])
+    if undone:
+        sr_fence.kick()
+        log_audit(usr, 'site_recovery.authority',
+                  f"Plan '{plan['name']}': failover undone for {_vmid_list(undone)}; the copies at "
+                  f"'{plan['source_cluster']}' count again")
+    if kept:
+        log_audit(usr, 'site_recovery.authority_failed',
+                  f"Plan '{plan['name']}': the failover of {_vmid_list(kept)} is not undone: the copies on "
+                  f"'{site.name}' could not be made replicas again")
+        return jsonify({'error': f"The copies on '{site.name}' of {_vmid_list(kept)} could not be made replicas "
+                                 f"again: those guests stay failed over, ask again once '{site.name}' takes the "
+                                 f"write", 'code': 'SR_TARGET_NOT_DEMOTED', 'vmids': kept, 'undone': undone}), 503
+    return jsonify({'message': 'The copies at the source count again', 'vmids': picked})
+
+
+@bp.route('/api/site-recovery/plans/<plan_id>/fence', methods=['POST'])
+@require_auth(perms=['site_recovery.failover'])
+def fence_now(plan_id):
+    """Fence the copies at the source now (all failed-over guests whose fence is owed or
+    failed, or the ones of an optional {vmids})."""
+    plan, err = _plan_gate(plan_id)
+    if err:
+        return err
+    picked, err = _picked_vmids(plan)
+    if err:
+        return err
+    busy = _run_under_way(plan_id)
+    if busy:
+        return busy
+    rows = [_guest_view(v) for v in _picked_rows(plan, picked)]
+    due = [v for v in rows if v.get('failed_over') and v.get('fence_state') in ('owed', 'failed', 'fenced')]
+    if not due:
+        return jsonify({'error': 'No copy at the source to fence'}), 409
+    denied = _lacks_on_guests(plan['source_cluster'], [v['vmid'] for v in due], FENCE_PERMS, _kinds(due))
+    if denied:
+        return denied
+    from pegaprox.background import sr_fence
+    for v in due:
+        # a fenced one too: the pass looks at it again and fences what was undone
+        sr_fence.save(v['id'], fence_state='owed', fence_note='fence asked for')
+    sr_fence.synced('a fence asked for')
+    sr_fence.kick()
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    log_audit(usr, 'site_recovery.fence_now', f"Plan '{plan['name']}': fence asked for "
+              f"{_vmid_list(v['vmid'] for v in due)}")
+    return jsonify({'message': 'The fence runs now', 'vmids': [v['vmid'] for v in due]})
+
+
+@bp.route('/api/site-recovery/plans/<plan_id>/rearm', methods=['POST'])
+@require_auth(perms=['site_recovery.manage'])
+def rearm_plan(plan_id):
+    """A plan whose last run failed takes auto-failover again (#806: a failed run leaves it
+    off until an admin looked)."""
+    plan, err = _plan_gate(plan_id)
+    if err:
+        return err
+    db = get_db()
+    cur = db.conn.cursor()
+    cur.execute("UPDATE site_recovery_plans SET status = 'ready', updated_at = ? WHERE id = ? AND status = 'failed'",
+                (datetime.utcnow().isoformat(), plan_id))
+    db.conn.commit()
+    if cur.rowcount != 1:
+        return jsonify({'error': f"Only a plan whose last run failed is re-armed (it is '{plan['status']}')"}), 409
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    log_audit(usr, 'site_recovery.rearm', f"Plan '{plan['name']}' re-armed")
+    return jsonify({'message': 'Plan re-armed', 'status': 'ready'})
+
+
+@bp.route('/api/site-recovery/roles/<cluster_id>', methods=['GET'])
+@require_auth()
+def guest_roles(cluster_id):
+    """{vmid: {...}} of the guests of a cluster site recovery holds (#806): the copies a
+    failover left at the source and the copies running in their place. For the guest views;
+    only guests the caller may view."""
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return err
+    from pegaprox.background import sr_fence
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import user_vm_access
+    user = build_authz_user(request.session['user'], request.session)
+    may = user_vm_access(user, cluster_id, 'vm.view')
+    out = {}
+    for vmid, role in sr_fence.roles(cluster_id).items():
+        if getattr(may, 'everything', False) or may(vmid, None):
+            out[str(vmid)] = role
+    return jsonify(out)
 
 
 # ---- Events ----

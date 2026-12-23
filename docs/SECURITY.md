@@ -132,10 +132,10 @@ each page carries an HMAC-SHA512 tag.
 | 32-bit ARM (armv7) | none, no wheel | Plain SQLite + field-level AES-256-GCM |
 | Docker image, amd64 and arm64 | as above | **Full DB encryption** |
 | Docker image, arm/v7 | none | Plain SQLite + field-level AES-256-GCM |
-| Debian package from apt.pegaprox.com (once that repository is live), amd64 and arm64 | `python3-sqlcipher3`, built per architecture from the sqlcipher3 wheels | **Full DB encryption** |
-| Debian package from the repository in the README, amd64 | `python3-sqlcipher3` of that repository | **Full DB encryption** |
-| Debian package from the repository in the README, arm64 | that `python3-sqlcipher3` holds the x86_64 module only, the import fails | Plain SQLite + field-level AES-256-GCM |
-| Appliance images (VM, LXC), amd64 and arm64 | `python3-sqlcipher3` the image build makes for its architecture, from the wheels and with the script of apt.pegaprox.com; an image whose PegaProx does not report SQLCipher is not published | **Full DB encryption** |
+| Debian package from apt.pegaprox.com, amd64 and arm64 | `python3-sqlcipher3`, built per architecture from the sqlcipher3 wheels | **Full DB encryption** |
+| Debian package from the second mirror in the README (third-party), amd64 | `python3-sqlcipher3` of that repository | **Full DB encryption** |
+| Debian package from the second mirror in the README (third-party), arm64 | that `python3-sqlcipher3` holds the x86_64 module only, the import fails | Plain SQLite + field-level AES-256-GCM |
+| Appliance images (VM, LXC), amd64 and arm64 | `python3-sqlcipher3` of apt.pegaprox.com for the image's architecture, installed with `pegaprox`; an image whose PegaProx does not report SQLCipher is not published | **Full DB encryption** |
 
 The two packages install the same `sqlcipher3` module and must never be installed side by
 side; the markers in requirements.txt give every platform one of them at most.
@@ -152,14 +152,16 @@ restarted. A database encrypted before (a config directory moved to another mach
 install replaced by the Debian package) does not open on plain SQLite: the start stops with
 `[FATAL] [DBCRYPTO]`, the reason and `... is encrypted and does not open until ...`.
 
-The appliance images keep the repository in the README for `pegaprox` and pin its
-`python3-sqlcipher3` away (`/etc/apt/preferences.d/pegaprox-sqlcipher3`), so an `apt upgrade`
-does not replace the one built for the image, not even with a later version from there.
-SQLCipher and OpenSSL are built into that module, so on an appliance they are updated with a
-new image, not by apt. Appliance images of 1.4.1 and before come without `python3-sqlcipher3`
-and run on plain SQLite; once a PegaProx that depends on it is installed in them from that
-repository, the rows of that repository above apply. `--keystore-status` shows which backend
-an appliance runs.
+The appliance images install from apt.pegaprox.com only, with the key of the release's
+checkout (its fingerprint checked when the image is built), and take `python3-sqlcipher3` from
+there with `pegaprox`. SQLCipher and OpenSSL are built into that module, so on an appliance
+they are updated by a new `python3-sqlcipher3` from apt.pegaprox.com, not by Debian. Images of
+1.5.0 to 1.6.0 kept the third-party repository for `pegaprox`, brought a `python3-sqlcipher3`
+built for the image and pinned the one of that repository away
+(`/etc/apt/preferences.d/pegaprox-sqlcipher3`). Appliance images of 1.4.1 and before come
+without `python3-sqlcipher3` and run on plain SQLite; once a PegaProx that depends on it is
+installed in them from the third-party repository, the rows of that repository above apply.
+`--keystore-status` shows which backend an appliance runs.
 
 The fallback is *not* unencrypted - sensitive fields (cluster passwords,
 2FA secrets, OIDC client secrets, API tokens) are still individually
@@ -552,6 +554,50 @@ neither is a handshake. A browser or node without the hybrid gets X25519 or curv
    and work transparently. Third-party community plugins that call
    `sqlite3.connect()` directly will **not** be able to read an encrypted
    DB - they need to be updated.
+
+---
+
+## 8. The capabilities of the virtual IP
+
+The virtual IP of an HA group ([ha-virtual-ip.md](ha-virtual-ip.md)) needs two
+capabilities on every member that may lead: `CAP_NET_ADMIN` to put the address on an
+interface of its host and take it off again, and `CAP_NET_RAW` for the ARP and neighbour
+discovery frames that ask who holds it and announce it. A process with `CAP_NET_RAW` can
+send any frame on the host's links (ARP spoofing of other hosts on that LAN included),
+one with `CAP_NET_ADMIN` can change the host's addresses and routes. Neither unit nor
+image grants them for that reason; an admin adds them on the hosts that should hold the
+address:
+
+- apt and git (deploy.sh): the drop-in
+  `/etc/systemd/system/pegaprox.service.d/60-virtual-ip.conf` with
+  `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW`. Taking it away: delete the file,
+  `systemctl daemon-reload`, restart PegaProx.
+- Docker: `docker-compose.vip.yml` (host network, the container starts as root and
+  `setpriv` drops to the `pegaprox` user with exactly `NET_ADMIN`, `NET_RAW` and
+  `NET_BIND_SERVICE`, no new privileges). Taking it away: start without that file. The
+  container's user is root under it, so Docker runs the health check and every
+  `docker exec` as root with the two capabilities added: the override's own health
+  check drops to `pegaprox` with no capability and no new privileges before it asks
+  `/api/health` (the image's would run code from `/app`, which `pegaprox` owns, as root).
+  A shell in the container is `docker exec -u pegaprox`.
+- RPM: runs as root and has both already.
+
+Under the drop-in and the compose override both arrive as ambient capabilities, which
+every program a process starts would inherit. PegaProx takes the two out of its ambient
+set at its start, before its first thread: the process keeps them, and the programs it
+starts (ssh, sshpass, scp, ipmitool, qemu-img on an import, pip during an update) get
+neither of them, only `CAP_NET_BIND_SERVICE` as before. Its own restart in place (an
+`execv`) hands them on right before the exec. Under RPM PegaProx runs as root, and so do
+the programs it starts, as before the virtual IP: holding the two back changes nothing
+there.
+
+PegaProx checks them by trying (an address change on interface 0, which no host has, and
+opening an `AF_PACKET` socket), never by reading capability bits, so a container's own
+namespace counts as it should. It only ever changes the one address of the group, and
+only the one it added itself (`config/ha_vip.json`). A future hardening of the unit with
+`RestrictAddressFamilies=` has to keep `AF_NETLINK AF_PACKET`, and a
+`CapabilityBoundingSet=` the two capabilities, or the virtual IP stops with
+`no_privileges`.
 
 ---
 

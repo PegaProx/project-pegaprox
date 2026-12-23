@@ -206,6 +206,28 @@ _SLA_SCAN_TTL = 600
 _SLA_PARTIAL_TTL = 90
 # the rules that scan the backups of their cluster
 SLA_METRICS = ('backup_sla_breached_pct', 'backup_sla_compliance_pct')
+_SLA_NO_TARGET = 'no backup SLA target is set on this cluster'
+# MK Dec 2026 - the alert keys of the Backup SLA rules whose last look could not tell (their
+# backups were not read) while the last look that read them found the condition true. Their
+# incident is no recovery: process_alert_lifecycle keeps it open without a notice until a look
+# that read the backups says so. Set anew each pass; _sla_found holds that last verdict per
+# key, also from the scans of a rule in its cooldown
+_sla_unknown = set()
+_sla_found = {}
+
+
+def _triggers(value, operator, threshold):
+    return ((operator == '>' and value > threshold) or (operator == '<' and value < threshold)
+            or (operator == '>=' and value >= threshold) or (operator == '<=' and value <= threshold))
+
+
+def _sla_look(alert_key, value, no_value, operator, threshold, unknown):
+    """Note what one look of a Backup SLA rule found: the verdict where it read the backups,
+    else the key in `unknown` while the verdict before was a breach (or there was none)."""
+    if value is not None:
+        _sla_found[alert_key] = _triggers(value, operator, threshold)
+    elif no_value and no_value != _SLA_NO_TARGET and _sla_found.get(alert_key, True):
+        unknown.add(alert_key)
 
 
 # MK Dec 2026 (#1416) - (started, ended) of the last few passes of check_and_send_alerts, and the
@@ -276,7 +298,7 @@ def _backup_sla_current(manager, per_node):
     it keeps, read anew once that is due (_sla_kept) or as soon as the nodes that are online
     differ from the ones it saw."""
     if int(getattr(manager.config, 'backup_sla_max_age_hours', 0) or 0) <= 0:
-        return 'no backup SLA target is set on this cluster'
+        return _SLA_NO_TARGET
     seen = frozenset(n for n, st in (per_node or {}).items()
                      if isinstance(st, dict) and (st.get('status') or '').lower() == 'online')
     ent = getattr(manager, '_backup_sla_cache', None)
@@ -351,6 +373,7 @@ def check_and_send_alerts():
     _last_tick_at = time.time()
     config = load_alerts_config()
     if not config.get('enabled'):
+        _sla_unknown.clear()
         return
 
     settings = load_server_settings()
@@ -365,8 +388,22 @@ def check_and_send_alerts():
     # the backup scan of each cluster a Backup SLA rule watches, looked at once a pass however
     # many rules watch it (_backup_sla_current)
     sla_scans = {}
+    # MK Dec 2026 - and the guests of each cluster a VM rule watches, read once a pass and
+    # found by vmid. Each rule walked /cluster/resources of its own (3.8 MB and 0.1 s of hub
+    # CPU at 10k guests) and searched the list for one guest
+    guest_rows = {}
     logging.info(f"[AlertCheck] tick: {len(alerts_list)} alert(s), {len(cluster_managers)} cluster(s) loaded, recipients={len(recipients)}")
+    unknown = set()
+    try:
+        _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_scans, guest_rows, unknown)
+    finally:
+        _sla_unknown.clear()
+        _sla_unknown.update(unknown)
 
+
+def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_scans, guest_rows, unknown):
+    """The rules of one pass of check_and_send_alerts; `unknown` gets the alert keys of the
+    Backup SLA rules that could not tell this pass."""
     for alert in alerts_list:
         alert_id = alert.get('id', '')
         if not alert.get('enabled', True):
@@ -423,6 +460,17 @@ def check_and_send_alerts():
                         sla_scans[cluster_id] = _backup_sla_current(manager, manager.get_node_status() or {})
                     except Exception as e:
                         logging.debug(f"[AlertCheck]   alert {alert_id} backup_sla scan in cooldown raised: {e}")
+                # MK Dec 2026 - and what the scan says counts for the incident: a breach read as
+                # over within the cooldown is one, a scan that read nothing holds it open
+                if metric in SLA_METRICS and target_type == 'cluster' and cluster_id in sla_scans:
+                    try:
+                        value, _note, why = _backup_sla_value(cluster_managers[cluster_id], metric,
+                                                              sla_scans[cluster_id])
+                        _sla_look(alert_key, value, why, operator, threshold, unknown)
+                    except Exception as e:
+                        logging.debug(f"[AlertCheck]   alert {alert_id} backup_sla value in cooldown raised: {e}")
+                        if _sla_found.get(alert_key, True):
+                            unknown.add(alert_key)
                 continue
 
         # Get current value
@@ -524,26 +572,34 @@ def check_and_send_alerts():
                 elif target_type == 'vm':
                     # MK: was `manager.get_resources()` which doesn't exist; the
                     # actual VM enumerator on PegaProxManager is get_vm_resources()
-                    fetch = getattr(manager, 'get_vm_resources', None)
-                    vms = fetch() if callable(fetch) else []
-                    for res in (vms or []):
-                        if str(res.get('vmid')) == str(target_id):
-                            if metric == 'cpu':
-                                current_value = res.get('cpu', 0) * 100
-                            elif metric == 'memory':
-                                if res.get('maxmem', 0) > 0:
-                                    current_value = (res.get('mem', 0) / res.get('maxmem', 1)) * 100
-                            elif metric == 'disk':
-                                if res.get('maxdisk', 0) > 0:
-                                    current_value = (res.get('disk', 0) / res.get('maxdisk', 1)) * 100
-                            target_name = res.get('name', target_id)
-                            break
+                    if cluster_id not in guest_rows:
+                        fetch = getattr(manager, 'get_vm_resources', None)
+                        vms = fetch() if callable(fetch) else []
+                        by_vmid = {}
+                        for res in (vms or []):
+                            by_vmid.setdefault(str(res.get('vmid')), res)
+                        guest_rows[cluster_id] = by_vmid
+                    res = guest_rows[cluster_id].get(str(target_id))
+                    if res is not None:
+                        if metric == 'cpu':
+                            current_value = res.get('cpu', 0) * 100
+                        elif metric == 'memory':
+                            if res.get('maxmem', 0) > 0:
+                                current_value = (res.get('mem', 0) / res.get('maxmem', 1)) * 100
+                        elif metric == 'disk':
+                            if res.get('maxdisk', 0) > 0:
+                                current_value = (res.get('disk', 0) / res.get('maxdisk', 1)) * 100
+                        target_name = res.get('name', target_id)
             except Exception as e:
                 logging.warning(f"[AlertCheck]   alert {alert_id} metric lookup raised: {e}")
                 _record_eval(alert_id, reason=f'metric lookup error: {e}',
                              cluster_id=cluster_id, metric=metric, target_type=target_type)
                 continue
         
+        if metric in SLA_METRICS and target_type == 'cluster':
+            # MK Dec 2026 - backups that were not read are not known to be in order: an open
+            # breach is not resolved by them (_sla_unknown)
+            _sla_look(alert_key, current_value, no_value, operator, threshold, unknown)
         if current_value is None:
             _record_eval(alert_id, reason=no_value or f"metric '{metric}' returned no value for {target_type} '{target_id}'",
                          cluster_id=cluster_id, metric=metric, target_type=target_type, target_id=target_id)
@@ -551,15 +607,7 @@ def check_and_send_alerts():
             continue
 
         # Check condition
-        triggered = False
-        if operator == '>' and current_value > threshold:
-            triggered = True
-        elif operator == '<' and current_value < threshold:
-            triggered = True
-        elif operator == '>=' and current_value >= threshold:
-            triggered = True
-        elif operator == '<=' and current_value <= threshold:
-            triggered = True
+        triggered = _triggers(current_value, operator, threshold)
 
         # #601 — temperature is an absolute °C reading, every other metric is a %.
         unit = '°C' if metric == 'temperature' else '' if metric == 'hardware_health' else '%'
@@ -796,9 +844,46 @@ def check_update_available_alert():
 # the current node status per cluster to the previous tick and fires an alert
 # on transition. A small streak counter keeps short flaps (single missed poll)
 # from spamming the on-call channel — default 3 consecutive misses = ~3 min.
-_node_last_status = {}   # (cluster_id, node_name) -> 'online' | 'offline'
+_node_last_status = {}   # (cluster_id, node_name) -> 'online' | 'offline' | 'rebooting'
 _node_offline_streak = {}  # (cluster_id, node_name) -> int
 _NODE_OFFLINE_FLAP_THRESHOLD = 3
+# MK Dec 2026 (#1219) - what the alert of a node is called by its status; any other status is a
+# recovery, as before
+_NODE_EVENT_NAMES = {'offline': 'DOWN', 'rebooting': 'rebooting for an update'}
+
+# MK Dec 2026 (#1219) - a reboot PegaProx handed to a node for an update is no outage. The update
+# says so (note_update_reboot) with the seconds it waits for the node; until they are over, and
+# one round of the watcher longer, a node that goes away is said to be rebooting for an update.
+# After that the note stays until the watcher sees the node online, so that one still away is
+# called down with the reason: the DOWN comes at the end of that time or when the streak of the
+# watcher is long enough, whichever is later, and it says why the node is away.
+_node_reboot_hold = {}   # (cluster_id, node_name) -> (monotonic seconds until the hold is over, seconds waited)
+_REBOOT_HOLD_LONGER = 60   # one round of the watcher (alert_check_loop)
+# the note under which the watcher saw the node away: seen online after that, the node is back
+# from that reboot and the note is spent, also when it was away for fewer rounds than the streak
+_node_reboot_away = {}   # (cluster_id, node_name) -> the note of _node_reboot_hold it was away under
+# the update task writes a note while the watcher takes one; without gevent they are two threads
+_node_reboot_lock = threading.Lock()
+
+
+def note_update_reboot(cluster_id, node, waited):
+    """PegaProx has handed a reboot to a node for an update and waits `waited` seconds for the
+    node to come back. Until that time is over, and one round of the watcher longer, a node that
+    goes away is said to be rebooting for an update and not to be down; after it, a node still
+    away is called down with that reason (check_node_status_transitions)."""
+    waited = int(waited)
+    with _node_reboot_lock:
+        _node_reboot_hold[(cluster_id, node)] = (time.monotonic() + waited + _REBOOT_HOLD_LONGER, waited)
+
+
+def _hold_gone(key, hold):
+    """Take the note the watcher read off a node, and only that one: a note that came in
+    between stays."""
+    with _node_reboot_lock:
+        if _node_reboot_hold.get(key) == hold:
+            _node_reboot_hold.pop(key, None)
+        if _node_reboot_away.get(key) == hold:
+            _node_reboot_away.pop(key, None)
 
 
 def check_node_status_transitions():
@@ -827,12 +912,45 @@ def check_node_status_transitions():
                 continue
             key = (cluster_id, node)
             prev = _node_last_status.get(key)
+            # MK Dec 2026 (#1219) - the note of a reboot for an update. While its time lasts a node
+            # that goes away is said to reboot; is the node seen online after that time, or after
+            # it was seen away under that note, the note is spent. A note that came after the
+            # status was read was not seen away and stays. The clock is read here, after the
+            # status came: a slow read of the cluster does not keep a hold that is over
+            now = time.monotonic()
+            hold = _node_reboot_hold.get(key)
+            until, waited = hold if hold else (0.0, 0)
+            if status == 'offline' and hold:
+                _node_reboot_away[key] = hold
+            if status == 'online' and hold and (now >= until or _node_reboot_away.get(key) == hold):
+                _hold_gone(key, hold)
 
             # track streak
             if status == 'offline':
                 _node_offline_streak[key] = _node_offline_streak.get(key, 0) + 1
             else:
                 _node_offline_streak[key] = 0
+
+            # MK Dec 2026 (#1219) - away while the update that rebooted it waits for it: said once, as
+            # a warning, where the critical alert would be
+            if prev == 'online' and status == 'offline' and _node_offline_streak[key] >= threshold and now < until:
+                _emit_node_status_event(cluster_id, node, 'rebooting',
+                                         f"Node {node} is rebooting for an update on cluster {cluster_id}. "
+                                         f"Expected back within {waited} seconds", 'warning', recipients)
+                _node_last_status[key] = 'rebooting'
+                continue
+
+            # MK Dec 2026 (#1219) - the update gave the node up, and so does the watcher: the
+            # critical alert, and it says why the node is away. Also where that time ended before
+            # the streak was long enough for the warning: the down alert is then the first word
+            if (prev == 'online' and status == 'offline' and _node_offline_streak[key] >= threshold and hold) \
+                    or (prev == 'rebooting' and status == 'offline' and now >= until):
+                _emit_node_status_event(cluster_id, node, 'offline',
+                                         f"Node {node} is offline on cluster {cluster_id}: it did not come "
+                                         f"back from its reboot for an update", 'critical', recipients)
+                _node_last_status[key] = 'offline'
+                _hold_gone(key, hold)
+                continue
 
             # online -> offline: only fire once the streak crosses the flap threshold
             if prev == 'online' and status == 'offline' and _node_offline_streak[key] >= threshold:
@@ -842,10 +960,11 @@ def check_node_status_transitions():
                 _node_last_status[key] = 'offline'
                 continue
 
-            # offline -> online recovery
-            if prev == 'offline' and status == 'online':
+            # offline -> online recovery; from a reboot for an update, said so
+            if prev in ('offline', 'rebooting') and status == 'online':
+                from_reboot = ': it is back from its reboot for an update' if prev == 'rebooting' else ''
                 _emit_node_status_event(cluster_id, node, 'online',
-                                         f"Node {node} recovered on cluster {cluster_id}",
+                                         f"Node {node} recovered on cluster {cluster_id}{from_reboot}",
                                          'info', recipients)
                 _node_last_status[key] = 'online'
                 continue
@@ -858,7 +977,7 @@ def check_node_status_transitions():
 
 def _emit_node_status_event(cluster_id, node, new_status, message, severity, recipients):
     alert_data = {
-        'alert_name': f"Node {node} {'DOWN' if new_status == 'offline' else 'recovered'}",
+        'alert_name': f"Node {node} {_NODE_EVENT_NAMES.get(new_status, 'recovered')}",
         'metric': 'node_status',
         'target_type': 'node',
         'target_name': node,
@@ -992,6 +1111,17 @@ def _periodic_session_cleanup():
         logging.debug(f"[SessionCleanup] background pass failed: {e}")
 
 
+def _periodic_login_attempts_sweep():
+    """MK Dec 2026 - the login-attempt entries out of their window go every pass. Only a
+    failed password login swept them, and the OIDC callback adds one per source address
+    without a login (utils/auth.prune_login_attempts)."""
+    from pegaprox.api.helpers import get_login_settings
+    from pegaprox.utils.auth import prune_login_attempts
+    gone = prune_login_attempts(get_login_settings()['attempt_window'])
+    if gone:
+        logging.debug(f"[LoginAttempts] {gone} entries out of their window dropped")
+
+
 _AUDIT_CLEANUP_INTERVAL = 24 * 60 * 60   # daily
 _last_audit_cleanup_at = 0.0
 
@@ -1012,6 +1142,53 @@ def _periodic_audit_cleanup():
         cleanup_audit_log()
     except Exception as e:
         logging.debug(f"[AuditCleanup] background pass failed: {e}")
+    try:
+        gone = prune_resolved_incidents(_incident_retention_days())
+        if gone:
+            logging.info(f"[AlertHistory] {gone} resolved incident(s) past the retention removed")
+    except Exception as e:
+        logging.debug(f"[AlertHistory] prune failed: {e}")
+
+
+# MK Dec 2026 - a resolved incident stayed in active_alerts for good: every flap of a rule is a
+# row (and five index entries, about 520 B), so the table, the main database and its backups
+# grew for the life of the install. The open ones are what the alert views read, the
+# timeline reads the ended ones of the last 30 days at most. Those that ended before the audit
+# retention (audit_retention_days, 30 days at the least) go with the daily audit cleanup, in
+# slices off the hub.
+_INCIDENT_SLICE = 2000
+
+
+def _incident_retention_days():
+    from pegaprox.constants import AUDIT_RETENTION_DAYS
+    from pegaprox.core.db import get_db
+    try:
+        v = get_db().get_server_setting('audit_retention_days', None)
+        if v is not None:
+            return max(30, min(3650, int(v)))
+    except Exception:
+        pass
+    return max(30, int(AUDIT_RETENTION_DAYS))
+
+
+def prune_resolved_incidents(days):
+    """Delete the incidents that ended more than `days` ago, an open one never. Returns how
+    many went."""
+    from datetime import timedelta
+    from pegaprox.core import dbcrypto
+    from pegaprox.core.db import get_db
+    cutoff = (datetime.now() - timedelta(days=max(30, int(days)))).isoformat()
+    path = get_db().db_path
+    gone = 0
+    while True:
+        n = dbcrypto.run_off_hub(lambda conn: conn.execute(
+            "DELETE FROM active_alerts WHERE id IN (SELECT id FROM active_alerts "
+            "WHERE resolved_at IS NOT NULL AND resolved_at < ? LIMIT ?)",
+            (cutoff, _INCIDENT_SLICE)).rowcount, path, commit=True) or 0
+        gone += n
+        if n < _INCIDENT_SLICE:
+            return gone
+        time.sleep(0.1)
 
 
 _AUDIT_CHECKPOINT_INTERVAL = 60 * 60   # hourly
@@ -1097,7 +1274,8 @@ def process_alert_lifecycle():
             lf = datetime.fromisoformat(last_fired_at) if last_fired_at else None
         except Exception:
             lf = None
-        if metric not in EVENT_METRICS and lf and (now - lf).total_seconds() > resolve_grace:
+        if metric not in EVENT_METRICS and lf and (now - lf).total_seconds() > resolve_grace \
+                and alert_key not in _sla_unknown:
             cur.execute("UPDATE active_alerts SET resolved_at=?, resolved_by='auto' WHERE id=?",
                         (now.isoformat(), aid))
             rule = rules_by_id.get(rule_id) or {}
@@ -1109,6 +1287,11 @@ def process_alert_lifecycle():
         # an ack does, for as long as it holds: muting a firing incident is how it is
         # silenced from the alert list.
         if acked_at:
+            continue
+        # MK Dec 2026 - a cluster an admin paused sends nothing: its event rules are not looked
+        # at (alert_events) and its incidents do not escalate either. No step is used up, the
+        # one that is due goes out once the pause ends
+        if getattr(getattr(cluster_managers.get(cluster_id), 'config', None), 'paused', False) is True:
             continue
         if mutes is None:
             mutes = active_mutes()
@@ -1229,6 +1412,10 @@ def alert_check_loop():
             _periodic_session_cleanup()
         except Exception as e:
             logging.debug(f"session cleanup tick error: {e}")
+        try:
+            _periodic_login_attempts_sweep()
+        except Exception as e:
+            logging.debug(f"login attempts sweep error: {e}")
         try:
             _periodic_audit_cleanup()
         except Exception as e:

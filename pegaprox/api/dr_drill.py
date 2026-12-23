@@ -20,6 +20,7 @@ Each check belongs to a category:
                  'images' content
   replication  — per-VM: replication job exists, enabled, last run < RPO,
                  last status != error
+  authority    - per failed-over VM: the copy left at the source is fenced or gone
   boot         — boot groups numbered ≥ 0, no gaps that suggest typos
   ha           — HA-managed source VMs will be HA-managed on target
   compliance   — drill metadata (executor, timestamp, plan checksum)
@@ -298,6 +299,54 @@ def _execute_drill(drill_id):
               ('replication has warnings' if worst_status == 'warn' else 'replication has errors')
         return (worst_status, msg, '\n'.join(details[:30]))
     runner.check('replication', 'freshness_per_vm', _repl)
+
+    # ── which copy counts (#806) ──
+    # MK Dec 2026 - per failed-over guest, the copy left at the source: fenced or gone is fine,
+    # owed while the source answers or failed is a fail, a mark of an earlier version (review)
+    # and owed while the source is away are warnings
+    def _authority():
+        moved = [v for v in vms if v.get('failed_over')]
+        if not moved:
+            return ('pass', 'no guest failed over', '')
+        src_up = bool(src_mgr and getattr(src_mgr, 'is_connected', False))
+        status, details = 'pass', []
+        # a fail for two reasons, said apart: copies at the source not fenced, and guests whose
+        # two copies both took writes (fenced by now, the data of one is lost by the way back)
+        unfenced = diverged = 0
+        for v in moved:
+            fs = v.get('fence_state') or ('gone' if v.get('failed_over') == 'planned' else 'owed')
+            if fs == 'failed' or (fs == 'owed' and src_up):
+                details.append(f"vmid {v['vmid']}: the copy at the source is not fenced"
+                               + (f" ({v.get('fence_note')})" if v.get('fence_note') else ''))
+                status = 'fail'
+                unfenced += 1
+                if v.get('source_diverged'):
+                    details.append(f"vmid {v['vmid']}: both copies took writes after the failover")
+                    diverged += 1
+            elif v.get('source_diverged'):
+                details.append(f"vmid {v['vmid']}: both copies took writes after the failover "
+                               f"(the copy at the source is {fs})")
+                status = 'fail'
+                diverged += 1
+            elif fs in ('review', 'owed'):
+                details.append(f"vmid {v['vmid']}: " + ('an earlier version failed it over, review which copy counts'
+                                                        if fs == 'review' else 'fenced once the source is back'))
+                if status != 'fail':
+                    status = 'warn'
+            else:
+                details.append(f"vmid {v['vmid']}: copy at the source {fs}")
+        if status == 'fail':
+            said = []
+            if unfenced:
+                said.append(f'{unfenced} cop{"y" if unfenced == 1 else "ies"} left at the source not fenced')
+            if diverged:
+                said.append(f'both copies of {diverged} guest(s) took writes after the failover')
+            msg = '; '.join(said)
+        else:
+            msg = {'pass': 'every copy left at the source is fenced or gone',
+                   'warn': 'copies at the source wait for the site or for a review'}[status]
+        return (status, msg, '\n'.join(details[:30]))
+    runner.check('authority', 'source_copies', _authority)
 
     # ── boot order sanity ──
     def _boot():

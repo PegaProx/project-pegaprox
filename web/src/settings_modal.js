@@ -764,7 +764,10 @@
         // The one-time token plus the finished prepare-iso command. Shared by the
         // editor's reveal box and the wizard's last page so both print the same thing.
         // CopyButton has the textarea fallback, so this also copies over plain http.
-        function AutoInstallTokenBox({ t, reveal, onCopied, onDismiss }) {
+        // LW Dec 2026 - isoNote: what the profile needs of the ISO (a bond or VLAN: 9.3-1). It stands where
+        // the hint for older ISO tools would: their fallback puts the token in access logs, and an older
+        // installer refuses such an answer file anyway
+        function AutoInstallTokenBox({ t, reveal, onCopied, onDismiss, isoNote }) {
             const cmd = autoInstallPrepareCmd(reveal.token, reveal.fp);
             const copyBtn = (value) => (
                 <span className="shrink-0 inline-flex" onClickCapture={() => onCopied && onCopied()}>
@@ -795,7 +798,9 @@
                             <pre className="flex-1 px-3 py-2 bg-black/40 rounded text-xs text-gray-200 overflow-x-auto whitespace-pre">{cmd}</pre>
                             {copyBtn(cmd)}
                         </div>
-                        <div className="text-[11px] text-gray-500 mt-1">{t('autoInstallOldIsoHint')}</div>
+                        {isoNote
+                            ? <div className="text-[11px] text-yellow-300 mt-1" data-ai-iso-note="">{isoNote}</div>
+                            : <div className="text-[11px] text-gray-500 mt-1">{t('autoInstallOldIsoHint')}</div>}
                     </div>
                 </div>
             );
@@ -2402,7 +2407,8 @@
                         <Icons.CheckCircle />
                         <span>{t('autoInstallCreated')}: <span className="text-white">{result.name}</span></span>
                     </div>
-                    <AutoInstallTokenBox t={t} reveal={result} onCopied={() => setCopied(true)} />
+                    <AutoInstallTokenBox t={t} reveal={result} onCopied={() => setCopied(true)}
+                        isoNote={bondVlan(draft) ? t('autoInstallBondVlanIso') : ''} />
                     <div>
                         <h4 className="text-sm font-medium text-white mb-2">{t('autoInstallNextSteps')}</h4>
                         <ol className="space-y-2 text-sm text-gray-300">
@@ -2856,6 +2862,10 @@
             { key: 'ocfs2_online_grow', label: 'srvOcfs2Grow', hint: 'srvOcfs2GrowHint' },
             { key: 'ocfs2_online_regions', label: 'srvOcfs2Regions', hint: 'srvOcfs2RegionsHint' },
             { key: 'ocfs2_fast_clone', label: 'srvOcfs2FastClone', hint: 'srvOcfs2FastCloneHint' },
+            // the nodes act on this one themselves: with the main switch off it only stops reaching them
+            { key: 'ocfs2_journal_fence', label: 'srvOcfs2JFence', hint: 'srvOcfs2JFenceHint', idle: 'srvOcfs2JFenceIdle' },
+            // so does the VM start guard; PegaProx sets its hookscript on new VMs only under the main switch
+            { key: 'ocfs2_vm_start_guard', label: 'srvOcfs2VmGuard', hint: 'srvOcfs2VmGuardHint', idle: 'srvOcfs2VmGuardIdle' },
         ];
         // a stored true is on and anything else off, as the server reads them
         function ocfs2SwitchesRead(settings) {
@@ -2878,27 +2888,42 @@
             const [loadError, setLoadError] = useState('');
             const [refused, setRefused] = useState('');
             const [saving, setSaving] = useState(false);
+            // LW Dec 2026 - the switches are edited only on a snapshot read after the last write: while a read
+            // is out (loading), and after a save until a read came back (stale), they are read-only. Only the
+            // newest read counts. keep: switches turned here and not saved (a refused save), laid over it
+            const [loading, setLoading] = useState(false);
+            const [stale, setStale] = useState(false);
+            const seq = useRef(0);
 
-            const load = useCallback(async () => {
+            const load = useCallback(async (keep) => {
+                const my = ++seq.current;
+                setLoading(true);
+                let got = null, why = '';
                 try {
                     const r = await fetch(`${API_URL}/settings/server`, { credentials: 'include', headers: getAuthHeaders() });
-                    if (!r.ok) { setLoadError(await PegaProxApiErrors.message(r, t('srvOcfs2LoadFailed'))); return; }
-                    const d = await r.json().catch(() => null);
-                    if (!d || typeof d !== 'object') { setLoadError(t('srvOcfs2LoadFailed')); return; }
-                    const got = ocfs2SwitchesRead(d);
-                    setRead(got);
-                    setDraft(got);
-                    setLoadError('');
+                    if (!r.ok) why = await PegaProxApiErrors.message(r, t('srvOcfs2LoadFailed'));
+                    else {
+                        const d = await r.json().catch(() => null);
+                        if (d && typeof d === 'object') got = ocfs2SwitchesRead(d);
+                        else why = t('srvOcfs2LoadFailed');
+                    }
                 } catch (_) {
-                    setLoadError(t('srvOcfs2LoadFailed'));
+                    why = t('srvOcfs2LoadFailed');
                 }
+                if (my !== seq.current) return;
+                setLoading(false);
+                if (!got) { setLoadError(why || t('srvOcfs2LoadFailed')); return; }
+                setRead(got);
+                setDraft(keep && typeof keep === 'object' ? { ...got, ...keep } : got);
+                setStale(false);
+                setLoadError('');
             }, [getAuthHeaders, t]);
-            useEffect(() => { load(); }, [load]);
+            useEffect(() => { load(null); }, [load]);
 
             const changes = ocfs2SwitchChanges(read, draft);
             const dirty = Object.keys(changes).length > 0;
             const save = async () => {
-                if (!dirty || saving || haStandby) return;
+                if (!dirty || saving || haStandby || loading || stale) return;
                 setSaving(true);
                 setRefused('');
                 try {
@@ -2909,15 +2934,22 @@
                     });
                     if (r.ok) {
                         addToast(t('srvOcfs2Saved'), 'success');
-                        await load();
-                    } else {
-                        setRefused(await PegaProxApiErrors.message(r, t('srvOcfs2SaveFailed')));
+                        setStale(true);
+                        setSaving(false);
+                        await load(null);
+                        return;
                     }
+                    setRefused(await PegaProxApiErrors.message(r, t('srvOcfs2SaveFailed')));
                 } catch (_) {
                     setRefused(t('srvOcfs2SaveFailed'));
                 }
+                // a refusal or no answer does not say the switches stayed: what holds is read again, the
+                // changes not taken stay in the draft for another Save
+                setStale(true);
                 setSaving(false);
+                await load(changes);
             };
+            const locked = haStandby || saving || loading || stale;
 
             const mainOn = !!(draft && draft.ocfs2_enabled);
             return (
@@ -2932,7 +2964,7 @@
                     {loadError && (
                         <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" data-ocfs2-switches-error="">
                             <span>{loadError}</span>
-                            <button onClick={load} className="shrink-0 text-xs text-gray-300 hover:text-white underline">{t('retry')}</button>
+                            <button onClick={() => load(ocfs2SwitchChanges(read, draft))} className="shrink-0 text-xs text-gray-300 hover:text-white underline" data-ocfs2-switches-retry="">{t('retry')}</button>
                         </div>
                     )}
                     {read && draft && OCFS2_SWITCH_ROWS.map((row, i) => {
@@ -2943,10 +2975,10 @@
                                 <div>
                                     <div className="text-sm font-medium text-white">{t(row.label)}</div>
                                     <p className="text-sm text-gray-400 mt-1">{t(row.hint)}</p>
-                                    {sub && !mainOn && <p className="text-xs text-yellow-400 mt-1" data-ocfs2-switch-idle="">{t('srvOcfs2NeedsMain')}</p>}
+                                    {sub && !mainOn && <p className="text-xs text-yellow-400 mt-1" data-ocfs2-switch-idle="">{t(row.idle || 'srvOcfs2NeedsMain')}</p>}
                                 </div>
                                 <label className="flex items-center gap-2 cursor-pointer shrink-0">
-                                    <input type="checkbox" checked={!!draft[row.key]} disabled={haStandby || saving}
+                                    <input type="checkbox" checked={!!draft[row.key]} disabled={locked}
                                         onChange={e => { const on = e.target.checked; setDraft(d => ({ ...d, [row.key]: on })); }}
                                         className="rounded border-proxmox-border bg-proxmox-darker" data-ocfs2-switch-input={row.key} />
                                     <span className="text-sm text-gray-300">{t('enabled')}</span>
@@ -2963,7 +2995,7 @@
                     {refused && <div className="px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" role="alert" data-ocfs2-switches-refused="">{refused}</div>}
                     {read && (haStandby ? <HaSettingsOnActive /> : (
                         <div className="pt-3 flex justify-end border-t border-proxmox-border">
-                            <button onClick={save} disabled={!dirty || saving} data-ocfs2-switches-save=""
+                            <button onClick={save} disabled={!dirty || locked} data-ocfs2-switches-save=""
                                 className="flex items-center gap-2 px-4 py-2 bg-proxmox-orange hover:bg-orange-600 rounded-lg text-sm font-medium transition-colors disabled:opacity-50">
                                 {saving ? <Icons.RotateCw /> : <Icons.Save />}
                                 {t('srvOcfs2Save')}
@@ -2972,6 +3004,17 @@
                     ))}
                 </div>
             );
+        }
+
+        // LW Dec 2026 (#1244) - what the search of the dialog that adds VMs to a pool looks at:
+        // the id and the name of a VM, each as text, whatever their case. Several words must
+        // all be found, each in one of the two.
+        function poolPickMatches(vm, search) {
+            const words = String(search == null ? '' : search).trim().toLowerCase().split(/\s+/).filter(Boolean);
+            if (!words.length) return true;
+            const said = [vm && vm.vmid, vm && vm.name]
+                .map(v => String(v == null ? '' : v).toLowerCase()).join('\n');
+            return words.every(w => said.includes(w));
         }
 
         // ═══════════════════════════════════════════════
@@ -3106,7 +3149,28 @@
             const [editingPool, setEditingPool] = useState(null);
             const [poolManagerLoading, setPoolManagerLoading] = useState(false);
             const [vmsWithoutPool, setVmsWithoutPool] = useState([]);
+            // LW Dec 2026 (#1244) - the cluster the pool manager is on now. Its lists, the pools and
+            // the VMs without a pool, are those of that cluster and of no other: they are cleared
+            // when the cluster is picked anew, and an answer that comes for a cluster that was
+            // left is dropped. Kept, the guests of one cluster were added to a pool of another
+            const poolListCluster = useRef('');
+            poolListCluster.current = selectedPoolCluster;
+            // LW Dec 2026 (#1244) - the pool whose permissions are shown now, for the same reason:
+            // an answer that comes for a pool that was left since is dropped
+            const poolOfPerms = useRef(null);
+            poolOfPerms.current = selectedPool;
+            // true while the permissions of the picked pool could not be read: the panel must
+            // not say that the pool has none
+            const [poolPermsUnread, setPoolPermsUnread] = useState(false);
             const [showAddVmToPool, setShowAddVmToPool] = useState(null); // pool_id when open
+            // LW Dec 2026 (#1244) - the dialog that adds VMs to a pool: which are ticked (their
+            // ids as text), what is searched for, and why a VM could not be added last time
+            const [poolPick, setPoolPick] = useState([]);
+            const [poolPickSearch, setPoolPickSearch] = useState('');
+            const [poolPickFailed, setPoolPickFailed] = useState({});
+            // counts the openings of the dialog: an add that ends after the dialog was opened
+            // again, for another pool, leaves the ticks of that one alone
+            const poolPickSession = useRef(0);
             
             const [filterDate, setFilterDate] = useState('');
             const [snapshotsSubTab, setSnapshotsTab] = useState('overview');
@@ -3640,8 +3704,19 @@
             const [vmAclUsers, setVmAclUsers] = useState([]);
             const [vmAclPerms, setVmAclPerms] = useState([]);
             const [vmAclInherit, setVmAclInherit] = useState(true);
+            // LW Dec 2026 - the directory groups a row grants its VM to, beside its users (#635)
+            const [vmAclGroups, setVmAclGroups] = useState([]);
+            const [vmAclGroupDraft, setVmAclGroupDraft] = useState('');
+            // the row the editor opened with (null: the VM had none). Save sends it along, and the
+            // server refuses when the row is no longer that one: an editor left open wrote a group
+            // back that another admin had taken off in the meantime (#635)
+            const [vmAclSeen, setVmAclSeen] = useState(null);
             const [availableVms, setAvailableVms] = useState([]);
             const [selectedClusterForAcl, setSelectedClusterForAcl] = useState('');
+            // LW Dec 2026 - the cluster picked right now. An answer that comes back after a switch
+            // is of the cluster it was asked for: it put that cluster's rows (and a saved row)
+            // into the list of the next one, and Edit and Save took them there (#635)
+            const aclClusterRef = useRef('');
             
             // fetch VMs for ACL management - LW: Dec 2025
             const fetchVmsForAcl = async (clusterId) => {
@@ -3650,7 +3725,7 @@
                     const r = await fetch(`${API_URL}/clusters/${clusterId}/vms`, { credentials: 'include', headers: getAuthHeaders() });
                     if(r.ok) {
                         const data = await r.json();
-                        setAvailableVms(data.vms || []);
+                        if (aclClusterRef.current === clusterId) setAvailableVms(data.vms || []);
                     }
                 } catch(e) { /* silently fail, user will see empty list */ }
             };
@@ -3660,50 +3735,114 @@
                 if(!clusterId) return;
                 try {
                     const r = await fetch(`${API_URL}/clusters/${clusterId}/vm-acls`, { credentials: 'include', headers: getAuthHeaders() });
-                    if(r.ok) setVmAcls(await r.json());
+                    if(r.ok) {
+                        const rows = await r.json();
+                        if (aclClusterRef.current === clusterId) setVmAcls(rows);
+                    }
                 } catch(e) {}
             };
             
+            // a group name goes in once, as typed; the server matches it case-insensitively
+            const addVmAclGroup = () => {
+                const name = vmAclGroupDraft.trim();
+                if (!name) return;
+                if (!vmAclGroups.some(g => g.toLowerCase() === name.toLowerCase())) setVmAclGroups([...vmAclGroups, name]);
+                setVmAclGroupDraft('');
+            };
+
             // save VM ACL
             const saveVmAcl = async () => {
-                if(!selectedClusterForAcl || !selectedVmForAcl) return;
+                const clusterId = selectedClusterForAcl;
+                if(!clusterId || !selectedVmForAcl) return;
+                // a name typed and not added yet still counts
+                const draft = vmAclGroupDraft.trim();
+                const groups = draft && !vmAclGroups.some(g => g.toLowerCase() === draft.toLowerCase()) ? [...vmAclGroups, draft] : vmAclGroups;
                 try {
-                    const r = await fetch(`${API_URL}/clusters/${selectedClusterForAcl}/vm-acls/${selectedVmForAcl}`, {
+                    const r = await fetch(`${API_URL}/clusters/${clusterId}/vm-acls/${selectedVmForAcl}`, {
                         method: 'PUT',
                         credentials: 'include',
                         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             users: vmAclUsers,
+                            groups,
                             permissions: vmAclPerms,
-                            inherit_role: vmAclInherit
+                            inherit_role: vmAclInherit,
+                            expected: vmAclSeen && {
+                                users: vmAclSeen.users || [],
+                                groups: vmAclSeen.groups || [],
+                                permissions: vmAclSeen.permissions || [],
+                                inherit_role: vmAclSeen.inherit_role !== false
+                            }
                         })
                     });
                     if(r.ok) {
+                        // LW Dec 2026 - the list holds the saved row at once: an Edit before the
+                        // reload below came back opened the old one, and its save took the new
+                        // groups away again (#635)
+                        const saved = { vmid: selectedVmForAcl, users: vmAclUsers, groups, permissions: vmAclPerms, inherit_role: vmAclInherit };
+                        if (aclClusterRef.current === clusterId) setVmAcls(list => list.some(a => a.vmid === saved.vmid) ? list.map(a => a.vmid === saved.vmid ? saved : a) : [...list, saved]);
                         setShowVmAclModal(false);
-                        fetchVmAcls(selectedClusterForAcl);
+                        setVmAclGroupDraft('');
+                        fetchVmAcls(clusterId);
                         addToast(t('vmAclSaved') || 'VM permissions saved', 'success');
+                    } else {
+                        // LW Dec 2026 - a refused save said nothing (a group needs a global admin)
+                        const err = await r.json().catch(() => ({}));
+                        addToast(err.error || t('vmAclSaveFailed'), 'error');
+                        // another admin changed the row meanwhile: the list shows it as it is now, and
+                        // the editor closes - a second Save sent its old fields and wrote them back
+                        if (r.status === 409) {
+                            setShowVmAclModal(false);
+                            setVmAclGroupDraft('');
+                            fetchVmAcls(clusterId);
+                        }
                     }
-                } catch(e) { addToast('Error', 'error'); }
+                } catch(e) { addToast(t('vmAclSaveFailed'), 'error'); }
             };
             
             // delete VM ACL
             const deleteVmAcl = async (vmid) => {
-                if(!selectedClusterForAcl) return;
+                const clusterId = selectedClusterForAcl;
+                if(!clusterId) return;
                 if(!confirm(t('confirmDeleteVmAcl') || 'Remove custom permissions for this VM?')) return;
                 try {
-                    const r = await fetch(`${API_URL}/clusters/${selectedClusterForAcl}/vm-acls/${vmid}`, {
+                    const r = await fetch(`${API_URL}/clusters/${clusterId}/vm-acls/${vmid}`, {
                         method: 'DELETE',
                         credentials: 'include',
                         headers: getAuthHeaders()
                     });
                     if(r.ok) {
-                        fetchVmAcls(selectedClusterForAcl);
+                        if (aclClusterRef.current === clusterId) setVmAcls(list => list.filter(a => a.vmid !== vmid));
+                        fetchVmAcls(clusterId);
                         addToast(t('vmAclDeleted') || 'VM permissions removed', 'success');
+                    } else {
+                        // LW Dec 2026 - a refused delete (a row naming a group needs a global admin)
+                        // left the row with no word why (#635)
+                        const err = await r.json().catch(() => ({}));
+                        addToast(err.error || t('vmAclDeleteFailed'), 'error');
+                        if (r.status === 409) fetchVmAcls(clusterId);
                     }
-                } catch(e) {}
+                } catch(e) { addToast(t('vmAclDeleteFailed'), 'error'); }
             };
             
             // Pool Permissions functions - MK Jan 2026
+            // LW Dec 2026 (#1244) - a pool of the list of the pools, as the tab and the manager
+            // draw it: an id that is a text, and nothing but a number or a text where it says
+            // how many VMs it holds and what it is for. The route answers such pools; a broken
+            // proxy may answer anything, and an object drawn where a text is expected takes the
+            // whole page down
+            const poolOfList = pool => {
+                if (!pool || typeof pool !== 'object') return false;
+                const id = pool.poolid;
+                if (!(typeof id === 'string' && id)) return false;
+                // the manager draws the members too: a list of objects with a number or a text
+                // where it reads their id, type, vmid and name
+                if (pool.members != null && !(Array.isArray(pool.members) && pool.members.every(m =>
+                    m && typeof m === 'object'
+                    && ['id', 'type', 'vmid', 'name'].every(k => m[k] == null || ['string', 'number'].includes(typeof m[k]))))) return false;
+                return ['vms', 'comment'].every(k => pool[k] == null || ['string', 'number'].includes(typeof pool[k]));
+            };
+
             const fetchPools = async (clusterId) => {
                 if (!clusterId) return;
                 try {
@@ -3712,14 +3851,34 @@
                         headers: getAuthHeaders() 
                     });
                     if (r.ok) {
-                        const data = await r.json();
-                        setPools(data);
+                        const data = await r.json().catch(() => null);
+                        // LW Dec 2026 (#1244) - what the route answers is data: the list is an array of
+                        // pools, anything else is no list. Taken as it came, a broken answer took
+                        // the whole page down as soon as the list of the pools was read
+                        if (!Array.isArray(data)) console.warn('The pools came as no list:', data);
+                        // LW Dec 2026 (#1244) - an answer for a cluster that was left since is not the
+                        // list of the pools of the one picked now
+                        if (poolListCluster.current !== clusterId) return;
+                        setPools(Array.isArray(data) ? data.filter(poolOfList) : []);
+                    } else {
+                        // LW Dec 2026 (#1244) - a read the server refused says so: the list stays
+                        // empty, and the tab says that there are no pools
+                        console.warn('The pools did not come:', r.status);
                     }
                 } catch(e) {
                     console.error('Failed to fetch pools:', e);
                 }
             };
             
+            // LW Dec 2026 (#1244) - a permission of the list of a pool, as the panel draws it:
+            // who holds what. Its holder and its permissions are what its buttons send, and a
+            // permission is a text where the panel says its name
+            const poolPermRow = perm => {
+                if (!perm || typeof perm !== 'object') return false;
+                if (!(typeof perm.subject_type === 'string' && perm.subject_type && typeof perm.subject_id === 'string' && perm.subject_id)) return false;
+                return Array.isArray(perm.permissions) && perm.permissions.every(p => typeof p === 'string');
+            };
+
             const fetchPoolPermissions = async (clusterId, poolId) => {
                 if (!clusterId || !poolId) return;
                 try {
@@ -3728,12 +3887,31 @@
                         headers: getAuthHeaders() 
                     });
                     if (r.ok) {
-                        const data = await r.json();
-                        setPoolPermissions(data.permissions || []);
-                        setAvailablePoolPerms(data.available_permissions || []);
+                        const data = await r.json().catch(() => null);
+                        const said = data && typeof data === 'object' ? data : {};
+                        const held = Array.isArray(said.permissions) ? said.permissions : null;
+                        const giveable = Array.isArray(said.available_permissions) ? said.available_permissions : null;
+                        // LW Dec 2026 (#1244) - what the route answers is data: two lists, of the
+                        // permissions held on the pool and of those that can be given. Anything
+                        // else is no list, and is taken as empty
+                        if (!held || !giveable) console.warn('The permissions of the pool came as no lists:', data);
+                        // LW Dec 2026 (#1244) - an answer for a pool that was left since, by another
+                        // pool picked or by another cluster, tells nothing of the pool picked now.
+                        // Kept, its rows stood under the name of the pool picked since, and their
+                        // buttons went to that pool
+                        if (poolListCluster.current !== clusterId || poolOfPerms.current !== poolId) return;
+                        setPoolPermissions(held ? held.filter(poolPermRow) : []);
+                        setAvailablePoolPerms(giveable ? giveable.filter(text => typeof text === 'string') : []);
+                        // a row left out is a permission the panel does not show
+                        setPoolPermsUnread(!held || !giveable || held.some(perm => !poolPermRow(perm)));
+                    } else {
+                        // LW Dec 2026 (#1244) - a read the server refused says so, as with the pools
+                        console.warn('The permissions of the pool did not come:', r.status);
+                        if (poolListCluster.current === clusterId && poolOfPerms.current === poolId) setPoolPermsUnread(true);
                     }
                 } catch(e) {
                     console.error('Failed to fetch pool permissions:', e);
+                    if (poolListCluster.current === clusterId && poolOfPerms.current === poolId) setPoolPermsUnread(true);
                 }
             };
             
@@ -3896,47 +4074,112 @@
                 }
             };
             
+            // LW Dec 2026 (#1244) - a guest the dialog can show: an id that is a number or a text,
+            // and nothing but a number or a text where it says its name, its node and its state.
+            // The route answers such guests; a broken proxy may answer anything, and an object
+            // drawn where a text is expected takes the whole page down
+            const poolPickGuest = vm => {
+                if (!vm || typeof vm !== 'object') return false;
+                const id = vm.vmid;
+                if (!((typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id.trim()))) return false;
+                return ['name', 'status', 'node'].every(k => vm[k] == null || ['string', 'number'].includes(typeof vm[k]));
+            };
+
             const fetchVmsWithoutPool = async (clusterId) => {
                 if (!clusterId) return;
                 try {
                     const r = await fetch(`${API_URL}/clusters/${clusterId}/vms-without-pool`, { credentials: 'include', headers: getAuthHeaders()
                     });
                     if (r.ok) {
-                        const data = await r.json();
-                        setVmsWithoutPool(data);
+                        const data = await r.json().catch(() => null);
+                        // LW Dec 2026 (#1244) - what the route answers is data: the list is an array of
+                        // guests, anything else is no list. Taken as it came, a broken answer took
+                        // the whole page down as soon as the manager of the pools read it
+                        if (!Array.isArray(data)) console.warn('The VMs without a pool came as no list:', data);
+                        // LW Dec 2026 (#1244) - an answer for a cluster that was left since is no list of
+                        // the one picked now
+                        if (poolListCluster.current !== clusterId) return;
+                        setVmsWithoutPool(Array.isArray(data) ? data.filter(poolPickGuest) : []);
+                    } else {
+                        // LW Dec 2026 (#1244) - a read the server refused says so, as with the pools
+                        console.warn('The VMs without a pool did not come:', r.status);
                     }
                 } catch(e) {
                     console.error('Failed to fetch VMs without pool:', e);
                 }
             };
             
-            const addVmToPool = async (poolId, vmid) => {
-                if (!selectedPoolCluster || !poolId || !vmid) return;
-                
+            // LW Dec 2026 (#1244) - an id of a VM in the dialog, as the ticked ones are kept
+            const poolPickId = vm => String(vm.vmid);
+            // the VMs ticked in the dialog, one after another: the pool takes them one by one, as
+            // the list took one VM before, and each answer counts for its VM alone. What was added
+            // leaves the list when it is read again; what was refused stays ticked with the reason
+            // beside it, for a second try. One toast says how many went in and one how many did not.
+            const addVmsToPool = async (poolId, vms) => {
+                if (!selectedPoolCluster || !poolId || !vms.length) return;
+
+                // LW Dec 2026 (#1244) - by the id of the VM, over an object without a prototype: an id
+                // that happens to be the name of a member of Object shows no reason before one was given
+                const failed = Object.create(null);
+                const session = poolPickSession.current;
+                const cluster = selectedPoolCluster;
                 setPoolManagerLoading(true);
                 try {
-                    const r = await fetch(`${API_URL}/clusters/${selectedPoolCluster}/pools/${poolId}/members`, {
-                        method: 'POST',
-                        credentials: 'include',
-                        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ vmid: vmid })
-                    });
-                    
-                    const data = await r.json();
-                    if (r.ok) {
-                        addToast(data.message || t('vmAddedToPool') || 'VM added to pool', 'success');
-                        setTimeout(() => {
-                            fetchPools(selectedPoolCluster);
-                            fetchVmsWithoutPool(selectedPoolCluster);
-                        }, 300);
-                    } else {
-                        addToast(data.error || 'Failed to add VM to pool', 'error');
+                    for (const vm of vms) {
+                        let why = null;               // null: it went in; a text: why it did not
+                        try {
+                            const r = await fetch(`${API_URL}/clusters/${selectedPoolCluster}/pools/${poolId}/members`, {
+                                method: 'POST',
+                                credentials: 'include',
+                                headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ vmid: vm.vmid })
+                            });
+                            // an answer that is no JSON object says nothing but its status, and
+                            // the route confirms an add with success: a 2xx without it (a proxy
+                            // in front that answered by itself) is no add
+                            const data = (await r.json().catch(() => null)) || {};
+                            if (!r.ok || data.success !== true) why = data.error || `HTTP ${r.status}`;
+                        } catch(e) {
+                            why = t('poolPickNoAnswer') || 'the server did not answer';
+                        }
+                        if (why !== null) failed[poolPickId(vm)] = why;
                     }
-                } catch(e) {
-                    addToast('Failed to add VM to pool', 'error');
                 } finally {
                     setPoolManagerLoading(false);
                 }
+                // what was refused is ticked again in the dialog that asked for it, and in no
+                // other: not after it was opened anew or the cluster was picked anew meanwhile
+                if (poolPickSession.current === session && poolListCluster.current === cluster) {
+                    setPoolPickFailed(failed);
+                    setPoolPick(Object.keys(failed));
+                }
+                // the pool and the list without a pool are read again a moment on, as the add of
+                // one VM gave the cluster: what was refused is still there to be seen
+                setTimeout(() => {
+                    fetchPools(selectedPoolCluster);
+                    fetchVmsWithoutPool(selectedPoolCluster);
+                }, 300);
+                const added = vms.length - Object.keys(failed).length;
+                if (added) addToast((t('poolPickAdded') || '{added} added to pool {pool}')
+                    .replace('{added}', added).replace('{pool}', poolId), 'success');
+                if (Object.keys(failed).length) addToast((t('poolPickNotAdded') || '{failed} could not be added to the pool')
+                    .replace('{failed}', Object.keys(failed).length), 'error');
+            };
+
+            // what the dialog adds: the ticked VMs that are still without a pool, in the order of
+            // the list; and what it shows: those that match the search
+            const poolPickSet = new Set(poolPick);
+            const poolPicked = vmsWithoutPool.filter(vm => poolPickSet.has(poolPickId(vm)));
+            const poolShown = vmsWithoutPool.filter(vm => poolPickMatches(vm, poolPickSearch));
+            // a selection that takes some of those shown, and not all, is neither: "All that match" says so
+            const poolShownPicked = poolShown.filter(vm => poolPickSet.has(poolPickId(vm))).length;
+            // the dialog opens empty for a pool: nothing ticked, nothing searched
+            const openAddVmToPool = (poolId) => {
+                poolPickSession.current += 1;
+                setPoolPick([]);
+                setPoolPickSearch('');
+                setPoolPickFailed(Object.create(null));
+                setShowAddVmToPool(poolId);
             };
             
             const removeVmFromPool = async (poolId, vmid) => {
@@ -4035,7 +4278,8 @@
                             trusted_proxies: data.trusted_proxies || '',
                             proxy_bind_address: data.proxy_bind_address || '',
                             default_theme: data.default_theme || 'proxmoxDark',
-                            ui_layout_lock: data.ui_layout_lock || '',
+                            // a pin on classic Corporate (an older server) is the redesign now
+                            ui_layout_lock: currentUiLayout(data.ui_layout_lock || ''),
                             ui_language_lock: data.ui_language_lock || '',
                             ui_lock_admins: data.ui_lock_admins === true,
                             login_background: data.login_background || '',
@@ -4864,6 +5108,10 @@
                     'cluster.deleted': t('clusterDeleted'),
                     'cluster.config_changed': t('clusterConfigChanged'),
                     'vm.started': t('vmStarted'),
+                    // LW Dec 2026 - a start is asked for; one whose task failed comes after it
+                    'vm.start_requested': t('vmStartRequested'),
+                    'vm.start_refused': t('vmStartRefused'),
+                    'vm.start_failed': t('vmStartFailed'),
                     'vm.stopped': t('vmStopped'),
                     'vm.restarted': t('vmRestarted'),
                     'vm.created': t('vmCreated'),
@@ -6653,6 +6901,12 @@
                                                 <select
                                                     value={selectedClusterForAcl}
                                                     onChange={e => {
+                                                        // LW Dec 2026 - the rows and VMs of the cluster before go at once:
+                                                        // until the new ones came, Add opened a row of the old cluster
+                                                        // for a VM with the same id (#635)
+                                                        aclClusterRef.current = e.target.value;
+                                                        setVmAcls([]);
+                                                        setAvailableVms([]);
                                                         setSelectedClusterForAcl(e.target.value);
                                                         fetchVmAcls(e.target.value);
                                                         fetchVmsForAcl(e.target.value);
@@ -6669,7 +6923,10 @@
                                                     <button
                                                         onClick={() => {
                                                             setSelectedVmForAcl(null);
+                                                            setVmAclSeen(null);
                                                             setVmAclUsers([]);
+                                                            setVmAclGroups([]);
+                                                            setVmAclGroupDraft('');
                                                             setVmAclPerms([]);
                                                             setVmAclInherit(true);
                                                             setShowVmAclModal(true);
@@ -6699,6 +6956,11 @@
                                                                             </div>
                                                                             <div className="text-xs text-gray-400 mt-1">
                                                                                 {acl.users?.length || 0} users • 
+                                                                                {(acl.groups || []).length > 0 && (
+                                                                                    <span data-vm-acl-row-groups={acl.vmid} title={(acl.groups || []).join(', ')}>
+                                                                                        {' '}{t('vmAclRowGroups').replace('{count}', String(acl.groups.length))} •
+                                                                                    </span>
+                                                                                )}
                                                                                 {acl.inherit_role ? ' Inherits role permissions' : ` ${acl.permissions?.length || 0} custom permissions`}
                                                                             </div>
                                                                         </div>
@@ -6706,7 +6968,10 @@
                                                                             <button
                                                                                 onClick={() => {
                                                                                     setSelectedVmForAcl(acl.vmid);
+                                                                                    setVmAclSeen(acl);
                                                                                     setVmAclUsers(acl.users || []);
+                                                                                    setVmAclGroups(acl.groups || []);
+                                                                                    setVmAclGroupDraft('');
                                                                                     setVmAclPerms(acl.permissions || []);
                                                                                     setVmAclInherit(acl.inherit_role !== false);
                                                                                     setShowVmAclModal(true);
@@ -6743,7 +7008,7 @@
                                     {/* VM ACL Modal */}
                                     {showVmAclModal && (
                                         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-                                            <div className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg">
+                                            <div data-vm-acl-dialog className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
                                                 <h3 className="text-lg font-semibold text-white mb-4">
                                                     {selectedVmForAcl ? t('editVmAcl') || 'Edit VM Permission' : t('addVmAcl') || 'Add VM Permission'}
                                                 </h3>
@@ -6757,7 +7022,18 @@
                                                                 value={selectedVmForAcl || ''}
                                                                 onChange={e => {
                                                                     const val = e.target.value;
-                                                                    setSelectedVmForAcl(val ? parseInt(val) : null);
+                                                                    const vmid = val ? parseInt(val) : null;
+                                                                    setSelectedVmForAcl(vmid);
+                                                                    // LW Dec 2026 - a VM that has a row opens with it: the blank one
+                                                                    // saved over its accounts and took its groups away (#635)
+                                                                    const row = vmid != null && vmAcls.find(a => a.vmid === vmid);
+                                                                    setVmAclSeen(row || null);
+                                                                    if (row) {
+                                                                        setVmAclUsers(row.users || []);
+                                                                        setVmAclGroups(row.groups || []);
+                                                                        setVmAclPerms(row.permissions || []);
+                                                                        setVmAclInherit(row.inherit_role !== false);
+                                                                    }
                                                                 }}
                                                                 className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
                                                             >
@@ -6798,7 +7074,52 @@
                                                             ))}
                                                         </div>
                                                     </div>
-                                                    
+
+                                                    {/* LW Dec 2026 - directory groups with access: every member gets the VM (#635) */}
+                                                    <div data-vm-acl-groups>
+                                                        <label htmlFor="vm-acl-group-input" className="block text-sm text-gray-400 mb-1">{t('vmAclGroups')}</label>
+                                                        <div className="flex gap-2">
+                                                            <input
+                                                                id="vm-acl-group-input"
+                                                                type="text"
+                                                                value={vmAclGroupDraft}
+                                                                onChange={e => setVmAclGroupDraft(e.target.value)}
+                                                                onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addVmAclGroup(); } }}
+                                                                placeholder={t('directoryGroupExample')}
+                                                                maxLength={1024}
+                                                                className="flex-1 min-w-0 px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
+                                                            />
+                                                            <button
+                                                                type="button"
+                                                                onClick={addVmAclGroup}
+                                                                disabled={!vmAclGroupDraft.trim()}
+                                                                className="px-3 py-2 bg-proxmox-border hover:bg-gray-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg text-sm"
+                                                            >
+                                                                {t('vmAclGroupAdd')}
+                                                            </button>
+                                                        </div>
+                                                        {vmAclGroups.length > 0 && (
+                                                            <div data-vm-acl-group-list className="flex flex-wrap gap-2 mt-2 max-h-40 overflow-y-auto">
+                                                                {vmAclGroups.map(g => (
+                                                                    <span key={g} data-vm-acl-group={g} className="inline-flex items-center gap-1 max-w-full px-2 py-1 bg-proxmox-dark border border-proxmox-border rounded text-xs text-white">
+                                                                        <Icons.Users />
+                                                                        <span className="truncate" title={g}>{g}</span>
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => setVmAclGroups(vmAclGroups.filter(x => x !== g))}
+                                                                            aria-label={t('vmAclGroupRemove').replace('{name}', () => g)}
+                                                                            title={t('vmAclGroupRemove').replace('{name}', () => g)}
+                                                                            className="text-gray-400 hover:text-red-400"
+                                                                        >
+                                                                            <Icons.X />
+                                                                        </button>
+                                                                    </span>
+                                                                ))}
+                                                            </div>
+                                                        )}
+                                                        <p data-vm-acl-groups-hint className="text-xs text-gray-400 mt-1">{t('vmAclGroupsHint')}</p>
+                                                    </div>
+
                                                     {/* Inherit role permissions */}
                                                     <label className="flex items-center gap-2 cursor-pointer">
                                                         <input
@@ -6840,7 +7161,7 @@
                                                 <div className="flex gap-2 mt-6">
                                                     <button
                                                         onClick={saveVmAcl}
-                                                        disabled={!selectedVmForAcl || vmAclUsers.length === 0}
+                                                        disabled={!selectedVmForAcl || (vmAclUsers.length === 0 && vmAclGroups.length === 0 && !vmAclGroupDraft.trim())}
                                                         className="flex-1 px-4 py-2 bg-proxmox-orange hover:bg-orange-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg text-sm font-medium"
                                                     >
                                                         {t('save') || 'Save'}
@@ -6876,6 +7197,9 @@
                                                         setSelectedPoolCluster(e.target.value);
                                                         setSelectedPool(null);
                                                         setPoolPermissions([]);
+                                                        setPoolPermsUnread(false);
+                                                        setPools([]);
+                                                        setVmsWithoutPool([]);
                                                         if (e.target.value) fetchPools(e.target.value);
                                                     }}
                                                     className="flex-1 px-3 py-2 bg-proxmox-darker border border-proxmox-border rounded-lg text-white text-sm"
@@ -6917,6 +7241,10 @@
                                                                 key={pool.poolid}
                                                                 onClick={() => {
                                                                     setSelectedPool(pool.poolid);
+                                                                    // LW Dec 2026 (#1244) - the permissions of the pool picked now, and none of the pool
+                                                                    // picked before while they come, or for good when they do not come
+                                                                    setPoolPermissions([]);
+                                                                    setPoolPermsUnread(false);
                                                                     fetchPoolPermissions(selectedPoolCluster, pool.poolid);
                                                                 }}
                                                                 className={`w-full text-left px-3 py-2 rounded-lg text-sm transition-colors ${
@@ -6965,6 +7293,13 @@
                                                 )}
                                             </div>
                                             
+                                            {/* LW Dec 2026 (#1244) - a read that failed, or left rows out, is said: the panel
+                                                does not claim that the pool has no permissions */}
+                                            {selectedPool && poolPermsUnread && (
+                                                <div className="mb-2 p-3 rounded-lg bg-yellow-500/10 text-sm text-yellow-400" data-pool-perms-unread="">
+                                                    {t('poolPermsUnread') || 'The permissions of this pool could not be read in full: some may not be shown.'}
+                                                </div>
+                                            )}
                                             {selectedPool ? (
                                                 poolPermissions.length > 0 ? (
                                                     <div className="space-y-2 max-h-80 overflow-y-auto">
@@ -7010,7 +7345,7 @@
                                                             </div>
                                                         ))}
                                                     </div>
-                                                ) : (
+                                                ) : poolPermsUnread ? null : (
                                                     <div className="text-center py-8 text-gray-500">
                                                         {t('noPoolPerms') || 'No permissions configured for this pool'}
                                                     </div>
@@ -7068,7 +7403,7 @@
                                                                 type="text"
                                                                 value={poolPermForm.subject_id}
                                                                 onChange={e => setPoolPermForm({...poolPermForm, subject_id: e.target.value})}
-                                                                placeholder="developers"
+                                                                placeholder={t('directoryGroupExample')}
                                                                 className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
                                                             />
                                                         )}
@@ -7111,7 +7446,7 @@
                                                                 type="button"
                                                                 onClick={() => setPoolPermForm({
                                                                     ...poolPermForm,
-                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.console']
+                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console']
                                                                 })}
                                                                 className="px-2 py-1 text-xs bg-blue-500/20 text-blue-400 hover:bg-blue-500/30 rounded"
                                                             >
@@ -7121,7 +7456,7 @@
                                                                 type="button"
                                                                 onClick={() => setPoolPermForm({
                                                                     ...poolPermForm,
-                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.console', 'vm.config', 'vm.snapshot', 'vm.backup']
+                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.config', 'vm.snapshot', 'vm.backup']
                                                                 })}
                                                                 className="px-2 py-1 text-xs bg-green-500/20 text-green-400 hover:bg-green-500/30 rounded"
                                                             >
@@ -7250,7 +7585,7 @@
                                                                         {/* Actions */}
                                                                         <div className="flex items-center gap-2">
                                                                             <button
-                                                                                onClick={() => setShowAddVmToPool(pool.poolid)}
+                                                                                onClick={() => openAddVmToPool(pool.poolid)}
                                                                                 className="px-3 py-1.5 bg-green-600 hover:bg-green-700 rounded text-xs flex items-center gap-1"
                                                                                 title={t('addVmToPool') || 'Add VM to pool'}
                                                                             >
@@ -7390,56 +7725,118 @@
                                     )}
                                     
                                     {/* Add VM to Pool Modal */}
+                                    {/* LW Dec 2026 (#1244) - the VMs are ticked and added together, and the list is searched */}
                                     {showAddVmToPool && (
                                         <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[60]">
-                                            <div className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg max-h-[70vh] flex flex-col">
-                                                <h3 className="text-lg font-semibold text-white mb-4 flex items-center gap-2">
+                                            <div className="bg-proxmox-darker border border-proxmox-border rounded-xl p-6 w-full max-w-lg max-h-[70vh] flex flex-col" data-pool-pick-dialog={showAddVmToPool}
+                                                role="dialog" aria-modal="true" aria-labelledby="pool-pick-title">
+                                                <h3 id="pool-pick-title" className="text-lg font-semibold text-white mb-4 flex items-center gap-2">
                                                     <Icons.Plus />
                                                     {t('addVmToPool') || 'Add VM to Pool'}: {showAddVmToPool}
                                                 </h3>
                                                 
-                                                <div className="flex-1 overflow-auto">
+                                                <div className="flex-1 overflow-hidden flex flex-col">
                                                     {vmsWithoutPool.length === 0 ? (
                                                         <div className="text-center py-8 text-gray-500">
                                                             <Icons.Check className="w-12 h-12 mx-auto mb-2 opacity-50" />
                                                             <p>{t('allVmsInPools') || 'All VMs are already in pools'}</p>
                                                         </div>
                                                     ) : (
-                                                        <div className="space-y-2">
-                                                            <p className="text-sm text-gray-400 mb-3">{t('selectVmToAdd') || 'Select a VM to add to this pool'}:</p>
-                                                            {vmsWithoutPool.map(vm => (
-                                                                <button
-                                                                    key={vm.vmid}
-                                                                    onClick={() => {
-                                                                        addVmToPool(showAddVmToPool, vm.vmid);
-                                                                        setShowAddVmToPool(null);
-                                                                    }}
-                                                                    className="w-full flex items-center gap-3 p-3 bg-proxmox-dark hover:bg-proxmox-hover border border-proxmox-border rounded-lg text-left transition-colors"
-                                                                >
-                                                                    {vm.type === 'qemu' ? (
-                                                                        <Icons.Monitor className="w-5 h-5 text-blue-400" />
-                                                                    ) : (
-                                                                        <Icons.Box className="w-5 h-5 text-yellow-400" />
-                                                                    )}
-                                                                    <div className="flex-1">
-                                                                        <div className="font-medium text-white">{vm.vmid} - {vm.name}</div>
-                                                                        <div className="text-xs text-gray-500">{vm.node} • {vm.type === 'qemu' ? 'VM' : 'Container'}</div>
-                                                                    </div>
-                                                                    <span className={`px-2 py-0.5 rounded text-xs ${
-                                                                        vm.status === 'running' ? 'bg-green-500/20 text-green-400' : 'bg-gray-500/20 text-gray-400'
-                                                                    }`}>
-                                                                        {vm.status}
-                                                                    </span>
-                                                                </button>
-                                                            ))}
-                                                        </div>
+                                                        <>
+                                                            <p className="text-sm text-gray-400">{t('poolPickHint') || 'Tick the VMs to add to this pool; several go in one step.'}</p>
+                                                            <input
+                                                                type="text"
+                                                                autoFocus
+                                                                value={poolPickSearch}
+                                                                onChange={e => setPoolPickSearch(e.target.value)}
+                                                                placeholder={t('poolPickSearch') || 'Search by ID or name'}
+                                                                aria-label={t('poolPickSearch') || 'Search by ID or name'}
+                                                                className="w-full px-3 py-2 mt-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm placeholder-gray-500"
+                                                                data-pool-pick-search=""
+                                                            />
+                                                            <div className="flex items-center gap-4 mt-2 text-sm text-gray-300">
+                                                                {/* ticking takes every VM the search shows; unticking takes those out and leaves the rest */}
+                                                                <label className="flex items-center gap-2 cursor-pointer">
+                                                                    <input
+                                                                        type="checkbox"
+                                                                        checked={poolShown.length > 0 && poolShown.every(vm => poolPickSet.has(poolPickId(vm)))}
+                                                                        ref={el => { if (el) el.indeterminate = poolShownPicked > 0 && poolShownPicked < poolShown.length; }}
+                                                                        disabled={poolManagerLoading || poolShown.length === 0}
+                                                                        onChange={e => setPoolPick(e.target.checked
+                                                                            ? [...poolPick, ...poolShown.map(poolPickId).filter(id => !poolPickSet.has(id))]
+                                                                            : poolPick.filter(id => !poolShown.some(vm => poolPickId(vm) === id)))}
+                                                                        data-pool-pick-all=""
+                                                                    />
+                                                                    {t('poolPickAll') || 'All that match'}
+                                                                </label>
+                                                                <span className="text-xs text-gray-500" data-pool-pick-count="" aria-live="polite">
+                                                                    {(t('poolPickSelected') || '{picked} selected').replace('{picked}', poolPicked.length)}
+                                                                    {poolPickSearch.trim() ? ` · ${(t('poolPickShown') || '{shown} of {total} match')
+                                                                        .replace('{shown}', poolShown.length).replace('{total}', vmsWithoutPool.length)}` : ''}
+                                                                </span>
+                                                            </div>
+                                                            {/* the search and the tick for all stay where they are; the list scrolls under them */}
+                                                            <div className="flex-1 overflow-y-auto mt-2 space-y-2" data-pool-pick-list="">
+                                                                {poolShown.length === 0 ? (
+                                                                    <p className="text-sm text-gray-500 py-4 text-center" data-pool-pick-none="">{t('poolPickNone') || 'No VM matches the search'}</p>
+                                                                ) : poolShown.map(vm => {
+                                                                    const id = poolPickId(vm);
+                                                                    const picked = poolPickSet.has(id);
+                                                                    return (
+                                                                        <label
+                                                                            key={vm.vmid}
+                                                                            className={`w-full flex items-center gap-3 p-3 border border-proxmox-border rounded-lg text-left transition-colors cursor-pointer ${
+                                                                                picked ? 'bg-proxmox-hover border-proxmox-orange' : 'bg-proxmox-dark hover:bg-proxmox-hover'
+                                                                            }`}
+                                                                            data-pool-pick-row={id}
+                                                                        >
+                                                                            <input
+                                                                                type="checkbox"
+                                                                                checked={picked}
+                                                                                disabled={poolManagerLoading}
+                                                                                onChange={() => setPoolPick(picked ? poolPick.filter(x => x !== id) : [...poolPick, id])}
+                                                                                data-pool-pick-box={id}
+                                                                            />
+                                                                            {vm.type === 'qemu' ? (
+                                                                                <Icons.Monitor className="w-5 h-5 text-blue-400" />
+                                                                            ) : (
+                                                                                <Icons.Box className="w-5 h-5 text-yellow-400" />
+                                                                            )}
+                                                                            <div className="flex-1 min-w-0">
+                                                                                <div className="font-medium text-white">{vm.vmid} - {vm.name}</div>
+                                                                                <div className="text-xs text-gray-500">{vm.node} • {vm.type === 'qemu' ? 'VM' : 'Container'}</div>
+                                                                                {poolPickFailed[id] ? (
+                                                                                    <div className="text-xs text-red-400 mt-1" data-pool-pick-error={id}>
+                                                                                        {(t('poolPickFailed') || 'Could not be added: {reason}').replace('{reason}', poolPickFailed[id])}
+                                                                                    </div>
+                                                                                ) : null}
+                                                                            </div>
+                                                                            <span className={`px-2 py-0.5 rounded text-xs ${
+                                                                                vm.status === 'running' ? 'bg-green-500/20 text-green-400' : 'bg-gray-500/20 text-gray-400'
+                                                                            }`}>
+                                                                                {vm.status}
+                                                                            </span>
+                                                                        </label>
+                                                                    );
+                                                                })}
+                                                            </div>
+                                                        </>
                                                     )}
                                                 </div>
                                                 
-                                                <div className="mt-4 pt-4 border-t border-proxmox-border">
+                                                <div className="mt-4 pt-4 border-t border-proxmox-border flex gap-2">
+                                                    <button
+                                                        onClick={() => addVmsToPool(showAddVmToPool, poolPicked)}
+                                                        disabled={poolManagerLoading || poolPicked.length === 0}
+                                                        className="flex-1 px-4 py-2 bg-green-600 hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg text-sm"
+                                                        data-pool-pick-add=""
+                                                    >
+                                                        {(t('poolPickAdd') || 'Add {count} to pool').replace('{count}', poolPicked.length)}
+                                                    </button>
                                                     <button
                                                         onClick={() => setShowAddVmToPool(null)}
-                                                        className="w-full px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg text-sm"
+                                                        disabled={poolManagerLoading}
+                                                        className="px-4 py-2 bg-gray-700 hover:bg-gray-600 disabled:opacity-50 rounded-lg text-sm"
                                                     >
                                                         {t('close') || 'Close'}
                                                     </button>
@@ -8450,11 +8847,8 @@
                                                 >
                                                     <option value="">{t('uiLockUsersChoose') || 'Users choose'}</option>
                                                     <option value="modern">{t('layoutModern') || 'Modern'}</option>
-                                                    {/* LW Nov 2026 - classic Corporate only while it is the pin, the redesign takes its place */}
-                                                    {serverSettings.ui_layout_lock === 'corporate' && (
-                                                        <option value="corporate">{t('layoutCorporate') || 'Corporate'}</option>
-                                                    )}
-                                                    {/* LW Nov 2026 - the redesign can be pinned too (ui_layout_lock takes it) */}
+                                                    {/* LW Nov 2026 - the redesign can be pinned too (ui_layout_lock takes it).
+                                                        LW Dec 2026 - and it is the only Corporate, classic Corporate is gone with 1.6 */}
                                                     <option value="corporate-redesigned">{t('layoutCorporateRedesigned')}</option>
                                                     <option value="cloud">Cloud ({t('preview') || 'Preview'})</option>
                                                 </select>
@@ -11142,8 +11536,8 @@
                             disabled={flipDisabled || askOn || askOff}
                             className={`toggle-switch flex-shrink-0 disabled:opacity-50 disabled:cursor-not-allowed ${on ? 'active' : ''}`} />
                     </div>
-                    <div className="flex items-start gap-2 text-xs text-yellow-300">
-                        <Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedSwitchExperimental')}</span>
+                    <div className="flex items-start gap-2 text-xs text-gray-400" data-fed-switch-stays>
+                        <Icons.AlertCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedSwitchStaysOn')}</span>
                     </div>
                     {forced && <p className="text-xs text-gray-400" data-fed-switch-forced>{fedFill(t('fedSwitchForced'), { value: on ? '1' : '0' })}</p>}
                     {!forced && on && blockers.length > 0 && (
@@ -11182,7 +11576,9 @@
                 </div>
             );
 
-            // ---- disaster recovery: its own switch, refused off while a cluster is enrolled
+            // ---- disaster recovery: its own switch, refused off while a cluster is enrolled.
+            // LW Dec 2026 - no part of the federation any more, and the server refuses to switch it on:
+            // the card shows only where it is on from an earlier release, to wind it down there
             async function flipDr(value) {
                 setBusy('dr'); setDrError('');
                 const r = await fedSend('POST', 'dr', { enabled: value }, t('fedActionFailed'));
@@ -11197,7 +11593,7 @@
                 if (r.code !== 'AUTH') { setDrError(r.error); addToast(r.error, 'error'); }
             }
             const drBlocked = drOn && Array.isArray(dr.disable_blockers) && dr.disable_blockers.length > 0;
-            const drCard = on && dr && (
+            const drCard = on && dr && drOn && (
                 <div className={HA_GROUP_CARD} data-fed-dr={drOn ? 'on' : 'off'}>
                     <div className="flex items-start justify-between gap-3">
                         <div>
@@ -11214,7 +11610,7 @@
                             <Icons.Power className="w-3.5 h-3.5" />{busy === 'dr' ? t('fedWorking') : (drOn ? t('fedDrOff') : t('fedDrOn'))}
                         </button>
                     </div>
-                    {!drOn && <p className="text-xs text-yellow-300 flex items-start gap-2"><Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedDrNote')}</span></p>}
+                    <p className="text-xs text-yellow-300 flex items-start gap-2" data-fed-dr-retired><Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedDrRetired')}</span></p>
                     {dr.forced && <p className="text-xs text-gray-400" data-fed-dr-forced>{fedFill(t('fedDrForced'), { value: drOn ? '1' : '0' })}</p>}
                     {drBlocked && <p className="text-xs text-gray-400" data-fed-dr-blocked>{t('fedDrBlocked')}</p>}
                     {drError && <p className="text-sm text-red-300" role="alert" data-fed-dr-error>{drError}</p>}
@@ -11881,15 +12277,28 @@
             const loadSeq = useRef(0);
             // likewise a copy: an answer to a request sent before it was dismissed still lists it
             const copiesSeq = useRef(0);
+            // LW Dec 2026 - the newest status shown: a poll that left before a save and comes
+            // back after the load the save made does not put the old state back.
+            // failedSeq: the newest failure shown. A failure moves only that one on, so a status
+            // that left earlier and comes later is still shown, under the newer failure
+            const shownSeq = useRef(0);
+            const failedSeq = useRef(0);
             const load = async () => {
                 const seq = ++loadSeq.current;
                 try {
                     const r = await fetch(`${API_URL}/ha/status`, { credentials: 'include', headers: getAuthHeaders() });
                     if (!r.ok) {
-                        setLoadError(await PegaProxApiErrors.message(r, t('pgHaLoadFailed')));
+                        const error = await PegaProxApiErrors.message(r, t('pgHaLoadFailed'));
+                        // in the same order as an answer: an older failure says nothing over a newer
+                        // status, and the status shown stays while a newer refresh fails
+                        if (seq < shownSeq.current || seq < failedSeq.current) return;
+                        failedSeq.current = seq;
+                        setLoadError(error);
                         return;
                     }
                     const data = await r.json();
+                    if (seq < shownSeq.current) return;
+                    shownSeq.current = seq;
                     // a code the server no longer reports open was spent (a member that was
                     // already listed re-paired with it, the count stays) or replaced from another
                     // tab. An expired one stays, the box says so itself.
@@ -11897,12 +12306,15 @@
                         && c.expires_at * 1000 > Date.now() ? null : c);
                     if (seq <= copiesSeq.current) setStatus(s => ({ ...data, orphans: s?.orphans ?? data.orphans }));
                     else setStatus(data);
-                    setLoadError('');
+                    // a failure of a newer request stays said
+                    if (seq > failedSeq.current) setLoadError('');
                     // prefill once, never over something typed
                     setOwnUrl(v => v || data.suggested_url || '');
                     setJoinUrl(v => v || data.suggested_url || '');
                     setIntervalValue(v => v === '' ? String(data.interval || 30) : v);
                 } catch (e) {
+                    if (seq < shownSeq.current || seq < failedSeq.current) return;
+                    failedSeq.current = seq;
                     setLoadError(t('pgHaLoadFailed'));
                 }
             };
@@ -12352,7 +12764,8 @@
                         name={nameOf(target.instance_id)} value={memberEdit.value}
                         phrase={typeof auto?.make_leader?.phrase === 'string' && auto.make_leader.phrase ? auto.make_leader.phrase : 'LEADER'}
                         getAuthHeaders={getAuthHeaders} onClose={() => setMemberEdit(null)} onDone={() => { setMemberEdit(null); load(); }}
-                        onRefused={load} onRestart={setRestarting} addToast={addToast} />
+                        onRefused={load} onRestart={setRestarting} addToast={addToast}
+                        vipLine={memberEdit.what === 'leader' ? haVipLine(t, status, 'make_leader', auto) : null} />
                 )
             );
             // the member whose form is open: it goes under the table, not into a row of it, where it
@@ -12656,6 +13069,9 @@
                             : confirmAction === 'remove' ? t('pgHaRemoveDesc').replace('{name}', () => removing.url || removing.instance_id.slice(0, 8))
                             : role === 'standby' ? t('pgHaUnpairStandbyDesc') : t('pgHaUnpairActiveDesc')}
                     </p>
+                    {confirmAction === 'promote' && haVipLine(t, status, 'promote')}
+                    {((confirmAction === 'unpair' && role === 'active') || (confirmAction === 'remove' && members.length === 1))
+                        && haVipLine(t, status, 'leave')}
                     {needForce && (
                         <div className="rounded-lg p-3 space-y-2 border bg-yellow-500/10 border-yellow-500/40" data-ha-promote-sync>
                             <div className="flex items-start gap-2 text-sm text-yellow-200">
@@ -12974,6 +13390,12 @@
                 const zone = zoned && <HaZoneCard {...shared} />;
                 // the split panel and who leads come with automatic failover as well: null on this release
                 const split = reported && status.split_safety && typeof status.split_safety === 'object' ? status.split_safety : null;
+                // the virtual IP: from a server that reports it, on the leader always, on a member once set
+                const vip = status.vip && typeof status.vip === 'object'
+                    && (leader || (status.vip.config && typeof status.vip.config === 'object')) && (
+                    <HaVipCard t={t} status={status} leader={leader} members={members} memberName={memberName}
+                        getAuthHeaders={getAuthHeaders} load={load} addToast={addToast} broken={broken} />
+                );
                 return (
                     <>
                         {reported && (leader || auto) && (
@@ -12983,6 +13405,7 @@
                             <HaLeadCard t={t} status={status} auto={auto} leader={leader} nameOf={nameOf} getAuthHeaders={getAuthHeaders}
                                 load={load} addToast={addToast} broken={broken} onRestart={setRestarting} />
                         )}
+                        {vip}
                         {split && (
                             <HaSplitCard t={t} status={status} split={split} auto={auto} nameOf={nameOf} ctl={memberCtl}
                                 selfForm={memberForm({ instance_id: status.instance_id, site: typeof auto?.site === 'string' ? auto.site : (status.site || ''),
@@ -13308,6 +13731,19 @@
 
         // POST/PUT to /api/ha/*: the server's words and code on a refusal, and its body, which
         // carries the findings of a refused switch
+        // LW Dec 2026 - whether a status block (vip) holds what a save sent (payload): the same address,
+        // name, announce time and switch, and the same interface for every member the save named
+        function haVipTook(vip, payload) {
+            const c = vip && vip.config && typeof vip.config === 'object' ? vip.config : null;
+            if (!c || !payload) return false;
+            const low = (v) => String(v || '').toLowerCase();
+            if ((c.enabled !== false) !== (payload.enabled !== false)) return false;
+            if (low(c.v4) !== low(payload.v4) || low(c.v6) !== low(payload.v6) || low(c.hostname) !== low(payload.hostname)) return false;
+            if (Number(c.announce_s) !== Number(payload.announce_s)) return false;
+            const have = vip.interfaces && typeof vip.interfaces === 'object' ? vip.interfaces : {};
+            return Object.entries(payload.interfaces || {}).every(([id, iface]) => (have[id] || '') === (iface || ''));
+        }
+
         async function haGroupSend(getAuthHeaders, method, path, body, fallback) {
             let r;
             try {
@@ -14311,6 +14747,453 @@
         }
 
         // ═══════════════════════════════════════════════
+        // LW Dec 2026 (#625) - the group's virtual IP: one address for users and API clients that
+        // moves with the leader. Set on the leader (Check runs everything and saves nothing, Save
+        // wants the password and the warnings ticked), read on a member. Every member's row says
+        // whether it could hold the address and, where it lacks the capabilities, the one line of
+        // its install path that gives them. Only from a server that reports vip.
+        // ═══════════════════════════════════════════════
+
+        const HA_VIP_GRAY = 'bg-gray-500/20 text-gray-300 border-gray-500/30';
+        const HA_VIP_BLUE = 'bg-blue-500/20 text-blue-300 border-blue-500/30';
+        const HA_VIP_AMBER = 'bg-yellow-500/20 text-yellow-300 border-yellow-500/40';
+        const HA_VIP_RED = 'bg-red-500/20 text-red-300 border-red-500/30';
+        const HA_VIP_STATE = {
+            off: ['haVipStateOff', HA_VIP_GRAY], unsupported: ['haVipStateUnsupported', HA_VIP_GRAY],
+            not_in_group: ['haVipStateNotInGroup', HA_VIP_GRAY], standby: ['haVipStateStandby', HA_VIP_GRAY],
+            waiting: ['haVipStateWaiting', HA_VIP_BLUE], probing: ['haVipStateProbing', HA_VIP_BLUE],
+            held: ['haVipStateHeld', 'bg-green-500/20 text-green-300 border-green-500/30'],
+            in_use: ['haVipStateInUse', HA_VIP_AMBER], no_privileges: ['haVipStateNoPrivileges', HA_VIP_AMBER],
+            no_interface: ['haVipStateNoInterface', HA_VIP_AMBER], static: ['haVipStateStatic', HA_VIP_AMBER],
+            foreign: ['haVipStateForeign', HA_VIP_AMBER], conflict: ['haVipStateConflict', HA_VIP_RED],
+            link_down: ['haVipStateLinkDown', HA_VIP_RED], error: ['haVipStateError', HA_VIP_RED],
+        };
+        const HA_VIP_FAMILIES = ['v4', 'v6'];
+        // what the install path of a member is called next to its fix line
+        const HA_VIP_INSTALL = { apt: 'haVipInstallApt', source: 'haVipInstallGit', docker: 'haVipInstallDocker', rpm: 'haVipInstallRpm' };
+
+        function haVipConfig(status) {
+            const cfg = status?.vip?.config;
+            return cfg && typeof cfg === 'object' && cfg.enabled !== false && (cfg.v4 || cfg.v6) ? cfg : null;
+        }
+
+        // The line a dialog adds while the group has a virtual IP: promote, Force leader, leaving
+        // the group, Make leader. null without one.
+        function haVipLine(t, status, kind, auto = null) {
+            const cfg = haVipConfig(status);
+            if (!cfg) return null;
+            const addrs = [cfg.v4, cfg.v6].filter(Boolean).join(', ');
+            let text;
+            if (kind === 'promote') {
+                const old = (Array.isArray(status.members) ? status.members : []).find(m => m && m.is_source)
+                    || (Array.isArray(status.members) ? status.members : []).find(m => m && m.role_seen === 'active');
+                text = t('haVipPromoteLine').replace('{old}', () => old?.url || String(old?.instance_id || '').slice(0, 8) || t('haVipTheActive'));
+            } else if (kind === 'force') {
+                text = t('haVipForceLine');
+            } else if (kind === 'leave') {
+                text = t('haVipLeaveLine').replace('{addr}', () => addrs);
+            } else {
+                // LW Dec 2026 - the wait the server's vote keeps (by the longest lease still in its
+                // config chain, longer than lease_s for a while after it was cut); worked out only
+                // where the status does not say
+                const lease = Number.isInteger(auto?.lease_s) ? auto.lease_s : 20;
+                const take = Number.isFinite(auto?.take_s) ? Math.round(auto.take_s)
+                    : Math.round(1.1 * (lease + 2) + Math.max(2, 0.05 * lease) + 5);
+                text = t('haVipMakeLeaderLine').replace('{s}', () => String(take));
+            }
+            return (
+                <p className="text-xs text-blue-200 flex items-start gap-2" data-ha-vip-line={kind} style={{ overflowWrap: 'anywhere' }}>
+                    <span className="flex-shrink-0"><Icons.Network className="w-4 h-4" /></span>
+                    <span>{text}</span>
+                </p>
+            );
+        }
+
+        function HaVipFix({ t, line, install, id }) {
+            if (typeof line !== 'string' || !line) return null;
+            return (
+                <div className="space-y-1" data-ha-vip-fix={install || 'source'} data-ha-vip-fix-for={id}>
+                    <div className="text-[11px] text-gray-400">{t(HA_VIP_INSTALL[install] || 'haVipInstallGit')}</div>
+                    <div className="flex items-start gap-2">
+                        <code className="flex-1 min-w-0 px-2 py-1.5 bg-black/40 rounded text-[11px] text-yellow-200 font-mono break-all select-all">{line}</code>
+                        <span className="shrink-0 inline-flex">
+                            <CopyButton value={line} title={t('copy')} className="w-7 h-7 border border-proxmox-border hover:border-gray-500" />
+                        </span>
+                    </div>
+                </div>
+            );
+        }
+
+        function HaVipCard({ t, status, leader, members, memberName, getAuthHeaders, load, addToast, broken }) {
+            const { user, logout } = useAuth();
+            const sso = ['oidc', 'entra'].includes(user?.auth_source);
+            const vip = status.vip;
+            const cfg = vip.config && typeof vip.config === 'object' ? vip.config : null;
+            const [form, setForm] = useState(null);           // the fields while the form is open
+            const [findings, setFindings] = useState(null);   // what the last check or save came back with
+            const [ticked, setTicked] = useState([]);         // the warnings the admin goes ahead with
+            const [password, setPassword] = useState('');
+            const [refused, setRefused] = useState(null);     // {code, error} of the last refusal
+            const [busy, setBusy] = useState('');
+            const draft = useRef(0);                          // bumped by every edit: an answer to an older draft is dropped
+            const seen = useRef(null);                        // the config and interfaces the form opened on
+            const opened = useRef(0);                         // bumped by every open and close of the form
+
+            const state = HA_VIP_STATE[vip.state] ? vip.state : 'off';
+            const own = vip.families && typeof vip.families === 'object' ? vip.families : {};
+            const fams = HA_VIP_FAMILIES.filter(f => cfg && cfg[f]);
+            const held = fams.map(f => own[f]).find(f => f && f.state === 'held');
+            const holder = vip.holder && typeof vip.holder === 'object' && typeof vip.holder.instance_id === 'string' ? vip.holder : null;
+            const nameOf = (id) => id === status.instance_id ? t('haVipThisInstance')
+                : memberName(members.find(m => m.instance_id === id) || { instance_id: String(id || '') });
+            const rows = (Array.isArray(vip.members) ? vip.members : []).filter(r => r && typeof r.instance_id === 'string');
+            const priv = vip.privileges && typeof vip.privileges === 'object' ? vip.privileges : {};
+            const lacks = priv.net_admin === false || priv.net_raw === false;
+            const list = Array.isArray(findings) ? findings : (Array.isArray(vip.findings) ? vip.findings : []);
+            const shown = list.filter(f => f && typeof f.code === 'string');
+            // what Save asks to be ticked comes from a check of this very draft only; the warnings
+            // of the running config are shown, never a gate (switching it off has none)
+            const warns = Array.isArray(findings)
+                ? [...new Set(findings.filter(f => f && typeof f.code === 'string' && f.level === 'warn').map(f => f.code))] : [];
+            const blocked = Array.isArray(findings) && findings.some(f => f && f.level === 'block');
+            const reauth = refused && (refused.code === 'HA_REAUTH' || refused.code === 'HA_REAUTH_RECENT');
+            const ifaceOf = (id) => (vip.interfaces && typeof vip.interfaces[id] === 'string') ? vip.interfaces[id] : '';
+            const seconds = (v) => Math.max(0, Math.round(Number(v) || 0));
+
+            const open = (on) => {
+                draft.current += 1;
+                opened.current += 1;
+                setFindings(null);
+                setTicked([]);
+                setPassword('');
+                setRefused(null);
+                // LW Dec 2026 - sent with a save: the server refuses it when another admin saved since
+                seen.current = on ? { config: cfg || null,
+                    interfaces: { ...(vip.interfaces && typeof vip.interfaces === 'object' ? vip.interfaces : {}) } } : null;
+                setForm(on ? {
+                    enabled: cfg ? cfg.enabled !== false : true, v4: cfg?.v4 || '', v6: cfg?.v6 || '',
+                    hostname: cfg?.hostname || '', announce: String(cfg?.announce_s || 60),
+                    ifaces: { ...(vip.interfaces && typeof vip.interfaces === 'object' ? vip.interfaces : {}) },
+                } : null);
+            };
+            // any edit of the draft: its check and the warnings ticked for it are gone (the server
+            // takes a tick by its code alone); a new password keeps them, it goes through setPassword
+            const field = (key, value) => {
+                draft.current += 1;
+                setForm(f => ({ ...f, [key]: value }));
+                setFindings(null);
+                setRefused(null);
+                setTicked([]);
+            };
+            // the interface of a member removed since the form opened is no longer sent
+            const current = (id) => id === status.instance_id || rows.some(r => r.instance_id === id);
+            const body = () => ({
+                enabled: form.enabled, v4: form.v4.trim(), v6: form.v6.trim(), hostname: form.hostname.trim(),
+                announce_s: /^\d+$/.test(form.announce.trim()) ? Number(form.announce.trim()) : form.announce,
+                interfaces: Object.fromEntries(Object.entries(form.ifaces).filter(([id]) => current(id))),
+            });
+
+            const send = async (dry) => {
+                setBusy(dry ? 'check' : 'save');
+                setRefused(null);
+                const asked = draft.current;
+                const form0 = opened.current;
+                // LW Dec 2026 - accept_warnings: each warning ticked with the member it is about, as the admin
+                // read it; the code alone (accept) would also cover the same code about another member
+                const reviewed = (Array.isArray(findings) ? findings : [])
+                    .filter(f => f && f.level === 'warn' && ticked.includes(f.code)).map(f => ({ code: f.code, member: f.member || '' }));
+                const payload = dry ? { ...body(), dry_run: true }
+                    : { ...body(), accept: ticked, accept_warnings: reviewed, ...(seen.current ? { seen: seen.current } : {}), ...(sso ? {} : { user_password: password }) };
+                let res;
+                try {
+                    res = await haGroupSend(getAuthHeaders, 'PUT', 'vip', payload, t('pgHaActionFailed'));
+                } finally {
+                    setBusy('');
+                }
+                // LW Dec 2026 - a save the server took while the draft was edited or closed is still
+                // said and loaded; a newer draft stays open, on top of the config this save made
+                if (asked !== draft.current && !dry && res.ok) {
+                    addToast?.(t(res.data.changed === false ? 'haVipUnchanged' : 'haVipSaved'), 'success');
+                    // only the form this save left from moves on to what it made: one closed and
+                    // opened again meanwhile shows the fields of before, and keeps the snapshot of
+                    // before with them, so its save is refused as stale instead of putting them back
+                    const now = res.data.vip && typeof res.data.vip === 'object' ? res.data.vip : null;
+                    // LW Dec 2026 - the answer is the live state, which may hold another admin's save made
+                    // right after this one: it becomes the baseline only where it is what this save sent.
+                    // Else the old baseline stays, and the draft's next save is refused as stale
+                    if (seen.current && now && form0 === opened.current && haVipTook(now, payload)) {
+                        seen.current = { config: now.config && typeof now.config === 'object' ? now.config : null,
+                            interfaces: { ...(now.interfaces && typeof now.interfaces === 'object' ? now.interfaces : {}) } };
+                    }
+                    load();
+                    return;
+                }
+                // edited or closed meanwhile: this answer is about a draft that is gone
+                if (asked !== draft.current) return;
+                if (Array.isArray(res.data?.findings)) {
+                    // a tick stands for the warnings it was given for: the same code about another
+                    // member is a new warning, and the admin ticks again
+                    const warned = (fs) => JSON.stringify((Array.isArray(fs) ? fs : [])
+                        .filter(f => f && f.level === 'warn').map(f => `${f.code}|${f.member || ''}`).sort());
+                    if (warned(findings) !== warned(res.data.findings)) setTicked([]);
+                    setFindings(res.data.findings);
+                }
+                if (!res.ok) {
+                    setRefused({ code: res.code, error: res.error });
+                    // another save came first: the card shows what holds now, Check runs again
+                    if (res.code === 'HA_VIP_CHANGED') load();
+                    return;
+                }
+                if (dry) return;
+                addToast?.(t(res.data.changed === false ? 'haVipUnchanged' : 'haVipSaved'), 'success');
+                setForm(null);
+                setPassword('');
+                load();
+            };
+
+            const row = (label, value, attr) => (
+                <div className="flex items-start justify-between gap-4 text-sm" {...attr}>
+                    <span className="text-gray-400 whitespace-nowrap">{label}</span>
+                    <span className="text-gray-200 text-right min-w-0" style={{ overflowWrap: 'anywhere' }}>{value}</span>
+                </div>
+            );
+            const badge = (s) => (
+                <span className={`px-2 py-0.5 rounded-full border text-xs whitespace-nowrap ${(HA_VIP_STATE[s] || HA_VIP_STATE.off)[1]}`}>
+                    {t((HA_VIP_STATE[s] || HA_VIP_STATE.off)[0])}
+                </span>
+            );
+
+            return (
+                <div className={HA_GROUP_CARD} data-ha-vip={state}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="font-medium text-white flex items-center gap-2">
+                            <Icons.Network />
+                            {t('haVipTitle')}
+                        </h4>
+                        <span data-ha-vip-state={state}>{badge(state)}</span>
+                    </div>
+                    <p className="text-sm text-gray-400">{t('haVipIntro')}</p>
+                    {cfg ? (
+                        <div className="space-y-1.5">
+                            {/* LW Dec 2026 - with both families each address says its own state: the badge
+                                above is the worse of the two, and IPv6 can be in use while IPv4 is held */}
+                            {row(t('haVipAddresses'), fams.length > 1 ? (
+                                <span className="inline-flex flex-col items-end gap-1" data-ha-vip-addresses>
+                                    {fams.map(f => (
+                                        <span key={f} className="inline-flex items-center gap-2" data-ha-vip-family={f}
+                                            data-ha-vip-family-state={own[f] && HA_VIP_STATE[own[f].state] ? own[f].state : ''}
+                                            title={own[f] && typeof own[f].why === 'string' ? own[f].why : undefined}>
+                                            <span className="font-mono">{cfg[f]}</span>
+                                            {own[f] && HA_VIP_STATE[own[f].state] && badge(own[f].state)}
+                                        </span>
+                                    ))}
+                                </span>
+                            ) : <span className="font-mono" data-ha-vip-addresses>{[cfg.v4, cfg.v6].filter(Boolean).join(', ')}</span>)}
+                            {cfg.hostname && row(t('haVipHostname'), <a className="font-mono text-blue-300 hover:underline"
+                                href={`https://${cfg.hostname}${window.location.port ? ':' + window.location.port : ''}`}
+                                target="_blank" rel="noopener noreferrer" data-ha-vip-hostname>{cfg.hostname}</a>)}
+                            {row(t('haVipHeldBy'), holder
+                                ? <span data-ha-vip-holder={holder.instance_id}>{nameOf(holder.instance_id)}{held ? ` · ${held.iface} · ${held.mac}` : ''}</span>
+                                : <span className="text-gray-500" data-ha-vip-holder="">{t('haVipNobody')}</span>)}
+                            {held && typeof held.lifetime_s === 'number' && row(t('haVipLifetime'),
+                                t(vip.guarantee === 'lease' ? 'haVipLifetimeLease' : 'haVipLifetimeManual').replace('{n}', () => String(seconds(held.lifetime_s))))}
+                            {held && typeof held.last_announce_ago === 'number' && row(t('haVipLastAnnounce'),
+                                t('haVipSecondsAgo').replace('{n}', () => String(seconds(held.last_announce_ago))))}
+                            {cfg.enabled === false && <p className="text-xs text-gray-400" data-ha-vip-disabled>{t('haVipSwitchedOff')}</p>}
+                            {typeof vip.text === 'string' && vip.text && state !== 'held' && (
+                                <p className="text-xs text-gray-400" data-ha-vip-text style={{ overflowWrap: 'anywhere' }}>{vip.text}</p>
+                            )}
+                        </div>
+                    ) : (
+                        <p className="text-xs text-gray-400" data-ha-vip-none>{t('haVipNone')}</p>
+                    )}
+                    {vip.guarantee === 'lease' && (
+                        <div className="rounded-lg p-3 text-sm border bg-blue-500/10 border-blue-500/30 text-blue-200 flex items-start gap-2" data-ha-vip-guarantee="lease">
+                            <span className="mt-0.5 flex-shrink-0"><Icons.Info /></span>
+                            <span style={{ overflowWrap: 'anywhere' }}>{t('haVipGuaranteeLease')}</span>
+                        </div>
+                    )}
+                    {vip.guarantee === 'probe' && (
+                        <div className="rounded-lg p-3 text-sm border bg-yellow-500/10 border-yellow-500/40 text-yellow-200 flex items-start gap-2" data-ha-vip-guarantee="probe">
+                            <span className="mt-0.5 flex-shrink-0"><Icons.AlertTriangle /></span>
+                            <span style={{ overflowWrap: 'anywhere' }}>{t('haVipManualNote')}</span>
+                        </div>
+                    )}
+                    {lacks && (
+                        <div className="rounded-lg p-3 space-y-2 border bg-yellow-500/10 border-yellow-500/40" data-ha-vip-privileges>
+                            <p className="text-sm text-yellow-200" style={{ overflowWrap: 'anywhere' }}>
+                                {t(priv.drop_in_present ? 'haVipRestartHere' : 'haVipLacksHere')}
+                            </p>
+                            {!priv.drop_in_present && <HaVipFix t={t} line={priv.fix} install={priv.install} id={status.instance_id} />}
+                        </div>
+                    )}
+                    {rows.length > 0 && (
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-xs" data-ha-vip-members={rows.length}>
+                                <thead>
+                                    <tr className="text-left text-gray-400 border-b border-proxmox-border">
+                                        <th className="py-1.5 pr-3 font-medium">{t('haVipColMember')}</th>
+                                        <th className="py-1.5 pr-3 font-medium">{t('haVipColInterface')}</th>
+                                        <th className="py-1.5 pr-3 font-medium">{t('haVipColReady')}</th>
+                                        <th className="py-1.5 font-medium">{t('haVipColHeard')}</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {rows.map(r => {
+                                        const fam = r.families && typeof r.families === 'object' ? r.families : {};
+                                        const checks = fams.map(f => fam[f]).filter(Boolean);
+                                        const ready = r.reported && checks.length > 0 && checks.every(c => c.ready === true);
+                                        const why = checks.map(c => c.why).filter(Boolean).join('; ');
+                                        const lacking = r.reported && r.privileges && (r.privileges.net_admin === false || r.privileges.net_raw === false);
+                                        // no address set yet: nothing to be ready for but the capabilities
+                                        const capable = r.reported && r.privileges?.net_admin === true && r.privileges?.net_raw === true;
+                                        const heard = r.observed && typeof r.observed === 'object'
+                                            ? [...new Set(Object.values(r.observed).flat().filter(m => typeof m === 'string'))] : [];
+                                        return (
+                                            <tr key={r.instance_id} className="border-b border-proxmox-border/50 align-top" data-ha-vip-member={r.instance_id}
+                                                data-ha-vip-ready={fams.length === 0 ? 'n/a' : ready ? 'yes' : 'no'}
+                                                data-ha-vip-capable={capable ? 'yes' : 'no'}>
+                                                <td className="py-1.5 pr-3 text-gray-200" style={{ overflowWrap: 'anywhere' }}>
+                                                    {nameOf(r.instance_id)}
+                                                    {r.may_lead === false && <div className="text-[11px] text-gray-500">{t('haVipMayNotLead')}</div>}
+                                                </td>
+                                                <td className="py-1.5 pr-3 font-mono text-gray-300">
+                                                    {checks.find(c => c.iface)?.iface || (ifaceOf(r.instance_id) || <span className="text-gray-500">{t('haVipAutomatic')}</span>)}
+                                                </td>
+                                                <td className="py-1.5 pr-3" style={{ overflowWrap: 'anywhere' }}>
+                                                    {!r.reported ? <span className="text-gray-500">{t('haVipNotReported')}</span>
+                                                        : fams.length === 0 ? (capable ? <span className="text-green-300">{t('haVipCapable')}</span>
+                                                            : <span className="text-yellow-200">{t('haVipNotCapable')}</span>)
+                                                        : ready ? <span className="text-green-300">{t('haVipReady')}</span>
+                                                        : <span className="text-yellow-200">{why || t('haVipNotReady')}</span>}
+                                                    {lacking && !r.drop_in && <div className="mt-1.5"><HaVipFix t={t} line={r.fix} install={r.install} id={r.instance_id} /></div>}
+                                                    {lacking && r.drop_in && <div className="text-[11px] text-yellow-200 mt-1">{t('haVipRestartThere')}</div>}
+                                                </td>
+                                                <td className="py-1.5 font-mono text-gray-400" style={{ overflowWrap: 'anywhere' }}>
+                                                    {heard.length ? heard.join(', ') : '-'}
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                    {shown.length > 0 && (
+                        <ul className="space-y-1.5" data-ha-vip-findings={shown.length}>
+                            {shown.map((f, i) => (
+                                <li key={`${f.code}:${i}`} data-ha-vip-finding={f.code} data-ha-vip-level={f.level} className="flex items-start gap-2 text-xs">
+                                    <span className={`mt-0.5 flex-shrink-0 ${HA_LEVEL_TONE[f.level] || HA_LEVEL_TONE.info}`}>
+                                        {f.level === 'block' ? <Icons.XCircle /> : f.level === 'warn' ? <Icons.AlertTriangle /> : <Icons.Info />}
+                                    </span>
+                                    <span className={f.level === 'block' ? 'text-red-300' : f.level === 'warn' ? 'text-yellow-200' : 'text-gray-300'}
+                                        style={{ overflowWrap: 'anywhere' }}>{typeof f.text === 'string' && f.text ? f.text : f.code}</span>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
+                    {Array.isArray(findings) && findings.length === 0 && <p className="text-xs text-green-300" data-ha-vip-clean>{t('haVipNothingFound')}</p>}
+                    {leader && !form && (
+                        <div className="flex flex-wrap gap-2">
+                            <button type="button" onClick={() => open(true)} disabled={broken} className={HA_GROUP_GHOST} data-ha-vip-edit>
+                                <Icons.Network className="w-4 h-4" />
+                                {t(cfg ? 'haVipChange' : 'haVipSet')}
+                            </button>
+                        </div>
+                    )}
+                    {leader && form && (
+                        <div className="rounded-lg p-3 space-y-3 border bg-proxmox-card border-proxmox-border" data-ha-vip-form>
+                            <label className="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+                                <input type="checkbox" checked={form.enabled} onChange={e => field('enabled', e.target.checked)} />
+                                <span>{t('haVipEnabled')}</span>
+                            </label>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-v4">{t('haVipV4')}</label>
+                                    <input id="pgha-vip-v4" value={form.v4} onChange={e => field('v4', e.target.value)} spellCheck={false}
+                                        autoComplete="off" placeholder="192.0.2.100" className={`w-full font-mono ${HA_GROUP_FIELD}`} />
+                                </div>
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-v6">{t('haVipV6')}</label>
+                                    <input id="pgha-vip-v6" value={form.v6} onChange={e => field('v6', e.target.value)} spellCheck={false}
+                                        autoComplete="off" placeholder="2001:db8::100" className={`w-full font-mono ${HA_GROUP_FIELD}`} />
+                                </div>
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-host">{t('haVipHostname')}</label>
+                                    <input id="pgha-vip-host" value={form.hostname} onChange={e => field('hostname', e.target.value)} spellCheck={false}
+                                        autoComplete="off" placeholder="pegaprox.example.com" className={`w-full font-mono ${HA_GROUP_FIELD}`} />
+                                </div>
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-every">{t('haVipAnnounce')}</label>
+                                    <input id="pgha-vip-every" type="number" min="10" max="600" step="1" value={form.announce}
+                                        onChange={e => field('announce', e.target.value)} className={`w-32 ${HA_GROUP_FIELD}`} />
+                                </div>
+                            </div>
+                            <div className="space-y-2">
+                                <div className="text-xs font-medium text-gray-400">{t('haVipInterfaces')}</div>
+                                {[status.instance_id, ...rows.map(r => r.instance_id)].map(id => {
+                                    const cands = id === status.instance_id
+                                        ? [...new Set(Object.values(vip.candidates || {}).flat().filter(x => typeof x === 'string'))]
+                                        : [...new Set(Object.values((rows.find(r => r.instance_id === id) || {}).families || {})
+                                            .flatMap(f => Array.isArray(f?.candidates) ? f.candidates : []).filter(x => typeof x === 'string'))];
+                                    return (
+                                        <div key={id} className="flex flex-wrap items-center gap-2" data-ha-vip-iface-for={id}>
+                                            <label className="text-sm text-gray-300 w-56 min-w-0 truncate" htmlFor={`pgha-vip-if-${id}`} title={nameOf(id)}>{nameOf(id)}</label>
+                                            <input id={`pgha-vip-if-${id}`} list={`pgha-vip-ifs-${id}`} value={form.ifaces[id] || ''}
+                                                onChange={e => field('ifaces', { ...form.ifaces, [id]: e.target.value })} spellCheck={false}
+                                                autoComplete="off" placeholder={t('haVipAutomatic')} className={`w-44 font-mono ${HA_GROUP_FIELD}`} />
+                                            <datalist id={`pgha-vip-ifs-${id}`}>
+                                                {cands.map(c => <option key={c} value={c} />)}
+                                            </datalist>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                            {warns.length > 0 && !blocked && (
+                                <div className="space-y-1" data-ha-vip-accept>
+                                    {warns.map(code => (
+                                        <label key={code} className="flex items-start gap-2 text-xs text-gray-200 cursor-pointer">
+                                            <input type="checkbox" checked={ticked.includes(code)} className="mt-0.5" data-ha-vip-accept-code={code}
+                                                onChange={e => { const v = e.target.checked; setTicked(k => v ? [...k, code] : k.filter(x => x !== code)); }} />
+                                            <span>{t('haVipAccept').replace('{code}', () => code)}</span>
+                                        </label>
+                                    ))}
+                                </div>
+                            )}
+                            <div className="max-w-sm">
+                                <HaGroupPassword t={t} id="pgha-vip-password" sso={sso} value={password} onChange={setPassword} refused={refused} logout={logout} />
+                            </div>
+                            {refused && !reauth && (
+                                <div role="alert" data-ha-vip-refused={refused.code || 'error'} style={{ overflowWrap: 'anywhere' }}
+                                    className="rounded-lg p-2 text-sm border bg-red-500/10 border-red-500/30 text-red-300">
+                                    {refused.code === 'HA_VIP_REFUSED' ? t('haVipRefused') : refused.code === 'HA_VIP_CONFIRM' ? t('haVipConfirmFirst')
+                                        : refused.code === 'HA_VIP_CHANGED' ? t('haVipChanged') : refused.error}
+                                </div>
+                            )}
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button type="button" onClick={() => send(true)} disabled={!!busy || broken} className={HA_GROUP_GHOST} data-ha-vip-check>
+                                    {busy === 'check' ? t('haVipChecking') : t('haVipCheck')}
+                                </button>
+                                <button type="button" onClick={() => send(false)} data-ha-vip-save
+                                    disabled={!!busy || broken || blocked || (!sso && !password) || warns.some(c => !ticked.includes(c))}
+                                    className={`${HA_GROUP_BTN} text-white bg-proxmox-orange hover:bg-proxmox-orange/90`}>
+                                    {t('save')}
+                                </button>
+                                <button type="button" onClick={() => open(false)} className={HA_GROUP_GHOST}>{t('cancel')}</button>
+                            </div>
+                        </div>
+                    )}
+                    {!leader && (
+                        <p className="text-xs text-gray-500 flex items-start gap-2">
+                            <span className="flex-shrink-0"><Icons.Lock className="w-4 h-4" /></span>
+                            <span>{t('haVipOnLeader')}</span>
+                        </p>
+                    )}
+                </div>
+            );
+        }
+
+        // ═══════════════════════════════════════════════
         // LW Oct 2026 (#625) - whether the group survives a split, and who leads it: the
         // split-safety panel (votes per site, the clusters with node HA, the findings the switch
         // goes by), the settings of one member on the leader, Make leader and, on a member whose
@@ -14337,7 +15220,7 @@
         // in automatic mode they are a change of the voter config; Make leader wants the word too.
         // self: Make leader on a member, for itself. A refusal stays in the form.
         function HaMemberForm({ t, what, target, name, value = null, phrase = 'LEADER', self = false, getAuthHeaders,
-                                onClose, onDone, onRefused, onRestart, addToast }) {
+                                onClose, onDone, onRefused, onRestart, addToast, vipLine = null }) {
             const { user, logout } = useAuth();
             const sso = ['oidc', 'entra'].includes(user?.auth_source);
             const before = typeof target.site === 'string' ? target.site : '';
@@ -14394,6 +15277,7 @@
                 <div data-ha-member-form={what} data-ha-member-form-for={id}
                     className={`rounded-lg p-3 space-y-3 border text-left ${leader ? 'bg-red-500/10 border-red-500/30' : 'bg-proxmox-card border-proxmox-border'}`}>
                     <p className={`text-sm ${leader ? 'text-red-300' : 'text-gray-300'}`} style={{ overflowWrap: 'anywhere' }}>{text}</p>
+                    {vipLine}
                     {what === 'site' ? (
                         <div className="max-w-sm">
                             <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-member-site">{t('haAutoSiteOf').replace('{name}', () => name)}</label>
@@ -14878,7 +15762,8 @@
                                 <HaMemberForm t={t} what="leader" self target={{ instance_id: status.instance_id }} name={t('haAutoThisInstance')}
                                     phrase={typeof auto.make_leader.phrase === 'string' && auto.make_leader.phrase ? auto.make_leader.phrase : 'LEADER'}
                                     getAuthHeaders={getAuthHeaders} onClose={() => setAsking(false)} onDone={() => { setAsking(false); load(); }}
-                                    onRefused={load} onRestart={onRestart} addToast={addToast} />
+                                    onRefused={load} onRestart={onRestart} addToast={addToast}
+                                    vipLine={haVipLine(t, status, 'make_leader', auto)} />
                             ) : (
                                 <button type="button" onClick={() => setAsking(true)} className={HA_GROUP_GHOST}>
                                     <Icons.Star className="w-4 h-4" />
@@ -14902,6 +15787,7 @@
                                 </button>
                             ) : (
                                 <div className="space-y-3" data-ha-force-form>
+                                    {haVipLine(t, status, 'force')}
                                     {typeof force.warning === 'string' && force.warning && (
                                         <div className="rounded-lg p-3 text-sm border bg-yellow-500/10 border-yellow-500/40 text-yellow-200 flex items-start gap-2" data-ha-force-warning>
                                             <span className="mt-0.5 flex-shrink-0"><Icons.AlertTriangle /></span>

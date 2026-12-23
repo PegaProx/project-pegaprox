@@ -122,3 +122,39 @@ def test_the_retry_leaves_the_sessions_alone_where_the_map_is_there(node):
     assert out.returncode == 0, out.stdout
     assert _san_calls(node) == ['portals mounted']
     assert f'restart pegaprox-ocfs2@{STOREID}.service' in node.called('systemctl')
+
+
+def test_a_datastore_disabled_during_the_rescan_is_not_started(node):
+    # MK Dec 2026 - a removal or an offline hold disables the unit while the rescan runs; a
+    # disabled unit still takes an explicit restart
+    node.f('usr/lib/pegaprox/ocfs2-san', f'''#!/bin/sh
+printf '%s\\n' "$*" >> "{node.calls}/installed-san"
+[ "$1" != rescan ] || echo "disabled inactive" > "{node.state}/units/pegaprox-ocfs2@{STOREID}.service"
+''')
+    os.chmod(node.path('usr/lib/pegaprox/ocfs2-san'), 0o755)
+    node.set_mounts([('/etc/pve', 'fuse')])
+    os.unlink(node.path(f'dev/disk/by-id/dm-uuid-mpath-{DATA}'))
+    out = node.run_file('ocfs2-retry')
+    assert f'{STOREID} was disabled during the rescan, it is not started' in out.stdout, out.stdout
+    assert [c for c in node.called('systemctl') if c.startswith('restart pegaprox-ocfs2@')] == []
+
+
+def test_o2cb_disabled_while_the_san_unit_ran_again_is_not_started(node):
+    # MK Dec 2026 - the new run of the SAN unit blocks for up to its whole wait; a teardown that
+    # disabled o2cb meanwhile is seen before the start
+    node.set_unit('o2cb.service', 'enabled', 'failed')
+    real = os.path.join(node.bin, 'systemctl.stub')
+    os.rename(os.path.join(node.bin, 'systemctl'), real)
+    with open(os.path.join(node.bin, 'systemctl'), 'w') as fh:
+        fh.write(f'''#!/bin/sh
+if [ "$*" = "restart pegaprox-ocfs2-san.service" ]; then
+    echo "disabled failed" > "{node.state}/units/o2cb.service"
+fi
+exec "{real}" "$@"
+''')
+    os.chmod(os.path.join(node.bin, 'systemctl'), 0o755)
+    out = node.run_file('ocfs2-retry')
+    assert out.returncode == 1 and 'disabled while the SAN unit ran' in out.stdout, out.stdout
+    calls = node.called('systemctl')
+    assert 'restart pegaprox-ocfs2-san.service' in calls
+    assert [c for c in calls if c.startswith('start ')] == []

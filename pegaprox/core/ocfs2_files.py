@@ -28,6 +28,11 @@ files that run as root at every boot.
   <storeid>.conf    one datastore for its mount unit; FORMAT 2 only while it is held
                     offline (fsck, a slot change), which older scripts would not read
   reclaim           the datastores whose daily trim is off
+  jfence            whether a node whose journal of a cluster mount aborted fences itself
+                    (ocfs2_state.SWITCH_JOURNAL_FENCE); the node script reads it at each abort
+  vmlock            whether the VM start guard of the nodes holds the images of the VMs that
+                    run there (ocfs2_state.SWITCH_VM_START_GUARD); its hook, holders and
+                    reconcile read it each time
   fstab line        the /etc/fstab entry of a datastore; the installer puts a marker line
                     in front of it
   bundle            the node scripts and units of packaging/ocfs2: one version, which every
@@ -63,6 +68,20 @@ BUNDLE_CONF = CONF_DIR + '/bundle.conf'
 # no .conf: the mount and gate scripts take every .conf in CONF_DIR for a datastore
 RECLAIM_CONF = CONF_DIR + '/reclaim'
 RECLAIM_FORMAT = 1
+# no .conf either; without it, or with one it cannot read, a node fences
+JFENCE_CONF = CONF_DIR + '/jfence'
+JFENCE_FORMAT = 1
+# the VM start guard reads it the same way: without it, or with one it cannot read, it is on
+VMLOCK_CONF = CONF_DIR + '/vmlock'
+VMLOCK_FORMAT = 1
+# the hookscript of a guarded VM: this file in the storage SNIPPET_STORAGE, a directory storage
+# on each domain node, where the guard of each node keeps a copy of its own. Never on a datastore:
+# root runs it at every start, and a host with the LUN outside the cluster could change it there
+SNIPPET = 'pegaprox-ocfs2-vmlock.sh'
+SNIPPET_STORAGE = 'pegaprox-snippets'
+SNIPPET_DIR = '/var/lib/pegaprox-ocfs2/hookscripts'
+SNIPPET_PATH = f'{SNIPPET_DIR}/snippets/{SNIPPET}'
+HOOKSCRIPT = f'{SNIPPET_STORAGE}:snippets/{SNIPPET}'
 MOUNT_BASE = '/mnt/pve'
 BY_ID = '/dev/disk/by-id/dm-uuid-mpath-'
 # names a datastore cannot have: its .conf would be one of these
@@ -100,6 +119,12 @@ BUNDLE_FILES = (
     ('ocfs2-trim', '/usr/lib/pegaprox/ocfs2-trim', 0o755),
     ('pegaprox-ocfs2-trim.service', '/etc/systemd/system/pegaprox-ocfs2-trim.service', 0o644),
     ('pegaprox-ocfs2-trim.timer', '/etc/systemd/system/pegaprox-ocfs2-trim.timer', 0o644),
+    ('ocfs2-jfence', '/usr/lib/pegaprox/ocfs2-jfence', 0o755),
+    ('pegaprox-ocfs2-jfence.service', '/etc/systemd/system/pegaprox-ocfs2-jfence.service', 0o644),
+    ('ocfs2-vmlock', '/usr/lib/pegaprox/ocfs2-vmlock', 0o755),
+    (SNIPPET, '/usr/lib/pegaprox/' + SNIPPET, 0o755),
+    ('pegaprox-ocfs2-vmlock.service', '/etc/systemd/system/pegaprox-ocfs2-vmlock.service', 0o644),
+    ('pegaprox-ocfs2-vmlock.timer', '/etc/systemd/system/pegaprox-ocfs2-vmlock.timer', 0o644),
 )
 # The units of the bundle a domain node runs, each with how it comes up there: 'enable'
 # (the boot starts it, or the job that needs it first), 'enable-now' (started at once as
@@ -112,10 +137,13 @@ NODE_UNITS = (
     ('pegaprox-ocfs2-gate.service', 'enable'),
     ('pegaprox-ocfs2-retry.timer', 'enable-now'),
     ('pegaprox-ocfs2-hbwatch.service', 'restart-on-update'),
+    ('pegaprox-ocfs2-jfence.service', 'restart-on-update'),
     ('pegaprox-ocfs2-trim.timer', 'enable-now'),
+    ('pegaprox-ocfs2-vmlock.timer', 'enable-now'),
 )
 INSTALLER = 'ocfs2-install'
-RENDERED = {CLUSTER_CONF: 0o644, O2CB_DEFAULTS: 0o644, DOMAIN_CONF: 0o644, BUNDLE_CONF: 0o644, RECLAIM_CONF: 0o644}
+RENDERED = {CLUSTER_CONF: 0o644, O2CB_DEFAULTS: 0o644, DOMAIN_CONF: 0o644, BUNDLE_CONF: 0o644, RECLAIM_CONF: 0o644,
+            JFENCE_CONF: 0o644, VMLOCK_CONF: 0o644}
 ALLOWED = dict(RENDERED, **{path: mode for _src, path, mode in BUNDLE_FILES})
 # every file a domain node holds that is no datastore's own, for the jobs that set a node
 # up or take it back
@@ -535,22 +563,52 @@ def reclaim_conf(datastores):
     return '\n'.join([HEADER, f'FORMAT={RECLAIM_FORMAT}', f"OFF={','.join(sorted(off))}"]) + '\n'
 
 
+def jfence_conf(on):
+    """/etc/pegaprox/ocfs2/jfence: whether a node fences itself once JBD2 aborted its journal of
+    an OCFS2 cluster mount, as ocfs2_state.journal_fence_on() says."""
+    if not isinstance(on, bool):
+        _err('the journal fence is on or off', 'journal_fence')
+    return '\n'.join([HEADER, f'FORMAT={JFENCE_FORMAT}', f'FENCE={1 if on else 0}']) + '\n'
+
+
+def vmlock_conf(on):
+    """/etc/pegaprox/ocfs2/vmlock: whether the VM start guard of a node holds the images of the
+    VMs it runs, as ocfs2_state.vm_start_guard_on() says."""
+    if not isinstance(on, bool):
+        _err('the VM start guard is on or off', 'vm_start_guard')
+    return '\n'.join([HEADER, f'FORMAT={VMLOCK_FORMAT}', f'GUARD={1 if on else 0}']) + '\n'
+
+
 # X-fstrim.notrim last: the node's own fstrim.timer leaves the volume to ocfs2-trim, which
 # trims it from one node a night instead of from every node
 FSTAB_OPTIONS = ('_netdev', 'noauto', 'noatime', 'nointr', 'errors=remount-ro', 'localalloc={la}',
                  'x-systemd.requires=o2cb.service', 'x-systemd.after=o2cb.service',
                  'x-systemd.before=pve-guests.service', 'x-systemd.before=pve-ha-lrm.service',
                  'X-fstrim.notrim')
+# MK Dec 2026 - OCFS2 mounts with barrier=0 unless told: no journal commit and no fsync of a guest
+# then ends in a cache flush of the LUN. A datastore with write barriers gets the option right
+# after its window; one without keeps the line older versions wrote, byte for byte. A remount
+# reads the options of this line again, so the line is what a live switch rests on
+BARRIER_OPTION = 'barrier=1'
 
 
-def fstab_line(storeid, wwid, localalloc_mb):
+def fstab_options(localalloc_mb, barrier=False):
+    opts = list(FSTAB_OPTIONS)
+    if barrier:
+        opts.insert(opts.index('localalloc={la}') + 1, BARRIER_OPTION)
+    return ','.join(opts).format(la=localalloc_mb)
+
+
+def fstab_line(storeid, wwid, localalloc_mb, barrier=False):
     """The /etc/fstab entry of a datastore, without line end. noauto keeps it out of
     remote-fs.target (its unit mounts it), the before= options order its mount unit ahead
-    of the guests, so systemd stops them first at shutdown."""
+    of the guests, so systemd stops them first at shutdown. barrier: the datastore's
+    write barriers (ocfs2_state write_barrier)."""
     if type(localalloc_mb) is not int or not LOCALALLOC_MIN_MB <= localalloc_mb <= S.LOCALALLOC_MAX_MB:
         _err(f'localalloc is {LOCALALLOC_MIN_MB} to {S.LOCALALLOC_MAX_MB} MB', 'localalloc_mb')
-    opts = ','.join(FSTAB_OPTIONS).format(la=localalloc_mb)
-    return f'{device_path(wwid)} {mountpoint(storeid)} ocfs2 {opts} 0 0'
+    if not isinstance(barrier, bool):
+        _err('write barriers are on or off', 'write_barrier')
+    return f'{device_path(wwid)} {mountpoint(storeid)} ocfs2 {fstab_options(localalloc_mb, barrier)} 0 0'
 
 
 _FSTAB_RE = re.compile(r'(/dev/disk/by-id/dm-uuid-mpath-(\S+)) (/mnt/pve/(\S+)) ocfs2 (\S+) 0 0')
@@ -563,9 +621,9 @@ def _fstab_fields(storeid, line):
     m = _FSTAB_RE.fullmatch(line) if isinstance(line, str) else None
     if not m or m.group(4) != storeid:
         _err(f'that is no fstab entry of {storeid}', 'fstab')
-    la = re.fullmatch(','.join(re.escape(o) for o in FSTAB_OPTIONS).replace(re.escape('{la}'), '([0-9]+)'),
-                      m.group(5))
-    if not la or fstab_line(storeid, m.group(2), int(la.group(1))) != line:
+    la = re.fullmatch(','.join(re.escape(o) for o in FSTAB_OPTIONS).replace(
+        re.escape('{la}'), f'([0-9]+)(,{re.escape(BARRIER_OPTION)})?'), m.group(5))
+    if not la or fstab_line(storeid, m.group(2), int(la.group(1)), barrier=la.group(2) is not None) != line:
         _err(f'the fstab entry of {storeid} has options other than PegaProx sets', 'fstab')
     return line
 
@@ -652,13 +710,14 @@ def generation(domain):
 def datastore_files(cluster, datastore, offline=None):
     """({path: text}, fstab line) of one datastore row of ocfs2_state in the domain named
     `cluster`. MIN_SIZE is the size the datastore row records; offline as datastore_conf
-    takes it."""
+    takes it. A row without write_barrier has none, as the rows from before it."""
     if not isinstance(datastore, dict):
         _err('a datastore is a dict', 'datastore')
     sid = datastore.get('storeid')
     conf = datastore_conf(sid, wwid=datastore.get('wwid'), fs_uuid=datastore.get('fs_uuid'), cluster=cluster,
                           min_size=datastore.get('size_bytes'), offline=offline)
-    return {datastore_conf_path(sid): conf}, fstab_line(sid, datastore.get('wwid'), datastore.get('localalloc_mb'))
+    return {datastore_conf_path(sid): conf}, fstab_line(sid, datastore.get('wwid'), datastore.get('localalloc_mb'),
+                                                        barrier=bool(datastore.get('write_barrier', False)))
 
 
 # ---------------------------------------------------------------------------

@@ -12,12 +12,18 @@ placeholder was cut off in a third of the row; it says 'auto' as PVE does.
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
 
 from _create_wizard_rig import (TEMPLATE, browser, open_app, open_wizard, select_of, sent,  # noqa: F401
                                 step)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0yTestKeyTestKeyTestKeyTestKeyTest0 ops@example'
 
@@ -54,6 +60,7 @@ def _labels(page):
     return page.locator('label').evaluate_all('ls => ls.map(l => l.textContent.trim())')
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 @pytest.mark.parametrize('kind', ['VM', 'Container'])
 def test_runtime_the_rate_label_names_its_unit_once(open_app, kind):
     # classic Corporate: Corporate Redesigned has a wizard of its own (cr_create.js)
@@ -67,8 +74,8 @@ def test_runtime_the_rate_label_names_its_unit_once(open_app, kind):
 
 
 def test_runtime_the_container_mac_placeholder_fits(open_app):
-    app = open_app('corporate')
-    page = _ct_network(app, 'corporate')
+    app = open_app('modern')
+    page = _ct_network(app, 'modern')
     mac = _field(page, 'MAC Address')
     assert mac.get_attribute('placeholder') == 'auto'
     fits = mac.evaluate('''el => { const c = document.createElement('canvas').getContext('2d');
@@ -76,7 +83,7 @@ def test_runtime_the_container_mac_placeholder_fits(open_app):
     assert fits
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_vm_nic_values_the_server_refuses_stop_at_their_step(open_app, layout):
     app = open_app(layout)
     page = _vm_network(app, layout)

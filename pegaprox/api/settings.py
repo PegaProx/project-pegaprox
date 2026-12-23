@@ -31,7 +31,7 @@ from pegaprox.api.helpers import (
     load_server_settings, save_server_settings, check_cluster_access,
     get_login_settings, get_session_timeout, safe_error,
     acme_dns_config_from_settings, require_unconfined, apply_ui_lock, ui_lock,
-    evacuation_options, evacuation_options_said, rolling_options_intro, rolling_node_templates,
+    evacuation_options, evacuation_options_said, evacuation_at_once, rolling_options_intro, rolling_node_templates,
     rolling_moved_templates, rolling_rules_give_way, rolling_rules_back_on, rolling_in_maintenance,
     rolling_moved_guests, rolling_wind_down, rolling_guests_left_moved, UI_LANGUAGE_LOCKS,
 )
@@ -236,6 +236,9 @@ def migrate_all_encryption():
     
     NS: Migrates all passwords to Argon2id and all secrets to AES-256-GCM
     """
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     if not ENCRYPTION_AVAILABLE:
         return jsonify({'error': 'Encryption not available'}), 400
     
@@ -296,36 +299,10 @@ def migrate_all_encryption():
 
 
 def _detect_install_method(install_dir):
-    """How was THIS running instance installed? Governs how it may self-update.
-
-    NS 2026-08-11 — the built-in updater is a git-tree download + pip run and only fits the
-    deploy.sh / source layout. It must NOT run on:
-      - 'apt'   : files are owned by the pegaprox .deb and deps are system python3-* packages;
-                  the correct update is `apt upgrade`. A git+pip run diverges from dpkg and
-                  can't lift the dpkg-owned crypto libs → fail-closed TLS on restart.
-      - 'docker': the image is immutable; a file-level update is discarded on the next image
-                  pull / container recreate, so it's pointless (and misleading).
-    Anything else → 'source' (deploy.sh / git checkout, optionally a venv) = the updater's turf.
-    Docker wins over apt: our images are built by apt-installing pegaprox, but a container is
-    still updated by pulling a new image, never by apt inside it.
-    """
-    try:
-        if os.path.exists('/.dockerenv'):
-            return 'docker'
-        with open('/proc/1/cgroup', 'r') as _cg:
-            if any(k in _cg.read() for k in ('docker', 'containerd', 'kubepods')):
-                return 'docker'
-    except Exception:
-        pass
-    try:
-        probe = os.path.join(install_dir, 'pegaprox_multi_cluster.py')
-        r = subprocess.run(['dpkg', '-S', probe], capture_output=True, text=True, timeout=5)
-        # dpkg -S prints "pegaprox: /usr/lib/pegaprox/pegaprox_multi_cluster.py" when tracked
-        if r.returncode == 0 and 'pegaprox' in (r.stdout.split(':', 1)[0] if ':' in r.stdout else ''):
-            return 'apt'
-    except Exception:
-        pass
-    return 'source'
+    """How was THIS running instance installed? docker, apt or source; see
+    pegaprox/utils/install_kind.py, where it lives since the HA page needs it too."""
+    from pegaprox.utils import install_kind
+    return install_kind.detect(install_dir)
 
 
 def _managed_update_guidance(method):
@@ -1605,9 +1582,10 @@ def get_server_settings():
         from pegaprox.utils.pq_kex import key_exchange_status, behind_reverse_proxy
         settings['key_exchange'] = key_exchange_status(behind_proxy=behind_reverse_proxy(settings))
     except Exception as e:
-        # the panel says the check failed instead of showing nothing
+        # the panel says the check failed instead of showing nothing. MK Dec 2026 - the
+        # reason stays in the log: an exception of the config reader can quote the file
         logging.warning(f"[SETTINGS] key exchange status failed: {e}")
-        settings['key_exchange'] = {'error': f'{type(e).__name__}: {e}'}
+        settings['key_exchange'] = {'error': 'The check failed, the PegaProx log has the reason'}
     # Don't return actual cert/key content or sensitive passwords
     # Mask SMTP password if set
     if settings.get('smtp_password'):
@@ -1704,10 +1682,31 @@ def _refuse_confined_lock():
                              'to a tenant or to specific clusters'}), 403
 
 
+def _refuse_confined_settings():
+    """403 unless the caller sees every cluster and no tenant override lowers them where
+    they live, the bar of the interface lock and the banners. Fails closed.
+
+    MK Dec 2026 - every setting of this form holds for the whole installation: the sign-in
+    through LDAP and OIDC (who becomes a global admin), the password and session rules,
+    the listener and its certificate. admin.settings for one tenant is no say over them."""
+    try:
+        from pegaprox.api.ha import _unconfined
+        from pegaprox.utils.auth import build_authz_user
+        session = getattr(request, 'session', None) or {}
+        if _unconfined(build_authz_user(session.get('user', ''), session)):
+            return None
+    except Exception as e:
+        logging.warning(f"[Settings] could not resolve the caller's cluster scope: {e}")
+    return jsonify({'error': 'The server settings are set by administrators who are not limited '
+                             'to a tenant or to specific clusters'}), 403
+
+
 _OCFS2_SWITCH_LABELS = {ocfs2_state.SWITCH_ENABLED: 'OCFS2 datastores',
                         ocfs2_state.SWITCH_ONLINE_GROW: 'OCFS2 online grow',
                         ocfs2_state.SWITCH_ONLINE_REGIONS: 'OCFS2 online region changes',
-                        ocfs2_state.SWITCH_FAST_CLONE: 'OCFS2 fast clone'}
+                        ocfs2_state.SWITCH_FAST_CLONE: 'OCFS2 fast clone',
+                        ocfs2_state.SWITCH_JOURNAL_FENCE: 'OCFS2 journal fence',
+                        ocfs2_state.SWITCH_VM_START_GUARD: 'OCFS2 VM start guard'}
 
 
 def _ocfs2_switch_changes(data, settings):
@@ -1901,6 +1900,61 @@ def _external_role_changes(data, settings):
     return sorted(changed + [k for k, v in after.items() if v != settings.get(k)])
 
 
+# (label, default role, admin group, group mappings, cleaner, group key of a mapping)
+_DIRECTORY_ADMIN_SETTINGS = (
+    ('LDAP', 'ldap_default_role', 'ldap_admin_group', 'ldap_group_mappings', _ldap_group_mappings, 'group_dn'),
+    ('OIDC', 'oidc_default_role', 'oidc_admin_group_id', 'oidc_group_mappings', _oidc_group_mappings, 'group_id'),
+)
+
+
+def _directory_admin_grants(data, settings):
+    """What of this save would newly make an LDAP or OIDC sign-in a global administrator:
+    the default role set to admin, an admin group named, a group mapping onto admin.
+
+    MK Dec 2026 - admin.settings can sit in a custom role, and with these three its holder
+    made every directory user an admin. Compared with what is stored, as the save stores
+    it: the settings page sends the whole form back. A group that makes an admin already,
+    as the admin group or in a mapping onto admin, is no new grant when the save moves it
+    from the one to the other. Taking a grant away is not refused."""
+    grants = []
+    if not isinstance(data, dict):
+        return grants
+    for kind, default_key, group_key, mappings_key, clean, map_key in _DIRECTORY_ADMIN_SETTINGS:
+        if default_key in data and EXTERNAL_ROLE_SETTINGS[default_key](data[default_key]) == ROLE_ADMIN \
+                and settings.get(default_key) != ROLE_ADMIN:
+            grants.append(f'the {kind} default role admin')
+        held = [str(settings.get(group_key) or '').strip()]
+        held += [m[map_key] for m in clean(settings.get(mappings_key)) or [] if m['role'] == ROLE_ADMIN]
+        held = {g.lower() for g in held if g}
+        mappings = clean(data[mappings_key]) if mappings_key in data else None
+        # mappings that are saved clear the admin group, as the save does
+        group = EXTERNAL_ROLE_SETTINGS[group_key](data[group_key]) if group_key in data and not mappings else ''
+        if group and group.lower() not in held:
+            grants.append(f'the {kind} admin group')
+        if any(m['role'] == ROLE_ADMIN and m[map_key].lower() not in held for m in mappings or []):
+            grants.append(f'an {kind} group mapping onto admin')
+    return grants
+
+
+def _refuse_directory_admin_grant(grants):
+    """403 unless the caller is an administrator by the role stored on its account (an API
+    token's own role for a token), whom no tenant or cluster list limits: the bar of the
+    OCFS2 switches. A custom role that carries admin.settings does not pass. Fails closed."""
+    try:
+        from pegaprox.api.ha import _unconfined
+        from pegaprox.utils.auth import build_authz_user
+        from pegaprox.utils.rbac import acts_as_admin
+        session = getattr(request, 'session', None) or {}
+        user = build_authz_user(session.get('user', ''), session)
+        if acts_as_admin(user) and _unconfined(user):
+            return None
+    except Exception as e:
+        logging.warning(f"[Settings] could not resolve who makes sign-ins grant admin: {e}")
+    return jsonify({'error': 'Only an administrator may make LDAP or OIDC sign-ins grant the admin '
+                             'role (' + ', '.join(grants) + '). Ask an administrator to save it.',
+                    'code': 'DIRECTORY_ADMIN_GRANT', 'grants': grants}), 403
+
+
 def _smart_history_changes(fields, settings):
     """({setting: value} of the SMART history settings this save changes, None), or ({}, the
     400 to answer) when the switch is not a clear yes or no or the interval no number of
@@ -2045,6 +2099,17 @@ def update_server_settings():
                 return jsonify({'error': lock_error}), 400
             # a save that changes nothing of it goes through for anyone the route lets in
             refused = _refuse_confined_lock() if lock_note else None
+            if refused:
+                return refused
+            # the rest of the form holds for every tenant too; the refusals above keep
+            # their own answer
+            refused = _refuse_confined_settings()
+            if refused:
+                return refused
+            # MK Dec 2026 - who becomes a global admin through LDAP or OIDC is an admin's say,
+            # not that of any holder of admin.settings. Refused as a whole, before anything lands
+            _grants = _directory_admin_grants(data, settings)
+            refused = _refuse_directory_admin_grant(_grants) if _grants else None
             if refused:
                 return refused
             # MK Nov 2026 - ldap3 goes by a scheme in the server field, over the LDAPS toggle
@@ -2471,6 +2536,10 @@ def update_server_settings():
                 refused = _refuse_confined_for_smart_history()
                 if refused:
                     return refused
+            # as in the JSON branch, before the uploads below write a file
+            refused = _refuse_confined_settings()
+            if refused:
+                return refused
             domain = request.form.get('domain', '')
             port = request.form.get('port', '5000')
             # MK Nov 2026 - no fallback for this one: 0 opens port 80 where that is allowed, so
@@ -2693,19 +2762,28 @@ def delete_login_background():
     """Remove custom login background — clean both locations (config/branding +
     legacy images/) in case an old install still has the file in the
     pre-2026-06-01 layout."""
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     from pathlib import Path as _Path
     for d in (BRANDING_DIR, IMAGES_DIR):
         for old in _Path(d).glob('login_bg.*'):
             old.unlink(missing_ok=True)
     settings = load_server_settings()
     settings['login_background'] = ''
-    save_server_settings(settings)
+    if not save_server_settings(settings):
+        return jsonify({'error': 'Failed to save settings'}), 500
+    log_audit(getattr(request, 'session', {}).get('user', 'system'), 'settings.login_background_removed',
+              'Custom login background removed', ip_address=get_client_ip())
     return jsonify({'success': True})
 
 @bp.route('/api/settings/server/restart', methods=['POST'])
 @require_auth(perms=['admin.settings'])
 def restart_server():
     """Restart the PegaProx server (admin only)"""
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     _busy = _refuse_restart_while_migrating(request.get_json(silent=True), 'restart')
     if _busy:
         return _busy
@@ -3247,6 +3325,13 @@ def backup_config():
     - include_users: Include user accounts (default: true)
     - include_audit: Include audit log (default: false)
     """
+    # MK Dec 2026 - the export carries every local account with its hash and second factor,
+    # and the secrets of the directory and the provider: not a mirrored admin's to take,
+    # as the restore is not (none while the federation is off)
+    denied = refuse_mirror_caller('Your account is mirrored from another site. A configuration '
+                                  "backup of this instance is made by this instance's own accounts")
+    if denied:
+        return denied
     try:
         logging.info("[Backup] Starting config backup...")
         data = request.json or {}
@@ -3430,6 +3515,14 @@ def backup_config():
         except Exception as e:
             logging.warning(f"[Backup] could not read the hardening profiles: {e}")
             backup_data['hardening_profiles'] = []
+
+        # MK Dec 2026 - the compensating controls with every version (#728). Unreadable, the
+        # key stays out: an empty list would say there were none
+        try:
+            from pegaprox.core.compliance_compensations import backup_rows as _cc_backup_rows
+            backup_data['compliance_compensations'] = _cc_backup_rows()
+        except Exception as e:
+            logging.warning(f"[Backup] could not read the compensating controls: {e}")
         
         # MK Nov 2026 - the OCFS2 domains with their nodes and datastores, and the jobs. No
         # secret in any of it, so secrets or not. Unreadable, the key stays out: an empty
@@ -4035,6 +4128,43 @@ def restore_config():
             except Exception as e:
                 logging.warning(f"[Restore] hardening profiles not restored: {e}")
                 results['errors'].append('Hardening profiles: could not be restored')
+
+        # MK Dec 2026 - compensating controls (#728): the versions this instance does not hold
+        # yet, for its clusters (a dry run counts those the backup brings as well). A history
+        # here that went another way since the backup stays as it is
+        if 'compliance_compensations' in data:
+            try:
+                from pegaprox.core.compliance_compensations import restore_rows as _cc_restore_rows
+                _cc_brought = data.get('clusters')
+                if isinstance(_cc_brought, dict):
+                    _cc_brought = set(_cc_brought)
+                elif isinstance(_cc_brought, list):
+                    _cc_brought = {c.get('id') for c in _cc_brought if isinstance(c, dict)}
+                else:
+                    _cc_brought = set()
+                count, why, done = _cc_restore_rows(
+                    data['compliance_compensations'],
+                    lambda cid: bool(database.get_cluster(cid)) or (dry_run and cid in _cc_brought),
+                    dry_run=dry_run)
+                results['restored']['compliance_compensations'] = count
+                results['errors'].extend(why)
+                # the restored versions change which controls count as compensated: one audit
+                # line per cluster by the admin who restored, naming control and version. The
+                # rows keep who made them; the justification stays in the history
+                _cc_done = {}
+                for _cid, _ctl, _ver in done:
+                    _cc_done.setdefault(_cid, []).append(f'{_ctl} v{_ver}')
+                for _cid, _what in sorted(_cc_done.items()):
+                    _mgr = cluster_managers.get(_cid)
+                    _name = getattr(getattr(_mgr, 'config', None), 'name', None) or _cid
+                    log_audit(username, 'compliance.compensation_restored',
+                              f"{len(_what)} versions of compensating controls on {_name} restored from a "
+                              f"backup: {', '.join(_what[:40])}"
+                              + (f" and {len(_what) - 40} more" if len(_what) > 40 else ''),
+                              cluster=_name, cluster_id=_cid)
+            except Exception as e:
+                logging.warning(f"[Restore] compensating controls not restored: {e}")
+                results['errors'].append('Compensating controls: could not be restored')
         
         # MK Nov 2026 - OCFS2 domains of the clusters this instance has (a dry run counts those
         # the backup brings as well), each whole or not at all, and the kernels marked as
@@ -4203,20 +4333,52 @@ def _peer_may_pass(client_ip, path):
     # MK Oct 2026 (#625): the witness's signed calls the same way - its update (the code
     # bundle) and its leaving, under the key it paired with. The open witness code (the
     # installer, the pairing) stays behind the list.
-    return ((path.startswith('/api/ha/peer/') and path != '/api/ha/peer/pair' or path in _WITNESS_SIGNED)
+    # MK Dec 2026: a federation member's signed calls as well (relays, uploads, live
+    # updates, the identity pulls, sign-ins at the home). The address of a relayed request
+    # is the user's, and the lists judge that one at the site the user came in at. The
+    # join has no member credential yet and stays behind the list.
+    return ((path.startswith('/api/ha/peer/') and path != '/api/ha/peer/pair'
+             or path in _WITNESS_SIGNED
+             or path.startswith(_FED_PEER) and path != _FED_JOIN)
             and not _ip_blacklisted(client_ip))
 
 
 # the calls the witness signs (api/ha.py WITNESS_SIGNED_PATHS)
 _WITNESS_SIGNED = ('/api/ha/witness/bundle', '/api/ha/peer/witness-leave')
+_FED_PEER = '/api/federation/peer/'
+_FED_JOIN = '/api/federation/peer/join'
+# what the federation's checks say of a call signed with a key of its view or of a member
+# it removed (which is to hear 410); a signature that does not check out is none of these
+_FED_SIGNED = ('member', 'removed', 'ended', 'skewed', 'busy')
 
 
 def _signed_call(path):
     """Whether this request is a member's signed call, or the witness's on a path it signs."""
+    if path.startswith(_FED_PEER):
+        return _fed_signed_call(path)
     from pegaprox.api.ha import request_peer, request_witness
     if path in _WITNESS_SIGNED and request_witness()[0]:
         return True
     return bool(request_peer()[0])
+
+
+def _fed_signed_call(path):
+    """A federation member's signed call: the relay checks its headers alone (its body can
+    be an upload of many gigabytes), the other peer routes the whole call. Each verdict is
+    worked out once per request and kept for the route."""
+    try:
+        from pegaprox.core import federation, federation_relay as relay
+        if not federation.enabled():
+            return False
+        if path in (relay.RELAY_PATH, relay.RELAY_UPLOAD_PATH, relay.RELAY_STREAM_PATH):
+            kind = relay.header_verdict(request)[0]
+        else:
+            from pegaprox.api.federation import request_fed_peer
+            kind = request_fed_peer()[0]
+    except Exception as e:
+        logging.warning(f'[FED] could not check a peer call to {path}: {e}')
+        return False
+    return kind in _FED_SIGNED
 
 
 def ip_lists_pass(client_ip, path, peer):
@@ -4296,6 +4458,9 @@ def update_ip_whitelist():
     - whitelist: list of IPs/CIDRs
     - blacklist: list of IPs/CIDRs
     """
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     try:
         data = request.json or {}
         settings = load_server_settings()
@@ -4454,7 +4619,9 @@ def get_audit_log_api():
 @bp.route('/api/clusters/<cluster_id>/audit', methods=['GET'])
 @require_auth(perms=['cluster.view'])
 def get_cluster_audit_log_api(cluster_id):
-    """Get audit log entries for a specific cluster, optionally filtered by vmid"""
+    """Get audit log entries for a specific cluster, optionally filtered by vmid. A caller
+    confined to some guests of the cluster (by VM rows, their groups' rows or pool grants)
+    gets the entries of the guests they may view."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     
@@ -4481,6 +4648,56 @@ def get_cluster_audit_log_api(cluster_id):
     from pegaprox.utils.rbac import get_user_clusters
     from pegaprox.api.helpers import acting_user
     sees_every_cluster = get_user_clusters(acting_user()) is None
+
+    # sec (private disclosure Sep 2026 - audit): the cluster audit trail (co-tenants' usernames,
+    # source IPs, actions) was returned to any cluster-reaching caller. Confine a pool-/ACL-scoped
+    # caller to entries that reference a VM they can access; admins and plain cluster-wide operators
+    # keep the full log (mirrors the /clusters/<id>/tasks confinement). vmids are detected from the
+    # entry's free-text details with the same patterns the ?vmid filter below uses.
+    # MK Dec 2026 - weighed inside the loop, before the limit: a page of newer entries of other
+    # guests filled the limit and was then dropped, and the caller got none of theirs (#635)
+    _in_scope = None
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import get_user_pool_vmids as _gupv, get_vm_acls as _gva
+    _au = build_authz_user(request.session.get('user', ''), request.session)
+    from pegaprox.api.helpers import caller_is_scoped
+    if caller_is_scoped(_au, cluster_id):
+        _acc = set(_gupv(_au, cluster_id) or [])
+        # MK Dec 2026 - the rows naming one of their directory groups are theirs too;
+        # groups that cannot be read add none, so the log shows less, never more (#635)
+        from pegaprox.utils.rbac import acl_names_user, acl_group_keys_for
+        _rows = _gva().get(cluster_id, {}) or {}
+        try:
+            _gk = acl_group_keys_for(_rows.values(), _au.get('username', ''), _au.get('groups', []))
+        except Exception as _ge:
+            logging.error(f"[AUDIT] directory groups of '{_au.get('username', '')}' unread: {_ge}")
+            _gk = frozenset()
+        for _v, _a in _rows.items():
+            if acl_names_user(_a, _au.get('username', ''), _gk) and str(_v).lstrip('-').isdigit():
+                _acc.add(int(_v))
+        # MK Dec 2026 - a guest whose entries they may read is one they may view: a row naming
+        # them (or now their whole group) for vm.start alone, a denied vm.view or a token
+        # without it showed who did what on that guest from where (#635)
+        from pegaprox.utils.rbac import user_vm_access
+        _may_view = user_vm_access(_au, cluster_id, 'vm.view')
+        _acc = {_v for _v in _acc if _may_view(_v)}
+
+        def _mentions_accessible(_d):
+            # an ACL line is of the guest it starts with; the accounts and groups it names
+            # after that are free text, and a group path like /org/200 read as guest 200
+            _head, _, _rest = _d[3:].partition(' ') if _d.startswith('VM ') else ('', '', '')
+            if _head.isdigit() and _rest.startswith(('ACL updated', 'ACL removed')):
+                return int(_head) in _acc
+            for _vid in _acc:
+                s = str(_vid)
+                for p in (f"VM {s} ", f"VM {s}-", f"VM {s})", f"CT {s} ", f"CT {s}-", f"CT {s})",
+                          f"QEMU {s} ", f"LXC {s} ", f"/{s} ", f"/{s})", f"qemu/{s}", f"lxc/{s}"):
+                    if p in _d:
+                        return True
+                if _d.endswith((f"VM {s}", f"CT {s}", f"QEMU {s}", f"LXC {s}")):
+                    return True
+            return False
+        _in_scope = _mentions_accessible
 
     # Filter by cluster and vmid
     filtered = []
@@ -4552,37 +4769,11 @@ def get_cluster_audit_log_api(cluster_id):
             if not vmid_found:
                 continue
         
+        if _in_scope is not None and not _in_scope(details or ''):
+            continue
         filtered.append(entry)
         if len(filtered) >= limit:
             break
-
-    # sec (private disclosure Sep 2026 — audit): the cluster audit trail (co-tenants' usernames,
-    # source IPs, actions) was returned to any cluster-reaching caller. Confine a pool-/ACL-scoped
-    # caller to entries that reference a VM they can access; admins and plain cluster-wide operators
-    # keep the full log (mirrors the /clusters/<id>/tasks confinement). vmids are detected from the
-    # entry's free-text details with the same patterns the ?vmid filter above uses.
-    from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import get_user_pool_vmids as _gupv, get_vm_acls as _gva
-    _au = build_authz_user(request.session.get('user', ''), request.session)
-    from pegaprox.api.helpers import caller_is_scoped
-    if caller_is_scoped(_au, cluster_id):
-        _acc = set(_gupv(_au, cluster_id) or [])
-        for _v, _a in (_gva().get(cluster_id, {}) or {}).items():
-            if _au.get('username') in (_a.get('users') or []) and str(_v).lstrip('-').isdigit():
-                _acc.add(int(_v))
-
-        def _mentions_accessible(_d):
-            for _vid in _acc:
-                s = str(_vid)
-                for p in (f"VM {s} ", f"VM {s}-", f"VM {s})", f"CT {s} ", f"CT {s}-", f"CT {s})",
-                          f"QEMU {s} ", f"LXC {s} ", f"/{s} ", f"/{s})", f"qemu/{s}", f"lxc/{s}"):
-                    if p in _d:
-                        return True
-                if _d.endswith((f"VM {s}", f"CT {s}", f"QEMU {s}", f"LXC {s}")):
-                    return True
-            return False
-
-        filtered = [e for e in filtered if _mentions_accessible(e.get('details', ''))]
 
     return jsonify(masked_rows(filtered))
 
@@ -4634,6 +4825,9 @@ def rotate_encryption_key():
     
     The old key is backed up before rotation.
     """
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     usr = getattr(request, 'session', {}).get('user', 'system')
     
     # Confirm action
@@ -4874,6 +5068,9 @@ def add_cors_origin():
     Note: This is temporary (until server restart). For permanent origins,
     use the PEGAPROX_ALLOWED_ORIGINS environment variable.
     """
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     data = request.json or {}
     origin = data.get('origin', '').strip()
 
@@ -5898,13 +6095,15 @@ def get_updates_overview():
             if pid and (pid not in backup or at > backup[pid][0]):
                 backup[pid] = (at, entry, str(pname), res)
     if backup and has_permission(user, 'pbs.view'):
+        seen = {e['cluster_id'] for e in clusters}
         for pid, (at, entry, pname, res) in sorted(backup.items(), key=lambda kv: kv[1][2].lower()):
             if pid not in pbs_managers or not check_pbs_access(pid)[0]:
                 continue
             row = _overview_host(res, 'pbs')
             # #1420 - cluster_id is the cluster whose check read it last, which for a PBS linked to
-            # no cluster is any of them; linked_clusters says what it belongs to ([] none)
-            linked = [c for c in (getattr(pbs_managers[pid], 'linked_clusters', None) or []) if c in cluster_managers]
+            # no cluster is any of them; linked_clusters says what it belongs to ([] none), and
+            # names only clusters this caller sees: the IDs of the others are not theirs to read
+            linked = [c for c in (getattr(pbs_managers[pid], 'linked_clusters', None) or []) if c in seen]
             row.update(cluster_id=entry['cluster_id'], cluster_name=entry['cluster_name'], kind='pbs',
                        name=pname, pbs_id=pid, checked_at=int(at), stale=now - at >= _UPDATE_CHECK_TTL,
                        linked_clusters=linked)
@@ -6036,6 +6235,8 @@ def start_rolling_update(cluster_id):
       instead of skipping them (default: False); the disks are copied over the network
     - migrate_templates: bool - Move the node's templates with it, offline (default: False, Proxmox only)
     - relax_anti_affinity: bool - Let negative affinity rules give way during the run (default: False, Proxmox only)
+    - evacuation_parallel: int - How many guests of a node move at once while it is evacuated, a
+      whole number from 1 to 5 (default: 1, one after another; Proxmox only; a schedule has no field for it)
     - ocfs2_packages: bool - Update the held OCFS2 packages of a node while it is out of its domain
       (default: False, Proxmox only)
     - ceph_health_gate: str - 'off', 'degraded' or 'strict': hold the run when Ceph does not
@@ -6095,8 +6296,14 @@ def start_rolling_update(cluster_id):
         evacuation_timeout = _rolling_seconds(data, 'evacuation_timeout', 1800)
         update_timeout = _rolling_seconds(data, 'update_timeout', 900)
         reboot_timeout = _rolling_seconds(data, 'reboot_timeout', 600)
+        # MK Dec 2026 (#1216) - how many guests of a node move at once while it is evacuated
+        evacuation_parallel = evacuation_at_once(mgr, data)
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
+    # MK Dec 2026 (#1216) - a run that moves nobody says no number and hands none over, as the
+    # maintenance route does
+    if skip_evacuation:
+        evacuation_parallel = 1
     # MK Sep 2026 - node.reboot is a permission this product defines, ships in the
     # tenant-admin template and enforced in exactly no route, so an operator who built a
     # role with node.update and deliberately withheld node.reboot still got their nodes
@@ -6172,6 +6379,7 @@ def start_rolling_update(cluster_id):
             'evacuation_timeout': evacuation_timeout,
             'update_timeout': update_timeout,
             'reboot_timeout': reboot_timeout,
+            'evacuation_parallel': evacuation_parallel,
             'notify_channels': notify_channels,  # #716, for the end of a run that outlived a restart
             'nodes': nodes_to_update,
             'current_index': 0,
@@ -6192,7 +6400,7 @@ def start_rolling_update(cluster_id):
     
     log_audit(usr, 'node.rolling_update_started',
               f"Rolling update of {len(nodes_to_update)} node(s) started"
-              + evacuation_options_said(migrate_templates, relax_anti_affinity),
+              + evacuation_options_said(migrate_templates, relax_anti_affinity, evacuation_parallel),
               cluster=mgr.config.name)
 
     _launch_rolling_update(mgr, cluster_id, usr)
@@ -6249,6 +6457,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
     evacuation_timeout = int(state.get('evacuation_timeout') or 1800)
     update_timeout = int(state.get('update_timeout') or 900)
     reboot_timeout = int(state.get('reboot_timeout') or 600)
+    # MK Dec 2026 (#1216) - as the run was started; a schedule, or a run from before, says 1
+    evacuation_parallel = int(state.get('evacuation_parallel') or 1)
     notify_channels = list(state.get('notify_channels') or [])
     is_xcpng = getattr(mgr, 'cluster_type', 'proxmox') == 'xcpng'
 
@@ -6317,6 +6527,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
         while True:
             verdict = rolling_runs.quorum_gate(mgr, node_name, sleep=time.sleep,
                                                stop=lambda: _status() != 'running')
+            if verdict['ok'] and _status() != 'running':
+                return False
             if verdict['ok']:
                 if not verdict.get('skipped'):
                     _log(rolling_runs.quorum_said(verdict))
@@ -6348,6 +6560,10 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             verdict = ocfs2_maint.rolling_gate(mgr, node_name, phase, sleep=time.sleep,
                                                stop=lambda: _status() != 'running', accepted=accepted,
                                                include_reboot=include_reboot)
+            # MK Dec 2026 - the gate waits and looks again for a while: a Cancel that came
+            # meanwhile is not overtaken by the OK it ends with
+            if verdict.get('ok') and _status() != 'running':
+                return False
             if verdict.get('ok'):
                 if not verdict.get('skipped'):
                     _log(f"OCFS2 domain of {node_name}: it can spare the node ({phase})")
@@ -6396,6 +6612,18 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             logging.warning(f"[RollingUpdate] Update check failed for {node_name}: {e}")
             return None
         return len(available_updates) if available_updates else 0
+
+    def _held_ocfs2_packages(node_name):
+        """Whether the run updates held OCFS2 packages on `node_name`: asked for, and its
+        managed domain holds some. Unreadable counts as yes, the package step decides."""
+        if not ocfs2_packages or is_xcpng:
+            return False
+        from pegaprox.core import ocfs2_maint
+        try:
+            d = ocfs2_maint.domain_of(cluster_id, node_name)
+        except Exception:
+            return True
+        return bool(d and d.get('held'))
 
     def _booted_since(row, since):
         try:
@@ -6483,7 +6711,12 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
         if todo('checking') and skip_up_to_date and not force_all:
             _log(f"Checking for available updates on {node_name}...")
             update_count = _pending(node_name)
-            if update_count == 0:
+            if update_count == 0 and _held_ocfs2_packages(node_name):
+                # MK Dec 2026 - Proxmox VE leaves held packages out of the list read above, so
+                # an empty list says nothing of the OCFS2 packages the run was asked to update
+                _log(f"{node_name} has no other updates; its held OCFS2 packages are looked at "
+                     f"once it is out of its domain")
+            elif update_count == 0:
                 _set(add={'skipped_nodes': node_name}, node=(node_name, {'phase': 'done', 'result': 'skipped'}),
                      log=f"⏭ {node_name} is already up-to-date - SKIPPING")
                 logging.info(f"[RollingUpdate] Node {node_name} is up-to-date, skipping")
@@ -6563,6 +6796,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                             skip_evacuation=skip_evacuation,
                             allow_local_disks=allow_local_disks,  # NS #330
                             **({'migrate_templates': True} if migrate_templates else {}),  # #763
+                            # MK Dec 2026 (#1216) - handed over only when more than one was asked for
+                            **({'evacuation_parallel': evacuation_parallel} if evacuation_parallel > 1 else {}),
                         )
                         break
                 _log(f"OCFS2 domain of {node_name}: {second['message']}")
@@ -6664,6 +6899,14 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 if got is not None:
                     _log(f"OCFS2 packages on {node_name}: {got.get('state')}"
                          + (f" - {got.get('message')}" if got.get('message') else ''))
+                # MK Dec 2026 - asked for and not done is a failed node, not a quiet log line:
+                # the summary counted it as updated. None is a node of no managed domain
+                if got is not None and got.get('state') not in ('current', 'updated'):
+                    raise Exception(f"OCFS2 packages {got.get('state') or 'failed'}"
+                                    + (f": {got.get('message')}" if got.get('message') else ''))
+                if _status() == 'cancelled':
+                    _log(f"Cancelled before the update of {node_name} started")
+                    return 'stop'
             update_task = mgr.start_node_update(node_name, reboot=include_reboot)
 
             if not update_task:
@@ -7069,7 +7312,11 @@ def _rolling_report_lines(report):
     """The log lines of what a cancel left undone."""
     lines = []
     for item in report:
-        if item.get('kind') == 'maintenance':
+        if item.get('kind') == 'maintenance' and item.get('pending') and item.get('job'):
+            # MK Dec 2026 - nothing to do by hand: its rejoin job takes it out
+            lines.append(f"Not undone yet: {item.get('node')} is still in maintenance and leaves it through the "
+                         f"OCFS2 rejoin job {item.get('job')} once its datastores are mounted again")
+        elif item.get('kind') == 'maintenance':
             lines.append(f"Not undone: {item.get('node')} is still in maintenance")
         elif item.get('kind') == 'ha_rules':
             lines.append(f"Not undone: negative affinity rules still off: {', '.join(item.get('rules') or [])}")
@@ -7170,7 +7417,9 @@ def resume_rolling_update(cluster_id):
     Continue; {"accept_quorum_risk": true} takes that one node down all the same. One paused
     by its OCFS2 domain goes on past a busy mount with {"accept_ocfs2_risk": true}, past a domain
     below three nodes only with the node name in "typed"; nothing else of the domain is
-    accepted."""
+    accepted. With accept_ocfs2_risk, "hold" ({node, code}) names the hold the admin was shown:
+    one that differs from the pause of the moment is refused (409 OCFS2_HOLD_CHANGED, with the
+    hold of now), so a yes given for one node never lets the run past another."""
     # NS Jul 2026 (CodeAnt re-scan auth-bypass/IDOR) - cluster-scoped route was missing the tenant gate
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -7231,6 +7480,13 @@ def resume_rolling_update(cluster_id):
             code, risk_node = details.get('code'), details.get('node') or state.get('current_node') or ''
             if paused_reason != ocfs2_maint.PAUSE_REASON or code not in ocfs2_maint.ACCEPTABLE:
                 return jsonify({'error': 'Only a run paused for an OCFS2 risk an admin may accept can go on anyway'}), 400
+            # MK Dec 2026 - the yes is for the hold the dialog showed: the run may have moved on to
+            # another node or another hold since, and that one nobody has seen yet
+            shown = data.get('hold')
+            if not (isinstance(shown, dict) and shown.get('node') == risk_node and shown.get('code') == code):
+                return jsonify({'error': f'The run is held for {code} on {risk_node} now, not for what was '
+                                         f'accepted: look at it and accept again',
+                                'code': 'OCFS2_HOLD_CHANGED', 'hold': {'node': risk_node, 'code': code}}), 409
             if code in ocfs2_maint.TYPED and typed != risk_node:
                 return jsonify({'error': f'Type the node name to accept {code}', 'code': 'typed'}), 400
             risk = {'add': {'ocfs2_risk_accepted': f'{risk_node}:{code}'}}
@@ -7764,6 +8020,9 @@ def get_timezones_api():
 @require_auth(perms=['admin.settings'])
 def test_ldap():
     """Test LDAP connection and optionally test user authentication"""
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     data = request.json or {}
     
     # NS: Build config from request data (for testing before save)

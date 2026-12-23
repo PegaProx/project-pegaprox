@@ -9,6 +9,10 @@ tests/test_ha_ui.py, in both layouts, as an active instance and as a standby, in
 and German. They skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
@@ -239,7 +243,7 @@ def _vdevs(page):
     return page.eval_on_selector_all('[data-zfs-vdev]', 'rows => rows.map(r => r.getAttribute("data-zfs-vdev"))')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_degraded_pool_shows_its_devices_and_its_scrub(open_app, layout):
     app = open_app(layout=layout)
     page = _modern_pool(app) if layout == 'modern' else _corporate_pool(app)

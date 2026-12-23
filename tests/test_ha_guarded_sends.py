@@ -29,6 +29,7 @@ from pegaprox.core import ha_transport as hx
 from test_ha_members import IDS, group  # noqa: F401
 from _ha_lease_harness import T, auto  # noqa: F401
 from test_ha_guard_rounds import _calls_from, _other_leader, pve
+import gevent
 
 # what this file tests is the refusal itself
 pytestmark = pytest.mark.guard_refusals
@@ -110,7 +111,7 @@ def test_a_former_leader_does_not_join_a_node(auto, seed, monkeypatch):
     monkeypatch.setattr(paramiko.SSHClient, 'connect', lambda self, *a, **k: None)
     monkeypatch.setattr(paramiko.SSHClient, 'invoke_shell', lambda self, *a, **k: shells.append(1) or MagicMock())
     monkeypatch.setattr(vms_api, 'persist_host_keys', lambda c: None)
-    monkeypatch.setattr(vms_api.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(vms_api.time, 'sleep', lambda s: gevent.sleep(0))
     m = _fake_manager()
 
     class _Sess:
@@ -228,7 +229,7 @@ def test_the_reboot_of_a_node_asks_before_its_shutdown_goes_out(auto, seed, monk
     m.nodes_in_maintenance = {'pve1': types.SimpleNamespace(status='completed')}
     m._ssh_connect = lambda ip, **k: hx.guard_client(_Client(), ip)
     monkeypatch.setitem(cluster_managers, 'c1', m)
-    monkeypatch.setattr(vms_api.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(vms_api.time, 'sleep', lambda s: gevent.sleep(0))
     _ha._guard_said.clear()
     with auto.at('a') as ha:
         r = auto.admin.post('/api/clusters/c1/nodes/pve1/action/reboot')
@@ -255,7 +256,7 @@ def test_in_a_manual_group_the_reboot_goes_out_as_before(api, seed, monkeypatch)
     m.nodes_in_maintenance = {'pve1': types.SimpleNamespace(status='completed')}
     m._ssh_connect = lambda ip, **k: hx.guard_client(client, ip)
     api.set_manager('c1', m)
-    monkeypatch.setattr(vms_api.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(vms_api.time, 'sleep', lambda s: gevent.sleep(0))
     rounds = []
     monkeypatch.setattr(_ha, 'confirm_lease', lambda *a, **k: rounds.append(a) or True)
     r = api.as_user(seed.user('root1', role='admin')).post('/api/clusters/c1/nodes/pve1/action/reboot')

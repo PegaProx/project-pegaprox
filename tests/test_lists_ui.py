@@ -9,6 +9,10 @@ once. The server side is tested in test_chart_gaps.py, test_guest_list_columns.p
 test_migrate_snapshot_check.py. Skips where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -17,6 +21,8 @@ import pytest
 
 from test_ha_ui import (CLUSTER, LANGS, VM_CONFIG, _App, _FakeServer, _blocks, _classes, _read,  # noqa: F401
                         browser)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 SHOTS = os.environ.get('PP_FEATURE_SHOTS', '')
 G = '/api/clusters/c1/vms/pve1'
@@ -199,6 +205,7 @@ def test_runtime_the_metrics_dialog_draws_gaps(open_app):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_corporate_guest_view_draws_gaps(open_app):
     app = open_app(layout='corporate')
     page = app.page
@@ -222,7 +229,13 @@ def test_runtime_the_columns_start_off_and_are_picked_per_user(open_app):
     assert _headers(app) == base[:8] + ['agent'] + base[8:]
     _columns(app, 'diskio')
     assert _headers(app) == base[:8] + ['agent', 'diskio'] + base[8:]
-    assert json.loads(page.evaluate("localStorage.getItem('pegaprox-vmcols-admin')")) == ['agent', 'diskio']
+    # kept for the account on the server (#1225), and in the browser to draw the list before it answers
+    want = {'type': True, 'node': True, 'ip': True, 'cpu': True, 'mem': True, 'disk': True, 'agent': True,
+            'diskio': True, 'pool': False, 'notes': False}
+    assert app.server.bodies['/api/user/list-columns'][-1] == {'list': 'resources', 'view': 'all', 'columns': want}
+    # this fake server does not know the route: the choice stays in the browser, marked as such for its view
+    assert json.loads(page.evaluate("localStorage.getItem('pegaprox-listcols-admin-resources')")) == {
+        'all': want, '_local': {'all': True}}
     # the picker belongs to the table view
     page.locator('button[title="Grid View"]').first.click()
     assert page.locator('[data-col-picker]').count() == 0
@@ -487,7 +500,7 @@ def _new_code():
     parts = [tables[tables.index('// LW Oct 2026 - optional columns of the guest table'):tables.index('// Resource Table Component')]]
     i = tables.index('// the optional columns, kept per user next to the sort')
     parts.append(tables[i:tables.index('const [actionLoading, setActionLoading]', i)])
-    i = tables.index('const extraColText = {')
+    i = tables.index('const colPicker = (corp) =>')
     parts.append(tables[i:tables.index('return(', i)])
     i = modals.index('// LW Oct 2026 - snapshots on local disks, read once')
     parts.append(modals[i:modals.index('// Fetch storages when target node changes', i)])

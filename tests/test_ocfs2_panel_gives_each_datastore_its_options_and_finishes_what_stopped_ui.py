@@ -46,12 +46,14 @@ def test_each_gate_follows_its_route(mod):
         'admin': {'role': 'admin', 'permissions': []},
         'storage': {'role': 'user', 'permissions': ['storage.view', 'cluster.admin', 'storage.config']},
         'plain': {'role': 'user', 'permissions': ['storage.view', 'cluster.admin']},
-        'mover': {'role': 'user', 'permissions': ['storage.view', 'cluster.admin', 'vm.migrate']},
+        'mover': {'role': 'user', 'permissions': ['storage.view', 'cluster.admin', 'vm.migrate', 'vm.stop', 'vm.start']},
+        'migrate_only': {'role': 'user', 'permissions': ['storage.view', 'cluster.admin', 'vm.migrate']},
     }
     on = {'enabled': True, 'online_grow': False, 'online_regions': True}
     cases = [('admin', False, on), ('admin', False, dict(on, online_grow=True)), ('admin', False, {'enabled': False, 'online_grow': True}),
              ('admin', True, on), ('storage', False, dict(on, online_grow=True)), ('storage', False, {'enabled': False}),
-             ('plain', False, dict(on, online_grow=True)), ('mover', False, on), ('admin', False, None)]
+             ('plain', False, dict(on, online_grow=True)), ('mover', False, on), ('migrate_only', False, on),
+             ('admin', False, None)]
     got = _js(mod, '%s.map(([u, standby, sw]) => crOcGate(%s[u], standby, sw))' % (json.dumps(cases), json.dumps(users)))
     pick = ('write', 'config', 'grow', 'fill', 'regions', 'onlineRegions', 'bundle', 'recover', 'kernels')
     rows = [tuple(g[k] for k in pick) for g in got]
@@ -68,6 +70,8 @@ def test_each_gate_follows_its_route(mod):
         (False, False, False, True, False, False, True, False, False),
         (True, False, False, False, False, True, True, False, False),
         (True, False, False, False, False, True, True, True, False),
+        # a recovery stops and starts the guests too
+        (True, False, False, False, False, True, True, False, False),
         # a status without switches is a server with everything off
         (False, False, False, True, False, False, True, False, True),
     ]
@@ -155,12 +159,12 @@ def test_a_datastore_row_reads_its_own_fields_over_what_a_module_keeps_for_it(mo
     # the row's own size wins over the module's
     assert got['s']['size_bytes'] == 100 * GIB and got['s']['region'] == 2 and got['s']['region_pref'] == 'prefer'
     assert got['opts'] == {'fill_limit': 92, 'preallocation': 'falloc', 'guest_trim': True, 'space_reclaim': 'off', 'subclusters': False,
-                           'overcommit_warn': None}
+                           'overcommit_warn': None, 'write_barrier': False, 'barrier_ack': False}
     assert got['fill'] == {'pct': 96.5, 'effective': True, 'locked': True, 'limit': 92, 'reserve': 3 * GIB}
     # without the lock's own figure the meter shows df, and locked is only what the status says
     assert got['plain'] == {'pct': 25, 'effective': False, 'locked': False, 'limit': None, 'reserve': None}
     assert got['bare'] == {'fill_limit': None, 'preallocation': '', 'guest_trim': False, 'space_reclaim': 'daily', 'subclusters': False,
-                           'overcommit_warn': None}
+                           'overcommit_warn': None, 'write_barrier': False, 'barrier_ack': False}
 
 
 # --- the wizard's picks ------------------------------------------------------------------------
@@ -389,7 +393,9 @@ def test_the_row_menu_opens_on_the_page_body_and_closes_on_a_scroll(mod):
     row = _fn(mod, 'crOcStoreView')
     gates = dict(re.findall(r"act\('([a-z]+)', ([^,]+), Icons\.", row))
     assert gates == {'options': 'gate.fill', 'rescan': 'gate.grow', 'grow': 'gate.grow && ds.can_grow === true', 'slots': 'gate.config',
-                     'fsck': 'gate.config && !(off && off.running)', 'evacuate': 'gate.config', 'remove': 'gate.remove'}
+                     'fsck': 'gate.config && !(off && off.running)', 'evacuate': 'gate.config', 'remove': 'gate.remove',
+                     # write barriers on where the look names a node without them
+                     'barrier': 'gate.config && (!!barrier || (opts.write_barrier === true && lacking.length > 0))'}
     assert 'const menu = mine ? [' in row
     # a release of a datastore not checked clean needs storage.config, which its route asks for
     assert 'const again = !!off && !off.running && gate.write && (!release || gate.config);' in row

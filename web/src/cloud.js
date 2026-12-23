@@ -1645,7 +1645,7 @@
                                 <thead><tr><th>{t('cloud.colName') || 'Name'}</th><th>{t('cloud.colType') || 'Type'}</th><th>{t('cloud.colContent') || 'Content'}</th><th>{t('cloud.colTarget') || 'Target'}</th><th>{t('cloud.colShared') || 'Shared'}</th><th>{t('cloud.colState') || 'State'}</th></tr></thead>
                                 <tbody>{list.map((s, i) => (<tr className="cloud-table-row cloud-table-row-static" key={s.storage || i}>
                                     <td><span className="cloud-table-name"><span className="cloud-table-name-icon"><Icons.HardDrive /></span>{s.storage || '—'}</span></td>
-                                    <td className="cloud-table-mono">{s.type || '—'}</td>
+                                    <td className="cloud-table-mono">{s.type || '-'}{s.type === 'cetrafs' && <> <span className="cloud-chip cloud-chip-soft" data-cloud-cetra="">{t('cetraBadge') || 'Experimental'}</span></>}</td>
                                     <td className="cloud-cell-muted">{s.content || '—'}</td>
                                     <td className="cloud-table-mono">{s.path || s.export || s.target || s.pool || s.server || '—'}</td>
                                     <td>{(Number(s.shared) === 1 || s.shared === true) ? <span className="cloud-chip cloud-chip-soft">Shared</span> : <span className="cloud-cell-muted">local</span>}</td>
@@ -2162,6 +2162,125 @@
                             <span><strong>{t('haNodeIrTitle')}</strong>: {left.join(', ')} - {t('haNodeIrCloudHint')}</span>
                         </div>
                     )}
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - cetrafs (highly experimental) on the Storage page of this preview, read only.
+        // There while GET .../storage/cetrafs/datastores names a datastore row or a storage of the
+        // plugin type (useCrCetraMenu: one storage list of Proxmox VE, no node login). The status logs
+        // in to every online node, so it is read with the button only. Hooks, cells and texts are the
+        // other layouts' (useCetrafsStatus, cetraCells, cetraItemText in datacenter.js); install, add,
+        // remove and the CetraFS menu stay in Corporate Redesigned
+        // the tones of the panel; the light theme sets darker ones for its white card (index.html.original)
+        const CLOUD_CETRA_TONE = { success: 'var(--cloud-cetra-success, #22c55e)', warning: 'var(--cloud-cetra-warning, #e0a82e)',
+                                   error: 'var(--cloud-cetra-error, #f87171)', info: 'var(--cloud-cetra-info, #60a5fa)',
+                                   neutral: 'var(--cloud-cetra-neutral, var(--cloud-text-muted, #8aa4b8))' };
+        const CLOUD_CETRA_COLS = ['node', 'cetraColKernel', 'cetraColNext', 'cetraColModule', 'cetraColScripts', 'cetraColPackages', 'cetraColMounts'];
+
+        function CloudCetrafs({ clusterId, t, authFetch }) {
+            const { user } = useAuth();
+            const view = cetraGate(user, false).view;
+            const menu = useCrCetraMenu(clusterId, authFetch, !!clusterId && !!authFetch && view);
+            const st = useCetrafsStatus(clusterId, authFetch, t);
+            if (!menu.shown) return null;
+            const data = st.data;
+            const loading = st.state === 'loading';
+            const state = data && CETRA_STATE[data.state];
+            const details = !!(data && data.details);
+            const items = cetraList(data && data.items);
+            const unknown = cetraList(data && data.unknown);
+            const rows = cetraNodeRows(data);
+            const ship = data && data.bundle;
+            const tone = (k) => (CLOUD_CETRA_TONE[k] ? { color: CLOUD_CETRA_TONE[k] } : undefined);
+            const line = { display: 'flex', alignItems: 'flex-start', gap: 8 };
+            return (
+                <div className="cloud-card cloud-table-card" data-cloud-cetrafs="" style={{ marginBottom: 16, borderLeft: `3px solid ${CLOUD_CETRA_TONE.error}` }}>
+                    <div className="cloud-toolbar">
+                        <div className="cloud-toolbar-left">
+                            <span className="cloud-toolbar-icon"><Icons.Disc className="w-4 h-4" /></span>
+                            <span className="cloud-toolbar-title">{t('cetraStatusTitle')}</span>
+                            <span className="cloud-chip cloud-chip-warn" data-cloud-cetra-badge="">{t('cetraBadge')}</span>
+                            {state && <span className="cloud-chip cloud-chip-soft" style={tone(state[1])} data-cloud-cetra-state={data.state}>{t(state[0])}</span>}
+                        </div>
+                        <div className="cloud-toolbar-right">
+                            <button type="button" className="cloud-btn cloud-btn-sm" onClick={st.read} disabled={loading} data-cloud-cetra-read="">
+                                {loading ? <span className="animate-spin" style={{ display: 'inline-flex' }}><Icons.RotateCw /></span> : <Icons.RefreshCw />}
+                                {t('cetraRead')}
+                            </button>
+                        </div>
+                    </div>
+                    <div style={{ padding: 'var(--space-md)', display: 'grid', gap: 10, fontSize: 13 }}>
+                        <div style={{ ...line, color: CLOUD_CETRA_TONE.error }} data-cloud-cetra-warn="">
+                            <span style={{ display: 'inline-flex', marginTop: 2 }}><Icons.AlertTriangle /></span>
+                            <span>
+                                <strong>{t('cetraBannerTitle')}</strong>
+                                <span className="cloud-cell-muted" style={{ display: 'block', marginTop: 2 }}>{t('cetraBannerText')}</span>
+                                <a href={CETRA_GUIDE} target="_blank" rel="noopener noreferrer" className="cloud-link-btn" data-cloud-cetra-guide="">{t('cetraGuide')}</a>
+                            </span>
+                        </div>
+                        {!data && !loading && st.state !== 'error' && <div className="cloud-cell-muted" data-cloud-cetra-not-read="">{t('cetraNotRead')}</div>}
+                        {!data && loading && <div className="cloud-cell-muted">{t('cetraReading')}</div>}
+                        {st.state === 'error' && (
+                            <div role="alert" style={tone(st.code === 'cetrafs_read_busy' ? 'warning' : 'error')} data-cloud-cetra-error={st.code || ''}>{st.err}</div>
+                        )}
+                        {/* what the cheap list knows before a read: the datastore rows and the plugin storages */}
+                        {!data && menu.datastores.length > 0 && (
+                            <div className="cloud-cell-muted" data-cloud-cetra-rows="">{t('cetraDatastoresTitle')}: {menu.datastores.map(d => d.storage).join(', ')}</div>
+                        )}
+                        {!data && menu.plugin.length > 0 && (
+                            <div className="cloud-cell-muted" data-cloud-cetra-rows="plugin">{t('cetraPluginStoragesTitle')}: {menu.plugin.join(', ')}</div>
+                        )}
+                        {items.length > 0 && (
+                            <ul style={{ display: 'grid', gap: 6, listStyle: 'none', margin: 0, padding: 0 }} data-cloud-cetra-items="">
+                                {items.map((it, i) => {
+                                    const [text, more] = cetraItemText(it, t);
+                                    return (
+                                        <li key={`${it.code}-${it.node || ''}-${it.storage || ''}-${i}`} style={line} data-cloud-cetra-item={it.code}>
+                                            <span className="cloud-chip cloud-chip-soft" style={tone(CETRA_SEV[it.severity] || 'info')}>{t(it.severity)}</span>
+                                            <span>{text}{more && <span className="cloud-table-mono cloud-cell-muted" style={{ marginLeft: 8 }}>{more}</span>}</span>
+                                        </li>
+                                    );
+                                })}
+                            </ul>
+                        )}
+                        {unknown.length > 0 && (
+                            <div style={tone('warning')} data-cloud-cetra-unknown="">
+                                <strong>{t('cetraUnknownTitle')}:</strong>{' '}
+                                {unknown.map(u => cetraUnknownText(u, t) + (u.why && details ? ` (${u.why})` : '')).join('; ')}
+                            </div>
+                        )}
+                    </div>
+                    {rows.length > 0 && (
+                        <div className="cloud-table-scroll"><table className="cloud-table" data-cloud-cetra-nodes="">
+                            <thead><tr>{CLOUD_CETRA_COLS.map(k => <th key={k}>{t(k)}</th>)}</tr></thead>
+                            <tbody>{rows.map(n => {
+                                if (!n.readable) {
+                                    return (
+                                        <tr className="cloud-table-row cloud-table-row-static" key={n.name} data-cloud-cetra-node={n.name}>
+                                            <td className="cloud-table-mono">{n.name}</td>
+                                            <td colSpan={CLOUD_CETRA_COLS.length - 1} style={tone('warning')}>{t('cetraNotReadable')}{n.error ? `: ${n.error}` : ''}</td>
+                                        </tr>
+                                    );
+                                }
+                                const c = cetraCells(n, t, ship);
+                                return (
+                                    <tr className="cloud-table-row cloud-table-row-static" key={n.name} data-cloud-cetra-node={n.name}>
+                                        <td className="cloud-table-mono">{n.name}</td>
+                                        {['kernel', 'next', 'module', 'scripts', 'pkgs', 'mounts'].map(k => (
+                                            <td key={k} className={k === 'kernel' || k === 'next' ? 'cloud-table-mono' : undefined}
+                                                style={tone(c[k][1])} data-cloud-cetra-cell={k}>{c[k][0]}</td>
+                                        ))}
+                                    </tr>
+                                );
+                            })}</tbody>
+                        </table></div>
+                    )}
+                    {data && cetraStoreLines(data, t).map(([k, label, text]) => (
+                        <div key={k} className="cloud-table-note" data-cloud-cetra-stores={k}><strong>{label}:</strong> {text}</div>
+                    ))}
+                    {data && !details && <div className="cloud-table-note" data-cloud-cetra-public="">{t('cetraPublicNote')}</div>}
+                    <div className="cloud-table-note" data-cloud-cetra-where="">{t('cloudCetraElsewhere')}</div>
                 </div>
             );
         }
@@ -2693,7 +2812,7 @@
                         body = <div className="cloud-mounted"><CloudHaNodeNotes clusterId={cid} t={t} authFetch={authFetch} /><ProxmoxHaSection clusterId={cid} /></div>;
                         break;
                     case 'storage':
-                        body = <div className="cloud-mounted"><DatastoreTab clusterId={cid} addToast={addToast} sharedDatastoreData={clusterDatastores} /></div>;
+                        body = <div className="cloud-mounted"><CloudCetrafs clusterId={cid} t={t} authFetch={authFetch} /><DatastoreTab clusterId={cid} addToast={addToast} sharedDatastoreData={clusterDatastores} /></div>;
                         break;
                     case 'mappings':
                         body = <div className="cloud-mounted">{cid && <ResourceMappingsSection clusterId={cid} addToast={addToast} />}</div>;

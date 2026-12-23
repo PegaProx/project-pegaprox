@@ -23,6 +23,24 @@ from pegaprox.core.db import get_db
 from pegaprox.globals import vmware_managers
 
 
+# MK Dec 2026 - the socket layer refuses a timeout past about 9.2e9 s (it counts in
+# nanoseconds), and with 1e100 set every SOAP connect failed; a day is long enough for any read
+SOAP_TIMEOUT_MAX = 86400.0
+
+
+def _soap_call_timeout() -> float:
+    """Seconds a SOAP call may go without a byte from the host (PEGAPROX_VMWARE_SOAP_TIMEOUT,
+    default 300). A value that is no positive number keeps the default, one above
+    SOAP_TIMEOUT_MAX counts as that."""
+    try:
+        value = float(os.environ.get('PEGAPROX_VMWARE_SOAP_TIMEOUT', '').strip() or 300)
+    except ValueError:
+        return 300.0
+    if not 0 < value < float('inf'):
+        return 300.0
+    return min(value, SOAP_TIMEOUT_MAX)
+
+
 def esxi_target_refusal(host, allow_loopback: bool = True) -> str:
     """Why PegaProx will not dial an ESXi host somebody typed in, or '' when it may.
 
@@ -298,13 +316,18 @@ class VMwareManager:
             
             logging.debug(f"[VMware:{self.id}] SOAP connecting to {self.host}:{self.port}")
             
+            # MK Dec 2026 - and pyVmomi sets no socket timeout of its own without
+            # httpConnectionTimeout: a host that keeps TCP up but lets its API hang held every
+            # SOAP call for good, and every push and keepalive after it opened another one.
+            # Generous, a large inventory takes its time to answer; it only has to end.
             self._si = SmartConnect(
                 host=self.host,
                 user=self.username,
                 pwd=self.password,
                 port=self.port,
                 sslContext=ssl_context,
-                disableSslCertValidation=(not self.ssl_verify)
+                disableSslCertValidation=(not self.ssl_verify),
+                httpConnectionTimeout=_soap_call_timeout(),
             )
             # every *_Task and guest operation asks the guard of an automatic group (#625)
             from pegaprox.core import ha_transport
@@ -372,8 +395,15 @@ class VMwareManager:
             container_view = self._soap_content.viewManager.CreateContainerView(
                 container, view_type, recursive
             )
-            objects = container_view.view
-            container_view.Destroy()
+            # MK Dec 2026 - a read that timed out left the view on the host, and every retry
+            # made one more for the life of the session
+            try:
+                objects = container_view.view
+            finally:
+                try:
+                    container_view.Destroy()
+                except Exception as e:
+                    logging.debug(f"[VMware:{self.id}] SOAP container view not destroyed: {e}")
             return objects
         except Exception as e:
             err = str(e)
@@ -644,7 +674,9 @@ class VMwareManager:
                             elif hasattr(dev.backing, 'deviceName'):
                                 network_name = dev.backing.deviceName or ''
                         
+                        # MK Dec 2026 - the device key: a network change names the NIC by it, 0 is the first one
                         nics[dev.key] = {
+                            'key': dev.key,
                             'type': nic_type,
                             'pve_model': pve_model,
                             'mac_address': mac,
@@ -1165,7 +1197,10 @@ class VMwareManager:
                 'soap': True,
             }}
         except Exception as e:
-            return {'error': getattr(e, 'msg', None) or str(e)}
+            # MK Dec 2026 - the answer goes out of the login check route: the kind of fault,
+            # what it said in the log
+            logging.warning(f"[VMware:{self.id}] guest state of {vm_id}: {getattr(e, 'msg', None) or e}")
+            return {'error': f"the ESXi API call failed ({type(e).__name__.rsplit('.', 1)[-1]})"}
 
     def mount_tools_installer(self, vm_id: str) -> dict:
         """The installer CD of the ESXi guest tools into the guest (the way back of a migration

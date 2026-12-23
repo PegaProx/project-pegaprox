@@ -402,6 +402,1733 @@
             );
         }
 
+        // LW Dec 2026 - cetrafs, a shared-disk filesystem that PegaProx mounts on the nodes itself,
+        // with Proxmox VE seeing a directory storage; highly experimental in PegaProx (docs/cetrafs.md).
+        // The form checks are the server's (core/cetrafs.py check_device, check_storeid, add_params)
+        const CETRA_GUIDE = 'https://github.com/PegaProx/project-pegaprox/blob/main/docs/cetrafs.md';
+        const CETRA_DEV_BYID = /^\/dev\/disk\/by-id\/(?:wwn-|scsi-|dm-uuid-mpath-|dm-name-)[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
+        const CETRA_DEV_MAPPER = /^\/dev\/mapper\/[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+        const CETRA_STOREID = /^[a-z][a-z0-9_.-]{0,62}[a-z0-9]$/;
+        // what the install puts on a node; the upstream plugin is only read, never installed
+        const CETRA_PACKAGES = ['cetrafs-dkms', 'cetrafs-tools'];
+        const CETRA_PLUGIN_PACKAGE = 'pve-storage-cetrafs';
+        const CETRA_SNAPSHOT = [['qcow2', 'cetraSnapQcow2', 'cetraSnapQcow2Hint'], ['volume-chain', 'cetraSnapChain', 'cetraSnapChainHint']];
+        const CETRA_PREALLOC = [['metadata', 'cetraPreMetadata', 'cetraPreMetadataHint'], ['off', 'cetraPreOff', 'cetraPreOffHint'],
+                                ['falloc', 'cetraPreFalloc', 'cetraPreFallocHint'], ['full', 'cetraPreFull', 'cetraPreFullHint']];
+        // PVE makes each overlay of a volume chain with the storage's preallocation: these two would
+        // reserve the whole disk again for every snapshot
+        const CETRA_PREALLOC_NOT_CHAIN = ['falloc', 'full'];
+
+        function cetraDeviceOk(v) {
+            return typeof v === 'string' && v.length <= 256 && !v.includes('..') && v !== '/dev/mapper/control'
+                && (CETRA_DEV_BYID.test(v) || CETRA_DEV_MAPPER.test(v));
+        }
+        // a datastore id is a unit instance and a file name as well; bundle.conf is the stamp
+        const cetraIdOk = (v) => typeof v === 'string' && CETRA_STOREID.test(v) && v !== 'bundle';
+        const cetraNodeList = (v) => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
+
+        // the key of what keeps the form from going out, '' when nothing does
+        function cetraFormProblem(s, storages) {
+            if (s.experimental_ack !== true) return 'cetraAckFirst';
+            if (!cetraIdOk(s.storage)) return 'cetraIdBad';
+            if ((storages || []).some(x => x.storage === s.storage)) return 'cetraIdTaken';
+            if (!s.device) return 'cetraDeviceNeeded';
+            if (!cetraDeviceOk(s.device)) return 'cetraDeviceBad';
+            if (s.snapshot_mode === 'volume-chain' && CETRA_PREALLOC_NOT_CHAIN.includes(s.preallocation)) return 'cetraPreChainNo';
+            return '';
+        }
+
+        // the body of POST .../storage/cetrafs/datastores. No node ticked leaves nodes out: the
+        // server takes every online node that has the module then
+        function cetraBody(s) {
+            const out = { experimental_ack: s.experimental_ack === true, storage: s.storage, device: s.device,
+                          snapshot_mode: s.snapshot_mode === 'volume-chain' ? 'volume-chain' : 'qcow2',
+                          preallocation: CETRA_PREALLOC.some(p => p[0] === s.preallocation) ? s.preallocation : 'metadata' };
+            const nodes = cetraNodeList(s.nodes);
+            if (nodes.length) out.nodes = nodes;
+            // LW Dec 2026 - the volume the guided add listed or formatted: the server refuses another one at the path
+            if (typeof s.volume === 'string' && CETRA_UUID.test(s.volume)) out.uuid = s.volume;
+            return out;
+        }
+
+        // LW Dec 2026 - the guided add of a datastore, in this order; the format only for an empty LUN
+        const CETRA_WIZ_STEPS = ['nodes', 'lun', 'check', 'format', 'add'];
+        // a LUN of GET .../luns that can be picked: a cetrafs volume no datastore uses yet, or an empty one
+        const CETRA_LUN_PICK = ['cetrafs', 'empty'];
+        const CETRA_WWID = /^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$/;
+        // the labels mkfs.cetra takes, as the format route checks them
+        const CETRA_LABEL = /^[A-Za-z0-9_.-]{1,32}$/;
+        const CETRA_UUID = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
+
+        // whether a node of the status can take a datastore now, by what the add checks there first:
+        // the kernel, a module for it, both packages and the node scripts of this PegaProx. state is
+        // ready, install (missing names what the install brings), kernel, unread or unknown. Without
+        // cluster.admin the status has flags where the full one has facts (core/cetrafs.py public_view)
+        function cetraWizNode(n, ship) {
+            if (!n || typeof n !== 'object' || n.readable !== true) return { state: 'unread', missing: [] };
+            const full = !!n.module && typeof n.module === 'object';
+            const pk = n.packages && typeof n.packages === 'object' ? n.packages : {};
+            const pkg = (p) => (full ? (pk[p] && typeof pk[p] === 'object' ? pk[p].installed : undefined) : pk[p]);
+            let mod = n.module_ready;
+            let scripts = n.bundle_current;
+            if (full) {
+                // module_ready and bundle_current of core/cetrafs.py
+                const built = n.dkms && typeof n.dkms === 'object' ? n.dkms.running : undefined;
+                const m = n.module;
+                mod = m.loaded === true || built === true || m.file === true ? true
+                    : m.loaded === false && built === false && m.file === false ? false : null;
+                const b = n.bundle;
+                scripts = !b || typeof b !== 'object' || !ship || typeof ship !== 'object' || ship.sha256 == null ? null
+                    : !!(b.present && b.version === ship.version && b.sha256 === ship.sha256);
+            }
+            // the install refuses such a node: nothing it brings would help
+            if (n.kernel_supported === false) return { state: 'kernel', missing: [] };
+            const missing = CETRA_PACKAGES.filter(p => pkg(p) === false);
+            if (mod === false && !missing.includes('cetrafs-dkms')) missing.push('module');
+            if (scripts === false) missing.push('scripts');
+            if (missing.length) return { state: 'install', missing };
+            if (n.kernel_supported !== true || CETRA_PACKAGES.some(p => pkg(p) !== true) || mod !== true || scripts !== true) {
+                return { state: 'unknown', missing: [] };
+            }
+            return { state: 'ready', missing: [] };
+        }
+
+        // why a LUN cannot be picked for `count` nodes, '' when it can: blocked (its reasons say why),
+        // path (no stable path came with it) or writers (too small for that many nodes to write)
+        function cetraWizLunWhy(l, count) {
+            if (!l || !CETRA_LUN_PICK.includes(l.state)) return 'blocked';
+            if (!cetraDeviceOk(l.path)) return 'path';
+            if (Number.isInteger(l.max_writers) && l.max_writers < count) return 'writers';
+            return '';
+        }
+
+        // the node the CAW check runs on: the first picked one that sees the LUN
+        function cetraWizCawNode(lun, picked) {
+            const seen = lun && Array.isArray(lun.seen_on) ? lun.seen_on : null;
+            return picked.find(n => !seen || seen.includes(n)) || '';
+        }
+
+        // the step before or after this one; the format is passed by unless the LUN is an empty one
+        function cetraWizMove(step, dir, empty) {
+            let i = CETRA_WIZ_STEPS.indexOf(step) + dir;
+            while (CETRA_WIZ_STEPS[i] === 'format' && !empty) i += dir;
+            return CETRA_WIZ_STEPS[Math.min(Math.max(i, 0), CETRA_WIZ_STEPS.length - 1)];
+        }
+
+        // the body of POST .../luns/<wwid>/format, null until the WWID is typed exactly as the LUN
+        // has it and the label is one mkfs.cetra takes (none is fine)
+        function cetraFormatBody(wwid, nodes, typed, label) {
+            if (typeof wwid !== 'string' || !CETRA_WWID.test(wwid) || typed !== wwid) return null;
+            if (!Array.isArray(nodes) || !nodes.length) return null;
+            if (label && !CETRA_LABEL.test(label)) return null;
+            const out = { nodes: [...nodes], experimental_ack: true, confirm: wwid };
+            if (label) out.label = label;
+            return out;
+        }
+
+        // every PP_ERR code of the install script (core/cetrafs.py _INSTALL_ERRORS) and the ones the
+        // route sets per node. A code not in here is shown as it came
+        const CETRA_INSTALL_ERR = {
+            'not-a-proxmox-node': 'cetraErrNotPve', 'pve-too-old': 'cetraErrPveOld', 'kernel-unsupported': 'cetraErrKernel',
+            'other-source': 'cetraErrOtherSource', 'curl-missing': 'cetraErrCurl', 'gpg-missing': 'cetraErrGpg',
+            'key-fetch-failed': 'cetraErrKeyFetch', 'key-unreadable': 'cetraErrKeyRead', 'key-not-single': 'cetraErrKeyCount',
+            'key-fingerprint-mismatch': 'cetraErrKeyFpr', 'key-dearmor-failed': 'cetraErrKeyConvert',
+            'keyring-write-failed': 'cetraErrKeyring', 'source-write-failed': 'cetraErrSourceWrite',
+            'repo-unreadable': 'cetraErrRepo', 'other-origin': 'cetraErrOrigin', 'managed-source-other': 'cetraErrManagedSource',
+            'headers-missing': 'cetraErrHeaders', 'headers-install-failed': 'cetraErrHeadersInstall',
+            'apt-install-failed': 'cetraErrApt', 'dkms-build-failed': 'cetraErrDkms', 'no-temp-dir': 'cetraErrTemp',
+            'bundle-failed': 'cetraErrBundle',
+            offline: 'cetraErrOffline', no_login: 'cetraErrNoLogin', timeout: 'cetraErrTimeout', not_started: 'cetraErrNotStarted', unexpected: 'cetraErrUnfinished',
+        };
+        // these two carry the why (the SSH error, the exit code) in the server's text
+        const CETRA_ERR_RAW = ['no_login', 'unexpected'];
+        // the writer of the node scripts (core/cetrafs.py _BUNDLE_ERRORS) and what the routes set per node
+        const CETRA_BUNDLE_ERR = {
+            'no-manifest': 'cetraBunErrManifest', 'manifest-format': 'cetraBunErrFormat', 'manifest-cut': 'cetraBunErrCut',
+            'path-refused': 'cetraBunErrPath', checksum: 'cetraBunErrChecksum', 'link-refused': 'cetraBunErrLink',
+            'write-failed': 'cetraBunErrWrite', 'daemon-reload-failed': 'cetraBunErrReload', 'no-temp-dir': 'cetraErrTemp',
+            offline: 'cetraErrOffline', no_login: 'cetraErrNoLogin', timeout: 'cetraBunErrTimeout', unexpected: 'cetraBunErrUnfinished',
+        };
+        // one step of a datastore on one node (core/cetrafs.py _NODE_ERRORS) and what the flows set
+        const CETRA_NODE_ERR = {
+            'no-request': 'cetraNodeErrRequest', 'bad-id': 'cetraNodeErrId', 'device-path': 'cetraNodeErrPath',
+            'conf-invalid': 'cetraNodeErrConf', 'bundle-missing': 'cetraNodeErrBundle', 'conf-dir': 'cetraNodeErrConfDir',
+            'write-failed': 'cetraNodeErrWrite', 'enable-failed': 'cetraNodeErrEnable', 'conf-missing': 'cetraNodeErrConfMissing',
+            'start-failed': 'cetraNodeErrStart', 'still-mounted': 'cetraNodeErrBusy', mounted: 'cetraNodeErrMounted',
+            'disable-failed': 'cetraNodeErrDisable',
+            no_login: 'cetraErrNoLogin', timeout: 'cetraNodeErrTimeout', unexpected: 'cetraNodeErrUnfinished',
+        };
+        // what keeps a node from taking a datastore (core/cetrafs_flows.py precheck). The server's
+        // text comes along where it names what was found (a kernel, a filesystem, a mountpoint)
+        const CETRA_REFUSAL = {
+            node_unreadable: 'cetraRefNodeUnread', kernel_unsupported: 'cetraRefKernel', module_missing: 'cetraRefModule',
+            scripts_outdated: 'cetraRefScripts', check_failed: 'cetraRefCheck', device_missing: 'cetraRefNoDevice',
+            not_cetrafs: 'cetraRefNotCetrafs', uuid_elsewhere: 'cetraRefUuidElsewhere', uuid_differs: 'cetraRefUuidDiffers',
+            uuid_changed: 'cetraRefUuidChanged', device_in_use: 'cetraRefInUse', mountpoint_busy: 'cetraRefMountpoint',
+            conf_exists: 'cetraRefConf',
+        };
+        const CETRA_REFUSAL_RAW = ['node_unreadable', 'kernel_unsupported', 'check_failed', 'not_cetrafs', 'uuid_elsewhere',
+                                   'uuid_differs', 'uuid_changed', 'device_in_use', 'mountpoint_busy'];
+        // what still uses a datastore that is to go (the remove asks ocfs2_flows._references)
+        const CETRA_IN_USE = {
+            storage_has_volumes: 'cetraRmVolumes', guest_uses_storage: 'cetraRmGuests', backup_job_uses_storage: 'cetraRmBackups',
+            ha_resource_uses_storage: 'cetraRmHa', refs_unreadable: 'cetraRmUnread',
+        };
+        // an add or a remove that did not go, by its error_code; a step that failed has its own words
+        const CETRA_CHANGE_ERR = {
+            cetrafs_bad_request: 'cetraBadRequest', cetrafs_experimental_needs_ack: 'cetraAckFirst',
+            cetrafs_storage_exists: 'cetraAddExists', cetrafs_node_offline: 'cetraAddOffline', cetrafs_no_node: 'cetraAddNoNode',
+            cetrafs_precheck_failed: 'cetraAddRefused', cetrafs_datastore_busy: 'cetraChangeBusy',
+            cetrafs_bundle_unreadable: 'cetraBundleUnread', cetrafs_pve_unreadable: 'cetraPveUnread',
+            cetrafs_not_a_datastore: 'cetraRmNotOurs', cetrafs_plugin_storage: 'cetraRmPlugin',
+            cetrafs_node_unreachable: 'cetraRmUnreachable', cetrafs_in_use: 'cetraRmInUse', cetrafs_busy: 'cetraRmBusy',
+        };
+        const CETRA_FAIL_STEP = {
+            'add:mount': 'cetraAddFailMount', 'add:storage': 'cetraAddFailStorage', 'add:verify': 'cetraAddFailVerify',
+            'remove:disable': 'cetraRmFailDisable', 'remove:stop': 'cetraRmFailStop', 'remove:storage': 'cetraRmFailStorage',
+            'remove:drop': 'cetraRmFailDrop',
+        };
+        // refused before anything was changed: said as a warning, a step that failed as an error
+        const CETRA_NOTHING_DONE = ['cetrafs_bad_request', 'cetrafs_experimental_needs_ack', 'cetrafs_storage_exists',
+                                    'cetrafs_node_offline', 'cetrafs_no_node', 'cetrafs_precheck_failed', 'cetrafs_datastore_busy',
+                                    'cetrafs_not_a_datastore', 'cetrafs_plugin_storage', 'cetrafs_node_unreachable',
+                                    'cetrafs_in_use', 'cetrafs_busy'];
+        const CETRA_CAW_ERR = {
+            'no-device': 'cetraCawErrNoDevice', 'device-path': 'cetraCawErrPath', 'device-missing': 'cetraCawErrMissing',
+            'tools-missing': 'cetraCawErrTools', 'module-missing': 'cetraCawErrModule', 'probe-timeout': 'cetraCawErrTimeout',
+            unexpected: 'cetraCawErrUnfinished',
+        };
+        const CETRA_CAW = { yes: ['cetraCawYes', 'success'], no: ['cetraCawNo', 'warning'], unknown: ['cetraCawUnknown', 'neutral'] };
+        // the stopped: line of a mount's info (the module's reasons)
+        const CETRA_WHY = { lease: 'cetraWhyLease', fenced: 'cetraWhyFenced', error: 'cetraWhyError', device_gone: 'cetraWhyDeviceGone',
+                            corruption: 'cetraWhyCorruption', manual: 'cetraWhyManual' };
+        const CETRA_WHAT = { storages: 'cetraWhatStorages', node: 'cetraWhatNode', 'storage.cfg': 'cetraWhatCfg', confs: 'cetraWhatConfs',
+                             bundle: 'cetraWhatBundle', kernel: 'cetraWhatKernel', next_kernel: 'cetraWhatNextKernel',
+                             module: 'cetraWhatModule', unit: 'cetraWhatUnit',
+                             mounts: 'cetraWhatMounts', mount: 'cetraWhatMount' };
+        const CETRA_STATE = { ok: ['cetraStateOk', 'success'], critical: ['cetraStateCritical', 'error'], warning: ['cetraStateWarning', 'warning'],
+                              unknown: ['cetraStateUnknown', 'warning'], unused: ['cetraStateUnused', 'neutral'] };
+        const CETRA_SEV = { critical: 'error', warning: 'warning', info: 'info' };
+        const CETRA_MOUNT_MISSING = { unit_failed: 'cetraItemMountFailed', not_mounted: 'cetraItemMountNot', no_conf: 'cetraItemMountNoConf' };
+        const CETRA_MOUNT_WAITING = { registration: 'cetraItemWaitReg', starting: 'cetraItemWaitStart' };
+        const CETRA_SCRIPTS_WHY = { missing: 'cetraItemScriptsMissing', version: 'cetraItemScriptsVersion', changed: 'cetraItemScriptsChanged' };
+        const cetraWhy = (r, t) => t(CETRA_WHY[r] || 'cetraWhyUnknown');
+        const cetraList = (v) => (Array.isArray(v) ? v : []);
+
+        // a code of one of the maps above in words, the server's text where the code is not known
+        function cetraCodeWords(map, r, t) {
+            const key = map[r && r.error_code];
+            if (!key) return r && r.error_code ? `${r.error_code}${r.error ? `: ${r.error}` : ''}` : String((r && r.error) || '');
+            return t(key) + (CETRA_ERR_RAW.includes(r.error_code) && r.error ? ` (${r.error})` : '');
+        }
+
+        // [what to show, the server's own words when they add something] for one node of an install
+        function cetraInstallLine(r, t) {
+            if (r.success) {
+                const done = crFill(t(r.already_installed ? 'cetraAlreadyAs' : 'cetraInstalledAs'), { version: r.version || '?', kernel: r.kernel || '?' });
+                const b = r.bundle && typeof r.bundle === 'object' ? r.bundle : null;
+                return [b && b.ok ? `${done}; ${crFill(t('cetraScriptsSent'), { version: b.version ?? '?' })}` : done, ''];
+            }
+            // the packages went in, the node scripts did not: the writer says why
+            if (r.error_code === 'bundle-failed') return [`${t('cetraErrBundle')} ${cetraCodeWords(CETRA_BUNDLE_ERR, r.bundle || {}, t)}`, ''];
+            const key = CETRA_INSTALL_ERR[r.error_code];
+            if (!key) return [`${r.error_code || '?'}${r.error ? `: ${r.error}` : ''}`, ''];
+            // LW Dec 2026 - a failed upgrade went back to the version the node had
+            const back = typeof r.restored === 'string' && r.restored ? `; ${crFill(t('cetraRestored'), { version: r.restored })}` : '';
+            return [t(key) + back, CETRA_ERR_RAW.includes(r.error_code) && r.error ? String(r.error) : ''];
+        }
+
+        // LW Dec 2026 - under a node that installed: what came of proxmox-default-headers and of
+        // the build for its newest kernel, [code, words, warn] each
+        function cetraInstallNotes(r, t) {
+            const notes = [];
+            const dh = r.default_headers;
+            if (dh === 'missing') notes.push(['headers-missing', t('cetraHeadersMissing'), true]);
+            else if (dh === 'held') notes.push(['headers-held', t('cetraHeadersHeld'), true]);
+            else if (dh === 'late') notes.push(['headers-late', t('cetraHeadersLate'), true]);
+            else if (dh === 'unavailable' || dh === 'failed') notes.push([`headers-${dh}`, t('cetraHeadersFailed'), true]);
+            for (const k of Array.isArray(r.built_also) ? r.built_also : []) notes.push(['built', crFill(t('cetraBuiltAlso'), { kernel: k }), false]);
+            for (const k of Array.isArray(r.not_built) ? r.not_built : []) notes.push(['not-built', crFill(t('cetraNotBuiltFor'), { kernel: k }), true]);
+            return notes;
+        }
+
+        function cetraCawError(res, t) {
+            const key = CETRA_CAW_ERR[res.error_code];
+            if (key) return t(key) + (res.error_code === 'unexpected' && res.error ? ` (${res.error})` : '');
+            return res.error_code ? `${res.error_code}${res.error ? `: ${res.error}` : ''}` : '';
+        }
+
+        // LW Dec 2026 - a format that did not go (POST .../luns/<wwid>/format), by its error_code; a
+        // failed one by its step. Refused ones changed nothing
+        const CETRA_FMT_ERR = {
+            cetrafs_experimental_needs_ack: 'cetraAckFirst', cetrafs_bad_request: 'cetraBadRequest',
+            cetrafs_node_offline: 'dcCetraWizFmtOffline', cetrafs_lun_not_empty: 'dcCetraWizFmtNotEmpty',
+            cetrafs_lun_in_use: 'dcCetraWizFmtInUse', cetrafs_lun_unseen: 'dcCetraWizFmtUnseen',
+            cetrafs_lun_changed: 'dcCetraWizFmtChanged', cetrafs_lun_unread: 'dcCetraWizFmtUnread',
+            cetrafs_lun_unfit: 'dcCetraWizFmtUnfit', cetrafs_datastore_busy: 'cetraChangeBusy',
+            cetrafs_rows_unreadable: 'crCetraRsRowsUnread', cetrafs_pve_unreadable: 'cetraPveUnread',
+        };
+        const CETRA_FMT_STEP = { check: 'dcCetraWizFmtFailCheck', dry: 'dcCetraWizFmtFailDry', mkfs: 'dcCetraWizFmtFailMkfs',
+                                 read: 'dcCetraWizFmtFailRead' };
+        // the LUN is not what the list showed any more: it is read again before another try
+        const CETRA_FMT_REREAD = ['cetrafs_lun_not_empty', 'cetrafs_lun_in_use', 'cetrafs_lun_unseen', 'cetrafs_lun_changed',
+                                  'cetrafs_lun_unread', 'cetrafs_lun_unfit'];
+
+        // whether a failed format wrote to the LUN: no, maybe, yes
+        const CETRA_FMT_WRITTEN = { no: 'dcCetraWizFmtWroteNo', maybe: 'dcCetraWizFmtWroteMaybe', yes: 'dcCetraWizFmtWroteYes' };
+
+        // what such a format says: the headline, the server's reason and the reasons per node, the
+        // lines of the node, and reread when the LUNs have to be read before the next try (the LUN
+        // changed, mkfs.cetra may have written, or no answer came and it may still run)
+        function cetraFormatOutcome(data, res, t) {
+            const d = data && typeof data === 'object' ? data : {};
+            const code = typeof d.error_code === 'string' ? d.error_code : '';
+            const step = typeof d.step === 'string' ? d.step : '';
+            const out = { code, step, tone: code === 'cetrafs_format_failed' ? 'error' : 'warning', head: '', lines: [], log: [], reread: false };
+            // no answer, or one without a code of the route (a proxy, a timeout): it may still run. A 200
+            // that is no success:true (its body cut off, say) does not tell either: the format may have run
+            if (!res || (!code && (res.ok || res.status >= 500))) {
+                const head = d.error ? String(d.error) : t(res && res.ok ? 'dcCetraWizFmtUnclear' : 'dcCetraWizFmtNoAnswer');
+                return { ...out, tone: 'error', head, reread: true };
+            }
+            if (code === 'cetrafs_format_failed') {
+                out.head = t(CETRA_FMT_STEP[step] || 'dcCetraWizFmtFailed');
+                // formatted says whether mkfs.cetra wrote (null: it may have); without it the step does,
+                // the check and the dry run write nothing
+                const wrote = d.formatted === false ? 'no' : d.formatted === true ? 'yes' : d.formatted === null ? 'maybe'
+                    : step === 'check' || step === 'dry' ? 'no' : step === 'read' ? 'yes' : 'maybe';
+                out.lines.push({ code: 'written', node: '', text: t(CETRA_FMT_WRITTEN[wrote]) });
+                out.reread = wrote !== 'no';
+            } else if (CETRA_FMT_ERR[code]) {
+                out.head = crFill(t(CETRA_FMT_ERR[code]), { nodes: cetraList(d.nodes).join(', ') || '-' });
+                out.reread = CETRA_FMT_REREAD.includes(code);
+            } else {
+                out.head = String(d.error || t('dcCetraWizFmtFailed'));
+            }
+            if ((code === 'cetrafs_format_failed' || code === 'cetrafs_bad_request') && d.error) out.lines.unshift({ code: 'reason', node: '', text: String(d.error) });
+            for (const r of cetraList(d.reasons)) {
+                if (r && typeof r === 'object') out.lines.push({ code: String(r.code || ''), node: String(r.node || ''), text: String(r.text || r.code || '') });
+            }
+            out.log = cetraList(d.log).slice(0, 30).map(String);
+            return out;
+        }
+
+        // [text, detail] of one status item in this language. node, storage, storages, nodes,
+        // reason, unit, count and source come in every answer; kernels, devices, versions and the
+        // bundle versions only in the one for cluster.admin. An item code this page does not know
+        // keeps the server's text
+        function cetraItemText(it, t) {
+            const a = it && it.args && typeof it.args === 'object' ? it.args : {};
+            const joined = (x) => (Array.isArray(x) && x.length ? x.join(', ') : '');
+            const v = {
+                node: it.node || '-',
+                storage: it.storage || '-',
+                storages: joined(a.storages) || it.storage || '-',
+                nodes: joined(a.nodes) || '-',
+                reason: cetraWhy(a.reason, t),
+                count: a.count != null ? a.count : '?',
+                unit: a.unit || '-',
+                kernel: a.kernel || '?',
+                active: a.active != null ? a.active : '?',
+                total: a.total != null ? a.total : '?',
+            };
+            const kern = a.kernel ? crFill(t('cetraKernelIs'), { kernel: a.kernel }) : '';
+            const dev = a.device || a.target ? crFill(t('cetraMountIs'), { device: a.device || '?', target: a.target || '?' }) : '';
+            switch (it.code) {
+                case 'cetrafs_experimental': return [t('cetraItemExperimental'), ''];
+                case 'cetrafs_kernel_unsupported': return [crFill(t('cetraItemKernel'), v), kern];
+                case 'cetrafs_next_kernel_unsupported':
+                    // the kernel goes only to cluster.admin: without it the advice names no command
+                    return [crFill(t(a.reason !== 'not_built' ? 'cetraItemNextRange'
+                        : a.kernel ? 'cetraItemNextBuilt' : 'cetraItemNextBuiltAny'), v), kern];
+                case 'cetrafs_module_missing': return [crFill(t('cetraItemModule'), v), kern];
+                case 'cetrafs_version_mixed': {
+                    const vs = a.versions && typeof a.versions === 'object' ? a.versions : {};
+                    return [crFill(t('cetraItemVersions'), v), Object.keys(vs).sort().map(n => `${n} ${vs[n]}`).join(', ')];
+                }
+                case 'cetrafs_mount_missing': return [crFill(t(CETRA_MOUNT_MISSING[a.reason] || 'cetraItemMountNot'), v), ''];
+                case 'cetrafs_mount_waiting': return [crFill(t(CETRA_MOUNT_WAITING[a.reason] || 'cetraItemWaitStart'), v), ''];
+                case 'cetrafs_scripts_outdated':
+                    return [crFill(t(CETRA_SCRIPTS_WHY[a.reason] || 'cetraItemScriptsChanged'), v),
+                            a.want != null ? crFill(t('cetraBundleHaveWant'), { have: a.have ?? '-', want: a.want }) : ''];
+                case 'cetrafs_mount_stopped': return [crFill(t('cetraItemStopped'), v), dev];
+                case 'cetrafs_mount_hung': return [crFill(t('cetraItemHung'), v), dev];
+                // LW Dec 2026 - the paths of the multipath map under a mount (dm status)
+                case 'cetrafs_paths_down': return [crFill(t('cetraItemPathsDown'), v), dev];
+                case 'cetrafs_paths_degraded': return [crFill(t('cetraItemPathsDegraded'), v), dev];
+                case 'cetrafs_corruptions': return [crFill(t('cetraItemCorrupt'), v), dev];
+                case 'cetrafs_plugin_storage': return [crFill(t('cetraItemPluginStorage'), v), a.source === 'storage.cfg' ? t('cetraOnlyInCfg') : ''];
+                default: return [String(it.text || it.code || ''), ''];
+            }
+        }
+
+        function cetraUnknownText(u, t) {
+            const what = CETRA_WHAT[u.what] ? t(CETRA_WHAT[u.what]) : String(u.what || '');
+            return u.node ? `${u.node}: ${what}` : what;
+        }
+
+        const cetraFlag = (v, t, on, off, offTone = 'warning') => (v === true ? [t(on), 'success']
+            : v === false ? [t(off), offTone] : [t('cetraNotReadable'), 'neutral']);
+
+        function cetraMountState(m, t) {
+            // its info did not answer: the module waits for the device
+            if (m.hung === true) return [t('cetraMountHung'), 'error'];
+            if (m.fenced === true) return [`${t('cetraMountStopped')} (${cetraWhy(m.stopped, t)})`, 'error'];
+            if (m.fenced === false) return [t('cetraMountRunning'), 'success'];
+            return [t('cetraMountStateUnread'), 'neutral'];
+        }
+
+        // the node scripts of a node against the ones this PegaProx ships (ship, the answer's bundle).
+        // A node without a datastore needs none, so missing ones are a warning only where it has one
+        function cetraScriptsCell(n, full, ship, t) {
+            const uses = full ? !!(n.confs && typeof n.confs === 'object' && Object.keys(n.confs).length)
+                : Array.isArray(n.datastores) && n.datastores.length > 0;
+            const off = uses ? 'warning' : 'neutral';
+            if (!full) {
+                return n.bundle_current === true ? [t('cetraScriptsCurrent'), 'success']
+                    : n.bundle_current === false ? [t('cetraScriptsOld'), off] : [t('cetraNotReadable'), 'neutral'];
+            }
+            const b = n.bundle;
+            if (!b || typeof b !== 'object') return [t('cetraNotReadable'), 'neutral'];
+            if (!b.present) return [t('cetraScriptsNone'), off];
+            const ver = crFill(t('cetraScriptsVersion'), { version: b.version ?? '?' });
+            if (!ship || typeof ship !== 'object' || ship.sha256 == null) return [ver, 'neutral'];
+            if (b.version === ship.version && b.sha256 === ship.sha256) return [ver, 'success'];
+            return [`${ver} (${t(b.version === ship.version ? 'cetraScriptsChanged' : 'cetraScriptsOld')})`, off];
+        }
+
+        // the cells of one node of the status, [text, tone] each. The answer without details has
+        // flags where the full one has kernels and versions (core/cetrafs.py public_view)
+        function cetraCells(n, t, ship) {
+            const full = !!n.module && typeof n.module === 'object';
+            const pk = n.packages && typeof n.packages === 'object' ? n.packages : {};
+            const got = (p) => (full ? (pk[p] || {}).installed : pk[p]);
+            const have = CETRA_PACKAGES.filter(p => got(p) === true).length;
+            const pkgs = CETRA_PACKAGES.every(p => typeof got(p) === 'boolean')
+                ? [crFill(t('cetraPkgs'), { n: have }), have === CETRA_PACKAGES.length ? 'success' : have ? 'warning' : 'neutral']
+                : [t('cetraNotReadable'), 'neutral'];
+            const scripts = cetraScriptsCell(n, full, ship, t);
+            if (!full) {
+                const m = n.mounts;
+                return {
+                    kernel: cetraFlag(n.kernel_supported, t, 'cetraKernelOn', 'cetraKernelOff', 'error'),
+                    next: ['-', 'neutral'],
+                    module: cetraFlag(n.module_loaded, t, 'cetraLoaded', 'cetraNotLoaded', 'neutral'),
+                    scripts, pkgs,
+                    mounts: typeof m === 'number' ? [m ? crFill(t('cetraMountsN'), { n: m }) : t('cetraNoMounts'), 'neutral'] : [t('cetraNotReadable'), 'neutral'],
+                };
+            }
+            const dk = n.dkms && typeof n.dkms === 'object' ? n.dkms : {};
+            const kernel = n.kernel ? [n.kernel, n.kernel_supported === false ? 'error' : 'neutral'] : [t('cetraNotReadable'), 'neutral'];
+            const next = !n.next_kernel ? ['-', 'neutral']
+                : [n.next_kernel, n.next_kernel !== n.kernel && (n.next_kernel_supported === false || dk.next === false) ? 'warning' : 'neutral'];
+            const module = n.module.loaded === true ? [`${t('cetraLoaded')}${n.module.version ? ` ${n.module.version}` : ''}`, 'success']
+                : dk.running === true || n.module.file === true ? [t('cetraBuiltOnly'), 'neutral']
+                    : n.module.loaded === false && dk.running === false ? [t('cetraNoModule'), 'warning'] : [t('cetraNotReadable'), 'neutral'];
+            let mounts = [t('cetraNotReadable'), 'neutral'];
+            if (Array.isArray(n.mounts)) {
+                const ms = n.mounts;
+                const tone = ms.some(m => m.fenced === true || (m.corruptions || 0) > 0) ? 'error'
+                    : ms.some(m => m.fenced == null) ? 'warning' : ms.length ? 'success' : 'neutral';
+                mounts = [ms.length ? crFill(t('cetraMountsN'), { n: ms.length }) : t('cetraNoMounts'), tone];
+            }
+            return { kernel, next, module, scripts, pkgs, mounts };
+        }
+
+        const cetraNodeRows = (data) => {
+            const nodes = data && data.nodes && typeof data.nodes === 'object' ? data.nodes : {};
+            return Object.keys(nodes).sort().map(name => ({ ...(nodes[name] && typeof nodes[name] === 'object' ? nodes[name] : {}), name }));
+        };
+
+        // the datastore confs of one node with the state of their units (full answer only)
+        function cetraConfLine(n, t) {
+            const confs = n.confs && typeof n.confs === 'object' ? Object.keys(n.confs).sort() : [];
+            if (!confs.length) return '';
+            const units = n.units && typeof n.units === 'object' ? n.units : {};
+            return `${t('cetraConfsTitle')}: ${confs.map(c => {
+                const u = units[c] || {};
+                const st = [u.active, u.enabled].filter(Boolean).join(', ');
+                return st ? `${c} (${st})` : c;
+            }).join(', ')}`;
+        }
+
+        // what this account may do with cetrafs here: the status wants storage.view; the install,
+        // the CAW check and the node scripts admin.settings (they run as root on the nodes), the add
+        // storage.create and the remove storage.delete on top. Nothing that writes on a read-only standby
+        function cetraGate(user, haReadOnly) {
+            const perms = Array.isArray(user && user.permissions) ? user.permissions : [];
+            const has = (p) => (!!user && user.role === 'admin') || perms.includes(p);
+            const settings = has('admin.settings') && !haReadOnly;
+            // LW Dec 2026 - the LUN list of the guided add logs in to the nodes as GET .../ocfs2/luns does
+            return { view: has('storage.view'), settings, add: settings && has('storage.create'), remove: settings && has('storage.delete'),
+                     luns: has('cluster.admin') };
+        }
+
+        // the cetrafs status of the cluster shown, read when asked: the read logs in to every node.
+        // An answer for a cluster no longer shown, or older than the last one asked for, never lands;
+        // a read that fails keeps the one before on screen and says so
+        function useCetrafsStatus(clusterId, fetcher, t) {
+            const [st, setSt] = useState({ cid: clusterId, state: 'idle', data: null, err: '', asked: false });
+            const seq = useRef(0);
+            // the cluster shown now, and whether this hook is still mounted (the dashboard keys its cluster
+            // view by cluster, so a pick of another one mounts the tab anew). A read asked from the closure
+            // of an earlier render, say a restart that answered after another cluster was picked, is not sent
+            const shown = useRef(clusterId);
+            shown.current = clusterId;
+            const live = useRef(true);
+            useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
+            useEffect(() => {
+                seq.current++;
+                setSt({ cid: clusterId, state: 'idle', data: null, err: '', asked: false });
+            }, [clusterId]);
+            const read = async () => {
+                const cid = clusterId;
+                if (!live.current || cid !== shown.current) return;
+                const my = ++seq.current;
+                setSt(s => (s.cid === cid ? { ...s, state: 'loading', err: '', asked: true } : s));
+                let next;
+                try {
+                    const res = await fetcher(`${API_URL}/clusters/${cid}/storage/cetrafs/status`);
+                    const data = res ? await res.json().catch(() => null) : null;
+                    if (res && res.ok && data && typeof data === 'object') next = { state: 'ok', data, err: '', code: '' };
+                    else if (data && data.error_code === 'cetrafs_read_busy') next = { state: 'error', err: t('cetraReadBusy'), code: 'cetrafs_read_busy' };
+                    else next = { state: 'error', err: (data && data.error) || t('cetraReadFailed'), code: (data && data.error_code) || '' };
+                } catch (e) {
+                    next = { state: 'error', err: t('cetraReadFailed'), code: '' };
+                }
+                if (my !== seq.current) return;
+                setSt(s => (s.cid === cid ? { ...s, ...next, data: next.data || s.data } : s));
+            };
+            const want = () => setSt(s => ({ ...s, asked: true }));
+            // whether cid is still the cluster shown, for an answer that comes back late
+            const shows = (cid) => live.current && shown.current === cid;
+            return { ...st, read, want, shows };
+        }
+
+        // the ids of the PegaProx datastores of the last status read of this cluster; [] before one
+        const cetraDatastoreIds = (st, clusterId) => (st && st.cid === clusterId && st.data
+            ? cetraList(st.data.datastores).map(d => d && d.storage).filter(Boolean) : []);
+
+        // A directory storage at /mnt/pve/<id> that Proxmox VE keeps off while nothing is mounted
+        // there: what a cetrafs datastore looks like before the status was read (an OCFS2 one too,
+        // and a mount made by hand). Only enough to show the CetraFS block, never to treat it as one
+        function cetraMountShaped(s) {
+            if (!s || s.type !== 'dir' || !s.storage) return false;
+            const on = (v) => ['1', 'yes', 'true', 'on'].includes(String(v ?? '').trim().toLowerCase());
+            return String(s.path || '').replace(/\/+$/, '') === `/mnt/pve/${s.storage}` && on(s.shared)
+                && (on(s.is_mountpoint) || String(s.is_mountpoint || '').replace(/\/+$/, '') === `/mnt/pve/${s.storage}`);
+        }
+
+        // what an add or a remove that did not succeed says, in this language: the headline, a line
+        // per refusal or failed node (with the unit's journal or what holds the mount), and what the
+        // rollback could not take back. An answer that never came (res null, or a proxy's 5xx
+        // without our error_code) may still be running on the server: it says so and is not retried
+        function cetraOutcome(op, data, res, t) {
+            const d = data && typeof data === 'object' ? data : {};
+            const code = typeof d.error_code === 'string' ? d.error_code : '';
+            const id = String(d.storage || '');
+            const out = { code, step: typeof d.step === 'string' ? d.step : '', tone: CETRA_NOTHING_DONE.includes(code) ? 'warning' : 'error',
+                          head: '', lines: [], left: [] };
+            if (!res || (!code && res.status >= 500)) {
+                out.head = t('cetraNoAnswer');
+                return out;
+            }
+            const failed = (code === 'cetrafs_add_failed' || code === 'cetrafs_remove_failed') && CETRA_FAIL_STEP[`${op}:${out.step}`];
+            if (failed) out.head = crFill(t(failed), { id });
+            else if (CETRA_CHANGE_ERR[code]) out.head = crFill(t(CETRA_CHANGE_ERR[code]), { id, nodes: cetraList(d.nodes).join(', ') || '-' });
+            else out.head = String(d.error || t(op === 'add' ? 'cetraAddFailed' : 'cetraRmFailed'));
+            if (code === 'cetrafs_bad_request' && d.error) out.lines.push({ code, text: String(d.error) });
+            // LW Dec 2026 - no conf named it, but a node that was not read may hold one: the server
+            // keeps its row until those nodes answer
+            if (code === 'cetrafs_not_a_datastore' && cetraList(d.unread).length) {
+                out.lines.push({ code: 'unread', text: crFill(t('dcCetraRmUnread'), { nodes: d.unread.join(', ') }) });
+            }
+            if (code === 'cetrafs_precheck_failed') {
+                for (const r of cetraList(d.refusals)) {
+                    const key = CETRA_REFUSAL[r && r.code];
+                    out.lines.push({ node: r.node || '', code: r.code || '', named: !!key,
+                                     text: key ? crFill(t(key), { node: r.node || '-', id }) : String(r.text || r.code || ''),
+                                     detail: key && CETRA_REFUSAL_RAW.includes(r.code) ? String(r.text || '') : '' });
+                }
+            }
+            if (code === 'cetrafs_in_use') {
+                // one line per kind, its ids from found; a check that could not run keeps its own words
+                const f = d.found && typeof d.found === 'object' ? d.found : {};
+                const vals = { n: cetraList(f.volumes).length, first: cetraList(f.volumes)[0] || '-', vmids: cetraList(f.guests).join(', '),
+                               ids: cetraList(f.backups).join(', '), ha: cetraList(f.ha).join(', ') };
+                const has = { storage_has_volumes: vals.n > 0, guest_uses_storage: !!vals.vmids, backup_job_uses_storage: !!vals.ids,
+                              ha_resource_uses_storage: !!vals.ha };
+                const said = new Set();
+                for (const r of cetraList(d.refusals)) {
+                    const key = CETRA_IN_USE[r && r.code];
+                    if (key && has[r.code]) {
+                        if (said.has(r.code)) continue;
+                        said.add(r.code);
+                        out.lines.push({ code: r.code, text: crFill(t(key), r.code === 'ha_resource_uses_storage' ? { ...vals, vmids: vals.ha } : vals) });
+                    } else {
+                        out.lines.push({ code: r.code || '', text: key ? t(key) : String(r.text || r.code || ''), detail: key ? String(r.text || '') : '' });
+                    }
+                }
+            }
+            for (const s of cetraList(d.skipped)) {
+                if (s && s.node) out.lines.push({ node: s.node, code: 'skipped', text: t('cetraSkipped'), detail: String(s.why || '') });
+            }
+            for (const r of cetraList(d.results)) {
+                if (!r || r.ok !== false) continue;
+                out.lines.push({ node: r.node || '', code: r.error_code || '', text: cetraCodeWords(CETRA_NODE_ERR, r, t),
+                                 log: cetraList(r.log), holders: cetraList(r.holders) });
+            }
+            for (const r of cetraList(d.rollback)) {
+                if (!r || r.ok !== false) continue;
+                out.left.push({ node: r.node || t('cetraPveStorage'), pve: !r.node, code: r.error_code || '',
+                                text: r.node ? cetraCodeWords(CETRA_NODE_ERR, r, t) : String(r.error || ''), holders: cetraList(r.holders) });
+            }
+            // LW Dec 2026 - the headline of a failed step says the change was taken back: only when it
+            // was. A write Proxmox VE never confirmed is said as unconfirmed, and the server's reason
+            // comes along under the headline
+            if (failed) {
+                if (d.unconfirmed === true) out.head = crFill(t('cetraFailUnconfirmed'), { id });
+                else if (out.left.length) out.head = crFill(t('cetraFailLeft'), { id });
+                if (d.error) out.lines.unshift({ code: 'reason', text: String(d.error) });
+            }
+            return out;
+        }
+
+        // The remove of a PegaProx cetrafs datastore, or of confs a node kept without their storage
+        // (orphan): asked with the id typed, refused in words; the dialog stays open until it went
+        // or was closed. onDone runs after a remove that went
+        function useCetraRemove(clusterId, fetcher, t, addToast, onDone) {
+            const [rm, setRm] = useState(null);
+            const seq = useRef(0);
+            useEffect(() => { seq.current++; setRm(null); }, [clusterId]);
+            const open = (sid, extra) => { seq.current++; setRm({ sid, typed: '', busy: false, fail: null, orphan: false, nodes: [], ...(extra || {}) }); };
+            const close = () => setRm(r => (r && r.busy ? r : null));
+            const type = (v) => setRm(r => (r && !r.busy ? { ...r, typed: v } : r));
+            const go = async () => {
+                if (!rm || rm.busy || rm.typed !== rm.sid) return;
+                const my = ++seq.current;
+                const sid = rm.sid;
+                setRm(r => ({ ...r, busy: true, fail: null }));
+                let res = null, data = null;
+                try {
+                    res = await fetcher(`${API_URL}/clusters/${clusterId}/storage/cetrafs/datastores/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+                    data = res ? await res.json().catch(() => null) : null;
+                } catch (e) { /* said below */ }
+                if (res && res.ok && data && data.success) {
+                    addToast(crFill(t('cetraRemoved'), { id: sid }), 'success');
+                    // removed, but its note stayed: the generic delete keeps refusing the id
+                    if (cetraList(data.warnings).length) addToast(crFill(t('cetraRowNotDropped'), { id: sid }), 'warning');
+                    if (data.content_checked === false) addToast(t('cetraRemovedUnlisted'), 'info');
+                    if (cetraList(data.unchecked).length) addToast(crFill(t('cetraRemovedUnchecked'), { nodes: data.unchecked.join(', ') }), 'warning');
+                    if (my !== seq.current) return;
+                    setRm(null);
+                    if (onDone) onDone();
+                    return;
+                }
+                const fail = cetraOutcome('remove', data, res, t);
+                if (my !== seq.current) { addToast(fail.head, 'error'); return; }
+                setRm(r => (r ? { ...r, busy: false, fail } : r));
+            };
+            return { ...(rm || {}), shown: !!rm, open, close, type, go };
+        }
+
+        // The update of the node scripts (POST .../storage/cetrafs/scripts): asked with the
+        // acknowledgement for every online node or the nodes given, the answer of each node kept to
+        // be shown. onDone runs after an answer, the status says what the nodes have now
+        function useCetraScripts(clusterId, fetcher, t, addToast, onDone) {
+            // ask: null, or { nodes } the update goes to (nodes null: every online node)
+            const [sc, setSc] = useState({ ask: null, ack: false, busy: false, result: null });
+            const seq = useRef(0);
+            useEffect(() => { seq.current++; setSc({ ask: null, ack: false, busy: false, result: null }); }, [clusterId]);
+            const open = (nodes) => setSc(s => (s.busy ? s : { ...s, ask: { nodes: nodes || null }, ack: false }));
+            const close = () => setSc(s => (s.busy ? s : { ...s, ask: null }));
+            const setAck = (on) => setSc(s => ({ ...s, ack: !!on }));
+            const send = async () => {
+                if (!sc.ask || !sc.ack || sc.busy) return;
+                const my = ++seq.current;
+                const nodes = sc.ask.nodes;
+                setSc(s => ({ ...s, busy: true }));
+                let res = null, data = null;
+                try {
+                    res = await fetcher(`${API_URL}/clusters/${clusterId}/storage/cetrafs/scripts`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(nodes ? { experimental_ack: true, nodes } : { experimental_ack: true }),
+                    });
+                    data = res ? await res.json().catch(() => null) : null;
+                } catch (e) { /* said below */ }
+                if (my !== seq.current) return;
+                if (res && res.ok && data && Array.isArray(data.results)) {
+                    setSc({ ask: null, ack: false, busy: false, result: data });
+                    addToast(crFill(t('cetraScriptsDone'), { done: data.updated, total: data.total }), data.success ? 'success' : 'error');
+                    if (onDone) onDone();
+                    return;
+                }
+                setSc(s => ({ ...s, busy: false }));
+                const code = data && data.error_code;
+                addToast(code === 'cetrafs_scripts_busy' ? t('cetraScriptsBusy') : code === 'cetrafs_bundle_unreadable' ? t('cetraBundleUnread')
+                    : code === 'cetrafs_experimental_needs_ack' ? t('cetraAckFirst') : (data && data.error) || t('cetraScriptsFailed'), 'error');
+            };
+            return { ...sc, open, close, setAck, send };
+        }
+
+        // the small badge every cetrafs storage gets in the lists of the modern layout; ds: a
+        // datastore of PegaProx, which Proxmox VE lists as a directory storage
+        function CetraBadge({ ds }) {
+            const { t } = useTranslation();
+            return (
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 whitespace-nowrap"
+                    data-cetra-badge={ds ? 'ds' : ''}>{t(ds ? 'cetraDsBadge' : 'cetraBadge')}</span>
+            );
+        }
+
+        const CETRA_TONE_TW = { success: 'text-green-400', warning: 'text-yellow-400', error: 'text-red-400', info: 'text-blue-300', neutral: 'text-gray-400' };
+        const CETRA_SEV_TW = { error: 'bg-red-500/20 text-red-300', warning: 'bg-yellow-500/20 text-yellow-300', info: 'bg-blue-500/20 text-blue-300' };
+
+        // the datastores, the storages of the plugin type and the confs left over, one line each
+        function cetraStoreLines(data, t) {
+            const ds = cetraList(data && data.datastores), plug = cetraList(data && data.plugin_storages), orph = cetraList(data && data.orphans);
+            const nodesOf = (x) => (Array.isArray(x) && x.length ? ` (${x.join(', ')})` : '');
+            return [
+                ds.length ? ['datastores', t('cetraDatastoresTitle'), ds.map(d => `${d.storage}${d.disabled ? ` (${t('disabled')})` : ''}`).join(', ')] : null,
+                plug.length ? ['plugin', t('cetraPluginStoragesTitle'), plug.map(s => `${s.storage}${s.disabled ? ` (${t('disabled')})` : ''}${s.source === 'storage.cfg' ? ` (${t('cetraOnlyInCfg')})` : ''}`).join(', ')] : null,
+                orph.length ? ['orphans', t('cetraOrphansTitle'), orph.map(o => `${o.storage}${nodesOf(o.nodes)}`).join(', ')] : null,
+            ].filter(Boolean);
+        }
+
+        // Datacenter > Storage in the modern layout: what the nodes have of cetrafs. The redesign
+        // draws the same answer as a kit panel (CrDcCetrafs). Both remove a datastore, or the confs a
+        // node kept of one, with the same permissions (gate.remove) and the same dialog state (rm)
+        function CetrafsStatusPanel({ st, gate, rm }) {
+            const { t } = useTranslation();
+            const [open, setOpen] = useState({});
+            const data = st.data;
+            const removable = gate && gate.remove && rm ? [
+                ...cetraList(data && data.datastores).map(d => ({ storage: d && d.storage, nodes: d && d.nodes, orphan: false })),
+                ...cetraList(data && data.orphans).map(o => ({ storage: o && o.storage, nodes: o && o.nodes, orphan: true })),
+            ].filter(r => r.storage) : [];
+            const rows = cetraNodeRows(data);
+            const state = data && CETRA_STATE[data.state];
+            const details = !!(data && data.details);
+            const items = data && Array.isArray(data.items) ? data.items : [];
+            const unknown = data && Array.isArray(data.unknown) ? data.unknown : [];
+            const ship = data && data.bundle;
+            return (
+                <div className="bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden" data-cetra-status="">
+                    <div className="p-4 border-b border-proxmox-border flex justify-between items-center gap-3 flex-wrap">
+                        <h3 className="font-semibold flex items-center gap-2">
+                            <Icons.Layers />
+                            {t('cetraStatusTitle')}
+                            <CetraBadge />
+                            {state && <span className={`text-xs font-normal ${CETRA_TONE_TW[state[1]]}`} data-cetra-state={data.state}>{t(state[0])}</span>}
+                        </h3>
+                        <div className="flex items-center gap-3">
+                            <span className="text-xs text-gray-500 hidden md:inline">{t('cetraStatusDesc')}</span>
+                            <button onClick={st.read} disabled={st.state === 'loading'} data-cetra-read=""
+                                className="flex items-center gap-2 px-3 py-1.5 bg-proxmox-dark hover:bg-proxmox-hover border border-proxmox-border rounded-lg text-sm transition-colors disabled:opacity-50">
+                                {st.state === 'loading' ? <Icons.RotateCw className="w-4 h-4 animate-spin" /> : <Icons.RefreshCw />}
+                                {t('cetraRead')}
+                            </button>
+                        </div>
+                    </div>
+                    <div className="p-4 space-y-3 text-sm">
+                        {st.state === 'loading' && !data && <p className="text-gray-400">{t('cetraReading')}</p>}
+                        {st.state === 'idle' && !data && <p className="text-gray-400" data-cetra-not-read="">{t('cetraNotRead')}</p>}
+                        {st.state === 'error' && <p className="text-red-400" role="alert" data-cetra-error="">{st.err}</p>}
+                        {data && (
+                            <>
+                                {items.length > 0 && (
+                                    <ul className="space-y-1.5" data-cetra-items="">
+                                        {items.map((it, i) => {
+                                            const [text, more] = cetraItemText(it, t);
+                                            const sev = CETRA_SEV[it.severity] || 'info';
+                                            return (
+                                                <li key={`${it.code}-${it.node || ''}-${it.storage || ''}-${i}`} className="flex items-start gap-2" data-cetra-item={it.code}>
+                                                    <span className={`px-1.5 py-0.5 rounded text-[10px] uppercase flex-shrink-0 ${CETRA_SEV_TW[sev]}`}>{t(it.severity)}</span>
+                                                    <span className="text-gray-200">{text}{more && <span className="text-gray-500 font-mono text-xs ml-2">{more}</span>}</span>
+                                                </li>
+                                            );
+                                        })}
+                                    </ul>
+                                )}
+                                {unknown.length > 0 && (
+                                    <div className="text-xs text-yellow-300" data-cetra-unknown="">
+                                        <span className="font-medium">{t('cetraUnknownTitle')}:</span>{' '}
+                                        {unknown.map(u => cetraUnknownText(u, t) + (u.why && details ? ` (${u.why})` : '')).join('; ')}
+                                    </div>
+                                )}
+                                {rows.length > 0 && (
+                                    <div className="overflow-x-auto">
+                                        <table className="w-full" data-cetra-nodes="">
+                                            <thead className="bg-proxmox-dark">
+                                                <tr>
+                                                    {['node', 'cetraColKernel', 'cetraColNext', 'cetraColModule', 'cetraColScripts', 'cetraColPackages', 'cetraColMounts'].map(k => (
+                                                        <th key={k} className="text-left p-2 text-xs text-gray-400">{t(k)}</th>
+                                                    ))}
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {rows.map(n => {
+                                                    if (!n.readable) {
+                                                        return (
+                                                            <tr key={n.name} className="border-t border-proxmox-border" data-cetra-node={n.name}>
+                                                                <td className="p-2 font-mono text-white">{n.name}</td>
+                                                                <td colSpan="6" className="p-2 text-xs text-yellow-300">{t('cetraNotReadable')}{n.error ? `: ${n.error}` : ''}</td>
+                                                            </tr>
+                                                        );
+                                                    }
+                                                    const c = cetraCells(n, t, ship);
+                                                    const cell = (k, mono) => <td className={`p-2 text-xs ${CETRA_TONE_TW[c[k][1]]}${mono ? ' font-mono' : ''}`} data-cetra-cell={k}>{c[k][0]}</td>;
+                                                    const more = details && ((Array.isArray(n.mounts) && n.mounts.length > 0) || !!cetraConfLine(n, t));
+                                                    return (
+                                                        <React.Fragment key={n.name}>
+                                                            <tr className={`border-t border-proxmox-border${more ? ' cursor-pointer hover:bg-proxmox-dark/50' : ''}`} data-cetra-node={n.name}
+                                                                onClick={more ? () => setOpen(o => ({ ...o, [n.name]: !o[n.name] })) : undefined}>
+                                                                <td className="p-2 font-mono text-white">{n.name}</td>
+                                                                {cell('kernel', true)}{cell('next', true)}{cell('module')}{cell('scripts')}{cell('pkgs')}
+                                                                <td className={`p-2 text-xs ${CETRA_TONE_TW[c.mounts[1]]}`} data-cetra-cell="mounts">
+                                                                    {c.mounts[0]}{more && <span className="text-gray-500 ml-1">{open[n.name] ? '▾' : '▸'}</span>}
+                                                                </td>
+                                                            </tr>
+                                                            {more && open[n.name] && (
+                                                                <tr className="bg-proxmox-dark/40" data-cetra-mounts={n.name}>
+                                                                    <td colSpan="7" className="p-2">
+                                                                        <CetraMountList n={n} />
+                                                                    </td>
+                                                                </tr>
+                                                            )}
+                                                        </React.Fragment>
+                                                    );
+                                                })}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                )}
+                                {cetraStoreLines(data, t).map(([k, label, text]) => (
+                                    <p key={k} className="text-xs text-gray-400" data-cetra-stores={k}>
+                                        <span className="text-gray-500">{label}:</span>{' '}{text}
+                                    </p>
+                                ))}
+                                {removable.length > 0 && (
+                                    <div className="flex flex-wrap gap-2" data-cetra-removable="">
+                                        {removable.map(r => (
+                                            <button key={`${r.orphan ? 'o' : 'd'}:${r.storage}`} data-cetra-remove={r.storage}
+                                                onClick={() => rm.open(r.storage, { orphan: r.orphan, nodes: cetraList(r.nodes) })}
+                                                className="flex items-center gap-1.5 px-2 py-1 text-xs text-red-400 border border-red-500/30 hover:bg-red-500/20 rounded transition-colors">
+                                                <Icons.Trash />
+                                                {t('cetraRemove')} <span className="font-mono">{r.storage}</span>
+                                                {r.orphan && <span className="text-gray-400">({t('cetraOrphanBadge')})</span>}
+                                            </button>
+                                        ))}
+                                    </div>
+                                )}
+                                {!details && <p className="text-xs text-gray-500" data-cetra-public="">{t('cetraPublicNote')}</p>}
+                            </>
+                        )}
+                    </div>
+                </div>
+            );
+        }
+
+        // the mounts of one node with their info lines, and what else the full answer knows of it
+        function CetraMountList({ n }) {
+            const { t } = useTranslation();
+            const dk = n.dkms || {};
+            const pr = n.params || {};
+            const confs = cetraConfLine(n, t);
+            return (
+                <div className="space-y-2 text-xs">
+                    {Array.isArray(n.mounts) && n.mounts.length > 0 && (
+                        <table className="w-full">
+                            <thead><tr className="text-gray-500">
+                                <th className="text-left p-1">{t('cetraDevice')}</th><th className="text-left p-1">{t('cetraColTarget')}</th>
+                                <th className="text-left p-1">{t('status')}</th><th className="text-left p-1">{t('cetraColCorrupt')}</th>
+                            </tr></thead>
+                            <tbody>
+                                {n.mounts.map((m, i) => {
+                                    const [s, tone] = cetraMountState(m, t);
+                                    return (
+                                        <tr key={`${m.target}-${i}`} data-cetra-mount={m.target}>
+                                            <td className="p-1 font-mono text-gray-300">{m.device || '-'}</td>
+                                            <td className="p-1 font-mono text-gray-300">{m.target}</td>
+                                            <td className={`p-1 ${CETRA_TONE_TW[tone]}`}>{s}</td>
+                                            <td className={`p-1 ${(m.corruptions || 0) > 0 ? 'text-red-400' : 'text-gray-400'}`}>{m.corruptions == null ? '-' : m.corruptions}</td>
+                                        </tr>
+                                    );
+                                })}
+                            </tbody>
+                        </table>
+                    )}
+                    {confs && <div className="text-gray-400 font-mono" data-cetra-confs={n.name}>{confs}</div>}
+                    <div className="text-gray-500 flex flex-wrap gap-x-4">
+                        <span>{t('cetraDkmsRunning')}: {dk.running === true ? t('yes') : dk.running === false ? t('no') : '-'}</span>
+                        <span>{t('cetraDkmsNext')}: {dk.next === true ? t('yes') : dk.next === false ? t('no') : '-'}</span>
+                        {(pr.stale_secs != null || pr.hb_interval_secs != null) && (
+                            <span className="font-mono">{crFill(t('cetraTimers'), { stale: pr.stale_secs ?? '-', hb: pr.hb_interval_secs ?? '-' })}</span>
+                        )}
+                    </div>
+                </div>
+            );
+        }
+
+        // what an add or a remove that did not go said (cetraOutcome), in the Add Storage dialog and
+        // in the remove dialog of the modern layout
+        function CetraOutcomeBox({ out }) {
+            const { t } = useTranslation();
+            const tone = out.tone === 'warning' ? 'border-yellow-500/50 bg-yellow-900/20 text-yellow-200' : 'border-red-500/50 bg-red-900/30 text-red-200';
+            const rows = (list, attr) => (
+                <ul className="mt-1 space-y-1">
+                    {list.map((l, i) => (
+                        <li key={i} className="text-xs" {...{ [attr]: l.code || '' }} data-cetra-outcome-node={l.node || undefined}>
+                            {l.node && !l.named && <span className={`${l.pve ? '' : 'font-mono '}font-medium mr-1`}>{l.node}:</span>}
+                            <span>{l.text}</span>
+                            {l.detail && <span className="text-gray-400 ml-1" data-cetra-outcome-detail="">({l.detail})</span>}
+                            {cetraList(l.log).length > 0 && (
+                                <div className="mt-1">
+                                    <div className="text-gray-400">{t('cetraUnitLog')}</div>
+                                    <pre className="mt-0.5 p-1.5 bg-black/30 rounded text-[11px] text-gray-300 whitespace-pre-wrap break-all max-h-40 overflow-auto" data-cetra-outcome-log="">{l.log.join('\n')}</pre>
+                                </div>
+                            )}
+                            {cetraList(l.holders).length > 0 && (
+                                <div className="mt-1">
+                                    <div className="text-gray-400">{t('cetraHolders')}</div>
+                                    <pre className="mt-0.5 p-1.5 bg-black/30 rounded text-[11px] text-gray-300 whitespace-pre-wrap break-all max-h-40 overflow-auto" data-cetra-outcome-holders="">{l.holders.join('\n')}</pre>
+                                </div>
+                            )}
+                        </li>
+                    ))}
+                </ul>
+            );
+            return (
+                <div className={`p-3 rounded border text-sm ${tone}`} role="alert" data-cetra-outcome={out.code || 'none'} data-cetra-step={out.step || undefined}>
+                    <div className="flex items-start gap-2 font-medium">
+                        <Icons.AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                        <span data-cetra-outcome-head="">{out.head}</span>
+                    </div>
+                    {out.lines.length > 0 && rows(out.lines, 'data-cetra-outcome-line')}
+                    {out.left.length > 0 && (
+                        <div className="mt-2" data-cetra-outcome-left="">
+                            <div className="text-xs font-medium">{t('cetraNotTakenBack')}</div>
+                            {rows(out.left, 'data-cetra-outcome-left-line')}
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - the remove of a cetrafs datastore (or of the confs a node kept) in the modern
+        // layout. State, request and answers are the redesign's (useCetraRemove, cetraOutcome), only
+        // drawn here: what it does and keeps, the id typed to arm it, a refusal stays in the dialog
+        function CetraRemoveDialog({ rm }) {
+            const { t } = useTranslation();
+            if (!rm || !rm.shown) return null;
+            const id = rm.sid;
+            const title = crFill(t('cetraRmTitle'), { id });
+            return (
+                <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60" data-cetra-rm={id}>
+                    <div className="w-full max-w-2xl bg-proxmox-card border border-proxmox-border rounded-xl p-6 max-h-[90vh] overflow-y-auto"
+                        role="dialog" aria-modal="true" aria-label={title}>
+                        <h3 className="text-lg font-semibold text-white mb-4 flex items-center gap-2">
+                            <span className="text-red-400"><Icons.Trash /></span>
+                            {title}
+                            <CetraBadge />
+                        </h3>
+                        <div className="space-y-3 text-sm">
+                            <p className="text-gray-300">
+                                {rm.orphan ? crFill(t('cetraRmOrphanText'), { id, nodes: cetraList(rm.nodes).join(', ') || '-' }) : crFill(t('cetraRmText'), { id })}
+                            </p>
+                            <p className="text-gray-400" data-cetra-rm-keeps="">{t('cetraRmKeeps')}</p>
+                            <div>
+                                <label htmlFor="cetra-rm-typed" className="block text-xs text-gray-400 mb-1">{crFill(t('cetraRmType'), { id })}</label>
+                                <input id="cetra-rm-typed" value={rm.typed || ''} disabled={rm.busy} onChange={e => rm.type(e.target.value)}
+                                    autoComplete="off" spellCheck={false} data-cetra-rm-typed=""
+                                    className="w-full bg-proxmox-dark border border-proxmox-border rounded px-3 py-2 text-white font-mono disabled:opacity-50" />
+                            </div>
+                            {rm.busy && (
+                                <p className="text-gray-400 flex items-center gap-2" data-cetra-rm-busy="">
+                                    <span className="inline-flex animate-spin"><Icons.RotateCw /></span>
+                                    {t('cetraRemovingLong')}
+                                </p>
+                            )}
+                            {rm.fail && !rm.busy && <CetraOutcomeBox out={rm.fail} />}
+                        </div>
+                        <div className="flex gap-2 justify-end pt-4">
+                            <button onClick={rm.close} disabled={rm.busy} data-cetra-rm-cancel=""
+                                className="px-4 py-2 bg-proxmox-dark hover:bg-proxmox-hover rounded disabled:opacity-50">{t('cancel')}</button>
+                            <button onClick={rm.go} disabled={rm.busy || rm.typed !== id} data-cetra-rm-go=""
+                                className="flex items-center gap-2 px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded disabled:opacity-50">
+                                <Icons.Trash />
+                                {rm.busy ? t('cetraRemoving') : t('cetraRemove')}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // the cetrafs part of Add Storage (LW Dec 2026): the red warning, then a guided add whose
+        // steps pick from what the nodes have and see. Its parts first, the wizard below them.
+        // The install of cetrafs on the nodes (POST .../storage/cetrafs/install), asked again with the
+        // acknowledgement and answered per node in words. preset: the nodes ticked when it opens; none
+        // ticked sends it to every online node. onDone runs after an answer, onBusy while it runs
+        function CetraInstallBox({ clusterId, fetcher, addToast, gate, online, preset, onDone, onBusy }) {
+            const { t } = useTranslation();
+            const [inst, setInst] = useState({ open: false, ack: false, nodes: [], force: false, busy: false, result: null });
+            const tick = (list, x, on) => (on ? [...list.filter(y => y !== x), x] : list.filter(y => y !== x));
+            useEffect(() => { if (onBusy) onBusy(inst.busy); }, [inst.busy]);
+
+            const install = async () => {
+                setInst(i => ({ ...i, busy: true, result: null }));
+                const body = { experimental_ack: true };
+                if (inst.nodes.length) body.nodes = inst.nodes;
+                if (inst.force) body.force = true;
+                let res = null, data = null;
+                try {
+                    res = await fetcher(`${API_URL}/clusters/${clusterId}/storage/cetrafs/install`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+                    });
+                    data = res ? await res.json().catch(() => null) : null;
+                } catch (e) { /* said below */ }
+                if (res && res.ok && data && Array.isArray(data.results)) {
+                    setInst(i => ({ ...i, busy: false, open: false, ack: false, result: data }));
+                    addToast(crFill(t('cetraInstallDone'), { done: data.installed, total: data.total }), data.success ? 'success' : 'error');
+                    if (onDone) onDone();
+                } else {
+                    setInst(i => ({ ...i, busy: false }));
+                    addToast(data && data.error_code === 'cetrafs_install_busy' ? t('cetraInstallBusy')
+                        : data && data.error_code === 'cetrafs_experimental_needs_ack' ? t('cetraAckFirst')
+                            : data && data.error_code === 'cetrafs_bundle_unreadable' ? t('cetraBundleUnread')
+                                : (data && data.error) || t('cetraInstallFailed'), 'error');
+                }
+            };
+
+            return (
+                <div className="p-3 rounded border border-proxmox-border bg-proxmox-dark text-sm space-y-2" data-cetra-install="">
+                    <p className="text-gray-300">{t('cetraInstallNote')}</p>
+                    {!gate.settings ? (
+                        <p className="text-xs text-gray-500" data-cetra-needs-settings="">{t('cetraNeedsSettings')}</p>
+                    ) : !inst.open ? (
+                        <div className="flex items-center gap-3 flex-wrap">
+                            <button type="button" onClick={() => setInst(i => ({ ...i, open: true, ack: false, nodes: (preset || []).filter(n => online.includes(n)), force: false }))}
+                                className="px-3 py-1.5 text-sm rounded bg-proxmox-card border border-proxmox-border hover:bg-proxmox-hover flex items-center gap-2" data-cetra-install-open="">
+                                <Icons.Download className="w-4 h-4" /> {t('cetraInstall')}
+                            </button>
+                            <span className="text-xs text-gray-400">{t('cetraInstallHint')}</span>
+                        </div>
+                    ) : (
+                        <div className="p-3 rounded border border-amber-500/50 bg-amber-900/30 space-y-2" data-cetra-install-confirm="">
+                            <div className="font-medium text-amber-200">{t('cetraInstallTitle')}</div>
+                            <p className="text-xs text-amber-100/90">{t('cetraInstallText')}</p>
+                            <div className="text-xs text-gray-400">{t('cetraInstallNodes')}</div>
+                            <div className="flex flex-wrap gap-x-4 gap-y-1 max-h-32 overflow-auto">
+                                {online.map(n => (
+                                    <label key={n} className="flex items-center gap-1.5 text-xs font-mono">
+                                        <input type="checkbox" className="rounded" checked={inst.nodes.includes(n)} data-cetra-install-node={n} disabled={inst.busy}
+                                            onChange={e => setInst(i => ({ ...i, nodes: tick(i.nodes, n, e.target.checked) }))} /> {n}
+                                    </label>
+                                ))}
+                            </div>
+                            <label className="flex items-center gap-2 text-xs">
+                                <input type="checkbox" className="rounded" checked={inst.force} disabled={inst.busy}
+                                    onChange={e => setInst(i => ({ ...i, force: e.target.checked }))} data-cetra-install-force="" />
+                                {t('cetraInstallForce')}
+                            </label>
+                            <label className="flex items-start gap-2 text-xs text-white">
+                                <input type="checkbox" className="mt-0.5 rounded" checked={inst.ack} data-cetra-install-ack="" disabled={inst.busy}
+                                    onChange={e => setInst(i => ({ ...i, ack: e.target.checked }))} />
+                                <span>{t('cetraAck')}</span>
+                            </label>
+                            <div className="flex items-center gap-2 pt-1">
+                                <button type="button" onClick={install} disabled={!inst.ack || inst.busy} data-cetra-install-go=""
+                                    className="px-3 py-1.5 text-sm rounded bg-red-600 hover:bg-red-700 text-white disabled:opacity-50 flex items-center gap-2">
+                                    {inst.busy ? <Icons.RotateCw className="w-4 h-4 animate-spin" /> : <Icons.Download className="w-4 h-4" />}
+                                    {t('cetraInstallGo')}
+                                </button>
+                                <button type="button" onClick={() => setInst(i => ({ ...i, open: false }))} disabled={inst.busy}
+                                    className="px-3 py-1.5 text-sm rounded bg-proxmox-dark hover:bg-proxmox-hover">{t('cancel')}</button>
+                                {inst.busy && <span className="text-xs text-gray-400" role="status">{t('cetraInstalling')}</span>}
+                            </div>
+                        </div>
+                    )}
+                    {inst.result && (
+                        <div className="text-xs space-y-1 max-h-48 overflow-auto" data-cetra-install-result="">
+                            <div className={inst.result.success ? 'text-green-400' : 'text-yellow-300'}>
+                                {crFill(t('cetraInstallDone'), { done: inst.result.installed, total: inst.result.total })}
+                            </div>
+                            {inst.result.results.map(r => {
+                                const [text, raw] = cetraInstallLine(r, t);
+                                return (
+                                    <div key={r.node} className="flex items-start gap-2" data-cetra-install-node-result={r.node} data-cetra-code={r.error_code || ''}>
+                                        <span className={r.success ? 'text-green-400' : 'text-red-400'}>{r.success ? '✓' : '✗'}</span>
+                                        <span className="font-mono">{r.node}</span>
+                                        <span className="text-gray-300">{text}{raw && <span className="text-gray-500 ml-1">({raw})</span>}
+                                            {r.success && cetraInstallNotes(r, t).map(([code, words, warn]) => (
+                                                <div key={`${code}-${words}`} className={`mt-0.5 text-xs ${warn ? 'text-amber-300' : 'text-gray-400'}`} data-cetra-install-note={code}>{words}</div>
+                                            ))}
+                                            {/* LW Dec 2026 - the end of apt's log the node sent with its error */}
+                                            {!r.success && Array.isArray(r.log) && r.log.length > 0 && (
+                                                <pre className="mt-1 text-[11px] text-gray-500 whitespace-pre-wrap break-all" data-cetra-install-log="">{r.log.join('\n')}</pre>
+                                            )}
+                                        </span>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        // LW Dec 2026 - what the LUN list says of a LUN, [key, look] by its state; one the picked nodes
+        // cannot take for another reason (no stable path, too small for them) says not possible as well
+        const CETRA_LUN_STATE = { cetrafs: ['dcCetraWizLunCetrafs', 'bg-green-500/20 text-green-300'],
+                                  empty: ['dcCetraWizLunEmpty', 'bg-blue-500/20 text-blue-300'],
+                                  blocked: ['dcCetraWizLunBlocked', 'bg-red-500/20 text-red-300'] };
+        // a list of name and value pairs, two columns (the stylesheet has no grid of that shape)
+        const CETRA_PAIRS = { display: 'grid', gridTemplateColumns: 'auto 1fr', columnGap: '0.75rem', rowGap: '0.125rem' };
+        const CETRA_WIZ_LABEL = { nodes: 'nodes', lun: 'dcCetraWizStepLun', check: 'dcCetraWizStepCheck', format: 'dcCetraWizStepFormat', add: 'add' };
+
+        // one LUN of GET .../luns: size, maker, state, its WWID and the stable path PegaProx took, where
+        // the picked nodes see it, and the reasons and warnings of the server in its words
+        function CetraLunRow({ lun, why, picked, on, onPick, disabled }) {
+            const { t } = useTranslation();
+            const can = why === '';
+            const [key, look] = CETRA_LUN_STATE[can ? lun.state : 'blocked'];
+            const seen = cetraList(lun.seen_on).filter(n => picked.includes(n)).length;
+            const reasons = cetraList(lun.reasons).filter(r => r && typeof r === 'object');
+            const warnings = cetraList(lun.warnings).filter(w => w && typeof w === 'object');
+            const line = (r) => <>{r.node && <span className="font-mono">{r.node}:</span>}{r.node ? ' ' : ''}{String(r.text || r.code || '')}</>;
+            return (
+                <label className={`block p-2 rounded border ${on ? 'border-proxmox-orange bg-proxmox-orange/10' : 'border-proxmox-border'}${can ? ' cursor-pointer hover:bg-proxmox-hover' : ''}`}
+                    data-cetra-lun={lun.wwid} data-cetra-lun-state={lun.state} data-cetra-lun-why={why || undefined}>
+                    <div className="flex items-start gap-2">
+                        <input type="radio" name="cetra-lun" className="mt-1" checked={on} disabled={!can || disabled}
+                            onChange={() => onPick(lun)} data-cetra-lun-pick={lun.wwid} />
+                        <div className="flex-1 min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2 text-sm">
+                                <span className="font-medium text-gray-200" data-cetra-lun-size="">{Number.isFinite(lun.size) ? crBytes(lun.size) : '-'}</span>
+                                <span className="text-gray-300">{[lun.vendor, lun.model].filter(x => typeof x === 'string' && x).join(' ') || '-'}</span>
+                                <span className={`text-[11px] px-1.5 py-0.5 rounded ${look}`} data-cetra-lun-badge="">{t(key)}</span>
+                            </div>
+                            <div className="text-xs font-mono text-gray-400 break-all">{lun.wwid}</div>
+                            {typeof lun.path === 'string' && lun.path && <div className="text-xs font-mono text-gray-500 break-all" data-cetra-lun-path="">{lun.path}</div>}
+                            <div className="text-xs text-gray-400 flex flex-wrap gap-x-4">
+                                <span data-cetra-lun-seen="">{crFill(t('dcCetraWizLunSeen'), { n: seen, total: picked.length })}</span>
+                                <span data-cetra-lun-mp={lun.multipath ? '1' : '0'}>{t(lun.multipath ? 'dcCetraWizLunMultipath' : 'dcCetraWizLunNoMultipath')}</span>
+                                {Number.isInteger(lun.max_writers) && <span data-cetra-lun-writers="">{crFill(t('dcCetraWizLunWriters'), { n: lun.max_writers })}</span>}
+                                {lun.state === 'cetrafs' && typeof lun.uuid === 'string' && lun.uuid && <span className="font-mono" data-cetra-lun-uuid="">{crFill(t('dcCetraWizLunVolume'), { uuid: lun.uuid })}</span>}
+                                {typeof lun.label === 'string' && lun.label && <span data-cetra-lun-label="">{crFill(t('dcCetraWizLunLabel'), { label: lun.label })}</span>}
+                            </div>
+                            {why === 'path' && <p className="text-xs text-red-300" data-cetra-lun-why-text="path">{t('dcCetraWizLunBadPath')}</p>}
+                            {why === 'writers' && <p className="text-xs text-red-300" data-cetra-lun-why-text="writers">{crFill(t('dcCetraWizLunTooFew'), { n: lun.max_writers, total: picked.length })}</p>}
+                            {reasons.length > 0 && (
+                                <ul className="text-xs text-red-300 space-y-0.5" data-cetra-lun-reasons="">
+                                    {reasons.map((r, i) => <li key={`r${i}`} data-cetra-lun-reason={r.code || ''}>{line(r)}</li>)}
+                                </ul>
+                            )}
+                            {warnings.length > 0 && (
+                                <ul className="text-xs text-yellow-300 space-y-0.5" data-cetra-lun-warnings="">
+                                    {warnings.map((w, i) => <li key={`w${i}`} data-cetra-lun-warning={w.code || ''}>{line(w)}</li>)}
+                                </ul>
+                            )}
+                        </div>
+                    </div>
+                </label>
+            );
+        }
+
+        // the red warning of every cetrafs form and its acknowledgement
+        function CetraBanner({ ack, onAck, busy }) {
+            const { t } = useTranslation();
+            return (
+                <div className="p-3 rounded border border-red-500/50 bg-red-900/30 text-sm text-red-200" role="alert" data-cetra-banner="">
+                    <div className="flex items-center gap-2 font-semibold text-red-300">
+                        <Icons.AlertTriangle className="w-4 h-4 flex-shrink-0" />
+                        <span>{t('cetraBannerTitle')}</span>
+                    </div>
+                    <p className="mt-1">
+                        {t('cetraBannerText')}{' '}
+                        <a href={CETRA_GUIDE} target="_blank" rel="noopener noreferrer" className="underline text-white hover:text-red-300" data-cetra-guide="">{t('cetraGuide')}</a>
+                    </p>
+                    <label className="mt-3 flex items-start gap-2 text-white cursor-pointer">
+                        <input type="checkbox" className="mt-0.5 rounded" checked={ack} data-cetra-ack="" disabled={busy}
+                            onChange={e => onAck(e.target.checked)} />
+                        <span>{t('cetraAck')}</span>
+                    </label>
+                </div>
+            );
+        }
+
+        // The wizard: the warning and its acknowledgement, then the nodes with the install of what they
+        // miss, the LUN, the CAW check on it, the format of an empty one, and the datastore id with its
+        // options. Nothing to type in the normal way but the id; a path typed by hand is there for
+        // setups the list cannot show. st: the cetrafs status of the cluster; outcome: { busy, fail }
+        // of the add, which onAdd sends (DatacenterTab)
+        function CetrafsAddWizard({ value: s, set, storages, nodes, clusterId, fetcher, addToast, gate, st, onAdd, onCancel, outcome }) {
+            const { t } = useTranslation();
+            const all = (nodes || []).map(n => ({ name: n.node || n.name, online: n.online !== 0 })).filter(n => n.name);
+            const online = all.filter(n => n.online).map(n => n.name);
+            const [step, setStep] = useState('nodes');
+            // the nodes ticked by hand; null keeps every online node
+            const [chosen, setChosen] = useState(null);
+            const picked = online.filter(n => !chosen || chosen.includes(n));
+            const pickedKey = picked.join(',');
+            const ack = s.experimental_ack === true;
+            const busy = !!(outcome && outcome.busy);
+            const fail = outcome && outcome.fail;
+            const id = s.storage || '';
+            // the edit of a storage of the plugin type opens here: PegaProx does not manage one
+            const [editOf] = useState(() => ((storages || []).some(x => x.storage === id && x.type === 'cetrafs') ? id : ''));
+            const alive = useRef(true);
+            useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+            const [instBusy, setInstBusy] = useState(false);
+            const input = 'w-full bg-proxmox-dark border border-proxmox-border rounded p-2 text-sm';
+
+            // step 1 reads the status each time it opens: an install or a reboot may have changed the nodes
+            const stHere = !!st && st.cid === clusterId;
+            const sdata = stHere ? st.data : null;
+            const snodes = sdata && sdata.nodes && typeof sdata.nodes === 'object' ? sdata.nodes : {};
+            const ship = sdata ? sdata.bundle : null;
+            const statusOk = stHere && st.state === 'ok' && !!sdata;
+            const readyOf = (n) => cetraWizNode(snodes[n], ship);
+            const readyCount = statusOk ? picked.filter(n => readyOf(n).state === 'ready').length : 0;
+            const nodesOk = statusOk && picked.length > 0 && readyCount === picked.length;
+            useEffect(() => { if (!editOf && gate.view && st) st.read(); }, []);
+
+            // step 2: what the picked nodes see, read when the step opens for nodes it was not read for
+            const [luns, setLuns] = useState({ state: 'idle', key: '', rows: [], nodes: {}, err: '' });
+            const lunSeq = useRef(0);
+            const readLuns = async () => {
+                const my = ++lunSeq.current;
+                const key = pickedKey;
+                setLuns({ state: 'loading', key, rows: [], nodes: {}, err: '' });
+                let res = null, data = null;
+                try {
+                    res = await fetcher(`${API_URL}/clusters/${clusterId}/storage/cetrafs/luns?nodes=${picked.map(encodeURIComponent).join(',')}`);
+                    data = res ? await res.json().catch(() => null) : null;
+                } catch (e) { /* said below */ }
+                // only the last read counts: an older one names the LUNs of other nodes
+                if (!alive.current || my !== lunSeq.current) return;
+                if (res && res.ok && data && Array.isArray(data.luns)) {
+                    setLuns({ state: 'ok', key, err: '', rows: data.luns.filter(l => l && typeof l === 'object' && CETRA_WWID.test(String(l.wwid || ''))),
+                              nodes: data.nodes && typeof data.nodes === 'object' ? data.nodes : {}, cut: data.truncated === true });
+                    return;
+                }
+                const code = data && data.error_code;
+                setLuns({ state: code === 'cetrafs_read_busy' ? 'busy' : 'error', key, rows: [], nodes: {},
+                          err: code === 'cetrafs_read_busy' ? t('cetraReadBusy') : (data && data.error) || t('dcCetraWizLunsFailed') });
+            };
+
+            // the LUN picked from the list by its WWID, or the path typed by hand (source typed)
+            const [pick, setPick] = useState({ source: 'list', wwid: '', typed: '', open: !gate.luns });
+            // a list read for other nodes is no list of these
+            const lunState = luns.key === pickedKey ? luns.state : 'idle';
+            const listed = lunState === 'ok' ? luns.rows : [];
+            const lun = pick.source === 'list' ? listed.find(l => l.wwid === pick.wwid) || null : null;
+            const lunWhy = lun ? cetraWizLunWhy(lun, picked.length) : 'none';
+            // { wwid, uuid, node, max_writers, warnings } of the format that went: that LUN is no empty one any more
+            const [formatted, setFormatted] = useState(null);
+            // a fresh read that names another volume on that LUN wins over what the format made
+            const made = !!lun && !!formatted && formatted.wwid === lun.wwid
+                && !(lun.state === 'cetrafs' && typeof lun.uuid === 'string' && lun.uuid && lun.uuid !== formatted.uuid);
+            const empty = !!lun && lunWhy === '' && lun.state === 'empty' && !made;
+            const device = pick.source === 'typed' ? pick.typed : lun && lunWhy === '' ? lun.path : '';
+            const lunOk = pick.source === 'typed' ? cetraDeviceOk(pick.typed) : !!lun && lunWhy === '';
+            const unread = lunState === 'ok' ? picked.filter(n => !(luns.nodes[n] && luns.nodes[n].readable === true)) : [];
+            // the add takes the nodes and the device of the form
+            useEffect(() => { if ((s.nodes || '') !== pickedKey) set(p => ({ ...p, nodes: pickedKey })); }, [pickedKey]);
+            useEffect(() => { if ((s.device || '') !== device) set(p => ({ ...p, device })); }, [device]);
+
+            // step 3: the CAW check on one node, by itself once the step opens
+            const cawNode = pick.source === 'typed' ? picked[0] || '' : cetraWizCawNode(lun, picked);
+            const cawKey = `${cawNode}|${device}`;
+            const [caw, setCaw] = useState({ key: '', busy: false, result: null, err: '' });
+            // the LUN and the nodes cannot change while it runs: Back waits for it
+            const runCaw = async () => {
+                const asked = cawKey;
+                setCaw({ key: asked, busy: true, result: null, err: '' });
+                let res = null, data = null;
+                try {
+                    res = await fetcher(`${API_URL}/clusters/${clusterId}/storage/cetrafs/caw-probe`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ node: cawNode, device, experimental_ack: true }),
+                    });
+                    data = res ? await res.json().catch(() => null) : null;
+                } catch (e) { /* said below */ }
+                if (!alive.current) return;
+                if (res && res.ok && data && CETRA_CAW[data.caw]) setCaw({ key: asked, busy: false, result: data, err: '' });
+                else {
+                    setCaw({ key: asked, busy: false, result: null, err: data && data.error_code === 'cetrafs_caw_busy' ? t('cetraCawBusy')
+                        : data && data.error_code === 'cetrafs_experimental_needs_ack' ? t('cetraAckFirst')
+                            : (data && data.error) || t('cetraCawFailed') });
+                }
+            };
+            const cawRes = caw.key === cawKey ? caw.result : null;
+            const cawShown = cawRes && CETRA_CAW[cawRes.caw];
+            const cawYes = !!cawRes && cawRes.caw === 'yes';
+            // without COMPARE AND WRITE one node at a time mounts the LUN: enough for a datastore of
+            // one node, never for more (docs/cetrafs.md, CAW check)
+            const cawOne = !!cawRes && cawRes.caw === 'no' && picked.length === 1;
+            const cawOk = cawYes || cawOne;
+            useEffect(() => {
+                if (step === 'check' && gate.settings && ack && cawNode && cetraDeviceOk(device) && caw.key !== cawKey && !caw.busy) runCaw();
+            }, [step, cawKey, ack]);
+
+            // step 4: the format of an empty LUN, with its WWID typed and the acknowledgement given again
+            const fw = lun ? lun.wwid : '';
+            const fmtBlank = (w) => ({ wwid: w, typed: '', label: '', ack: false, busy: false, fail: null });
+            const [fmt, setFmt] = useState(fmtBlank(''));
+            const fm = fmt.wwid === fw ? fmt : fmtBlank(fw);
+            const setFm = (patch) => setFmt(x => ({ ...(x.wwid === fw ? x : fmtBlank(fw)), ...patch }));
+            const fmtSeq = useRef(0);
+            const labelBad = fm.label !== '' && !CETRA_LABEL.test(fm.label);
+            const fmtBody = cetraFormatBody(fw, picked, fm.typed, fm.label);
+            const fmtGo = !!fmtBody && fm.ack && ack && gate.settings && !fm.busy && !(fm.fail && fm.fail.reread);
+            const runFormat = async () => {
+                if (!fmtGo) return;
+                const my = ++fmtSeq.current;
+                const body = fmtBody;
+                setFm({ busy: true, fail: null });
+                let res = null, data = null;
+                try {
+                    res = await fetcher(`${API_URL}/clusters/${clusterId}/storage/cetrafs/luns/${encodeURIComponent(body.confirm)}/format`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+                    });
+                    data = res ? await res.json().catch(() => null) : null;
+                } catch (e) { /* said below */ }
+                // the dialog was closed meanwhile: the answer is said once, as a toast
+                const gone = !alive.current || my !== fmtSeq.current;
+                if (res && res.ok && data && data.success === true) {
+                    const done = { wwid: body.confirm, uuid: typeof data.uuid === 'string' ? data.uuid : '', node: typeof data.node === 'string' ? data.node : '',
+                                   max_writers: Number.isInteger(data.max_writers) ? data.max_writers : null,
+                                   warnings: cetraList(data.warnings).filter(w => typeof w === 'string') };
+                    addToast(crFill(t('dcCetraWizFmtDone'), { node: done.node || '-', uuid: done.uuid || '-' }), 'success');
+                    if (gone) return;
+                    setFormatted(done);
+                    setFmt(fmtBlank(body.confirm));
+                    setStep('add');
+                    return;
+                }
+                const out = cetraFormatOutcome(data, res, t);
+                if (gone) { addToast(out.head, 'error'); return; }
+                setFmt(x => ({ ...x, busy: false, fail: out }));
+            };
+            // the LUN changed or may have: back to the list, read again before anything else
+            const reread = () => { setFmt(fmtBlank(fw)); setStep('lun'); readLuns(); };
+
+            // step 5: the id and the options of the add
+            const plain = (storages || []).some(x => x.storage === id);
+            const idBad = id !== '' && !cetraIdOk(id);
+            const mode = s.snapshot_mode === 'volume-chain' ? 'volume-chain' : 'qcow2';
+            const chain = mode === 'volume-chain';
+            const pre = CETRA_PREALLOC.find(p => p[0] === s.preallocation) || CETRA_PREALLOC[0];
+            const [more, setMore] = useState(false);
+            const volume = made ? formatted.uuid : lun && lun.state === 'cetrafs' && typeof lun.uuid === 'string' ? lun.uuid : '';
+            useEffect(() => { if ((s.volume || '') !== volume) set(p => ({ ...p, volume })); }, [volume]);
+            const canAdd = ack && gate.add && !busy && cawOk && picked.length > 0 && cetraIdOk(id) && !plain && cetraDeviceOk(device)
+                && !(chain && CETRA_PREALLOC_NOT_CHAIN.includes(pre[0]));
+
+            const working = busy || instBusy || fm.busy || caw.busy;
+            const canNext = ack && !working && (step === 'nodes' ? nodesOk : step === 'lun' ? lunOk : step === 'check' ? cawOk : false);
+            // a step reads what it shows as it opens, in the same render: never a moment on an old answer
+            const go = (dir) => {
+                const to = cetraWizMove(step, dir, empty);
+                setStep(to);
+                if (to === 'nodes' && gate.view && st) st.read();
+                if (to === 'lun' && gate.luns && lunState === 'idle') readLuns();
+            };
+            const tick = (name, on) => setChosen(c => {
+                const base = c || online;
+                return on ? [...base.filter(x => x !== name), name] : base.filter(x => x !== name);
+            });
+
+            const nodeWords = (name) => {
+                const n = snodes[name] && typeof snodes[name] === 'object' ? snodes[name] : null;
+                const r = cetraWizNode(n, ship);
+                const kern = n && typeof n.kernel === 'string' && n.kernel ? crFill(t('cetraKernelIs'), { kernel: n.kernel }) : '';
+                const what = (x) => (x === 'module' ? t('dcCetraWizWhatModule') : x === 'scripts' ? t('dcCetraWizWhatScripts') : x);
+                if (r.state === 'ready') return [r.state, t('dcCetraWizNodeReady'), 'success', kern];
+                if (r.state === 'install') return [r.state, crFill(t('dcCetraWizNodeMissing'), { what: r.missing.map(what).join(', ') }), 'warning', kern];
+                if (r.state === 'kernel') return [r.state, t('dcCetraWizNodeKernel'), 'error', kern];
+                if (r.state === 'unread') return [r.state, t('dcCetraWizNodeUnread'), 'warning', n && n.error ? String(n.error) : ''];
+                return [r.state, t('dcCetraWizNodeUnknown'), 'warning', kern];
+            };
+
+            if (editOf) {
+                return (
+                    <div className="space-y-4" data-cetra-form="">
+                        <CetraBanner ack={ack} busy={busy} onAck={on => set(p => ({ ...p, experimental_ack: on }))} />
+                        <div className="p-3 rounded border border-blue-500/40 bg-blue-900/30 text-sm text-blue-200" data-cetra-plugin-edit="">
+                            {crFill(t('cetraPluginEdit'), { id: editOf })}{' '}
+                            <a href={`${CETRA_GUIDE}#storages-of-the-upstream-plugin`} target="_blank" rel="noopener noreferrer" className="underline text-white">{t('cetraGuide')}</a>
+                        </div>
+                        <div className="flex justify-end pt-3 border-t border-proxmox-border">
+                            <button type="button" onClick={onCancel} data-cetra-wiz-cancel=""
+                                className="px-4 py-2 bg-proxmox-dark hover:bg-proxmox-hover rounded-lg text-sm">{t('cancel')}</button>
+                        </div>
+                    </div>
+                );
+            }
+
+            const at = CETRA_WIZ_STEPS.indexOf(step);
+            const noFormat = pick.source === 'typed' || (!!lun && !empty && !made);
+            const sumRow = (k, label, value, mono) => (
+                <React.Fragment key={k}>
+                    <dt className="text-gray-500">{label}</dt>
+                    <dd className={`text-gray-200 break-all${mono ? ' font-mono' : ''}`} data-cetra-sum={k}>{value}</dd>
+                </React.Fragment>
+            );
+
+            return (
+                <div className="space-y-4" data-cetra-form="" data-cetra-wiz={step}>
+                    <CetraBanner ack={ack} busy={busy || fm.busy} onAck={on => set(p => ({ ...p, experimental_ack: on }))} />
+                    {!gate.add && <p className="text-xs text-yellow-300" data-cetra-needs-add="">{t('cetraNeedsAdd')}</p>}
+
+                    <ol className="flex flex-wrap items-center gap-1 text-xs" data-cetra-wiz-steps="">
+                        {CETRA_WIZ_STEPS.map((k, i) => {
+                            const skip = k === 'format' && noFormat;
+                            const state = k === step ? 'now' : skip ? 'skip' : (i < at || (k === 'format' && made)) ? 'done' : 'todo';
+                            const look = state === 'now' ? 'bg-proxmox-orange text-white' : state === 'done' ? 'bg-green-600 text-white' : 'bg-proxmox-dark text-gray-500';
+                            return (
+                                <li key={k} className={`flex items-center gap-1 ${state === 'now' ? 'text-white font-medium' : state === 'skip' ? 'text-gray-600' : 'text-gray-400'}`}
+                                    data-cetra-wiz-stepper={k} data-state={state} aria-current={state === 'now' ? 'step' : undefined}>
+                                    <span className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] ${look}`}>
+                                        {state === 'done' ? <Icons.Check className="w-3 h-3" /> : i + 1}
+                                    </span>
+                                    <span>{t(CETRA_WIZ_LABEL[k])}</span>
+                                    {skip && <span className="text-gray-600">({t('dcCetraWizStepSkip')})</span>}
+                                    {i < CETRA_WIZ_STEPS.length - 1 && <Icons.ChevronRight className="w-3 h-3 text-gray-600" />}
+                                </li>
+                            );
+                        })}
+                    </ol>
+
+                    {step === 'nodes' && (
+                        <div className="space-y-3" data-cetra-wiz-step="nodes">
+                            <p className="text-sm text-gray-300">{t('dcCetraWizNodesText')}</p>
+                            {!gate.view ? (
+                                <p className="text-xs text-yellow-300" data-cetra-wiz-needs="view">{t('dcCetraWizNeedsView')}</p>
+                            ) : (
+                                <div className="flex items-center gap-3 flex-wrap text-xs" data-cetra-wiz-status={stHere ? st.state : 'idle'}>
+                                    {stHere && st.state === 'loading' && (
+                                        <span className="text-gray-400 flex items-center gap-1.5" role="status"><Icons.RotateCw className="w-3.5 h-3.5 animate-spin" /> {t('cetraReading')}</span>
+                                    )}
+                                    {stHere && st.state === 'error' && <span className="text-red-400" role="alert" data-cetra-wiz-status-error="">{st.err}</span>}
+                                    {statusOk && (
+                                        <span className={nodesOk ? 'text-green-400' : 'text-yellow-300'} data-cetra-wiz-ready="">
+                                            {crFill(t('dcCetraWizNodesReady'), { n: readyCount, total: picked.length })}
+                                        </span>
+                                    )}
+                                    <button type="button" onClick={() => st.read()} disabled={stHere && st.state === 'loading'} data-cetra-wiz-status-read=""
+                                        className="px-2 py-1 rounded bg-proxmox-dark border border-proxmox-border hover:bg-proxmox-hover disabled:opacity-50 flex items-center gap-1.5">
+                                        <Icons.RefreshCw className="w-3.5 h-3.5" /> {t('crCetraReadAgain')}
+                                    </button>
+                                </div>
+                            )}
+                            <ul className="max-h-64 overflow-auto rounded border border-proxmox-border divide-y divide-proxmox-border" data-cetra-wiz-nodes="">
+                                {all.map(n => {
+                                    const on = picked.includes(n.name);
+                                    const [state, words, tone, detail] = !n.online ? ['offline', t('offline'), 'neutral', '']
+                                        : !sdata ? ['unread', t('cetraNotReadable'), 'neutral', ''] : nodeWords(n.name);
+                                    return (
+                                        <li key={n.name} className="flex items-start gap-2 px-2 py-1.5 text-sm" data-cetra-wiz-node={n.name} data-cetra-wiz-node-state={state}>
+                                            <input type="checkbox" className="rounded mt-0.5" checked={on} data-cetra-node-pick={n.name}
+                                                disabled={!n.online || working} onChange={e => tick(n.name, e.target.checked)} />
+                                            <span className="font-mono w-28 flex-shrink-0 truncate" title={n.name}>{n.name}</span>
+                                            <span className={`text-xs ${CETRA_TONE_TW[tone]}`} data-cetra-wiz-node-words="">
+                                                {words}{detail && <span className="text-gray-500 ml-1">({detail})</span>}
+                                            </span>
+                                        </li>
+                                    );
+                                })}
+                            </ul>
+                            {!picked.length && <p className="text-xs text-yellow-300" data-cetra-wiz-hint="none">{t('dcCetraWizNodesNone')}</p>}
+                            {picked.length > 0 && statusOk && !nodesOk && <p className="text-xs text-yellow-300" data-cetra-wiz-hint="blocked">{t('dcCetraWizNodesBlock')}</p>}
+                            <CetraInstallBox clusterId={clusterId} fetcher={fetcher} addToast={addToast} gate={gate} online={online}
+                                preset={statusOk ? picked.filter(n => readyOf(n).state === 'install') : []} onBusy={setInstBusy} onDone={() => { if (st) st.read(); }} />
+                        </div>
+                    )}
+
+                    {step === 'lun' && (
+                        <div className="space-y-3" data-cetra-wiz-step="lun">
+                            <p className="text-sm text-gray-300">{t('dcCetraWizLunText')}</p>
+                            {!gate.luns ? (
+                                <p className="text-xs text-yellow-300" data-cetra-wiz-needs="luns">{t('dcCetraWizNeedsAdmin')}</p>
+                            ) : (
+                                <>
+                                    <div className="flex items-center gap-3 flex-wrap text-xs" data-cetra-luns={lunState}>
+                                        {lunState === 'loading' && (
+                                            <span className="text-gray-400 flex items-center gap-1.5" role="status"><Icons.RotateCw className="w-3.5 h-3.5 animate-spin" /> {t('dcCetraWizLunsReading')}</span>
+                                        )}
+                                        {(lunState === 'error' || lunState === 'busy') && <span className="text-red-400" role="alert" data-cetra-luns-error="">{luns.err}</span>}
+                                        <button type="button" onClick={readLuns} disabled={lunState === 'loading'} data-cetra-luns-read=""
+                                            className="px-2 py-1 rounded bg-proxmox-dark border border-proxmox-border hover:bg-proxmox-hover disabled:opacity-50 flex items-center gap-1.5">
+                                            <Icons.RefreshCw className="w-3.5 h-3.5" /> {t('crCetraReadAgain')}
+                                        </button>
+                                    </div>
+                                    {unread.length > 0 && (
+                                        <p className="text-xs text-yellow-300" data-cetra-luns-unread="">
+                                            {crFill(t('dcCetraWizLunsUnread'), { nodes: unread.map(n => {
+                                                const e = luns.nodes[n] && luns.nodes[n].error;
+                                                return e ? `${n} (${e})` : n;
+                                            }).join(', ') })}
+                                        </p>
+                                    )}
+                                    {lunState === 'ok' && luns.cut && <p className="text-xs text-yellow-300" data-cetra-luns-cut="">{t('dcCetraWizLunsCut')}</p>}
+                                    {lunState === 'ok' && !listed.length && <p className="text-xs text-gray-400" data-cetra-luns-none="">{t('dcCetraWizLunsNone')}</p>}
+                                    {listed.length > 0 && (
+                                        <div className="max-h-96 overflow-auto space-y-2" role="radiogroup" aria-label={t('dcCetraWizStepLun')} data-cetra-lun-list="">
+                                            {listed.map(l => {
+                                                const why = cetraWizLunWhy(l, picked.length);
+                                                return <CetraLunRow key={l.wwid} lun={l} why={why} picked={picked} disabled={working}
+                                                    on={pick.source === 'list' && pick.wwid === l.wwid && why === ''}
+                                                    onPick={x => setPick(p => ({ ...p, source: 'list', wwid: x.wwid }))} />;
+                                            })}
+                                        </div>
+                                    )}
+                                </>
+                            )}
+                            <div className="rounded border border-proxmox-border" data-cetra-typed="">
+                                <button type="button" onClick={() => setPick(p => ({ ...p, open: !p.open }))} aria-expanded={pick.open} data-cetra-typed-open=""
+                                    className="w-full flex items-center gap-2 p-2 text-sm text-gray-300 hover:bg-proxmox-hover">
+                                    {pick.open ? <Icons.ChevronDown className="w-4 h-4" /> : <Icons.ChevronRight className="w-4 h-4" />}
+                                    {t('dcCetraWizTypedOpen')}
+                                </button>
+                                {pick.open && (
+                                    <div className="px-2 pb-2 space-y-1">
+                                        <p className="text-xs text-gray-400" data-cetra-format="">
+                                            {t('dcCetraWizTypedText')}{' '}
+                                            <a href={CETRA_GUIDE} target="_blank" rel="noopener noreferrer" className="underline text-gray-300 hover:text-white">{t('cetraFormatLink')}</a>
+                                        </p>
+                                        <label className="block text-xs text-gray-400" htmlFor="cetra-device">{t('cetraDevice')}</label>
+                                        <input id="cetra-device" value={pick.typed} data-cetra-device="" disabled={working} placeholder="/dev/disk/by-id/wwn-0x6001405..."
+                                            onChange={e => { const v = e.target.value.trim(); setPick(p => ({ ...p, typed: v, source: 'typed', wwid: '' })); }}
+                                            className={`${input} font-mono${pick.typed && !cetraDeviceOk(pick.typed) ? ' border-red-500' : ''}`} />
+                                        <p className={`text-xs ${pick.typed && !cetraDeviceOk(pick.typed) ? 'text-red-400' : 'text-gray-500'}`}
+                                            data-cetra-device-hint={pick.typed && !cetraDeviceOk(pick.typed) ? 'bad' : ''}>
+                                            {pick.typed && !cetraDeviceOk(pick.typed) ? `${t('cetraDeviceBad')} ` : ''}{t('cetraDeviceHint')}
+                                        </p>
+                                    </div>
+                                )}
+                            </div>
+                            {!lunOk && <p className="text-xs text-gray-500" data-cetra-wiz-hint="pick">{t('dcCetraWizLunPick')}</p>}
+                        </div>
+                    )}
+
+                    {step === 'check' && (
+                        <div className="space-y-3" data-cetra-wiz-step="check">
+                            <p className="text-sm text-gray-300">{t('cetraCawHint')}</p>
+                            {!gate.settings ? (
+                                <p className="text-xs text-yellow-300" data-cetra-wiz-needs="settings">{t('cetraNeedsSettings')}</p>
+                            ) : !ack ? (
+                                <p className="text-xs text-yellow-300" data-cetra-wiz-needs="ack">{t('cetraAckFirst')}</p>
+                            ) : !cawNode ? (
+                                <p className="text-xs text-yellow-300" data-cetra-caw-no-node="">{t('dcCetraWizCawNoNode')}</p>
+                            ) : (
+                                <div className="p-3 rounded border border-proxmox-border text-sm space-y-2" data-cetra-caw="">
+                                    <div className="font-medium text-gray-200">{t('cetraCawTitle')}</div>
+                                    <div className="text-xs text-gray-500 font-mono break-all" data-cetra-caw-on="">{crFill(t('cetraCawOn'), { device, node: cawNode })}</div>
+                                    {caw.busy && (
+                                        <p className="text-gray-300 flex items-center gap-2" role="status" data-cetra-caw-busy=""><Icons.RotateCw className="w-4 h-4 animate-spin" /> {t('cetraCawRunning')}</p>
+                                    )}
+                                    {!caw.busy && caw.key === cawKey && caw.err && <p className="text-xs text-red-400" role="alert" data-cetra-caw-error="">{caw.err}</p>}
+                                    {!caw.busy && cawShown && (
+                                        <div className="text-xs space-y-1" data-cetra-caw-result={cawRes.caw}>
+                                            <div className={`font-medium ${CETRA_TONE_TW[cawShown[1]]}`}>{t(cawShown[0])}</div>
+                                            {cawRes.error_code && <div className="text-yellow-300" data-cetra-caw-code={cawRes.error_code}>{cetraCawError(cawRes, t)}</div>}
+                                            {cawRes.caw === 'no' && (cawOne
+                                                ? <div className="text-gray-300" data-cetra-caw-one="">{crFill(t('dcCetraWizCawOne'), { node: cawNode })}</div>
+                                                : <div className="text-yellow-300" data-cetra-caw-stop="">{t('dcCetraWizCawStop')}</div>)}
+                                            {cawRes.caw === 'unknown' && <div className="text-gray-300" data-cetra-caw-next="">{t('dcCetraWizCawUnknown')}</div>}
+                                            {Array.isArray(cawRes.lines) && cawRes.lines.length > 0 && (
+                                                <div>
+                                                    <div className="text-gray-500">{t('cetraCawLines')}</div>
+                                                    <pre className="mt-1 p-2 bg-black/40 rounded font-mono text-[11px] text-gray-300 whitespace-pre-wrap max-h-40 overflow-auto" data-cetra-caw-lines="">{cawRes.lines.join('\n')}</pre>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+                                    {!caw.busy && caw.key === cawKey && !cawOk && (
+                                        <button type="button" onClick={runCaw} data-cetra-caw-go=""
+                                            className="px-3 py-1.5 text-sm rounded bg-blue-600 hover:bg-blue-700 flex items-center gap-2">
+                                            <Icons.Search className="w-4 h-4" /> {t('cetraCawGo')}
+                                        </button>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    {step === 'format' && lun && (
+                        <div className="space-y-3" data-cetra-wiz-step="format">
+                            <p className="text-sm text-gray-300">{t('dcCetraWizFmtText')}</p>
+                            <div className="p-3 rounded border border-red-500/50 bg-red-900/30 text-sm space-y-3" data-cetra-fmt="">
+                                <div className="flex items-start gap-2 font-semibold text-red-300" data-cetra-fmt-lost="">
+                                    <Icons.AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" /> <span>{t('dcCetraWizFmtLost')}</span>
+                                </div>
+                                <dl className="text-xs" style={CETRA_PAIRS}>
+                                    <dt className="text-gray-400">{t('dcCetraWizWwid')}</dt><dd className="font-mono text-white break-all" data-cetra-fmt-show="wwid">{lun.wwid}</dd>
+                                    <dt className="text-gray-400">{t('size')}</dt><dd className="text-white" data-cetra-fmt-show="size">{Number.isFinite(lun.size) ? crBytes(lun.size) : '-'}</dd>
+                                    <dt className="text-gray-400">{t('path')}</dt><dd className="font-mono text-white break-all" data-cetra-fmt-show="path">{lun.path}</dd>
+                                    <dt className="text-gray-400">{t('dcCetraWizWriters')}</dt>
+                                    <dd className="text-white" data-cetra-fmt-show="writers">{Number.isInteger(lun.max_writers) ? crFill(t('dcCetraWizLunWriters'), { n: lun.max_writers }) : '-'}</dd>
+                                </dl>
+                                <div>
+                                    <label className="block text-xs text-gray-300 mb-1" htmlFor="cetra-fmt-label">{t('dcCetraWizFmtLabel')}</label>
+                                    <input id="cetra-fmt-label" value={fm.label} disabled={fm.busy} data-cetra-fmt-label="" autoComplete="off" spellCheck={false}
+                                        onChange={e => setFm({ label: e.target.value })} className={`${input} font-mono${labelBad ? ' border-red-500' : ''}`} />
+                                    <p className={`text-xs mt-1 ${labelBad ? 'text-red-400' : 'text-gray-500'}`} data-cetra-fmt-label-hint={labelBad ? 'bad' : ''}>{t('dcCetraWizFmtLabelHint')}</p>
+                                </div>
+                                <div>
+                                    <label className="block text-xs text-gray-300 mb-1" htmlFor="cetra-fmt-wwid">{crFill(t('dcCetraWizFmtType'), { wwid: lun.wwid })}</label>
+                                    <input id="cetra-fmt-wwid" value={fm.typed} disabled={fm.busy} data-cetra-fmt-wwid="" autoComplete="off" spellCheck={false}
+                                        onChange={e => setFm({ typed: e.target.value })} className={`${input} font-mono`} />
+                                </div>
+                                <label className="flex items-start gap-2 text-xs text-white">
+                                    <input type="checkbox" className="mt-0.5 rounded" checked={fm.ack} disabled={fm.busy} data-cetra-fmt-ack=""
+                                        onChange={e => setFm({ ack: e.target.checked })} />
+                                    <span>{t('cetraAck')}</span>
+                                </label>
+                                {!(fm.fail && fm.fail.reread) && (
+                                    <button type="button" onClick={runFormat} disabled={!fmtGo} data-cetra-fmt-go=""
+                                        className="px-3 py-1.5 text-sm rounded bg-red-600 hover:bg-red-700 text-white disabled:opacity-50 flex items-center gap-2">
+                                        {fm.busy ? <Icons.RotateCw className="w-4 h-4 animate-spin" /> : <Icons.HardDrive className="w-4 h-4" />}
+                                        {t('dcCetraWizFmtGo')}
+                                    </button>
+                                )}
+                                {fm.busy && <p className="text-xs text-gray-300" role="status" data-cetra-fmt-busy="">{t('dcCetraWizFmtRunning')}</p>}
+                            </div>
+                            {fm.fail && !fm.busy && (
+                                <div className={`p-3 rounded border text-sm ${fm.fail.tone === 'warning' ? 'border-yellow-500/50 bg-yellow-900/20 text-yellow-200' : 'border-red-500/50 bg-red-900/30 text-red-200'}`}
+                                    role="alert" data-cetra-fmt-outcome={fm.fail.code || 'none'} data-cetra-fmt-step={fm.fail.step || undefined}>
+                                    <div className="flex items-start gap-2 font-medium">
+                                        <Icons.AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                                        <span data-cetra-fmt-head="">{fm.fail.head}</span>
+                                    </div>
+                                    {fm.fail.lines.length > 0 && (
+                                        <ul className="mt-1 space-y-1 text-xs">
+                                            {fm.fail.lines.map((l, i) => (
+                                                <li key={i} data-cetra-fmt-line={l.code}>{l.node && <span className="font-mono font-medium">{l.node}:</span>}{l.node ? ' ' : ''}{l.text}</li>
+                                            ))}
+                                        </ul>
+                                    )}
+                                    {fm.fail.log.length > 0 && (
+                                        <div className="mt-2 text-xs">
+                                            <div className="text-gray-400">{t('dcCetraWizFmtLog')}</div>
+                                            <pre className="mt-0.5 p-1.5 bg-black/30 rounded text-[11px] text-gray-300 whitespace-pre-wrap break-all max-h-40 overflow-auto" data-cetra-fmt-log="">{fm.fail.log.join('\n')}</pre>
+                                        </div>
+                                    )}
+                                    {fm.fail.reread && (
+                                        <button type="button" onClick={reread} data-cetra-fmt-reread=""
+                                            className="mt-2 px-3 py-1.5 text-sm rounded bg-proxmox-dark border border-proxmox-border hover:bg-proxmox-hover flex items-center gap-2">
+                                            <Icons.RefreshCw className="w-4 h-4" /> {t('dcCetraWizReread')}
+                                        </button>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    {step === 'add' && (
+                        <div className="space-y-3" data-cetra-wiz-step="add">
+                            <p className="text-sm text-gray-300">{t('dcCetraWizAddText')}</p>
+                            {made && (
+                                <p className="text-xs text-green-400" data-cetra-fmt-done="">{crFill(t('dcCetraWizFmtDone'), { node: formatted.node || '-', uuid: formatted.uuid || '-' })}</p>
+                            )}
+                            {/* what the format saw on the nodes that the add will refuse */}
+                            {made && formatted.warnings.map((w, i) => <p key={i} className="text-xs text-yellow-300" data-cetra-fmt-warning="">{w}</p>)}
+                            <div>
+                                <label className="block text-sm text-gray-400 mb-1" htmlFor="cetra-id">{t('dcCetraWizId')} *</label>
+                                <input id="cetra-id" value={id} placeholder="storage-name" data-cetra-id="" disabled={busy} autoComplete="off" spellCheck={false}
+                                    onChange={e => set(p => ({ ...p, storage: e.target.value }))} className={`${input}${idBad || plain ? ' border-red-500' : ''}`} />
+                                <p className={`text-xs mt-1 ${idBad || plain ? 'text-red-400' : 'text-gray-400'}`} data-cetra-id-hint={idBad ? 'bad' : plain ? 'taken' : ''}>
+                                    {idBad ? t('cetraIdBad') : plain ? t('cetraIdTaken') : crFill(t('cetraMountAt'), { id: id || '<id>' })}
+                                </p>
+                            </div>
+                            <div className="p-3 rounded border border-proxmox-border" data-cetra-summary="">
+                                <div className="text-xs font-medium text-gray-400 mb-1">{t('summary')}</div>
+                                <dl className="text-xs" style={CETRA_PAIRS}>
+                                    {sumRow('nodes', t('nodes'), picked.join(', '), true)}
+                                    {sumRow('lun', t('dcCetraWizStepLun'), lun
+                                        ? `${[lun.vendor, lun.model].filter(x => typeof x === 'string' && x).join(' ') || '-'}, ${Number.isFinite(lun.size) ? crBytes(lun.size) : '-'}, ${lun.wwid}`
+                                        : t('dcCetraWizSumTyped'))}
+                                    {sumRow('path', t('path'), device || '-', true)}
+                                    {sumRow('volume', t('dcCetraWizSumVolume'), volume || '-', true)}
+                                    {sumRow('caw', t('dcCetraWizSumCaw'), cawYes ? crFill(t('dcCetraWizSumCawYes'), { node: cawNode })
+                                        : cawOne ? crFill(t('dcCetraWizSumCawOne'), { node: cawNode }) : '-')}
+                                    {sumRow('snapshot', t('cetraSnapshots'), t(CETRA_SNAPSHOT.find(x => x[0] === mode)[1]))}
+                                    {sumRow('prealloc', t('cetraPrealloc'), t(pre[1]))}
+                                </dl>
+                            </div>
+                            <div className="rounded border border-proxmox-border">
+                                <button type="button" onClick={() => setMore(o => !o)} aria-expanded={more} data-cetra-more=""
+                                    className="w-full flex items-center gap-2 p-2 text-sm text-gray-300 hover:bg-proxmox-hover">
+                                    {more ? <Icons.ChevronDown className="w-4 h-4" /> : <Icons.ChevronRight className="w-4 h-4" />} {t('options')}
+                                </button>
+                                {more && (
+                                    <div className="grid grid-cols-2 gap-4 px-2 pb-2">
+                                        <div>
+                                            <label className="block text-sm text-gray-400 mb-1">{t('cetraSnapshots')}</label>
+                                            <select value={mode} className={input} data-cetra-snapshot="" disabled={busy}
+                                                onChange={e => {
+                                                    const v = e.target.value;
+                                                    // a preallocation the chain refuses goes back to the default
+                                                    set(p => ({ ...p, snapshot_mode: v,
+                                                                preallocation: v === 'volume-chain' && CETRA_PREALLOC_NOT_CHAIN.includes(p.preallocation) ? 'metadata' : p.preallocation }));
+                                                }}>
+                                                {CETRA_SNAPSHOT.map(([k, label]) => <option key={k} value={k}>{t(label)}</option>)}
+                                            </select>
+                                            <p className="text-xs text-gray-500 mt-1" data-cetra-snapshot-hint={mode}>{t(CETRA_SNAPSHOT.find(x => x[0] === mode)[2])}</p>
+                                        </div>
+                                        <div>
+                                            <label className="block text-sm text-gray-400 mb-1">{t('cetraPrealloc')}</label>
+                                            <select value={pre[0]} className={`${input} font-mono`} data-cetra-prealloc="" disabled={busy}
+                                                onChange={e => set(p => ({ ...p, preallocation: e.target.value }))}>
+                                                {CETRA_PREALLOC.map(([k, label]) => (
+                                                    <option key={k} value={k} disabled={chain && CETRA_PREALLOC_NOT_CHAIN.includes(k)}>{t(label)}</option>
+                                                ))}
+                                            </select>
+                                            <p className="text-xs text-gray-500 mt-1" data-cetra-prealloc-hint={pre[0]}>
+                                                {t(pre[2])}{chain && <span className="block mt-0.5" data-cetra-prealloc-chain="">{t('cetraPreChainNo')}</span>}
+                                            </p>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                            <p className="text-xs text-gray-500">{t('cetraAddTakes')}</p>
+                            {busy && (
+                                <p className="text-sm text-gray-300 flex items-center gap-2" role="status" data-cetra-adding="">
+                                    <Icons.RotateCw className="w-4 h-4 animate-spin" /> {t('cetraAddingLong')}
+                                </p>
+                            )}
+                            {fail && !busy && <CetraOutcomeBox out={fail} />}
+                        </div>
+                    )}
+
+                    {/* sticks to the bottom of the dialog: Next stays in sight below a long list */}
+                    <div className="sticky bottom-0 z-10 py-3 flex items-center gap-3 border-t border-proxmox-border bg-proxmox-card" data-cetra-wiz-nav="">
+                        <button type="button" onClick={() => go(-1)} disabled={step === 'nodes' || working} data-cetra-wiz-back=""
+                            className="px-4 py-2 bg-proxmox-dark hover:bg-proxmox-hover rounded-lg text-sm flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed">
+                            <Icons.ChevronLeft className="w-4 h-4" /> {t('back')}
+                        </button>
+                        <span className="flex-1" />
+                        <button type="button" onClick={onCancel} data-cetra-wiz-cancel=""
+                            className="px-4 py-2 bg-proxmox-dark hover:bg-proxmox-hover rounded-lg text-sm">{t('cancel')}</button>
+                        {step === 'add' ? (
+                            <button type="button" onClick={onAdd} disabled={!canAdd} data-cetra-wiz-add=""
+                                className="px-4 py-2 bg-proxmox-orange hover:bg-orange-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg text-sm text-white">
+                                {t(busy ? 'cetraAddingShort' : 'add')}
+                            </button>
+                        ) : step !== 'format' && (
+                            <button type="button" onClick={() => { if (canNext) go(1); }} disabled={!canNext} data-cetra-wiz-next=""
+                                className="px-4 py-2 bg-proxmox-orange hover:bg-orange-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg text-sm text-white flex items-center gap-1.5">
+                                {t('dcCetraWizNext')} <Icons.ChevronRight className="w-4 h-4" />
+                            </button>
+                        )}
+                    </div>
+                </div>
+            );
+        }
+
         // Datacenter Tab Component
         function DatacenterTab({ clusterId, addToast, initialSection, onSectionShown, crDc }) {
             const { t } = useTranslation();
@@ -446,6 +2173,9 @@
             // nothing away from an older one that answered
             const ocfs2Seq = useRef(0);
             const ocfs2Shown = useRef(0);
+            // LW Dec 2026 - a cetrafs datastore of PegaProx goes with its mounts and confs, never as a
+            // bare storage: (sid) => true when the cetrafs part took the delete over (set below)
+            const cetraDeleteGuard = useRef(null);
             const [showAddStorage, setShowAddStorage] = useState(false);
             const [subscriptions, setSubscriptions] = useState([]);
             const [subscriptionsLoading, setSubscriptionsLoading] = useState(false);
@@ -723,6 +2453,48 @@
                 }
             };
 
+            // LW Dec 2026 - cetrafs: the status lives here so Storage of either layout shows the same read
+            const cetra = useCetrafsStatus(clusterId, authFetch, t);
+            const cetraMay = cetraGate(user, haReadOnly);
+            // LW Dec 2026 - the datastore rows of PegaProx (GET .../cetrafs/datastores, no node login), read
+            // in either layout. The CetraFS entry of Corporate Redesigned (cr_cetrafs.js) is there while the
+            // cluster has a row or a storage of the plugin type; Storage stands in for it otherwise
+            const cetraMenu = useCrCetraMenu(clusterId, authFetch, cetraMay.view);
+            const cetraView = isCorpRedesigned && cetraMenu.shown;
+            // a datastore of PegaProx is a directory storage: known by its row (Proxmox VE lists it on
+            // /mnt/pve/<id>) or by the last status read, so its row never offers the generic edit and delete
+            const cetraIds = [...new Set([...cetraDatastoreIds(cetra, clusterId),
+                ...cetraMenu.datastores.filter(d => d.listed === true).map(d => d.storage)])];
+            const cetraManaged = (sid) => cetraIds.includes(sid);
+            const cetraShown = cetraMay.view && (cetra.asked || (Array.isArray(storage) && storage.some(s => s.type === 'cetrafs'
+                || cetraManaged(s.storage) || (cetraMountShaped(s) && !ocfs2Managed(s.storage)))));
+            useEffect(() => { if (activeSection === 'cetrafs' && cetraMenu.known && !cetraView) setActiveSection('storage'); },
+                [cetraView, cetraMenu.known, activeSection]);
+            const cetraRm = useCetraRemove(clusterId, authFetch, t, addToast, () => { refreshStorage(); cetra.read(); });
+            const cetraScripts = useCetraScripts(clusterId, authFetch, t, addToast, () => cetra.read());
+            // a known datastore goes with its mounts in either layout, never through the generic delete
+            // LW Dec 2026 - the trash of a Modern row lands here: removed as the redesign does it, with
+            // the same permissions, or the account hears which ones it lacks
+            cetraDeleteGuard.current = (sid) => {
+                if (!cetraManaged(sid)) return false;
+                if (cetraMay.remove) cetraRm.open(sid);
+                else addToast(t('cetraNeedsRemove'), 'warning');
+                return true;
+            };
+            // the add of a datastore: { busy, fail } in the Add Storage dialog. It can take minutes,
+            // and an answer that did not come is never sent again on its own
+            const [cetraAdd, setCetraAdd] = useState({ busy: false, fail: null });
+            const cetraAddSeq = useRef(0);
+            useEffect(() => { cetraAddSeq.current++; setCetraAdd({ busy: false, fail: null }); }, [clusterId]);
+            // LW Dec 2026 - CetraFS picked again: the wizard starts over at its first step
+            const [cetraWizSeq, setCetraWizSeq] = useState(0);
+            // the Cancel of Add Storage, in its footer or in the bar of the cetrafs wizard
+            const closeAddStorage = () => {
+                setShowAddStorage(false);
+                setNewStorage({ type: 'dir', storage: '', path: '', content: 'images,rootdir', enabled: true });
+                setCetraAdd(a => (a.busy ? a : { busy: false, fail: null }));
+            };
+
             // LW: one-click install of the StarWind x Proxmox SAN plugin on every node
             // (backend picks PVE 8 vs 9, signed apt repo, idempotent). Needs node.maintenance.
             const installStarwindPlugin = async () => {
@@ -753,6 +2525,7 @@
                 { id: 'options', labelKey: 'options', icon: Icons.Settings, descKey: 'options' },
                 { id: 'storage', labelKey: 'storage', icon: Icons.HardDrive, descKey: 'storage' },
                 ocView && { id: 'ocfs2', labelKey: 'ocfs2Nav', icon: Icons.Layers, descKey: 'ocfs2' },
+                cetraView && { id: 'cetrafs', labelKey: 'cetraStatusTitle', icon: CrCetraIcon, descKey: 'cetrafs', badgeKey: 'cetraBadge' },
                 { id: 'mappings', labelKey: 'rmTitle', icon: Icons.Link, descKey: 'mappings' },
                 { id: 'sdn', labelKey: 'sdn', icon: Icons.Network, descKey: 'sdn' },
                 { id: 'backup', labelKey: 'backup', icon: Icons.Clock, descKey: 'backup' },
@@ -776,6 +2549,7 @@
                 { id: 'iscsi', label: 'iSCSI', icon: '🔗' },
                 { id: 'cephfs', label: 'CephFS', icon: '🐙' },
                 { id: 'rbd', label: 'RBD', icon: '🐙' },
+                { id: 'cetrafs', label: 'CetraFS', icon: '🧪', experimental: true },
                 { id: 'zfs', label: 'ZFS over iSCSI', icon: '⚡' },
                 { id: 'zfspool', label: 'ZFS', icon: '⚡' },
                 { id: 'pbs', label: 'Proxmox Backup Server', icon: '💼' },
@@ -1018,6 +2792,8 @@
             // NS: Dedicated function to refresh only storage list without full reload
             const refreshStorage = async () => {
                 readOcfs2Stores();
+                // an add or a remove of a cetrafs datastore may bring or take the CetraFS entry
+                cetraMenu.read();
                 try {
                     const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/storage`);
                     if (res?.ok) {
@@ -1572,7 +3348,49 @@
                 }
             };
 
+            // LW Dec 2026 - Add Storage > CetraFS: PegaProx mounts the LUN on the nodes, then adds the
+            // directory storage (POST .../storage/cetrafs/datastores). A refusal or a failed step stays
+            // in the dialog with what the server said; a success closes it and reads the status again
+            const createCetrafs = async () => {
+                const stop = cetraFormProblem(newStorage, storage);
+                if (stop) {
+                    addToast(t(stop), 'error');
+                    return;
+                }
+                if (!cetraMay.add || cetraAdd.busy) return;
+                const my = ++cetraAddSeq.current;
+                const form = newStorage;
+                setCetraAdd({ busy: true, fail: null });
+                let res = null, data = null;
+                try {
+                    res = await authFetch(`${API_URL}/clusters/${clusterId}/storage/cetrafs/datastores`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cetraBody(form)),
+                    });
+                    data = res ? await res.json().catch(() => null) : null;
+                } catch (e) { /* said below */ }
+                if (res && res.ok && data && data.success) {
+                    addToast(crFill(t('cetraAdded'), { id: data.storage || form.storage, nodes: cetraList(data.nodes).join(', ') || '-' }), 'success');
+                    const left = cetraList(data.skipped).map(x => x && x.node).filter(Boolean);
+                    if (left.length) addToast(crFill(t('cetraAddedSkipped'), { nodes: left.join(', ') }), 'warning');
+                    // the datastore is there, but PegaProx did not note it (its database refused)
+                    if (cetraList(data.warnings).length) addToast(crFill(t('cetraRowNotNoted'), { id: data.storage || form.storage }), 'warning');
+                    if (my !== cetraAddSeq.current) return;
+                    setCetraAdd({ busy: false, fail: null });
+                    setShowAddStorage(false);
+                    setNewStorage({ type: 'dir', storage: '', path: '', content: 'images,rootdir', enabled: true });
+                    await refreshStorage();
+                    // another cluster or another add may have come while the list was read
+                    if (my !== cetraAddSeq.current) return;
+                    cetra.read();
+                    return;
+                }
+                const fail = cetraOutcome('add', data, res, t);
+                addToast(fail.head, 'error');
+                if (my === cetraAddSeq.current) setCetraAdd({ busy: false, fail });
+            };
+
             const createStorage = async () => {
+                if (newStorage.type === 'cetrafs') return createCetrafs();
                 // NS: Improved validation - Dec 2025
                 // Validate required fields based on storage type
                 const requiredFields = {
@@ -1762,6 +3580,7 @@
 
             const deleteStorage = async (storageId) => {
                 if (ocfs2Managed(storageId) || ocfs2Unread(storageId)) return;
+                if (cetraDeleteGuard.current && cetraDeleteGuard.current(storageId)) return;
                 if (!confirm(t('deleteStorageConfirm'))) return;
                 try {
                     const res = await fetch(`${API_URL}/clusters/${clusterId}/datacenter/storage/${storageId}`, { 
@@ -2060,6 +3879,7 @@
                                     className={`corp-subnav-item ${activeSection === section.id ? 'active' : ''}`} style={{display: 'flex', alignItems: 'center', gap: 6}}>
                                     <section.icon style={{width: 14, height: 14, flexShrink: 0}} />
                                     <span>{t(section.labelKey)}</span>
+                                    {section.badgeKey && <span data-cr-dc-nav-badge={section.id}><CrBadge tone="warning" dot={false}>{t(section.badgeKey)}</CrBadge></span>}
                                 </button>
                             ))}
                         </div>
@@ -2170,6 +3990,7 @@
                                 >
                                     <section.icon style={{width: 14, height: 14, flexShrink: 0}} />
                                     <span>{t(section.labelKey)}</span>
+                                    {section.badgeKey && <span data-cr-dc-nav-badge={section.id}><CrBadge tone="warning" dot={false}>{t(section.badgeKey)}</CrBadge></span>}
                                 </button>
                             ))}
                         </div>
@@ -2661,9 +4482,12 @@
                                 {isCorpRedesigned && (
                                     <CrBoundary key={clusterId} id="dc-storage">
                                         <CrDcStorage rows={storage} managed={ocfs2Managed} unread={ocfs2Unread}
+                                            cetraIds={cetraIds} onCetraRemove={cetraMay.remove ? (sid) => cetraRm.open(sid) : null}
                                             onRefresh={refreshStorage} onAdd={() => setShowAddStorage(true)}
                                             onEdit={s => { setNewStorage({ ...s, enabled: !s.disable }); setShowAddStorage(true); }}
                                             onDelete={deleteStorage} onOpenOcfs2={ocView ? () => setActiveSection('ocfs2') : null} />
+                                        {cetraShown && <CrDcCetrafs st={cetra} gate={cetraMay} rm={cetraRm} scripts={cetraScripts} />}
+                                        <CrDcCetraRemove rm={cetraRm} />
                                         <CrDcMultipath status={multipathStatus} loading={multipathLoading} stale={multipathFailed} onRefresh={readMultipath} onSetup={openMultipathSetup} />
                                     </CrBoundary>
                                 )}
@@ -2680,7 +4504,7 @@
                                         {(!storage || storage.length === 0) ? (
                                             <div className="p-4 text-center text-[12px]" style={{color: 'var(--corp-text-muted)'}}>No storage configured</div>
                                         ) : storage.map((s, idx) => {
-                                            const isShared = s.shared || ['nfs', 'cifs', 'rbd', 'cephfs', 'iscsi', 'pbs', 'starlvm'].includes(s.type);
+                                            const isShared = s.shared || ['nfs', 'cifs', 'rbd', 'cephfs', 'iscsi', 'pbs', 'starlvm', 'cetrafs'].includes(s.type);
                                             const typeColor = isShared ? {bg: 'rgba(73,175,217,0.12)', color: '#49afd9'} : s.type === 'lvm' || s.type === 'lvmthin' || s.type === 'zfspool' ? {bg: 'rgba(155,89,182,0.12)', color: '#9b59b6'} : {bg: 'rgba(114,139,154,0.12)', color: '#728b9a'};
                                             return (
                                                 <div key={idx} className="corp-storage-card">
@@ -2753,6 +4577,8 @@
                                                             <span className="px-2 py-0.5 bg-proxmox-dark rounded text-xs text-gray-300">
                                                                 {s.type}
                                                             </span>
+                                                            {s.type === 'cetrafs' && <span className="ml-1"><CetraBadge /></span>}
+                                                            {cetraManaged(s.storage) && <span className="ml-1"><CetraBadge ds /></span>}
                                                         </td>
                                                         <td className="p-3 text-sm text-gray-400 max-w-48">
                                                             <div className="flex flex-wrap gap-1">
@@ -2764,7 +4590,7 @@
                                                             </div>
                                                         </td>
                                                         <td className="p-3 font-mono text-sm text-gray-400 max-w-40 truncate">
-                                                            {s.path || s.server || s.pool || s.portal || s.export || '-'}
+                                                            {s.path || s.server || s.pool || s.portal || s.export || (s.type === 'cetrafs' && (s['cetrafs-device'] || s.base)) || '-'}
                                                         </td>
                                                         <td className="p-3 text-sm text-gray-400">
                                                             {s.nodes ? (() => {
@@ -2775,7 +4601,7 @@
                                                             })() : <span className="text-gray-500 italic">All</span>}
                                                         </td>
                                                         <td className="p-3">
-                                                            {s.shared ? (
+                                                            {s.shared || s.type === 'cetrafs' ? (
                                                                 <span className="text-green-400">✓</span>
                                                             ) : (
                                                                 <span className="text-gray-500">-</span>
@@ -2790,6 +4616,12 @@
                                                         </td>
                                                         <td className="p-3">
                                                             <div className="flex gap-1">
+                                                                {/* LW Dec 2026 - a cetrafs datastore keeps its nodes, path and mount check: not edited here, as in Corporate */}
+                                                                {cetraManaged(s.storage) ? (
+                                                                    <span className="p-1.5 text-gray-500 opacity-50 cursor-not-allowed" title={t('cetraEditNo')} data-cetra-ds-edit={s.storage}>
+                                                                        <Icons.Cog />
+                                                                    </span>
+                                                                ) : (
                                                                 <button 
                                                                     onClick={() => {
                                                                         setNewStorage({...s, enabled: !s.disable});
@@ -2800,6 +4632,7 @@
                                                                 >
                                                                     <Icons.Cog />
                                                                 </button>
+                                                                )}
                                                                 {ocfs2Managed(s.storage) ? (
                                                                     <span className="p-1.5 text-gray-500" title={t('ocfs2DeleteInPanel')} data-ocfs2-managed={s.storage}>
                                                                         <Icons.Lock />
@@ -2812,7 +4645,8 @@
                                                                     <button
                                                                         onClick={() => deleteStorage(s.storage)}
                                                                         className="p-1.5 hover:bg-red-500/20 rounded text-red-400 transition-colors"
-                                                                        title={t('delete')}
+                                                                        title={cetraManaged(s.storage) ? t(cetraMay.remove ? 'cetraRemove' : 'cetraNeedsRemove') : t('delete')}
+                                                                        data-cetra-ds-remove={cetraManaged(s.storage) ? s.storage : undefined}
                                                                     >
                                                                         <Icons.Trash />
                                                                     </button>
@@ -2826,6 +4660,10 @@
                                     </div>
                                 </div>
                                 )}
+
+                                {/* LW Dec 2026 - only while the cluster has a cetrafs storage or the status was asked for */}
+                                {!isCorporate && cetraShown && <CetrafsStatusPanel st={cetra} gate={cetraMay} rm={cetraRm} />}
+                                {!isCorporate && <CetraRemoveDialog rm={cetraRm} />}
 
                                 {/* Multipath Easy Setup */}
                                 {!isCorpRedesigned && (
@@ -3262,14 +5100,14 @@
 
                                 {/* Add Storage Modal */}
                                 {showAddStorage && (
-                                    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setShowAddStorage(false)}>
+                                    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => { setShowAddStorage(false); setNewStorage(ns => (ns && ns.experimental_ack ? { ...ns, experimental_ack: false } : ns)); setCetraAdd(a => (a.busy ? a : { busy: false, fail: null })); }}>
                                         <div className="bg-proxmox-card border border-proxmox-border rounded-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
                                             <div className="flex justify-between items-center p-4 border-b border-proxmox-border sticky top-0 bg-proxmox-card z-10">
                                                 <h3 className="text-lg font-semibold flex items-center gap-2">
                                                     <Icons.HardDrive />
-                                                    {newStorage.storage ? `Edit: ${newStorage.storage}` : `Add: ${storageTypes.find(s => s.id === newStorage.type)?.label || 'Storage'}`}
+                                                    {newStorage.storage && newStorage.type !== 'cetrafs' ? `Edit: ${newStorage.storage}` : `Add: ${storageTypes.find(s => s.id === newStorage.type)?.label || 'Storage'}`}
                                                 </h3>
-                                                <button onClick={() => setShowAddStorage(false)} className="p-1.5 hover:bg-proxmox-dark rounded-lg transition-colors"><Icons.X /></button>
+                                                <button onClick={() => { setShowAddStorage(false); setNewStorage(ns => (ns && ns.experimental_ack ? { ...ns, experimental_ack: false } : ns)); setCetraAdd(a => (a.busy ? a : { busy: false, fail: null })); }} className="p-1.5 hover:bg-proxmox-dark rounded-lg transition-colors"><Icons.X /></button>
                                             </div>
                                             
                                             {/* Storage Type Selection */}
@@ -3281,19 +5119,26 @@
                                                             const base = {type: st.id, storage: '', content: 'images,rootdir', enabled: true};
                                                             // LW: starlvm only makes sense as shared block storage — default shared on
                                                             if (st.id === 'starlvm') base.shared = true;
+                                                            // cetrafs: the defaults of the server, the acknowledgement asked again for every new form
+                                                            if (st.id === 'cetrafs') {
+                                                                Object.assign(base, { content: 'images', experimental_ack: false, device: '', snapshot_mode: 'qcow2', preallocation: 'metadata', nodes: '' });
+                                                                setCetraWizSeq(n => n + 1);
+                                                            }
+                                                            setCetraAdd(a => (a.busy ? a : { busy: false, fail: null }));
                                                             setNewStorage(base);
                                                             setScanResults([]); // Clear scan results when type changes
                                                         }}
                                                             className={`p-2 rounded-lg border text-xs flex flex-col items-center gap-1 ${newStorage.type === st.id ? 'border-proxmox-orange bg-proxmox-orange/20' : 'border-proxmox-border hover:bg-proxmox-dark'}`}>
                                                             <span className="text-lg">{st.icon}</span> {st.label}
+                                                            {st.experimental && <CetraBadge />}
                                                         </button>
                                                     ))}
                                                 </div>
                                             </div>
 
                                             <div className="p-4 space-y-4">
-                                                {/* Common Fields */}
-                                                <div className="grid grid-cols-2 gap-4">
+                                                {/* Common Fields; the cetrafs wizard asks for its id in its last step and picks its nodes in its first */}
+                                                {newStorage.type !== 'cetrafs' && <div className="grid grid-cols-2 gap-4">
                                                     <div>
                                                         <label className="block text-sm text-gray-400 mb-1">ID *</label>
                                                         <input value={newStorage.storage || ''} onChange={e => setNewStorage({...newStorage, storage: e.target.value})} placeholder="storage-name" className="w-full bg-proxmox-dark border border-proxmox-border rounded p-2 text-sm" />
@@ -3305,7 +5150,13 @@
                                                             {(clusterNodes || []).map(n => <option key={n.name} value={n.name}>{n.name}</option>)}
                                                         </select>
                                                     </div>
-                                                </div>
+                                                </div>}
+
+                                                {newStorage.type === 'cetrafs' && (
+                                                    <CetrafsAddWizard key={cetraWizSeq} value={newStorage} set={setNewStorage} storages={storage} nodes={clusterNodes}
+                                                        clusterId={clusterId} fetcher={authFetch} addToast={addToast} gate={cetraMay} st={cetra} onAdd={createCetrafs}
+                                                        onCancel={closeAddStorage} outcome={cetraAdd} />
+                                                )}
 
                                                 {/* iSCSI Fields */}
                                                 {newStorage.type === 'iscsi' && (
@@ -4003,12 +5854,10 @@
                                                 )}
                                             </div>
 
-                                            <div className="flex justify-end gap-3 p-4 border-t border-proxmox-border sticky bottom-0 bg-proxmox-card">
+                                            {/* LW Dec 2026 - the cetrafs wizard has Cancel, Back and Next in a bar of its own and adds from its last step */}
+                                            {newStorage.type !== 'cetrafs' && <div className="flex justify-end gap-3 p-4 border-t border-proxmox-border sticky bottom-0 bg-proxmox-card">
                                                 <button 
-                                                    onClick={() => {
-                                                        setShowAddStorage(false);
-                                                        setNewStorage({ type: 'dir', storage: '', path: '', content: 'images,rootdir', enabled: true });
-                                                    }} 
+                                                    onClick={closeAddStorage} 
                                                     className="px-4 py-2 bg-proxmox-dark hover:bg-proxmox-hover rounded-lg text-sm transition-colors"
                                                 >
                                                     {t('cancel')}
@@ -4020,7 +5869,7 @@
                                                 >
                                                     {newStorage.storage && storage.some(s => s.storage === newStorage.storage) ? t('save') : t('add')}
                                                 </button>
-                                            </div>
+                                            </div>}
                                         </div>
                                     </div>
                                 )}
@@ -4031,6 +5880,15 @@
                         {activeSection === 'ocfs2' && isCorpRedesigned && (
                             <CrBoundary key={clusterId} id="dc-ocfs2">
                                 <CrOcfs2 key={clusterId} clusterId={clusterId} onJobEnd={refreshStorage} />
+                            </CrBoundary>
+                        )}
+
+                        {/* LW Dec 2026 - cetrafs (highly experimental), a view of its own in Corporate Redesigned */}
+                        {activeSection === 'cetrafs' && isCorpRedesigned && !cetraMenu.known && <CrNcState id="dc-cetrafs-wait" kind="loading" />}
+                        {activeSection === 'cetrafs' && isCorpRedesigned && cetraView && (
+                            <CrBoundary key={clusterId} id="dc-cetrafs">
+                                <CrCetrafs key={clusterId} clusterId={clusterId} st={cetra} menu={cetraMenu} fetcher={authFetch} addToast={addToast}
+                                    onChanged={refreshStorage} />
                             </CrBoundary>
                         )}
 

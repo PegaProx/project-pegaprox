@@ -538,6 +538,209 @@ def test_a_new_data_voter_is_known_by_the_chain_it_carries(box):
     assert box.vote(D, 3, cfg_id=(1, 2), chain=[stray])[0] == 401
 
 
+# --- a member promoted by hand ----------------------------------------------------------------
+#
+# A member promoted by hand that holds no voter config, or one it is no data voter of,
+# founds a chain of its own when it switches the group on (ha.py _lease_found). The
+# witness paired under the chain of the active before, so nothing of the new one hangs
+# off what it holds. It takes the new chain as a data member does, by what the config
+# it holds says about the sender and the signer.
+
+def founded(by=B, epoch=2, data=(A, B), key=None, change=None, at=None):
+    """The chain `by` founds at the epoch of its promotion: a manual config that hangs
+    off nothing, and the pending one of the switch after it. `change` edits the body of
+    both, `key` signs both in the place of the key of `by`, `at` is the id of the first."""
+    first_body = body(data=data, mode=hv.MODE_MANUAL)
+    if change:
+        change(first_body)
+    first = {'id': list(at or (epoch, 1)), 'prev': '', 'by': by, 'body': first_body}
+    first['sig'] = sign_as(key or by)(bytes.fromhex(hv.cfg_digest(first)))
+    return [first, hv.make_cfg(first, epoch, by, dict(first_body, mode=hv.MODE_PENDING), sign_as(key or by))]
+
+
+def switch(box, sender, epoch, chain, **extra):
+    """A round of the switch to automatic failover, as ha_vote.Node sends it."""
+    req = {'epoch': epoch, 'leader': sender, 'switch': True, 'lease_s': 20, 'chain': chain}
+    req.update(extra)
+    return box.call(sender, 'renew', req)
+
+
+def manual_box(path, cfg=None, epoch=1, **state):
+    box = Box(path, cfg or genesis(mode=hv.MODE_MANUAL), epoch=epoch)
+    if state:
+        box.w.write(dict(box.w.st, **state))
+        box.restart()
+    return box
+
+
+def test_the_witness_takes_the_chain_a_member_promoted_by_hand_founds(tmp_path, caplog):
+    """The witness paired under a's manual config [1, 1]; b, promoted to epoch 2, founds
+    [2, 1] and switches with [2, 2]. b is a data voter of [1, 1] and signed the new
+    chain with the key [1, 1] names for it: the witness takes it, and the switch goes
+    through without pairing it again."""
+    box = manual_box(tmp_path / 'w', voted_for=A, gen=7, floor_cv=[1, 4])
+    chain = founded()
+    status, ans = switch(box, B, 2, chain)
+    assert status == 200 and ans['ok'] is True and ans['cfg_digest'] == hv.cfg_digest(chain[-1])
+    st = box.file()
+    assert st['cfg'] == chain[-1] and st['cfg_chain'] == chain[:1]
+    # the vote given in its epoch, the count of writes and the epoch go on
+    assert (st['epoch'], st['voted_for'], st['gen']) == (1, A, 7)
+    # the floor was one of the chain left behind (as on a data member, and at a pairing)
+    assert st['floor_cv'] == [0, 0]
+    assert box.w.status(B)['pending_by'] == B and box.w.node.view.mode == hv.MODE_PENDING
+    assert 'took the voter configs of member bbbbbbbb up to [2, 2]' in caplog.text
+    # once more: it holds the chain now, and acks without a write
+    assert switch(box, B, 2, chain)[1]['ok'] is True and box.file()['gen'] == 7
+
+    # b commits, and leads with the witness's promise
+    committed = hv.make_cfg(chain[-1], 2, B, body(), sign_as(B))
+    status, ans = box.renew(B, 2, chain=[committed])
+    assert ans['ok'] is True and box.w.node.promise_to == B
+    assert (box.file()['epoch'], box.file()['voted_for']) == (2, B)
+    # an automatic config never gives way, whoever founds a chain next to it
+    held = box.file()
+    other = founded(by=A, epoch=3)
+    assert switch(box, A, 3, other)[1]['reason'] == 'CFG_GAP' and box.file() == held
+    assert 'not taken' not in caplog.text
+
+
+def test_a_pending_config_gives_way_only_to_another_member_at_a_later_epoch(tmp_path, caplog):
+    """The witness holds a's pending switch, made at epoch 1. b founds a chain at epoch 2
+    after its promotion: nobody drives a's switch any more (ha.py _gives_way)."""
+    pending = genesis(mode=hv.MODE_PENDING)
+    box = manual_box(tmp_path / 'w', pending)
+    chain = founded()
+    # not in a round of the epoch the pending config was made in
+    assert switch(box, B, 1, chain)[1]['reason'] == 'CFG_GAP' and box.file()['cfg'] == pending
+    # nor from the member that made it
+    assert switch(box, A, 2, founded(by=A))[1]['reason'] == 'CFG_GAP' and box.file()['cfg'] == pending
+    # nor from a round that hands a manual config back out: its sender need not lead
+    back = founded()[:1]
+    assert switch(box, B, 2, back, taken_back=True)[1]['reason'] == 'CFG_GAP'
+    assert box.file()['cfg'] == pending
+    assert 'not taken' not in caplog.text and 'took' not in caplog.text
+    status, ans = switch(box, B, 2, chain)
+    assert ans['ok'] is True and box.file()['cfg'] == chain[-1] and box.w.status(B)['pending_by'] == B
+
+
+def test_only_a_round_of_a_switch_starts_the_chain_over(tmp_path):
+    box = manual_box(tmp_path / 'w')
+    held = box.file()
+    chain = founded()
+    assert box.renew(B, 2, chain=chain)[1]['reason'] == 'CFG_GAP' and box.file() == held
+    # a round that hands a switch back out takes nothing from a manual config
+    assert switch(box, B, 2, chain, taken_back=True)[1]['reason'] == 'NOT_PENDING'
+    assert box.file() == held
+    assert switch(box, B, 2, chain)[1]['ok'] is True and box.file()['cfg'] == chain[-1]
+
+
+def _key_of_d(member):
+    def change(b):
+        for rec in b['voters']:
+            if rec['id'] == member:
+                rec['public_key'] = pub(D)
+    return change
+
+
+def _no_vote_for(member):
+    def change(b):
+        for rec in b['voters']:
+            if rec['id'] == member:
+                rec['voter'] = False
+    return change
+
+
+def _witness_key(b):
+    b['witness']['public_key'] = pub(D)
+
+
+def _no_witness(b):
+    b['witness'] = None
+
+
+def _chain(case):
+    """(sender, round epoch, chain, why it is not taken) for each way a chain founded
+    elsewhere does not stand on the config held here (a's [1, 1], voters a and b)."""
+    if case == 'held_unnamed':
+        # the config held here names no witness: this one is out of that group
+        return B, 2, founded(), 'the config held here does not name this witness'
+    if case == 'not_a_voter':
+        # c's key is in the config held here, its vote is not
+        return C, 2, founded(data=(A, B, C)), 'its sender is no data voter of the config held here'
+    if case == 'unknown_signer':
+        return B, 2, founded(by=D, data=(A, B, D)), 'none of the data voters of the config held here signed it'
+    if case == 'foreign_key':
+        # b's record with another key, and signed with that one
+        return B, 2, founded(change=_key_of_d(B), key=D), \
+            'none of the data voters of the config held here signed it'
+    if case == 'bad_signature':
+        return B, 2, founded(key=C), 'none of the data voters of the config held here signed it'
+    if case == 'witness_key':
+        return B, 2, founded(change=_witness_key), 'it does not name this witness with its key'
+    if case == 'no_witness':
+        return B, 2, founded(data=(A, B, C), change=_no_witness), 'it does not name this witness with its key'
+    if case == 'voter_key':
+        return B, 2, founded(change=_key_of_d(A)), 'it names member aaaaaaaa with another key'
+    if case == 'sender_unnamed':
+        return A, 2, founded(data=(B, C)), 'it does not name its sender'
+    if case == 'same_epoch':
+        # newer by its id, but founded in the epoch of the config held here
+        return B, 2, founded(epoch=1, at=(1, 2)), 'its epoch is not above the one of the config held here'
+    if case == 'no_chain':
+        first, pending = founded()
+        stray = hv.make_cfg(first, 2, D, pending['body'], sign_as(D))
+        return B, 2, [first, stray], 'the configs after it do not chain (BAD_CFG)'
+    if case == 'automatic':
+        # a switch hands out a pending config: one that ends in an automatic one is none
+        first = founded()[0]
+        return B, 2, [first, hv.make_cfg(first, 2, B, body(), sign_as(B))], \
+            'a round of a switch carries no automatic config'
+    raise AssertionError(case)
+
+
+CASES = ['held_unnamed', 'not_a_voter', 'unknown_signer', 'foreign_key', 'bad_signature', 'witness_key',
+         'no_witness', 'voter_key', 'sender_unnamed', 'same_epoch', 'no_chain', 'automatic']
+
+
+@pytest.mark.parametrize('case', CASES)
+def test_a_chain_the_config_held_here_does_not_vouch_for_is_not_taken(tmp_path, caplog, case):
+    held_cfg = genesis(mode=hv.MODE_MANUAL)
+    if case == 'not_a_voter':
+        b = body(data=(A, B, C), mode=hv.MODE_MANUAL)
+        _no_vote_for(C)(b)
+        held_cfg = hv.make_cfg(None, 1, A, b, sign_as(A))
+    elif case == 'held_unnamed':
+        held_cfg = genesis(mode=hv.MODE_MANUAL, witness=None)
+    box = manual_box(tmp_path / 'w', held_cfg)
+    held = box.file()
+    sender, epoch, chain, why = _chain(case)
+    for _ in range(3):
+        status, ans = switch(box, sender, epoch, chain)
+        assert status == 200 and ans['reason'] == 'CFG_GAP' and box.file() == held, ans
+    said = [r.getMessage() for r in caplog.records if 'was not taken' in r.getMessage()]
+    # a switch asks every few seconds: said once
+    assert len(said) == 1 and why in said[0], said
+    assert f'from member {sender[:8]}' in said[0]
+    if case == 'held_unnamed':
+        return
+    # the chain b founds, as it is, is taken
+    good = founded(data=(A, B, C)) if case == 'not_a_voter' else founded()
+    assert switch(box, B, 2, good)[1]['ok'] is True and box.file()['cfg'] == good[-1]
+
+
+def test_a_chain_that_is_not_newer_is_not_taken(tmp_path, caplog):
+    """The witness holds a manual config of epoch 3: a chain founded at epoch 2 is
+    older, whatever it hangs off."""
+    box = manual_box(tmp_path / 'w', genesis(mode=hv.MODE_MANUAL, epoch=3), epoch=3)
+    held = box.file()
+    status, ans = switch(box, B, 3, founded(epoch=2))
+    assert ans['ok'] is False and ans['reason'] == 'MODE_MANUAL' and box.file() == held
+    assert 'took' not in caplog.text
+    newer = founded(epoch=4)
+    assert switch(box, B, 4, newer)[1]['ok'] is True and box.file()['cfg'] == newer[-1]
+
+
 # --- leaving ----------------------------------------------------------------------------------
 
 def test_the_leader_takes_the_witness_out(tmp_path):

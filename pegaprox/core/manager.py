@@ -541,6 +541,10 @@ class UpdateTask:
         self.back_online = False
         # MK Dec 2026 - why an OCFS2 domain held the reboot back (core/ocfs2_maint.py), None when it did not
         self.reboot_held = None
+        # MK Dec 2026 - why a reboot the node needed did not go out, and why the node stayed in
+        # maintenance after the update; None for neither
+        self.reboot_not_sent = None
+        self.maintenance_kept = None
 
     def add_output(self, line: str):
         self.output_lines.append({
@@ -563,8 +567,16 @@ class UpdateTask:
             'error': self.error,
             'packages_upgraded': self.packages_upgraded,
             'reboot_held': self.reboot_held,
+            'reboot_not_sent': self.reboot_not_sent,
+            'maintenance_kept': self.maintenance_kept,
             'duration_seconds': (datetime.now() - self.started_at).total_seconds()
         }
+
+
+class RebootNotSent(Exception):
+    """MK Dec 2026 - the node answered the reboot command with a no: the exec request was
+    refused on a login that stays up, or shutdown ended at once with an error. No reboot is
+    under way, unlike a login that dropped on the way."""
 
 
 # NS 2026-04-24 — When PegaProx SSH'es in as pegaprox@pam (NOPASSWD sudo), every
@@ -578,6 +590,23 @@ def _wrap_with_sudo(cmd):
     enc = _b64.b64encode(cmd.encode('utf-8')).decode('ascii')
     # The -n flag makes sudo fail fast if NOPASSWD isn't configured (no prompt hang).
     return f"echo {enc} | base64 -d | sudo -n bash"
+
+
+# MK Dec 2026 (#1222) - what get_node_netstats reads on a node, in one login: /proc/net/dev (the
+# counters), a marker line, then "<interface> <speed>" for every interface the kernel lists. The
+# speed is what /sys/class/net/<interface>/speed gives (world-readable, in Mbit/s): a number, -1
+# for an interface without a speed of its own (a virtual one), nothing where the file cannot be
+# read (lo, a bridge). POSIX sh, and nothing in it reads stdin: the sudo wrapper hands a command
+# over as a pipe. A read of the counters that fails ends the command where it is, with the exit
+# code of the cat, as when the command was the cat alone; the speeds are read with the builtin
+# read, which starts no process: a node has thousands of guest interfaces, and a process for
+# each of them costs the ten seconds the read has.
+LINK_MARKER = '__pegaprox_link__'
+NETSTATS_COMMAND = (
+    "cat /proc/net/dev || exit 1; printf '\\n" + LINK_MARKER + "\\n'; "
+    'for d in /sys/class/net/*; do i=${d##*/}; s=; read -r s 2>/dev/null < "$d/speed"; '
+    "printf '%s %s\\n' \"$i\" \"${s:--}\"; done"
+)
 
 
 def _normalise_private_key(key):
@@ -1423,6 +1452,49 @@ def guest_tags(value):
         if len(tags) > GUEST_TAGS_MAX:
             raise CreateRefused(f'A guest takes at most {GUEST_TAGS_MAX} tags', 'tags')
     return tags
+
+
+def _ct_volumes_onto(mgr, node, vmid, targetstorage, onto):
+    """The volume keys (rootfs, mpN) of a container that a migration with this target-storage
+    map copies onto one of `onto`: a volume on a storage that is not shared, which the map
+    sends there. None when the config cannot be read. MK Dec 2026"""
+    from pegaprox.background import ocfs2_aio, ocfs2_health
+    from pegaprox.core import ocfs2_fill
+    cfg = ocfs2_fill._config(mgr, node, vmid, 'lxc')
+    if cfg is None:
+        return None
+    listed = ocfs2_health.pve_list(mgr, '/storage', timeout=ocfs2_aio.API_TIMEOUT)
+    shared = {e.get('storage') for e in listed or ()
+              if str(e.get('shared', '0')).strip().lower() in ('1', 'true', 'yes', 'on')}
+    targets = set(onto or ())
+    return [key for key, store, _size in ocfs2_fill._volumes(cfg)
+            if re.fullmatch(r'rootfs|mp[0-9]{1,3}', key) and store not in shared
+            and ocfs2_aio.storage_route(targetstorage, store) in targets]
+
+
+def _said_off(value):
+    """A switch the request set, and set off (a switch left out is not off)"""
+    return value not in (None, '') and _switched_off(value)
+
+
+def _iothread_kept_off(cluster_id, cfg, data):
+    """MK Dec 2026 - iothread=0 on the SCSI disks of a create (vm_create_params' `data`) that
+    land on an OCFS2 datastore and whose request turned the iothread off. The builder leaves an
+    off option out, and ocfs2_aio.native_on_ocfs2 gives a SCSI disk there without one the
+    iothread a create with no word on it gets."""
+    from pegaprox.background import ocfs2_aio
+    disks = _guest_disks_list(cfg)
+    for key, prefix in list((getattr(data, 'fields', None) or {}).items()):
+        value = data.get(key)
+        if not key.startswith('scsi') or not isinstance(value, str) or 'iothread=' in value:
+            continue
+        if prefix == 'disk_':
+            said = cfg.get('disk_iothread')
+        else:
+            m = re.fullmatch(r'additional_disks\[(\d+)\]\.', str(prefix))
+            said = disks[int(m.group(1))].get('iothread', True) if m and int(m.group(1)) < len(disks) else None
+        if _said_off(said) and ocfs2_aio.on_ocfs2(cluster_id, ocfs2_aio.drive_storage(value)):
+            data[key] = value + ',iothread=0'
 
 
 def _guest_placement(cfg, data):
@@ -2988,6 +3060,14 @@ class PegaProxManager:
         except Exception:
             pass  # never let metrics break the request
 
+    def _connection_failed(self, e):
+        """A call that reached no connection: counted, and after three in a row the cluster
+        reads as disconnected, which the broadcast loop and the next call reconnect from."""
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= 3:
+            self.is_connected = False
+            self.connection_error = str(e)
+
     def _api_get(self, url, **kwargs):
         kwargs.setdefault('timeout', self.api_timeout)
         t0 = time.monotonic()
@@ -3005,6 +3085,15 @@ class PegaProxManager:
             if response.status_code == 401:
                 self._auth_refused(session)
             return response
+        except requests.exceptions.ConnectTimeout as e:
+            # MK Dec 2026 - no TCP connection within the timeout: the host drops the
+            # packets or is gone, it is not slow. requests' ConnectTimeout is a Timeout and a
+            # ConnectionError at once, and the Timeout branch below took it, so a silent
+            # host was never counted and the cluster stayed "connected" on it until the
+            # daemon's connection check, up to check_interval (300 s) later.
+            self._connection_failed(e)
+            self._record_api_sample('GET', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout != offline. Proxmox might just be slow (happens a lot with ZFS)
             self.connection_error = f"Request timed out: {e}"
@@ -3034,6 +3123,11 @@ class PegaProxManager:
             if resp.status_code == 401:
                 self._auth_refused(sess)
             return resp
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('POST', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline
             self.connection_error = f"Request timed out: {e}"
@@ -3062,6 +3156,11 @@ class PegaProxManager:
             if response.status_code == 401:
                 self._auth_refused(session)
             return response
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('PUT', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline - operation might have succeeded
             self.connection_error = f"Request timed out: {e}"
@@ -3091,6 +3190,11 @@ class PegaProxManager:
             self._auto_capture_upid(r)
             self._record_api_sample('DELETE', url, (time.monotonic() - t0) * 1000.0, r.status_code)
             return r
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('DELETE', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline
             self.connection_error = f"Request timed out: {e}"
@@ -3245,6 +3349,10 @@ class PegaProxManager:
                 hosts_to_try = warm_hosts
 
             for host in hosts_to_try:
+                # MK Dec 2026 - a pause can land while the login before this one waits for its
+                # answer: no further host is asked after it
+                if self._paused_mid_login():
+                    return False
                 login_password = None
                 if not self._using_api_token:
                     login_password = self.api_password_for(host)
@@ -3278,6 +3386,9 @@ class PegaProxManager:
                         resp = session.get(test_url, headers=headers, timeout=10)
 
                         if resp.status_code == 200:
+                            # nor is an answer that came after it taken as a connection
+                            if self._paused_mid_login():
+                                return False
                             # resolve hostname → IP to avoid repeated DNS lookups (#279)
                             # but only when ssl_verify is off — with ssl on, cert CN needs the hostname
                             if not self._ssl_verify:
@@ -3368,6 +3479,8 @@ class PegaProxManager:
                                 self.is_connected = False
                                 self.connection_error = msg
                                 self.connection_error_code = 'NEEDS_2FA'   # #683 — frontend maps this to a localized message
+                                return False
+                            if self._paused_mid_login():
                                 return False
                             self._ticket = data['ticket']
                             self._csrf_token = data['CSRFPreventionToken']
@@ -3463,6 +3576,15 @@ class PegaProxManager:
             self.is_connected = False
             return False
     
+    def _paused_mid_login(self):
+        """True when the cluster was paused while connect_to_proxmox was on its way, which
+        then leaves it unconnected and drops what a login brought back so far."""
+        if getattr(getattr(self, 'config', None), 'paused', False) is not True:
+            return False
+        self._ticket = self._csrf_token = None
+        self.is_connected = False
+        return True
+
     def _auto_discover_fallback_hosts(self):
         # find other nodes in cluster
         try:
@@ -3509,10 +3631,15 @@ class PegaProxManager:
         except Exception as e:
             self.logger.debug(f"Could not read the cluster id ({type(e).__name__})")
             return
-        if not found or found == getattr(self.config, 'pve_cluster_id', ''):
+        if not found:
             return
-        self.config.pve_cluster_id = found
-        self.logger.info(f"PVE cluster id: {found}")
+        # MK Dec 2026 - what the row holds is told apart from what the config holds: an id
+        # whose write failed is written again at the next connect, not taken as stored
+        if found == getattr(self.config, 'pve_cluster_id', '') and self.__dict__.get('_pve_id_stored') == found:
+            return
+        if found != getattr(self.config, 'pve_cluster_id', ''):
+            self.config.pve_cluster_id = found
+            self.logger.info(f"PVE cluster id: {found}")
         if not ha.is_active():
             # the row is the active instance's, the sync brings its copy
             return
@@ -3520,6 +3647,8 @@ class PegaProxManager:
             get_db().update_cluster(self.id, {'pve_cluster_id': found})
         except Exception as e:
             self.logger.warning(f"Could not store the PVE cluster id: {e}")
+            return
+        self._pve_id_stored = found
 
     def _try_create_api_token(self, session, host, replaces=None, login=None):
         """Auto-create a PVE API token so REST auth survives 2FA being enabled later.
@@ -4649,7 +4778,7 @@ class PegaProxManager:
             # target refuses would otherwise hold the balance cycle for hours
             # instead of stopping at max_moves.
             # an automatic leader that lost its lease starts no migration (#625)
-            if not ha.confirm_step(f"returning {v['vmid']} to its pinned node"):
+            if self._stopping() or not ha.confirm_step(f"returning {v['vmid']} to its pinned node"):
                 break
             migrated_now += 1
             vm[BALANCE_WHY] = balance_reason('pin', v['node'], target, pinned=v['pinned_nodes'],
@@ -5053,7 +5182,7 @@ class PegaProxManager:
                         except Exception:
                             pass
 
-                    if not ha.confirm_step(f'the anti-affinity move of {vid}'):
+                    if self._stopping() or not ha.confirm_step(f'the anti-affinity move of {vid}'):
                         return migrations
                     vm_res[BALANCE_WHY] = balance_reason('affinity', nd, target, node_status,
                                                          rule=rule.get('name'))
@@ -6631,7 +6760,8 @@ class PegaProxManager:
         return None
 
     def enter_maintenance_mode(self, node_name, skip_evacuation=False, allow_local_disks=False,
-                               migrate_templates=False, relax_anti_affinity=False, who='system'):
+                               migrate_templates=False, relax_anti_affinity=False, who='system',
+                               evacuation_parallel=1):
         # NS: tries native HA first, falls back to our own evacuation logic
         # NS Apr 2026 (#330): allow_local_disks opts the evacuator into
         # --with-local-disks migration for local-storage VMs. Off by default
@@ -6645,6 +6775,7 @@ class PegaProxManager:
             task.allow_local_disks = bool(allow_local_disks)
             task.migrate_templates = bool(migrate_templates)   # #763
             task.relax_anti_affinity = bool(relax_anti_affinity) and not skip_evacuation   # #954
+            task.evacuation_parallel = self._evacuation_at_once(evacuation_parallel)   # MK Dec 2026 (#1216)
             # its evacuation stops once a cancel or an exit takes it off the node, even one
             # that lands before the thread has started
             task._registered = True
@@ -7281,121 +7412,39 @@ class PegaProxManager:
             node_vms.sort(key=lambda x: x.get('mem', 0))
             placement = self._evacuation_placement(list(nodes))
 
+            # MK Dec 2026 (#1216) - how many guests move at once. One is the drain as it always
+            # was. The first half of a move holds the lock, so the target of a guest is picked
+            # one guest at a time however many are moving; the migration itself waits outside
+            # it, and the others run meanwhile
+            lock = threading.RLock()
+
+            def one(vm):
+                """MK Dec 2026 (#1216) - one guest from its target to what came of its move.
+                True once the evacuation was called off."""
+                # MK Dec 2026 (#1216) - the look the loop always took at the top of every turn: a
+                # cancel or an exit of maintenance takes the task off the node, and nothing more
+                # is read, picked or moved for it
+                if self._evacuation_called_off(node_name, task):
+                    return True
+                plan = self._evacuation_target(node_name, task, vm, placement, lock)
+                if plan is None:
+                    return False
+                if plan.get('called_off'):
+                    return True
+                return self._evacuation_move(node_name, task, vm, plan)
+
             # JB Nov 2026 - a cancel or an exit of maintenance takes the task off the node. This thread went on moving every
             # guest off a node that was no longer in maintenance
-            for vm in node_vms:
-                if self._evacuation_called_off(node_name, task):
-                    return
-                vm_name = vm.get('name', 'unnamed')
-                vmid = vm.get('vmid')
-
-                task.current_vm = {'vmid': vmid, 'name': vm_name}
-
-                # NS: #78 — check if VM is still on this node before migrating.
-                # PVE HA might have already moved it while we were busy with other VMs
-                try:
-                    current_vms = self.get_vm_resources()
-                    still_here = any(
-                        v.get('vmid') == vmid and v.get('node') == node_name
-                        for v in current_vms
-                    )
-                    if not still_here:
-                        self.logger.info(f"[OK] {vm_name} ({vmid}) already migrated (HA or manual), skipping")
-                        task.migrated_vms += 1
-                        task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
-                        continue
-                except:
-                    pass  # if check fails, try migrating anyway
-
-                # Find best target node (#426: honour a plb_pin tag for this guest,
-                # #647: and only nodes its HA rule and its storages allow)
-                # Sep 2026 - here the pin *ranks* the targets, it does not veto the
-                # drain. A guest pinned to two nodes goes to its other pinned node;
-                # only when no pinned node can take it does it go elsewhere, because
-                # the alternative is leaving it on a node that is about to reboot.
-                # proxlb_pins_strict brings the old veto back for operators whose
-                # pins are hard constraints (licensing, passthrough, local disks).
-                allowed = self._evacuation_allowed_nodes(vm, placement)
-                pin_mode = 'strict' if getattr(self.config, 'proxlb_pins_strict', False) else 'prefer'
-                target_node = self.get_best_target_node(exclude_nodes=[node_name], vmid=vmid,
-                                                        allowed_nodes=allowed, pin_mode=pin_mode)
-
-                if not target_node:
-                    self.logger.error(f"[ERROR] No available target node for {vm_name}")
-                    err = ('No target node available' if allowed is None
-                           else 'No target node its HA rule and storage allow')
-                    if pin_mode == 'strict':
-                        try:
-                            _sp = self._derive_proxlb_tag_rules()['pins'].get(int(vmid))
-                        except Exception:
-                            _sp = None
-                        if _sp:
-                            err = (f"No target node available - pinned to {', '.join(sorted(_sp))} "
-                                   f"and proxlb_pins_strict is on")
-                    task.failed_vms.append({'vmid': vmid, 'name': vm_name, 'error': err})
-                    task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
-                    continue
-
-                # An off-pin placement is worth surfacing on the task, not just in
-                # the log: these are exactly the guests pin reconciliation will
-                # want to move back once the node is out of maintenance.
-                off_pin = None
-                try:
-                    _pin = self._derive_proxlb_tag_rules()['pins'].get(int(vmid))
-                except Exception:
-                    _pin = None
-                if _pin and target_node not in _pin:
-                    off_pin = {'vmid': vmid, 'name': vm_name, 'target': target_node,
-                               'pinned_nodes': sorted(_pin)}
-                    self.logger.warning(
-                        f"[PROXLB] {vm_name} ({vmid}) is pinned to {', '.join(sorted(_pin))}, none "
-                        f"of which can take it - evacuating to {target_node} instead")
-
-                # NS Apr 2026 (#330): when the user opted into local-disk evacuation,
-                # probe storage type here and tag the dict so migrate_vm emits
-                # --with-local-disks. Pre-flight check keeps the migrate path honest.
-                if getattr(task, 'allow_local_disks', False):
-                    try:
-                        stor_type = self.check_vm_storage_type(node_name, vmid, vm.get('type'))
-                    except Exception as e:
-                        stor_type = None
-                        self.logger.debug(f"[MAINT] storage type probe for {vmid} failed: {e}")
-                    if stor_type == 'local':
-                        vm['_has_local_disks'] = True
-                        self.logger.info(
-                            f"[MAINT] {vm_name} ({vmid}) has local disks -- migrating with "
-                            "--with-local-disks (this can take a while on big VMs)"
-                        )
-
-                # picking the target takes reads: an exit meanwhile starts no further move
-                if self._evacuation_called_off(node_name, task):
-                    return
-                self.logger.info(f"[SYNC] Evacuating {vm_name} (VMID: {vmid}) to {target_node}")
-
-                # MK: #78 — use longer timeout for evacuations. Local storage
-                # migrations with large disks can easily take 30+ min
-                success = self.migrate_vm(vm, target_node, dry_run=False, wait_timeout=1800)
-
-                if success:
-                    task.migrated_vms += 1
-                    if off_pin:
-                        task.off_pin_vms.append(off_pin)
-                    self.logger.info(f"[OK] Evacuated {vm_name} to {target_node} ({task.migrated_vms}/{task.total_vms})")
-                elif vm.get('hastate') and getattr(task, 'native_ha', False):
-                    # #1395 - Proxmox HA refused the node we asked for (a node affinity rule, say),
-                    # and with the node in HA maintenance its CRM moves the guest off by itself a
-                    # little later. It stays pending through the wait below and fails only if it
-                    # is still here after it
-                    task.left_to_ha.append({'vmid': vmid, 'name': vm_name})
-                    self.logger.info(f"[MAINT] {vm_name} ({vmid}) was not taken to {target_node}, "
-                                     f"Proxmox HA moves it off {node_name} itself")
-                    continue
-                else:
-                    task.failed_vms.append({'vmid': vmid, 'name': vm_name, 'error': 'Migration failed'})
-                    self.logger.error(f"[ERROR] Failed to evacuate {vm_name}")
-
-                task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
-
+            called_off = False
+            if self._evacuation_at_once(getattr(task, 'evacuation_parallel', 1)) > 1:
+                called_off = self._evacuate_together(node_name, task, node_vms, one)
+            else:
+                for vm in node_vms:
+                    if one(vm):
+                        called_off = True
+                        break
+            if called_off:
+                return
             task.current_vm = None
 
             # #78: verify node is actually empty — PVE HA or parallel migrations
@@ -7483,6 +7532,230 @@ class PegaProxManager:
             task.status = 'failed'
             task.error = str(e)
     
+    def _evacuation_target(self, node_name, task, vm, placement, lock):
+        """MK Dec 2026 (#1216) - the first half of one guest's move in an evacuation: whether it
+        is still here, and where it goes. Under the lock, so that the reads of the target
+        choice see one guest at a time however many guests move at once. {'target', 'off_pin'}
+        for a guest to move; None for one that needs no move, gone already (counted as moved)
+        or without a target (counted as failed); {'called_off': True} once the evacuation was
+        called off while the guest waited for the lock."""
+        vm_name = vm.get('name', 'unnamed')
+        vmid = vm.get('vmid')
+
+        with lock:
+            # a guest that waited here while the target of another was picked: called off
+            # meanwhile, nothing more is read or counted for it
+            if self._evacuation_called_off(node_name, task):
+                return {'called_off': True}
+            task.current_vm = {'vmid': vmid, 'name': vm_name}
+
+            # NS: #78 - check if VM is still on this node before migrating.
+            # PVE HA might have already moved it while we were busy with other VMs
+            try:
+                current_vms = self.get_vm_resources()
+                still_here = any(
+                    v.get('vmid') == vmid and v.get('node') == node_name
+                    for v in current_vms
+                )
+                if not still_here:
+                    self.logger.info(f"[OK] {vm_name} ({vmid}) already migrated (HA or manual), skipping")
+                    task.migrated_vms += 1
+                    task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
+                    return None
+            except:
+                pass  # if check fails, try migrating anyway
+
+            # Find best target node (#426: honour a plb_pin tag for this guest,
+            # #647: and only nodes its HA rule and its storages allow)
+            # Sep 2026 - here the pin *ranks* the targets, it does not veto the
+            # drain. A guest pinned to two nodes goes to its other pinned node;
+            # only when no pinned node can take it does it go elsewhere, because
+            # the alternative is leaving it on a node that is about to reboot.
+            # proxlb_pins_strict brings the old veto back for operators whose
+            # pins are hard constraints (licensing, passthrough, local disks).
+            allowed = self._evacuation_allowed_nodes(vm, placement)
+            pin_mode = 'strict' if getattr(self.config, 'proxlb_pins_strict', False) else 'prefer'
+            target_node = self.get_best_target_node(exclude_nodes=[node_name], vmid=vmid,
+                                                    allowed_nodes=allowed, pin_mode=pin_mode)
+
+            if not target_node:
+                self.logger.error(f"[ERROR] No available target node for {vm_name}")
+                err = ('No target node available' if allowed is None
+                       else 'No target node its HA rule and storage allow')
+                if pin_mode == 'strict':
+                    try:
+                        _sp = self._derive_proxlb_tag_rules()['pins'].get(int(vmid))
+                    except Exception:
+                        _sp = None
+                    if _sp:
+                        err = (f"No target node available - pinned to {', '.join(sorted(_sp))} "
+                               f"and proxlb_pins_strict is on")
+                task.failed_vms.append({'vmid': vmid, 'name': vm_name, 'error': err})
+                task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
+                return None
+
+            # An off-pin placement is worth surfacing on the task, not just in
+            # the log: these are exactly the guests pin reconciliation will
+            # want to move back once the node is out of maintenance.
+            off_pin = None
+            try:
+                _pin = self._derive_proxlb_tag_rules()['pins'].get(int(vmid))
+            except Exception:
+                _pin = None
+            if _pin and target_node not in _pin:
+                off_pin = {'vmid': vmid, 'name': vm_name, 'target': target_node,
+                           'pinned_nodes': sorted(_pin)}
+                self.logger.warning(
+                    f"[PROXLB] {vm_name} ({vmid}) is pinned to {', '.join(sorted(_pin))}, none "
+                    f"of which can take it - evacuating to {target_node} instead")
+
+            # NS Apr 2026 (#330): when the user opted into local-disk evacuation,
+            # probe storage type here and tag the dict so migrate_vm emits
+            # --with-local-disks. Pre-flight check keeps the migrate path honest.
+            if getattr(task, 'allow_local_disks', False):
+                try:
+                    stor_type = self.check_vm_storage_type(node_name, vmid, vm.get('type'))
+                except Exception as e:
+                    stor_type = None
+                    self.logger.debug(f"[MAINT] storage type probe for {vmid} failed: {e}")
+                if stor_type == 'local':
+                    vm['_has_local_disks'] = True
+                    self.logger.info(
+                        f"[MAINT] {vm_name} ({vmid}) has local disks -- migrating with "
+                        "--with-local-disks (this can take a while on big VMs)"
+                    )
+
+            return {'target': target_node, 'off_pin': off_pin}
+
+    def _evacuation_move(self, node_name, task, vm, plan):
+        """MK Dec 2026 (#1216) - the second half of one guest's move in an evacuation: the
+        migration and what came of it. Neither waits on the hub inside the bookkeeping: the
+        task is written statement by statement, each done before another greenlet runs, so
+        the lock of the first half is not needed here. With several guests moving at once
+        current_vm is the one that began last. True once the evacuation was called off,
+        before anything was sent."""
+        vm_name = vm.get('name', 'unnamed')
+        vmid = vm.get('vmid')
+        target_node, off_pin = plan['target'], plan['off_pin']
+
+        # picking the target takes reads: an exit meanwhile starts no further move
+        if self._evacuation_called_off(node_name, task):
+            return True
+        task.current_vm = {'vmid': vmid, 'name': vm_name}
+        self.logger.info(f"[SYNC] Evacuating {vm_name} (VMID: {vmid}) to {target_node}")
+
+        # MK: #78 - use longer timeout for evacuations. Local storage
+        # migrations with large disks can easily take 30+ min
+        success = self.migrate_vm(vm, target_node, dry_run=False, wait_timeout=1800)
+
+        if success:
+            task.migrated_vms += 1
+            if off_pin:
+                task.off_pin_vms.append(off_pin)
+            self.logger.info(f"[OK] Evacuated {vm_name} to {target_node} ({task.migrated_vms}/{task.total_vms})")
+        elif vm.get('hastate') and getattr(task, 'native_ha', False):
+            # #1395 - Proxmox HA refused the node we asked for (a node affinity rule, say),
+            # and with the node in HA maintenance its CRM moves the guest off by itself a
+            # little later. It stays pending through the wait below and fails only if it
+            # is still here after it
+            task.left_to_ha.append({'vmid': vmid, 'name': vm_name})
+            self.logger.info(f"[MAINT] {vm_name} ({vmid}) was not taken to {target_node}, "
+                             f"Proxmox HA moves it off {node_name} itself")
+            return False
+        else:
+            task.failed_vms.append({'vmid': vmid, 'name': vm_name, 'error': 'Migration failed'})
+            self.logger.error(f"[ERROR] Failed to evacuate {vm_name}")
+
+        task.pending_vms = [v for v in task.pending_vms if v.get('vmid') != vmid]
+        return False
+
+    def _evacuation_at_once(self, asked):
+        """MK Dec 2026 (#1216) - how many guests of a node move at once: the number asked for,
+        held to 1 .. the bound of the bulk migration. Anything that is no such number is 1:
+        the guests move one after another."""
+        from pegaprox.core import bulk_migrate
+        try:
+            asked = int(asked)
+        except (TypeError, ValueError):
+            return 1
+        return max(1, min(bulk_migrate.PARALLEL_MAX, asked))
+
+    def _evacuate_together(self, node_name, task, node_vms, one):
+        """MK Dec 2026 (#1216) - the guests of a node move several at a time. Each guest's move
+        is a greenlet of its own, started on what this evacuation may send in an automatic
+        group, as the tasks of a fan-out are; at most as many are on their way as the task asks
+        for, and the next guest starts only when a move is done and nothing came of the ones
+        before. A migration waits on the hub, so the others run meanwhile; the first half of
+        a move, which picks the target, holds the lock, one guest at a time
+        (_evacuation_target). Not run_per_node: that fan-out is for reads with a deadline, and
+        its own comment keeps evacuations out of it. What a move says is what the loop says
+        when the guests move one after another: True once the evacuation was called off; then
+        no next guest is started, and the moves under way end as theirs. An exception in a
+        move ends the evacuation as it does there, once the moves under way are done. Without
+        gevent the guests move one after another, and the log says so. True when the
+        evacuation was called off."""
+        at_once = self._evacuation_at_once(getattr(task, 'evacuation_parallel', 1))
+        # a process that runs without gevent (PEGAPROX_NO_GEVENT=1, or none installed) waits in
+        # native threads: a greenlet that waits there holds up the others, and the lock of the
+        # target choice does not tell two greenlets of one thread apart
+        if not (GEVENT_AVAILABLE and GEVENT_PATCHED):
+            self.logger.warning(f"[MAINT] {at_once} guests at once were asked "
+                                f"for {node_name}, and this process runs with no gevent: the guests move "
+                                f"one after another")
+            for vm in node_vms:
+                if one(vm):
+                    return True
+            return False
+        from gevent import joinall, spawn, wait
+        running, raised = [], []
+
+        def guarded(vm):
+            """MK Dec 2026 (#1216) - the move of one guest in its greenlet. An exception comes
+            into raised: left to end its greenlet, gevent prints its traceback before the
+            evacuation has said what came of it"""
+            try:
+                return one(vm)
+            except Exception as e:
+                raised.append(e)
+                return False
+
+        carried = ha.carry(guarded)
+        called_off = False
+
+        def settled():
+            """MK Dec 2026 (#1216) - what the moves that are done came to, each read once: a
+            move that is done leaves running, so a node with many guests is not read over
+            and over."""
+            nonlocal called_off, running
+            still = []
+            for g in running:
+                if g.ready():
+                    called_off = bool(g.get()) or called_off
+                else:
+                    still.append(g)
+            running = still
+            return called_off
+
+        for vm in node_vms:
+            # MK Dec 2026 (#1216) - as many on their way as asked for, no more: the next starts
+            # when one of them is done
+            settled()
+            if len(running) >= at_once:
+                wait(running, count=1)
+                settled()
+            if raised or called_off:
+                break
+            running.append(spawn(carried, vm))
+        joinall(running)
+        settled()
+        if raised:
+            # the first error fails the evacuation, as with one guest at a time; one more
+            # move that raised meanwhile is said here, not lost
+            for e in raised[1:]:
+                self.logger.error(f"[MAINT] Another move of the evacuation of {node_name} failed too: {e}")
+            raise raised[0]
+        return called_off
+
     def _maintenance_ready(self, node_name, task, status):
         """MK Dec 2026 - the end of an evacuation: a node of an OCFS2 domain leaves the domain
         first (core/ocfs2_maint.py), then the task takes the status a rolling update waits for.
@@ -7584,7 +7857,11 @@ class PegaProxManager:
         except:
             return -1
 
-    def exit_maintenance_mode(self, node_name, who='system', ocfs2='async'):
+    def exit_maintenance_mode(self, node_name, who='system', ocfs2='async', task=None):
+        """MK Dec 2026 - `task`: the maintenance (its MaintenanceTask) this exit is for, the
+        one in place when it is called where not given. A maintenance another task started
+        while this exit waited (the OCFS2 gate, the HA retries) is left alone: no hold is
+        noted for it, its native HA maintenance stays on and its record stays."""
         # NS May 2026 — clear native HA flag *before* clearing the internal state.
         # Old order: del state -> ssh call. If ssh failed (e.g. node still booting
         # ha-services), PVE stayed in maintenance with no PegaProx-side trace.
@@ -7595,7 +7872,17 @@ class PegaProxManager:
                 if isinstance(getattr(self, '_maint_exit_held', None), dict):
                     self._maint_exit_held.pop(node_name, None)
                 return False
-            native = self.nodes_in_maintenance[node_name].native_ha
+            mine = self.nodes_in_maintenance[node_name]
+            if task is not None and mine is not task:
+                self.logger.warning(f"[MAINT] {node_name}: the exit is for a maintenance that ended, "
+                                    f"the one in place now stays")
+                return False
+            native = mine.native_ha
+
+        def _replaced():
+            # another maintenance of the node is in place of this one
+            now = self.nodes_in_maintenance.get(node_name)
+            return now is not None and now is not mine
 
         # MK Dec 2026 - a node of an OCFS2 domain mounts its datastores again before HA may send
         # guests back. 'sync' waits for that, 'async' starts the rejoin job that comes back here
@@ -7605,13 +7892,21 @@ class PegaProxManager:
             self._maint_exit_held = {}
         held = ocfs2_maint.exit_gate(self, node_name, who, ocfs2 if ocfs2 in ocfs2_maint.MODES else 'async')
         if held:
-            self._maint_exit_held[node_name] = held
+            with self.maintenance_lock:
+                if _replaced():
+                    return False
+                self._maint_exit_held[node_name] = held
             self.logger.warning(f"[MAINT] {node_name} stays in maintenance for now: {held}")
             return False
         with self.maintenance_lock:
             if node_name not in self.nodes_in_maintenance:
                 # the rejoin job an earlier exit started took the node out while this one waited
                 return True
+            if _replaced():
+                # another maintenance began while the gate waited: that one is not ours to end
+                self.logger.warning(f"[MAINT] {node_name} went into maintenance again while its exit "
+                                    f"waited; the new maintenance stays")
+                return False
 
         if native:
             ok = False
@@ -7621,6 +7916,8 @@ class PegaProxManager:
             for delay in (0, 10, 20):
                 if delay:
                     time.sleep(delay)
+                if _replaced():
+                    return False
                 try:
                     ok = self._try_disable_native_ha_maintenance(node_name)
                     if ok:
@@ -7644,6 +7941,8 @@ class PegaProxManager:
         # enter_maintenance_mode() persist (guarded by the same lock) cannot slip a stale row
         # in between the pop and the delete (review).
         with self.maintenance_lock:
+            if _replaced():
+                return False
             self.nodes_in_maintenance.pop(node_name, None)
             try:
                 get_db().remove_node_maintenance(self.id, node_name)   # #720 — drop persisted state
@@ -8145,7 +8444,26 @@ class PegaProxManager:
             # Use current connected host
             host = self.host
             url = f"https://{host}:{self.api_port}/api2/json/nodes"
-            resp = self._create_session().get(url, timeout=10)
+            try:
+                resp = self._create_session().get(url, timeout=10)
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                # MK Dec 2026 - the API host itself did not answer: the node HA is about to
+                # watch may be the very one. Logged and asked again every pass, the dead host
+                # stayed current_host and no node was judged until the daemon's connection
+                # check (up to 300 s). Mark it cold and take another host, as the datacenter
+                # status read does; a slow but live host only costs a switch.
+                self.logger.warning(f"[HA] {host} did not answer the node list "
+                                    f"({type(e).__name__}), switching to another host")
+                # the candidate the login went to, as the connect loop asks after it: by DNS
+                # name, host is the address it resolved to (MK Dec 2026)
+                self._mark_host_failure(getattr(self, '_original_host', None) or host)
+                self.session = None
+                self.is_connected = False
+                try:
+                    self.connect_to_proxmox()
+                except Exception as ce:
+                    self.logger.error(f"[HA] Reconnect after {host} failed: {ce}")
+                return
             
             if resp.status_code != 200:
                 self.logger.error(f"[HA] Failed to get nodes: {resp.status_code}")
@@ -9010,8 +9328,9 @@ class PegaProxManager:
             return 'unknown'
 
     HA_SHARED_STORAGE_TYPES = ('nfs', 'cifs', 'glusterfs', 'cephfs', 'rbd', 'iscsi', 'iscsidirect', 'drbd', 'pbs',
-                               'starlvm')
+                               'starlvm', 'cetrafs')
     # MK: starlvm = StarWind shared thin-LVM (snapshots on a shared SAN LUN), always added with -shared 1
+    # cetrafs = a shared-disk filesystem plugin (experimental), the plugin marks it shared itself
     # the config keys a guest starts with that name a volume (unusedN does not)
     _HA_VOLUME_KEYS = {'qemu': re.compile(r'(?:scsi|virtio|ide|sata)\d+|efidisk\d+|tpmstate\d+'),
                        'lxc': re.compile(r'rootfs|mp\d+')}
@@ -9361,6 +9680,20 @@ class PegaProxManager:
         the start. looked is the recovery worker's, for _ha_node_back.
         """
         host = self.host
+        # MK Dec 2026 (#806) - the copy a site recovery failover left on this cluster is kept
+        # from running while the guest runs on the other one: no recovery of it from here
+        try:
+            from pegaprox.background.sr_fence import start_refusals
+            _sr = start_refusals(self.id, [vmid], confirmed=True).get(int(vmid))
+        except Exception as e:
+            # MK Dec 2026 - not read is no answer: refused like the moved guests below, and
+            # asked again at the next pass while the node stays down
+            self.logger.error(f"[HA] site recovery state of {vmid} not read: {e}")
+            _sr = ('SR_UNREADABLE', f'its site recovery state could not be read ({type(e).__name__})')
+        if _sr:
+            self._ha_refuse('ha.sr_not_authoritative', f"{vm_type}/{vmid} is not recovered: {_sr[1]}",
+                            node=f'{original_node}/{vmid}')
+            return False
         # automatic failover: the journal run of this recovery, None anywhere else (5.6)
         run = self.__dict__.get('_ha_recovery_runs', {}).get(original_node)
 
@@ -9499,7 +9832,8 @@ class PegaProxManager:
 
             if start_response.status_code == 200:
                 step('start', done=True)
-                self.logger.info(f"[HA] ✓ VM {vmid} started successfully on {target_node}")
+                self.logger.info(f"[HA] ✓ VM {vmid} start sent to {target_node}")
+                self._ha_follow_start(start_response, target_node, vmid, vm_type, 'HA recovery')
                 return True
             
             error_text = start_response.text.lower()
@@ -9529,7 +9863,8 @@ class PegaProxManager:
                 start_response = self._create_session().post(start_url, data={'skiplock': 1}, timeout=15)
                 if start_response.status_code == 200:
                     step('start', done=True)
-                    self.logger.info(f"[HA] ✓ VM {vmid} started with skiplock")
+                    self.logger.info(f"[HA] ✓ VM {vmid} start sent with skiplock")
+                    self._ha_follow_start(start_response, target_node, vmid, vm_type, 'HA recovery')
                     return True
 
             return False
@@ -9548,6 +9883,16 @@ class PegaProxManager:
             self.logger.error(f"[HA] Error starting VM {vmid} on {target_node}: {e}")
             return False
     
+    def _ha_follow_start(self, resp, node, vmid, vm_type, via, user='system'):
+        """The start task Proxmox VE answered `resp` with, followed to its end: a start that
+        does not come up (the VM start guard of the OCFS2 datastores refuses one while the
+        failed node still holds its disks) is audited then (core/start_tasks.py). Never raises."""
+        try:
+            from pegaprox.core import start_tasks
+            start_tasks.follow(self, self.id, node, vmid, vm_type, (resp.json() or {}).get('data'), user, via)
+        except Exception as e:
+            self.logger.debug(f"[HA] start of {vmid} on {node} not followed: {e}")
+
     def _ha_vm_is_on(self, vmid, vm_type, node, tries=1) -> bool:
         """Whether the config of the guest sits in `node`'s directory: its status there
         answers. One read per try, 2 s apart (pmxcfs may take a moment after a move); not
@@ -9647,7 +9992,7 @@ class PegaProxManager:
         except Exception as e:
             self.logger.warning(f"[HA] Could not read the recovery journal: {e}")
 
-    def ha_start_moved_vms(self, runs=None, listed=None):
+    def ha_start_moved_vms(self, runs=None, listed=None, user='system'):
         """Start the guests interrupted recoveries moved and did not start, from an admin:
         the one way on from there, nothing resumes on its own. Starting is safe to
         repeat: PVE refuses a guest that runs, and one whose config is elsewhere is not
@@ -9656,7 +10001,8 @@ class PegaProxManager:
         online by now: it goes under held in `listed`. A run is forgotten once each of its
         moved guests started and nothing else is left in it; else the rows of the guests
         that started go. `listed` is what ha_interrupted_recoveries returned, read here
-        when not given. Returns {vmid: True/False}."""
+        when not given. `user` is named for a start that does not come up, once its task
+        ended. Returns {vmid: True/False}: True for a start Proxmox VE took."""
         started = {}
         done = []
         try:
@@ -9668,18 +10014,33 @@ class PegaProxManager:
                 continue
             # looked at again right before the starts: the listing may be a while old
             self._ha_hold_if_back(rec)
+            try:
+                from pegaprox.background.sr_fence import start_refusals
+                _sr = start_refusals(self.id, rec['moved'], confirmed=True)
+            except Exception as e:
+                self.logger.error(f"[HA] site recovery state of the moved guests not read: {e}")
+                _sr = {v: ('', 'unread') for v in rec['moved']}
             for vmid in rec['moved']:
                 vm = where.get(vmid)
+                if vmid in _sr:
+                    # MK Dec 2026 (#806) - a copy a site recovery failover left here
+                    self._ha_refuse('ha.sr_not_authoritative', f"moved guest {vmid} is not started: {_sr[vmid][1]}")
+                    started[vmid] = False
+                    continue
                 if not vm or not ha.confirm_step(f'starting the moved guest {vmid}'):
                     started[vmid] = False
                     continue
                 kind = 'lxc' if vm.get('type') == 'lxc' else 'qemu'
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{vm.get('node')}/{kind}/{vmid}/status/start"
                 try:
-                    started[vmid] = self._create_session().post(url, timeout=15).status_code == 200
+                    resp = self._create_session().post(url, timeout=15)
+                    started[vmid] = resp.status_code == 200
                 except Exception as e:
                     self.logger.error(f"[HA] Could not start {vmid}: {e}")
                     started[vmid] = False
+                if started[vmid]:
+                    self._ha_follow_start(resp, vm.get('node'), vmid, kind, 'start of a guest a recovery moved',
+                                          user)
             # never on a guest list that came back empty: nothing could be told then
             if where and not rec['guests_open'] and not rec['held'] and all(started.get(v) for v in rec['moved']):
                 done.append(rec['run'])
@@ -12375,10 +12736,25 @@ fi
             if resp.status_code != 200:
                 self.logger.warning("[HA] Cannot query storages from Proxmox API")
                 return storages
-            
+
+            # MK Dec 2026 - a cetrafs datastore PegaProx added is a shared directory storage to
+            # Proxmox VE, but an experimental filesystem is no source of recovery evidence: it is
+            # never the heartbeat. A table that cannot be read leaves out every directory storage
+            # on /mnt/pve, the shape of one (core/cetrafs_state.py)
+            try:
+                from pegaprox.core import cetrafs_state
+                cetrafs_ids = cetrafs_state.managed(self.id)
+            except Exception as e:
+                self.logger.warning(f"[HA] the cetrafs datastores could not be read: {e}")
+                cetrafs_ids = None
+
             for storage in resp.json().get('data', []):
                 # Only interested in shared storages
                 if not storage.get('shared'):
+                    continue
+                if storage.get('type') == 'dir' and (
+                        (cetrafs_ids is not None and storage.get('storage') in cetrafs_ids)
+                        or (cetrafs_ids is None and str(storage.get('path') or '').startswith('/mnt/pve/'))):
                     continue
                 
                 storage_type = storage.get('type', '')
@@ -15981,6 +16357,25 @@ echo "AGENT_INSTALLED_OK"
                 
                 # Reconnect for reboot command
                 reboot_asked_at = time.monotonic()
+                # MK Dec 2026 (#1219) - an entry once the reboot command goes out (_send_reboot): an
+                # error before it (id -u, needrestart, no channel) sent nothing to tell the watcher of
+                went = []
+
+                def _tell_the_watcher():
+                    # PegaProx sent this reboot: the watcher of the node status is told how long
+                    # this update waits for the node, and pages the node as down only after that.
+                    # Told before the rolling update says the node reboots, whose webhooks may
+                    # take longer than the watcher needs to see the node away
+                    rolling = getattr(self, '_rolling_update', None) or {}
+                    in_run = rolling.get('status') == 'running' and rolling.get('current_node') == node_name
+                    try:
+                        from pegaprox.background.alerts import note_update_reboot
+                        note_update_reboot(self.id, node_name,
+                                          int((rolling.get('reboot_timeout') if in_run else None) or 600))
+                    except Exception as alert_error:
+                        self.logger.debug(
+                            f"Could not tell the node watcher of the update reboot of {node_name}: {alert_error}")
+
                 failure = {}
                 ssh = self._ssh_connect(node_ip, failure=failure)
                 # JB Nov 2026 - no connection means no reboot, and the wait below sees the node online and calls it done:
@@ -16036,11 +16431,12 @@ echo "AGENT_INSTALLED_OK"
                             self.logger.info(f"Sending reboot command to {node_name} (root={is_root})")
                             task.add_output(f"Running as {'root' if is_root else 'non-root user'}")
                             
-                            output = self._send_reboot(ssh, node_ip, is_root)
+                            output = self._send_reboot(ssh, node_ip, is_root, went=went)
                             if output:
                                 task.add_output(f"Reboot output: {output}")
                             task.add_output("Reboot command sent / Reboot-Befehl gesendet")
                             task.reboot_issued = True   # #715 — let the RU loop skip the offline-wait
+                            _tell_the_watcher()
                             # A rolling update may elect not to reboot a fully patched node.
                             # Notify only after this node's reboot command was actually issued,
                             # rather than when the run merely has include_reboot enabled.
@@ -16061,10 +16457,22 @@ echo "AGENT_INSTALLED_OK"
                     except (ha.GuardRefused, LeaseRefused):
                         # nothing was sent: no reboot to wait for (#625), and no reboot alert
                         raise
+                    except RebootNotSent as e:
+                        # MK Dec 2026 - the node said no: no reboot to wait for, and the update
+                        # says so instead of a reboot sent
+                        self.logger.warning(f"Reboot of {node_name} was not sent: {e}")
+                        task.add_output(f"[ERROR] Reboot not sent / Neustart nicht gesendet: {e}")
+                        task.reboot_issued = False
+                        task.reboot_not_sent = str(e)
+                        raise
                     except Exception as e:
                         self.logger.info(f"Reboot command sent (connection closed as expected): {e}")
                         task.add_output("Reboot command sent / Reboot-Befehl gesendet")
                         task.reboot_issued = True   # #715 — assume reboot on a dropped connection (safe: wait)
+                        # the watcher only once the command went out: a login that dropped before
+                        # it was no reboot, and a node away then is paged as down
+                        if went:
+                            _tell_the_watcher()
                         if ((getattr(self, '_rolling_update', None) or {}).get('status') == 'running'
                                 and not getattr(task, 'rolling_reboot_alert_emitted', False)):
                             try:
@@ -16111,22 +16519,26 @@ echo "AGENT_INSTALLED_OK"
                         task.completed_at = datetime.now()
                         return
 
-            # Done!
-            task.status = 'completed'
-            task.phase = 'reboot_held' if getattr(task, 'reboot_held', None) else 'done'
-            task.completed_at = datetime.now()
-            task.add_output(f"[OK] Update completed / abgeschlossen!")
-            
-            # Auto-exit maintenance mode after successful update; a reboot an OCFS2 domain held keeps it
+            # Auto-exit maintenance mode after successful update; a reboot an OCFS2 domain held keeps it.
+            # MK Dec 2026 - before the task says completed: a rolling update goes by that word and
+            # starts its own exit then, beside this one while its OCFS2 rejoin still waits
             if node_name in self.nodes_in_maintenance and (task.back_online or not task.reboot_issued) \
                     and not getattr(task, 'reboot_held', None):
+                task.phase = 'exit_maintenance'
                 task.add_output(f"Exiting maintenance mode / Beende Wartungsmodus...")
                 try:
                     if not self.exit_maintenance_mode(node_name, ocfs2='sync'):
                         raise RuntimeError(self._maint_exit_held.get(node_name) or 'the exit did not go through')
                     task.add_output(f"[OK] Maintenance mode exited / Wartungsmodus beendet")
                 except Exception as e:
+                    task.maintenance_kept = str(e) or type(e).__name__
                     task.add_output(f"[WARN] Could not exit maintenance mode / Konnte Wartungsmodus nicht beenden: {e}")
+
+            # Done!
+            task.status = 'completed'
+            task.phase = 'reboot_held' if getattr(task, 'reboot_held', None) else 'done'
+            task.completed_at = datetime.now()
+            task.add_output(f"[OK] Update completed / abgeschlossen!")
             
             self.logger.info(f"[OK] Node update completed for {node_name}")
             
@@ -16158,21 +16570,47 @@ echo "AGENT_INSTALLED_OK"
         # past exec_command, so asked here (#625)
         ha_transport.guard_ssh(node_ip, 'shutdown', cluster_id=getattr(self, 'id', None))
         channel = transport.open_session()
-        channel.get_pty()
-        channel.settimeout(10)
-        if went is not None:
-            went.append('exec')
-        channel.exec_command('shutdown -r now' if is_root else 'sudo shutdown -r now')
-        # Wait briefly for command to be sent
-        time.sleep(3)
-        output = ''
-        # Try to read any output (will fail when connection drops, that's ok)
         try:
-            output = channel.recv(1024).decode()
-        except Exception:
-            pass
-        channel.close()
-        return output.strip()
+            channel.get_pty()
+            channel.settimeout(10)
+            if went is not None:
+                went.append('exec')
+            try:
+                channel.exec_command('shutdown -r now' if is_root else 'sudo shutdown -r now')
+            except Exception as e:
+                # MK Dec 2026 - the server said no to the command while the login stays up:
+                # nothing went out. A login that dropped on the way is a reboot under way, as
+                # far as anyone can tell, and raises as before
+                if getattr(transport, 'is_active', lambda: False)():
+                    if went is not None:
+                        went.clear()
+                    raise RebootNotSent(f'the node refused the command ({type(e).__name__}: {e})') from e
+                raise
+            # Wait briefly for command to be sent
+            time.sleep(3)
+            output = ''
+            # Try to read any output (will fail when connection drops, that's ok)
+            try:
+                output = channel.recv(1024).decode()
+            except Exception:
+                pass
+            # a shutdown that ended at once with an error (sudo said no, no shutdown here) is no
+            # reboot; one that asked for the reboot ends with 0, or the login drops first
+            try:
+                code = channel.recv_exit_status() if channel.exit_status_ready() else None
+            except Exception:
+                code = None
+            if isinstance(code, int) and not isinstance(code, bool) and code not in (0, -1):
+                if went is not None:
+                    went.clear()
+                said = ' '.join(output.split())[:200]
+                raise RebootNotSent(f'shutdown -r now ended with exit status {code}' + (f': {said}' if said else ''))
+            return output.strip()
+        finally:
+            try:
+                channel.close()
+            except Exception:
+                pass
 
     def reboot_node_now(self, node_name):
         """MK Dec 2026 - one node rebooted the way a node update reboots it, for a caller that
@@ -16193,7 +16631,7 @@ echo "AGENT_INSTALLED_OK"
             went = []
             try:
                 self._send_reboot(ssh, node_ip, is_root, went=went)
-            except (ha.GuardRefused, LeaseRefused) as e:
+            except (ha.GuardRefused, LeaseRefused, RebootNotSent) as e:
                 return False, f'the reboot was not sent: {e}'
             except Exception as e:
                 if not went:
@@ -16310,26 +16748,29 @@ echo "AGENT_INSTALLED_OK"
             # based admins, or custom realms). Drop the param and retry once.
             # The non-skiplock force-stop still works for unlocked VMs which
             # is the overwhelming majority of "force stop" use cases.
-            if (resp.status_code != 200
-                    and force and action == 'stop'
-                    and isinstance(data, dict) and 'skiplock' in data
-                    and 'Only root may use this option' in (resp.text or '')):
-                self.logger.warning(
-                    f"[VM] PVE rejected skiplock for {self.config.user!r} "
-                    f"(likely API-token auth or role-restricted user) — retrying force "
-                    f"stop without skiplock. Locked VMs may still need manual unlock."
-                )
-                data.pop('skiplock', None)
-                resp = self._api_post(url, data=data if data else None)
-
-            # the guest list or the version read was older than the guest: PVE refuses the
-            # parameter for an HA resource and a node before 8.2 knows none, both with a 400
-            # that names it. The stop goes again as it went before
-            if (resp.status_code == 400 and 'overrule-shutdown' in data
-                    and 'overrule-shutdown' in (resp.text or '')):
-                self.logger.warning(f"[VM] PVE refused overrule-shutdown for {vm_type}/{vmid}@{node}, "
-                                    f"stopping without it")
-                data.pop('overrule-shutdown', None)
+            # the guest list or the version read was older than the guest: PVE refuses
+            # overrule-shutdown for an HA resource and a node before 8.2 knows none, both with a
+            # 400 that names it. The stop goes again as it went before.
+            # MK Dec 2026 - each of the two goes once PVE names it, in whichever order: it
+            # answers for the first one it refuses only, and a refused overrule-shutdown came
+            # back here with skiplock still in the retry
+            for _ in range(2):
+                if resp.status_code == 200 or not isinstance(data, dict):
+                    break
+                said = resp.text or ''
+                if force and action == 'stop' and 'skiplock' in data and 'Only root may use this option' in said:
+                    self.logger.warning(
+                        f"[VM] PVE rejected skiplock for {self.config.user!r} "
+                        f"(likely API-token auth or role-restricted user) - retrying force "
+                        f"stop without skiplock. Locked VMs may still need manual unlock."
+                    )
+                    data.pop('skiplock', None)
+                elif resp.status_code == 400 and 'overrule-shutdown' in data and 'overrule-shutdown' in said:
+                    self.logger.warning(f"[VM] PVE refused overrule-shutdown for {vm_type}/{vmid}@{node}, "
+                                        f"stopping without it")
+                    data.pop('overrule-shutdown', None)
+                else:
+                    break
                 resp = self._api_post(url, data=data if data else None)
 
             if resp.status_code == 200:
@@ -16573,9 +17014,21 @@ echo "AGENT_INSTALLED_OK"
             # targetstorage is one storage or src:dst pairs, each target counts
             from pegaprox.background import ocfs2_aio
             onto = [s for s in ocfs2_aio.storage_targets(options.get('targetstorage'))
-                    if ocfs2_aio.on_ocfs2(self.id, s)] if vm_type == 'qemu' else []
+                    if ocfs2_aio.on_ocfs2(self.id, s)]
             copied = None
-            if onto:
+            if onto and vm_type != 'qemu':
+                # MK Dec 2026 - the volumes of a container count against the fill limit as a
+                # VM's disks do; the live copy refusal and aio are the VM's alone
+                moved = _ct_volumes_onto(self, node, vmid, options.get('targetstorage'), onto)
+                if moved is None:
+                    return {'success': False, 'error': f'The config of CT {vmid} could not be read; PegaProx '
+                                                       f'migrates no volume of it onto OCFS2 blind'}
+                from pegaprox.core import ocfs2_fill
+                fill = ocfs2_fill.migrate_refusal(self, self.id, node, vmid, vm_type, options.get('targetstorage'),
+                                                  moved)
+                if fill:
+                    return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
+            elif onto:
                 if online:
                     for target in onto:
                         # only the disks the map sends onto this target
@@ -17949,7 +18402,8 @@ echo "AGENT_INSTALLED_OK"
             # with EIO once the qcow2 grows
             from pegaprox.background import ocfs2_aio
             # a VM whose SCSI disks land on an OCFS2 datastore gets VirtIO SCSI single with iothreads
-            # where the caller chose no controller
+            # where the caller chose no controller; one the request turned off stays off
+            _iothread_kept_off(self.id, vm_config, data)
             ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self, controller=not vm_config.get('scsihw'))
             # MK Dec 2026 - no new disk on an OCFS2 datastore at its fill limit, an imported one at
             # the size of its image
@@ -17989,6 +18443,12 @@ echo "AGENT_INSTALLED_OK"
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'qemu', vmid)    # a guest that had the id before
+                # MK Dec 2026 - with its disks on an OCFS2 datastore, the hookscript of the VM start
+                # guard once the create ended; only root sets one, the token cannot ask for it here
+                from pegaprox.background import ocfs2_aio
+                if ocfs2_aio.may_have_ocfs2(self.id):
+                    from pegaprox.core import ocfs2_vmguard
+                    ocfs2_vmguard.guard_after(self.id, task_data.get('data'), vmid, 'create', mgr=self)
                 return {'success': True, 'vmid': vmid, 'task': task_data.get('data'), **sub,
                         **({'warnings': [warn]} if warn else {})}
             else:
@@ -21169,6 +21629,10 @@ echo "AGENT_INSTALLED_OK"
 
                 data = {disk_id: disk_str}
                 from pegaprox.background import ocfs2_aio
+                # MK Dec 2026 - an iothread turned off stays off there: written as 0, not left out
+                if bus_type == 'scsi' and _said_off(disk_config.get('iothread')) \
+                        and ocfs2_aio.on_ocfs2(self.id, storage):
+                    data[disk_id] += ',iothread=0'
                 # on VirtIO SCSI single a SCSI disk on OCFS2 gets its iothread as a create gives it
                 ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self,
                                           scsihw=(current.json().get('data') or {}).get('scsihw'))
@@ -21502,6 +21966,10 @@ echo "AGENT_INSTALLED_OK"
                     parts.append(f"queues={net_config['queues']}")
                 if net_config.get('mtu'):
                     parts.append(f"mtu={net_config['mtu']}")
+                # MK Dec 2026 - asked for down, it is added down: the route lets a NIC of the copy a
+                # site recovery failover left at the source through on this alone
+                if net_config.get('link_down'):
+                    parts.append("link_down=1")
                 
                 net_str = ','.join(parts)
                 
@@ -22547,11 +23015,18 @@ echo "AGENT_INSTALLED_OK"
     
     # MK Dec 2026 (#1132) - an answer read in full, at most max_bytes; None past the cap or
     # when it breaks off. For a caller that asks on its own, without a user waiting for it
-    def _json_within(self, response, max_bytes):
+    def _json_within(self, response, max_bytes, max_seconds=None):
         try:
             chunks, size = [], 0
+            # MK Dec 2026 (#1132) - the clock is looked at between two pieces of the answer: a
+            # timer ends a read that comes in byte by byte only where the sockets yield, which
+            # they do not without gevent. Past max_seconds the answer is none, a socket
+            # timeout later at the most
+            end = None if max_seconds is None else time.monotonic() + max_seconds
             try:
                 for chunk in response.iter_content(65536):
+                    if end is not None and time.monotonic() > end:
+                        return None
                     size += len(chunk)
                     if size > max_bytes:
                         return None
@@ -22563,17 +23038,57 @@ echo "AGENT_INSTALLED_OK"
             self.logger.debug(f"Answer not read within {max_bytes} bytes: {e}")
             return None
 
+    # MK Dec 2026 (#1132) - the node list of a cluster for a caller that asks on its own
+    def get_node_roster(self, max_bytes: int, quiet: bool = False,
+                        max_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """Get the nodes of the cluster, {node name: its entry}, for a caller that asks on its
+        own (the SMART history collector): the answer is read streamed up to max_bytes and
+        for at most max_seconds seconds, directly through the session, so it is no sample of
+        the cluster's API latency, says nothing about the cluster being connected and never
+        logs in again. {} is a cluster that is connected and holds no node. None where nothing
+        was read: a cluster that is not connected or paused, one that does not answer, one
+        that answers another status than 200, more than max_bytes, or anything but a list. The
+        two must not look the same, for the collector keeps the place of the nodes of a cluster
+        whose list it could not read."""
+        if not self.is_connected:
+            return None
+        if getattr(getattr(self, 'config', None), 'paused', False) is True:
+            # MK Dec 2026 (#1132) - a cluster in maintenance is asked for nothing, whoever calls
+            return None
+        try:
+            url = f"https://{self.host}:{self.api_port}/api2/json/nodes"
+            response = self._create_session().get(url, timeout=self.api_timeout, stream=True)
+            if response.status_code != 200:
+                response.close()
+                return None
+            body = self._json_within(response, max_bytes, max_seconds)
+            data = body.get('data') if isinstance(body, dict) else None
+            if not isinstance(data, list):
+                return None
+            return {node['node']: node for node in data
+                    if isinstance(node, dict) and isinstance(node.get('node'), str) and node['node']}
+        except Exception as e:
+            self.logger.log(logging.DEBUG if quiet else logging.ERROR, f"Error getting nodes: {e}")
+            return None
+
+    # MK Dec 2026 (#1132) - the disk list of a node for a caller that asks on its own
     def get_node_disks(self, node: str, max_bytes: int = 0, quiet: bool = False,
-                       skipsmart: bool = False) -> List[Dict]:
+                       skipsmart: bool = False, max_seconds: Optional[float] = None) -> Optional[List[Dict]]:
         """Get physical disks on node. With max_bytes (a read of the SMART history collector)
-        the answer is read streamed up to that many bytes and past the cap it is none; the
-        request goes out directly, so it is no sample of the cluster's API latency and says
-        nothing about the cluster being connected. A failed call is logged at debug level
-        when quiet is set. skipsmart asks Proxmox VE for the list without running smartctl on
-        every disk: health is UNKNOWN and wearout N/A then."""
+        the answer is read streamed up to that many bytes, and with max_seconds for at most
+        that many seconds; the request goes out directly, so
+        it is no sample of the cluster's API latency and says nothing about the cluster being
+        connected. On that read none means that the list was not read: a failed call, another
+        status, an answer past the cap or cut off, anything but a list of the API. [] is a
+        list that was read and holds no disk. The collector goes on with a node whose list it
+        could not read where its last pass stopped, so the two must not look the same; an
+        empty list for both read the first disks of a long node again and again. Without
+        max_bytes all is as before: [] where nothing was read. A failed call is logged at
+        debug level when quiet is set. skipsmart asks Proxmox VE for the list without running
+        smartctl on every disk: health is UNKNOWN and wearout N/A then."""
         if not self.is_connected:
             if not self.connect_to_proxmox():
-                return []
+                return None if max_bytes else []
         
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/disks/list"
@@ -22585,18 +23100,19 @@ echo "AGENT_INSTALLED_OK"
                 # MK Dec 2026 (#1132) - a streamed answer nobody reads holds its connection
                 if max_bytes:
                     response.close()
-                return []
+                return None if max_bytes else []
             if not max_bytes:
                 return response.json().get('data', [])
-            body = self._json_within(response, max_bytes)
+            body = self._json_within(response, max_bytes, max_seconds)
             data = body.get('data') if isinstance(body, dict) else None
-            return [disk for disk in data if isinstance(disk, dict)] if isinstance(data, list) else []
+            return [disk for disk in data if isinstance(disk, dict)] if isinstance(data, list) else None
         except Exception as e:
             self.logger.log(logging.DEBUG if quiet else logging.ERROR, f"Error getting disks: {e}")
-            return []
+            return None if max_bytes else []
     
-    def get_node_disk_smart(self, node: str, disk: str, max_bytes: int = 0, quiet: bool = False) -> Dict[str, Any]:
-        """Get SMART data for a disk. max_bytes and quiet as in get_node_disks."""
+    def get_node_disk_smart(self, node: str, disk: str, max_bytes: int = 0, quiet: bool = False,
+                            max_seconds: Optional[float] = None) -> Dict[str, Any]:
+        """Get SMART data for a disk. max_bytes, max_seconds and quiet as in get_node_disks."""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {}
@@ -22612,7 +23128,7 @@ echo "AGENT_INSTALLED_OK"
                 return {}
             if not max_bytes:
                 return response.json().get('data', {})
-            body = self._json_within(response, max_bytes)
+            body = self._json_within(response, max_bytes, max_seconds)
             data = body.get('data') if isinstance(body, dict) else None
             return data if isinstance(data, dict) else {}
         except Exception as e:
@@ -23088,7 +23604,7 @@ echo "AGENT_INSTALLED_OK"
             return {'error': f'no SSH-reachable IP for node {node}'}
 
         user = node_login(self.config)
-        output = self._ssh_read_output(ip, user, 'cat /proc/net/dev', timeout=10)
+        output = self._ssh_read_output(ip, user, NETSTATS_COMMAND, timeout=10)
         if not output:
             return {'error': 'SSH read failed (auth, timeout, or empty)'}
 
@@ -23096,13 +23612,32 @@ echo "AGENT_INSTALLED_OK"
         #   Inter-|   Receive                                                |  Transmit
         #    face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
         #     eth0:  1234  5  0  0  ...
+        # MK Dec 2026 (#1222) - after the counters the marker line, then one
+        # "<interface> <speed>" line per interface (NETSTATS_COMMAND). An answer
+        # without the marker is the counters alone: its rows have no speed.
         ifaces = []
+        speeds = {}
+        after_marker = False
         cols = ['rx_bytes', 'rx_packets', 'rx_errs', 'rx_drop', 'rx_fifo',
                 'rx_frame', 'rx_compressed', 'rx_multicast',
                 'tx_bytes', 'tx_packets', 'tx_errs', 'tx_drop', 'tx_fifo',
                 'tx_colls', 'tx_carrier', 'tx_compressed']
         for line in output.splitlines():
-            if ':' not in line or 'Inter-' in line or 'face' in line[:6]:
+            if line.strip() == LINK_MARKER:
+                after_marker = True
+                continue
+            if after_marker:
+                name, _, speed = line.strip().rpartition(' ')
+                try:
+                    value = int(speed)
+                except ValueError:
+                    continue
+                if value > 0:
+                    speeds[name] = value
+                continue
+            # MK Dec 2026 (#1222) - a row is a line with a colon, the name before it: the two lines
+            # of the head have none, whatever an interface is called
+            if ':' not in line:
                 continue
             name, _, rest = line.partition(':')
             parts = rest.split()
@@ -23115,6 +23650,8 @@ echo "AGENT_INSTALLED_OK"
                 except (TypeError, ValueError):
                     row[k] = 0
             ifaces.append(row)
+        for row in ifaces:
+            row['speed_mbps'] = speeds.get(row['iface'])
         return {'interfaces': ifaces, 'count': len(ifaces)}
 
     def get_node_lvmthin(self, node: str) -> List[Dict]:
@@ -23591,6 +24128,9 @@ echo "AGENT_INSTALLED_OK"
             already_migrated_vmids = []  # LW: Track migrated VMs to avoid picking same one
             
             for migration_round in range(max_migrations):
+                if self._stopping():
+                    self.logger.info("[BALANCE] Manager stopped, no further moves this cycle")
+                    break
                 # Re-fetch node status after each migration (scores changed!)
                 if migration_round > 0:
                     self.logger.info(f"--- Re-evaluating balance (round {migration_round + 1}/{max_migrations}) ---")
@@ -23622,7 +24162,7 @@ echo "AGENT_INSTALLED_OK"
                         self.logger.info(f"[{migration_round + 1}/{max_migrations}] Migrating {vm_name} (VMID {vmid}): {source_node} → {target_node}")
 
                     # an automatic leader that lost its lease starts no migration (#625)
-                    if not ha.confirm_step(f'balancing {vm_name} ({vmid})'):
+                    if self._stopping() or not ha.confirm_step(f'balancing {vm_name} ({vmid})'):
                         break
                     vm[BALANCE_WHY] = balance_reason(
                         'balance', source_node, target_node, node_status,
@@ -23647,7 +24187,8 @@ echo "AGENT_INSTALLED_OK"
             # NS: Apr 2026 - Predictive load balancing
             # Even if cluster looks balanced RIGHT NOW, check if any node is trending towards overload
             predictive_on = getattr(self.config, 'predictive_balancing', False)
-            if predictive_on and migrations_done == 0 and self.config.auto_migrate and not self.config.dry_run:
+            if predictive_on and migrations_done == 0 and self.config.auto_migrate and not self.config.dry_run \
+                    and not self._stopping():
                 try:
                     pred_threshold = getattr(self.config, 'predictive_threshold', PREDICTIVE_THRESHOLD_DEFAULT)
                     for nname, ndata in (node_status or {}).items():
@@ -23667,7 +24208,8 @@ echo "AGENT_INSTALLED_OK"
                             vm = self.find_migration_candidate(nname, tgt, exclude_vmids=already_migrated_vmids)
                             if vm:
                                 self.logger.info(f"[PREDICTIVE] Migrating {vm.get('name', '')} (VMID {vm.get('vmid')}): {nname} → {tgt}")
-                                if not ha.confirm_step(f"balancing {vm.get('vmid')} ahead of a trend"):
+                                if self._stopping() or not ha.confirm_step(
+                                        f"balancing {vm.get('vmid')} ahead of a trend"):
                                     break
                                 vm[BALANCE_WHY] = balance_reason(
                                     'predictive', nname, tgt, node_status, forecast=ps['score'],
@@ -23685,7 +24227,7 @@ echo "AGENT_INSTALLED_OK"
             # together until it has ended; the first cycle after it separates them
             if self.config.auto_migrate and not self.config.dry_run and self._anti_affinity_held():
                 self.logger.info("[AFFINITY] Enforcement waits until the rolling update has ended")
-            elif self.config.auto_migrate and not self.config.dry_run:
+            elif self.config.auto_migrate and not self.config.dry_run and not self._stopping():
                 try:
                     affinity_migrations = self._enforce_affinity_rules(node_status)
                     migrations_done += affinity_migrations
@@ -23697,8 +24239,9 @@ echo "AGENT_INSTALLED_OK"
             # guest already sitting off its pinned node was never brought back.
             # Audit that. Report-only unless proxlb_pins_auto_migrate is set.
             try:
-                pin_result = self.reconcile_proxlb_pins()
-                migrations_done += len(pin_result['migrated'])
+                if not self._stopping():
+                    pin_result = self.reconcile_proxlb_pins()
+                    migrations_done += len(pin_result['migrated'])
             except Exception as e:
                 self.logger.error(f"[PROXLB] pin reconciliation failed: {e}")
 
@@ -24214,7 +24757,17 @@ SSHEOF
       -e '/^Banner /d' -e '/^# CIS SSH Cryptographic Hardening/d' /etc/ssh/sshd_config
   } > "$NEW" && chown --reference=/etc/ssh/sshd_config -- "$NEW" && chmod --reference=/etc/ssh/sshd_config -- "$NEW" &&
     sshd -t -f "$NEW" 2>/dev/null && mv -f -- "$NEW" /etc/ssh/sshd_config; then
-  systemctl restart sshd
+  # MK Dec 2026 - an sshd that does not restart runs on the old config while the file says the
+  # new one, and the check reads the file: the old file goes back, and the apply fails
+  if ! { systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; }; then
+    cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config
+    if systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; then
+      echo "sshd did not restart with the hardened config: the previous config is back and sshd runs with it"
+    else
+      echo "sshd did not restart with the hardened config: the previous config is back, and sshd did not restart with it either"
+    fi
+    exit 1
+  fi
 else
   rm -f -- "$NEW"
 fi
@@ -24248,7 +24801,16 @@ LoginGraceTime 60
 PermitEmptyPasswords no
 SSHDHEOF
 if sshd -t 2>/dev/null; then
-  systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+  # MK Dec 2026 - as for ssh_crypto: a restart that fails puts the old file back and fails
+  if ! { systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; }; then
+    cp /etc/ssh/sshd_config.bak.cis-sshd /etc/ssh/sshd_config
+    if systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; then
+      echo "sshd did not restart with the hardened config: the previous config is back and sshd runs with it"
+    else
+      echo "sshd did not restart with the hardened config: the previous config is back, and sshd did not restart with it either"
+    fi
+    exit 1
+  fi
 else
   cp /etc/ssh/sshd_config.bak.cis-sshd /etc/ssh/sshd_config
   systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
@@ -25500,11 +26062,11 @@ echo DONE""",
         Returns IPv4 addresses first, then IPv6."""
         return self._probe_qemu_agent(node, vmid)[0]
 
-    def _probe_qemu_agent(self, node: str, vmid: int) -> tuple:
+    def _probe_qemu_agent(self, node: str, vmid: int, unanswered=None) -> tuple:
         """(ips, agent) from one network-get-interfaces call: agent is True when the guest
         agent answered (a command error from inside the guest included), False when PVE says
         it is not running, not configured or timed out, None when this tells nothing (skipped,
-        or another error)."""
+        or another error). A call that got no answer at all is noted in `unanswered` (a list)."""
         if vmid in self._no_agent_vms:
             return [], None
         try:
@@ -25520,6 +26082,10 @@ echo DONE""",
             if resp.status_code != 200:
                 return [], None
             return self._agent_ips(resp.json().get('data', {}).get('result', [])), True
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if unanswered is not None:
+                unanswered.append(node)
+            return [], None
         except Exception:
             return [], None
 
@@ -25575,9 +26141,10 @@ echo DONE""",
         except Exception:
             return {}
 
-    def _fetch_lxc_ips(self, node: str, vmid: int) -> list:
+    def _fetch_lxc_ips(self, node: str, vmid: int, unanswered=None) -> list:
         """Fetch IP addresses for a running LXC container.
-        Proxmox returns either inet/inet6 strings or ip-addresses array depending on version."""
+        Proxmox returns either inet/inet6 strings or ip-addresses array depending on version.
+        A call that got no answer at all is noted in `unanswered` (a list)."""
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/lxc/{vmid}/interfaces"
             resp = self._create_session().get(url, timeout=8)
@@ -25613,8 +26180,20 @@ echo DONE""",
                         if ip not in ipv6s:
                             ipv6s.append(ip)
             return ipv4s + ipv6s
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if unanswered is not None:
+                unanswered.append(node)
+            return []
         except Exception:
             return []
+
+    # MK Dec 2026 - guest calls of one node that got no answer in a sweep before the rest of
+    # that node's guests are left out of it. A node that accepts the connection and lets its
+    # proxied agent calls hang cost two 8 s timeouts per guest, 100 guests 64 s of the
+    # 25-slot sweep pool all clusters share, and the 15 s of run_concurrent never cut it (the
+    # spawns wait for free slots before it starts). One guest whose agent hangs is one call,
+    # not the node; the node's breaker (_is_node_blocked) is asked as well.
+    SWEEP_NODE_UNANSWERED = 3
 
     def refresh_ip_cache(self) -> None:
         if not self.is_connected or not self.session:
@@ -25624,24 +26203,53 @@ echo DONE""",
             running = [r for r in resources if r.get('status') == 'running']
             if not running:
                 return
+            # MK Dec 2026 - the list comes by VMID: three guests at the front of a node that never
+            # answer left the same ones behind them out of every sweep. The guests left out last
+            # time go first, those that got no answer last
+            left_before = self.__dict__.get('_sweep_left_out') or set()
+            hung_before = self.__dict__.get('_sweep_hung') or set()
+            running.sort(key=lambda r: 0 if (r.get('node'), r.get('vmid')) in left_before
+                         else 2 if (r.get('node'), r.get('vmid')) in hung_before else 1)
+            left_out, hung = set(), set()
+
+            unanswered = []     # one entry per guest call of this sweep that got no answer
+            gave_up = set()
 
             def fetch_one(r):
                 node = r.get('node', '')
                 vmid = r.get('vmid')
                 if not node or not vmid:
                     return None
+                # a guest left out keeps what the last sweep found
+                if node in gave_up or self._is_node_blocked(node)[0]:
+                    left_out.add((node, vmid))
+                    return None
+                # this guest's own calls without an answer: the shared list grows meanwhile by
+                # the other guests' calls, which say nothing about this one
+                mine = []
                 vm_type = r.get('type', 'qemu')
                 if vm_type == 'lxc':
-                    ips = self._fetch_lxc_ips(node, vmid)
-                    return (node, vmid, ips, None, None)
+                    ips = self._fetch_lxc_ips(node, vmid, unanswered=mine)
+                    result = (node, vmid, ips, None, None)
                 else:
-                    ips, agent = self._probe_qemu_agent(node, vmid)
-                    disk = self._fetch_qemu_disk_usage(node, vmid)
-                    return (node, vmid, ips, disk, agent)
+                    ips, agent = self._probe_qemu_agent(node, vmid, unanswered=mine)
+                    disk = self._fetch_qemu_disk_usage(node, vmid) if not mine else {}
+                    result = (node, vmid, ips, disk, agent)
+                if mine:
+                    hung.add((node, vmid))
+                    unanswered.extend(mine)
+                    if unanswered.count(node) >= self.SWEEP_NODE_UNANSWERED and node not in gave_up:
+                        gave_up.add(node)
+                        self.logger.warning(f"[IP cache] node {node} did not answer "
+                                            f"{self.SWEEP_NODE_UNANSWERED} guest calls, its other "
+                                            f"guests are left out of this sweep")
+                    return None
+                return result
 
             tasks = [lambda r=r: fetch_one(r) for r in running]
             # own pool — this is the one sweep whose size follows the estate, not the nodes
             results = run_concurrent(tasks, timeout=15.0, pool=IP_SWEEP_POOL)
+            self._sweep_left_out, self._sweep_hung = left_out, hung
 
             with self._ip_cache_lock:
                 for result in results:
@@ -25788,14 +26396,33 @@ echo DONE""",
         self.thread.start()
         self.running = True
         self.logger.info(f"Started PegaProx manager for {self.config.name}")
-        
-        # Start HA monitor if enabled
-        if self.config.ha_enabled:
-            self.start_ha_monitor()
 
-        # Start background IP refresh thread
-        self._ip_refresh_thread = threading.Thread(target=self._ip_refresh_loop, daemon=True)
-        self._ip_refresh_thread.start()
+        # MK Dec 2026 - the daemon runs from here on: a start that fails after it stops it
+        # again, or a caller that never got this manager published (a resume, a reconfigure)
+        # left it polling beside the one it retries with
+        try:
+            # Start HA monitor if enabled
+            if self.config.ha_enabled:
+                self.start_ha_monitor()
+
+            # Start background IP refresh thread
+            self._ip_refresh_thread = threading.Thread(target=self._ip_refresh_loop, daemon=True)
+            self._ip_refresh_thread.start()
+        except BaseException:
+            try:
+                self.stop()
+            except Exception:
+                self.logger.exception(f"[{self.config.name}] stopping a manager whose start failed")
+            raise
+
+    def _stopping(self) -> bool:
+        """stop() was called on this manager. MK Dec 2026 - the balancer asks before each move:
+        stop() only set the event and joined for 5 s, and a balance cycle under way (up to
+        three moves, a predictive one, the affinity pass, the pin reconcile, each waiting for
+        its PVE task) went on with its moves on a cluster that was reconfigured, with the new
+        manager's balancer beside it, or deleted."""
+        ev = getattr(self, 'stop_event', None)
+        return ev is not None and ev.is_set()
 
     def stop(self):
         """Stop the PegaProx daemon"""
@@ -25815,6 +26442,11 @@ echo DONE""",
         self.stop_event.set()
         if self.thread:
             self.thread.join(timeout=5)
+            if self.thread.is_alive():
+                # a PVE task the balancer started is still being waited for; it starts no
+                # further move (_stopping)
+                self.logger.info(f"[{self.config.name}] daemon still finishing its current step, "
+                                 f"it starts no further migration")
         self.running = False
         self.logger.info(f"Stopped PegaProx manager for {self.config.name}")
 
@@ -25830,8 +26462,11 @@ echo DONE""",
         self.ha_enabled = False
         self.running = False
         self.is_connected = False
-        # its pooled connections to the cluster are closed, not left for the collector
-        held, self.session = getattr(self, 'session', None), None
+        # its pooled connections to the cluster are closed, not left for the collector.
+        # MK Dec 2026 - self.session is only the connected flag; the pool is _session_cache
+        self.session = None
+        held = getattr(self, '_session_cache', None)
+        self._session_cache = self._session_auth_key = None
         if held is not None:
             try:
                 held.close()

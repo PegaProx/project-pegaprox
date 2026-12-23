@@ -56,13 +56,14 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from pegaprox import witness_boot
 from pegaprox.constants import GITHUB_RAW_URL, MIRROR_RAW_URL
-from pegaprox.core import ha, ha_vote
+from pegaprox.core import ha, ha_vip, ha_vote
 from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.utils.auth import require_auth, build_authz_user, lift_body_deadline
 from pegaprox.utils.audit import log_audit, get_client_ip
 from pegaprox.utils.ratelimit import SlidingWindow
 from pegaprox.utils.sanitization import sanitize_log_message
 from pegaprox.api.helpers import safe_error, effective_reverse_proxy
+from pegaprox.api.federation import refuse_mirror_caller
 
 bp = Blueprint('ha', __name__)
 
@@ -144,6 +145,18 @@ def _refuse_confined_admin():
         return jsonify({'error': 'Instance pairing is only available to administrators '
                                  'who are not limited to a tenant or to specific clusters'}), 403
     return None
+
+
+def _refuse_mirror():
+    """403 FED_MIRROR_ADMIN for an account mirrored from another federation member, on the
+    routes that hand out codes or add, promote, force or remove members and the witness.
+
+    MK Dec 2026 - a member of the group holds the field key, every account of this instance
+    and its federation identity, so who joins and who leads is for this instance's own
+    accounts, as pairing the federation is (api/federation.py)."""
+    return refuse_mirror_caller('Your account is mirrored from another site. Who joins, '
+                                "leads or leaves the HA group of this instance is decided by "
+                                "this instance's own accounts")
 
 
 def _unconfined(user):
@@ -619,9 +632,14 @@ def create_pairing_code():
     denied = _refuse_confined_admin()
     if denied:
         return denied
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     url = _https_url(_body().get('url'))
     if not url:
         return jsonify({'error': 'Enter the https:// address the standby will use to reach this instance'}), 400
+    if ha_vip.names_vip(url):
+        return jsonify({'code': 'HA_VIP_URL', 'error': ha.VIP_PAIR_ERROR}), 400
     if ha.is_standby():
         return jsonify({'error': 'A standby cannot hand out pairing codes - promote it first'}), 409
     if ha.group_full():
@@ -658,6 +676,9 @@ def join_active():
     conversation with the active failed: unreachable, wrong certificate, or it refused
     the code."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     data = _body()
@@ -730,6 +751,9 @@ def promote_standby():
     the witness that answers says right now. While a switch is pending here, the error
     names the instance that started it and since when (auto.pending of the status)."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     data = _body()
@@ -819,6 +843,9 @@ def unpair_peer():
     denied = _refuse_confined_admin()
     if denied:
         return denied
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     if _body().get('confirm') != 'UNPAIR':
         return jsonify({'error': 'Type UNPAIR to confirm'}), 400
     p = ha.peer()
@@ -903,6 +930,9 @@ def remove_member(instance_id):
     denied = _refuse_confined_admin()
     if denied:
         return denied
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     data = _body()
     if data.get('confirm') != 'REMOVE':
         return jsonify({'error': 'Type REMOVE to confirm'}), 400
@@ -955,11 +985,16 @@ def remove_member(instance_id):
     except Exception as e:
         logging.warning(f"[HA] could not tell {rec.get('url') or instance_id} it was removed: {e}")
     reached = sum(1 for err in others.values() if err is None)
+    # the witness, which takes its key no more from then on (a later look at the group
+    # tells it again where this does not get through)
+    witness = {'told': ', the witness told', 'unknown': ', the witness runs a release that does not know '
+               'about removed members', 'refused': ', the witness did not take it'}.get(
+        ha.tell_witness_removed(force=True), ', the witness not told yet' if ha.witness() else '')
     log_audit(_user(), 'ha.member_removed',
               f"removed {rec.get('url') or instance_id} from the group "
               f"({'told' if told else 'not told'}"
               f"{', confirmed as shut down for good' if shut_down else ''}, "
-              f"{reached} of {len(others)} other member(s) told, this instance is {ha.role()} now)")
+              f"{reached} of {len(others)} other member(s) told{witness}, this instance is {ha.role()} now)")
     return jsonify({'success': True, 'told': told, 'members': ha.public_status()['members']})
 
 
@@ -1024,6 +1059,9 @@ def readmit_member(instance_id):
     denied = _refuse_confined_admin()
     if denied:
         return denied
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     if not ha.lease_in_force():
         return jsonify({'error': 'This group is in manual mode - nobody is quarantined'}), 409
     denied = _refuse_without_reauth('re-admitting a member')
@@ -1072,6 +1110,9 @@ def make_leader():
     HA_MANUAL in a group in manual mode, HA_AUTO_NOT_SHIPPED while this release does not
     offer automatic failover, 503 HA_NO_LEASE on a leader without its lease."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     data = _body()
@@ -1125,6 +1166,9 @@ def force_leader():
     new epoch at once. 409 HA_FORCE_REFUSED with the reason where it is not offered or
     cut_out does not name exactly the members that do not answer."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     data = _body()
@@ -1287,6 +1331,11 @@ def set_member_vote(instance_id):
     HA_STANDBY anywhere but on the leader, HA_AUTO_MODE while a switch is pending,
     HA_AUTO_NOT_SHIPPED while this release does not offer automatic failover, 503
     HA_NO_LEASE on a leader without its lease."""
+    # MK Dec 2026 - who votes and who may lead is for this instance's own accounts, as
+    # every other route that decides who leads the group
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     denied = _refuse_confined_admin()
     if denied:
         return denied
@@ -1359,6 +1408,9 @@ def set_mode():
     waits, HA_AUTO_NOT_SHIPPED while this release does not offer automatic failover,
     503 HA_NO_LEASE on an instance that does not hold the lease, 500 when the change
     could not be written (nothing changed)."""
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     denied = _refuse_confined_admin()
     if denied:
         return denied
@@ -1548,6 +1600,117 @@ def update_settings():
     return jsonify(out)
 
 
+def _vip_said(cfg, ifaces):
+    if not cfg:
+        return 'none'
+    addrs = ', '.join(a for a in (cfg.get('v4'), cfg.get('v6')) if a) or 'no address'
+    host = f" ({cfg['hostname']})" if cfg.get('hostname') else ''
+    named = ', '.join(f'{mid[:8]}: {name}' for mid, name in sorted(ifaces.items()) if name)
+    return (f"{addrs}{host}, {'on' if cfg.get('enabled') else 'off'}, announced every {cfg.get('announce_s')} s, "
+            f"interfaces {named or 'automatic'}")
+
+
+@bp.route('/api/ha/vip', methods=['PUT'])
+@require_auth(roles=[ROLE_ADMIN])
+def set_vip():
+    """The virtual IP of the group, on the leader: one address for users and API clients
+    that moves with the lead (docs/ha-virtual-ip.md). Wants user_password, except for a
+    dry run.
+
+    enabled (true/false; false keeps the addresses for later), v4 and v6 (an address, ''
+    clears that family; both empty removes the virtual IP), hostname (the DNS name that
+    points at it, for the certificate check), announce_s (10 to 600, how often the holder
+    announces it again), interfaces ({instance id: name, '' for the one in a subnet with
+    the address}), accept_warnings (the warnings to go ahead with, each as [{code, member}]
+    with the member it is about, '' for none: the same code about another member is a
+    warning nobody has read), dry_run (every
+    check, the live probe of this instance included, and nothing saved), seen ({config,
+    interfaces} of the status a form was opened on: 409 HA_VIP_CHANGED when a save came in
+    since). Every key is optional; one left out keeps what the group holds.
+
+    200 {success, changed, vip (the status block), findings}; 400 for a malformed value
+    (VIP_BAD_REQUEST, VIP_BAD_ADDRESS, VIP_BAD_IFACE, VIP_BAD_INTERVAL, VIP_BAD_HOSTNAME),
+    404 for an instance that is not a member (VIP_UNKNOWN_MEMBER); 409 HA_STANDBY on a
+    member, 409 HA_AUTO_MODE while a switch to automatic failover is pending, 503
+    HA_NO_LEASE on a leader without its lease; 409 HA_VIP_REFUSED with findings when one
+    blocks (VIP_IS_MEMBER, VIP_IN_USE, VIP_NOWHERE), 409 HA_VIP_CONFIRM when a warning is
+    not in accept_warnings (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER,
+    VIP_ARP_FLUX, VIP_NOT_PROBED, VIP_GATEWAYS_UNKNOWN); 409 HA_VIP_CHANGED when another save came in while
+    this one was checked, or since the status in seen (nothing changed, check again); 500 when the state could not
+    be written (nothing changed)."""
+    denied = _refuse_mirror()
+    if denied:
+        return denied
+    denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    data = _body()
+    dry = data.get('dry_run') is True
+    st = ha._load()
+    if st['role'] != ha.ROLE_ACTIVE or st.get('removed') or st.get('broken'):
+        return jsonify({'code': 'HA_STANDBY', 'error': ha.VIP_LEADER_ERROR}), 409
+    if not st.get('members'):
+        return jsonify({'error': 'The virtual IP is for a group - pair a standby first'}), 409
+    if ha.mode(st) == ha_vote.MODE_PENDING:
+        return jsonify({'code': 'HA_AUTO_MODE', 'error': ha.AUTO_PENDING_ERROR}), 409
+    refused = no_lease_refusal()
+    if refused:
+        return refused
+    cfg, ifaces, code, error = ha_vip.proposed(data, st)
+    if code:
+        return jsonify({'code': code, 'error': error}), 404 if code == 'VIP_UNKNOWN_MEMBER' else 400
+    # what the proposal is built on, read now: st is the live state, and the password
+    # check and the probe below wait for seconds
+    base = ha.vip_base(st)
+    before = ha_vip.config(st)
+    before_ifaces = ha_vip.proposed({}, st)[1]
+    # MK Dec 2026 - a warning goes ahead by its code and the member it is about: by the code
+    # alone, a peer that lost its readiness after the check rode on the tick given for another
+    reviewed = data.get('accept_warnings') if isinstance(data.get('accept_warnings'), list) else []
+    reviewed = {(w.get('code'), w.get('member') or '') for w in reviewed
+                if isinstance(w, dict) and isinstance(w.get('code'), str) and isinstance(w.get('member') or '', str)}
+    # MK Dec 2026 - a form sends what it was opened on: a save another admin made since then
+    # is not overwritten with the values the form still shows
+    if not dry and isinstance(data.get('seen'), dict) and not ha_vip.seen_is_current(data['seen'], st):
+        return jsonify({'code': 'HA_VIP_CHANGED', 'error': ha.VIP_CHANGED_ERROR}), 409
+    if not dry:
+        denied = _refuse_without_reauth('changing the virtual IP')
+        if denied:
+            return denied
+    findings = ha_vip.check(st, cfg or None, ifaces) if cfg else []
+    blocks = [f for f in findings if f['level'] == 'block']
+    if dry:
+        return jsonify({'success': True, 'dry_run': True, 'changed': False, 'findings': findings,
+                        'vip': ha_vip.status_block()})
+    if blocks:
+        return jsonify({'code': 'HA_VIP_REFUSED', 'error': 'The virtual IP cannot be set like this',
+                        'findings': findings}), 409
+    if any(f['level'] == 'warn' and (f['code'], f.get('member') or '') not in reviewed for f in findings):
+        return jsonify({'code': 'HA_VIP_CONFIRM', 'error': 'Confirm the warnings first',
+                        'findings': findings}), 409
+    try:
+        changed = ha.set_vip(cfg or None, ifaces, base=base)
+    except ha.NoLease:
+        return no_lease_refusal() or (jsonify({'code': 'HA_NO_LEASE', 'error': ha.NO_LEASE_ERROR}), 503)
+    except ha.AutoMode as e:
+        return jsonify({'code': 'HA_AUTO_MODE', 'error': str(e)}), 409
+    except ha.VipChanged as e:
+        return jsonify({'code': 'HA_VIP_CHANGED', 'error': str(e)}), 409
+    except ha.HaError as e:
+        return jsonify({'error': str(e)}), 409
+    except OSError as e:
+        return jsonify({'error': safe_error(e, 'The virtual IP could not be saved - nothing changed')}), 500
+    except Exception as e:
+        return jsonify({'error': safe_error(e, 'Could not save the virtual IP')}), 500
+    if changed:
+        log_audit(_user(), 'ha.vip_changed',
+                  f'virtual IP {_vip_said(before, before_ifaces)} -> {_vip_said(cfg, ifaces)}')
+        ha_vip.drop_unwanted()
+        # the HA routes tell nobody by themselves (app.py)
+        ha.nudge_members()
+    return jsonify({'success': True, 'changed': changed, 'vip': ha_vip.status_block(), 'findings': findings})
+
+
 @bp.route('/api/ha/apply-config', methods=['POST'])
 @require_auth(roles=[ROLE_ADMIN])
 def apply_config():
@@ -1665,10 +1828,15 @@ def create_witness_code():
     denied = _refuse_confined_admin()
     if denied:
         return denied
+    denied = _refuse_mirror()
+    if denied:
+        return denied
     data = _body()
     url = _https_url(data.get('url'))
     if not url:
         return jsonify({'error': 'Enter the https:// address the witness will use to reach this instance'}), 400
+    if ha_vip.names_vip(url):
+        return jsonify({'code': 'HA_VIP_URL', 'error': ha.VIP_PAIR_ERROR}), 400
     site = data.get('site', '')
     if not isinstance(site, str) or len(site.strip()) > ha_vote.SITE_MAX:
         return jsonify({'error': f'site is a label of up to {ha_vote.SITE_MAX} characters'}), 400
@@ -1930,6 +2098,9 @@ def remove_witness():
     lease. The witness is told right away if it answers (told), and the members drop it
     with their next sync."""
     denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    denied = _refuse_mirror()
     if denied:
         return denied
     if _body().get('confirm') != 'REMOVE':
@@ -2203,6 +2374,12 @@ def peer_status():
                 'group': ha.GROUP_MARK, 'serving': ha.serving()}, **ha.peer_cv())
     if ha_vote.AUTO_MODE_SHIPPED:
         out.update(ha.peer_lease_status())
+    # MK Dec 2026 - whether this member could hold the group's virtual IP, and why not
+    # (ha_vip.peer_block): the leader's checks and its HA page read it
+    try:
+        out['vip'] = ha_vip.peer_block()
+    except Exception as e:
+        logging.warning(f"[HA] the virtual IP part of the status failed: {e}")
     return jsonify(out)
 
 

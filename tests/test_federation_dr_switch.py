@@ -370,8 +370,9 @@ def test_every_disaster_recovery_route_answers_dr_off(fed_api, seed):
     for method, path in _DR_ROUTES:
         r = getattr(c, method)(path, json={})
         assert r.status_code == 409 and r.get_json()['code'] == 'FED_DR_OFF', (path, r.data)
-    # counterproof: switched on, none of them says so any more
-    assert c.post('/api/federation/dr', json={'enabled': True}).status_code == 200
+    # counterproof: on (from an earlier release), none of them says so any more
+    seed.db.save_server_setting(federation.DR_SETTING_KEY, True)
+    federation._runtime.pop('dr', None)
     for method, path in _DR_ROUTES:
         r = getattr(c, method)(path, json={})
         assert (r.get_json() or {}).get('code') != 'FED_DR_OFF', (path, r.data)
@@ -380,12 +381,18 @@ def test_every_disaster_recovery_route_answers_dr_off(fed_api, seed):
 def test_the_switch_route_is_audited_and_shown_in_the_status(fed_api, seed):
     c = fed_api.as_user(seed.user('root', role='admin'))
     assert c.get('/api/federation/status').get_json()['dr']['enabled'] is False
+    # it is not switched on any more; one that is on from an earlier release switches off
     r = c.post('/api/federation/dr', json={'enabled': True})
-    assert r.status_code == 200 and r.get_json()['enabled'] is True
+    assert r.status_code == 409 and r.get_json()['code'] == 'FED_DR_RETIRED'
+    seed.db.save_server_setting(federation.DR_SETTING_KEY, True)
+    federation._runtime.pop('dr', None)
     assert c.get('/api/federation/status').get_json()['dr']['enabled'] is True
+    r = c.post('/api/federation/dr', json={'enabled': False})
+    assert r.status_code == 200 and r.get_json()['enabled'] is False
+    assert c.get('/api/federation/status').get_json()['dr']['enabled'] is False
     rows = seed.db.conn.execute("SELECT action FROM audit_log WHERE action LIKE "
                                 "'federation.dr_%'").fetchall()
-    assert [r['action'] for r in rows] == ['federation.dr_switched_on']
+    assert [r['action'] for r in rows] == ['federation.dr_switched_off']
     assert c.post('/api/federation/dr', json={'enabled': 'yes'}).status_code == 400
 
 

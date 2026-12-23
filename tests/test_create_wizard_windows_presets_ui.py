@@ -13,6 +13,10 @@ included, and holds the others now.
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
@@ -36,7 +40,7 @@ def _preset(page, label):
     page.locator('button', has_text=label).first.click()
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_windows_11_preset_brings_its_tpm_and_the_driver_cd(open_app, layout):
     app = open_app(layout)
     page = open_wizard(app, layout)

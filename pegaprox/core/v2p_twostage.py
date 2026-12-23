@@ -47,6 +47,14 @@ VIRTIO_SCSI = ('virtio-scsi-single', 'virtio-scsi-pci')
 _OLD_WINDOWS = ('win7', 'w2k8', 'wxp', 'w2k', 'wvista')
 _REG_RE = re.compile(r'\b(Start|Count)\s+REG_DWORD\s+0x([0-9a-fA-F]+)')
 _DRIVE_RE = re.compile(r'^(scsi|virtio|sata|ide)(\d+)$')
+# MK Dec 2026 (#1248) - Windows 11 and Server 2025 stop with INACCESSIBLE_BOOT_DEVICE when the
+# boot disk sits on VirtIO SCSI from their first boot, with the drivers injected offline or
+# installed in the source (Driver Store, vioscsi at boot start) alike: they bind vioscsi only
+# after a boot that saw such a device. Server 2022 is left out: it got past its loader on VirtIO
+# SCSI with the BusType fix of the injection. ESXi's guest ids (windows2022srvNext is Server 2025)
+_LATE_VIOSCSI_IDS = ('windows11_64Guest', 'windows2022srvNext_64Guest')
+_LATE_VIOSCSI_NAME = re.compile(r'\bwindows\s+(?:11|server\s+2025)\b', re.I)
+RUNBOOK = 'Move a Windows 11 / Server 2025 boot disk to VirtIO SCSI'
 
 
 # --------------------------------------------------------------------------- the rule
@@ -61,6 +69,13 @@ def is_windows(ostype='', guest_id='', guest_os=''):
     if mapped:
         return mapped.startswith('win') or mapped in _OLD_WINDOWS
     return 'windows' in str(guest_os or '').lower()
+
+
+def binds_vioscsi_late(guest_id='', guest_os=''):
+    """Windows 11 or Server 2025: ESXi's guest id, else the guest's name"""
+    if str(guest_id or '') in _LATE_VIOSCSI_IDS:
+        return True
+    return bool(_LATE_VIOSCSI_NAME.search(str(guest_os or '')))
 
 
 def decide(cfg, *, windows, transfer_mode, disk_bus_req='', scsihw_req='', agent=True, drivers=True):
@@ -115,6 +130,36 @@ def refusal(cfg):
     return None
 
 
+def guest_refusal(cfg, vm_data):
+    """MK Dec 2026 (#1248) - why the SCSI controller cannot stay on auto, from the body and the
+    guest (vm_data: ESXi's detail of it), None when it can. A Windows 11 / Server 2025 guest
+    prepared in the guest, without the two-stage boot and not on Live Mirror, boots from nothing
+    auto picks: VirtIO SCSI single stops before vioscsi is bound, and the source's controller has
+    lost its driver, the preparation uninstalls the ESXi guest tools that bring pvscsi. An
+    explicit controller is the user's to pick (the review warns)"""
+    cfg, vd = cfg or {}, vm_data or {}
+    if str(cfg.get('scsihw') or '').lower() not in ('', 'auto') or cfg.get('guest_prep') is not True:
+        return None
+    mode = str(cfg.get('transfer_mode') or 'auto')
+    if mode == 'sshfs_boot':
+        return None
+    gid, name = vd.get('guest_id'), vd.get('guest_OS') or vd.get('guest_os')
+    if not (is_windows(cfg.get('ostype') or '', gid, name) and binds_vioscsi_late(gid, name)):
+        return None
+    d = decide(cfg, windows=True, transfer_mode=mode, disk_bus_req=cfg.get('disk_bus'), scsihw_req='auto',
+               agent=cfg.get('agent', True) is not False, drivers=True)
+    bus = str(cfg.get('disk_bus') or '').lower()
+    if bus in ('', 'auto'):
+        bus = str((vd.get('hardware') or {}).get('disk_bus') or 'scsi')
+    if d['on'] or bus != 'scsi':
+        return None
+    return (f"Windows 11 / Server 2025 prepared in the guest boots from no SCSI controller auto can pick while the "
+            f"two-stage boot is off ({d['why']}): VirtIO SCSI single stops with INACCESSIBLE_BOOT_DEVICE (0x7B) until "
+            f"vioscsi was bound to a device once, and the preparation uninstalls the ESXi guest tools, which bring the "
+            f"pvscsi driver. Leave the two-stage boot on (two_stage_boot), or pick the SCSI controller yourself "
+            f"(scsihw).")
+
+
 def first_bus(build=None, ostype=''):
     """'sata' (AHCI, storahci), 'ide' for Windows before 8 / 2012 only"""
     try:
@@ -152,6 +197,28 @@ def plan_view(vm_detail, data, kept_disks=1, drivers=True):
             'drivers_from': 'guest_prep' if gp else 'injection', 'errors': [], 'warnings': []}
     if data.get('two_stage_boot') is True and not d['on']:
         view['errors'].append(f"two_stage_boot: {d['why']}")
+    # the boot disk on VirtIO SCSI from the first boot: no two-stage boot, and no Live Mirror
+    # that boots a guest prepared in ESXi on SATA first (live_first_sata). On auto with the
+    # preparation in the guest an error (a bulk guest has no door of its own), else a warning,
+    # the choice stays the user's
+    refused = guest_refusal(data, vd)
+    if refused:
+        view['errors'].append(refused)
+        return view
+    bus = str(data.get('disk_bus') or '').lower()
+    if bus in ('', 'auto'):
+        bus = d['final_bus'] if d['on'] else str(hw.get('disk_bus') or 'scsi')
+    mirror_sata = gp and str(data.get('transfer_mode') or '') == 'sshfs_boot'
+    if (win and not d['on'] and not mirror_sata and bus == 'scsi' and view['scsihw'] in VIRTIO_SCSI
+            and binds_vioscsi_late(vd.get('guest_id'), vd.get('guest_OS') or vd.get('guest_os'))):
+        # pvscsi is no way out where the preparation uninstalls the ESXi guest tools
+        advice = ('Leave the two-stage boot on: the preparation in the guest uninstalls the ESXi guest tools, '
+                  'which bring the pvscsi driver' if gp else 'Keep pvscsi for the first boot')
+        view['warnings'].append(
+            f"Windows 11 / Server 2025 does not boot from VirtIO SCSI ({view['scsihw']}) at its first boot on "
+            f"Proxmox VE: it stops with INACCESSIBLE_BOOT_DEVICE (0x7B) until vioscsi was bound to a device "
+            f"once, with injected or pre-installed drivers alike, and the two-stage boot that does that is off "
+            f"({d['why']}). {advice}; \"{RUNBOOK}\" in docs/esxi-windows-prep.md moves the disk later")
     return view
 
 
@@ -218,6 +285,38 @@ def _drop_stale_unused(pve_mgr, task, conf, volid):
                                f"sed -i '/^{k}: /d' /etc/pve/qemu-server/{_vmid(task)}.conf", timeout=10)
 
 
+def _named_by(conf, volid):
+    """The drive key that holds volid in conf, None when no drive does"""
+    for k, v in (conf or {}).items():
+        if _DRIVE_RE.match(k) and _volid(v) == volid:
+            return k
+    return None
+
+
+def _settle_detached(pve_mgr, task, volid, key):
+    """After a disk left `key` for a move: its unusedN line goes once a drive holds the volume
+    again. MK Dec 2026 - when neither attach went through, that line is all that still names
+    the volume: it stays, and the run says where the disk belongs."""
+    conf = qm_config(pve_mgr, task)
+    if conf and _named_by(conf, volid):
+        _drop_stale_unused(pve_mgr, task, conf, volid)
+        return True
+    from pegaprox.core.v2p import _result_warning
+    _result_warning(task, f"Two-stage boot: the disk {volid} left {key} and could not be attached again: it is an "
+                          f"unused disk of VM {_vmid(task)} now. Attach it as {key} by hand (qm set {_vmid(task)} "
+                          f"--{key} {volid}) before the VM is started.")
+    return False
+
+
+def boot_disk_at(pve_mgr, task):
+    """The drive the boot disk's volume is on now, None when no drive holds it, '' when the
+    config could not be read"""
+    conf = qm_config(pve_mgr, task)
+    if not conf:
+        return ''
+    return _named_by(conf, (getattr(task, '_two_stage', None) or {}).get('volid'))
+
+
 def _attach(pve_mgr, task, bus, volid):
     hw = getattr(task, '_attach_scsihw', '') if bus == 'scsi' else ''
     opts = task._disk_attach_opts(bus=bus, hw=hw, vol=volid)
@@ -260,11 +359,12 @@ def _drop_temp(pve_mgr, task):
         return
     rc, said = _qm(pve_mgr, task, f'disk unlink {_vmid(task)} --idlist {temp} --force')
     if rc != 0:
+        # MK Dec 2026 - it stays recorded, so a later call tries again
         from pegaprox.core.v2p import _result_warning
         _result_warning(task, f"Two-stage boot: the temporary disk {temp} could not be removed ({said[-200:]}); "
                               f"remove it from the VM's hardware")
-    else:
-        task.log(f'  Temporary disk {temp} removed')
+        return
+    task.log(f'  Temporary disk {temp} removed')
     ts['temp'] = None
 
 
@@ -291,7 +391,7 @@ def _move_all(pve_mgr, task, src, dst):
         if rc != 0:
             _qm(pve_mgr, task, f'set {_vmid(task)} --{key} {shlex.quote(volid)}{task._disk_attach_opts(vol=volid)}')
             failed.append(key)
-        _drop_stale_unused(pve_mgr, task, qm_config(pve_mgr, task), volid)
+        _settle_detached(pve_mgr, task, volid, key)
     _qm(pve_mgr, task, f'set {_vmid(task)} --boot order={dst}0')
     return failed
 
@@ -374,9 +474,14 @@ def live_switch(pve_mgr, task):
     vmid = _vmid(task)
     task.log('  Checking the guest before the boot disk moves to VirtIO SCSI for the next start...')
     if not agent_ping(pve_mgr, task, AGENT_FIRST_SECONDS):
-        v2p._result_warning(task, f'The guest agent of VM {vmid} did not answer within {AGENT_FIRST_SECONDS // 60} '
-                                  f'min of its start on Proxmox VE: open its console. The boot disk stays on '
-                                  f'SATA (sata0); move it to VirtIO SCSI once Windows runs.')
+        refused = agent_refusal(task, ('ping',))
+        if refused:
+            v2p._result_warning(task, f'Live Mirror: {refused}. The boot disk stays on SATA (sata0); move it to '
+                                      f'VirtIO SCSI once Windows runs.')
+        else:
+            v2p._result_warning(task, f'The guest agent of VM {vmid} did not answer within '
+                                      f'{AGENT_FIRST_SECONDS // 60} min of its start on Proxmox VE: open its console. '
+                                      f'The boot disk stays on SATA (sata0); move it to VirtIO SCSI once Windows runs.')
         return 'sata'
     fb = None
     try:
@@ -392,7 +497,10 @@ def live_switch(pve_mgr, task):
         agent_exec(pve_mgr, task, ['sc.exe', 'config', svc, 'start=', 'boot'])
         bound, start = _bind_state(pve_mgr, task, svc, 30)
     if not bound or start != 0:
-        seen = f'{svc} is not bound to any device' if not bound else f'{svc} does not start at boot (Start {start})'
+        if agent_refusal(task, ('exec', 'exec-status')):
+            seen = f'{agent_refusal(task)}, so whether {svc} is bound could not be checked'
+        else:
+            seen = f'{svc} is not bound to any device' if not bound else f'{svc} does not start at boot (Start {start})'
         v2p._result_warning(task, f'Live Mirror: {seen}. The boot disk stays on SATA (sata0).')
         return 'sata'
     task.log(f'  {svc} is bound and starts at boot: the boot disk is on VirtIO SCSI from the next start on')
@@ -463,11 +571,19 @@ def live_started(pve_mgr, task, key, since, what, report=True):
                         f'the downtime after {what} is {started - since:.0f}s or more')
             return
         answered = time.time()
-        if report and not v2p_winprep.read_first_boot(pve_mgr, task, FIRSTBOOT_SECONDS):
-            found(answered, f'  Windows answered {answered - since:.0f}s after {what}, its first boot task did not '
-                            f'report: the downtime is that or more')
+        fb = v2p_winprep.read_first_boot(pve_mgr, task, FIRSTBOOT_SECONDS) if report else None
+        if report and not fb:
+            said = 'its first boot report could not be read (missing permission)' \
+                if agent_refusal(task, ('file-read',)) else 'its first boot task did not report'
+            found(answered, f'  Windows answered {answered - since:.0f}s after {what}, {said}: the downtime is that '
+                            f'or more')
             return
         up = time.time()
+        if report and fb.get('state') not in ('applied', 'restored'):
+            # MK Dec 2026 - a partial or failed report is no network that is back
+            found(up, f"  Windows answered {up - since:.0f}s after {what}, its first boot task reported "
+                      f"{fb.get('state')}: not every address is back, the downtime is that or more")
+            return
         found(up, f'  Windows is up {up - since:.0f}s after {what}' + (', its first boot task reported' if report else ''))
 
     from pegaprox.core import ha
@@ -550,6 +666,62 @@ def _base(pve_mgr, task):
             f"/qemu/{_vmid(task)}")
 
 
+# MK Dec 2026 (#1445) - what Proxmox VE checks for the agent calls made here (qemu-server,
+# API2/Qemu/Agent.pm), any one of them on the VM: PVE 9 has a privilege per kind of call, PVE 8
+# checks VM.Monitor for all of them. A role with VM.GuestAgent.Audit only gets its ping
+# answered and file-read / exec refused with 403, which read like a guest that had not answered
+# yet: the report was waited for 20 min and the driver check said "not bound".
+AGENT_PRIVILEGES = {
+    'ping': ('VM.GuestAgent.Audit', 'VM.GuestAgent.Unrestricted'),
+    'file-read': ('VM.GuestAgent.FileRead', 'VM.GuestAgent.Unrestricted'),
+    'exec': ('VM.GuestAgent.Unrestricted',),
+    'exec-status': ('VM.GuestAgent.Unrestricted',),
+}
+AGENT_PRIVILEGE_PVE8 = 'VM.Monitor'
+
+
+def _refusal(r):
+    """What Proxmox VE said when it refused an agent call to the API user, '' for any other
+    answer (a guest whose agent is not up yet gets a 500)"""
+    try:
+        said = (r.json() or {}).get('message') or ''
+    except Exception:
+        said = ''
+    said = ' '.join(str(said or getattr(r, 'reason', '') or getattr(r, 'text', '') or '').split())
+    if r.status_code == 403 or 'permission check failed' in said.lower():
+        return said[:200] or f'HTTP {r.status_code}'
+    return ''
+
+
+def _refused(task, call, r):
+    """True when Proxmox VE refused `call`; the first refusal of each call goes into the log"""
+    said = _refusal(r)
+    if not said:
+        return False
+    seen = task.__dict__.setdefault('_agent_refused', {})
+    if call not in seen:
+        seen[call] = said
+        task.log(f"  Missing permission: Proxmox VE refused the guest agent's {call} to the API user of the "
+                 f"cluster ({said}). It needs {' or '.join(AGENT_PRIVILEGES[call])} on the VM "
+                 f"({AGENT_PRIVILEGE_PVE8} on Proxmox VE 8).")
+    return True
+
+
+def agent_refusal(task, calls=None):
+    """'' while none of `calls` (all of them by default) was refused, else what a warning says:
+    which calls and the privileges they need, PVE 9's and PVE 8's"""
+    seen = getattr(task, '_agent_refused', None) or {}
+    hit = [c for c in AGENT_PRIVILEGES if c in seen and (calls is None or c in calls)]
+    if not hit:
+        return ''
+    privs = []
+    for c in hit:
+        if AGENT_PRIVILEGES[c][0] not in privs:
+            privs.append(AGENT_PRIVILEGES[c][0])
+    return (f"Proxmox VE refused the guest agent's {' and '.join(hit)} to the API user of the cluster, "
+            f"which lacks {' and '.join(privs)} on the VM ({AGENT_PRIVILEGE_PVE8} on Proxmox VE 8)")
+
+
 def agent_ping(pve_mgr, task, wait, poll=5):
     deadline = time.monotonic() + wait
     while True:
@@ -557,6 +729,9 @@ def agent_ping(pve_mgr, task, wait, poll=5):
             r = pve_mgr._api_post(f'{_base(pve_mgr, task)}/agent/ping', timeout=15)
             if r.status_code == 200:
                 return True
+            # logged, and waited out all the same: this wait is the first boot's time too, and
+            # nothing that comes after it works without the ping
+            _refused(task, 'ping', r)
         except Exception:
             pass
         if time.monotonic() >= deadline:
@@ -571,6 +746,7 @@ def agent_exec(pve_mgr, task, argv, wait=60):
         # an array parameter: one 'command' per argument
         r = pve_mgr._api_post(f'{base}/agent/exec', data={'command': list(argv)}, timeout=15)
         if r.status_code != 200:
+            _refused(task, 'exec', r)
             return None
         pid = (r.json().get('data') or {}).get('pid')
     except Exception:
@@ -585,6 +761,8 @@ def agent_exec(pve_mgr, task, argv, wait=60):
                 d = r.json().get('data') or {}
                 if d.get('exited'):
                     return int(d.get('exitcode') or 0), str(d.get('out-data') or '')
+            elif _refused(task, 'exec-status', r):
+                return None
         except Exception:
             pass
         if time.monotonic() >= deadline:
@@ -597,6 +775,7 @@ def agent_file_read(pve_mgr, task, path):
     try:
         r = pve_mgr._api_get(f'{_base(pve_mgr, task)}/agent/file-read', params={'file': path}, timeout=30)
         if r.status_code != 200:
+            _refused(task, 'file-read', r)
             return None
         d = r.json().get('data') or {}
         content = d.get('content')
@@ -623,6 +802,9 @@ def _bind_state(pve_mgr, task, svc, wait):
     while True:
         start = _reg_dword(agent_exec(pve_mgr, task, ['reg.exe', 'query', key, '/v', 'Start']), 'Start')
         count = _reg_dword(agent_exec(pve_mgr, task, ['reg.exe', 'query', key + '\\Enum', '/v', 'Count']), 'Count')
+        # MK Dec 2026 (#1445) - a refusal does not go away by asking again
+        if agent_refusal(task, ('exec', 'exec-status')):
+            return False, None
         if count and count >= 1:
             # MK Nov 2026 - a read the agent did not answer is no start type: seen on a real
             # Server 2025, whose first read came back empty right after the agent came up
@@ -666,11 +848,46 @@ def _stop(pve_mgr, task):
 
 
 def _down(pve_mgr, task):
-    if not _shutdown(pve_mgr, task):
-        from pegaprox.core.v2p import _result_warning
-        _result_warning(task, f'Two-stage boot: the guest did not shut down within {SHUTDOWN_SECONDS}s and was '
-                              f'powered off.')
-        _stop(pve_mgr, task)
+    """A clean shutdown, a stop when that does not come: True once the VM is seen stopped"""
+    if _shutdown(pve_mgr, task):
+        return True
+    if not _stop(pve_mgr, task):
+        return False
+    from pegaprox.core.v2p import _result_warning
+    _result_warning(task, f'Two-stage boot: the guest did not shut down within {SHUTDOWN_SECONDS}s and was '
+                          f'powered off.')
+    return True
+
+
+def _unsettled(task, where, what):
+    """MK Dec 2026 - the VM could not be stopped: no disk is changed under a guest that may
+    still run, and the caller gets an unresolved outcome rather than running or stopped"""
+    from pegaprox.core.v2p import _result_warning
+    why = f'the VM could not be stopped {what}'
+    task._two_stage.update(state='unsettled', boot_disk=where, why=why[:300])
+    _result_warning(task, f"Two-stage boot: {why}, so its disks were left as they are (boot disk on {where}). Stop "
+                          f"it on Proxmox VE and check its disks before it is started again.")
+    return 'unknown', why
+
+
+def _unattached(task, where, said):
+    """The boot disk is on no drive (or the config could not be read) after a failed move: the
+    VM, stopped, is not started from what is left"""
+    from pegaprox.core.v2p import _result_warning
+    task._two_stage.update(state='unattached', boot_disk=where or None, why=str(said)[:300])
+    volid = task._two_stage.get('volid') or 'the boot disk'
+    if where == '':
+        _result_warning(task, f"Two-stage boot: moving the boot disk failed ({said}) and the VM's config could not "
+                              f"be read to see where it is: the VM stays stopped. Check its boot disk on Proxmox VE "
+                              f"before it is started.")
+    elif not any(volid in w for w in (getattr(task, 'warnings', None) or [])):
+        # MK Dec 2026 - a move that failed before its own warning (a delete that answered
+        # with an error after it took the drive away) left the run saying nothing
+        place = f'on {where}' if where else 'on no drive of the VM'
+        _result_warning(task, f"Two-stage boot: moving the boot disk failed ({said}) and {volid} is {place} now: "
+                              f"the VM stays stopped. Attach it as its boot disk on Proxmox VE before it is "
+                              f"started.")
+    return 'stopped', ''
 
 
 def _end(pve_mgr, task):
@@ -681,9 +898,14 @@ def _end(pve_mgr, task):
     outcome, why = v2p._start_target_vm(pve_mgr, task)
     if outcome == 'running':
         return 'running', ''
-    v2p._result_warning(task, f"The guest did not start again on {task._two_stage.get('boot_disk')} ({why}): "
-                              f"start it on Proxmox.")
-    return 'stopped', ''
+    if outcome == 'failed':
+        v2p._result_warning(task, f"The guest did not start again on {task._two_stage.get('boot_disk')} ({why}): "
+                                  f"start it on Proxmox.")
+        return 'stopped', ''
+    # MK Dec 2026 - a start that may still be under way is no stopped VM
+    v2p._result_warning(task, f"Whether the guest started again on {task._two_stage.get('boot_disk')} is not known "
+                              f"({why}): look at the VM on Proxmox VE.")
+    return outcome, why
 
 
 def _others_to_first(pve_mgr, task):
@@ -708,7 +930,7 @@ def _others_to_first(pve_mgr, task):
         if _qm(pve_mgr, task, f'set {_vmid(task)} --{first}{n} {shlex.quote(volid)}'
                               f'{task._disk_attach_opts(bus=first, hw="", vol=volid)}')[0] != 0:
             _qm(pve_mgr, task, f'set {_vmid(task)} --{key} {shlex.quote(volid)}{task._disk_attach_opts(vol=volid)}')
-        _drop_stale_unused(pve_mgr, task, qm_config(pve_mgr, task), volid)
+        _settle_detached(pve_mgr, task, volid, key)
     task.log(f"  The data disk(s) {', '.join(sorted(keys))} moved to {first.upper()} as well")
 
 
@@ -719,16 +941,27 @@ def _kept(task, msg):
     _result_warning(task, msg)
 
 
+def _awaits_report(task):
+    """True when the guest has a first boot task whose report is still to come"""
+    from pegaprox.core import v2p_winprep
+    st = v2p_winprep.state(task)
+    return st.get('state') == 'staged' and st.get('first_boot') not in v2p_winprep.FIRSTBOOT_DONE
+
+
 def _firstboot(pve_mgr, task, wait):
     """The outcome of the first boot task (firstboot.cmd), within `wait`: the network and the
     tools uninstall run in that boot, the guest is not shut down under them"""
     from pegaprox.core import v2p_winprep
     st = v2p_winprep.state(task)
-    if st.get('state') != 'staged' or st.get('first_boot'):
+    if not _awaits_report(task):
         return
-    fb = v2p_winprep.read_first_boot(pve_mgr, task, wait)
+    # a partial report is read again: the task tries once more at each boot (a newer boots count)
+    fb = v2p_winprep.read_first_boot(pve_mgr, task, wait, after_boots=st.get('first_boot_boots') or 0)
     if fb:
         v2p_winprep.log_first_boot(pve_mgr, task, fb)
+    elif st.get('first_boot_boots'):
+        task.log(f"{v2p_winprep.LOG_PREFIX}no newer report of the first boot task within {wait // 60} min, the "
+                 f"last one said {st.get('first_boot')}")
     else:
         v2p_winprep.no_report(task, f'the first boot task did not report within {wait // 60} min')
 
@@ -759,16 +992,29 @@ def boot(pve_mgr, task):
                 return 'stopped', ''
         return outcome, why
 
-    task.log(f'  Waiting for the guest agent (up to {AGENT_FIRST_SECONDS // 60} min, the first boot installs the drivers)')
+    # MK Dec 2026 (#1445) - the report is waited for after the agent: both waits are said, a run
+    # that said 15 min and went on for 22 looked stuck
+    then = f', then up to {FIRSTBOOT_SECONDS // 60} min for the report of the first boot task' \
+        if _awaits_report(task) else ''
+    task.log(f'  Waiting for the guest agent (up to {AGENT_FIRST_SECONDS // 60} min, the first boot installs the '
+             f'drivers){then}')
     if not agent_ping(pve_mgr, task, AGENT_FIRST_SECONDS):
-        _stop(pve_mgr, task)
+        if not _stop(pve_mgr, task):
+            return _unsettled(task, f'{first}0', 'after its guest agent did not answer')
         _drop_temp(pve_mgr, task)
         _others_to_first(pve_mgr, task)
         _sector_args(pve_mgr, task)
-        _kept(task, f'The guest agent did not answer within {AGENT_FIRST_SECONDS // 60} min of the first boot on '
-                    f'{first.upper()}. The boot disk stays on {first}0 and {label} was not switched on. Open the '
-                    f'console: if Windows runs, install the guest agent and move the disk to {final.upper()} by hand; '
-                    f'if it stopped with INACCESSIBLE_BOOT_DEVICE, attach the boot disk on IDE.')
+        refused = agent_refusal(task, ('ping',))
+        if refused:
+            _kept(task, f'Two-stage boot: {refused}, so the guest could not be checked in the first boot on '
+                        f'{first.upper()}. The boot disk stays on {first}0 and {label} was not switched on. Add the '
+                        f'privilege to the role of the API user (docs/proxmox-permissions.md), then move the disk to '
+                        f'{final.upper()} by hand ("{RUNBOOK}" in docs/esxi-windows-prep.md).')
+        else:
+            _kept(task, f'The guest agent did not answer within {AGENT_FIRST_SECONDS // 60} min of the first boot '
+                        f'on {first.upper()}. The boot disk stays on {first}0 and {label} was not switched on. Open '
+                        f'the console: if Windows runs, install the guest agent and move the disk to {final.upper()} '
+                        f'by hand; if it stopped with INACCESSIBLE_BOOT_DEVICE, attach the boot disk on IDE.')
         return _end(pve_mgr, task)
 
     _firstboot(pve_mgr, task, FIRSTBOOT_SECONDS)
@@ -781,20 +1027,33 @@ def boot(pve_mgr, task):
         agent_exec(pve_mgr, task, ['sc.exe', 'config', svc, 'start=', 'boot'])
         bound, start = _bind_state(pve_mgr, task, svc, 30)
     if not bound or start != 0:
-        seen = f'{svc} is not bound to any device' if not bound else f'{svc} does not start at boot (Start {start})'
-        _down(pve_mgr, task)
+        # MK Dec 2026 (#1445) - a refused exec is no driver that did not bind: the check never ran
+        refused = agent_refusal(task, ('exec', 'exec-status'))
+        if refused:
+            seen = f'{agent_refusal(task)}, so whether {svc} is bound could not be checked'
+        else:
+            seen = f'{svc} is not bound to any device' if not bound else f'{svc} does not start at boot (Start {start})'
+        if not _down(pve_mgr, task):
+            return _unsettled(task, f'{first}0', f'after the driver check ({seen})')
         _drop_temp(pve_mgr, task)
         _others_to_first(pve_mgr, task)
         _sector_args(pve_mgr, task)
-        _kept(task, f'Two-stage boot: {seen}. The boot disk stays on {first}0 and {label} was not switched on.')
+        fix = (f' Add the privileges to the role of the API user (docs/proxmox-permissions.md), then move the disk '
+               f'to {final.upper()} by hand ("{RUNBOOK}" in docs/esxi-windows-prep.md).') if refused else ''
+        _kept(task, f'Two-stage boot: {seen}. The boot disk stays on {first}0 and {label} was not switched on.{fix}')
         return _end(pve_mgr, task)
     task.log(f'  {svc} is bound and starts at boot, shutting the guest down for the switch')
 
-    _down(pve_mgr, task)
+    if not _down(pve_mgr, task):
+        return _unsettled(task, f'{first}0', f'for the switch to {label}')
     ok, said = _move_boot_disk(pve_mgr, task, first, final)
     _drop_temp(pve_mgr, task)
     _sector_args(pve_mgr, task)
     if not ok:
+        # MK Dec 2026 - "it stays on sata0" only where the config says so
+        where = boot_disk_at(pve_mgr, task)
+        if where != f'{first}0':
+            return _unattached(task, where, said)
         _kept(task, f'Two-stage boot: moving the boot disk to {final}0 failed ({said}). It stays on {first}0.')
         return _end(pve_mgr, task)
 
@@ -802,14 +1061,31 @@ def boot(pve_mgr, task):
     if outcome == 'running' and agent_ping(pve_mgr, task, AGENT_SECOND_SECONDS):
         ts.update(state='switched', boot_disk=f'{final}0', why='')
         task.log(f'Two-stage boot done: boot disk on {label} ({final}0)')
+        from pegaprox.core import v2p_winprep
+        if v2p_winprep.state(task).get('first_boot') == 'partial':
+            # MK Dec 2026 - the first boot task tried again in this boot
+            _firstboot(pve_mgr, task, FIRSTBOOT_SECONDS)
         if not getattr(task, 'start_after', True):
-            _down(pve_mgr, task)
+            if not _down(pve_mgr, task):
+                v2p._result_warning(task, 'Two-stage boot: the VM could not be stopped after the switch (start after '
+                                          'migration is off): stop it on Proxmox VE.')
+                return 'unknown', 'the VM could not be stopped after the switch'
             return 'stopped', ''
         return 'running', ''
     reason = why if outcome != 'running' else f'no guest agent within {AGENT_SECOND_SECONDS // 60} min'
-    _stop(pve_mgr, task)
-    _move_boot_disk(pve_mgr, task, final, first)
+    if not _stop(pve_mgr, task):
+        return _unsettled(task, f'{final}0', f'after its second boot did not come up ({reason})')
+    back, said = _move_boot_disk(pve_mgr, task, final, first)
     _sector_args(pve_mgr, task)
+    if not back:
+        where = boot_disk_at(pve_mgr, task)
+        if where != f'{final}0':
+            return _unattached(task, where, said)
+        ts.update(state='unsettled', boot_disk=where, why=str(reason)[:300])
+        v2p._result_warning(task, f"The second boot on {label} did not come up ({reason}), and the boot disk could not "
+                                  f"be moved back to {first}0 ({said}): it is on {where}, the VM stays stopped. Move it "
+                                  f"to {first}0 on Proxmox VE before it is started.")
+        return 'stopped', ''
     ts.update(state='kept_sata', boot_disk=f'{first}0', why=str(reason)[:300])
     started = getattr(task, 'start_after', True)
     v2p._result_warning(task, f"The second boot on {label} did not come up ({reason}); the boot disk is back on "

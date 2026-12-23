@@ -13,6 +13,10 @@ GPT and Wipe (the classic dialog offers them for unused disks only).
 
 PEGAPROX_CR_BUNDLE=<file> serves another bundle (the counterproof). Skips without Playwright. LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import json
 import re
@@ -22,6 +26,8 @@ import pytest
 from test_corp_redesigned_guard_ui import NODE_DISKS, _GuardApp, _exact, _modern_cluster
 from test_corp_redesigned_node_storage_ui import (DISKS, LVM, NODE, THIN, ZFS, _StoreServer, _open_cfg, _sec, _sub,
                                                   _wait_reads, browser, firefox, playwright)  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 # two more disks PVE lists as unused: one says so, one leaves 'used' out (both count in the classic dialog)
 DISKS_FREE = copy.deepcopy(NODE_DISKS) + [
@@ -348,6 +354,7 @@ def test_runtime_a_standby_and_a_user_without_storage_config_see_the_actions_off
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_is_unchanged(open_app):
     app = open_app(layout='corporate')
     page = app.page

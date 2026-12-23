@@ -90,6 +90,33 @@ def test_a_clone_without_a_pick_is_refused(api, seed, rows, status):
     m.get_next_vmid.assert_not_called()
 
 
+def test_a_clone_refused_after_its_pick_gives_the_id_back(api, seed, monkeypatch):
+    """MK Dec 2026 - the quota refused the clone after the range pick held 1003 for two
+    minutes: a tenant with one free ID saw a full range in that time."""
+    from flask import jsonify
+    _ranged(seed)
+    u = api.as_user(seed.user('ranged_op', role='user', tenant_id='ranged'))
+    m = _guests(_clone_manager(api), [100, 1000, 1001], pve_taken={1002})
+    monkeypatch.setattr(vms, 'tenant_quota_gate', lambda *a, **kw: ((jsonify({'error': 'quota'}), 403), None))
+    r = _clone(u)
+    assert r.status_code == 403, r.get_data(as_text=True)
+    m.clone_vm.assert_not_called()
+    assert target_vmid.claimed(CID) == set()
+
+
+def test_a_clone_proxmox_ve_refused_gives_the_id_back_and_an_accepted_one_keeps_it(api, seed):
+    _ranged(seed)
+    u = api.as_user(seed.user('ranged_op', role='user', tenant_id='ranged'))
+    m = _guests(_clone_manager(api), [100, 1000, 1001], pve_taken={1002})
+    real = m.clone_vm.return_value
+    m.clone_vm.return_value = {'success': False, 'error': 'storage full'}
+    assert _clone(u).status_code >= 400
+    assert target_vmid.claimed(CID) == set()
+    m.clone_vm.return_value = real
+    assert _clone(u).status_code == 200
+    assert target_vmid.claimed(CID) == {1003}
+
+
 def test_a_clone_refuses_when_the_tenant_table_cannot_be_read(api, seed, monkeypatch):
     _ranged(seed)
     u = api.as_user(seed.user('ranged_op', role='user', tenant_id='ranged'))

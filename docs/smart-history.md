@@ -7,9 +7,10 @@ chart in the node page follow in the later stages of the ticket.
 ## What is collected
 
 Every pass reads, on the active instance, each connected Proxmox VE cluster that is not
-paused: the disk list of every online node (`GET /nodes/<node>/disks/list?skipsmart=1`),
-then the SMART values of every whole disk on it (`GET /nodes/<node>/disks/smart`), one disk
-after the other. The list is read without SMART: otherwise Proxmox VE runs smartctl on every
+paused: the list of its nodes (`GET /nodes`), the disk list of every online node
+(`GET /nodes/<node>/disks/list?skipsmart=1`), then the SMART values of every whole disk on
+it (`GET /nodes/<node>/disks/smart`), one disk after the other. The list is read without
+SMART: otherwise Proxmox VE runs smartctl on every
 disk of the node before it answers, and one disk whose smartctl hangs would hold the list
 past the timeout and cost the whole node its samples. Partitions, optical drives and NVMe
 namespaces over a fabric (`nvme-fc`, `nvme-tcp`, `nvme-rdma`, which Proxmox VE asks no SMART
@@ -54,35 +55,68 @@ else its device path. The name is at most 255 characters.
 
 ## The cost
 
-- One SMART request per disk per pass, and one list per node that runs no smartctl: 200
-  nodes with 8 disks each are 1,600 SMART requests in every pass, each one smartctl run on
-  the node.
+- One SMART request per disk per pass, one list per node that runs no smartctl, and one
+  request per cluster for its nodes. A cluster lends at most 64 online nodes to a pass, so
+  200 nodes with 8 disks each are 1,600 SMART requests in a pass only where no cluster has
+  more than 64 of them; one cluster of 200 nodes reads 64 of them, 512 disks, in a pass, and
+  the passes after it go on with the rest: four passes until each of its 200 nodes was read
+  once. Each request is one smartctl run on the node.
+- The ask for the node list of a cluster ends after 15 seconds at the latest, also while an
+  answer is still coming in, and costs nothing but its own request. That is the timer of the
+  gevent hub; where the sockets do not yield (PEGAPROX_NO_GEVENT), the ask ends after the
+  piece of the answer that comes past its time, and while the connection is made and the
+  head of the answer comes, the timeouts of the socket alone hold. A cluster whose list
+  could not be read is not a cluster without online nodes: the log of the pass says so with
+  the reason, one line and cut after 120 signs, without a sign a terminal takes for a
+  command, and its nodes keep their place for the next pass.
 - 8 nodes are read at once, one disk at a time on each. A node is read for at most 45
   seconds or 48 disks per pass. What is left of its disks is read by the next passes: each
   one goes on where the last one stopped, so every disk gets its turn.
+- One SMART read has 15 seconds, also while its answer is still coming in. A disk that takes
+  longer gives no sample in that pass and is passed over, so it does not keep the disks
+  behind it from their turn; it is asked again when the order comes round to it.
 - A node read ends 75 seconds after it began at the latest, also while an answer is still
-  coming in; what it read until then is kept. Until then it holds one of the 8 places, so
-  slow nodes delay the nodes waiting behind them, not the ones read beside them.
+  coming in; what it read until then is kept, and the disk under way then is the first of
+  the next pass, where it has its own 15 seconds again. Until then it holds one of the 8
+  places, so slow nodes delay the nodes waiting behind them, not the ones read beside them.
+  These bounds are timers of the gevent hub; where the sockets do not yield
+  (PEGAPROX_NO_GEVENT), a read ends after the piece of an answer that comes past its time,
+  for the manager looks at the clock between two pieces; while the connection is made and
+  the head of the answer comes, the timeouts of the socket alone hold.
 - A cluster lends at most 64 online nodes and 512 disks to a pass: a node of a cluster of
-  many nodes reads its share of the disks and the rest next pass. Of a cluster with more
-  than 64 online nodes the first 64 by name are read in every pass and the others never;
-  the log line of the pass counts them. A list is read up to 1 MiB, a SMART answer up to
-  256 KiB; past that the answer counts as none.
-- Before every disk the pass looks that it may read on: the instance is still the active
-  one, the switch is still on and the cluster is the one the pass began with. Switched off
-  while a pass is under way, it reads no disk more. The pass waits for every node read; one
-  still under way when the time of the pass is over is given up and reads no disk more. What
-  the nodes read is stored once they all answered; what was read while the instance stood by,
-  or for a cluster that was removed on the way, is not stored and is said so in the log.
-- The two reads of the collector change nothing of what PegaProx knows of a cluster: they are
-  no samples of the API latency of the cluster, and they do not mark it connected or
-  disconnected. The node list a pass starts from is the one the manager cached, which it asks
-  the cluster for again when that is older than 30 seconds, as for any other view. A cluster
-  that loses its session is not logged in again by the collector.
+  many nodes reads its share of the disks and the rest next pass. The nodes beyond the 64
+  are the first of the next pass, which starts after the node the last one read, by name,
+  so a cluster of many nodes gets each of them in turn and a node that comes or goes moves
+  no other one out of its turn; the log line of the pass counts the ones that wait. A
+  cluster that is disconnected or paused for a pass keeps its turn and goes on where it
+  stopped when it is back, and so does one whose list names no online node for a pass. The
+  turn goes by the names of the nodes: a list that brought new names under the turn faster
+  than it goes round could keep a node waiting, which no Proxmox VE cluster does.
+  A node that is offline keeps its place and goes on where it stopped when it is back.
+  A pass that could not read the list of a node leaves its place as it was, so a list that
+  fails now and then costs no disk its turn. The node list of a cluster and the disk list
+  of a node are read up to 1 MiB each, a SMART answer up to 256 KiB; past that the answer
+  counts as none.
+- Before a cluster is asked for its nodes, before a node for its list, and before every
+  disk, the pass looks that it may read on: the instance is still the active one, the switch
+  is still on and the cluster is the one the pass began with. Switched off while a pass is
+  under way, it reads no disk more, and a node still waiting for its place asks for no list
+  either. The pass waits for every node read; one still under way when the time of the pass
+  is over is given up and reads no disk more. What the nodes read is stored once they all
+  answered; what was read while the instance stood by, or for a cluster that was removed on
+  the way, is not stored and is said so in the log.
+- The three reads of the collector change nothing of what PegaProx knows of a cluster: they
+  are no samples of the API latency of the cluster, and they do not mark it connected or
+  disconnected. The node list a pass starts from is asked for by the collector itself, not
+  taken from the copy the manager caches, whose refresh runs through that bookkeeping. None
+  of the three answers a 401 with a new login, and a cluster that is not connected is not
+  asked; the two reads of a node keep the login every read of the manager makes where it
+  finds the cluster marked disconnected, which can happen between the look of the pass and
+  theirs.
 - Every pass writes one line to the log: the clusters, nodes and disks read, the samples
-  stored, how long it took, and what was left out (nodes beyond the limit, nodes whose list
-  was not read, nodes with disks left for the next pass, nodes given up before their read
-  ended, disks that go by one name).
+  stored, how long it took, and what was left out (nodes that wait for the next pass, nodes
+  whose list was not read, clusters whose node list was not read, nodes with disks left for
+  the next pass, nodes given up before their read ended, disks that go by one name).
 - A SMART read can wake a disk from standby. That is why the collector is off until an
   admin switches it on.
 
@@ -132,9 +166,12 @@ other requests run: also after a pause, when days of samples wait, nobody stands
 a second of SQLite. While the collector is switched off, and on a standby, the same pruning
 runs once an hour, so the samples go after the retention also when no pass runs.
 
-The history is kept per instance, like the metrics history: a PegaProx standby collects
-nothing and does not get the table. A standby that serves hands the read to the active,
-whose table it is; an instance that takes over starts a history of its own.
+The history is kept per instance and is not replicated, like the metrics history: a
+PegaProx standby collects nothing and does not get the table. A standby that serves hands
+the read to the active, whose table it is. An instance that takes over goes on with the
+table it has itself: one that was never the active starts an empty history, one that was
+the active before answers the samples it kept from then (pruned by the retention as
+always) and has a gap for the time it stood by.
 
 ## The API
 
@@ -152,7 +189,7 @@ unknown disk is an empty list, an unknown cluster `404`. A sample without a heal
 ```
 {
   "cluster_id": "c1", "node": "pve1", "disk": "serial:wd-wcc4e1234567",
-  "devpath": "/dev/sda", "hours": 24, "count": 96,
+  "devpath": "/dev/sda", "hours": 24, "count": 1,
   "samples": [
     {"ts": 1800000000, "health": "PASSED", "wearout": 97, "reallocated": 0,
      "pending": 0, "media_errors": null, "temperature": 31, "hours": 4380}

@@ -11,7 +11,11 @@ datastores formatted for it, and LUNs that only heartbeat.
             Server settings, off until an admin turns them on (api/settings.py), but online
             regions and online grow, which are on until an admin saves them and act only
             under the main switch. A setting that is anything but true, or cannot be read,
-            is off.
+            is off. ocfs2_journal_fence is the nodes' own: on until saved, it has a node
+            whose journal of a datastore aborted fence itself (packaging/ocfs2/ocfs2-jfence),
+            and reaches the nodes in /etc/pegaprox/ocfs2/jfence with their node scripts. So
+            is ocfs2_vm_start_guard, on until saved: a VM with disks on a datastore runs on
+            one node at a time (packaging/ocfs2/ocfs2-vmlock, /etc/pegaprox/ocfs2/vmlock).
   state     ocfs2_domains, ocfs2_luns, ocfs2_domain_nodes, ocfs2_datastores, ocfs2_jobs and
             ocfs2_kernels (core/db.py). What the nodes hold (cluster.conf, configfs, the
             superblocks) and storage.cfg stay what counts; a row is what PegaProx expects
@@ -55,14 +59,23 @@ SWITCH_ENABLED = 'ocfs2_enabled'
 SWITCH_ONLINE_GROW = 'ocfs2_online_grow'
 SWITCH_ONLINE_REGIONS = 'ocfs2_online_regions'
 SWITCH_FAST_CLONE = 'ocfs2_fast_clone'
-SWITCHES = (SWITCH_ENABLED, SWITCH_ONLINE_GROW, SWITCH_ONLINE_REGIONS, SWITCH_FAST_CLONE)
+SWITCH_JOURNAL_FENCE = 'ocfs2_journal_fence'
+SWITCH_VM_START_GUARD = 'ocfs2_vm_start_guard'
+SWITCHES = (SWITCH_ENABLED, SWITCH_ONLINE_GROW, SWITCH_ONLINE_REGIONS, SWITCH_FAST_CLONE, SWITCH_JOURNAL_FENCE,
+            SWITCH_VM_START_GUARD)
 # a switch nobody saved yet: region changes while o2cb runs passed every region stage of the
 # lab (2, 3 and 3b to 3f), so they are on, under the main switch; the others are off.
 # MK Dec 2026 - online grow too: the lab grew a datastore under fio on every node (rescan and
 # tunefs.ocfs2 no slower than the load alone, the check after it clean), and a tunefs.ocfs2
 # killed half way left the same consistent size on every node, finished by the next Grow,
 # whose report and lock domain are now taken care of (ocfs2_grow, ocfs2_steps)
-SWITCH_DEFAULTS = {SWITCH_ONLINE_REGIONS: True, SWITCH_ONLINE_GROW: True}
+# MK Dec 2026 - and the journal fence: a node whose commit thread aborted its journal of a
+# datastore keeps its locks there and the others stand still until it reboots (lab: 1001 s);
+# the kernel panics such a mount only when a new transaction meets the aborted journal
+# and the VM start guard: QEMU's own image locks are fcntl locks, which o2cb keeps on the node,
+# so nothing else stops a second node from starting a VM that runs
+SWITCH_DEFAULTS = {SWITCH_ONLINE_REGIONS: True, SWITCH_ONLINE_GROW: True, SWITCH_JOURNAL_FENCE: True,
+                   SWITCH_VM_START_GUARD: True}
 
 NAME_PREFIX = 'pp'
 NAME_ALPHABET = string.ascii_lowercase + string.digits
@@ -113,6 +126,9 @@ PREALLOC_DEFAULT = 'metadata'
 RECLAIM_MODES = ('daily', 'off')
 # new qcow2 disks made by PegaProx with 128 KiB clusters and subclusters; off until proven
 SUBCLUSTERS_DEFAULT = False
+# barrier=1 on the fstab line of a datastore: what a row without the word has, as every datastore
+# from before; the jobs that make a new one give it barriers (ocfs2_flows.DEFAULT_WRITE_BARRIER)
+WRITE_BARRIER_DEFAULT = False
 FEATURES_RE = re.compile(r'[a-z0-9 -]{0,512}')
 
 # a node or region change between its first touch of a node and its database step
@@ -227,6 +243,31 @@ def online_regions_enabled():
 
 def fast_clone_enabled():
     return datastores_enabled() and switch_on(SWITCH_FAST_CLONE)
+
+
+def _nodes_switch(key):
+    try:
+        got = get_db().get_server_setting(key, None)
+    except Exception as e:
+        # MK Dec 2026 - the text goes into plans and answers: what the database said stays in the log
+        log.warning(f"[OCFS2] setting {key} unreadable: {type(e).__name__}: {e}")
+        raise Ocfs2StateError(f'the setting {key} could not be read', key)
+    if got is None:
+        return SWITCH_DEFAULTS[key]
+    return got is True
+
+
+def journal_fence_on():
+    """Whether the nodes fence themselves on an aborted journal. Unlike switch_on() this
+    raises Ocfs2StateError when the setting cannot be read: its off is not the safe side, and
+    a job that writes it to the nodes stops rather than guess."""
+    return _nodes_switch(SWITCH_JOURNAL_FENCE)
+
+
+def vm_start_guard_on():
+    """Whether the nodes keep each VM on the datastores to one node. Raises Ocfs2StateError
+    when the setting cannot be read, as journal_fence_on() does, for the same reason."""
+    return _nodes_switch(SWITCH_VM_START_GUARD)
 
 
 def switches():
@@ -660,6 +701,10 @@ def _check_datastore(f):
                               'preallocation')
     if f.get('space_reclaim', 'daily') not in RECLAIM_MODES:
         raise Ocfs2StateError("space_reclaim is 'daily' or 'off'", 'space_reclaim')
+    barrier = _flag(f, 'write_barrier', WRITE_BARRIER_DEFAULT)
+    # the acknowledgement is of running without barriers: a datastore that has them keeps none
+    if _flag(f, 'barrier_ack', False) and barrier:
+        raise Ocfs2StateError('barrier_ack goes with write barriers off', 'barrier_ack')
     return {
         'storeid': _match(f.get('storeid'), STOREID_RE, 'storeid', 'a storage id'),
         'wwid': _match(f.get('wwid'), WWID_RE, 'wwid', 'a WWID'),
@@ -679,6 +724,8 @@ def _check_datastore(f):
         'subclusters': _flag(f, 'subclusters', SUBCLUSTERS_DEFAULT),
         'overcommit_warn': (None if f.get('overcommit_warn') is None else
                             _int(f['overcommit_warn'], 'overcommit_warn', OVERCOMMIT_WARN_MIN, OVERCOMMIT_WARN_MAX)),
+        'write_barrier': barrier,
+        'barrier_ack': _flag(f, 'barrier_ack', False),
         'created_by': _text(f.get('created_by', ''), 'created_by', USER_MAX),
         'created_at': _stamp(f.get('created_at'), 'created_at'),
         'updated_at': _stamp(f.get('updated_at'), 'updated_at'),
@@ -771,7 +818,9 @@ def _check_kernel_check(f):
     if not isinstance(f, dict):
         raise Ocfs2StateError('a kernel check entry is an object', 'kernel_checks')
     checks = f.get('checks', [])
-    if not isinstance(checks, list) or not set(checks) <= set(KQ_CHECKS) or len(set(checks)) != len(checks):
+    # each entry a text first: a backup row with {} in the list is a bad row, not a TypeError
+    if not isinstance(checks, list) or not all(isinstance(c, str) for c in checks) \
+            or not set(checks) <= set(KQ_CHECKS) or len(set(checks)) != len(checks):
         raise Ocfs2StateError('checks names kernel checks, each once', 'checks')
     job = f.get('job_id', '')
     if job != '':
@@ -864,7 +913,9 @@ _DOMAIN_FLAGS = ('aio_autofix', 'ha_maintenance', 'ha_expected', 'pause_on_error
 _NODE_COLS = ('node', 'number', 'ip', 'added_at')
 _DATASTORE_COLS = ('storeid', 'wwid', 'fs_uuid', 'slots', 'cluster_size', 'size_bytes', 'localalloc_mb',
                    'fill_limit', 'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'fs_features',
-                   'subclusters', 'overcommit_warn', 'created_by', 'created_at', 'updated_at')
+                   'subclusters', 'overcommit_warn', 'write_barrier', 'barrier_ack', 'created_by', 'created_at',
+                   'updated_at')
+_DATASTORE_FLAGS = ('guest_trim', 'subclusters', 'write_barrier', 'barrier_ack')
 _LUN_COLS = ('wwid', 'uuid', 'role', 'origin', 'former_storeid', 'array_key', 'array_source', 'region_pref',
              'added_at', 'updated_at')
 # what d['regions'] holds of each region, in o2cb's order
@@ -890,8 +941,8 @@ def _domain_out(r, nodes, datastores, luns):
 
 def _datastore_out(r):
     s = {k: r[k] for k in _DATASTORE_COLS}
-    s['guest_trim'] = bool(r['guest_trim'])
-    s['subclusters'] = bool(r['subclusters'])
+    for k in _DATASTORE_FLAGS:
+        s[k] = bool(r[k])
     return s
 
 
@@ -1138,7 +1189,9 @@ def _write(work):
             return out
         except IntegrityError as e:
             conn.rollback()
-            raise Ocfs2StateError(f'The database refused it: {e}') from e
+            # which constraint and table is the log's, not the API answer's
+            log.warning(f"[OCFS2] a write was refused by the database: {e}")
+            raise Ocfs2StateError('The database refused it: the rows would break one of its constraints') from e
         except Exception:
             conn.rollback()
             raise
@@ -1168,7 +1221,7 @@ def _settle(conn, name, cluster_id, expect_generation=None):
 
 _STORE_ARGS = ('storeid', 'wwid', 'fs_uuid', 'slots', 'cluster_size', 'size_bytes', 'localalloc_mb', 'snapshot_mode',
                'preallocation', 'guest_trim', 'space_reclaim', 'fs_features', 'subclusters', 'fill_limit',
-               'created_by')
+               'write_barrier', 'created_by')
 _STORE_LUN_ARGS = ('array_key', 'array_source', 'region_pref')
 # what a region entry of insert_domain, add_regions and adopt_domain may say
 _ENTRY_KEYS = frozenset(('wwid', 'uuid', 'role', 'origin', 'former_storeid', 'array_key', 'array_source',
@@ -1388,7 +1441,8 @@ def insert_domain_node(domain, node, number, ip):
 def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, size_bytes, localalloc_mb,
                      snapshot_mode, preallocation=PREALLOC_DEFAULT, guest_trim=False, space_reclaim='daily',
                      fs_features='', subclusters=SUBCLUSTERS_DEFAULT, array_key='', array_source='unknown',
-                     region_pref='auto', fill_limit=FILL_LIMIT_DEFAULT, created_by='', targets=None, adopt=False):
+                     region_pref='auto', fill_limit=FILL_LIMIT_DEFAULT, write_barrier=WRITE_BARRIER_DEFAULT,
+                     created_by='', targets=None, adopt=False):
     """A datastore of `domain` and its LUN row, no region. snapshot_mode is what its PVE
     storage was created with and has no default. Refused when the LUN or its volume belongs
     to a domain already; with adopt=True the LUN is a heartbeat LUN of this domain whose
@@ -1401,7 +1455,8 @@ def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, siz
                              'localalloc_mb': localalloc_mb, 'snapshot_mode': snapshot_mode,
                              'preallocation': preallocation, 'guest_trim': guest_trim,
                              'space_reclaim': space_reclaim, 'fs_features': fs_features, 'subclusters': subclusters,
-                             'fill_limit': fill_limit, 'created_by': created_by, 'array_key': array_key,
+                             'fill_limit': fill_limit, 'write_barrier': write_barrier, 'created_by': created_by,
+                             'array_key': array_key,
                              'array_source': array_source, 'region_pref': region_pref}, now)
     if targets is not None:
         targets = json.dumps(_names_list(targets, TARGET_RE, 'targets', TARGETS_MAX, 'iSCSI targets',
@@ -1433,14 +1488,15 @@ def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, siz
 
 
 _DS_UPDATABLE = ('fill_limit', 'size_bytes', 'slots', 'localalloc_mb', 'preallocation', 'guest_trim',
-                 'space_reclaim', 'fs_features', 'subclusters', 'overcommit_warn')
+                 'space_reclaim', 'fs_features', 'subclusters', 'overcommit_warn', 'write_barrier', 'barrier_ack')
 
 
 def update_datastore(cluster_id, storeid, **fields):
     """Change what a job or an option may change of a datastore: its fill limit and overcommit
     warning, the size, slots and local alloc window a grow or slot change leaves, and the
-    allocation, discard, trim, feature and subcluster facts. Checked as a whole row before the
-    write. False when there is no such datastore."""
+    allocation, discard, trim, feature and subcluster facts, the write barriers and the
+    acknowledgement of running without them. Checked as a whole row before the write. False
+    when there is no such datastore."""
     odd = sorted(set(fields) - set(_DS_UPDATABLE))
     if odd:
         raise Ocfs2StateError(f"{', '.join(odd)} cannot be changed this way", odd[0])
@@ -1454,7 +1510,7 @@ def update_datastore(cluster_id, storeid, **fields):
         row.update(fields, updated_at=_now())
         checked = _check_datastore(row)
         sets = {k: checked[k] for k in list(fields) + ['updated_at']}
-        for flag in ('guest_trim', 'subclusters'):
+        for flag in _DATASTORE_FLAGS:
             if flag in sets:
                 sets[flag] = int(sets[flag])
         cols = ', '.join(f'{k} = ?' for k in sets)
@@ -2055,7 +2111,8 @@ def put_kernel_run(job_id, **fields):
 
 def start_job(cluster_id, kind, claim, holder, lease_seconds, *, domain='', digest='', started_by=''):
     """A running job that holds `claim`: its id. ClaimHeld when a running job holds the
-    claim already, whatever its lease says - only a change of state lets go of one."""
+    claim already, whatever its lease says - only a change of state lets go of one - or an
+    ended one whose last command may still run on a node (cover_until not past)."""
     now = time.time()
     lease = _int(lease_seconds, 'lease_seconds', LEASE_MIN, LEASE_MAX)
     stamp = _iso(now)
@@ -2066,8 +2123,9 @@ def start_job(cluster_id, kind, claim, holder, lease_seconds, *, domain='', dige
                     'steps': [], 'created_at': stamp, 'updated_at': stamp})
 
     def work(conn):
-        held = conn.execute("SELECT id FROM ocfs2_jobs WHERE claim = ? AND state = 'running'",
-                            (j['claim'],)).fetchone()
+        # an ended job whose command may still run on a node (cover_until) holds it as well
+        held = conn.execute("SELECT id FROM ocfs2_jobs WHERE claim = ? AND (state = 'running' OR cover_until > ?) "
+                            "ORDER BY state = 'running' DESC LIMIT 1", (j['claim'], int(now))).fetchone()
         if held:
             raise ClaimHeld(held['id'])
         _insert(conn, 'ocfs2_jobs', dict(j, steps='[]'))
@@ -2098,19 +2156,22 @@ def log_job_step(job_id, step, state, message='', hidden=()):
     return _write(work)
 
 
-def finish_job(job_id, state, error='', hidden=()):
-    """A running job ends in `state`, which lets go of its claim and lease. False when it
-    was not running (an end is never written twice)."""
+def finish_job(job_id, state, error='', hidden=(), cover_until=0):
+    """A running job ends in `state`, which lets go of its lease, and of its claim once
+    `cover_until` (epoch: the deadline of a command of it that may still run on a node, 0 for
+    none) is past: start_job refuses the claim until then. False when it was not running (an
+    end is never written twice)."""
     if state not in JOB_STATES or state == 'running':
         raise Ocfs2StateError('a job ends done, failed, partial or interrupted', 'state')
     hidden = {h for h in hidden if isinstance(h, str) and h}
     text = _log_text(error, hidden, MESSAGE_MAX) if error else ''
+    cover = _int(cover_until or 0, 'cover_until', 0, 2 ** 40)
     now = _now()
 
     def work(conn):
         cur = conn.execute("UPDATE ocfs2_jobs SET state = ?, error = ?, holder = '', lease_until = 0, "
-                           "cover_until = 0, finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'",
-                           (state, text, now, now, job_id))
+                           "cover_until = ?, finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'",
+                           (state, text, cover, now, now, job_id))
         return cur.rowcount == 1
     return _write(work)
 
@@ -2164,36 +2225,48 @@ def _interrupt(conn, job_id, steps_json, stamp):
     return cur.rowcount == 1
 
 
-def interrupt_expired(now=None):
+def interrupt_expired(now=None, cluster_id=None):
     """Every running job whose lease ran out ends 'interrupted', which lets go of its claim.
-    Never resumed: what it did on the nodes is read again by the next plan. Returns the ids."""
+    Never resumed: what it did on the nodes is read again by the next plan. Returns the ids.
+    cluster_id: the jobs of that cluster only."""
     now = time.time() if now is None else now
     stamp = _iso(now)
 
     def work(conn):
         gone = []
-        for r in conn.execute("SELECT id, steps FROM ocfs2_jobs WHERE state = 'running' AND lease_until < ?",
-                              (int(now),)).fetchall():
+        if cluster_id is None:
+            rows = conn.execute("SELECT id, steps FROM ocfs2_jobs WHERE state = 'running' AND lease_until < ?",
+                                (int(now),)).fetchall()
+        else:
+            rows = conn.execute("SELECT id, steps FROM ocfs2_jobs WHERE state = 'running' AND lease_until < ? "
+                                "AND cluster_id = ?", (int(now), cluster_id)).fetchall()
+        for r in rows:
             _interrupt(conn, r['id'], r['steps'], stamp)
             gone.append(r['id'])
         return gone
     return _write(work)
 
 
-def interrupt_orphans(host, gone, now=None):
+def interrupt_orphans(host, gone, now=None, cluster_id=None):
     """The running jobs of `host` whose process is gone (gone(pid) is True for it): each one
     whose last command on a node is past its deadline (cover_until) ends 'interrupted' now
     instead of when its lease runs out, so a restart hands its claim on at once. One with a
     command that may still run keeps its claim until that deadline, no longer. Returns (the
-    ids it ended, the earliest deadline it waits for or None)."""
+    ids it ended, the earliest deadline it waits for or None). cluster_id: the jobs of that
+    cluster only."""
     now = time.time() if now is None else now
     stamp = _iso(now)
     prefix = f'{host}:'
 
     def work(conn):
         ended, waits = [], []
-        for r in conn.execute("SELECT id, holder, lease_until, cover_until, steps FROM ocfs2_jobs "
-                              "WHERE state = 'running'").fetchall():
+        if cluster_id is None:
+            rows = conn.execute("SELECT id, holder, lease_until, cover_until, steps FROM ocfs2_jobs "
+                                "WHERE state = 'running'").fetchall()
+        else:
+            rows = conn.execute("SELECT id, holder, lease_until, cover_until, steps FROM ocfs2_jobs "
+                                "WHERE state = 'running' AND cluster_id = ?", (cluster_id,)).fetchall()
+        for r in rows:
             holder = r['holder'] or ''
             pid = holder[len(prefix):]
             if not holder.startswith(prefix) or not pid.isdigit() or not gone(int(pid)):

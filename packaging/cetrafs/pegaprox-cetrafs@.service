@@ -1,0 +1,23 @@
+# PegaProx cetrafs node bundle 1
+# Managed by PegaProx: the cetrafs install and "Update node scripts" replace this file.
+# One per cetrafs datastore, enabled on the nodes of its storage only.
+# After the SAN (iSCSI, multipath) and pmxcfs, before the guests and HA start; after
+# blk-availability, so at shutdown it unmounts before blkdeactivate -u would.
+# The start allows what cetrafs-mount waits one after the other: 120 s for the device and
+# the 120 s the module watches a row this node left uncleanly before it mounts, with margin.
+[Unit]
+Description=PegaProx cetrafs datastore %i
+Wants=network-online.target
+After=network-online.target iscsid.service open-iscsi.service multipathd.service pve-cluster.service blk-availability.service
+Before=pve-guests.service pve-ha-lrm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=300
+TimeoutStopSec=120
+ExecStart=/usr/lib/pegaprox/cetrafs-mount start %i
+ExecStop=/usr/lib/pegaprox/cetrafs-mount stop %i
+
+[Install]
+WantedBy=multi-user.target

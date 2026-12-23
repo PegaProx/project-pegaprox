@@ -748,6 +748,62 @@ def test_reboot_now_says_sent_only_once_the_command_went_out(monkeypatch, transp
     assert got is sent and (why == '' if sent else why.startswith('the reboot was not sent')), why
 
 
+class _Answering:
+    """A channel whose exec goes through (or is refused while the login stays up) and whose
+    shutdown ends with `code`, None for one still running when the login drops"""
+
+    def __init__(self, code=None, refused=False):
+        self.code, self.refused = code, refused
+
+    def get_pty(self):
+        pass
+
+    def settimeout(self, t):
+        pass
+
+    def exec_command(self, cmd):
+        if self.refused:
+            import paramiko
+            raise paramiko.SSHException('Channel closed.')
+
+    def recv(self, n):
+        return b'sudo: a password is required\r\n' if self.code else b''
+
+    def exit_status_ready(self):
+        return self.code is not None
+
+    def recv_exit_status(self):
+        return self.code
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize('chan,sent', [
+    (_Answering(refused=True), False),       # the server refused the exec, the login stays up
+    (_Answering(code=1), False),             # sudo said no
+    (_Answering(code=0), True),              # shutdown took it
+    (_Answering(code=None), True),           # still running when the login went: under way
+], ids=['exec-refused', 'shutdown-failed', 'shutdown-ok', 'login-went'])
+def test_reboot_now_says_not_sent_when_the_node_said_no(monkeypatch, chan, sent):
+    """MK Dec 2026 - a refused exec request counted as sent, and the kernel check let its undo
+    trail go for a reboot that never came."""
+    import gevent
+    from pegaprox.core import ha_transport, manager as MG
+    m = object.__new__(MG.PegaProxManager)
+    m.logger, m.id = logging.getLogger('test'), 'c1'
+    m._get_node_ip = lambda node: '10.0.0.12'
+    transport = types.SimpleNamespace(open_session=lambda: chan, is_active=lambda: True)
+    m._ssh_connect = lambda ip, failure=None: _Ssh(transport)
+    monkeypatch.setattr(MG, '_read_capped', lambda f: '1000\n')
+    monkeypatch.setattr(ha_transport, 'guard_ssh', lambda *a, **kw: False)
+    monkeypatch.setattr(MG.time, 'sleep', lambda s: gevent.sleep(0))
+    got, why = m.reboot_node_now('node2')
+    assert got is sent, why
+    if not sent:
+        assert why.startswith('the reboot was not sent') and ('refused' in why or 'exit status 1' in why), why
+
+
 # --- the guard's own notes ----------------------------------------------------------------------
 
 def test_the_guard_notes_its_pin_before_it_pins(env):

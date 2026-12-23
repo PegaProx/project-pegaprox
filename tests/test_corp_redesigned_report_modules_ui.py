@@ -11,6 +11,10 @@ as zero. Classic Corporate keeps its markup.
 Pure parts through window.PegaProxModules. PEGAPROX_CR_BUNDLE=<file> serves another bundle (the
 counterproof against the build before this stage). Skips without Playwright. LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import os
 import re
@@ -22,6 +26,8 @@ from test_corp_redesigned_guard_ui import (FIXED, REP_API, REP_COST_RATES, REP_C
                                            REP_POWER_HOSTS, REP_POWER_RATES, REP_POWER_ROWS, REP_POWER_SUMMARY, REP_READS,
                                            REP_TOPOLOGY, _corp_cluster, _GuardApp, _GuardServer)
 from test_corp_redesigned_node_hw_ui import browser, firefox, playwright  # noqa: F401 (fixtures)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 LAYOUT = 'corporate-redesigned'
 _BUNDLE_FILE = os.environ.get('PEGAPROX_CR_BUNDLE')
@@ -468,6 +474,7 @@ def test_runtime_topology_a_failed_read_is_not_an_empty_cluster(open_app):
 
 # --- classic and layout -------------------------------------------------------------------------
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 @pytest.mark.parametrize('mod', ['cve', 'costs', 'power', 'topology', 'api'])
 def test_classic_corporate_keeps_the_classic_module(open_app, mod):
     app = open_app(layout='corporate')

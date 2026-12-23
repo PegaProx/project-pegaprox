@@ -496,10 +496,17 @@ def validate_ws_token_api():
             allowed = get_user_clusters(user)
             access_ok = allowed is None or requested_cluster in allowed
             if not access_ok:
-                # VM-ACL fallback (mirrors api/helpers.py check_cluster_access)
+                # VM-ACL fallback (mirrors api/helpers.py check_cluster_access), the rows naming
+                # one of the account's directory groups included
+                from pegaprox.utils.rbac import acl_group_keys_for
                 cluster_acls = load_vm_acls().get(requested_cluster, {}) or {}
+                try:
+                    _gkeys = acl_group_keys_for(cluster_acls.values(), data['user'], user.get('groups', []))
+                except Exception as _ge:
+                    logging.error(f"[WS-TOKEN] directory groups of '{_sl(data['user'])}' unread: {_ge}")
+                    _gkeys = frozenset()
                 for _vmid, acl in cluster_acls.items():
-                    if acl_grants_user(acl, data['user']):
+                    if acl_grants_user(acl, data['user'], _gkeys):
                         access_ok = True
                         break
             if not access_ok:
@@ -577,6 +584,15 @@ def sse_updates():
             _bound = {'sid': token_data.get('sid'), 'token_id': token_data.get('token_id')}
             auth_method = 'token'
 
+    # MK Dec 2026 - the token is reused for its whole TTL, and revoking the API token it was
+    # minted with dropped none of them: streams kept opening on it, each one fed until its
+    # first re-check below. The API token has to stand when a stream opens too. A session's
+    # SSE tokens go with the session (end_session_channels).
+    if user and _bound.get('token_id') is not None and not _bound.get('sid') \
+            and _credential_alive(_bound) is not True:
+        logging.info(f"[SSE] refused a stream of '{_sl(user)}' - the API token its token was "
+                     "minted with is revoked, expired or cannot be read")
+        user = None
     # NS Mar 2026 - removed session_id fallback, token-only auth for SSE
     if not user:
         return jsonify({'error': 'Authentication required. Provide a valid SSE token.',
@@ -966,6 +982,11 @@ def test_smtp():
 
     NS: Uses the same send_email function for consistency
     """
+    # MK Dec 2026 - the mail server of the whole installation, as the settings form is
+    from pegaprox.api.settings import _refuse_confined_settings
+    refused = _refuse_confined_settings()
+    if refused:
+        return refused
     data = request.json or {}
     test_email = data.get('email', '')
 
@@ -1038,6 +1059,11 @@ def test_smtp():
         smtp_settings=smtp_settings
     )
 
+    # MK Dec 2026 - it sends mail with the stored login to an address of the caller's choice
+    from pegaprox.utils.audit import log_audit
+    log_audit(getattr(request, 'session', {}).get('user', 'system'), 'settings.smtp_test',
+              f"Test email to {test_email} via {smtp_host or 'the saved server'}: "
+              f"{'sent' if success else 'failed'}", ip_address=get_client_ip())
     if success:
         return jsonify({'success': True, 'message': f'Test email sent to {test_email}'})
     else:

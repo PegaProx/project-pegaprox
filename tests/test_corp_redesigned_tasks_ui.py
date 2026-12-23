@@ -14,6 +14,10 @@ Both have to give the same states, so the counts run against both.
 PEGAPROX_CR_BUNDLE=<file> serves another bundle (the counterproof against the round 1 build).
 Runs against the fake server of tests/test_ha_ui.py and skips without Playwright. LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import datetime
 import json
 import os
@@ -33,6 +37,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAYOUT = 'corporate-redesigned'
 _BUNDLE_FILE = os.environ.get('PEGAPROX_CR_BUNDLE')
 BUNDLE = open(_BUNDLE_FILE, encoding='utf-8').read() if _BUNDLE_FILE else None
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 
 def _upid(node, n, kind, vmid, user='root@pam'):
@@ -1428,7 +1433,7 @@ DIALOG = '''() => { const t = Array.from(document.querySelectorAll('.fixed.inset
     return t ? t.outerHTML : null; }'''
 
 
-@pytest.mark.parametrize('layout', ['corporate', 'modern'])
+@pytest.mark.parametrize('layout', [pytest.param('corporate', marks=pytest.mark.skip(reason=CLASSIC_GONE)), 'modern'])
 def test_runtime_the_classic_detail_dialog_and_bar_are_the_markup_of_the_base(browser, layout):
     """The dialog became one render for both; without the preview's options it is the old markup."""
     from test_corp_redesigned_guard_ui import BASE_REV, _GuardServer, _corp_cluster, _modern_cluster
@@ -1463,7 +1468,7 @@ def test_runtime_the_classic_detail_dialog_and_bar_are_the_markup_of_the_base(br
         assert seen['new'][key] == seen['base'][key], f'{layout}: the classic {key} changed'
 
 
-@pytest.mark.parametrize('layout', ['corporate', 'modern'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_classic_layouts_keep_the_classic_bar(open_app, layout):
     app = open_app(layout=layout)
     page = app.page

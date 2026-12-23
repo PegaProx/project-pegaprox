@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 13
+# PegaProx OCFS2 node bundle 19
 #
 # pegaprox-ocfs2-san.service, before o2cb: logs in the iSCSI targets of the OCFS2 domain
 # and waits for every region LUN by its WWID, because o2cb needs all of them the moment it
@@ -92,6 +92,9 @@ case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) PORTAL_GAP=1; PORTAL_HOLD=1;
 SLOT_LUNS=3
 SLOT_READ=4
 SLOT_GAP=5
+# the superblock list, read before the slot guard and again after the logins of the portals
+# without a session: both reads together, 5 s for a second one at the least
+SB_BUDGET=60
 CONF=$ROOT/etc/pegaprox/ocfs2/domain.conf
 CCONF=$ROOT/etc/ocfs2/cluster.conf
 # the hashes of the pair the last run of this unit checked, for o2cb's ExecStartPre
@@ -230,10 +233,13 @@ domain_format() {
 # up after $1 seconds: whatever is stuck stays stuck, this script goes on
 OUT=
 RC=0
+# OUT keeps OUT_MAX bytes of what the command said; CUT says it lost lines past that
+OUT_MAX=65536
+CUT=
 _bounded() {
     local t=$1 fd line stop end
     shift
-    OUT=; RC=124
+    OUT=; RC=124; CUT=
     end="~~rc$RANDOM$RANDOM"
     # errexit holds in here too: the exit code is caught, or a failing command would end the
     # subshell before the end line and read as one that hangs
@@ -243,10 +249,29 @@ _bounded() {
     while [ "$SECONDS" -lt "$stop" ]; do
         IFS= read -r -t "$((stop - SECONDS))" -u "$fd" line || break
         case $line in "$end "*) RC=${line#"$end "}; break ;; esac
-        [ "${#OUT}" -lt 65536 ] && OUT+=$line$'\n'
+        if [ "${#OUT}" -lt "$OUT_MAX" ]; then OUT+=$line$'\n'; else CUT=1; fi
     done
     exec {fd}<&-
     return 0
+}
+# NS Dec 2026 - a long answer through a file: bash reads a pipe one byte at a time, and the
+# superblock list of a node with many LUNs and paths runs to hundreds of KiB, which took
+# longer to read than its wait. The file is mktemp's (0600, made with O_EXCL; in the sticky
+# /tmp nobody else can rename it). OUT gets OUT_MAX of it, CUT says there was more. Without a
+# temporary file the answer comes through the pipe as above
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_into() { local f=$1; shift; "$@" > "$f"; }
+_bounded_file() {
+    local t=$1 f n
+    shift
+    f=$(mktemp 2>/dev/null) || { _bounded "$t" "$@"; return 0; }
+    _bounded "$t" _into "$f" "$@"
+    if [ "$RC" = 0 ]; then
+        OUT=$(head -c "$OUT_MAX" -- "$f" 2>/dev/null) || OUT=
+        n=$(stat -c %s -- "$f" 2>/dev/null) || n=0
+        [ "$n" -le "$OUT_MAX" ] || CUT=1
+    fi
+    rm -f -- "$f"
 }
 
 # The dm-N behind /dev/disk/by-id/dm-uuid-mpath-<wwid>, in DM, when that link leads to a
@@ -370,7 +395,9 @@ loose_paths() {
 }
 
 # Up to $2 rounds of logins to the portals without a session, until SECONDS reaches $1, then
-# PORTAL_HOLD at most for the paths they brought; logs what is still missing and never fails
+# PORTAL_HOLD at most for the paths they brought; logs what is still missing and never fails.
+# FRESH says a login went through
+FRESH=
 portal_logins() {
     local end=$1 tries=$2 n t left hold fresh=''
     [ "${#targets[@]}" -gt 0 ] || return 0
@@ -400,6 +427,7 @@ portal_logins() {
             if [ "$SECONDS" -ge "$hold" ] || ! missing_portals "$end"; then break; fi
         done
         [ "${#LOOSE[@]}" -eq 0 ] || log "multipathd holds no map over ${LOOSE[*]} yet"
+        FRESH=1
     fi
     for t in "${MISSING[@]}"; do
         log "${t%@*} at ${t##*@} has no session: the LUNs run on fewer paths here until pegaprox-ocfs2-retry logs it in"
@@ -641,60 +669,73 @@ spare=$((deadline - SECONDS))
 [ "$spare" -ge 5 ] || spare=5
 
 # One read of every superblock this node has: mounted.ocfs2 -d lists each device, the map
-# as /dev/mapper/<map> and every path of it on its own
-_bounded 60 mounted.ocfs2 -d
-[ "$RC" = 0 ] || die "the OCFS2 superblocks of this node could not be read (exit $RC)"
-rdev=(); rname=(); rstack=(); rcl=(); rflag=(); ruuid=()
-while read -r -a f; do
-    [ "${#f[@]}" -ge 2 ] || continue
-    case ${f[0]} in /dev/*) ;; *) continue ;; esac
-    # the flag column is empty without global heartbeat: the UUID is the first field of its form
-    j=1
-    while [ "$j" -lt "${#f[@]}" ] && ! [[ ${f[j]} =~ $UUID_RX ]]; do j=$((j + 1)); done
-    [ "$j" -lt "${#f[@]}" ] || continue
-    t=$(readlink -f -- "$ROOT${f[0]}" 2>/dev/null) || t=${f[0]}
-    rdev+=("${f[0]}"); rname+=("${t##*/}"); ruuid+=("${f[j]}")
-    if [ "$j" -gt 1 ]; then rstack+=("${f[1]}"); else rstack+=(''); fi
-    if [ "$j" -gt 2 ]; then rcl+=("${f[2]}"); else rcl+=(''); fi
-    if [ "$j" -gt 3 ]; then rflag+=("${f[3]}"); else rflag+=(''); fi
-done <<< "$OUT"
+# as /dev/mapper/<map> and every path of it on its own. A list cut short could leave out the
+# very device that carries a region a second time, so one longer than this reads stops the node
+SB_LEFT=$SB_BUDGET
+check_regions() {
+    local i j k n t u w t0=$SECONDS
+    local -a f rdev rname rstack rcl rflag ruuid dms
+    local -A carrier
+    OUT_MAX=1048576
+    _bounded_file "$SB_LEFT" mounted.ocfs2 -d
+    OUT_MAX=65536
+    SB_LEFT=$((SB_LEFT - (SECONDS - t0)))
+    [ "$SB_LEFT" -ge 5 ] || SB_LEFT=5
+    [ "$RC" = 0 ] || die "the OCFS2 superblocks of this node could not be read (exit $RC)"
+    [ -z "$CUT" ] || die "the OCFS2 superblocks of this node fill more than 1 MiB of lines; a copy of a region LUN could hide past them"
+    rdev=(); rname=(); rstack=(); rcl=(); rflag=(); ruuid=()
+    while read -r -a f; do
+        [ "${#f[@]}" -ge 2 ] || continue
+        case ${f[0]} in /dev/*) ;; *) continue ;; esac
+        # the flag column is empty without global heartbeat: the UUID is the first field of its form
+        j=1
+        while [ "$j" -lt "${#f[@]}" ] && ! [[ ${f[j]} =~ $UUID_RX ]]; do j=$((j + 1)); done
+        [ "$j" -lt "${#f[@]}" ] || continue
+        t=$(readlink -f -- "$ROOT${f[0]}" 2>/dev/null) || t=${f[0]}
+        rdev+=("${f[0]}"); rname+=("${t##*/}"); ruuid+=("${f[j]}")
+        if [ "$j" -gt 1 ]; then rstack+=("${f[1]}"); else rstack+=(''); fi
+        if [ "$j" -gt 2 ]; then rcl+=("${f[2]}"); else rcl+=(''); fi
+        if [ "$j" -gt 3 ]; then rflag+=("${f[3]}"); else rflag+=(''); fi
+    done <<< "$OUT"
 
-# mkfs wrote the cluster name into each region: a LUN of another cluster here is a hard stop
-declare -A carrier=()
-dms=()
-for i in "${!hbs[@]}"; do
-    w=${hbs[i]}
-    dm_of "$w" || die "region LUN $w went away"
-    dms[i]=$DM
-    k=-1
-    for j in "${!rname[@]}"; do
-        if [ "${rname[j]}" = "$DM" ]; then k=$j; break; fi
+    # mkfs wrote the cluster name into each region: a LUN of another cluster here is a hard stop
+    carrier=()
+    dms=()
+    for i in "${!hbs[@]}"; do
+        w=${hbs[i]}
+        dm_of "$w" || die "region LUN $w went away"
+        dms[i]=$DM
+        k=-1
+        for j in "${!rname[@]}"; do
+            if [ "${rname[j]}" = "$DM" ]; then k=$j; break; fi
+        done
+        if [ "$k" -lt 0 ] || [ "${rstack[k]}" != o2cb ] || [ "${rcl[k]}" != "$CLUSTER" ] || [ "${rflag[k]}" != G ]; then
+            die "region LUN $w is no global heartbeat region of $CLUSTER"
+        fi
+        u=${ruuid[k]}
+        if [ "${#uuids[@]}" -gt 0 ] && [ "$u" != "${uuids[i]}" ]; then
+            die "region LUN $w carries $u, expected ${uuids[i]}"
+        fi
+        [ -z "${carrier[$u]+x}" ] || die "region LUNs ${hbs[${carrier[$u]}]} and $w carry the same region $u"
+        carrier[$u]=$i
     done
-    if [ "$k" -lt 0 ] || [ "${rstack[k]}" != o2cb ] || [ "${rcl[k]}" != "$CLUSTER" ] || [ "${rflag[k]}" != G ]; then
-        die "region LUN $w is no global heartbeat region of $CLUSTER"
-    fi
-    u=${ruuid[k]}
-    if [ "${#uuids[@]}" -gt 0 ] && [ "$u" != "${uuids[i]}" ]; then
-        die "region LUN $w carries $u, expected ${uuids[i]}"
-    fi
-    [ -z "${carrier[$u]+x}" ] || die "region LUNs ${hbs[${carrier[$u]}]} and $w carry the same region $u"
-    carrier[$u]=$i
-done
 
-# o2cb looks a region up by its UUID on whatever device carries it
-for j in "${!ruuid[@]}"; do
-    u=${ruuid[j]}
-    [ -n "${carrier[$u]+x}" ] || continue
-    i=${carrier[$u]}
-    n=${rname[j]}
-    if [ "$n" != "${dms[i]}" ] && { ! [[ $n =~ ^[A-Za-z0-9_.!-]{1,64}$ ]] || [ ! -e "$ROOT/sys/block/${dms[i]}/slaves/$n" ]; }; then
-        die "region $u also sits on ${rdev[j]//[![:graph:]]/?}, which is no path of ${hbs[i]}: a copy of the LUN is presented to this node"
-    fi
-done
+    # o2cb looks a region up by its UUID on whatever device carries it
+    for j in "${!ruuid[@]}"; do
+        u=${ruuid[j]}
+        [ -n "${carrier[$u]+x}" ] || continue
+        i=${carrier[$u]}
+        n=${rname[j]}
+        if [ "$n" != "${dms[i]}" ] && { ! [[ $n =~ ^[A-Za-z0-9_.!-]{1,64}$ ]] || [ ! -e "$ROOT/sys/block/${dms[i]}/slaves/$n" ]; }; then
+            die "region $u also sits on ${rdev[j]//[![:graph:]]/?}, which is no path of ${hbs[i]}: a copy of the LUN is presented to this node"
+        fi
+    done
 
-for u in "${CREG[@]}"; do
-    [ -n "${carrier[$u]+x}" ] || die "cluster.conf names region $u, which no LUN of domain.conf carries"
-done
+    for u in "${CREG[@]}"; do
+        [ -n "${carrier[$u]+x}" ] || die "cluster.conf names region $u, which no LUN of domain.conf carries"
+    done
+}
+check_regions
 
 # The slot of this node's number on a region LUN: debugfs.ocfs2 prints one row per slot ever
 # written, "<slot>: <node> <seq> <generation> <checksum>", and only for 512-byte blocks. SEQ
@@ -738,6 +779,10 @@ if [ -n "$GUARD" ]; then
 fi
 # last, once the regions are checked: a path that comes now joins its map before o2cb starts
 portal_logins $((SECONDS + spare)) "$PORTAL_TRIES"
+# NS Dec 2026 - what those logins brought was not in the list the checks read: a device of
+# theirs that carries a region, as a copy or in a map of its own, is held to the same checks
+# before o2cb, which takes a region from whatever device carries its UUID, can start
+[ -z "$FRESH" ] || check_regions
 
 # The pair this run checked, for o2cb's ExecStartPre. It goes only into a directory that root
 # alone can change, and so can every directory above it: another user who could would put a

@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 13
+# PegaProx OCFS2 node bundle 19
 #
 # pegaprox-ocfs2-hbwatch.service: reads the disk heartbeat of every live region every 2 s
 # and keeps how long its write has been pending, because the status look of PegaProx comes
@@ -200,7 +200,11 @@ while :; do
     CROSSED=0
     sample
     n=$((n + 1))
-    if [ "$CROSSED" = 1 ] || [ $((NOW - last)) -ge "$WRITE_EVERY" ] || [ "$n" = "$COUNT" ]; then
+    # NS Dec 2026 - a clock set back writes at once: the state would otherwise wait until the
+    # clock passed the last write again, and PegaProx takes a file from the node's future as stale.
+    # The buckets of that future stay in the peaks until their slots come round: they hold the
+    # last real minutes
+    if [ "$CROSSED" = 1 ] || [ "$NOW" -lt "$last" ] || [ $((NOW - last)) -ge "$WRITE_EVERY" ] || [ "$n" = "$COUNT" ]; then
         write_state
         last=$NOW
     fi

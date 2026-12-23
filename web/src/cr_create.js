@@ -5,6 +5,9 @@
         // Network, DNS, Confirm), built from the kit of the redesign. Confirm shows what goes to
         // Proxmox VE as the server's preview route builds it, nothing is copied from the server
         // here. Modern, Cloud and classic Corporate keep CreateVmModal (create_modals.js).
+        // LW Dec 2026 - a VM can start from a blueprint picked in General: the wizard then takes the
+        // steps of a blueprint deploy (where to, hardware, network, Cloud-Init, HA and access, confirm) filled
+        // from the blueprint, and deploys it with what was changed (cr_blueprints.js holds the rules). (#1220)
         // ═══════════════════════════════════════════════════════════
 
         const CR_CW_STEPS = {
@@ -92,6 +95,8 @@
                                         'i440fx', 'pc-i440fx-11.0+pve1', 'pc-i440fx-10.1', 'pc-i440fx-9.2+pve1', 'pc-i440fx-8.2', 'pc-i440fx-7.2'];
         const CR_CW_ADV_KEY = 'pegaprox.crCreate.advanced';
         const CR_CW_GIB = 1073741824;
+        // LW Dec 2026 - how long Confirm waits for the preview, its body included, before it offers Retry
+        const CR_CW_PREVIEW_MS = 45000;
 
         // the four quick starts of the classic wizard, without its emoji (create_modals.js keeps them)
         const CR_CW_PRESETS = [
@@ -358,6 +363,7 @@
                     const fld = (k) => crCwDiskField(i, k);
                     if (!slots[i]) bad(fld('type'), 'crCwNoSlot', { bus: CR_CW_BUS_NAME[d.type] });
                     if (x.storagesOk && names.length && !names.includes(d.storage)) bad(fld('storage'), 'required');
+                    if (x.storagesFailed && !crCwTrim(d.storage)) bad(fld('storage'), 'required');
                     if (d.kind === 'import') {
                         if (!CR_CW_IMPORT.test(d.import_from || '')) bad(fld('import_from'), 'crCwImportRequired');
                     } else if (!CR_CW_SIZE.test(crCwTrim(d.size)) || Number(d.size) < 0.001) {
@@ -398,7 +404,9 @@
                     if (!crCwWhole(min, 0)) bad('min_memory', 'crCwWholeMin', { min: 0 });
                     else if (crCwWhole(f.memory, 16) && Number(min) > Number(f.memory)) bad('min_memory', 'minMemoryAboveMemory');
                 }
-                if (crCwTrim(f.shares) !== '' && !crCwWhole(f.shares, 0, 50000)) bad('shares', 'crCwWholeRange', { min: 0, max: 50000 });
+                // the shares go out only with a minimum below the memory (crCwVmBody), the field is off otherwise
+                const sent = f.ballooning && min !== '' && crCwWhole(min, 0) && Number(min) < Number(f.memory);
+                if (sent && crCwTrim(f.shares) !== '' && !crCwWhole(f.shares, 0, 50000)) bad('shares', 'crCwWholeRange', { min: 0, max: 50000 });
             }
             if (step === 'network' && !f.net_none) {
                 const names = (x.bridges || []).map(b => b.iface);
@@ -602,6 +610,7 @@
                 f.disks.forEach((d, i) => {
                     const fld = (k) => crCwCtField(i, k);
                     if (x.storagesOk && names.length && !names.includes(d.storage)) bad(fld('storage'), 'required');
+                    if (x.storagesFailed && !crCwTrim(d.storage)) bad(fld('storage'), 'required');
                     if (!CR_CW_SIZE.test(crCwTrim(d.size)) || Number(d.size) < 0.001) bad(fld('size'), 'diskSizeInvalid');
                     if (i === 0) return;
                     // pve-lxc-mp-string: absolute, no comma, no /./ or /../ in it
@@ -653,18 +662,24 @@
         }
 
         // one request of the wizard: {ok, status, data, error, code}
-        async function crCwCall(getAuthHeaders, method, path, body) {
+        // LW Dec 2026 - opts.ctrl cancels the call, opts.ms is a deadline over the request and its body
+        // both: a body that stalls is no answer (timedOut), not an answer without JSON
+        async function crCwCall(getAuthHeaders, method, path, body, opts) {
+            const ctrl = opts && (opts.ctrl || (opts.ms ? new AbortController() : null));
+            const timer = ctrl && opts.ms ? setTimeout(() => ctrl.abort(), opts.ms) : null;
             try {
                 const res = await fetch(`${API_URL}${path}`, {
-                    method, credentials: 'include',
+                    method, credentials: 'include', signal: ctrl ? ctrl.signal : undefined,
                     headers: { ...getAuthHeaders(), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
                     body: body !== undefined ? JSON.stringify(body) : undefined,
                 });
-                const data = await res.json().catch(() => null);
+                const data = await res.json().catch(e => { if (e && e.name === 'AbortError') throw e; return null; });
                 const said = !!data && typeof data === 'object' && !Array.isArray(data);
                 return { ok: res.ok, status: res.status, data, error: said ? PegaProxApiErrors.said(data, '') : '', code: said && typeof data.code === 'string' ? data.code : '' };
-            } catch (_) {
-                return { ok: false, status: 0, data: null, error: '', code: '' };
+            } catch (e) {
+                return { ok: false, status: 0, data: null, error: '', code: '', timedOut: !!(e && e.name === 'AbortError') };
+            } finally {
+                if (timer) clearTimeout(timer);
             }
         }
 
@@ -763,14 +778,14 @@
             );
         }
 
-        // an on/off switch of the kit with the wizard's field hook
-        function CrCwToggle({ field, checked, onChange, label, tip, disabled }) {
+        // an on/off switch of the kit with the wizard's field hook (hook: more data-* for the input)
+        function CrCwToggle({ field, checked, onChange, label, tip, disabled, hook }) {
             const id = `cr-cw-${field.replace(/[^A-Za-z0-9_-]/g, '-')}`;
             return (
                 <div className="cr-vc-toggle">
                     <label className="cr-vc-switch" htmlFor={id}>
                         <input id={id} data-cr-cw-field={field} type="checkbox" role="switch" checked={!!checked} disabled={disabled}
-                            onChange={(e) => onChange(e.target.checked)} />
+                            onChange={(e) => onChange(e.target.checked)} {...(hook || {})} />
                         <span className="cr-vc-switch-track" aria-hidden="true"><span className="cr-vc-switch-thumb"></span></span>
                         <span className="cr-vc-switch-label">{label}</span>
                     </label>
@@ -894,6 +909,16 @@
         // a storage select, "name (N GiB free)": the free space is in the option, no bar under the select
         function CrCwStorage({ w, field, value, rows, onPick, label, size }) {
             const { t } = w;
+            // LW Dec 2026 - an unread list (a 403 for a caller without storage.view) is typed in, as the
+            // bridge is: the create takes a storage the list does not show, and PVE checks it
+            if (w.rd.storages && w.rd.storages.state === 'error') {
+                return (
+                    <CrCwF w={w} field={field} label={label}>
+                        <input id={w.id(field)} {...w.ctl(field, 'cr-input cr-vc-input cr-mono')} value={value || ''} spellCheck={false}
+                            autoComplete="off" placeholder="local-lvm" data-cr-cw-storage-typed="" onChange={(e) => onPick(e.target.value.trim())} />
+                    </CrCwF>
+                );
+            }
             const row = rows.find(s => s.storage === value);
             const free = row ? crCwGib(row.avail) : null;
             const over = row && size && CR_CW_SIZE.test(crCwTrim(size)) && Number(size) > free;
@@ -926,6 +951,243 @@
             );
         }
 
+        // --- a VM from a blueprint -----------------------------------------------------------------
+
+        // the blueprints the account sees, to pick one from (read when the picker opens first)
+        function CrCwBpPicker({ w }) {
+            const { t } = w;
+            const b = w.bp;
+            const rows = b.list.rows.slice().sort((x, y) => crCompare(x.name || '', y.name || ''));
+            return (
+                <div className="cr-cw-bp" data-cr-cw-bp-list={b.list.state}>
+                    <p className="cr-vc-hint">{t('crCwBpPickHint')}</p>
+                    {(b.list.state === 'loading' || b.list.state === 'idle') && <CrNcState id="cw-bp" kind="loading" />}
+                    {b.list.state === 'error' && <CrNcState id="cw-bp" kind="error" onRetry={b.reload}>{crFill(t('crBpReadFailed'), { reason: b.list.why })}</CrNcState>}
+                    {b.list.state === 'ok' && !rows.length && <CrNcState id="cw-bp-empty" kind="info">{t('crCwBpNone')}</CrNcState>}
+                    {rows.length > 0 && (
+                        <div className="cr-cw-bp-rows" role="list">
+                            {rows.map(r => {
+                                const gone = !crBpIsTpl(r) && r.template_missing;
+                                // the list item holds the button, which stays a button to a screen reader
+                                return (
+                                    <div key={r.id} className="cr-cw-bp-item" role="listitem">
+                                        <button type="button" className="cr-cw-bp-row" disabled={gone}
+                                            title={gone ? t('crBpImageGoneHint') : r.description || undefined} onClick={() => b.pick(r)} data-cr-cw-bp-pick={r.id}>
+                                            <span className="cr-strong">{r.name}</span>
+                                            <span className="cr-cw-bp-meta">{gone ? t('crBpImageGone') : `${crBpSourceText(r, t)} · ${crBpHw(r, t)}`}</span>
+                                        </button>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    )}
+                    {b.manage && <button type="button" className="cr-vc-link" onClick={b.manage} data-cr-cw-bp-manage="">{t('crCwBpManage')}</button>}
+                </div>
+            );
+        }
+
+        const CR_CW_BP_STEPS = ['general', 'hardware', 'network', 'cloudinit', 'access', 'confirm'];
+        const CR_CW_BP_STEP_WORD = { general: 'crCwStepGeneral', hardware: 'crBpGroupHw', network: 'crBpGroupNet', cloudinit: 'crBpGroupCi',
+                                     access: 'crCwBpStepAccess', confirm: 'crCwStepConfirm' };
+
+        // the step of a field of a blueprint deploy (one the checks or a refusal of the server name)
+        function crCwBpStep(field) {
+            if (['cluster_id', 'node', 'storage', 'template_vmid', 'name', 'vmid', 'tags'].includes(field)) return 'general';
+            if (['cores', 'memory', 'disk_gb', 'cpu'].includes(field)) return 'hardware';
+            if (field === 'nics' || /^nic\d/.test(field || '')) return 'network';
+            if (['ciuser', 'sshkeys', 'ip_mode', 'nameserver', 'searchdomain', 'ciupgrade', 'ip', 'gw', 'password'].includes(field)) return 'cloudinit';
+            if (/^ha_/.test(field || '') || field === 'pool' || field === 'access') return 'access';
+            return '';
+        }
+
+        // the words of the settings a deploy changed, once each
+        const crCwBpChangedWords = (keys, t) => [...new Set(keys.map(k => {
+            const lock = CR_BP_DEP_KEYS[k] || k;
+            return t((CR_BP_LOCKS.find(([l]) => l === lock) || [lock, lock])[1]);
+        }))];
+
+        function CrCwBpConfirm({ d, bp }) {
+            const { t } = useTranslation();
+            const e = d.eff;
+            const access = [d.form.pool ? crFill(t('crCwBpPoolSum'), { pool: d.form.pool }) : '',
+                            d.form.users.length ? `${d.form.users.join(', ')} (${t(CR_BP_ACCESS_WORD[d.form.level] || 'crBpAccOperate')})` : ''].filter(Boolean).join(' · ');
+            const tiles = [
+                ['node', t('crVcNode'), d.form.node || '-'], ['vmid', t('crVcVmId'), crBpBlank(d.form.vmid) ? t('crCwBpNextId') : d.form.vmid, 'num'],
+                ['name', t('name'), d.form.name], ['storage', t('crBpFStorage'), d.form.storage || '-'],
+                ['hw', t('crBpColHw'), crBpHw(e, t), 'num'], ['network', t('crCwStepNetwork'), crBpNet(e, t)],
+                ['ip', t('crBpColIp'), t(CR_BP_IP_WORD[d.ipMode] || 'crBpIpDhcp')],
+                ['ha', t('crBpGroupHa'), d.ha ? `${crFill(t('crCwBpHaSum'), { r: e.ha_max_restart, l: e.ha_max_relocate })}${e.ha_group ? ` · ${e.ha_group}` : ''}` : t('crBpHaOff')],
+                ['access', t('crBpGroupAccess'), access || t('crCwBpAccessNone')],
+            ];
+            const words = crCwBpChangedWords(d.changed, t);
+            return (
+                <>
+                    <CrVcSection id="summary" title={t('crCwSecSummary')}>
+                        <div className="cr-vc-state cr-cw-sum" data-cr-cw-bp-summary="">
+                            {tiles.map(([id, k, v, how]) => (
+                                <div key={id} className="cr-vc-kv" data-cr-cw-tile={id}>
+                                    <span>{k}</span>
+                                    <strong className={how === 'num' ? 'cr-cw-num' : undefined} title={String(v)}>{v}</strong>
+                                </div>
+                            ))}
+                        </div>
+                        <p className="cr-vc-hint" data-cr-cw-bp-changed={d.changed.join(' ')}>
+                            {words.length ? crFill(t('crCwBpChanged'), { name: bp.name, list: words.join(', ') }) : crFill(t('crCwBpUnchanged'), { name: bp.name })}
+                        </p>
+                    </CrVcSection>
+                    {!d.tplSrc && <CrBpTemplateHint tpl={d.tpl} />}
+                    <CrBpDeployNotes d={d} bp={bp} />
+                    <div className="cr-cw-startrow">
+                        <CrBpToggle checked={d.form.start && d.canStart} disabled={!d.canStart || d.busy} onChange={x => d.set('start', x)} label={t('crBpFStartNow')} data-cr-bp-dep="start" />
+                        {!d.canStart && <p className="cr-vc-hint">{t('crBpNoStartPerm')}</p>}
+                        {d.canStart && d.ha && d.form.start && <p className="cr-vc-hint">{t('crCwBpHaStarts')}</p>}
+                    </div>
+                </>
+            );
+        }
+
+        // The wizard once a blueprint is picked: the steps of a deploy of it onto this cluster, filled from the
+        // blueprint; a locked setting shows, unchanged. initial: {node, vmid, name} of the wizard so far.
+        // onBack goes back to an empty VM, onOpenGuest(cid, guest) opens the guest a finished deploy made
+        function CrCwBlueprint({ bp, clusterId, clusterName, authFetch, initial, onBack, onClose, onOpenGuest }) {
+            const { t } = useTranslation();
+            const { haReadOnly } = useAuth();
+            const clusters = useMemo(() => [{ id: clusterId, name: clusterName || clusterId, cluster_type: 'proxmox' }], [clusterId, clusterName]);
+            const d = crBpUseDeploy({ bp, clusters, clusterId, authFetch, t, onStarted: () => {}, initial });
+            const [at, setAt] = useState(0);
+            const [reached, setReached] = useState(0);
+            const headRef = useRef(null);
+            const rootRef = useRef(null);
+            const sid = CR_CW_BP_STEPS[at];
+            const bad = (step) => [...Object.keys(d.errs), ...Object.keys(d.ovErrs)].filter(k => crCwBpStep(k) === step);
+            useEffect(() => {
+                const box = rootRef.current && rootRef.current.closest('.cr-sb-dbody');
+                if (box) box.scrollTop = 0;
+                if (headRef.current) headRef.current.focus({ preventScroll: true });
+                // HA and access read the cluster's HA groups, its pools and the accounts when their step opens
+                if (sid === 'access') d.setWant({ ha: true, access: true });
+            }, [at]);
+            // a refusal of the server opens the step of the field it names
+            useEffect(() => {
+                const step = d.server && d.server.field ? crCwBpStep(d.server.field) : '';
+                if (step) setAt(CR_CW_BP_STEPS.indexOf(step));
+            }, [d.server]);
+            // a step after one with an error: that one opens and says what is wrong
+            const go = (n) => {
+                if (d.busy || n === at) return;
+                const first = n > at ? CR_CW_BP_STEPS.slice(0, n).find(x => bad(x).length) : null;
+                if (first) {
+                    d.touch();
+                    setAt(CR_CW_BP_STEPS.indexOf(first));
+                    return;
+                }
+                setAt(n);
+                setReached(r => Math.max(r, n));
+            };
+            const deploy = () => {
+                const first = CR_CW_BP_STEPS.find(x => bad(x).length);
+                if (first) {
+                    d.touch();
+                    setAt(CR_CW_BP_STEPS.indexOf(first));
+                    return;
+                }
+                d.go();
+            };
+            const label = (x) => t(CR_CW_BP_STEP_WORD[x]);
+            const n = bad(sid).length;
+            const why = d.dep ? '' : d.tried && n ? crCwT(t, 'crCwWhyFields', { n }) : haReadOnly && sid === 'confirm' ? t('crBpStandby') : '';
+            const views = {
+                general: (
+                    <>
+                        <CrVcSection id="bp" title={t('crCwBpSec')}
+                            aside={<button type="button" className="cr-vc-link" onClick={onBack} disabled={d.busy} data-cr-cw-bp-leave="">{t('crCwBpLeave')}</button>}>
+                            <p className="cr-cw-bp-picked" data-cr-cw-bp-picked={bp.id}>
+                                <span className="cr-strong">{bp.name}</span>
+                                <span className="cr-cw-bp-meta">{`${crBpSourceText(bp, t)} · ${crBpHw(bp, t)}`}</span>
+                            </p>
+                            {bp.description && <p className="cr-vc-hint">{bp.description}</p>}
+                            {Array.isArray(bp.locked) && bp.locked.length > 0 && (
+                                <p className="cr-vc-hint" data-cr-cw-bp-locks={bp.locked.join(' ')}>{crFill(t('crCwBpLocked'), { list: crCwBpChangedWords(bp.locked, t).join(', ') })}</p>
+                            )}
+                        </CrVcSection>
+                        <CrVcSection id="where" title={t('crCwBpSecWhere')}>
+                            <div className="cr-nc-form">
+                                <CrBpWhereFields d={d} cluster={false} />
+                                <CrBpTagsField v={d.view} />
+                            </div>
+                            {!d.tplSrc && <CrBpTemplateHint tpl={d.tpl} />}
+                        </CrVcSection>
+                    </>
+                ),
+                hardware: <CrVcSection id="hw" title={t('crBpGroupHw')}><CrBpHwFields v={d.view} /></CrVcSection>,
+                network: (
+                    <CrVcSection id="net" title={t('crBpGroupNet')}>
+                        <CrBpNetFields v={d.view} />
+                        <CrBpDeployNotes d={{ ...d, access: '' }} bp={bp} />
+                    </CrVcSection>
+                ),
+                cloudinit: (
+                    <CrVcSection id="ci" title={t('crBpGroupCi')}>
+                        <CrBpCiFields v={d.view} upgrade />
+                        <div className="cr-nc-form"><CrBpGuestCiFields d={d} /></div>
+                        {d.access && <CrUpdNote tone="info" id="bp-access"><span data-cr-bp-access={bp.created_by || ''}>{d.access}</span></CrUpdNote>}
+                    </CrVcSection>
+                ),
+                access: (
+                    <>
+                        <CrVcSection id="ha" title={t('crBpGroupHa')}><CrBpHaFields v={d.view} ha={d.canHa ? d.haRead : null} can={d.canHa} /></CrVcSection>
+                        <CrVcSection id="acc" title={t('crBpGroupAccess')}><CrBpAccessFields d={d} /></CrVcSection>
+                    </>
+                ),
+                confirm: <CrCwBpConfirm d={d} bp={bp} />,
+            };
+            const done = d.dep && d.done;
+            const footer = d.dep ? (
+                <>
+                    {done && typeof onOpenGuest === 'function' && (
+                        <CrButton variant="primary" onClick={() => onOpenGuest(clusterId, d.guest())} data-cr-bp-open-guest={d.dep.vmid}>{crFill(t('crBpOpenGuest'), { vmid: d.dep.vmid })}</CrButton>
+                    )}
+                    <CrButton onClick={onClose} data-cr-cw-cancel="">{t('close')}</CrButton>
+                </>
+            ) : (
+                <>
+                    <span className="cr-cw-why" data-cr-cw-why="" title={why}>{why}</span>
+                    <CrButton onClick={onClose} disabled={d.busy} data-cr-cw-cancel="">{t('cancel')}</CrButton>
+                    {at > 0 && <CrButton icon={<Icons.ArrowLeft />} onClick={() => setAt(at - 1)} disabled={d.busy} data-cr-cw-back="">{t('back')}</CrButton>}
+                    {sid === 'confirm' ? (
+                        <CrButton variant="primary" icon={<Icons.Play />} onClick={deploy} disabled={d.busy || haReadOnly} data-cr-cw-bp-deploy="">
+                            {d.busy ? t('crBpStarting') : t('crCwBpDeploy')}
+                        </CrButton>
+                    ) : (
+                        <CrButton variant="primary" onClick={() => go(at + 1)} data-cr-cw-next="">{t('next')}</CrButton>
+                    )}
+                </>
+            );
+            return (
+                <CrUpdDialog id="create-qemu" title={crCwT(t, 'crCwTitleVm', { cluster: clusterName || clusterId })}
+                    sub={crFill(t('crCwBpSub'), { name: bp.name, node: d.form.node || '-', id: crCwTrim(d.form.vmid) || '-' })}
+                    busy={d.busy} onCancel={onClose} footer={footer} wide sticky>
+                    <div className="cr-cw" data-cr-cw="bp" data-cr-cw-bp={bp.id} ref={rootRef}>
+                        {d.dep ? <CrBpProgress dep={d.dep} onRow={d.setRow} /> : (
+                            <>
+                                <div className="cr-cw-stepbar">
+                                    <CrSteps id="create-bp" steps={CR_CW_BP_STEPS.map(x => ({ id: x, label: label(x) }))} at={at} reached={reached}
+                                        onPick={d.busy ? null : go} label={t('crCwSteps')} />
+                                </div>
+                                <div className="cr-cw-step" data-cr-cw-step={sid}>
+                                    <h3 tabIndex={-1} className="cr-sr-only" ref={headRef}>{label(sid)}</h3>
+                                    {d.general && <CrUpdNote tone="error" id="cw-bp-server"><span data-cr-cw-server-error="">{d.server.msg}</span></CrUpdNote>}
+                                    <div className="cr-bp-deploy" data-cr-bp-deploy-form={bp.id} data-cr-bp-src={d.tplSrc ? 'template' : 'library'}>
+                                        {views[sid]}
+                                    </div>
+                                </div>
+                            </>
+                        )}
+                    </div>
+                </CrUpdDialog>
+            );
+        }
+
         // --- the VM steps --------------------------------------------------------------------------
 
         function CrCwVmGeneral({ w }) {
@@ -934,7 +1196,10 @@
             return (
                 <>
                     <CrVcSection id="quick" title={t('crCwSecQuick')}
-                        aside={w.onBlueprints ? <button type="button" className="cr-vc-link" onClick={w.onBlueprints} data-cr-cw-blueprints="">{t('crCwFromBlueprint')}</button> : null}>
+                        aside={w.bp ? (
+                            <button type="button" className="cr-vc-link" onClick={w.bp.toggle} aria-expanded={w.bp.open} data-cr-cw-blueprints="">{t('crCwFromBlueprint')}</button>
+                        ) : w.onBlueprints ? <button type="button" className="cr-vc-link" onClick={w.onBlueprints} data-cr-cw-blueprints="">{t('crCwFromBlueprint')}</button> : null}>
+                        {w.bp && w.bp.open && <CrCwBpPicker w={w} />}
                         <div className="cr-cw-presets" role="group" aria-label={t('crCwSecQuick')}>
                             {CR_CW_PRESETS.map(p => {
                                 const I = Icons[p.icon];
@@ -1072,7 +1337,8 @@
             const seen = new Set();
             const isos = isoRows.filter(r => (seen.has(r.volid) ? false : seen.add(r.volid)));
             const shown = isos.filter(r => !filter || r.volid.toLowerCase().includes(filter.toLowerCase()) || r.volid === f.iso);
-            const byStore = {};
+            // LW Dec 2026 - no prototype: a storage named constructor groups as any other name
+            const byStore = Object.create(null);
             shown.forEach(r => { const s = r.volid.split(':')[0]; (byStore[s] = byStore[s] || []).push(r); });
             const fileOf = (v) => v.replace(/^[^:]+:(iso\/)?/, '');
             const win = CR_CW_WIN_DRIVERS.includes(f.ostype);
@@ -1083,7 +1349,8 @@
                         <CrCwF w={w} field="cd_mode" label={t('crCwCdMedia')} group>
                             <CrCwSeg field="cd_mode" value={f.cd_mode} label={t('crCwCdMedia')} onPick={(v) => w.set('cd_mode', v)} options={[
                                 { v: 'iso', label: t('crCwCdIso'), disabled: noIsoStorage },
-                                { v: 'cdrom', label: t('crCwCdPhysical') },
+                                // LW Dec 2026 - the node's own drive is for admins, the server refuses it to anyone else
+                                ...(w.isAdmin ? [{ v: 'cdrom', label: t('crCwCdPhysical') }] : []),
                                 { v: 'none', label: t('noMedia') },
                             ]} />
                         </CrCwF>
@@ -2209,7 +2476,7 @@
                         <div className="cr-cw-cards" data-cr-cw-preview="ok">
                             {[...steps.filter(s => s !== 'confirm'), 'other'].filter(s => groups[s]).map(s => (
                                 <CrVcSection key={s} id={`kv-${s}`} title={s === 'other' ? t('crCwOther') : t(CR_CW_STEP_WORD[s])}
-                                    aside={s === 'other' ? null : <CrButton variant="ghost" icon={<Icons.Edit />} onClick={() => w.go(steps.indexOf(s))}
+                                    aside={s === 'other' ? null : <CrButton variant="ghost" icon={<Icons.Edit />} onClick={() => w.go(steps.indexOf(s))} disabled={w.busy}
                                         data-cr-cw-edit={s} aria-label={`${t('crCwEdit')}: ${t(CR_CW_STEP_WORD[s])}`}>{t('crCwEdit')}</CrButton>}>
                                     <CrCwKv rows={groups[s]} />
                                 </CrVcSection>
@@ -2217,7 +2484,7 @@
                             {ha && (
                                 <CrVcSection id="after" title={t('crCwSecAfter')}>
                                     <p className="cr-cw-after" data-cr-cw-after="ha">
-                                        {crCwT(t, 'crCwHaPost', { sid: `${ct ? 'ct' : 'vm'}:${params.vmid}`, state: f.start ? 'started' : 'stopped' })}
+                                        {crCwT(t, 'crCwHaPost', { sid: `${ct ? 'ct' : 'vm'}:${params.vmid}`, state: t(f.start ? 'crCwHaAsStarted' : 'crCwHaAsStopped') })}
                                         {ha.group ? ` (${t('haGroup')}: ${ha.group})` : ''}
                                     </p>
                                 </CrVcSection>
@@ -2227,7 +2494,7 @@
                     )}
                     {pv.state === 'error' && <div data-cr-cw-preview="error"></div>}
                     <div className="cr-cw-startrow">
-                        <CrCwToggle field="start" checked={f.start && w.canStart} disabled={!w.canStart} label={t('crCwStartAfter')} tip={t('crCwTipStartAfter')}
+                        <CrCwToggle field="start" checked={f.start && w.canStart} disabled={!w.canStart || w.busy} label={t('crCwStartAfter')} tip={t('crCwTipStartAfter')}
                             onChange={(c) => w.set('start', c)} />
                         {!w.canStart && <p className="cr-vc-hint">{t('crCwNoStartPerm')}</p>}
                         {w.canStart && f.ha_enabled && w.canHa && <p className="cr-vc-hint">{t('crCwHaStart')}</p>}
@@ -2273,7 +2540,8 @@
 
         // --- the wizard ----------------------------------------------------------------------------
 
-        function CrCreateGuest({ vmType, clusterId, clusterName, nodes, initialNode, onCreate, onClose, onBlueprints }) {
+        // authFetch: for a VM from a blueprint (its picker and deploy), onOpenGuest(cid, guest): the guest it made
+        function CrCreateGuest({ vmType, clusterId, clusterName, nodes, initialNode, onCreate, onClose, onBlueprints, authFetch, onOpenGuest }) {
             const { t } = useTranslation();
             const { getAuthHeaders, user, isAdmin, haReadOnly } = useAuth();
             const kind = vmType === 'lxc' ? 'lxc' : 'qemu';
@@ -2283,6 +2551,19 @@
             const canPool = holds('pool.assign');
             const canStart = holds('vm.start');
             const canImport = holds('storage.view');
+            // LW Dec 2026 - a VM from a blueprint: the list is read when the picker opens first
+            const canBp = kind === 'qemu' && typeof authFetch === 'function' && holds('vm.create');
+            const [bpList, setBpList] = useState({ state: 'idle', rows: [], why: '' });
+            const [bpOpen, setBpOpen] = useState(false);
+            const [bpPicked, setBpPicked] = useState(null);
+            const readBps = () => {
+                setBpList({ state: 'loading', rows: [], why: '' });
+                crDriftRead(authFetch, `${API_URL}/blueprints`).then(read => {
+                    if (!alive.current) return;
+                    setBpList(read.state === 'ok' ? { state: 'ok', rows: Array.isArray(read.body.blueprints) ? read.body.blueprints : [], why: '' }
+                        : { state: 'error', rows: [], why: crDriftReadText(read, t) });
+                });
+            };
 
             const [f, setF] = useState(() => (kind === 'qemu' ? crCwVmStart('') : crCwCtStart('')));
             const check = kind === 'qemu' ? crCwCheckVm : crCwCheckCt;
@@ -2306,6 +2587,8 @@
             const [preview, setPreview] = useState({ state: 'idle', key: '', answer: null });
             const [idCheck, setIdCheck] = useState(null);
             const idRef = useRef(null);
+            // the ID lookup on its way ({node, vmid, p}): a Next right after the blur waits for it
+            const idFlight = useRef(null);
             const [range, setRange] = useState(null);
             const [focusReq, setFocusReq] = useState(0);
             const rootRef = useRef(null);
@@ -2313,6 +2596,11 @@
             const noteRef = useRef(null);
             const alive = useRef(true);
             useEffect(() => () => { alive.current = false; }, []);
+            // the draft and step of the moment, for what comes back after an await
+            const fRef = useRef(f);
+            fRef.current = f;
+            const atRef = useRef(at);
+            atRef.current = at;
 
             // cluster reads, once
             const [nodeRead, setNodeRead] = useState({ state: 'loading', rows: [] });
@@ -2377,22 +2665,42 @@
                 });
             }, [f.node]);
 
-            const checkVmid = async () => {
+            // LW Dec 2026 - fresh: an explicit Next asks again, a guest that held the ID may be gone
+            // since; a lookup of the same node and ID on its way answers it as well
+            const checkVmid = async (fresh) => {
                 const id = crCwTrim(f.vmid);
-                if (!crCwWhole(id, 100, 999999999) || !f.node) return null;
-                if (idRef.current && String(idRef.current.vmid) === id) return idRef.current;
-                const r = await crCwCall(getAuthHeaders, 'GET', `${crCwBase(clusterId, f.node)}/nextid?vmid=${encodeURIComponent(id)}`);
-                // no answer (a confined caller, an old server): the create asks again
-                const ans = r.ok && r.data ? { vmid: id, free: r.data.free, in_range: r.data.in_range, range: r.data.range } : { vmid: id, free: null, in_range: null };
-                idRef.current = ans;
-                if (alive.current) setIdCheck(ans);
-                return ans;
+                const node = f.node;
+                if (!crCwWhole(id, 100, 999999999) || !node) return null;
+                const flight = idFlight.current;
+                if (flight && flight.node === node && flight.vmid === id) return flight.p;
+                if (!fresh && idRef.current && String(idRef.current.vmid) === id && idRef.current.node === node) return idRef.current;
+                const p = (async () => {
+                    const r = await crCwCall(getAuthHeaders, 'GET', `${crCwBase(clusterId, node)}/nextid?vmid=${encodeURIComponent(id)}`);
+                    if (idFlight.current && idFlight.current.p === p) idFlight.current = null;
+                    // no answer (a confined caller, an old server): the create asks again
+                    const ans = r.ok && r.data ? { vmid: id, node, free: r.data.free, in_range: r.data.in_range, range: r.data.range }
+                        : { vmid: id, node, free: null, in_range: null };
+                    // of a node or ID left meanwhile: the field shows nothing of it
+                    if (alive.current && fRef.current.node === node && crCwTrim(fRef.current.vmid) === id) {
+                        idRef.current = ans;
+                        setIdCheck(ans);
+                    }
+                    return ans;
+                })();
+                idFlight.current = { node, vmid: id, p };
+                return p;
             };
 
             // a list of a node coming in: what the new node does not have is replaced, its format
             // goes back to the preselect
             const storageRows = crCwRows(rd.storages);
             useEffect(() => {
+                // LW Dec 2026 - an unread list leaves the classic form's default, local-lvm, which the
+                // field takes another one over: the create itself needs vm.create only
+                if (rd.storages && rd.storages.state === 'error') {
+                    setF(p => ({ ...p, disks: p.disks.map(d => (d.storage ? d : { ...d, storage: 'local-lvm' })) }));
+                    return;
+                }
                 if (!rd.storages || rd.storages.state !== 'ok' || !storageRows.length) return;
                 const names = storageRows.map(s => s.storage);
                 const fallback = (storageRows.find(s => s.storage === 'local-lvm') || storageRows[0]).storage;
@@ -2469,7 +2777,8 @@
             }, [rd.imports]);
 
             const drivers = CR_CW_WIN_DRIVERS.includes(f.ostype) && f.virtio_cd && !!f.virtio_iso;
-            const ctx = { storages: storageRows, storagesOk: !!rd.storages && rd.storages.state === 'ok', bridges: crCwRows(rd.bridges),
+            const ctx = { storages: storageRows, storagesOk: !!rd.storages && rd.storages.state === 'ok',
+                          storagesFailed: !!rd.storages && rd.storages.state === 'error', bridges: crCwRows(rd.bridges),
                           bridgesOk: !!rd.bridges && rd.bridges.state === 'ok', idCheck, drivers, rootRefused };
             const errs = {};
             steps.forEach(s => { errs[s] = check(s, f, ctx); });
@@ -2595,15 +2904,27 @@
             const bodyKey = JSON.stringify([f.node, body]);
             const onConfirm = steps[at] === 'confirm';
             const pvTok = useRef(0);
+            const pvCtrl = useRef(null);
+            // LW Dec 2026 - a preview of a body that is gone (Confirm left, the draft changed) is cancelled,
+            // and what it answers, a refusal too, lands nowhere
+            const dropPreview = () => {
+                pvTok.current++;
+                if (pvCtrl.current) { pvCtrl.current.abort(); pvCtrl.current = null; }
+            };
+            useEffect(() => () => dropPreview(), []);
             const runPreview = () => {
-                const my = ++pvTok.current;
+                dropPreview();
+                const my = pvTok.current;
+                const ctrl = new AbortController();
+                pvCtrl.current = ctrl;
                 const sent = body;
                 const key = bodyKey;
                 const node = f.node;
                 setPreview(p => ({ ...p, state: 'loading', key }));
                 setSrvErr(rootErr.current && !rootAck ? rootErr.current : null);
-                crCwCall(getAuthHeaders, 'POST', `${crCwBase(clusterId, node)}/${kind}/preview`, sent).then(r => {
+                crCwCall(getAuthHeaders, 'POST', `${crCwBase(clusterId, node)}/${kind}/preview`, sent, { ctrl, ms: CR_CW_PREVIEW_MS }).then(r => {
                     if (!alive.current || pvTok.current !== my) return;
+                    pvCtrl.current = null;
                     if (r.ok && r.data && r.data.params) {
                         setPreview({ state: 'ok', key, answer: r.data });
                         return;
@@ -2620,13 +2941,14 @@
             };
             const firstPreview = useRef(true);
             useEffect(() => {
-                if (!onConfirm) { firstPreview.current = true; return undefined; }
+                if (!onConfirm) { firstPreview.current = true; dropPreview(); return undefined; }
                 if (firstPreview.current) {
                     firstPreview.current = false;
                     runPreview();
                     return undefined;
                 }
                 if (preview.key === bodyKey) return undefined;
+                dropPreview();
                 const timer = setTimeout(runPreview, 300);
                 return () => clearTimeout(timer);
             }, [onConfirm, bodyKey]);
@@ -2657,7 +2979,8 @@
             }, [srvErr]);
 
             const go = (n) => {
-                if (n === at) return;
+                // a create on its way took the draft as it is: no step opens to change it
+                if (busy || n === at) return;
                 if (steps[n] === 'confirm') { toConfirm(); return; }
                 setAt(n);
             };
@@ -2677,11 +3000,22 @@
             };
             const next = async () => {
                 const sid = steps[at];
+                const from = at;
                 let extra = null;
-                if (sid === 'general') extra = { idCheck: await checkVmid() };
+                let fNow = f;
+                if (sid === 'general') {
+                    const node = f.node;
+                    const id = crCwTrim(f.vmid);
+                    extra = { idCheck: await checkVmid(true) };
+                    if (!alive.current) return;
+                    // LW Dec 2026 - the draft moved on during the lookup (another ID or node, another step):
+                    // the answer is of the draft before, and the next Next checks the one now
+                    if (atRef.current !== from || fRef.current.node !== node || crCwTrim(fRef.current.vmid) !== id) return;
+                    fNow = fRef.current;
+                }
                 if (!alive.current) return;
                 setShown(sh => ({ ...sh, [sid]: true }));
-                if (check(sid, f, { ...ctx, ...(extra || {}) }).length) { setFocusReq(n => n + 1); return; }
+                if (check(sid, fNow, { ...ctx, ...(extra || {}) }).length) { setFocusReq(n => n + 1); return; }
                 if (steps[at + 1] === 'confirm') { toConfirm(extra); return; }
                 setAt(at + 1);
                 setReached(r => Math.max(r, at + 1));
@@ -2699,7 +3033,8 @@
                 if (busy || pv.state !== 'ok' || (rootRefused && !rootAck)) return;
                 setBusy(true);
                 setSrvErr(null);
-                const res = await onCreate(kind, f.node, body);
+                // the cluster the wizard was opened on and previewed against, not the one selected now
+                const res = await onCreate(kind, f.node, body, clusterId);
                 if (!alive.current) return;
                 setBusy(false);
                 if (!res || res.ok !== false) return;
@@ -2744,10 +3079,12 @@
 
             const w = {
                 t, kind, f, at, rd, reload, images, hw, nodeRows, pools, clusterTags, haGroups, range, preset, osNote,
-                canHa, canPool, canStart, canImport, rootRefused, drivers, preview: pv, diskGib, onBlueprints,
+                canHa, canPool, canStart, canImport, isAdmin: !!isAdmin, rootRefused, drivers, preview: pv, diskGib, onBlueprints, busy,
+                bp: canBp ? { open: bpOpen, list: bpList, reload: readBps, pick: setBpPicked, manage: onBlueprints,
+                              toggle: () => { setBpOpen(o => !o); if (bpList.state === 'idle') readBps(); } } : null,
                 set, setMany, setWith, setDisk, addDisk, removeDisk, setOs, setDrivers, applyPreset, checkVmid, go, editIn, templates,
-                onRetry: onConfirm ? runPreview : null,
-                onRootAccept: onConfirm && rootRefused && !rootAck ? () => { rootErr.current = null; setRootAck(true); setSrvErr(null); } : null,
+                onRetry: onConfirm && !busy ? runPreview : null,
+                onRootAccept: onConfirm && rootRefused && !rootAck && !busy ? () => { rootErr.current = null; setRootAck(true); setSrvErr(null); } : null,
                 id: crCwFieldId,
                 err: (field) => errMap[field] || '',
                 // the error under a field is read out with it when it gets the focus again
@@ -2756,6 +3093,13 @@
                                          'aria-describedby': errMap[field] ? `${crCwFieldId(field)}-err` : undefined }),
                 fold,
             };
+            if (bpPicked) {
+                return (
+                    <CrCwBlueprint bp={bpPicked} clusterId={clusterId} clusterName={clusterName} authFetch={authFetch} onClose={onClose}
+                        initial={{ node: f.node, vmid: crCwTrim(f.vmid), name: crCwTrim(f.name) }} onBack={() => setBpPicked(null)}
+                        onOpenGuest={onOpenGuest} />
+                );
+            }
             const View = CR_CW_STEP_VIEW[kind][sid];
             const label = (s) => t(CR_CW_STEP_WORD[s]);
             const nodeNow = f.node || '-';
@@ -2781,7 +3125,7 @@
                     sub={crCwT(t, kind === 'qemu' ? 'crCwSubVm' : 'crCwSubCt', { node: nodeNow, id: idNow })} busy={busy} onCancel={onClose} footer={footer} wide sticky>
                     <div className="cr-cw" data-cr-cw={kind} ref={rootRef}>
                         <div className="cr-cw-stepbar">
-                            <CrSteps id="create" steps={steps.map(s => ({ id: s, label: label(s) }))} at={at} reached={reached} onPick={go} label={t('crCwSteps')} />
+                            <CrSteps id="create" steps={steps.map(s => ({ id: s, label: label(s) }))} at={at} reached={reached} onPick={busy ? null : go} label={t('crCwSteps')} />
                             <span className="cr-cw-adv">
                                 <CrCwToggle field="advanced" checked={adv} label={t('crCwAdvanced')} tip={t('crCwTipAdvanced')} onChange={toggleAdv} />
                             </span>
@@ -2801,7 +3145,7 @@
             const d = r.data && typeof r.data === 'object' ? r.data : {};
             const root = kind === 'lxc' ? 'features' : 'cpu_affinity';
             return {
-                error: PegaProxApiErrors.coded(d, t, r.status ? t('creationFailed') : t('connectionError')),
+                error: r.timedOut ? t('crCwPreviewTimedOut') : PegaProxApiErrors.coded(d, t, r.status ? t('creationFailed') : t('connectionError')),
                 code: r.code || '', field: typeof d.field === 'string' ? d.field : (r.code === 'PVE_ROOT_REQUIRED' ? root : ''),
                 reason: typeof d.reason === 'string' ? d.reason : '', required: typeof d.required === 'string' ? d.required : '',
                 quota: d.quota && typeof d.quota === 'object' ? d.quota : null,

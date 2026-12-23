@@ -14,6 +14,10 @@ in the Modern layout and in Corporate, where the node modal opens from the node'
 detail view. They skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -281,7 +285,7 @@ ON_TOP = '''() => [[800, 500], [5, 990], [1595, 990], [5, 5], [1595, 5]]
     .every(([x, y]) => !!document.elementFromPoint(x, y).closest("[data-node-shell]"))'''
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_fullscreen_keeps_the_one_session(open_app, layout):
     app = open_app(layout=layout)
     page = _open_shell(app)

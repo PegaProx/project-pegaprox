@@ -318,13 +318,60 @@ def may_have_ocfs2(cluster_id):
     return bool(known) or _unsure(cluster_id, whole)
 
 
-def on_ocfs2(cluster_id, storage, entry=None):
-    """Whether the PVE storage `storage` lies on an OCFS2 datastore (DB and cache only).
-    `entry`, its /storage entry, lets a dir storage below a known mount count before a look
-    found it."""
+# MK Dec 2026 - the /storage list on_ocfs2 looked a storage up in, per cluster, for a few seconds:
+# a create or a clone with many disks on storages the database does not know asked Proxmox VE once
+# per disk, and a list that did not come waited API_TIMEOUT each time. Kept with the manager it
+# was read through: another manager of the cluster (a reconnect) reads again
+STORAGE_LOOK_TTL = 5.0
+_storage_looks = {}
+_storage_looks_lock = threading.Lock()
+
+
+def _storage_list(cluster_id, mgr):
+    """The /storage list of the cluster as on_ocfs2 reads it, None when it could not be read;
+    a read of the last STORAGE_LOOK_TTL seconds through the same manager stands for a new one."""
+    now = time.monotonic()
+    with _storage_looks_lock:
+        for cid in [c for c, (at, _m, _l) in _storage_looks.items() if not 0 <= now - at < STORAGE_LOOK_TTL]:
+            del _storage_looks[cid]
+        hit = _storage_looks.get(cluster_id)
+        if hit is not None and hit[1] is mgr:
+            return hit[2]
+    listed = ocfs2_health.pve_list(mgr, '/storage', timeout=API_TIMEOUT)
+    with _storage_looks_lock:
+        _storage_looks[cluster_id] = (time.monotonic(), mgr, listed)
+    return listed
+
+
+def on_ocfs2(cluster_id, storage, entry=None, mgr=None):
+    """Whether the PVE storage `storage` lies on an OCFS2 datastore. `entry`, its /storage
+    entry, lets a dir storage below a known mount count before a look found it. Without one,
+    a storage the database and the cache do not know is looked up in /storage while the
+    cluster has OCFS2 mounts at all (`mgr`, else the cluster's own manager): a dir storage
+    made below a mount since the last look is an OCFS2 target too. A storage list that cannot
+    be read counts as OCFS2 there: the caller then checks the copy as for any other, never
+    copies blind."""
     if not isinstance(storage, str) or not storage:
         return False
-    return storage in ocfs2_storages(cluster_id, [entry] if isinstance(entry, dict) else None)
+    if isinstance(entry, dict):
+        return storage in ocfs2_storages(cluster_id, [entry])
+    known, _whole = _storages_known(cluster_id)
+    if storage in known:
+        return True
+    if not known:
+        return False
+    # MK Dec 2026 - the local migration, the disk move and a full clone onto a named target
+    # pass no entry: a dir storage below a mount was taken for none until the next look
+    mgr = mgr if mgr is not None else cluster_managers.get(cluster_id)
+    if not _usable(mgr):
+        return False
+    listed = _storage_list(cluster_id, mgr)
+    if listed is None:
+        log.warning(f"[OCFS2] whether the storage {storage} of {cluster_id} is on OCFS2 could not be read; it is "
+                    f"taken for an OCFS2 target")
+        return True
+    entry = next((e for e in listed if e.get('storage') == storage), None)
+    return entry is not None and storage in ocfs2_storages(cluster_id, [entry])
 
 
 def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None, controller=False, scsihw=None):
@@ -922,6 +969,12 @@ def follow(cluster_id, upid, vmid, drives=None, why='copy'):
                         f"the auto-fix and the status")
         _follow.append({'cid': cluster_id, 'upid': upid, 'node': m.group(1), 'vmid': vmid, 'drives': only,
                         'at': _now(), 'why': why})
+    # MK Dec 2026 - and the hookscript of the VM start guard, where the copy left the VM on a datastore
+    try:
+        from pegaprox.core import ocfs2_vmguard
+        ocfs2_vmguard.guard_after(cluster_id, upid, vmid, why)
+    except Exception as e:
+        log.warning(f"[OCFS2] VM start guard of VM {vmid} after the {why} not followed: {e}")
     return True
 
 
@@ -1144,8 +1197,12 @@ def _run_autofix(budget, until=None):
         mgr = cluster_managers.get(cid)
         if not _usable(mgr) or _board.holder(('aio', cid)):
             continue
+        # MK Dec 2026 - past the time of the pass no cluster's task list is read any more: that
+        # read may go out to Proxmox VE. What is left waits for the next pass
+        if until is not None and _mono() > until:
+            break
         _note_tasks(cid, mgr)
-        if budget[0] <= 0 or (until is not None and _mono() > until):
+        if budget[0] <= 0:
             continue
         sd = _domain_storages(cid, by[cid])
         listed = _listed(cid, by[cid])
@@ -1325,7 +1382,7 @@ def fixable(cluster_id):
     return out
 
 
-def start_fix(cluster_id, guests=None, user='', ip=None):
+def start_fix(cluster_id, guests=None, user='', ip=None, vet=None):
     """Start the one-click fix: aio on the guests and drives `guests` names
     ([{'vmid': int, 'drives': [str]}], no drives for all listed ones of that VM), or on all
     the status lists for the domains PegaProx manages in the cluster when it is empty or None
@@ -1333,7 +1390,8 @@ def start_fix(cluster_id, guests=None, user='', ip=None):
     domain option on or off. Returns the job as ocfs2_state.get_job has it; GET .../jobs/<id>
     follows it. Raises FixRefused: 400 bad input, 403 code 'switched_off', 404 nothing
     managed here, 409 nothing to fix or a fix already running, 503 a standby or a cluster
-    that is not connected."""
+    that is not connected. vet(vmids): the caller's check of the VMs the fix would change,
+    those it picked from the status too; its text refuses with 403."""
     want = _parse_guests(guests)
     if not ocfs2_state.datastores_enabled():
         raise FixRefused(SWITCHED_OFF, 403, 'switched_off')
@@ -1361,6 +1419,9 @@ def start_fix(cluster_id, guests=None, user='', ip=None):
         targets, left = {v: listed[v] for v in keep}, max(0, len(listed) - FIX_MAX)
     if not targets:
         raise FixRefused('No VM is listed with a drive on io_uring', 409)
+    why = vet(sorted(targets)) if vet is not None else None
+    if why:
+        raise FixRefused(why, 403)
     job = nodejobs.Job(_board, 'aio-fix', user, ip)
     try:
         _board.register(job, [('aio', cluster_id)], lambda *_c: 'A fix of the aio settings runs in this cluster already')

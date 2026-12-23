@@ -187,7 +187,7 @@ Run it from a copy only root can write instead, taken from the release you run:
 
 ```sh
 d=$(mktemp -d)
-git clone --depth 1 --branch v1.5.1 https://github.com/PegaProx/project-pegaprox.git "$d/src"
+git clone --depth 1 --branch v1.6.0 https://github.com/PegaProx/project-pegaprox.git "$d/src"
 # the same files as in /opt/PegaProx? Any difference: find out why before going on
 cmp "$d/src/packaging/qnetd/pegaprox-qnetd-helper" /opt/PegaProx/packaging/qnetd/pegaprox-qnetd-helper
 sh "$d/src/packaging/qnetd/install.sh"
@@ -342,9 +342,9 @@ Press **Set up QDevice** next to the nodes of the cluster. PegaProx also suggest
 cluster with an even number of nodes and no QDevice shows a notice with that button (to
 administrators who may manage QNetd hosts; **Hide for 30 days** hides it for that
 cluster), and a rolling update that waits at the quorum gate of such a cluster offers it
-next to **Continue anyway** (not on the update page of the Corporate Redesigned layout,
-which has no such button) - once the QDevice is set up and connected, **Continue Update**
-passes the gate by itself.
+next to **Continue anyway**, on the update page of every layout (Corporate Redesigned has it
+since 1.6, when classic Corporate was retired) - once the QDevice is set up and connected,
+**Continue Update** passes the gate by itself.
 
 The setup is a wizard in three steps:
 

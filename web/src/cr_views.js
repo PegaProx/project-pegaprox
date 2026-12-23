@@ -135,9 +135,10 @@
             const now = opts && opts.now;
             const blank = { nodes: null, vms: null, cts: null, cpu: null, mem: null, storage: null, hardware: null, quorate: null };
             clusters.forEach(c => {
+                // LW Dec 2026 - paused by an admin: not connected on purpose, and not counted as offline.
+                // Paused comes first: a request on its way at the pause can still mark it connected
+                if (c.paused === true) { sum.paused++; per[c.id] = null; return; }
                 if (c.connected) sum.connected++;
-                // LW Dec 2026 - paused by an admin: not connected on purpose, and not counted as offline
-                if (c.paused === true) sum.paused++;
                 // an ESXi connection has no datacenter status and no nodes of this kind
                 if (!c.connected || c.cluster_type === 'esxi') { per[c.id] = null; return; }
                 sum.counted++;
@@ -363,14 +364,14 @@
             // status has a chip of its own while there is one
             const counts = useMemo(() => ({
                 all: rows.length,
-                online: rows.filter(x => x.c.connected && live(x)).length,
-                unread: rows.filter(x => x.c.connected && !live(x)).length,
+                online: rows.filter(x => !isPaused(x) && x.c.connected && live(x)).length,
+                unread: rows.filter(x => !isPaused(x) && x.c.connected && !live(x)).length,
                 offline: rows.filter(x => !x.c.connected && !isPaused(x)).length,
                 paused: rows.filter(isPaused).length,
                 alerts: rows.filter(x => x.alerts.length).length,
             }), [rows]);
-            const filter = useMemo(() => (show === 'online' ? x => x.c.connected && live(x)
-                : show === 'unread' ? x => x.c.connected && !live(x)
+            const filter = useMemo(() => (show === 'online' ? x => !isPaused(x) && x.c.connected && live(x)
+                : show === 'unread' ? x => !isPaused(x) && x.c.connected && !live(x)
                 : show === 'offline' ? x => !x.c.connected && !isPaused(x)
                 : show === 'paused' ? isPaused
                 : show === 'alerts' ? x => x.alerts.length > 0 : null), [show]);
@@ -669,6 +670,12 @@
                             </div>
                             <CrRecentOps canAudit={canAudit} authFetch={authFetch} events={recentEvents} clusters={clusters}
                                 onOpen={openCluster} />
+                            {/* LW Dec 2026 - linked mode: what the checks below read is this site's */}
+                            {clusters.some(c => c.fed) && (
+                                <p className="text-xs flex items-center gap-1.5" style={{ color: 'var(--color-text-secondary)' }} data-fed-overview-scope>
+                                    <span className="flex" style={{zoom: 0.7}}><Icons.Globe /></span>{t('linkedOverviewScope')}
+                                </p>
+                            )}
                             <GuestsWithoutBackup clusters={clusters} onSelectVm={onSelectVm} />
                             <StorageOverview clusters={clusters} />
                             <CephOverview clusters={clusters} onOpen={openIn && openIn('datacenter', 'ceph')} />

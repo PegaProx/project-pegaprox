@@ -207,3 +207,54 @@ def test_a_reboot_done_before_the_wait_began_counts(monkeypatch):
     task = _run_task(m)
     assert sent and task.status == 'completed', task.error
     assert task.back_online is True
+
+
+# -- the exit of the maintenance before the word completed (MK Dec 2026) ---------------------------
+
+def test_the_update_leaves_maintenance_before_it_says_completed(monkeypatch):
+    """A rolling update reads completed and starts its own exit: the worker's own, waiting for
+    an OCFS2 rejoin, ran beside it. The task says completed once its exit is over."""
+    m = _task_manager(monkeypatch, lambda ssh, cmd, task=None: (0, '', ''))
+    m.nodes_in_maintenance = {'n1': object()}
+    m._maint_exit_held = {}
+    seen = []
+
+    def leave(node, ocfs2='async'):
+        seen.append((task_ref[0].status, task_ref[0].phase))
+        m.nodes_in_maintenance.pop(node, None)
+        return True
+    m.exit_maintenance_mode = leave
+    task_ref = [UpdateTask('n1', reboot=True)]
+    PegaProxManager._perform_node_update(m, 'n1', task_ref[0])
+    task = task_ref[0]
+    assert seen and seen[0][0] != 'completed' and seen[0][1] == 'exit_maintenance', seen
+    assert task.status == 'completed' and task.phase == 'done' and task.maintenance_kept is None
+
+
+def test_an_update_whose_node_stays_in_maintenance_says_so(monkeypatch):
+    m = _task_manager(monkeypatch, lambda ssh, cmd, task=None: (0, '', ''))
+    m.nodes_in_maintenance = {'n1': object()}
+    m._maint_exit_held = {'n1': 'rejoin job 0123456789abcdef'}
+    m.exit_maintenance_mode = lambda node, ocfs2='async': False
+    task = _run_task(m)
+    assert task.status == 'completed'
+    assert task.maintenance_kept == 'rejoin job 0123456789abcdef'
+    assert task.to_dict()['maintenance_kept'] == 'rejoin job 0123456789abcdef'
+
+
+def test_a_reboot_the_node_refused_fails_the_update_and_is_not_waited_for(monkeypatch):
+    """The exec request of the reboot was refused on a login that stayed up: it counted as sent,
+    and the update waited for a reboot that never came."""
+    import paramiko
+    m = _task_manager(monkeypatch, lambda ssh, cmd, task=None: (1 if 'dpkg -s needrestart' in cmd else 0, '', ''))
+    channel = MagicMock()
+    channel.exec_command.side_effect = paramiko.SSHException('Channel closed.')
+    client = MagicMock()
+    client.exec_command.return_value = (MagicMock(), MagicMock(), MagicMock())
+    client.get_transport.return_value.open_session.return_value = channel
+    client.get_transport.return_value.is_active.return_value = True
+    m._ssh_connect = lambda ip, **kw: client
+    task = _run_task(m)
+    assert task.status == 'failed' and task.reboot_issued is False
+    assert task.reboot_not_sent and 'refused' in task.reboot_not_sent
+    assert task.back_online is False

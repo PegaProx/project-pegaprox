@@ -52,7 +52,7 @@ def migrations(monkeypatch):
     """Record what _migrate_vm_cross_cluster was handed instead of migrating."""
     calls = []
 
-    def _fake(src_mgr, tgt_mgr, vmid, vm_type, storage_map, net_map, target_vmid=None):
+    def _fake(src_mgr, tgt_mgr, vmid, vm_type, storage_map, net_map, target_vmid=None, **kw):
         calls.append({'vmid': vmid, 'storage_map': dict(storage_map or {}),
                       'net_map': dict(net_map or {})})
         return True, None
@@ -61,6 +61,10 @@ def migrations(monkeypatch):
     monkeypatch.setattr(sr, '_target_vmid_exists', lambda *a, **kw: False)
     monkeypatch.setattr(sr, '_broadcast_progress', lambda *a, **kw: None)
     monkeypatch.setattr(sr, '_fire_webhook', lambda *a, **kw: None)
+    # a failback reads the copy it brings home first (#806); these managers list nothing
+    import pegaprox.background.sr_fence as sr_fence
+    monkeypatch.setattr(sr, '_look_at_dr_copy', lambda plan, mgr, vmid: (
+        sr_fence.Site(plan['target_cluster'], mgr), {'vmid': vmid, 'node': 'pve1', 'status': 'running'}, None))
     return calls
 
 

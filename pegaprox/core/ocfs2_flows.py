@@ -69,6 +69,7 @@ _OP_MODULES = (
     'pegaprox.core.ocfs2_offline',
     'pegaprox.core.ocfs2_deadtime',
     'pegaprox.core.ocfs2_kq',
+    'pegaprox.core.ocfs2_vmguard',
 )
 _OP_MODULE_NAMES = ('OPS', 'PLANS', 'RUNNERS', 'PARAMS', 'BLOCKERS', 'NO_PASSWORD')
 # heartbeat LUNs a new domain may bring besides its first datastore LUN
@@ -123,6 +124,9 @@ TYPED_WRONG = 'typed: what the plan asks you to type, in its order'
 DEFAULT_PREALLOCATION = ocfs2_state.PREALLOC_DEFAULT
 DEFAULT_SNAPSHOT_MODE = 'internal'
 DEFAULT_RECLAIM = 'daily'
+# MK Dec 2026 - a datastore PegaProx makes or takes over gets barrier=1 on its fstab line: a
+# flush of a guest and the order of the journal then outlast a power loss of the array
+DEFAULT_WRITE_BARRIER = True
 # the Proxmox VE every domain node needs before volume chains may become the default of a new
 # datastore; unused while internal snapshots are the default
 CHAIN_DEFAULT_MIN_PVE = (9, 3, 0)
@@ -134,17 +138,39 @@ PREALLOC_TEXT = {
                 'clear of a kernel issue of growing images. A first write into empty space costs a little more that '
                 'way: measured on the lab on 06.12.2026, 16384 small writes took 17.8 to 19.0 s against 13.6 to 14.8 s '
                 'thin, and 128 KiB clusters with subclusters (the datastore option Subclusters) did not make them '
-                'faster. After a node crash, writes that allocate wait the whole dead time.',
+                'faster. After a node crash, writes that allocate wait the whole dead time, and until a kernel '
+                'carries its fix a write into empty space that the guest flushed can be lost on the node that '
+                'crashed: put guests that must not lose one, databases above all, on Written (full).',
     'off': 'Thin: a disk takes space as its guest writes and grows at the end of the image, the quickest way to new '
            'space on OCFS2. After a node crash, writes that allocate wait the whole dead time.',
     'falloc': 'Reserved (falloc): the datastore sets the whole size of a disk aside at once while the array stays '
               'thin, so the datastore cannot run full under a guest, and the image has its full length. On OCFS2 a '
               'first write into the reserved space costs about as much as with metadata: 18.3 s against 14.1 s thin '
-              'for 16384 small writes (06.12.2026). It still waits the whole dead time after a node crash.',
+              'for 16384 small writes (06.12.2026). It still waits the whole dead time after a node crash, and '
+              'until a kernel carries its fix a write into the reserved space that the guest flushed can be lost on '
+              'the node that crashed.',
     'full': 'Written (full): zeros are written when a disk is made, so the guest only overwrites and sees the short '
             'recovery pause after a node crash. Making a disk takes about 1.4 s per GiB on the test SAN, and the '
             'array allocates the whole size unless it detects zeros.',
 }
+# what write barriers keep and what they cost, as the lab measured it on 18.12.2026 (ZFS
+# volumes with sync=standard and no separate log device, every map and path "write back").
+# The plans of a new datastore and the datastore options say it; ratios, not promises
+BARRIER_TEXT = (
+    'Write barriers on (barrier=1 on the fstab line): every flush a guest sends and every journal commit '
+    'reach the array as a cache flush, so writes the guests flushed and the order of the journal outlast a '
+    'power loss of the array (not on a guest disk with cache=unsafe, which ignores the flushes of its guest). '
+    'That costs what a cache flush costs the array. Measured on the lab SAN on 18.12.2026, an array with a '
+    'volatile write cache: a 4 KiB write with a flush after each took three times as long (about 3460 against '
+    '1180 a second), 4 KiB writes into new space with an fdatasync after each came about 70 % fewer a second '
+    '(356 against 107), and a sequential writer that flushes every 64 MiB got a third of its speed (148 against '
+    '48 MB/s). A writer that never flushes pays nothing in speed, ext4 on the same LUN flushes the same by '
+    'default, and on an array that reports write through barriers cost nothing. Other arrays give other figures.')
+# what running without them risks where the array caches: the status, the refusal and the panel say it
+BARRIER_RISK = (
+    'Without write barriers (barrier=0, what OCFS2 mounts with by default) neither the flush of a guest nor a '
+    'journal commit reaches the array as a cache flush: on an array with a volatile write cache a write the '
+    'guest was told is stable, and the order of the journal, can be lost with a power loss of the array.')
 # what a thin disk risks on the kernels the lab ran: the plan says it, and sets thin only on the
 # admin's word (thin_ack)
 THIN_RISK = ('Thin disks grow at their end as their guests write. On the current kernels a growing image with '
@@ -813,8 +839,8 @@ def _plan_domain_create(p, reaches):
                   'stopped): log in the iSCSI targets, find every region LUN')
     p.step('o2cb', 'Write /etc/default/o2cb and domain.conf, systemctl enable --now o2cb on every node')
     p.step('verify', 'Check both file hashes and configfs on every node and every node heartbeating on every region')
-    p.step('datastore', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry, mount {sid} on every node '
-                        f'and probe it with O_DIRECT and io_uring')
+    p.step('datastore', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry (with barrier=1), mount '
+                        f'{sid} on every node and probe it with O_DIRECT and io_uring')
     _reclaim_plan(p, None, sid, reclaim)
     p.step('storage', f'Create the Proxmox VE directory storage {sid} ({mode} snapshots, preallocation {pre_mode})')
     p.step('retry', 'Enable the retry and trim timers, start the heartbeat watch')
@@ -1015,8 +1041,8 @@ def _plan_datastore_create(p, reaches):
     p.step('recheck', f'Check {wwid} again on every node of the domain, right before formatting')
     p.step('mkfs', f'Format {wwid} as {sid}: -b 4K -C 1M -T vmstore -J block64 -N {slots} for the domain {d["name"]}')
     p.step('superblock', 'Read the new filesystem back on every node')
-    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node '
-                    f'(the first PegaProx entry keeps /etc/fstab as {ocfs2_files.FSTAB_ORIG})')
+    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry (with barrier=1) on every '
+                    f'node (the first PegaProx entry keeps /etc/fstab as {ocfs2_files.FSTAB_ORIG})')
     p.step('mount', f'Enable and start pegaprox-ocfs2@{sid} on every node')
     p.step('probe', 'O_DIRECT and io_uring probe on every node')
     _reclaim_plan(p, d, sid, reclaim)
@@ -1058,6 +1084,7 @@ def _plan_datastore_import(p, reaches):
     sbs = _superblocks(p.ctx['mgr'], [n for n in nodes if online.get(n)], wwid)
     sb = _import_items(p, d, nodes, sbs, evidence[wwid]['size_bytes'], kept=kept)
     live = _import_where(p, nodes, probes, wwid, sid, (sb or {}).get('uuid'))
+    barrier = _import_barrier(p, probes, live, sid)
     _mountpoint_free(p, nodes, probes, sid, wwid)
     size = (sb or {}).get('fs_size_bytes')
     slots = (sb or {}).get('slots')
@@ -1074,7 +1101,7 @@ def _plan_datastore_import(p, reaches):
     # an adopted storage keeps its mode unless the plan names another; PVE's own default for
     # qcow2 on a directory is metadata
     had = (str((adopted or {}).get('preallocation') or '').strip() or 'metadata') if adopted is not None else None
-    pre, trim, reclaim = _store_options(p, mode, feats, default=had)
+    pre, trim, reclaim = _store_options(p, mode, feats, default=had, barrier=barrier)
     p.ctx.update(probes=probes, evidence=evidence, storages=storages, nodes=nodes, sb=sb, adopted=adopted, live=live,
                  features=feats, adopted_preallocation=had,
                  adopted_preallocation_set=bool(str((adopted or {}).get('preallocation') or '').strip()))
@@ -1086,8 +1113,10 @@ def _plan_datastore_import(p, reaches):
     p.basis.update(evidence={wwid: evidence[wwid]['fingerprint']},
                    superblocks={n: _sb_print(r) for n, r in sorted(sbs.items())}, live=live)
     p.step('superblock', f'Read the OCFS2 on {wwid} again on every node')
-    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node '
-                    f'(the first PegaProx entry keeps /etc/fstab as {ocfs2_files.FSTAB_ORIG})')
+    p.step('files', f"Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry "
+                    f"({'with' if barrier else 'without'} barrier=1) on every node (the first PegaProx entry keeps "
+                    f"/etc/fstab as {ocfs2_files.FSTAB_ORIG}); a node that has it mounted gets its entry once the "
+                    f"datastore is kept")
     p.step('mount', f'Enable and start pegaprox-ocfs2@{sid} on every node (a mounted node stays mounted)')
     p.step('probe', 'O_DIRECT probe on every node')
     _reclaim_plan(p, d, sid, reclaim)
@@ -1112,10 +1141,11 @@ def _features_of(sbs, nodes):
     return None
 
 
-def _store_options(p, snapshot_mode, features, default=None):
+def _store_options(p, snapshot_mode, features, default=None, barrier=DEFAULT_WRITE_BARRIER):
     """(preallocation, guest_trim, space_reclaim) of a datastore plan, its refusals and the
     trade-off of the mode chosen. default: the mode when the plan names none (an adopted
-    storage keeps its own)."""
+    storage keeps its own). barrier: its write barriers, what an import finds where it is
+    mounted (_import_barrier), else on."""
     pre = p.params.get('preallocation') or default or DEFAULT_PREALLOCATION
     trim = p.params.get('guest_trim')
     trim = ocfs2_eval.GUEST_TRIM_DEFAULT if trim is None else trim
@@ -1138,7 +1168,42 @@ def _store_options(p, snapshot_mode, features, default=None):
     if reclaim == 'off':
         p.add(_item('space_reclaim_off', 'info', 'No daily trim: what the guests free stays allocated on the array '
                                                  'until the trim is switched on again.'))
+    # a new datastore gets them; the datastore options turn them off, with the admin's word
+    p.facts['write_barrier'] = barrier
+    if barrier:
+        p.add(_item('write_barrier_planned', 'info', BARRIER_TEXT))
     return pre, trim, reclaim
+
+
+def _import_barrier(p, probes, live, sid):
+    """The write barriers an import gives the datastore: on, as every new one, unless it is in
+    use. Then it takes them over as its mounts run them, as it takes over a storage's
+    preallocation: an import changes no mount, and a failed one leaves the fstab line of a
+    datastore in use as it was. With barrier=1 on one of the mounts they are on, and the
+    mounts without keep running that way until a remount; the plan says either."""
+    if not live:
+        return DEFAULT_WRITE_BARRIER
+    mp = ocfs2_files.mountpoint(sid)
+    runs = {}
+    for n in live:
+        mt = (probes.get(n) or {}).get('mounts') or {}
+        m = next((x for x in mt.get('mounts') or () if x.get('target') == mp), None)
+        runs[n] = bool(m and (m.get('options') or {}).get('barrier'))
+    without = [n for n in live if not runs[n]]
+    if not any(runs.values()):
+        p.add(_item('write_barrier_kept_off', 'info',
+                    f"Mounted on {', '.join(live)} without write barriers: the import takes it over as it runs, "
+                    f"with an fstab line without barrier=1, and changes no mount. The status warns where the array "
+                    f"caches writes; Write barriers on in the datastore options then remounts it with barrier=1 "
+                    f"and leaves it mounted."))
+        return False
+    if without:
+        p.add(_item('write_barrier_after_import', 'info',
+                    f"Mounted on {', '.join(without)} without write barriers, which keep that mount: the fstab line "
+                    f"with barrier=1 takes effect there at the next mount, or at once with Write barriers on in the "
+                    f"datastore options, a remount that leaves it mounted. The status names a node that runs it "
+                    f"without them."))
+    return True
 
 
 def _reclaim_plan(p, d, sid, reclaim):
@@ -1354,7 +1419,14 @@ def _references(mgr, reads, nodes, sids, storages):
             got = reads.list(f"/nodes/{quote(n, safe='')}/storage/{quote(sid, safe='')}/content")
             if got is not None:
                 break
-        if got is None and not ocfs2_eval.storage_disabled(entry):
+        if got is None and ocfs2_eval.storage_disabled(entry):
+            # MK Dec 2026 - Proxmox VE lists nothing of a disabled storage: that is no proof
+            # that nothing is left on it (unattached disks, templates, backups)
+            items.append(_item('refs_unreadable', 'refusal',
+                               f'The storage {sid} is disabled in Proxmox VE, which lists no content of a disabled '
+                               f'storage, so whether volumes are left on it cannot be told: enable it and plan '
+                               f'again.'))
+        elif got is None:
             items.append(_item('refs_unreadable', 'refusal', f'The content of the storage {sid} could not be read.'))
         for v in got or ():
             if v.get('content') in ('images', 'rootdir', 'iso', 'vztmpl', 'backup', 'snippets', 'import'):
@@ -1464,6 +1536,16 @@ def _plan_datastore_mount(p, reaches):
     mp = ocfs2_files.mountpoint(sid)
     probes = _probe(p.ctx['mgr'], nodes, online, full=False)
     off = ocfs2_eval.offline_of(ds, {n: pr for n, pr in probes.items() if pr.get('readable')})
+    want = p.params.get('expect_hold')
+    if want is not None:
+        # MK Dec 2026 - the mount PegaProx starts on its own after a clean check: only for the hold
+        # whose check asked for it, while it still asks for the mount
+        p.basis['expect_hold'] = want
+        if not off or not off['held'] or off['id'] != want or off['remount'] is not True:
+            p.add(_item('hold_changed', 'refusal',
+                        f"{sid} is no longer held offline by the check that asked to mount it again (hold {want}): "
+                        f"nothing is mounted on its own; mount it by hand if it should be."))
+            return
     if off is not None and (off['held'] or off['running']):
         _plan_bring_back(p, d, ds, nodes, probes, storages, off, cnodes)
         return
@@ -1570,13 +1652,17 @@ def _plan_bring_back(p, d, ds, nodes, probes, storages, off, cnodes=None):
                f"fsck ended with exit {off['rc']}" if off['rc'] is not None else
                'fsck refused to run' if res.get('STATE') == 'refused' else 'fsck did not end')
         own = off.get('own_errors') if res.get('STATE') == 'done' else None
+        unread_own = bool(off.get('own_unread')) and res.get('STATE') == 'done'
         if own:
             why += f", but {ocfs2_eval.own_said(own)}"
+        elif unread_own:
+            why += ', but its log could not be read for errors fsck.ocfs2 printed of its own'
         # a run cut short is run again as it was; problems a check found want a repair, and a
         # repair that printed errors of its own a check that tells
         again = ('run the check again' if cut and off['mode'] == 'check' else
                  'run the repair again' if cut else
-                 'run a check' if own and off['mode'] == 'repair' else 'run a repair')
+                 'run a check' if (own or unread_own) and off['mode'] == 'repair' else
+                 'run the check again' if unread_own else 'run a repair')
         if p.params.get('release'):
             p.add(_item('fsck_not_clean', 'warning',
                         f'{why} on {off["node"]}: mounting a damaged filesystem can damage it further, and '
@@ -1682,8 +1768,9 @@ def _plan_scripts(p, reaches):
     p.basis.update(todo=todo, stamps={n: [(st or {}).get('version'), (st or {}).get('sha256')]
                                       for n, st in sorted(have.items())})
     if todo:
-        p.step('files', f"Write node scripts {b['version'] if b else '?'}, the fstab line of every datastore and "
-                        f"{ocfs2_files.RECLAIM_CONF} on {', '.join(todo)}; nothing is remounted")
+        p.step('files', f"Write node scripts {b['version'] if b else '?'}, the fstab line of every datastore, "
+                        f"{ocfs2_files.RECLAIM_CONF}, {ocfs2_files.JFENCE_CONF} and {ocfs2_files.VMLOCK_CONF} on "
+                        f"{', '.join(todo)}; nothing is remounted")
         p.step('reload', 'Reload systemd on those nodes')
         p.step('units', 'Enable ' + ', '.join(u for u, _m in ocfs2_files.NODE_UNITS) + ' there; restart '
                + ', '.join(u for u, m in ocfs2_files.NODE_UNITS if m == 'restart-on-update') + ' to run the new script')
@@ -1765,11 +1852,19 @@ class _Leased:
             return 1, '', why
         take = getattr(self._job, 'take_cover', None)
         token = take() if callable(take) else None
+        got = None
         try:
-            return self._shell.run(script, data=data, timeout=timeout, limit=limit)
+            got = self._shell.run(script, data=data, timeout=timeout, limit=limit)
+            return got
         finally:
             if token is not None:
-                self._job.uncover(token)
+                # MK Dec 2026 - past the deadline (124) or with the login gone (255) the command
+                # may run on there: its cover stays until its deadline
+                keep = getattr(self._job, 'keep_cover', None)
+                if (not isinstance(got, (tuple, list)) or not got or got[0] in (124, 255)) and callable(keep):
+                    keep(token)
+                else:
+                    self._job.uncover(token)
 
     def close(self):
         self._shell.close()
@@ -1997,10 +2092,17 @@ def _open(run, mgr, nodes):
     return _leased(run, shells)
 
 
-def _end(run, trail, step, message, action, what, extra=''):
-    """A job that failed at `step`: log it, take back what it did, audit, end the row."""
+def _end(run, trail, step, message, action, what, extra='', before_finish=None):
+    """A job that failed at `step`: log it, take back what it did, audit, end the row.
+    before_finish(): what still has to happen under the job's claim after the rollback."""
     run.log(step, 'failed', message)
     rolled = trail.roll_back() if trail and trail.undo else None
+    if before_finish is not None:
+        try:
+            before_finish()
+        except Exception as e:
+            log.error(f"[OCFS2] job {run.id}: the step after its rollback broke off: {type(e).__name__}: {e}",
+                      exc_info=True)
     kept = ''
     if trail and trail.formatted:
         kept = f" {', '.join(trail.formatted)} now carr{'ies' if len(trail.formatted) == 1 else 'y'} an OCFS2 " \
@@ -2291,6 +2393,8 @@ def run_domain_create(run, plan):
         run.check(step)
         b = plan.ctx['bundle']
         files = ocfs2_files.bundle_files(b)
+        files.update(jfence_file())
+        files.update(vmlock_file())
         base = ocfs2_files.cluster_conf(name, rows, [])
         files[ocfs2_files.CLUSTER_CONF] = base
         # no region UUID before the mkfs below: format 1 until o2cb gets the real one
@@ -2411,7 +2515,8 @@ def run_domain_create(run, plan):
 
         # the first datastore: its files and mount after o2cb, its storage last
         row = {'storeid': sid, 'wwid': data, 'fs_uuid': uuids[data], 'size_bytes': fs_size,
-               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM)}
+               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM),
+               'write_barrier': f.get('write_barrier', DEFAULT_WRITE_BARRIER)}
         step = 'datastore'
         run.check(step)
         _mount_all(run, trail, shells, nodes, sid, row, name)
@@ -2437,7 +2542,7 @@ def run_domain_create(run, plan):
                  'cluster_size': DATA_CLUSTER, 'size_bytes': fs_size, 'localalloc_mb': f['localalloc_mb'],
                  'snapshot_mode': f['snapshot_mode'], 'preallocation': pre,
                  'guest_trim': bool(f.get('guest_trim', ocfs2_eval.GUEST_TRIM_DEFAULT)),
-                 'space_reclaim': row['space_reclaim'], 'fs_features': feats}
+                 'space_reclaim': row['space_reclaim'], 'fs_features': feats, 'write_barrier': row['write_barrier']}
         a = plan.ctx['region_arrays'].get(data) or {}
         if a.get('key'):
             store.update(array_key=a['key'], array_source='admin' if p.get('array') else 'probe')
@@ -2487,6 +2592,8 @@ def _domain_reinstall(run, shells, nodes, d, b):
     """Put a domain's files, units and o2cb back on `nodes`, from the database."""
     def fn():
         files = ocfs2_files.bundle_files(b)
+        files.update(jfence_file())
+        files.update(vmlock_file())
         files.update(ocfs2_files.domain_files(d, d.get('targets') or [], ha_maintenance=d.get('ha_maintenance', True),
                                               held=d.get('held') or []))
         res = _install(run, 'rollback', shells, nodes, files=files)
@@ -2709,6 +2816,20 @@ def conf_format(stamps, shipped):
     return 2 if stamps and all(ocfs2_eval.stamp_current(st, shipped) for st in stamps) else 1
 
 
+def jfence_file():
+    """{JFENCE_CONF: text} with the journal fence switch as it is now, for every write of the
+    node scripts: a node that lacks the file fences, so off has to be written. Raises
+    Ocfs2StateError when the switch cannot be read."""
+    return {ocfs2_files.JFENCE_CONF: ocfs2_files.jfence_conf(ocfs2_state.journal_fence_on())}
+
+
+def vmlock_file():
+    """{VMLOCK_CONF: text} with the VM start guard switch as it is now, written with jfence_file()
+    and for the same reason: a node without the file guards. Raises Ocfs2StateError when the
+    switch cannot be read."""
+    return {ocfs2_files.VMLOCK_CONF: ocfs2_files.vmlock_conf(ocfs2_state.vm_start_guard_on())}
+
+
 def units_up(modes=None):
     """Unit actions that bring the units of ocfs2_files.NODE_UNITS (those of `modes`, all by
     default) up as their mode says."""
@@ -2839,11 +2960,13 @@ def _wrote(res, key, results):
     return not res.get('ok')
 
 
-def _mount_all(run, trail, shells, nodes, sid, row, cluster, live=()):
-    """conf, fstab, unit and mount on every node. The undo takes back what this job made and
-    nothing else: a node in `live` had the datastore mounted before (an import of one in
-    use) and keeps all of it, elsewhere an entry the installer left unchanged stays, and
-    the unit goes off only where the job wrote the conf."""
+def _mount_all(run, trail, shells, nodes, sid, row, cluster, live=(), live_line=True):
+    """conf, fstab, unit and mount on every node; {node: the answer of its mount step}. The
+    undo takes back what this job made and nothing else: a node in `live` had the datastore
+    mounted before (an import of one in use, a node added with it mounted) and keeps all of
+    it, elsewhere an entry the installer left unchanged stays, and the unit goes off only
+    where the job wrote the conf. live_line False: a node in `live` gets no fstab line here,
+    an import writes it there once the datastore is kept (_live_lines)."""
     conf, line = ocfs2_files.datastore_files(cluster, row)
     path = ocfs2_files.datastore_conf_path(sid)
     unit = ocfs2_files.mount_unit(sid)
@@ -2855,7 +2978,10 @@ def _mount_all(run, trail, shells, nodes, sid, row, cluster, live=()):
     trail.add(f'{sid} unmounted where this job mounted it', _undo_unmount(shells, made['mount'], sid))
     trail.add(f'{unit} disabled where this job set it up', _undo_units(
         shells, made['unit'], [f'disable:{unit}', 'daemon-reload'], 'unit'))
-    res = _install(run, 'files', shells, nodes, files=conf, fstab_set={sid: line})
+    held = [] if live_line else [n for n in nodes if n in live]
+    res = _install(run, 'files', shells, [n for n in nodes if n not in held], files=conf, fstab_set={sid: line})
+    if held:
+        res.update(_install(run, 'files', shells, held, files=conf))
     for n, r in sorted(res.items()):
         if n in live:
             continue
@@ -2872,6 +2998,28 @@ def _mount_all(run, trail, shells, nodes, sid, row, cluster, live=()):
     # nothing answers 'already'
     made['mount'].extend(n for n, r in sorted(res.items()) if n not in live and not r.get('already'))
     _require(run, 'mount', res, f'{sid} mounted')
+    return res
+
+
+def _live_lines(run, shells, nodes, sid, row, cluster):
+    """The fstab line of an imported datastore on the nodes that had it mounted, once it is
+    kept. '' when each took it, else what is left; never raises, the datastore is kept."""
+    if not nodes:
+        return ''
+    try:
+        line = ocfs2_files.datastore_files(cluster, row)[1]
+        res = _install(run, 'fstab', shells, nodes, fstab_set={sid: line})
+        bad = [f"{n} ({r.get('error') or 'failed'})" for n, r in sorted(res.items()) if not r.get('ok')]
+    except Exception as e:
+        log.error(f"[OCFS2] job {run.id}: the fstab lines of {sid} broke off: {type(e).__name__}: {e}", exc_info=True)
+        bad = [f"{', '.join(nodes)} ({type(e).__name__} - see the PegaProx log)"]
+    if not bad:
+        run.log('fstab', 'ok', f"fstab line of {sid} on {', '.join(nodes)}, which had it mounted")
+        return ''
+    text = (f"the fstab line of {sid} may still be the one from before on {', '.join(bad)}; Update node scripts "
+            f"writes it as the datastore has it")
+    run.log('fstab', 'failed', text)
+    return text
 
 
 def _fstab_orig_left(run, step, res):
@@ -2976,7 +3124,8 @@ def run_datastore_create(run, plan):
         run.log(step, 'ok', f'Every node reads {uuid} of {d["name"]} ({_gib(fs_size)})')
 
         row = {'storeid': sid, 'wwid': wwid, 'fs_uuid': uuid, 'size_bytes': fs_size,
-               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM)}
+               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM),
+               'write_barrier': f.get('write_barrier', DEFAULT_WRITE_BARRIER)}
         step = 'files'
         run.check(step)
         _mount_all(run, trail, shells, nodes, sid, row, d['name'])
@@ -2997,9 +3146,13 @@ def run_datastore_create(run, plan):
                                      cluster_size=DATA_CLUSTER, size_bytes=fs_size, localalloc_mb=f['localalloc_mb'],
                                      snapshot_mode=mode, preallocation=pre,
                                      guest_trim=bool(f.get('guest_trim', ocfs2_eval.GUEST_TRIM_DEFAULT)),
-                                     space_reclaim=row['space_reclaim'], fs_features=feats, created_by=run.user,
+                                     space_reclaim=row['space_reclaim'], fs_features=feats,
+                                     write_barrier=row['write_barrier'], created_by=run.user,
                                      targets=_new_targets(plan, d))
         run.log(step, 'ok', f'Datastore {sid} kept')
+        # MK Dec 2026 - from here the datastore is complete and in the database: nothing of it is
+        # taken back, a region change that fails ends the job partial
+        _kept(trail, sid)
         _raise_plan_nodes(run, d, f.get('plan_nodes'))
         failed = _store_regions_run(run, plan, shells, d)
         _audit(run, 'ocfs2.datastore.create', f'{what} created ({slots} slots, {mode} snapshots, '
@@ -3042,12 +3195,21 @@ def run_datastore_import(run, plan):
 
         pre = f.get('preallocation') or DEFAULT_PREALLOCATION
         row = {'storeid': sid, 'wwid': wwid, 'fs_uuid': sb['uuid'], 'size_bytes': sb['fs_size_bytes'],
-               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM)}
-        # where it is in use, a failure later leaves the datastore as it found it
-        live = set(plan.ctx['live']) | {m for x in sbs.values() for m in x.get('mounted_on') or ()}
+               'localalloc_mb': f['localalloc_mb'], 'space_reclaim': f.get('space_reclaim', DEFAULT_RECLAIM),
+               'write_barrier': f.get('write_barrier', DEFAULT_WRITE_BARRIER)}
+        # where it is in use, a failure later leaves the datastore as it found it: such a node
+        # gets its fstab line only once the datastore is kept
+        live = sorted((set(plan.ctx['live']) | {m for x in sbs.values() for m in x.get('mounted_on') or ()})
+                      & set(nodes))
         step = 'files'
         run.check(step)
-        _mount_all(run, trail, shells, nodes, sid, row, d['name'], live=live & set(nodes))
+        mounts = _mount_all(run, trail, shells, nodes, sid, row, d['name'], live=set(live), live_line=False)
+        # MK Dec 2026 - the plan took the barriers over from the mounts: one switched on since
+        # would lose them at its next mount with a line without
+        on = [n for n in live if (mounts.get(n) or {}).get('barrier')] if not row['write_barrier'] else []
+        if on:
+            raise nodejobs.StepFailed('mount', f"{sid} runs with write barriers on {', '.join(on)} now, the plan found "
+                                               f"no mount with them: make a new plan")
 
         step = 'probe'
         _probe_step(run, shells, nodes, sid, False)
@@ -3080,11 +3242,14 @@ def run_datastore_import(run, plan):
                                      localalloc_mb=f['localalloc_mb'], snapshot_mode=mode, preallocation=pre,
                                      guest_trim=bool(f.get('guest_trim', ocfs2_eval.GUEST_TRIM_DEFAULT)),
                                      space_reclaim=row['space_reclaim'], fs_features=plan.ctx.get('features') or '',
-                                     created_by=run.user, targets=_new_targets(plan, d),
+                                     write_barrier=row['write_barrier'], created_by=run.user,
+                                     targets=_new_targets(plan, d),
                                      adopt=bool(plan.ctx.get('adopt_region')))
         run.log(step, 'ok', f'Datastore {sid} kept')
+        _kept(trail, sid)
+        unlined = _live_lines(run, shells, live, sid, row, d['name'])
         _raise_plan_nodes(run, d, plan.facts.get('plan_nodes'))
-        failed = _store_regions_run(run, plan, shells, d)
+        failed = '; '.join(x for x in (unlined, _store_regions_run(run, plan, shells, d)) if x)
         _audit(run, 'ocfs2.datastore.import', f"{what} taken over ({sb['slots']} slots, {mode} snapshots)"
                + (f'; {failed}' if failed else ''))
         run.finish('partial' if failed else 'done', f'Datastore {sid} taken over; {failed}' if failed else '')
@@ -3202,13 +3367,24 @@ def _raise_plan_nodes(run, d, plan_nodes):
                                   f'for its planned nodes ({type(e).__name__})')
 
 
+def _kept(trail, sid):
+    """The rollback scope of a datastore job ends with its row in the database."""
+    trail.undo = []
+    trail.settled = f'the datastore {sid} is kept'
+
+
 def _store_regions_run(run, plan, shells, d):
     """The region change a datastore plan holds, once its row is in the database; '' when it
-    went through or none was planned, else what failed."""
+    went through or none was planned, else what failed. Never raises: the datastore is kept
+    either way."""
     from pegaprox.core import ocfs2_regions
     if not plan.ctx.get('region_change'):
         return ''
-    after = ocfs2_state.get_domain(d['name'], run.cluster_id)
+    try:
+        after = ocfs2_state.get_domain(d['name'], run.cluster_id)
+    except Exception as e:
+        log.warning(f"[OCFS2] domain {d['name']} unreadable for the region change: {type(e).__name__}: {e}")
+        return f'its heartbeat region change did not run: the domain could not be read again ({type(e).__name__})'
     if after is None:
         return 'its heartbeat region change did not run: the domain is gone from the database'
     return ocfs2_regions.run_datastore_add(run, plan, shells, after)
@@ -3415,6 +3591,8 @@ def run_scripts_update(run, plan):
         run.check('files')
         files = ocfs2_files.bundle_files(b)
         files[ocfs2_files.RECLAIM_CONF] = ocfs2_files.reclaim_conf(d['datastores'])
+        files.update(jfence_file())
+        files.update(vmlock_file())
         # the fstab lines as this version renders them; where a node has them already the
         # installer answers unchanged
         fstab = {s['storeid']: ocfs2_files.datastore_files(d['name'], s)[1] for s in d['datastores']}
