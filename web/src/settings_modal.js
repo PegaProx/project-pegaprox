@@ -9117,7 +9117,8 @@
                                             }
                                             // the sealed fields: a line for each kind of value left
                                             const fieldsBefore = rows.length;
-                                            const fieldsPq = fl.post_quantum ?? (fl.cipher === 'AES-256-GCM' && !count(fl.legacy_left) && !count(fl.undecryptable));
+                                            const fieldsPq = fl.post_quantum ?? (fl.cipher === 'AES-256-GCM' && !count(fl.legacy_left) && !count(fl.undecryptable)
+                                                && !count(fl.plaintext_left) && !count(fl.unread));
                                             if (fieldsPq === true) {
                                                 good(t('atRestFields'), fl.cipher || 'AES-256-GCM');
                                             } else {
@@ -9127,6 +9128,13 @@
                                                         { n: count(fl.legacy_left) }));
                                                 }
                                                 if (count(fl.undecryptable)) warn(t('atRestFields'), fill('atRestFieldsUndecryptable', { n: count(fl.undecryptable) }));
+                                                // LW Dec 2026 - each kind on its own line, in the words of the language: values an
+                                                // old version stored in the clear, and places the start could not read
+                                                if (count(fl.plaintext_left)) {
+                                                    warn(t('atRestFields'), fill((fl.reason_args || {}).standby ? 'atRestFieldsPlainStandby' : 'atRestFieldsPlain',
+                                                        { n: count(fl.plaintext_left) }));
+                                                }
+                                                if (count(fl.unread)) warn(t('atRestFields'), fill('atRestFieldsUnread', { n: count(fl.unread) }));
                                                 if (rows.length === fieldsBefore && fl.post_quantum === false && fl.reason) warn(t('atRestFields'), fl.reason);
                                             }
                                             // where the master key comes from, by the key store's names for it
