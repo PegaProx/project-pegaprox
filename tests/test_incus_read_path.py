@@ -218,6 +218,18 @@ def test_a_member_load_that_was_not_measured_is_no_reading_for_the_node_and_clus
     assert said[0] == "cpu of node 'incus1' is not measured right now", said
     assert said[1] == 'the CPU of a node of this cluster is not measured right now', said
     assert 'not measured' not in said[2], said
+    # and no reading either way: an open incident of the two is not closed by the grace as
+    # if it had recovered (_sla_unknown), the memory rule's is judged as before
+    keys = {f'inc-n1:{CID}:node:incus1:cpu', f'inc-c1:{CID}:cluster:{CID}:cpu'}
+    assert keys <= alerts._sla_unknown, alerts._sla_unknown
+    assert f'inc-n2:{CID}:node:incus1:memory' not in alerts._sla_unknown
+    # measured again: a reading decides once more
+    lab.clear_faults()
+    for _ in range(3):
+        clock.t += 15
+        assert mgr.refresh_cache(force=True)
+    reasons()
+    assert not keys & alerts._sla_unknown, alerts._sla_unknown
 
 
 def test_a_member_load_that_was_not_measured_is_a_gap_in_its_chart(mgr, lab, clock):

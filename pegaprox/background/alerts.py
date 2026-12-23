@@ -476,7 +476,7 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
         # Get current value
         current_value = None
         target_name = target_id
-        sla_note, no_value = None, None
+        sla_note, no_value, not_measured = None, None, False
 
         if cluster_id not in cluster_managers:
             _record_eval(alert_id, reason=f"cluster '{cluster_id}' not loaded (have: {sorted(cluster_managers.keys())})",
@@ -501,6 +501,7 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                         # MK Dec 2026 - an Incus member whose guests gave no fresh rate has a 0
                         # there that is no reading: the average of the cluster is none either (#542)
                         no_value = 'the CPU of a node of this cluster is not measured right now'
+                        not_measured = True
                     elif metric == 'cpu' and online:
                         current_value = sum(n.get('cpu_percent', 0) for n in online) / len(online)
                     elif metric == 'memory':
@@ -560,6 +561,7 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                     node_summary = manager.get_node_summary(target_id) or {}
                     if metric == 'cpu' and node_summary.get('load_unread'):
                         no_value = f"cpu of node '{target_id}' is not measured right now"
+                        not_measured = True
                     elif metric == 'cpu':
                         current_value = node_summary.get('cpu', 0) * 100
                     elif metric == 'memory':
@@ -601,6 +603,7 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                     # metrics went stale, no rate yet): the 0 there is no reading (#542)
                     if res is not None and metric in (res.get('unmeasured') or ()):
                         no_value = f"{metric} of {target_type} '{target_id}' is not measured right now"
+                        not_measured = True
                         target_name = res.get('name', target_id)
                     elif res is not None:
                         if metric == 'cpu':
@@ -622,6 +625,10 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
             # MK Dec 2026 - backups that were not read are not known to be in order: an open
             # breach is not resolved by them (_sla_unknown)
             _sla_look(alert_key, current_value, no_value, operator, threshold, unknown)
+        if not_measured:
+            # a load that was not measured is no reading either way: an open incident stays
+            # until a reading clears it, not closed by the grace as if it had recovered (#542)
+            unknown.add(alert_key)
         if current_value is None:
             _record_eval(alert_id, reason=no_value or f"metric '{metric}' returned no value for {target_type} '{target_id}'",
                          cluster_id=cluster_id, metric=metric, target_type=target_type, target_id=target_id)

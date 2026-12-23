@@ -577,6 +577,10 @@ def _nonpve_storage_totals(mgr, out):
                 name = f'{key[0]} ({key[1][:8]})'
                 if name in taken:
                     name = f'{key[0]} ({key[1]})'
+                n = 2
+                while name in taken:
+                    # a label that reads like the whole uuid too: numbered on
+                    name, n = f'{key[0]} ({key[1]}) #{n}', n + 1
                 taken.add(name)
         out[name] = dict(v, pct=round(v['used'] / v['total'] * 100, 1))
 
