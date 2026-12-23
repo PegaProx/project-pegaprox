@@ -1794,7 +1794,8 @@ def _resolve_pve_node_ip(pve_mgr, node_name):
     # forward can stand for several nodes (manager.node_for_address). For a node of the
     # cluster only, the name comes with the request: the entry of a node that left
     # would get this cluster's login
-    configured = pve_mgr.configured_host(node_name)
+    in_map = getattr(pve_mgr, 'configured_host', None)
+    configured = in_map(node_name) if callable(in_map) else None
     if configured:
         return configured
     try:
