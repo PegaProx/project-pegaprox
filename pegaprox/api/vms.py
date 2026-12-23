@@ -10493,8 +10493,12 @@ def _replace_refusal(source_mgr, source_node, vm_type, target_mgr, target_node, 
 # #174 aderumier — incremental cross-cluster replication (RBD)
 # ============================================================================
 
-def _xcincr_node_ip(mgr, node):
+def _xcincr_node_ip(mgr, node, own=False):
     """Resolve a cluster node name to an IP for SSH (cluster/status), or None.
+
+    `own`: for a member that node_endpoints gives an address of its own, that one, the
+    address PegaProx reaches it at. Without it the address the node reports, which is
+    what the transfer network check and the pin of a transfer address go by.
 
     MK Sep 2026 — this used to hand the name straight back when cluster/status did not
     list it. The name comes off the stored replication job, where it was supplied when
@@ -10509,6 +10513,10 @@ def _xcincr_node_ip(mgr, node):
         if r.status_code == 200:
             for it in r.json().get('data', []):
                 if it.get('type') == 'node' and it.get('name') == node and it.get('ip'):
+                    if own:
+                        configured = node_endpoint_of(getattr(mgr, 'config', None), node).get('host')
+                        if configured:
+                            return configured
                     return it['ip']
     except Exception:
         pass
@@ -10556,10 +10564,11 @@ def _xcincr_ssh(mgr, node, job_id):
         logging.warning(f"[XCINCR] Job {job_id}: transfer address {via} of {node} not used "
                         f"({failure.get('kind') or 'error'}: {failure.get('detail') or 'no connection'}) - "
                         f"relaying over its management address {mgmt_ip}")
-    # an address configured for the node goes with its own port; the reported one with
-    # the cluster's (ssh_port_of), the forward in front of it is not the node
-    own = node_endpoint_of(getattr(mgr, 'config', None), node).get('host')
-    return mgr._ssh_connect(own or mgmt_ip, node=node)
+    # a member reached at an address of its own (node_endpoints) is dialled there with
+    # its own port, the address it reports with the cluster's (ssh_port_of)
+    if node_endpoint_of(getattr(mgr, 'config', None), node).get('host'):
+        mgmt_ip = _xcincr_node_ip(mgr, node, own=True)
+    return mgr._ssh_connect(mgmt_ip, node=node) if mgmt_ip else None
 
 
 def _xcincr_rbd_pool(ssh, storage):

@@ -153,7 +153,7 @@ def _rbd_cmd(manager, node_ip, args, timeout=30, expect_json=True, node=None):
     """
     ssh = None
     if not node_ip:
-        # fallback — raw IP for SSH, not bracketed, on the cluster's port: the node's own
+        # fallback - raw IP for SSH, not bracketed, on the cluster's port: the node's own
         # port is not the cluster host's
         node_ip, node = manager.raw_host, None
     try:
