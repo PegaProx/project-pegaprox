@@ -173,6 +173,22 @@ def test_the_connection_check_names_the_password_the_login_sent(own, offered):
         ('node01', 'OK', 'node'), ('node02', 'OK', 'node')]
 
 
+def test_a_migration_leg_logs_in_as_the_node_on_its_port(own):
+    """The three legs of the cross-hypervisor migrations pick their login in one place,
+    the password and the port for the same node at the same address."""
+    import ast
+    import inspect
+    from pegaprox.core import xhm
+    m = _mgr(NAT)
+    assert xhm._pve_login(m, PUBLIC, 'node01') == ('root', PW_1, '', 2201)
+    assert xhm._pve_login(m, PUBLIC, 'node02') == ('root', PW_2, '', 2202)
+    tree = ast.parse(inspect.getsource(xhm))
+    picks = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+             for c in ast.walk(f) if isinstance(c, ast.Call)
+             and getattr(c.func, 'id', None) in ('ssh_password_to', 'ssh_port_of')}
+    assert picks == {'_pve_login'}
+
+
 def test_the_api_login_at_the_forward_sends_the_password_of_the_node_on_its_port(own):
     for node in ('node01', 'node02'):
         node_creds.note_address(CID, node, PUBLIC)

@@ -819,10 +819,7 @@ def _run_xcpng_to_pve(task):
                                    + _volumes_left(task, imported_volumes))
                     return
 
-                pve_user = node_login(tgt_mgr.config)
-                pve_pass = ssh_password_to(tgt_mgr, pve_host, task.target_node)
-                pve_key = getattr(tgt_mgr.config, 'ssh_key', '')
-                pve_port = ssh_port_of(tgt_mgr.config, task.target_node, pve_host)
+                pve_user, pve_pass, pve_key, pve_port = _pve_login(tgt_mgr, pve_host, task.target_node)
 
                 ssh = _connect_ssh(pve_host, pve_user, pve_pass,
                                    key_path=pve_key, port=pve_port,
@@ -1373,10 +1370,7 @@ def _run_pve_to_xcpng(task):
             try:
                 # read per disk, before the export starts: no session of an earlier disk
                 session_ref = _xcp_session_ref(task.target_cluster, tgt_mgr)
-                pve_user = node_login(src_mgr.config)
-                pve_pass = ssh_password_to(src_mgr, pve_host, task.source_node)
-                pve_key = getattr(src_mgr.config, 'ssh_key', '')
-                pve_port = ssh_port_of(src_mgr.config, task.source_node, pve_host)
+                pve_user, pve_pass, pve_key, pve_port = _pve_login(src_mgr, pve_host, task.source_node)
 
                 ssh = _connect_ssh(pve_host, pve_user, pve_pass,
                                    key_path=pve_key, port=pve_port,
@@ -1779,6 +1773,16 @@ def _next_pve_vmid(pve_mgr):
     except Exception as e:
         logger.warning(f"nextid lookup on {pve_mgr.host} failed: {e}")
     return None
+
+
+def _pve_login(pve_mgr, host, node):
+    """(user, password, key, port) a migration leg logs in to the Proxmox VE node `node`
+    at `host` with. One place for the three legs: the password and the port are picked
+    for the same node at the same address, and behind one forward for several nodes the
+    port is what names the node."""
+    cfg = pve_mgr.config
+    return (node_login(cfg), ssh_password_to(pve_mgr, host, node),
+            getattr(cfg, 'ssh_key', ''), ssh_port_of(cfg, node, host))
 
 
 def _resolve_pve_node_ip(pve_mgr, node_name):
@@ -2496,10 +2500,7 @@ def _run_esxi_to_pve(task):
         if not validate_ssh_user(esxi_user):
             task.set_phase('failed', 'The SSH user of the ESXi source is not a valid user name')
             return
-        pve_user = node_login(tgt_mgr.config)
-        pve_pass = ssh_password_to(tgt_mgr, pve_host, task.target_node)
-        pve_key = getattr(tgt_mgr.config, 'ssh_key', '')
-        pve_port = ssh_port_of(tgt_mgr.config, task.target_node, pve_host)
+        pve_user, pve_pass, pve_key, pve_port = _pve_login(tgt_mgr, pve_host, task.target_node)
 
         imported_volumes = []
         mount_base = f"{task.scratch}/mnt"
