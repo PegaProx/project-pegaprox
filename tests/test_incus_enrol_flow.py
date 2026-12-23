@@ -7,6 +7,7 @@ works and was stored.
 import base64
 import datetime
 import json
+import ssl
 
 import pytest
 
@@ -204,6 +205,72 @@ def test_a_restricted_rotation_that_cannot_be_stored_puts_the_old_certificate_ba
     try:
         with pytest.raises(RuntimeError):
             idn.rotate(old, persist=lambda new: (_ for _ in ()).throw(RuntimeError('disk full')))
+        assert list(fake.trusted) == [res.identity.fingerprint]
+        assert old.server()['auth'] == 'trusted'
+    finally:
+        old.close()
+
+
+# MK Dec 2026 - what fails before the swap changes nothing, a swap whose answer was lost is
+# undone like one that failed later
+
+@pytest.mark.parametrize('restricted', [False, True])
+def test_a_new_client_that_cannot_be_built_leaves_the_trust_store_alone(fake, monkeypatch, restricted):
+    if restricted:
+        fake.add_project('tenant-a')
+    res, old = _enrolled(fake, **({'restricted': True, 'projects': ['tenant-a']} if restricted else {}))
+
+    def broken(client, identity):
+        raise ssl.SSLError('the new pair does not load')
+    monkeypatch.setattr(idn, '_twin', broken)
+    try:
+        fake.clear_calls()
+        with pytest.raises(ssl.SSLError):
+            idn.rotate(old)
+        assert list(fake.trusted) == [res.identity.fingerprint]
+        assert not fake.calls_to('/1.0/certificates', 'POST') and not fake.calls_to(None, 'PATCH')
+        assert old.server()['auth'] == 'trusted'
+    finally:
+        old.close()
+
+
+def _lose_the_answer(monkeypatch, method):
+    """The first call of `method` goes through in Incus, its answer is lost."""
+    real = getattr(IncusClient, method)
+    lost = []
+
+    def call(self, path, body=None, **kw):
+        out = real(self, path, body, **kw)
+        if not lost and path.startswith('/1.0/certificates'):
+            lost.append(path)
+            raise IncusError(f'The connection to Incus broke while reading {method.upper()} {path}',
+                             code='INCUS_UNREACHABLE')
+        return out
+    monkeypatch.setattr(IncusClient, method, call)
+    return lost
+
+
+def test_a_restricted_swap_whose_answer_was_lost_puts_the_old_certificate_back(fake, monkeypatch):
+    fake.add_project('tenant-a')
+    res, old = _enrolled(fake, restricted=True, projects=['tenant-a'])
+    lost = _lose_the_answer(monkeypatch, 'patch')
+    try:
+        with pytest.raises(IncusError):
+            idn.rotate(old, persist=lambda new: pytest.fail('persisted an identity of a failed swap'))
+        assert lost
+        assert list(fake.trusted) == [res.identity.fingerprint]
+        assert old.server()['auth'] == 'trusted'
+    finally:
+        old.close()
+
+
+def test_an_added_certificate_whose_answer_was_lost_is_taken_back(fake, monkeypatch):
+    res, old = _enrolled(fake)
+    lost = _lose_the_answer(monkeypatch, 'post')
+    try:
+        with pytest.raises(IncusError):
+            idn.rotate(old, persist=lambda new: pytest.fail('persisted an identity of a failed add'))
+        assert lost
         assert list(fake.trusted) == [res.identity.fingerprint]
         assert old.server()['auth'] == 'trusted'
     finally:

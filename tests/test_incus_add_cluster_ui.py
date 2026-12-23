@@ -262,6 +262,29 @@ def test_runtime_a_token_is_required_on_the_token_way(open_app):
     assert not app.errors, app.errors
 
 
+def test_runtime_a_blank_token_is_refused_with_a_message(open_app):
+    """LW Dec 2026 - blanks passed `required`, the trim dropped them and the submit did nothing at all:
+    the field refuses them with a message of its own, the way the browser refuses an empty one."""
+    app = open_app(role='standalone', layout='modern', clusters=[CLUSTER], extra={ADD: (201, ADDED)})
+    page = _open_incus_tab(app)
+    _fill(page)
+    page.locator('[data-incus-token]').fill('   \n  ')
+    _submit(page).click()
+    page.wait_for_timeout(400)
+    assert '/api/clusters' not in app.server.bodies
+    token = page.locator('[data-incus-token]')
+    assert token.evaluate('t => t.validity.customError') is True
+    assert token.evaluate('t => t.validationMessage') == \
+        'The token is nothing but blanks: paste the whole token that incus config trust add prints.'
+    # a real token clears it and goes out
+    token.fill(TOKEN)
+    assert token.evaluate('t => t.validity.valid') is True
+    _submit(page).click()
+    assert _wait(page, lambda: '/api/clusters' in app.server.bodies)
+    assert app.server.bodies['/api/clusters'][-1]['trust_token'] == TOKEN
+    assert not app.errors, app.errors
+
+
 @pytest.mark.parametrize('code, server, hint', [
     ('INCUS_TOKEN_REFUSED', 'The trust token was refused', 'Incus refused the token: it expired, was used already'),
     ('INCUS_FINGERPRINT_MISMATCH', 'The server certificate is not the one the token names',

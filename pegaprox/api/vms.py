@@ -224,6 +224,7 @@ def _incus_datacenter_status(manager):
         return {'total': total, 'used': used, 'percent': round(used / total * 100, 1) if total else 0}
     used_disk, total_disk = guest_storage_totals([s for s in manager.get_storages() if s.get('active')])
     standalone = not manager.get_cluster_status().get('clustered')
+    stale = manager.stale_projects()
     return {
         'cluster': {'name': nodes[0]['node'] if standalone and nodes else manager.config.name, 'quorate': None,
                     'standalone': standalone, 'version': 0, 'cluster_type': 'incus'},
@@ -237,9 +238,11 @@ def _incus_datacenter_status(manager):
         },
         'cpu_basis': 'guests',
         'hardware': None,
-        # what of the last refresh failed, and whether the guest counts are live
+        # what of the last refresh failed, and whether the guest counts are live: not while a
+        # project of a restricted certificate goes unread either
         'refresh_errors': manager.refresh_errors(),
-        'guests_unread': bool(getattr(guests, 'unavailable', False)),
+        'guests_unread': bool(getattr(guests, 'unavailable', False)) or bool(stale),
+        'guests_unread_projects': stale,
     }
 
 

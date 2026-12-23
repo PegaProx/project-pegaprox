@@ -53,7 +53,9 @@ def test_a_slot_is_the_mean_and_a_gap_stays_a_gap():
     ts, cols = ring.read(t0 + 130)
     assert ts == [6000, 6120]
     assert cols[0] == [pytest.approx(3.0), pytest.approx(7.0)]
-    assert cols[1][1] == pytest.approx(70.0) and cols[1][0] == pytest.approx(16.666, rel=0.01)
+    # MK Dec 2026 - the mean of the values the series got (10 and 30), the feed without one
+    # does not count for it
+    assert cols[1][1] == pytest.approx(70.0) and cols[1][0] == pytest.approx(20.0)
     # five slots on, the old ones are gone, a slot that came round again starts afresh
     ring.add(t0 + 300, (9.0, 90.0))
     ts, cols = ring.read(t0 + 300)
@@ -65,7 +67,7 @@ def test_a_slot_is_the_mean_and_a_gap_stays_a_gap():
 def test_the_rings_are_small_and_their_number_capped():
     ring = im.Ring(*im.HOUR, im.GUEST_SERIES)
     size = (ring.vals.itemsize * len(ring.vals) + ring.epoch.itemsize * len(ring.epoch)
-            + ring.count.itemsize * len(ring.count))
+            + ring.count.itemsize * len(ring.count) + ring.seen.itemsize * len(ring.seen))
     assert ring.vals.typecode == 'f' and size < 3000
     h = im.History(im.GUEST_SERIES, limit=3)
     for k in 'abcd':

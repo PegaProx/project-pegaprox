@@ -591,7 +591,12 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                             by_vmid.setdefault(str(res.get('vmid')), res)
                         guest_rows[cluster_id] = by_vmid
                     res = guest_rows[cluster_id].get(str(target_id))
-                    if res is not None:
+                    # MK Dec 2026 - an Incus row says what of its load was not measured (its
+                    # metrics went stale, no rate yet): the 0 there is no reading (#542)
+                    if res is not None and metric in (res.get('unmeasured') or ()):
+                        no_value = f"{metric} of {target_type} '{target_id}' is not measured right now"
+                        target_name = res.get('name', target_id)
+                    elif res is not None:
                         if metric == 'cpu':
                             current_value = res.get('cpu', 0) * 100
                         elif metric == 'memory':

@@ -163,6 +163,24 @@ def test_runtime_corporate_the_menus_of_an_incus_guest_member_and_cluster(open_a
     assert not app.errors, app.errors
 
 
+def test_runtime_corporate_a_paused_incus_guest_is_resumed_from_the_tree(open_app):
+    """LW Dec 2026 - Incus starts only a stopped guest and answers a Start of a frozen one with 409:
+    the power menu of a paused guest in the tree offers Resume there, and sends it."""
+    app = open_app(layout='corporate-redesigned')
+    page = app.page
+    _open_tree(page, 'Lab')
+    menu, items = _ctx(page, page.locator('.corp-tree-child', has_text='cold1').first)
+    menu.locator('.corp-ctx-item', has_text='Power').first.hover()
+    sub = page.locator('.corp-context-menu').nth(1)
+    sub.wait_for(timeout=3000)
+    power = [x.strip() for x in sub.locator('.corp-ctx-item').all_inner_texts() if x.strip()]
+    assert power[0] == 'Resume' and 'Start' not in power, power
+    sub.locator('.corp-ctx-item', has_text='Resume').first.click()
+    assert _wait(page, lambda: app.server.powered), app.server.calls
+    assert [p for _m, p, _b in app.server.powered] == ['/api/clusters/i1/vms/incus-1/lxc/104/resume']
+    assert not app.errors, app.errors
+
+
 def test_runtime_corporate_the_menus_of_a_proxmox_guest_and_node(open_app):
     """Counterproof: the PVE cluster of the same page keeps every entry."""
     app = open_app(layout='corporate-redesigned')
@@ -256,7 +274,8 @@ def test_runtime_cloud_a_guest_and_a_host_of_an_incus_cluster(open_app, kind):
     page = app.page
     page.locator('.cloud-shell').first.wait_for(timeout=10000)
     nav = {x.strip() for x in page.locator('.cloud-nav-item').all_inner_texts()}
-    pve_pages = {'Ceph', 'SDN', 'Firewall', 'Backups', 'Replication', 'Site Recovery'}
+    # LW Dec 2026 - Monitoring (health, metric servers) and Scripts ask routes the gate refuses too
+    pve_pages = {'Ceph', 'SDN', 'Firewall', 'Backups', 'Replication', 'Site Recovery', 'Monitoring', 'Scripts'}
     if kind == 'incus':
         assert not nav & pve_pages, nav & pve_pages
         assert {'Virtual Machines', 'Containers', 'Hosts', 'Tasks'} <= nav, nav

@@ -173,7 +173,7 @@ _POWER = re.compile(rf'/vms/({_SEG})/(qemu|lxc)/(\d+)/({"|".join(POWER_ACTIONS)}
 class _IncusServer(_FakeServer):
     """The fake of test_ha_ui with an Incus cluster i1 behind the route gate."""
 
-    def __init__(self, guests=None, status_map=None, agent=True, power=None, **kw):
+    def __init__(self, guests=None, status_map=None, agent=True, power=None, rules=(), dc_status=None, **kw):
         kw.setdefault('role', 'standalone')
         kw.setdefault('clusters', [CLUSTER, INCUS])
         kw.setdefault('resources', [VM])
@@ -183,6 +183,10 @@ class _IncusServer(_FakeServer):
         self.status_map = status_map or STATUS_MAP
         self.agent = agent
         self.power = power          # (status, body) of a power request, None: the Incus manager's success
+        # LW Dec 2026 - the alert rules of the cluster (the gate lets them through since 08176649), and the
+        # datacenter status when a test needs another one
+        self.rules = [dict(r) for r in rules]
+        self.dc_status = DC_STATUS if dc_status is None else dc_status
         self.refused = []           # (method, path) answered NOT_ON_INCUS
         self.powered = []           # (method, path, body) of the power requests
 
@@ -197,7 +201,9 @@ class _IncusServer(_FakeServer):
             if sub in ('/resources', '/vms'):
                 return 200, self.guests
             if sub == '/datacenter/status':
-                return 200, DC_STATUS
+                return 200, self.dc_status
+            if sub == '/alerts':
+                return 200, {'alerts': self.rules}
             if sub == '/tasks':
                 return 200, TASKS
             m = re.fullmatch(rf'/nodes/({_SEG})/(summary|rrddata|tasks|metrics-history)', sub)
@@ -466,6 +472,41 @@ def test_runtime_modern_an_incus_member_has_four_tabs_and_its_own_summary(open_a
     assert not app.errors, app.errors
 
 
+def _modern_dc_summary(app):
+    page = _modern_cluster(app)
+    page.locator('button', has_text=re.compile(r'^\s*Datacenter\s*$')).first.click()
+    page.get_by_text('Lab |', exact=False).first.wait_for(timeout=8000)
+    return page
+
+
+def test_runtime_modern_the_datacenter_summary_has_no_failed_quorum(open_app):
+    """LW Dec 2026 - an Incus cluster answers quorate null (no corosync): the classic summary showed a red
+    cross and 'Quorate: No'. Its counts are the guest list's."""
+    app = open_app(layout='modern')
+    page = _modern_dc_summary(app)
+    status = page.locator('[data-dc-quorum="na"]')
+    status.wait_for(timeout=5000)
+    assert status.inner_text().strip() == '-'
+    assert page.get_by_text('Lab | Quorate: unavailable', exact=True).count() == 1
+    assert page.get_by_text('Quorate: No', exact=False).count() == 0
+    assert page.locator('[data-dc-guests-unread]').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_runtime_modern_guest_counts_that_were_not_read_are_no_zeros(open_app):
+    unread = dict(DC_STATUS, guests={'vms': {'running': 0, 'stopped': 0, 'total': 0},
+                                     'containers': {'running': 0, 'stopped': 0, 'total': 0}}, guests_unread=True)
+    app = open_app(layout='modern', dc_status=unread)
+    page = _modern_dc_summary(app)
+    note = page.locator('[data-dc-guests-unread]')
+    note.wait_for(timeout=5000)
+    assert note.inner_text() == 'Not every guest could be read: no counts are shown until a read succeeds.'
+    card = note.locator('xpath=..')
+    counts = card.evaluate('''c => Array.from(c.querySelectorAll('.flex.justify-between span:last-child')).map(s => s.textContent)''')
+    assert counts == ['-', '-', '-', '-'], counts
+    assert not app.errors, app.errors
+
+
 def test_runtime_modern_a_proxmox_node_keeps_its_tabs(open_app):
     """Counterproof: the PVE node of the same page still has every tab."""
     app = open_app(layout='modern')
@@ -588,8 +629,24 @@ def _cr_tabs(page, which):
     return [x.strip() for x in page.locator(f'[data-cr-tabs="{which}"] [role="tab"]').all_inner_texts()]
 
 
+# LW Dec 2026 - the alert rules of the Incus cluster: one on a member's CPU, one on a guest's memory
+INCUS_RULES = [
+    {'id': 'ir1', 'name': 'incus-1 CPU', 'metric': 'cpu', 'operator': '>', 'threshold': 20, 'target_type': 'node',
+     'target_id': 'incus-1', 'enabled': True, 'severity': 'warning'},
+    {'id': 'ir2', 'name': 'vm1 memory', 'metric': 'memory', 'operator': '>', 'threshold': 80, 'target_type': 'vm',
+     'target_id': '102', 'enabled': True, 'severity': 'critical'},
+]
+
+
+def _rules_note(page):
+    note = page.locator('[data-cr-pf-rules]')
+    note.wait_for(timeout=5000)
+    _wait(page, lambda: 'Reading' not in note.inner_text())
+    return note.inner_text()
+
+
 def test_runtime_corporate_redesigned_an_incus_member(open_app):
-    app = open_app(layout='corporate-redesigned')
+    app = open_app(layout='corporate-redesigned', rules=INCUS_RULES)
     page = _cr_node(app)
     assert _cr_tabs(page, 'node') == ['Summary', 'Monitor', 'VMs']
     head = page.locator('[data-cr-objhead="node"]')
@@ -632,12 +689,15 @@ def test_runtime_corporate_redesigned_an_incus_member(open_app):
     assert 'iowait' not in charts and 'rootfs' not in charts and 'cpu' in charts, charts
     assert 'Incus reports no IO wait, no root file system and no pressure stall of a member.' in perf.inner_text()
     assert not [c for c in app.server.calls if c[1].endswith('/netstats')]
+    # the alert rules of the cluster are read (the gate lets them through): the member's own one counts
+    assert _rules_note(page) == 'Alert rules for CPU or memory that watch this node: 1.'
+    assert ('GET', '/api/clusters/i1/alerts') in app.server.calls
     assert not _refused(app), _refused(app)
     assert not app.errors, app.errors
 
 
 def test_runtime_corporate_redesigned_an_incus_instance(open_app):
-    app = open_app(layout='corporate-redesigned')
+    app = open_app(layout='corporate-redesigned', rules=INCUS_RULES)
     page = _cr_guest(app, 'vm1')
     assert _cr_tabs(page, 'guest') == ['Summary', 'Monitor', 'Timeline']
     head = page.locator('[data-cr-objhead]').first
@@ -671,6 +731,19 @@ def test_runtime_corporate_redesigned_an_incus_instance(open_app):
     perf = page.locator('[data-cr-pf="guest"]')
     perf.wait_for(timeout=8000)
     assert ('GET', '/api/clusters/i1/vms/incus-2/qemu/102/rrd/hour') in app.server.calls
+    assert _rules_note(page) == 'Alert rules for CPU or memory that watch this guest: 1.'
+    assert not _refused(app), _refused(app)
+    assert not app.errors, app.errors
+
+
+def test_runtime_corporate_redesigned_a_stopped_incus_guest_reads_no_rules(open_app):
+    """Counterproof: a stopped guest draws nothing a rule could apply to, its rules are not read."""
+    app = open_app(layout='corporate-redesigned', rules=INCUS_RULES)
+    page = _cr_guest(app, 'alp1')
+    page.get_by_role('tab', name='Monitor').click()
+    page.locator('[data-cr-perf="empty"]').wait_for(timeout=8000)
+    page.wait_for_timeout(500)
+    assert ('GET', '/api/clusters/i1/alerts') not in app.server.calls
     assert not _refused(app), _refused(app)
     assert not app.errors, app.errors
 

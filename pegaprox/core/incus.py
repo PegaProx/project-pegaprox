@@ -154,6 +154,10 @@ class IncusCore:
         self._last_feed = 0.0
         self._ips = {}                      # vmid -> (addresses, time.monotonic()) of guest-info
         self._seen_gone = set()             # uuids of instances this process saw deleted
+        # a restricted certificate lists project by project: when each one was last read,
+        # and why the last read of one failed (incus_guests._instances_per_project)
+        self._project_ok = {}
+        self._project_errors = {}
         self._dup_said = set()              # uuids two instances share, warned about
         self._refused_hosts = set()         # (member, address) not dialled, warned about
         self._summary_env = {}              # member -> (time.monotonic(), GET /1.0 environment)
@@ -175,6 +179,7 @@ class IncusCore:
         self._ops = {}
         self._listed_ops = {}
         self._followers = 0
+        self._op_checks = 0                 # passes that asked about unfollowed ones (incus_tasks)
 
         self.logger = _cluster_logger(cluster_id)
         if identity is not None:
@@ -470,6 +475,10 @@ class IncusCore:
             every = dict(self.REFRESH_STEPS).get(step, 8)
         return max(every, STEP_DUTY * self._step_cost.get(step, 0.0))
 
+    def stale_after(self, step):
+        """Seconds a part a step reads may go unread and still be shown as live."""
+        return max(STALE_MIN, STALE_INTERVALS * self.step_interval(step))
+
     def step_stale(self, step):
         """Seconds since a step last read its part, when that is longer than a few of its
         intervals (it keeps failing while the others work); None while it is fresh or has
@@ -478,11 +487,16 @@ class IncusCore:
         if ok is None:
             return None
         age = self._mono() - ok
-        return age if age > max(STALE_MIN, STALE_INTERVALS * self.step_interval(step)) else None
+        return age if age > self.stale_after(step) else None
 
     def refresh_errors(self):
-        """{step: why its last run failed} of the steps that failed last time."""
-        return dict(self._step_errors)
+        """{step: why its last run failed} of the steps that failed last time, and
+        {'instances:<project>': why} of a project whose list failed while the others were
+        read (a restricted certificate)."""
+        out = dict(self._step_errors)
+        if 'instances' not in out:
+            out.update((f'instances:{p}', why) for p, why in sorted(self._project_errors.items()))
+        return out
 
     def _step_failed(self, step, e):
         text = e.message if isinstance(e, IncusError) else scrub(f'{type(e).__name__}: {e}')[:300]
@@ -534,6 +548,11 @@ class IncusCore:
         jobs = {}
         for m in members:
             if time.monotonic() >= end or self.stop_event.is_set():
+                break
+            # every worker busy: a free one is waited for until the deadline, not as long as
+            # the member job before it takes (spawn alone blocks until one ends)
+            clock_now()
+            if not pool.wait_available(timeout=max(0.0, end - time.monotonic())):
                 break
             jobs[m['name']] = pool.spawn(safe, m)
         clock_now()

@@ -100,10 +100,26 @@ def test_the_default_cap_holds_a_normal_answer(fake, client):
 
 
 def test_a_slow_body_runs_into_the_total_deadline(fake, client):
+    # MK Dec 2026 - and at the deadline, not once the drip is over: 8 bytes every 0.2 s never
+    # run into the read timeout of 2 s, and the whole body takes some 5 s
+    import time
     fake.fail('/1.0/instances', kind='slow', chunk=8, interval=0.2)
+    began = time.monotonic()
     with pytest.raises(IncusError) as e:
         client.request('GET', api_path('instances'), total=0.5)
+    took = time.monotonic() - began
     assert e.value.code == 'INCUS_TIMEOUT'
+    assert took < 1.5, f'the call took {took:.2f} s for a total of 0.5 s'
+
+
+def test_a_call_in_time_leaves_no_timer_behind(fake, client):
+    """The timer of the total is cancelled with the call: a later sleep of the same greenlet
+    is not cut short by it."""
+    import gevent
+    fake.add_instance('web1')
+    assert [r['name'] for r in client.get(api_path('instances'), recursion=1, total=0.3)] == ['web1']
+    gevent.sleep(0.5)
+    assert client.get(api_path('instances'), total=0.3)
 
 
 def test_no_answer_is_a_timeout(fake, client):

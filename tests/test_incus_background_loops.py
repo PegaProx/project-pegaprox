@@ -132,10 +132,46 @@ def test_the_collector_and_the_gap_check_after_it(cluster, fake):
     assert fake.calls == []
 
 
+def test_the_storage_totals_tell_xcpng_srs_by_uuid_and_sum_incus_pools():
+    """MK Dec 2026 - the branch of the collector for managers without the PVE REST API. An
+    XCP-ng SR label is free text: two SRs of one label are two storages, not the first one
+    twice. An Incus pool of a local driver is one row per member, summed; a shared one once."""
+    from pegaprox.background import metrics
+    G = GIB
+
+    def rows_of(kind, rows):
+        return types.SimpleNamespace(cluster_type=kind, get_storages=lambda: rows)
+
+    out = {}
+    metrics._nonpve_storage_totals(rows_of('xcpng', [
+        {'storage': 'Local storage', 'uuid': 'aaaaaaaa-1111', 'total': 100 * G, 'used': 10 * G, 'shared': False},
+        {'storage': 'Local storage', 'uuid': 'bbbbbbbb-2222', 'total': 200 * G, 'used': 150 * G, 'shared': False},
+        {'storage': 'nfs-iso', 'uuid': 'cccccccc-3333', 'total': 50 * G, 'used': 5 * G, 'shared': True},
+    ]), out)
+    assert out == {'Local storage (aaaaaaaa)': {'used': 10 * G, 'total': 100 * G, 'pct': 10.0},
+                   'Local storage (bbbbbbbb)': {'used': 150 * G, 'total': 200 * G, 'pct': 75.0},
+                   'nfs-iso': {'used': 5 * G, 'total': 50 * G, 'pct': 10.0}}
+
+    out = {}
+    metrics._nonpve_storage_totals(rows_of('incus', [
+        {'storage': 'local', 'node': 'incus1', 'total': 100 * G, 'used': 10 * G, 'shared': False},
+        {'storage': 'local', 'node': 'incus2', 'total': 100 * G, 'used': 30 * G, 'shared': False},
+        {'storage': 'remote', 'node': None, 'total': 400 * G, 'used': 40 * G, 'shared': True},
+        {'storage': 'remote', 'node': None, 'total': 400 * G, 'used': 40 * G, 'shared': True},
+    ]), out)
+    assert out == {'local': {'used': 40 * G, 'total': 200 * G, 'pct': 20.0},
+                   'remote': {'used': 40 * G, 'total': 400 * G, 'pct': 10.0}}
+
+
 def test_the_alert_rules_and_the_node_watch(cluster, fake, monkeypatch):
     from pegaprox.background import alerts
     _api, _admin_client, mgr, logs = cluster
     vm = _vmid(mgr, 'tenant-a', 'vm1')
+    # a CPU rate takes two samples: one 16 s later (the first alone is not measured, see
+    # tests/test_incus_read_path.py)
+    real_mono = mgr._mono
+    mgr._mono = lambda: real_mono() + 16
+    assert mgr.refresh_cache(force=True)
     rules = [
         {'id': 'inc-a1', 'cluster_id': CID, 'metric': 'cpu', 'target_type': 'cluster', 'threshold': 101},
         {'id': 'inc-a2', 'cluster_id': CID, 'metric': 'memory', 'target_type': 'cluster', 'threshold': 101},

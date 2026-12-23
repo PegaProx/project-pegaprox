@@ -765,6 +765,23 @@ class IncusClient:
         url = self.base_url + path
         deadline = time.monotonic() + float(total)
         where = f'{method} {path}'
+        # MK Dec 2026 - the read timeout is per socket read: a body that drips a few bytes at
+        # a time never runs into it, and the check after each chunk comes only once a chunk is
+        # whole. The whole exchange, connect and body read included, runs under a gevent
+        # timer of the total (the app runs under gevent, a blocked read yields to the hub)
+        import gevent
+        timer = gevent.Timeout(max(0.001, float(total)))
+        timer.start()
+        try:
+            return self._exchange(method, url, kwargs, cap, deadline, where, text)
+        except gevent.Timeout as t:
+            if t is not timer:
+                raise
+            raise self._error(f'Incus answer to {where} took too long', code='INCUS_TIMEOUT') from None
+        finally:
+            timer.close()
+
+    def _exchange(self, method, url, kwargs, cap, deadline, where, text):
         resp = None
         for attempt in (1, 2):
             try:

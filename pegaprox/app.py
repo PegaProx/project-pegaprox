@@ -561,7 +561,14 @@ def create_app():
             refused = incus_routes.refusal(g.cluster_managers.get(cid), rule.rule, request.endpoint)
             if refused is not None:
                 from pegaprox.utils.auth import require_auth
-                return require_auth()(lambda **_kw: (jsonify(refused), 400))(**request.view_args)
+
+                def _not_on_incus(**_kw):
+                    # MK Dec 2026 - and the cluster check of the routes: a caller the cluster is
+                    # not for gets the 403 of any other id, not the kind of this one
+                    from pegaprox.api.helpers import check_cluster_access
+                    ok, err = check_cluster_access(cid)
+                    return (jsonify(refused), 400) if ok else err
+                return require_auth()(_not_on_incus)(**request.view_args)
         from pegaprox.utils.sanitization import odd_route_argument, odd_request_name
         name = odd_route_argument(rule.rule, request.view_args)
         label = None if name is None else _ARG_LABELS.get(name, name.replace('_', ' '))

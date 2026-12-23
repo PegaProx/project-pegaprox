@@ -157,6 +157,27 @@ def test_the_gate_tells_nobody_who_is_not_signed_in_which_cluster_is_incus(gate)
     assert r.status_code == 400 and r.get_json()['code'] == 'NOT_ON_INCUS'
 
 
+def test_the_gate_tells_a_caller_the_cluster_is_not_for_nothing_about_it(gate, seed):
+    """MK Dec 2026 - signed in, but the cluster is not one of theirs: the 403 of the cluster
+    check, the answer any other id gives them, not that this one is an Incus cluster. One it
+    is for still gets NOT_ON_INCUS."""
+    api, _admin_client, _mgr = gate
+    api.set_manager('pve0gate', api.make_fake_manager('pve0gate'))
+    seed.tenant('t-other', clusters=['pve1other'])
+    seed.tenant('t-incus', clusters=[CID])
+    outside = api.as_user(seed.user('outsider', role='user', tenant_id='t-other'))
+    seen = set()
+    for cid in (CID, 'pve0gate', 'nosuch'):
+        for method, path in (('get', 'ceph/mirror/overview'), ('post', 'nodes/incus1/guests/stopall')):
+            r = getattr(outside, method)(f'/api/clusters/{cid}/{path}', **({} if method == 'get' else {'json': {}}))
+            assert r.status_code == 403, (cid, path, r.status_code, r.data)
+            seen.add((path, r.get_data(as_text=True)))
+    assert len(seen) == 2, seen
+    inside = api.as_user(seed.user('insider', role='user', tenant_id='t-incus'))
+    r = inside.get(f'/api/clusters/{CID}/ceph/mirror/overview')
+    assert r.status_code == 400 and r.get_json()['code'] == 'NOT_ON_INCUS', r.data
+
+
 def test_a_node_name_stays_checked_as_strictly_as_on_proxmox(gate):
     """Unlike an XCP-ng pool, whose hosts are named freely, an Incus member is a host name:
     an odd one is refused on a listed route too."""

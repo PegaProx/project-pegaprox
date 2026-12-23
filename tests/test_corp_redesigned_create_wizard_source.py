@@ -27,8 +27,8 @@ BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automat
 # storage list of a node left meanwhile dropped, and with the connection check naming the Windows
 # preparation of an ESXi migration among its features, and with the ESXi tab of the add dialog handing
 # over to the ESXi connection dialog of Corporate Redesigned (MK Dec 2026), and with the Incus tab of the
-# add dialog (LW Dec 2026)
-CLASSIC_SHA256 = 'ec4f333e622a4f02a6e72e3fee7cb0e0a87c5e7e6761cbac677eb9eec6e1092d'
+# add dialog, which refuses a trust token of nothing but blanks (LW Dec 2026)
+CLASSIC_SHA256 = '1d3a531c2cce54d499d3bacecf5ec8ffecc8ae269f7d28bf445d583393ef0763'
 
 
 def _read(*parts):

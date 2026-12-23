@@ -245,3 +245,27 @@ def test_no_power_method_the_scheduler_would_take_for_a_working_one():
     from pegaprox.core.incus import IncusManager
     for name in _ACTION_METHODS.values():
         assert not hasattr(IncusManager, name), name
+
+
+def test_the_operations_nobody_follows_are_asked_about_in_turn(mgr, monkeypatch):
+    """MK Dec 2026 - CHECKS_PER_PASS of them a pass: always the first ones in the map, and one
+    behind them was never asked about, its task shown running once Incus stopped listing it."""
+    monkeypatch.setattr(incus_tasks, 'FOLLOWERS_MAX', 0)
+    monkeypatch.setattr(incus_tasks, 'CHECKS_PER_PASS', 2)
+    ref = {'vmid': 100, 'uuid': 'u', 'project': 'default', 'name': 'web1', 'itype': 'container'}
+    ids = [f'00000000-0000-4000-8000-00000000001{i}' for i in range(5)]
+    for upid in ids:
+        mgr._track_op(_op(upid), 'stop', ref, 'incus1')
+    asked = []
+
+    def still_running(upid, *a, **k):
+        asked.append(upid)
+        return {'id': upid, 'status_code': 103}
+    monkeypatch.setattr(mgr._client, 'operation', still_running)
+    passes = []
+    for _ in range(3):
+        asked.clear()
+        mgr._refresh_operations(mgr._client)
+        passes.append(list(asked))
+    assert all(len(p) == 2 for p in passes), passes
+    assert set(passes[0] + passes[1] + passes[2]) == set(ids), passes

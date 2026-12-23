@@ -143,6 +143,69 @@ def test_the_load_is_a_rate_of_two_samples(mgr, lab, clock):
     assert st['incus3']['cpu_percent'] == 0
 
 
+def test_a_load_that_was_not_measured_is_no_reading_for_the_alert_rules(api, mgr, lab, clock, monkeypatch):
+    """MK Dec 2026 - with the metrics stale a running guest has CPU and memory 0 in its row,
+    for whoever sums the rows; the row says they were not measured, and a VM rule skips them
+    instead of evaluating the 0. A stopped guest's 0 is a reading."""
+    from pegaprox.background import alerts
+    api.set_manager(CID, mgr)
+    _step(mgr, clock, lab)
+    rows = _rows(mgr)
+    web, off = rows[('default', 'web1')], rows[('tenant-b', 'alp1')]
+    # the fake sends no file system metrics: the disk is not measured, CPU and memory are
+    assert web['unmeasured'] == ('disk',) and 'unmeasured' not in off
+    rules = [dict(id=f'inc-u{i}', cluster_id=CID, metric=m, target_type='vm', target_id=str(vmid), operator='>',
+                  threshold=101, enabled=True, name=f'inc-u{i}')
+             for i, (m, vmid) in enumerate((('cpu', web['vmid']), ('memory', web['vmid']), ('cpu', off['vmid'])))]
+    monkeypatch.setattr(alerts, 'load_alerts_config', lambda: {'alerts': rules, 'enabled': True})
+    monkeypatch.setattr(alerts, 'send_alert_email', lambda *a, **k: None, raising=False)
+
+    def reasons():
+        alerts._last_eval.clear()
+        alerts.check_and_send_alerts()
+        return [alerts._last_eval[r['id']].get('reason', '') for r in rules]
+    # measured: the rule is evaluated
+    said = reasons()
+    assert all(s.startswith('below threshold') for s in said), said
+
+    # the metrics fail for longer than a sample is shown
+    lab.fail('/1.0/metrics', status=500, times=100)
+    for _ in range(4):
+        clock.t += 15
+        assert mgr.refresh_cache(force=True)
+    assert 'metrics' in mgr.refresh_errors()
+    rows = _rows(mgr)
+    web = rows[('default', 'web1')]
+    assert web['status'] == 'running' and web['cpu'] == 0 and web['mem'] == 0
+    assert web['unmeasured'] == ('cpu', 'memory', 'disk')
+    said = reasons()
+    assert said[0] == f"cpu of vm '{web['vmid']}' is not measured right now", said
+    assert said[1] == f"memory of vm '{web['vmid']}' is not measured right now", said
+    assert said[2].startswith('below threshold (cpu=0.0%'), said
+
+
+def test_a_member_load_that_was_not_measured_is_a_gap_in_its_chart(mgr, lab, clock):
+    """MK Dec 2026 - a member's CPU and network are what its guests use. With the metrics
+    failing the member state still comes, and the 0s of guests without a rate went into the
+    rings as idle readings; they are gaps now, the memory of the member state stays."""
+    _step(mgr, clock, lab)
+    st = mgr.get_node_status()['incus2']
+    assert st['load_unread'] is False and st['cpu_percent'] > 0
+    lab.fail('/1.0/metrics', status=500, times=1000)
+    for _ in range(10):
+        clock.t += 15
+        assert mgr.refresh_cache(force=True)
+    st = mgr.get_node_status()['incus2']
+    assert st['load_unread'] is True and st['cpu_percent'] == 0
+    m = mgr.get_node_rrddata('incus2', 'hour')['metrics']
+    assert m['cpu'][-1] is None and m['net_in'][-1] is None and m['net_out'][-1] is None, m
+    # the slots of the 60 s ring fall where the wall clock puts them: one of the first ones holds a load
+    # read while the metrics answered (the very first feed has no rate yet, which is a gap too)
+    assert m['memory'][-1] is not None and any(x is not None for x in m['cpu'][:-1]), m['cpu']
+    # a member without running guests uses nothing, which is a reading
+    assert mgr.get_node_status()['incus3']['load_unread'] is False
+
+
 def test_a_restart_gives_no_rate_and_a_stopped_guest_no_load(mgr, lab, clock):
     _step(mgr, clock, lab)
     lab.instance('web1')['_t0'] = lab.now()     # counters from 0 again
@@ -234,6 +297,40 @@ def test_before_the_first_read_the_list_is_unread(db, lab, clock):
         assert isinstance(rows, UnreadList) and not rows.offline
     finally:
         mgr.stop()
+
+
+def test_a_first_instance_list_that_fails_is_unread_not_empty(db, lab, clock):
+    """MK Dec 2026 - the members answer, the first instance list does not: the rows were
+    composed from nothing, and [] went out as live, zero guests with guests_unread False."""
+    mgr = _manager(db, lab, clock)
+    try:
+        lab.fail('/1.0/instances', status=500, times=1)
+        assert mgr.refresh_cache(force=True)
+        assert mgr.get_nodes()
+        rows = mgr.get_vm_resources()
+        assert isinstance(rows, UnreadList) and rows == [] and 'Internal server error' in rows.text
+        assert getattr(mgr.get_vms(), 'unavailable', False)
+        assert mgr.get_cluster_status()['guests_unread'] is True
+        # the next read clears it
+        clock.t += 15
+        assert mgr.refresh_cache(force=True)
+        rows = mgr.get_vm_resources()
+        assert not getattr(rows, 'unavailable', False) and len(rows) == 4
+    finally:
+        mgr.stop()
+
+
+def test_an_empty_instance_list_read_once_is_live(db, clock):
+    with IncusFake() as fake:
+        fake.clock = clock
+        mgr = _manager(db, fake, clock)
+        try:
+            assert mgr.refresh_cache(force=True)
+            rows = mgr.get_vm_resources()
+            assert rows == [] and not getattr(rows, 'unavailable', False)
+            assert mgr.get_cluster_status()['guests_unread'] is False
+        finally:
+            mgr.stop()
 
 
 def test_a_standby_hands_out_no_vmid(db, lab, clock, monkeypatch):
@@ -361,6 +458,24 @@ def test_the_config_of_a_guest_is_read_now_and_masked(mgr, lab):
     assert not gone['success'] and gone['http_status'] == 404
 
 
+def test_no_user_metadata_value_goes_out_only_its_key(mgr, lab):
+    """MK Dec 2026 - user.* is free-form: a key or a credential under any name. Every value of
+    it is masked in raw, config and expanded_config; the key names stay for the view."""
+    lab.instance('web1')['config'].update({'user.ssh_key': 'ssh-ed25519 AAAAkey', 'user.api_credential': 'cred-42',
+                                           'user.note': 'plain words', 'limits.cpu': '1'})
+    vmid = _rows(mgr)[('default', 'web1')]['vmid']
+    got = mgr.get_vm_config('incus1', vmid, 'lxc')
+    assert got['success'], got
+    cfg = got['config']
+    text = repr(cfg)
+    assert 'AAAAkey' not in text and 'cred-42' not in text and 'plain words' not in text
+    for view in (cfg['raw'], cfg['incus']['config'], cfg['incus']['expanded_config']):
+        assert {k: view[k] for k in ('user.ssh_key', 'user.api_credential', 'user.note')} == \
+            {'user.ssh_key': '***', 'user.api_credential': '***', 'user.note': '***'}
+    # what is no user metadata is still shown
+    assert cfg['raw']['limits.cpu'] == '1' and cfg['raw']['volatile.uuid']
+
+
 def test_guest_info_has_the_addresses_and_the_list_keeps_them(mgr, lab):
     vmid = _rows(mgr)[('tenant-a', 'web1')]['vmid']
     info = mgr.get_guest_info('incus2', vmid, 'lxc')
@@ -383,6 +498,35 @@ def test_the_node_summary(mgr):
     assert s['kversion'] == '6.12.41' and s['incus_version'] == '7.0.1'
     assert s['storage_pools'] == [{'pool': 'local', 'used': 20 * GIB, 'total': 100 * GIB}]
     assert mgr.get_node_summary('nosuch') == {}
+
+
+def test_members_never_read_are_unread_not_absent(api, seed, db, lab, clock):
+    """MK Dec 2026 - the first member list fails while the other steps answer: the manager is
+    connected with no node rows, and the summary of a member answered {} - a 404 at the route,
+    no such member. It is unread until the members were read once, then {} is no member."""
+    from test_ha_api import _admin
+    mgr = _manager(db, lab, clock)
+    try:
+        lab.fail('/1.0/cluster/members', status=500, times=1, exact=True)
+        assert mgr.refresh_cache(force=True)
+        assert mgr.is_connected and 'members' in mgr.refresh_errors()
+        for got in (mgr.get_node_summary('incus2'), mgr.get_node_status(), mgr.get_nodes()):
+            assert getattr(got, 'unavailable', False) and not got, got
+        assert 'Internal server error' in mgr.get_node_summary('incus2').text
+        api.set_manager(CID, mgr)
+        admin = _admin(api, seed)
+        r = admin.get(f'/api/clusters/{CID}/nodes/incus2/summary')
+        assert r.status_code != 404 and r.status_code >= 500, (r.status_code, r.data)
+        # read once: a member has its summary, a name that is none is no member
+        clock.t += 15
+        assert mgr.refresh_cache(force=True)
+        assert mgr.get_node_summary('incus2')['node'] == 'incus2'
+        assert not getattr(mgr.get_nodes(), 'unavailable', False) and len(mgr.get_nodes()) == 3
+        assert mgr.get_node_summary('nosuch') == {} and not getattr(mgr.get_node_summary('nosuch'), 'unavailable', False)
+        assert admin.get(f'/api/clusters/{CID}/nodes/nosuch/summary').status_code == 404
+        assert admin.get(f'/api/clusters/{CID}/nodes/incus2/summary').status_code == 200
+    finally:
+        mgr.stop()
 
 
 def test_a_failing_step_keeps_what_the_cache_had(mgr, lab, clock):

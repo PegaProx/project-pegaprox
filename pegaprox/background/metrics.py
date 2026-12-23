@@ -544,8 +544,11 @@ def save_metrics_snapshot(snapshot):
 def _nonpve_storage_totals(mgr, out):
     """{storage: {used, total, pct}} into `out` from mgr.get_storages(): the rows of a
     storage on several nodes (each its own, an Incus pool of a local driver) summed, a
-    shared one or one without a node taken once. Nothing when a row does not read."""
-    got = {}
+    shared one or one without a node taken once. An XCP-ng SR is told by its uuid, its
+    label is free text: two SRs of one label are two storages, named with their uuid then.
+    Nothing when a row does not read."""
+    by_uuid = getattr(mgr, 'cluster_type', None) == 'xcpng'
+    got, labels = {}, {}
     for s in mgr.get_storages() or []:
         sid = s.get('storage') if isinstance(s, dict) else None
         if not sid or not isinstance(sid, str):
@@ -553,14 +556,20 @@ def _nonpve_storage_totals(mgr, out):
         total, used = int(s.get('total') or 0), int(s.get('used') or 0)
         if total <= 0:
             continue
-        held = got.get(sid)
+        uid = s.get('uuid') if by_uuid else None
+        key = (sid, uid) if uid and isinstance(uid, str) else sid
+        held = got.get(key)
         if held is None:
-            got[sid] = {'used': used, 'total': total}
+            got[key] = {'used': used, 'total': total}
+            labels.setdefault(sid, []).append(key)
         elif s.get('node') and not s.get('shared'):
             held['used'] += used
             held['total'] += total
-    for sid, v in got.items():
-        out[sid] = dict(v, pct=round(v['used'] / v['total'] * 100, 1))
+    for key, v in got.items():
+        name = key
+        if isinstance(key, tuple):
+            name = key[0] if len(labels[key[0]]) == 1 else f'{key[0]} ({key[1][:8]})'
+        out[name] = dict(v, pct=round(v['used'] / v['total'] * 100, 1))
 
 
 def collect_metrics_snapshot():

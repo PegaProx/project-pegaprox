@@ -458,3 +458,100 @@ def test_a_re_enrol_refused_at_the_last_step_keeps_the_old_certificate(incus_api
     assert list(fake.trusted) == [old_fp]
     assert ppglobals.cluster_managers[cid].client_fingerprint == old_fp
     assert ppglobals.cluster_managers[cid].is_connected
+
+
+# MK Dec 2026 - two adds of one enrol id, and a row that is not stored -------------------------
+
+def test_two_adds_of_one_enrol_id_leave_the_one_added_trusted(incus_api, seed, fake, monkeypatch):
+    """The second add of an enrol id that is on its way gets no certificate: it would build a
+    manager on the same one, and its refusal as the duplicate took that certificate out of the
+    trust store under the cluster just added."""
+    import pegaprox.api.clusters as clusters_api
+    admin = _admin(incus_api, seed)
+    p = admin.post('/api/clusters/incus/probe', json={'host': fake.host, 'api_port': fake.port}).get_json()
+    fake.trust(p['client_certificate'], name='pegaprox-manual')
+    manual = {'enrol_id': p['enrol_id'], 'server_fingerprint': p['fingerprint']}
+    real = clusters_api.incus_client.probe_certificate
+    inner, started = [], []
+
+    def probe_while_another_adds(host, port, *a, **k):
+        if not started:
+            started.append(1)
+            # the second add lands while the first one is with Incus
+            inner.append(admin.post('/api/clusters', json=_body(fake, name='again', **manual)))
+        return real(host, port, *a, **k)
+    monkeypatch.setattr(clusters_api.incus_client, 'probe_certificate', probe_while_another_adds)
+    r = admin.post('/api/clusters', json=_body(fake, **manual))
+
+    assert inner and inner[0].status_code == 400 and inner[0].get_json()['code'] == 'INCUS_ENROL_EXPIRED', \
+        inner[0].data
+    assert r.status_code == 201, r.data
+    cid = r.get_json()['id']
+    assert list(ppglobals.cluster_managers) == [cid]
+    assert p['client_fingerprint'] in fake.trusted and ppglobals.cluster_managers[cid].is_connected
+
+
+def test_an_add_refused_before_incus_trusts_it_keeps_its_enrol_id(incus_api, seed, fake):
+    """Counterproof of the claim: an add refused because Incus does not trust the certificate
+    yet gives it back, the admin trusts it and adds with the same enrol id."""
+    admin = _admin(incus_api, seed)
+    p = admin.post('/api/clusters/incus/probe', json={'host': fake.host, 'api_port': fake.port}).get_json()
+    manual = {'enrol_id': p['enrol_id'], 'server_fingerprint': p['fingerprint']}
+    r = admin.post('/api/clusters', json=_body(fake, **manual))
+    assert r.status_code == 400 and r.get_json()['code'] == 'INCUS_UNTRUSTED', r.data
+    fake.trust(p['client_certificate'], name='pegaprox-manual')
+    assert admin.post('/api/clusters', json=_body(fake, **manual)).status_code == 201
+
+
+def test_a_refused_manager_leaves_a_certificate_a_cluster_holds(incus_api, seed, fake):
+    import pegaprox.api.clusters as clusters_api
+    from pegaprox.core.managers import build_manager
+    admin = _admin(incus_api, seed)
+    cid = _added(admin, fake)
+    mgr = ppglobals.cluster_managers[cid]
+    fp = mgr.client_fingerprint
+    twin = build_manager('inc0twin', mgr.config, 'incus', identity=dict(mgr._identity))
+    assert twin.client_fingerprint == fp
+
+    clusters_api._incus_drop(twin)
+
+    assert fp in fake.trusted and not twin.is_connected
+    # Incus still lets the cluster in
+    assert mgr.connect(), mgr.connection_error
+
+
+def _unwritable_rows(db, monkeypatch):
+    def unwritable(*a, **k):
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(db, 'save_cluster', unwritable)
+
+
+def test_an_add_whose_row_is_not_stored_is_undone(incus_api, seed, fake, db, monkeypatch):
+    """save_config logs a row that fails and answers True: the add answered 201 for a cluster
+    gone at the next start, its certificate left trusted and its identity stored."""
+    admin = _admin(incus_api, seed)
+    _unwritable_rows(db, monkeypatch)
+    r = _add(admin, fake)
+    assert r.status_code == 500, r.data
+    assert ppglobals.cluster_managers == {} and fake.trusted == {} and db.incus_server_fingerprints() == {}
+
+
+@pytest.mark.parametrize('with_token', [False, True])
+def test_a_reconfigure_whose_row_is_not_stored_changes_nothing(incus_api, seed, fake, db, monkeypatch, with_token):
+    """The old manager keeps running, and with a token the old certificate stays trusted and
+    stored: it left the trust store before the unchecked save."""
+    admin = _admin(incus_api, seed)
+    cid = _added(admin, fake)
+    old = ppglobals.cluster_managers[cid]
+    old_fp = old.client_fingerprint
+    _unwritable_rows(db, monkeypatch)
+    body = {'current_password': ADMIN_PW, 'host': fake.host, 'api_port': fake.port, 'name': 'lab2'}
+    if with_token:
+        body['trust_token'] = fake.issue_token('pegaprox-new')
+    r = admin.post(f'/api/clusters/{cid}/reconfigure', json=body)
+
+    assert r.status_code == 500, r.data
+    assert ppglobals.cluster_managers[cid] is old and old.running and old.is_connected
+    assert old.config.name == 'lab' and db.get_cluster(cid)['name'] == 'lab'
+    assert list(fake.trusted) == [old_fp]
+    assert idn.fingerprint(db.incus_get_identity(cid)['client_cert_pem']) == old_fp

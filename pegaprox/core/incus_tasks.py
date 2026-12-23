@@ -315,9 +315,16 @@ class IncusTasksMixin:
                         raw[row['upid']] = op
         with self._task_lock:
             self._listed_ops = rows
-            open_ = [u for u, e in self._ops.items() if e['status'] == 'running' and not e['_followed']]
-        # ours that nobody follows (more than FOLLOWERS_MAX at once, or a wait that kept failing)
-        for upid in open_[:CHECKS_PER_PASS]:
+            # ours that nobody follows (more than FOLLOWERS_MAX at once, or a wait that kept
+            # failing), CHECKS_PER_PASS of them a pass: the ones asked about longest ago first,
+            # or the first ones in the map would be the only ones ever asked about
+            open_ = sorted(((e.get('_checked', 0), u) for u, e in self._ops.items()
+                            if e['status'] == 'running' and not e['_followed']))[:CHECKS_PER_PASS]
+            self._op_checks += 1
+            for _at, u in open_:
+                self._ops[u]['_checked'] = self._op_checks
+            open_ = [u for _at, u in open_]
+        for upid in open_:
             op = raw.get(upid)
             if op is None:
                 try:

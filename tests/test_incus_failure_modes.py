@@ -119,6 +119,53 @@ def test_the_datacenter_status_says_what_failed(api, seed, mgr, lab, clock):
     assert body['guests_unread'] is True and body['refresh_errors'] == {'instances': 'Internal server error'}
 
 
+def test_a_project_that_keeps_failing_is_said_and_its_guests_are_no_live_state(api, seed, db, lab, clock):
+    """MK Dec 2026 - a restricted certificate lists project by project. One that keeps failing
+    while the others answer kept its guests live for good, and neither refresh_errors nor
+    guests_unread said which: it is said at once, and once stale its guests keep their vmids
+    as status unknown. The others are read on."""
+    from test_ha_api import _admin
+    lab.add_project('tenant-b')
+    lab.add_instance('db2', project='tenant-b', location='incus2')
+    store(db, CID, lab, trusted_identity(lab, restricted=True, projects=('tenant-a', 'tenant-b')))
+    mgr = manager_from_db(db, CID)
+    mgr._mono = clock
+    assert mgr.connect(), mgr.connection_error
+    try:
+        assert mgr.refresh_cache(force=True)
+        vmid = _rows(mgr)[('tenant-b', 'db2')]['vmid']
+        assert _rows(mgr)[('tenant-b', 'db2')]['status'] == 'running'
+        lab.fail('/1.0/instances', status=500, project='tenant-b', times=100)
+        clock.t += 16
+        assert mgr.refresh_cache(force=True)
+        st = mgr.get_cluster_status()
+        assert st['refresh_errors'] == {'instances:tenant-b': 'Internal server error'}
+        # a failure or two keep what was known, as for the whole list
+        assert st['guests_unread'] is False and _rows(mgr)[('tenant-b', 'db2')]['status'] == 'running'
+        lab.instance('web1', 'tenant-a')['status'] = 'Stopped'
+        for _ in range(3):
+            clock.t += 16
+            assert mgr.refresh_cache(force=True)
+        rows = _rows(mgr)
+        assert rows[('tenant-b', 'db2')]['vmid'] == vmid and rows[('tenant-b', 'db2')]['status'] == 'unknown'
+        assert rows[('tenant-a', 'web1')]['status'] == 'stopped'
+        st = mgr.get_cluster_status()
+        assert st['guests_unread'] is True and st['guests_unread_projects'] == ['tenant-b']
+        assert st['refresh_errors'] == {'instances:tenant-b': 'Internal server error'}
+        api.set_manager(CID, mgr)
+        body = _admin(api, seed).get(f'/api/clusters/{CID}/datacenter/status').get_json()
+        assert body['guests_unread'] is True and body['guests_unread_projects'] == ['tenant-b']
+        # it answers again
+        lab.clear_faults()
+        clock.t += 16
+        assert mgr.refresh_cache(force=True)
+        assert _rows(mgr)[('tenant-b', 'db2')]['status'] == 'running'
+        st = mgr.get_cluster_status()
+        assert st['refresh_errors'] == {} and st['guests_unread'] is False and st['guests_unread_projects'] == []
+    finally:
+        mgr.stop()
+
+
 def test_a_big_instance_list_is_read_less_often(db, lab, clock, monkeypatch):
     """At 10k instances the list is parsed in one piece on the hub: the step runs no more often
     than STEP_DUTY times what it took. The other steps keep their own intervals."""
@@ -315,6 +362,59 @@ def test_an_enrolment_that_fails_after_the_certificate_was_taken_takes_it_back(l
         idn.enrol(lab.host, lab.port, token, cluster_id=CID)
     assert set(lab.trusted) == before, 'the certificate Incus took is out of the trust store again'
     assert lab.calls_to('/1.0/certificates', 'POST')
+
+
+def _answer_lost(monkeypatch):
+    """Incus stores the certificate, its answer to the POST never arrives."""
+    real = ic.IncusClient.post
+
+    def post(self, path, body=None, **kw):
+        out = real(self, path, body, **kw)
+        if path == '/1.0/certificates':
+            raise ic.IncusError('The connection to Incus broke while reading POST /1.0/certificates',
+                                code='INCUS_UNREACHABLE')
+        return out
+    monkeypatch.setattr(ic.IncusClient, 'post', post)
+
+
+def test_an_enrolment_whose_post_was_not_answered_takes_the_certificate_back(lab, monkeypatch):
+    """MK Dec 2026 - the POST went out, its answer did not come: Incus may have stored the
+    certificate, so it is taken back as after a failure that came later."""
+    before = set(lab.trusted)
+    _answer_lost(monkeypatch)
+    with pytest.raises(ic.IncusError) as e:
+        idn.enrol(lab.host, lab.port, lab.issue_token(name='pegaprox'), cluster_id=CID)
+    assert e.value.code == 'INCUS_UNREACHABLE'
+    assert set(lab.trusted) == before, 'the certificate Incus took is out of the trust store again'
+    assert lab.calls_to(None, 'DELETE')
+    assert 'left in the trust store' not in e.value.message
+
+
+def test_a_restricted_certificate_left_by_an_unanswered_post_is_named(lab, monkeypatch):
+    """A restricted certificate may not remove itself (Incus 7.0.2: 403 "Certificate is
+    restricted"): the error names its fingerprint for the admin to remove."""
+    lab.add_project('tenant-b')
+    before = set(lab.trusted)
+    _answer_lost(monkeypatch)
+    with pytest.raises(ic.IncusError) as e:
+        idn.enrol(lab.host, lab.port, lab.issue_token(name='pegaprox', restricted=True, projects=['tenant-b']),
+                  cluster_id=CID)
+    left = set(lab.trusted) - before
+    assert len(left) == 1
+    fp = left.pop()
+    assert fp in e.value.message and 'incus config trust remove' in e.value.message, e.value.message
+    assert fp in str(e.value)
+
+
+def test_a_refused_token_takes_nothing_back(lab):
+    """Counterproof: a token Incus refused stored nothing, and nothing is deleted."""
+    token = lab.issue_token(name='pegaprox')
+    idn.enrol(lab.host, lab.port, token, cluster_id=CID)
+    lab.clear_calls()
+    with pytest.raises(idn.IncusEnrolError) as e:
+        idn.enrol(lab.host, lab.port, token, cluster_id=CID)
+    assert e.value.code == 'INCUS_TOKEN_REFUSED'
+    assert not lab.calls_to(None, 'DELETE')
 
 
 def test_the_add_route_takes_the_certificate_back_when_the_manager_cannot_be_built(api, seed, lab, monkeypatch):

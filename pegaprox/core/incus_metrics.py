@@ -230,14 +230,17 @@ NODE_SERIES = 8
 class Ring:
     """A fixed number of slots of `step` seconds, each the mean of what was added in it.
     A slot not written since its turn came round again reads as empty, so a gap stays a
-    gap. Floats as array('f'): about 4 bytes a value."""
-    __slots__ = ('step', 'slots', 'series', 'vals', 'epoch', 'count')
+    gap. Floats as array('f'): about 4 bytes a value. The mean of a series counts only the
+    values it got: a feed without one (a counter reset, no rate) does not pull it down."""
+    __slots__ = ('step', 'slots', 'series', 'vals', 'epoch', 'count', 'seen')
 
     def __init__(self, step, slots, series):
         self.step, self.slots, self.series = step, slots, series
         self.vals = array('f', [math.nan]) * (slots * series)
         self.epoch = array('i', [-1]) * slots
         self.count = array('H', [0]) * slots
+        # values of each series in its slot, a byte each (a day slot gets some 80)
+        self.seen = array('B', [0]) * (slots * series)
 
     def add(self, t, values):
         e = int(t // self.step)
@@ -248,12 +251,16 @@ class Ring:
             self.count[i] = 0
             for k in range(self.series):
                 self.vals[base + k] = math.nan
+                self.seen[base + k] = 0
         n = self.count[i]
         for k, x in enumerate(values):
             if x is None or x != x:
                 continue
+            m = self.seen[base + k]
             old = self.vals[base + k]
-            self.vals[base + k] = x if (n == 0 or old != old) else old + (x - old) / (n + 1)
+            self.vals[base + k] = x if (m == 0 or old != old) else old + (x - old) / (m + 1)
+            if m < 255:
+                self.seen[base + k] = m + 1
         if n < 65535:
             self.count[i] = n + 1
 
@@ -490,9 +497,13 @@ class IncusMetricsMixin:
             if st.get('offline'):
                 continue
             load = st.get('loadavg') or [None]
+            # CPU and network are what the guests use: with their metrics failing a gap, the
+            # memory and the load of the member state stay
+            unread = st.get('load_unread')
             self._node_history.add(name, now, (
-                (st.get('cpu_percent') or 0) / 100, st.get('mem_used'), st.get('mem_total'),
-                st.get('swap_used'), st.get('swap_total'), load[0], st.get('netin'), st.get('netout')))
+                None if unread else (st.get('cpu_percent') or 0) / 100, st.get('mem_used'), st.get('mem_total'),
+                st.get('swap_used'), st.get('swap_total'), load[0], None if unread else st.get('netin'),
+                None if unread else st.get('netout')))
 
     def get_vm_rrd(self, node, vmid, vm_type='qemu', timeframe='hour'):
         """{'success': True, 'data': ...} in the shape of PegaProxManager.get_vm_rrd: the

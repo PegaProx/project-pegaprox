@@ -14,8 +14,9 @@ MK Dec 2026 - Incus support, phase 1 (#542). Checked against lxc/incus:
     we never send one. Name, restriction and projects come from the token on the server.
   * a used or unknown token is 403 "No matching certificate add operation found"; an
     expired one comes back as a 500 that says "Token has expired"
-  * the holder of a trusted certificate may replace it (PATCH certificates/<own fp>) and
-    delete it, a restricted one too; only an unrestricted one may add another.
+  * the holder of a trusted certificate may replace it (PATCH certificates/<own fp>), a
+    restricted one too; only an unrestricted one may delete it (Incus 7.0.2 answers a
+    restricted one 403 "Certificate is restricted") or add another.
 """
 
 import base64
@@ -330,16 +331,20 @@ def enrol(host, port, token, *, cluster_id=None, name=None, timeout=10.0,
     client = IncusClient(host, port, identity.cert_pem, identity.key_pem, probe['certificate'],
                          cluster_id=cluster_id, timeout=(min(5.0, timeout), timeout),
                          secrets=(tok.raw, tok.secret))
-    posted = False
+    # MK Dec 2026 - sent, not answered: a POST whose answer was lost may have stored the
+    # certificate, so whatever fails after it was sent is taken back. Only a refusal of the
+    # token itself says Incus kept nothing
+    sent = False
     try:
         try:
+            sent = True
             client.post(api_path('certificates'), {'type': 'client', 'trust_token': tok.raw})
         except IncusError as e:
             if e.code == 'INCUS_API_ERROR' and _token_refused(e):
+                sent = False
                 raise IncusEnrolError('Incus refused the trust token: it was used already, expired '
                                       'or was revoked', 'INCUS_TOKEN_REFUSED') from None
             raise
-        posted = True
         info = client.server()
         if info.get('auth') != 'trusted':
             raise IncusEnrolError('Incus did not accept the PegaProx certificate', 'INCUS_UNTRUSTED')
@@ -354,16 +359,36 @@ def enrol(host, port, token, *, cluster_id=None, name=None, timeout=10.0,
             projects=[p for p in (entry.get('projects') or []) if isinstance(p, str)],
             cert_name=str(entry.get('name') or tok.client_name),
             token_addresses=list(tok.addresses))
-    except Exception:
-        if posted:
-            # Incus took the certificate and the enrolment fails after all: its key goes
-            # with this call, so the trust store entry would be one nobody can use or explain
-            gone = forget(client)
-            logger.info('[INCUS] enrolment failed after the certificate was trusted, it was %s',
-                        'removed again' if gone else 'not removed (remove it with incus config trust)')
+    except Exception as e:
+        if sent:
+            # Incus took the certificate (or may have) and the enrolment fails after all: its
+            # key goes with this call, so the trust store entry would be one nobody can use or
+            # explain. One that cannot remove itself (a restricted one) is named for the admin
+            note = _take_back(client, identity)
+            if note and isinstance(e, IncusError):
+                e.message = f'{e.message} - {note}'
+                e.args = (e.message,)
         raise
     finally:
         client.close()
+
+
+def _take_back(client, identity):
+    """The certificate of an enrolment that failed out of the trust store again. None when
+    it is out or was never in, else what the admin has to remove, with its fingerprint."""
+    if forget(client):
+        logger.info('[INCUS] enrolment failed after the certificate was sent, it was removed again')
+        return None
+    try:
+        left = client.server().get('auth') == 'trusted'
+    except IncusError:
+        left = None             # cannot tell
+    if left is False:
+        return None
+    note = (f"the PegaProx certificate {identity.fingerprint} {'is' if left else 'may be'} left in the "
+            f"trust store of Incus: remove it there (incus config trust remove {identity.fingerprint})")
+    logger.warning('[INCUS] enrolment failed after the certificate was sent: %s', note)
+    return note
 
 
 def check_addresses(addresses, server_fingerprint, timeout=3.0, allow_loopback=True):
@@ -424,50 +449,50 @@ def rotate(client, persist: Optional[Callable[[ClientIdentity], None]] = None, n
     Unrestricted: the new certificate is added with the old entry's name, checked, handed
     to persist(), and only then is the old one removed; whenever this raises, the old
     identity still works. Restricted (Incus lets it add nothing): the holder replaces its
-    own entry, the new one is checked and persisted, and anything that fails after the
-    swap puts the old certificate back (logged as an error should Incus refuse that too).
-    persist() only ever gets an identity Incus accepted."""
+    own entry, the new one is checked and persisted, and anything that fails from the swap
+    on, a PATCH whose answer was lost included, puts the old certificate back (logged as an
+    error should Incus refuse that too). persist() only ever gets an identity Incus accepted."""
     old_fp = client.client_fingerprint
     entry = own_entry(client)
     if entry is None:
         raise IncusEnrolError('Incus does not show the PegaProx certificate, enrol again with a token',
                               'INCUS_UNTRUSTED')
     new = generate_identity(name or entry.get('name') or DEFAULT_NAME)
-    if not entry.get('restricted'):
-        client.post(api_path('certificates'), {
-            'type': 'client', 'name': entry.get('name') or new.name, 'certificate': new.cert_pem,
-            'restricted': False, 'projects': []})
-        twin = _twin(client, new)
-        try:
-            if not _trusted(twin):
-                forget(client, new.fingerprint)
-                raise IncusEnrolError('Incus did not accept the new PegaProx certificate', 'INCUS_UNTRUSTED')
-            if persist:
-                try:
-                    persist(new)
-                except Exception:
-                    forget(client, new.fingerprint)
-                    raise
-            gone = forget(client)
-        finally:
-            twin.close()
-        return RotationResult(new, old_fp, 'add', gone)
-
-    client.patch(api_path('certificates', old_fp), {'certificate': new.cert_pem})
+    # MK Dec 2026 - the client of the new pair before anything changes in Incus: one that
+    # cannot be built leaves the trust store as it was. And the call that changes it is
+    # covered too, a POST or PATCH whose answer was lost may have gone through
     twin = _twin(client, new)
     try:
+        if not entry.get('restricted'):
+            try:
+                client.post(api_path('certificates'), {
+                    'type': 'client', 'name': entry.get('name') or new.name, 'certificate': new.cert_pem,
+                    'restricted': False, 'projects': []})
+                if not _trusted(twin):
+                    raise IncusEnrolError('Incus did not accept the new PegaProx certificate', 'INCUS_UNTRUSTED')
+                if persist:
+                    persist(new)
+            except Exception:
+                forget(client, new.fingerprint)
+                raise
+            gone = forget(client)
+            return RotationResult(new, old_fp, 'add', gone)
+
         try:
+            client.patch(api_path('certificates', old_fp), {'certificate': new.cert_pem})
             if not _trusted(twin):
                 raise IncusEnrolError('Incus did not accept the new PegaProx certificate', 'INCUS_UNTRUSTED')
             if persist:
                 persist(new)
         except Exception:
-            # the swap is done in Incus: put the old certificate back with the new one
-            try:
-                twin.patch(api_path('certificates', new.fingerprint), {'certificate': client.client_cert_pem})
-            except IncusError as e:
-                logger.error('[INCUS] rotation: the old certificate could not be put back, the '
-                             'cluster needs a new token: %s', e.message)
+            # the swap may be done in Incus: put the old certificate back with the new one,
+            # unless the old one still gets in (the PATCH did not go through)
+            if not _trusted(client):
+                try:
+                    twin.patch(api_path('certificates', new.fingerprint), {'certificate': client.client_cert_pem})
+                except IncusError as e:
+                    logger.error('[INCUS] rotation: the old certificate could not be put back, the '
+                                 'cluster needs a new token: %s', e.message)
             raise
     finally:
         twin.close()

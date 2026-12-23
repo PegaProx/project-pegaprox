@@ -550,15 +550,45 @@ def _incus_save_identity(cluster_id, ident):
                                  projects=ident.get('projects') or ())
 
 
+def _incus_cert_in_use(manager):
+    """True when a manager entered here, other than `manager`, holds its client certificate."""
+    fp = getattr(manager, 'client_fingerprint', '') or ''
+    if not fp:
+        return False
+    return any(m is not manager and getattr(m, 'cluster_type', None) == 'incus'
+               and incus_identity.same_fingerprint(getattr(m, 'client_fingerprint', '') or '', fp)
+               for m in list(cluster_managers.values()))
+
+
 def _incus_drop(manager):
     """A manager an add or re-enrol built and does not keep: its certificate leaves the
-    trust store again (best effort), its connection is closed."""
+    trust store again (best effort), its connection is closed. A certificate a cluster
+    entered here holds stays: taking it back would lock that cluster out."""
     try:
-        manager.forget_identity()
+        if _incus_cert_in_use(manager):
+            logging.warning("[INCUS] the certificate of a refused cluster is held by a cluster added here, "
+                            "it stays in the trust store")
+        else:
+            manager.forget_identity()
     except Exception as e:
         logging.warning(f"[INCUS] could not take back the certificate of a refused cluster: "
                         f"{incus_client.scrub(e)}")
     manager.disconnect()
+
+
+def _incus_restore_identity(cluster_id, ident):
+    """The identity a cluster had before a re-enrol that is not kept, stored again (none
+    stored when it had none). True when that worked."""
+    try:
+        if ident and ident.get('client_cert_pem') and ident.get('client_key_pem'):
+            _incus_save_identity(cluster_id, ident)
+        else:
+            get_db().incus_delete_identity(cluster_id)
+        return True
+    except Exception as e:
+        logging.error(f"[INCUS] the old certificate of {_sl(cluster_id)} could not be stored again: "
+                      f"{type(e).__name__}")
+        return False
 
 
 def _incus_take_back(ident, host, port, cluster_id):
@@ -622,25 +652,49 @@ def _incus_body_error(data):
     return _incus_name_error(data.get('name')) or _incus_settings_error(data)
 
 
-def _incus_pending_for(enrol_id, user):
+def _incus_pending_for(enrol_id, user, claim=False):
     """The certificate a probe made for `user` under this id, None when there is none
-    (any more)."""
+    (any more). claim takes it out of the pending ones in the same step: two adds with one
+    enrol_id would both build a manager on that certificate, and the one refused as the
+    duplicate would take it out of the trust store under the other."""
     now = time.monotonic()
     with _incus_pending_lock:
         for key in [k for k, v in _incus_pending.items() if now - v['at'] > INCUS_PENDING_TTL]:
             _incus_pending.pop(key, None)
         got = _incus_pending.get(enrol_id) if isinstance(enrol_id, str) else None
-        return got if got is not None and got['user'] == user else None
+        if got is None or got['user'] != user:
+            return None
+        if claim:
+            _incus_pending.pop(enrol_id, None)
+        return got
+
+
+def _incus_release_pending(enrol_id, pending):
+    """A claimed certificate back with the pending ones, after an add refused before Incus
+    was found to trust it: the same enrol_id may be tried again."""
+    with _incus_pending_lock:
+        _incus_pending.setdefault(enrol_id, pending)
+        while len(_incus_pending) > INCUS_PENDING_MAX:
+            _incus_pending.pop(next(iter(_incus_pending)))
 
 
 def _incus_enrol_manually(data, cluster_id, host, port, user):
     """The identity of the manual way: the certificate the probe made, trusted on the
     server by the admin, and the server certificate the admin confirmed. (identity, None)
-    or (None, error)."""
-    pending = _incus_pending_for(data.get('enrol_id'), user)
+    or (None, error). The certificate is claimed first, and given back when the add is
+    refused before Incus trusted it."""
+    enrol_id = data.get('enrol_id')
+    pending = _incus_pending_for(enrol_id, user, claim=True)
     if pending is None:
         return None, (jsonify({'error': 'Probe the Incus server again: the PegaProx certificate of that '
                                         'probe is gone', 'code': 'INCUS_ENROL_EXPIRED'}), 400)
+    ident, err = _incus_manual_identity(pending, data, cluster_id, host, port)
+    if err:
+        _incus_release_pending(enrol_id, pending)
+    return ident, err
+
+
+def _incus_manual_identity(pending, data, cluster_id, host, port):
     if (pending['host'], pending['port']) != (host, port):
         return None, (jsonify({'error': 'Probe this host first: the PegaProx certificate was made for '
                                         'another one', 'code': 'INCUS_ENROL_EXPIRED'}), 400)
@@ -671,12 +725,38 @@ def _incus_enrol_manually(data, cluster_id, host, port, user):
             pem = client.server_cert_pem
     except IncusError as e:
         return None, _incus_answer(e)
-    with _incus_pending_lock:
-        _incus_pending.pop(data.get('enrol_id'), None)
     return {'cert_name': str(entry.get('name') or mine.name), 'client_cert_pem': mine.cert_pem,
             'client_key_pem': mine.key_pem, 'server_cert_pem': pem,
             'server_fingerprint': seen['fingerprint'], 'restricted': bool(entry.get('restricted')),
             'projects': [p for p in entry.get('projects') or [] if isinstance(p, str)]}, None
+
+
+def _incus_enter(cluster_id, manager, ident):
+    """The identity and the row of a new cluster stored, checked, before its manager runs:
+    save_config logs a row that fails and answers True, save_config(only=) raises. None, or
+    the answer when either one was not stored, the entry and the identity taken out again
+    (the certificate is the caller's to take back). Under _adding."""
+    try:
+        _incus_save_identity(cluster_id, ident)
+    except Exception as e:
+        logging.error(f"[INCUS] the certificate of the new cluster could not be stored: {type(e).__name__}")
+        return jsonify({'error': 'The Incus certificate could not be stored, so the cluster '
+                                 'was not added - check the server logs'}), 500
+    cluster_managers[cluster_id] = manager
+    try:
+        save_config(only=cluster_id)
+    except Exception as e:
+        logging.error(f"[INCUS] the new cluster could not be stored: {type(e).__name__}")
+        cluster_managers.pop(cluster_id, None)
+        try:
+            get_db().incus_delete_identity(cluster_id)
+        except Exception as e2:
+            logging.error(f"[INCUS] the certificate of a cluster that was not added stays stored: "
+                          f"{type(e2).__name__}")
+        return jsonify({'error': 'The Incus cluster could not be stored, so it was not added - check '
+                                 'the server logs'}), 500
+    manager.start()
+    return None
 
 
 def _add_incus_cluster(data):
@@ -735,22 +815,10 @@ def _add_incus_cluster(data):
 
     # the check and the entry go together; what is refused is undone after the lock
     with _adding:
-        refused = _incus_added_refusal(ident['server_fingerprint'])
-        if not refused:
-            try:
-                _incus_save_identity(cluster_id, ident)
-            except Exception as e:
-                logging.error(f"[INCUS] the certificate of the new cluster could not be stored: "
-                              f"{type(e).__name__}")
-                refused = jsonify({'error': 'The Incus certificate could not be stored, so the cluster '
-                                            'was not added - check the server logs'}), 500
-            else:
-                manager.start()
-                cluster_managers[cluster_id] = manager
+        refused = _incus_added_refusal(ident['server_fingerprint']) or _incus_enter(cluster_id, manager, ident)
     if refused:
         _incus_drop(manager)
         return refused
-    save_config()
 
     env = manager.server.get('environment') or {}
     log_audit(user, 'cluster.added', f"Added Incus cluster: {config.name} ({host}:{port}), certificate "
@@ -1291,6 +1359,8 @@ def _reconfigure_incus(cluster_id, data, username):
 
     # the checks and the swap under the lock an add and a pause take; what is refused is
     # undone after it, a new certificate taken out of the trust store again
+    old_ident = old_mgr._identity
+    keep_new = False
     with _adding:
         refused = None
         now = cluster_managers.get(cluster_id)
@@ -1310,14 +1380,27 @@ def _reconfigure_incus(cluster_id, data, username):
                 refused = (jsonify({'error': 'The new Incus certificate could not be stored, nothing was '
                                              're-configured - check the server logs'}), 500)
         if not refused:
+            # the row of the new settings is written, checked, before the old manager stops:
+            # one that is not stored leaves the old manager in place, and its identity
+            cluster_managers[cluster_id] = new_mgr
+            try:
+                save_config(only=cluster_id)
+            except Exception as e:
+                logging.error(f"[INCUS] the new settings of {_sl(cluster_id)} could not be stored: "
+                              f"{type(e).__name__}")
+                cluster_managers[cluster_id] = old_mgr
+                # the new certificate stays trusted when it is still the stored one
+                keep_new = bool(token) and not _incus_restore_identity(cluster_id, old_ident)
+                refused = (jsonify({'error': 'The re-configured Incus cluster could not be stored, nothing '
+                                             'was re-configured - check the server logs'}), 500)
+        if not refused:
             try:
                 old_mgr.stop()
             except Exception:
                 pass
             new_mgr.start()
-            cluster_managers[cluster_id] = new_mgr
     if refused:
-        if token:
+        if token and not keep_new:
             _incus_drop(new_mgr)
         else:
             new_mgr.disconnect()
@@ -1325,10 +1408,9 @@ def _reconfigure_incus(cluster_id, data, username):
     out = {'success': True, 'message': 'Cluster re-configured successfully', 're_enrolled': bool(token),
            'server_fingerprint': new_mgr.server_fingerprint, 'client_fingerprint': new_mgr.client_fingerprint}
     if token:
-        # the old certificate, with itself, once the new one is stored and in use
+        # the old certificate, with itself, once the new one and the row are stored and in use
         out['old_certificate_removed'] = bool(old_mgr.forget_identity())
         out['addresses'] = rows
-    save_config()
     log_audit(username, 'cluster.reconfigured', f"Re-configured Incus cluster: {new_config.name} ({host}:{port})"
               + (f", enrolled anew, certificate {new_mgr.client_fingerprint[:16]}..." if token else ''))
     return jsonify(out)

@@ -172,3 +172,27 @@ def test_a_cluster_whose_steps_all_fail_goes_offline_and_a_new_certificate_at_on
 ])
 def test_an_incus_task_is_an_operation_uuid_on_a_member(node, upid, ok):
     assert task_ref_ok('incus', node, upid) is ok
+
+
+def test_the_fan_out_waits_for_a_free_worker_only_until_its_deadline(fake, monkeypatch):
+    """MK Dec 2026 - with every worker busy, spawn blocked until a member job ended: the step
+    ran past its deadline by about one job, and the job started then was killed unused."""
+    import time
+    import gevent
+    monkeypatch.setattr(incus_mod, 'FAN_OUT', 2)
+    mgr = _mgr(fake)
+    started = []
+
+    def slow(m):
+        started.append(m['name'])
+        gevent.sleep(1.5)
+        return m['name']
+    began = time.monotonic()
+    out = mgr._each_member(slow, [{'name': f'incus{i}'} for i in range(5)], deadline=0.3)
+    took = time.monotonic() - began
+    assert out == {} and started == ['incus0', 'incus1'], (out, started)
+    assert took < 0.9, f'the fan-out took {took:.2f} s for a deadline of 0.3 s'
+
+    # counterproof of the bound itself: quick jobs all run, more of them than workers
+    out = mgr._each_member(lambda m: m['name'], [{'name': f'incus{i}'} for i in range(5)], deadline=5)
+    assert out == {f'incus{i}': f'incus{i}' for i in range(5)}

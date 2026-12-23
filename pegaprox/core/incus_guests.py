@@ -75,9 +75,10 @@ POWER = {
     'resume': ({'action': 'unfreeze'}, ('Frozen',)),
 }
 
-# config keys whose value is never handed out: code or secrets for the guest
-_MASKED_PREFIXES = ('cloud-init.', 'environment.', 'user.user-data', 'user.vendor-data',
-                    'user.network-config', 'user.meta-data')
+# config keys whose value is never handed out: code or secrets for the guest. user.* is
+# free-form metadata (a key, a credential under any name), so none of its values goes out,
+# only the key names
+_MASKED_PREFIXES = ('cloud-init.', 'environment.', 'user.')
 _MASKED_WORDS = ('password', 'secret', 'token', 'passphrase', 'private')
 MASK = '***'
 
@@ -136,8 +137,8 @@ def _epoch(text):
 
 
 def masked_config(cfg):
-    """An instance config as it may be shown: what holds code or secrets masked, the
-    volatile keys out except the uuid."""
+    """An instance config as it may be shown: what holds code or secrets masked (every
+    user.* value with it, the keys stay), the volatile keys out except the uuid."""
     out = {}
     for k, v in (cfg or {}).items():
         if not isinstance(k, str):
@@ -335,9 +336,13 @@ class IncusGuestsMixin:
         return [inst for i, inst in enumerate(rows) if i not in drop]
 
     def _instances_per_project(self, client):
-        """(instances, projects that failed other than 403) of a restricted certificate."""
+        """(instances, projects that failed other than 403) of a restricted certificate.
+        When each project was last read and why it failed last go to _project_ok and
+        _project_errors: one that keeps failing while the others answer is said in
+        refresh_errors, and once stale its guests are no live state (stale_projects)."""
         projects = self._cache.get('projects') or self._list_projects(client)
         rows, kept, denied, errors = [], set(), 0, []
+        ok, why = self._project_ok, self._project_errors
         for p in projects:
             try:
                 got = client.get(api_path('instances'), project=p, recursion=1, max_bytes=LIST_CAP)
@@ -346,17 +351,36 @@ class IncusGuestsMixin:
             except IncusError as e:
                 if e.status == 403:
                     denied += 1
+                    ok.pop(p, None)
+                    why.pop(p, None)
                     continue
                 if isinstance(e, IncusCertChanged):
                     raise
                 kept.add(p)
                 errors.append(e)
+                why[p] = e.message
                 continue
+            ok[p] = self._mono()
+            why.pop(p, None)
             if isinstance(got, list):
                 rows.extend(got)
+        for p in (set(ok) | set(why)) - set(projects):
+            ok.pop(p, None)
+            why.pop(p, None)
         if errors and len(errors) + denied >= len(projects):
             raise errors[0]
         return rows, kept
+
+    def stale_projects(self):
+        """The projects whose instance list failed for longer than the list may go unread
+        (stale_after), or failed and was never read, while the others answer: what is known of
+        their guests is kept with their vmids, as status unknown. Sorted."""
+        why = self._project_errors
+        if not why:
+            return []
+        now, limit = self._mono(), self.stale_after('instances')
+        ok = self._project_ok
+        return sorted(p for p in why if p not in ok or now - ok[p] > limit)
 
     # -- composed after a refresh --------------------------------------------------------
 
@@ -378,13 +402,16 @@ class IncusGuestsMixin:
         sums, points = {}, {}
         rows = []
         turns = _turns()
+        stale = set(self.stale_projects())
         for i, g in enumerate(sorted((self._cache.get('guests') or {}).values(), key=_by_vmid)):
             if not i % 500:
                 turns.take()
             node = nodes.get(g.location)
             if node is None:
                 node = nodes[g.location] = self.node_of(g.location)
-            status = STATUS.get(g.status, 'unknown')
+            # a project not read for a while: its guests keep their vmids, not their state
+            unread = g.project in stale
+            status = 'unknown' if unread else STATUS.get(g.status, 'unknown')
             running = status == 'running' or status == 'paused'
             key = (g.project, g.name)
             v = None
@@ -406,23 +433,28 @@ class IncusGuestsMixin:
                 maxmem = host['mem_total'] * g.mem_pct / 100
             maxmem = int(maxmem or (VM_DEFAULT_MEM if is_vm else host.get('mem_total') or 0))
             mem = disk = uptime = netin = netout = rd = wr = 0
+            mem_read = disk_read = False
             maxdisk = int(g.root or 0)
             busy = rate.get(CPU_S)
             cpu = min(1.0, max(0.0, busy / cpus)) if busy is not None else 0.0
             if v is not None:
                 total, avail = v[MEM_TOTAL], v[MEM_AVAIL]
+                mem_read = True
                 if total == total and avail == avail:
                     mem = total - avail
                 elif v[RSS] == v[RSS]:
                     mem = v[RSS]
                 elif total == total and v[MEM_FREE] == v[MEM_FREE]:
                     mem = total - v[MEM_FREE]
+                else:
+                    mem_read = False
                 mem = int(mem) if mem > 0 else 0
                 size = v[FS_SIZE]
                 if size == size and size > 0:
                     maxdisk = int(size)
                     if v[FS_AVAIL] == v[FS_AVAIL]:
                         disk = max(0, int(size - v[FS_AVAIL]))
+                        disk_read = True
                 netin = int(v[RX]) if v[RX] == v[RX] else 0
                 netout = int(v[TX]) if v[TX] == v[TX] else 0
                 rd = int(v[RD]) if v[RD] == v[RD] else 0
@@ -438,10 +470,17 @@ class IncusGuestsMixin:
                 'mem': mem, 'maxmem': maxmem, 'disk': disk, 'maxdisk': maxdisk, 'uptime': uptime,
                 'netin': netin, 'netout': netout, 'diskread': rd, 'diskwrite': wr,
                 'template': 0, 'tags': '', 'lock': '', 'project': g.project, 'uuid': g.uuid,
-                'incus_status': g.status, 'cpu_percent': round(cpu * 100, 1),
+                'incus_status': '' if unread else g.status, 'cpu_percent': round(cpu * 100, 1),
                 'mem_percent': round(mem * 100 / maxmem, 1) if maxmem else 0,
                 'disk_percent': round(disk * 100 / maxdisk, 1) if maxdisk else 0,
             }
+            if running or status == 'unknown':
+                # the 0 of a load that was not measured (metrics stale, no rate yet) stays a
+                # number for whoever sums the rows; the alert rules read this and skip it
+                missing = tuple(k for k, read in (('cpu', busy is not None), ('memory', mem_read),
+                                                  ('disk', disk_read)) if not read)
+                if missing:
+                    row['unmeasured'] = missing
             if ips and running:
                 got = ips.get(g.vmid)
                 if got and now_m - got[1] < IPS_TTL:
@@ -451,8 +490,10 @@ class IncusGuestsMixin:
             if running:
                 agg = sums.get(node)
                 if agg is None:
-                    agg = sums[node] = {'cpu': 0.0, 'netin': 0.0, 'netout': 0.0}
+                    # rated: a guest of it had a fresh rate; none had, the 0s are no load read
+                    agg = sums[node] = {'cpu': 0.0, 'netin': 0.0, 'netout': 0.0, 'rated': False}
                 if rate:
+                    agg['rated'] = True
                     agg['cpu'] += busy or 0.0
                     agg['netin'] += rate.get(RX) or 0.0
                     agg['netout'] += rate.get(TX) or 0.0
@@ -491,6 +532,12 @@ class IncusGuestsMixin:
             from pegaprox.core.manager import UnreadList
             return UnreadList('the cluster is not connected' if not self.is_connected else 'not read yet',
                               offline=not self.is_connected)
+        if 'instances' not in self._step_ok:
+            # the members answered and the rows were composed, the list never was: no guests
+            # is not what Incus said (an empty list read once is)
+            from pegaprox.core.manager import UnreadList
+            why = self._step_errors.get('instances')
+            return UnreadList(f'the instance list was not read yet: {why}' if why else 'not read yet')
         stale = self.step_stale('instances')
         if stale is not None:
             # the list keeps failing while the members answer: what it had is no live state
@@ -715,8 +762,14 @@ class IncusGuestsMixin:
             if row.get('vmid') != ref['vmid']:
                 continue
             new = dict(row, status=STATUS.get(status, 'unknown'), incus_status=status)
-            if new['status'] not in ('running', 'paused'):
+            up = ('running', 'paused')
+            if new['status'] not in up:
                 new.update(cpu=0.0, cpu_percent=0.0, mem=0, mem_percent=0, uptime=0)
+            # what a guest that just started or went unknown uses is measured at the next pass
+            if new['status'] == 'stopped':
+                new.pop('unmeasured', None)
+            elif new['status'] == 'unknown' or row.get('status') not in up:
+                new['unmeasured'] = ('cpu', 'memory', 'disk')
             rows = list(held[1])
             rows[i] = new
             # a pass that composed meanwhile has the newer rows

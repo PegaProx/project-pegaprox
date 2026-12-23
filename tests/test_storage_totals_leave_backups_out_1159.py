@@ -188,7 +188,8 @@ def test_one_rule_in_the_frontend_and_the_corporate_card_uses_it():
     assert 'function holdsGuestDisks(ds) {' in consts
     assert 'function guestStorageTotals(datastores) {' in consts
     dash = _read('web', 'src', 'dashboard.js')
-    card = dash[dash.index("<div className=\"corp-overview-label\">{t('clusterStorage')}</div>") - 6000:
+    # MK Dec 2026 - 7000: the card grew past 6000 with the Incus cluster rows (#542)
+    card = dash[dash.index("<div className=\"corp-overview-label\">{t('clusterStorage')}</div>") - 7000:
                 dash.index("<div className=\"corp-overview-label\">{t('clusterStorage')}</div>")]
     assert 'const guestDs = guestStorageTotals(clusterDatastores);' in card
     # no second sum of the datastores beside it

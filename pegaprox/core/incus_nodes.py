@@ -287,7 +287,9 @@ class IncusNodesMixin:
 
     def _compose_nodes(self, guest_sums):
         """The node rows and the node status map from the cache. guest_sums: member ->
-        {'cpu': cores in use, 'netin', 'netout': bytes/s} of its running guests."""
+        {'cpu': cores in use, 'netin', 'netout': bytes/s, 'rated'} of its running guests;
+        a member whose running guests have no fresh rate (the metrics fail) has load_unread
+        in its status, its CPU and network 0 are no reading."""
         now = self._mono()
         states = self._cache.get('member_state') or {}
         resources = self._cache.get('resources') or {}
@@ -342,6 +344,7 @@ class IncusNodesMixin:
                 'is_updating': name in self.nodes_updating, 'update_task': None,
                 'offline': not online, 'cpu_basis': 'guests',
                 'incus_status': m['status'], 'message': m['message'],
+                'load_unread': bool(online and sums and not sums.get('rated', True)),
                 'swap_total': (st or {}).get('swap_total', 0) if online else 0,
                 'swap_used': max(0, (st or {}).get('swap_total', 0) - (st or {}).get('swap_free', 0)) if online else 0,
             }
@@ -349,18 +352,37 @@ class IncusNodesMixin:
 
     # -- reads ---------------------------------------------------------------------------
 
+    def _members_unread(self, kind):
+        """MK Dec 2026 - kind (UnreadList or UnreadDict) while the members were never read
+        (the other steps may have answered and composed rows of nothing), None once they
+        were: no row then is no member, not one that was not read."""
+        if 'members' in self._step_ok:
+            return None
+        why = self._step_errors.get('members')
+        return kind(f'the members were not read yet: {why}' if why else 'the members were not read yet')
+
     def get_nodes(self) -> list:
         """The members as node rows: node, status (online/offline), cpu (the guests' share
-        of the cores), maxcpu, mem, maxmem, uptime, netin, netout (bytes/s), type 'node'."""
+        of the cores), maxcpu, mem, maxmem, uptime, netin, netout (bytes/s), type 'node'.
+        An UnreadList until the members were read."""
         if not self.is_connected:
             return []
+        from pegaprox.core.manager import UnreadList
+        unread = self._members_unread(UnreadList)
+        if unread is not None:
+            return unread
         return [dict(r) for r in self._composed.get('node_rows') or ()]
 
     def get_node_status(self) -> dict:
         """{member: the entry of PegaProxManager.get_node_status}. The broadcast loop asks
-        every second: the map of the last refresh, never written to."""
+        every second: the map of the last refresh, never written to. An UnreadDict until
+        the members were read."""
         if not self.is_connected:
             return {}
+        from pegaprox.core.manager import UnreadDict
+        unread = self._members_unread(UnreadDict)
+        if unread is not None:
+            return unread
         return self._composed.get('node_status') or {}
 
     def member_node_ip(self, node_name):
@@ -450,9 +472,11 @@ class IncusNodesMixin:
 
     def get_cluster_status(self) -> dict:
         """The figures of the cluster, and refresh_errors: {step: why} of the parts of the
-        last pass that failed, guests_unread while the instance list is not live."""
+        last pass that failed, guests_unread while the instance list is not live, or a
+        project of it (guests_unread_projects)."""
         nodes = (self._composed.get('node_rows') or []) if self.is_connected else []
         vms = self._guest_rows()
+        stale = self.stale_projects() if hasattr(self, 'stale_projects') else []
         qemu = [v for v in vms if v.get('type') == 'qemu']
         lxc = [v for v in vms if v.get('type') == 'lxc']
         return {'nodes': len(nodes), 'nodes_online': sum(1 for n in nodes if n['status'] == 'online'),
@@ -463,15 +487,19 @@ class IncusNodesMixin:
                 'used_mem': sum(n.get('mem') or 0 for n in nodes),
                 'clustered': self._clustered(), 'version': _text(self._environment().get('server_version'), 32),
                 'cluster_type': 'incus', 'refresh_errors': self.refresh_errors(),
-                'guests_unread': bool(getattr(vms, 'unavailable', False))}
+                'guests_unread': bool(getattr(vms, 'unavailable', False)) or bool(stale),
+                'guests_unread_projects': stale}
 
     def get_node_summary(self, node) -> dict:
         """The node summary of the PVE route for a member, {} for a name that is no
-        member, an UnreadDict while the cluster is not connected. Kernel and OS come from
-        GET /1.0 of that member, read once in a while."""
+        member, an UnreadDict while the cluster is not connected or its members were not
+        read yet. Kernel and OS come from GET /1.0 of that member, read once in a while."""
+        from pegaprox.core.manager import UnreadDict
         if not self.is_connected:
-            from pegaprox.core.manager import UnreadDict
             return UnreadDict('the cluster is not connected', offline=True)
+        unread = self._members_unread(UnreadDict)
+        if unread is not None:
+            return unread
         row = next((r for r in self._composed.get('node_rows') or () if r['node'] == node), None)
         st = (self._composed.get('node_status') or {}).get(node)
         if row is None or st is None:
