@@ -717,6 +717,20 @@ def test_a_failback_cut_short_before_reprotect_starts_the_dr_copy_again(two, mon
     assert 'reprotect' not in arr.calls
 
 
+def test_a_discard_deletes_no_source_copy_beside_a_dr_guest_its_provider_never_started(two):
+    """An external failover marks the guest with its own VMID before the provider names the
+    copy; promote failed, and a stranger's 100 on the DR site passed for that copy."""
+    db, a, b, arr = two
+    g = a.add(100, status='stopped')
+    b.add(100, status='running', name='somebody-else')
+    db.execute("UPDATE site_recovery_vms SET failed_over = 'emergency', failed_over_vmid = 100, "
+               "target_started = 0, fence_state = 'fenced'")
+    srw.execute_discard('p1', [100], 'delete', 'root')
+    ev = done(db, 'discard')
+    assert 'never started a copy' in ev['details']['100']['error'], ev
+    assert 100 in a.guests and g.status == 'stopped' and row(db, 100)['failed_over'] == 'emergency'
+
+
 @pytest.mark.parametrize('edit', [
     "UPDATE site_recovery_plans SET provider_id = 'other'",
     "UPDATE site_recovery_vms SET provider_ref = '{\"volume\":\"pod2::vol9\"}'",

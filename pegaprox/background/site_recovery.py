@@ -2355,6 +2355,12 @@ def _dr_copy_missing(plan, r, tgt_mgr):
     """Why the copy a failover put on the DR site cannot be seen there now, None when it is
     listed. A target that cannot be read is no proof either way."""
     dr = int(r.get('failed_over_vmid') or 0) or int(r['vmid'])
+    from pegaprox.core.replication_providers import plan_is_external
+    if plan_is_external(plan) and not r.get('target_started'):
+        # MK Dec 2026 - an external failover marks the guest before its provider names the copy
+        # it brings up: until that copy started, the VMID on the mark is the guest's own, and a
+        # guest listed under it on the DR site may be anybody's
+        return f"its provider never started a copy of it on the DR site, {dr} there is no proof of one"
     site = sr_fence.Site(plan['target_cluster'], tgt_mgr)
     why = site.why_not()
     if why is None:
