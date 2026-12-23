@@ -3784,12 +3784,14 @@ def _reseal_legacy(db, value, label, stuck):
     """
     if not isinstance(value, str) or not value.startswith('gAAAA'):
         return value
-    fernet, aesgcm = getattr(db, 'fernet', None), getattr(db, 'aesgcm', None)
-    if fernet is None or aesgcm is None:
+    aesgcm = getattr(db, 'aesgcm', None)
+    if aesgcm is None:
         return value
-    try:
-        plain = fernet.decrypt(value.encode()).decode('utf-8')
-    except Exception:
+    # MK Dec 2026 - the db's own reader (read only): the key file beside the database, and
+    # the master key where that is another one. The start seals these again on the active
+    # (reseal_legacy_values), so this is for one that came in since or does not open there
+    plain = db._open_fernet(value)
+    if plain is None:
         stuck.append(label)
         return value
     return db._encrypt_with_key(plain, aesgcm)

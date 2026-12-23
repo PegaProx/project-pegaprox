@@ -39,15 +39,12 @@ def load_audit_log():
 
 def _load_audit_log_legacy():
     """Legacy audit log loader, the number of entries in the old file"""
-    from pegaprox.core.config import get_fernet
-    fernet = get_fernet()
-    
-    if fernet and os.path.exists(AUDIT_LOG_FILE_ENCRYPTED):
+    # MK Dec 2026 - AES-256-GCM once a start has sealed it again, the old Fernet seal before
+    if os.path.exists(AUDIT_LOG_FILE_ENCRYPTED):
         try:
-            with open(AUDIT_LOG_FILE_ENCRYPTED, 'rb') as f:
-                encrypted_data = f.read()
-            decrypted_data = fernet.decrypt(encrypted_data)
-            n = len(json.loads(decrypted_data.decode('utf-8')))
+            from pegaprox.utils.pq_at_rest import open_legacy_file, key_file_fernet
+            # the key file's Fernet, as db.py passes it: the master key may sit elsewhere now
+            n = len(json.loads(open_legacy_file(AUDIT_LOG_FILE_ENCRYPTED, (key_file_fernet(),)).decode('utf-8')))
             logging.info(f"Loaded {n} audit entries from legacy encrypted file")
             return n
         except:

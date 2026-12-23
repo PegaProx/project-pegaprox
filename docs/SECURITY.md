@@ -129,9 +129,9 @@ each page carries an HMAC-SHA512 tag.
 | Linux aarch64 | `sqlcipher3` (0.6.4 or later, wheels with SQLCipher built in) | **Full DB encryption** |
 | macOS | `sqlcipher3` | **Full DB encryption** |
 | Windows | `sqlcipher3` | **Full DB encryption** |
-| 32-bit ARM (armv7) | none, no wheel | Plain SQLite + field-level AES-256-GCM |
+| 32-bit ARM (armv7) | none, no wheel; `deploy.sh` builds `sqlcipher3` from source with `packaging/sqlcipher3/install.sh` | **Full DB encryption** once built (below) |
 | Docker image, amd64 and arm64 | as above | **Full DB encryption** |
-| Docker image, arm/v7 | none | Plain SQLite + field-level AES-256-GCM |
+| Docker image, arm/v7 | none; the image build compiles `sqlcipher3` from source | **Full DB encryption** |
 | Debian package from apt.pegaprox.com, amd64 and arm64 | `python3-sqlcipher3`, built per architecture from the sqlcipher3 wheels | **Full DB encryption** |
 | Debian package from the second mirror in the README (third-party), amd64 | `python3-sqlcipher3` of that repository | **Full DB encryption** |
 | Debian package from the second mirror in the README (third-party), arm64 | that `python3-sqlcipher3` holds the x86_64 module only, the import fails | Plain SQLite + field-level AES-256-GCM |
@@ -174,6 +174,36 @@ back transparently. **Note**: any DB already encrypted will become
 unreadable until the module is reinstalled, and the start stops with
 `[FATAL] [DBCRYPTO] ... is encrypted and sqlcipher3 is not installed` - there is no automatic
 decrypt-back-to-plain step.
+
+### Database encryption per platform
+
+SQLCipher 4 (AES-256) is post-quantum grade, a plain SQLite file is not (section 6, Data at
+rest). What each install gets, and what to do on one whose database is plain SQLite. The
+settings (Server, SSL/TLS) show the state and the fix for the machine; after the fix a restart
+encrypts the database (section 3) unless `PEGAPROX_DISABLE_AUTO_ENCRYPT` is set.
+
+| Platform | SQLCipher from | Database | When it is plain SQLite |
+|----------|----------------|----------|-------------------------|
+| pip or `deploy.sh`, Linux x86_64 | `sqlcipher3-binary` (requirements.txt) | SQLCipher 4, AES-256 | `venv/bin/pip install -r requirements.txt` in the install directory, restart |
+| pip or `deploy.sh`, Linux aarch64, macOS, Windows | `sqlcipher3` wheel (requirements.txt) | SQLCipher 4, AES-256 | the same |
+| pip or `deploy.sh`, 32-bit ARM (armv7l, armv6l) and any other Linux machine without a wheel | `deploy.sh` runs `packaging/sqlcipher3/install.sh`, and `update.sh` does too where the build tools are there: it builds the pinned `sqlcipher3` source, hash-checked, with gcc, libc6-dev, libssl-dev and python3-dev from apt (32-bit x86 gets the wheel) | SQLCipher 4, AES-256 | `apt-get install gcc libc6-dev libssl-dev python3-dev` as root, then as the service user `sudo -u pegaprox bash /opt/PegaProx/packaging/sqlcipher3/install.sh /opt/PegaProx/venv/bin/python`, restart (or run `deploy.sh` again, which does both) |
+| Docker, linux/amd64 and linux/arm64 | the wheels, in the image | SQLCipher 4, AES-256; the image build stops when it does not load | the image has it: a plain database there is kept so by `PEGAPROX_DISABLE_AUTO_ENCRYPT`, or a conversion failed ([Disk space, and a conversion that fails](#disk-space-and-a-conversion-that-fails)) |
+| Docker, linux/arm/v7 | the image build compiles the pinned source | SQLCipher 4, AES-256 | an image from before: pull a newer one, its first start encrypts the database |
+| Debian package (apt.pegaprox.com), amd64 and arm64 | `python3-sqlcipher3`, one per architecture | SQLCipher 4, AES-256 | `apt-get install python3-sqlcipher3` from apt.pegaprox.com, restart |
+| Appliance images (VM, LXC), amd64 and arm64 | `python3-sqlcipher3` built for the image | SQLCipher 4, AES-256 | an image of 1.4.1 or before: a newer image |
+| Debian package from the repository in the README, arm64 | its `python3-sqlcipher3` holds the x86_64 module only | plain SQLite | the `python3-sqlcipher3` of apt.pegaprox.com |
+| Debian package, armhf or another architecture | none: the repositories carry amd64 and arm64, and `pegaprox` depends on `python3-sqlcipher3` | - | `deploy.sh` or the Docker image on such a machine |
+
+The source build is not in requirements.txt: pip builds that source with conan, which knows
+no `armv7l`, and a line pip cannot build stops the whole `pip install -r` (update.sh, the
+updater in the settings). Built without conan it compiles the SQLCipher it carries and links
+the system OpenSSL, so OpenSSL updates come with apt and SQLCipher with a newer pin of the
+script. A later `pip install -r` leaves that package alone. The script never installs next
+to a `sqlcipher3` or `sqlcipher3-binary` that is there already, and it takes out again what
+does not open a keyed database. `bash packaging/sqlcipher3/install.sh --check <python>` says
+whether a Python loads SQLCipher.
+
+Sensitive fields are AES-256-GCM on every platform, with or without SQLCipher.
 
 ### Cipher parameters
 
@@ -533,6 +563,88 @@ neither is a handshake. A browser or node without the hybrid gets X25519 or curv
 - **Signatures** (host keys, certificates, the Ed25519 keys of HA and federation) stay
   classical. They only matter once a quantum computer exists, not for traffic recorded
   today.
+
+### Data at rest
+
+What PegaProx stores is sealed with symmetric ciphers only. Shor's algorithm, which breaks
+the public-key schemes, does not apply to them; Grover's search halves the effective key
+length of a symmetric cipher. AES-256 keeps about 128 bits of work then, AES-128 about 64 on
+paper. Key search on AES-256 is what NIST's highest post-quantum security category (5) is
+measured against, and it is the grade PegaProx keeps everything at rest at. Fernet
+(AES-128-CBC + HMAC-SHA256) is retired for that reason.
+
+| What | Cipher | Key | Post-quantum grade |
+|------|--------|-----|--------------------|
+| The database file, with SQLCipher | AES-256-CBC + HMAC-SHA512 (SQLCipher 4) | the master key, 256 bits (section 1) | yes |
+| The database file, without SQLCipher | none, plain SQLite | - | **no, the gap** |
+| Sealed fields: the passwords of clusters, PBS, ESXi, BMCs, single nodes and QNetd hosts, SSH keys, API token secrets, 2FA secrets, auto-install answer files, the secrets in the server settings, the VAPID key, the federation identity | AES-256-GCM (`aes256:`) | the field key `config/.pegaprox_aes256.key`, 256 bits | yes |
+| Fields an earlier version sealed with Fernet | AES-128-CBC + HMAC-SHA256 | `config/.pegaprox.key` | no, sealed again at the next start |
+| The files of the versions before the database: `clusters.enc`, `users.enc` (and `users.enc.migrated`), `sessions.enc`, `audit.log.enc` | AES-256-GCM, Fernet until a start seals them again | a key derived from the master key with HKDF-SHA256 | yes, once sealed again |
+
+A federation mirror's credentials (`fedk1:`) are wrapped with AES-256-GCM under the owning
+member's 256-bit federation field key and stay as they are.
+
+- **Nothing seals with Fernet any more.** A sensitive value is sealed with AES-256-GCM or
+  not stored: without the field key the write fails, there is no fallback to Fernet or to
+  plaintext. Fernet only reads what it sealed before.
+- **Each start seals what is left again** with AES-256-GCM: every `*_encrypted` column of the
+  live schema (a table or column added later is found by its name), `clusters.ha_settings`,
+  and the sealed strings in `server_settings` and `pegaprox_kv`. One value at a time: it is
+  sealed and opened again, written only where the row still holds the old value, read back,
+  then committed. A legacy file is written next to the old one, synced, read back and
+  opened, and only then renamed over it. A value or a file that no key of the instance opens
+  stays exactly as it is and is counted; enter such a secret again to seal it anew. A start
+  with nothing left only looks. The key files are never deleted: `config/.pegaprox.key` is the
+  master key's legacy tier as well (section 1) and opens what is still in the old format.
+  Where the master key was moved away from there instead of copied, and the start has made a
+  new key file since, an old value is tried with the master key as well.
+- **Key rotation** (`POST /api/security/key-rotate`) seals the remaining Fernet values with AES-256-GCM
+  first and then takes them to the new key with the rest. A rotation used to leave them on
+  Fernet.
+- **HA:** a standby keeps the shared tables of its active. It counts the Fernet values and
+  the values in the clear in them but does not write them: the first sync after the active
+  sealed them replaces them, and the active seals a Fernet value again on its way into the
+  snapshot. Its own values and files are sealed again at its start, and so are the settings
+  of its own host (`acme_*` and the others the sync keeps per host): no sync replaces those.
+  A federation member works the same way with values still in the old format: they are read
+  as before.
+- **Without SQLCipher** (32-bit ARM without a package, a SQLCipher package that does not load
+  here) PegaProx starts all the same, on plain SQLite. The start logs it once, after logging
+  is set up: `[SECURITY] ... is plain SQLite, not encrypted as a whole: ...`. The sealed fields
+  stay AES-256-GCM; hosts, users, the audit log and the sessions can be read from a copy of
+  the file. A database encrypted before never goes back to plain: without SQLCipher it does
+  not open and the start stops (section 2). `PEGAPROX_DISABLE_AUTO_ENCRYPT` keeps a plain
+  database plain on purpose; the status says so.
+- **Going back to an older image on 32-bit ARM:** the arm/v7 images before SQLCipher came to
+  every platform have none. Once a newer one has encrypted the database, an older one does not
+  open it, and setting `PEGAPROX_DISABLE_AUTO_ENCRYPT` afterwards changes nothing. The way back
+  is the plain backup of the conversion (above), which holds nothing written since. To keep
+  the older image as a way back, set `PEGAPROX_DISABLE_AUTO_ENCRYPT` before the first start of
+  the newer one.
+- **An earlier version** reads the fields (AES-256-GCM since January 2026), but not the legacy
+  files once they are sealed again. Those only serve the one-time import of an install from
+  before the database: after a rollback that version finds them unreadable and does not
+  import them again, the database already holds what was in them. If you might go back to a
+  database from before their import, keep a copy of the config directory from before the
+  update: the files are sealed again in place. They are sealed under a
+  key derived from the master key, so a new master key (section 1) leaves them unreadable as
+  well, as it did with Fernet before.
+- **Values stored in the clear** by a version before field encryption (cluster passwords and
+  SSH keys, 2FA secrets) are sealed with AES-256-GCM at the next start in the same checked
+  way; the status counts any left as `plaintext_left`.
+
+The status is in `GET /api/settings/server` as `at_rest` (admin only), next to
+`key_exchange`, and the settings show it beside the key exchange:
+
+| Part | Fields | `reason_code` where it is not post-quantum grade |
+|------|--------|-----------------------------------------------------|
+| `database` | `engine` (`sqlcipher` or `sqlite`), `cipher`, `post_quantum`, `files` (state of `pegaprox.db` and `syslog.db`) | `sqlcipher_missing`, `sqlcipher_does_not_load`, `opt_out`, `conversion_failed`, `not_converted`, `unreadable` |
+| `fields` | `cipher` (`AES-256-GCM`), `legacy_left`, `plaintext_left`, `undecryptable`, `post_quantum` | `legacy_left`, `legacy_left_standby`, `plaintext_left`, `undecryptable`, `no_field_key` |
+| `key` | `tier`, `source`, `bits` (256), `field_key_bits` (256), `post_quantum` | `key_error`, `no_field_key` (`symmetric_256` and `no_master_key` when it is) |
+| `files` | `cipher`, `legacy_left`, `undecryptable`, `files`, `post_quantum` | `legacy_left`, `undecryptable` |
+
+Each part has `reason` in English and `reason_args`; `post_quantum` on top is true only when
+all four are.
 
 ---
 

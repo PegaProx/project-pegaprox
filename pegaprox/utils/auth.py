@@ -35,7 +35,6 @@ from pegaprox.globals import (
     sessions_lock,
 )
 from pegaprox.core.db import get_db, ENCRYPTION_AVAILABLE
-from pegaprox.core.config import get_fernet
 from pegaprox.models.permissions import ROLE_ADMIN, ROLE_USER, ROLE_VIEWER, PERMISSIONS, ROLE_PERMISSIONS
 # MK: record the real client IP (XFF/X-Real-IP via trusted-proxy) for sessions/tokens,
 # not request.remote_addr which is the reverse-proxy/Docker IP behind a proxy (#583)
@@ -75,13 +74,8 @@ try:
 except ImportError:
     pass
 
-try:
-    from cryptography.fernet import Fernet
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-    from cryptography.hazmat.backends import default_backend
-except ImportError:
-    pass
+# MK Dec 2026 - the Fernet imports that stood here were never used: sessions and users live
+# in the database, whose fields are sealed with AES-256-GCM (core/db.py)
 
 def hash_password(password: str, salt: bytes = None) -> tuple:
     """hash pw with argon2 or pbkdf2 fallback

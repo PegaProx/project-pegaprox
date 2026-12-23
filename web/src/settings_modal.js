@@ -3209,6 +3209,7 @@
                 acme_allow_private_ca: false,
                 cert_info: null,
                 key_exchange: null,
+                at_rest: null,
                 reverse_proxy_enabled: false,
                 // NS Apr 2026 — compliance / hardened-environment settings
                 audit_retention_days: 90,
@@ -4271,6 +4272,7 @@
                             acme_dns_cloudflare_account_id: acmeDnsConfig.account_id || data.acme_dns_cloudflare_account_id || '',
                             cert_info: data.cert_info || null,
                             key_exchange: data.key_exchange || ('key_exchange' in data ? { error: '' } : null),
+                            at_rest: data.at_rest || ('at_rest' in data ? { error: '' } : null),
                             http_redirect_port: data.http_redirect_port || 0,
                             http_redirect_state: data.http_redirect_state || null,
                             reverse_proxy_enabled: data.reverse_proxy_enabled || false,
@@ -9090,6 +9092,114 @@
                                             code expecting the off position to do something and filed a bug about
                                             it, which is fair — a toggle shouldn't need the source to understand. */}
                                         <p className="text-xs text-gray-500 -mt-2">{t('sslAlwaysOnNote') || 'HTTPS is always on. This switch only controls whether your own certificate is used.'}</p>
+                                        {/* LW Dec 2026 - the post-quantum grade of what is stored here, above the key
+                                            exchange rows: the database (SQLCipher 4 or plain SQLite), the sealed fields,
+                                            the master key and the files of older versions. AES-256 counts, Fernet's
+                                            AES-128 does not. A plain database gets a warning with the fix for its machine.
+                                            data-kex for the light themes, as below */}
+                                        {serverSettings.at_rest && (() => {
+                                            const ar = serverSettings.at_rest;
+                                            if (ar.error !== undefined) {
+                                                return <p data-kex="" data-at-rest="" className="text-xs text-gray-500">{t('atRestUnavailable')}{ar.error ? ` (${ar.error})` : ''}</p>;
+                                            }
+                                            // values from the server go in whole: replace() would read $& and $` in them
+                                            const fill = (key, args) => Object.entries(args).reduce((txt, [k, v]) => txt.split(`{${k}}`).join(String(v)), t(key));
+                                            const count = v => Number(v) || 0;
+                                            const db = ar.database || {}, fl = ar.fields || {}, key = ar.key || {}, lf = ar.files || {};
+                                            const dbArgs = db.reason_args || {};
+                                            const plainFiles = Array.isArray(dbArgs.files) ? dbArgs.files.join(', ') : '';
+                                            const DB_WHY = { sqlcipher_missing: 'atRestWhySqlcipherMissing', sqlcipher_does_not_load: 'atRestWhySqlcipherBroken',
+                                                opt_out: 'atRestWhyOptOut', conversion_failed: 'atRestWhyConversionFailed',
+                                                not_converted: 'atRestWhyNotConverted', unreadable: 'atRestWhyUnreadable' };
+                                            // the two about the package name the machine; without it the server's words
+                                            const byMachine = ['sqlcipher_missing', 'sqlcipher_does_not_load'].includes(db.reason_code);
+                                            const dbWhy = DB_WHY[db.reason_code] && (!byMachine || dbArgs.machine)
+                                                ? fill(DB_WHY[db.reason_code], { machine: dbArgs.machine || '', python: dbArgs.python || '',
+                                                    error: dbArgs.error || '', files: plainFiles })
+                                                : (db.reason || '');
+                                            const rows = [];
+                                            const good = (label, detail) => rows.push(['text-emerald-400', `${label}: ${t('atRestPqGrade')}, ${detail}`]);
+                                            const warn = (label, text) => rows.push(['text-yellow-400', `${label}: ${text}`]);
+                                            const dbLabel = plainFiles && db.post_quantum === false ? `${t('atRestDatabase')} (${plainFiles})` : t('atRestDatabase');
+                                            if (db.post_quantum === true) {
+                                                good(t('atRestDatabase'), db.cipher || 'SQLCipher 4');
+                                            } else if (db.post_quantum === false) {
+                                                warn(dbLabel, `${t('atRestPlain')}${dbWhy ? ` (${dbWhy})` : ''}`);
+                                            } else if ('post_quantum' in db) {
+                                                warn(t('atRestDatabase'), `${t('kexUnknown')}${dbWhy ? ` (${dbWhy})` : ''}`);
+                                            }
+                                            // the sealed fields: a line for each kind of value left
+                                            const fieldsBefore = rows.length;
+                                            const fieldsPq = fl.post_quantum ?? (fl.cipher === 'AES-256-GCM' && !count(fl.legacy_left) && !count(fl.undecryptable)
+                                                && !count(fl.plaintext_left) && !count(fl.unread));
+                                            if (fieldsPq === true) {
+                                                good(t('atRestFields'), fl.cipher || 'AES-256-GCM');
+                                            } else {
+                                                if (fl.reason_code === 'no_field_key') warn(t('atRestFields'), t('atRestNoFieldKey'));
+                                                if (count(fl.legacy_left)) {
+                                                    warn(t('atRestFields'), fill((fl.reason_args || {}).standby ? 'atRestFieldsLegacyStandby' : 'atRestFieldsLegacy',
+                                                        { n: count(fl.legacy_left) }));
+                                                }
+                                                if (count(fl.undecryptable)) warn(t('atRestFields'), fill('atRestFieldsUndecryptable', { n: count(fl.undecryptable) }));
+                                                // LW Dec 2026 - each kind on its own line, in the words of the language: values an
+                                                // old version stored in the clear, and places the start could not read
+                                                if (count(fl.plaintext_left)) {
+                                                    warn(t('atRestFields'), fill((fl.reason_args || {}).standby ? 'atRestFieldsPlainStandby' : 'atRestFieldsPlain',
+                                                        { n: count(fl.plaintext_left) }));
+                                                }
+                                                if (count(fl.unread)) warn(t('atRestFields'), fill('atRestFieldsUnread', { n: count(fl.unread) }));
+                                                if (rows.length === fieldsBefore && fl.post_quantum === false && fl.reason) warn(t('atRestFields'), fl.reason);
+                                            }
+                                            // where the master key comes from, by the key store's names for it
+                                            const SOURCES = { 'env:PEGAPROX_DB_KEY': 'PEGAPROX_DB_KEY', 'systemd-credential': t('atRestKeyCredential'),
+                                                'env:PEGAPROX_KEY_FILE': 'PEGAPROX_KEY_FILE', '/etc/pegaprox/secret.key': '/etc/pegaprox/secret.key',
+                                                'user-config': '~/.config/pegaprox/secret.key' };
+                                            const source = key.is_legacy || String(key.source || '').endsWith(':CONFIG_DIR')
+                                                ? t('atRestKeyInConfig') : (SOURCES[key.source] || key.source || '');
+                                            if (key.reason_code === 'key_error') {
+                                                warn(t('atRestKey'), `${t('atRestKeyError')}${key.reason ? ` (${key.reason})` : ''}`);
+                                            } else if (key.reason_code === 'no_field_key') {
+                                                warn(t('atRestKey'), t('atRestNoFieldKey'));
+                                            } else if (key.reason_code === 'no_master_key') {
+                                                rows.push(['text-gray-500', `${t('atRestKey')}: ${t('atRestNoMasterKey')}`]);
+                                            } else if (key.post_quantum === true) {
+                                                good(t('atRestKey'), `${t('atRestKeySymmetric')}${source ? ` (${source})` : ''}`);
+                                            } else if (key.post_quantum === false && key.reason) {
+                                                warn(t('atRestKey'), key.reason);
+                                            }
+                                            // the files of the versions before the database, named by what they are sealed with
+                                            const states = lf.files || {};
+                                            const named = state => Object.keys(states).filter(n => states[n] === state).sort().join(', ');
+                                            if (count(lf.legacy_left)) warn(t('atRestFiles'), fill('atRestFilesLegacy', { files: named('fernet') || count(lf.legacy_left) }));
+                                            if (count(lf.undecryptable)) warn(t('atRestFiles'), fill('atRestFilesUndecryptable', { files: named('undecryptable') || count(lf.undecryptable) }));
+                                            if (!count(lf.legacy_left) && !count(lf.undecryptable) && lf.post_quantum === true && Object.keys(states).length) {
+                                                good(t('atRestFiles'), lf.cipher || 'AES-256-GCM');
+                                            }
+                                            // the fix for a plain database: a wheel from pip, a build for the machines
+                                            // without one, or what keeps it plain
+                                            let fix = null;
+                                            if (db.post_quantum === false) {
+                                                const WHEEL = ['x86_64', 'aarch64', 'amd64', 'AMD64', 'arm64', 'ARM64', 'x86'];
+                                                fix = db.reason_code === 'sqlcipher_missing'
+                                                    ? (!dbArgs.machine || WHEEL.includes(dbArgs.machine) ? t('atRestFixWheel') : fill('atRestFixBuild', { machine: dbArgs.machine }))
+                                                    : db.reason_code === 'sqlcipher_does_not_load' ? t('atRestFixBroken')
+                                                    : db.reason_code === 'opt_out' ? t('atRestFixOptOut')
+                                                    : t('atRestFixRestart');
+                                            }
+                                            return (
+                                                <div data-kex="" data-at-rest="" className="text-xs space-y-1">
+                                                    {rows.map(([cls, text], i) => <p key={i} className={cls}>{text}</p>)}
+                                                    {key.is_legacy && <p className="text-gray-500">{t('atRestKeyLegacyNote')}</p>}
+                                                    <p className="text-gray-500">{t('atRestNote')}</p>
+                                                    {fix && (
+                                                        <div data-at-rest-warning="" className="p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg space-y-1">
+                                                            <p className="text-sm text-yellow-400">{t('atRestPlainWarning')}</p>
+                                                            <p className="text-gray-400">{fix} {t('atRestFixDocs')}</p>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })()}
                                         {/* LW Dec 2026 - whether this host offers a post-quantum key exchange, for
                                             HTTPS (its OpenSSL) and for SSH to the nodes (python cryptography). Behind
                                             a reverse proxy that one serves HTTPS, so the line says so and the one for
