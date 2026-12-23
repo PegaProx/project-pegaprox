@@ -820,9 +820,9 @@ def _run_xcpng_to_pve(task):
                     return
 
                 pve_user = node_login(tgt_mgr.config)
-                pve_pass = ssh_password_to(tgt_mgr, pve_host)
+                pve_pass = ssh_password_to(tgt_mgr, pve_host, task.target_node)
                 pve_key = getattr(tgt_mgr.config, 'ssh_key', '')
-                pve_port = ssh_port_of(tgt_mgr.config, task.target_node)
+                pve_port = ssh_port_of(tgt_mgr.config, task.target_node, pve_host)
 
                 ssh = _connect_ssh(pve_host, pve_user, pve_pass,
                                    key_path=pve_key, port=pve_port,
@@ -1374,9 +1374,9 @@ def _run_pve_to_xcpng(task):
                 # read per disk, before the export starts: no session of an earlier disk
                 session_ref = _xcp_session_ref(task.target_cluster, tgt_mgr)
                 pve_user = node_login(src_mgr.config)
-                pve_pass = ssh_password_to(src_mgr, pve_host)
+                pve_pass = ssh_password_to(src_mgr, pve_host, task.source_node)
                 pve_key = getattr(src_mgr.config, 'ssh_key', '')
-                pve_port = ssh_port_of(src_mgr.config, task.source_node)
+                pve_port = ssh_port_of(src_mgr.config, task.source_node, pve_host)
 
                 ssh = _connect_ssh(pve_host, pve_user, pve_pass,
                                    key_path=pve_key, port=pve_port,
@@ -1786,9 +1786,10 @@ def _resolve_pve_node_ip(pve_mgr, node_name):
     Always the plain address, never '[addr]': it goes to paramiko and the host-key pin."""
     # the node's own addresses go into the manager's address book, for its password (#1136)
     from pegaprox.core import node_creds
+    # an address node_endpoints gives the node goes first, and into no address book: one
+    # forward can stand for several nodes (manager.node_for_address)
     configured = node_endpoint_of(getattr(pve_mgr, 'config', None), node_name).get('host')
     if configured:
-        node_creds.note_address(getattr(pve_mgr, 'id', None), node_name, configured, primary=True)
         return configured
     try:
         nr = pve_mgr._api_get(
@@ -2494,9 +2495,9 @@ def _run_esxi_to_pve(task):
             task.set_phase('failed', 'The SSH user of the ESXi source is not a valid user name')
             return
         pve_user = node_login(tgt_mgr.config)
-        pve_pass = ssh_password_to(tgt_mgr, pve_host)
+        pve_pass = ssh_password_to(tgt_mgr, pve_host, task.target_node)
         pve_key = getattr(tgt_mgr.config, 'ssh_key', '')
-        pve_port = ssh_port_of(tgt_mgr.config, task.target_node)
+        pve_port = ssh_port_of(tgt_mgr.config, task.target_node, pve_host)
 
         imported_volumes = []
         mount_base = f"{task.scratch}/mnt"

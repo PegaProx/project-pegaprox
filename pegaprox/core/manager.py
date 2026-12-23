@@ -378,7 +378,9 @@ from pegaprox.globals import (
 )
 from pegaprox.models.tasks import (MaintenanceTask, PegaProxConfig, balancer_cooldown,
                                    BALANCER_COOLDOWN_DEFAULT, PREDICTIVE_THRESHOLD_DEFAULT,
-                                   node_endpoint_of, ssh_port_of, api_port_of)
+                                   node_endpoint_of, ssh_port_of, api_port_of,
+                                   endpoint_fails_over, endpoint_nodes_at, is_endpoint_host,
+                                   same_host)
 from pegaprox.core.config import save_config
 from pegaprox.utils.realtime import broadcast_sse, is_cluster_watched
 from pegaprox.utils.ssh import get_ssh_connection_stats, _ssh_track_connection, ssh_password_for, node_login
@@ -2869,18 +2871,28 @@ class PegaProxManager:
         """What this cluster overrides for one node: {host?, ssh_port?, api_port?}."""
         return node_endpoint_of(self.config, node_name)
 
-    def ssh_port_for(self, node_name=None) -> int:
-        """The SSH port to dial one node at, its own or the cluster's."""
-        return ssh_port_of(self.config, node_name)
+    def ssh_port_for(self, node_name=None, host=None) -> int:
+        """The SSH port to dial one node at, its own or the cluster's (see ssh_port_of)."""
+        return ssh_port_of(self.config, node_name, host)
 
-    def api_port_for(self, node_name=None) -> int:
+    def api_port_for(self, node_name=None, host=None) -> int:
         """The API port to dial one node at, its own or the cluster's.
 
         Only for a leg that goes straight to that node (the reachability probe, the link
         the UI offers). Everything routed through the cluster host keeps using
         `api_port`: Proxmox answers for every node there.
         """
-        return api_port_of(self.config, node_name)
+        return api_port_of(self.config, node_name, host)
+
+    def _may_stand_in(self, node_name, address):
+        """Whether `address`, where `node_name` was found, may become a fallback host. The
+        address node_endpoints gives a node only where both its ports are the cluster's
+        (endpoint_fails_over), a discovered one always: a fallback host is dialled on the
+        cluster's ports."""
+        configured = node_endpoint_of(self.config, node_name).get('host')
+        if configured and same_host(configured, address):
+            return endpoint_fails_over(self.config, node_name)
+        return True
 
     @property
     def nodes(self) -> dict:
@@ -3327,15 +3339,17 @@ class PegaProxManager:
 
             # Build list of hosts to try: primary first, then fallbacks
             hosts_to_try = [self.config.host] + (self.config.fallback_hosts or [])
-            # then the nodes with an address of their own, where they answer on the
-            # cluster's API port: every URL built after the connect pairs the host with
-            # api_port. Capped like fallback_hosts: on a cluster of hundreds of nodes a
-            # full map would turn one connect attempt into hundreds of timeouts.
+            # then the nodes with an address of their own, where both its ports are the
+            # cluster's: after a failover the API, the console tunnel and the SSH
+            # fallbacks all dial the connected host on the cluster's ports, so an entry
+            # with a port of its own has another listener there (the forward's own sshd)
+            # and is no stand-in for the cluster host. Capped like fallback_hosts: on a
+            # cluster of hundreds of nodes a full map would turn one connect attempt into
+            # hundreds of timeouts.
             for _node, _ep in sorted((getattr(self.config, 'node_endpoints', None) or {}).items()):
                 if len(hosts_to_try) >= 32:
                     break
-                if _ep.get('host') and self.api_port_for(_node) == self.api_port \
-                        and _ep['host'] not in hosts_to_try:
+                if endpoint_fails_over(self.config, _node) and _ep['host'] not in hosts_to_try:
                     hosts_to_try.append(_ep['host'])
             
             self._ssl_verify = self.config.ssl_verification
@@ -3634,7 +3648,7 @@ class PegaProxManager:
                 node_name = node.get('node')
                 if node.get('status') == 'online':
                     node_ip = self._get_node_ip(node_name)
-                    if node_ip and node_ip != self.config.host:
+                    if node_ip and node_ip != self.config.host and self._may_stand_in(node_name, node_ip):
                         # _get_node_ip already does reachability probing
                         discovered.append(node_ip)
                         self.logger.info(f"Fallback host discovered: {node_name} -> {node_ip}")
@@ -7295,7 +7309,7 @@ class PegaProxManager:
 
             ok = False
             ssh_key = getattr(self.config, 'ssh_key', '')
-            ssh_password = self.ssh_password_to_offer(node_ip)
+            ssh_password = self.ssh_password_to_offer(node_ip, node_name)
             if ssh_key:
                 ok = self._ssh_run_command_with_key(node_ip, ssh_user, cmd, ssh_key, node=node_name)
             if not ok:
@@ -8037,8 +8051,8 @@ class PegaProxManager:
                         continue
                     if info.get('status') == 'online' or not info.get('offline', True):
                         other_ip = self._get_node_ip(nn)
-                        if other_ip and (other_ip, self.ssh_port_for(nn)) not in \
-                                [(ip, self.ssh_port_for(n)) for ip, n in candidates]:
+                        if other_ip and (other_ip, self.ssh_port_for(nn, other_ip)) not in \
+                                [(ip, self.ssh_port_for(n, ip)) for ip, n in candidates]:
                             candidates.append((other_ip, nn))
             except:
                 pass
@@ -8050,7 +8064,7 @@ class PegaProxManager:
             for ip, nn in candidates:
                 ok = False
                 # each node with its own password where it has one (#1136)
-                ssh_password = self.ssh_password_to_offer(ip)
+                ssh_password = self.ssh_password_to_offer(ip, nn)
                 if ssh_key:
                     ok = self._ssh_run_command_with_key(ip, ssh_user, cmd, ssh_key, node=nn)
                 if not ok:
@@ -8110,7 +8124,9 @@ class PegaProxManager:
                 node_name = node.get('node')
                 node_ip = self._get_node_ip(node_name)
                 
-                if node_ip and node_ip != self.config.host:
+                if node_ip and node_ip != self.config.host and not self._may_stand_in(node_name, node_ip):
+                    pass  # a node address of node_endpoints with a port of its own, no fallback
+                elif node_ip and node_ip != self.config.host:
                     discovered_hosts.append(node_ip)
                     self.logger.info(f"[HA] Discovered fallback host: {node_name} -> {node_ip}")
                 elif node_ip == self.config.host:
@@ -8148,7 +8164,7 @@ class PegaProxManager:
                 node_name = node.get('node')
                 if node.get('status') == 'online':
                     node_ip = self._get_node_ip(node_name)
-                    if node_ip and node_ip != self.config.host:
+                    if node_ip and node_ip != self.config.host and self._may_stand_in(node_name, node_ip):
                         current_hosts.add(node_ip)
             
             # Update if changed
@@ -11126,7 +11142,7 @@ if ours; then rm -f "$F" && { rmdir "$D" 2>/dev/null; echo "CLAIM_REMOVED"; } ||
                 """Try all SSH auth methods for one IP, return (ip, output) or None."""
                 self.logger.info(f"[HA] Trying SSH to {node} via {ip}...")
                 output = None
-                ssh_password = self.ssh_password_to_offer(ip)
+                ssh_password = self.ssh_password_to_offer(ip, node)
                 # qm list and pct list: a look, no step (#625)
                 with ha.reading():
                     if ssh_key:
@@ -11217,7 +11233,7 @@ if ours; then rm -f "$F" && { rmdir "$D" 2>/dev/null; echo "CLAIM_REMOVED"; } ||
             working_ip = None
             for ip in all_ips:
                 # the node's own password where it has one; the one of working_ip stays (#1136)
-                ssh_password = self.ssh_password_to_offer(ip)
+                ssh_password = self.ssh_password_to_offer(ip, node)
                 # Quick connectivity test (a look, no round of its own in an automatic group, #625)
                 with ha.reading():
                     test_output = self._ssh_run_command_output(ip, ssh_user, "echo OK", node=node)
@@ -11692,7 +11708,7 @@ WantedBy=multi-user.target
         when none of them got through."""
         ssh_user = node_login(self.config)
         ssh_key = getattr(self.config, 'ssh_key_path', None) or getattr(self.config, 'ssh_key', None)
-        ssh_password = self.ssh_password_to_offer(node_ip)
+        ssh_password = self.ssh_password_to_offer(node_ip, node)
         out = None
         if ssh_key:
             out = self._ssh_run_command_with_key_output(node_ip, ssh_user, cmd, ssh_key, timeout=timeout, node=node)
@@ -12553,7 +12569,7 @@ fi
                 node_ip = self._ha_get_node_ip(node_name) if node_name else None
                 if not node_ip:
                     continue
-                ssh_password = self.ssh_password_to_offer(node_ip)
+                ssh_password = self.ssh_password_to_offer(node_ip, node_name)
 
                 out = None
                 # pvecm status: a look at corosync, no step (#625)
@@ -12712,7 +12728,7 @@ fi
                 node_ip = self._ha_get_node_ip(node_name) if node_name else None
                 if not node_ip:
                     continue
-                ssh_password = self.ssh_password_to_offer(node_ip)
+                ssh_password = self.ssh_password_to_offer(node_ip, node_name)
 
                 out = None
                 if ssh_key:
@@ -13133,7 +13149,7 @@ echo "AGENT_INSTALLED_OK"
                 return False
             
             ssh_user = node_login(self.config)
-            ssh_password = self.ssh_password_to_offer(node_ip)
+            ssh_password = self.ssh_password_to_offer(node_ip, node)
             ssh_key = getattr(self.config, 'ssh_key', '')
             
             self.logger.info(f"[HA] 🔧 Installing node agent on {node} ({node_ip})...")
@@ -13347,7 +13363,7 @@ echo "AGENT_INSTALLED_OK"
         # _ssh_connect, so gating that one reached one of five ways out of this process.
         # Live E2E is what caught it: the switch read True in the cluster listing and the
         # hardening report still came back full of real results.
-        _blocked = self.ssh_blocked_reason(host)
+        _blocked = self.ssh_blocked_reason(host, node=node)
         if _blocked:
             self.logger.debug(f"SSH suppressed ({_blocked}) for {host}")
             return None
@@ -13397,7 +13413,7 @@ echo "AGENT_INSTALLED_OK"
         # _ssh_connect, so gating that one reached one of five ways out of this process.
         # Live E2E is what caught it: the switch read True in the cluster listing and the
         # hardening report still came back full of real results.
-        _blocked = self.ssh_blocked_reason(host)
+        _blocked = self.ssh_blocked_reason(host, node=node)
         if _blocked:
             self.logger.debug(f"SSH suppressed ({_blocked}) for {host}")
             return None
@@ -13465,7 +13481,7 @@ echo "AGENT_INSTALLED_OK"
         # _ssh_connect, so gating that one reached one of five ways out of this process.
         # Live E2E is what caught it: the switch read True in the cluster listing and the
         # hardening report still came back full of real results.
-        _blocked = self.ssh_blocked_reason(host)
+        _blocked = self.ssh_blocked_reason(host, node=node)
         if _blocked:
             self.logger.debug(f"SSH suppressed ({_blocked}) for {host}")
             return None
@@ -13473,7 +13489,7 @@ echo "AGENT_INSTALLED_OK"
             self.logger.debug(f"SSH password step refused for {host}: the stored secret is "
                               "an API token, not an SSH password")
             return None
-        password = self._step_password(host, password)
+        password = self._step_password(host, password, node)
         if not password:
             return None
 
@@ -13537,7 +13553,7 @@ echo "AGENT_INSTALLED_OK"
         out = self._ssh_run_command_output(host, user, command, timeout=timeout, node=node)
         if out is not None:
             return out
-        password = self.ssh_password_to_offer(host)
+        password = self.ssh_password_to_offer(host, node)
         if password:
             return self._ssh_run_command_with_password_output(host, user, command, password, timeout=timeout,
                                                               node=node)
@@ -14044,7 +14060,7 @@ echo "AGENT_INSTALLED_OK"
             
             # Use cluster credentials - same as Proxmox API login
             ssh_user = node_login(self.config)
-            ssh_password = self.ssh_password_to_offer(node_ip)
+            ssh_password = self.ssh_password_to_offer(node_ip, target_node)
             ssh_key = getattr(self.config, 'ssh_key', '')  # SSH private key from cluster config
             
             self.logger.info(f"[HA] Using cluster credentials (user: {ssh_user})")
@@ -14129,7 +14145,7 @@ echo "AGENT_INSTALLED_OK"
             
             # Use cluster credentials
             ssh_user = node_login(self.config)
-            ssh_password = self.ssh_password_to_offer(node_ip)
+            ssh_password = self.ssh_password_to_offer(node_ip, target_node)
             ssh_key = getattr(self.config, 'ssh_key', '')  # SSH key from cluster config
             
             restore_cmd = f'pvecm expected {total_nodes}'
@@ -14423,7 +14439,7 @@ echo "AGENT_INSTALLED_OK"
             surviving_ip = self._ha_get_node_ip(surviving_node)
             if not surviving_ip:
                 return False
-            ssh_password = self.ssh_password_to_offer(surviving_ip)
+            ssh_password = self.ssh_password_to_offer(surviving_ip, surviving_node)
             
             # Get the failed node's SCSI registration key
             # Convention: key is based on node name hash or configured
@@ -14519,7 +14535,7 @@ echo "AGENT_INSTALLED_OK"
         # _ssh_connect, so gating that one reached one of five ways out of this process.
         # Live E2E is what caught it: the switch read True in the cluster listing and the
         # hardening report still came back full of real results.
-        _blocked = self.ssh_blocked_reason(host)
+        _blocked = self.ssh_blocked_reason(host, node=node)
         if _blocked:
             self.logger.debug(f"SSH suppressed ({_blocked}) for {host}")
             return False
@@ -14576,7 +14592,7 @@ echo "AGENT_INSTALLED_OK"
         # _ssh_connect, so gating that one reached one of five ways out of this process.
         # Live E2E is what caught it: the switch read True in the cluster listing and the
         # hardening report still came back full of real results.
-        _blocked = self.ssh_blocked_reason(host)
+        _blocked = self.ssh_blocked_reason(host, node=node)
         if _blocked:
             self.logger.debug(f"SSH suppressed ({_blocked}) for {host}")
             return False
@@ -14642,7 +14658,7 @@ echo "AGENT_INSTALLED_OK"
         # _ssh_connect, so gating that one reached one of five ways out of this process.
         # Live E2E is what caught it: the switch read True in the cluster listing and the
         # hardening report still came back full of real results.
-        _blocked = self.ssh_blocked_reason(host)
+        _blocked = self.ssh_blocked_reason(host, node=node)
         if _blocked:
             self.logger.debug(f"SSH suppressed ({_blocked}) for {host}")
             return False
@@ -14650,7 +14666,7 @@ echo "AGENT_INSTALLED_OK"
             self.logger.debug(f"SSH password step refused for {host}: the stored secret is "
                               "an API token, not an SSH password")
             return False
-        password = self._step_password(host, password)
+        password = self._step_password(host, password, node)
         if not password:
             return False
 
@@ -14768,7 +14784,7 @@ echo "AGENT_INSTALLED_OK"
             
             # Use cluster credentials for SSH
             ssh_user = node_login(self.config)
-            ssh_password = self.ssh_password_to_offer(target_ip)
+            ssh_password = self.ssh_password_to_offer(target_ip, ip_node)
             
             # Build the move command - use mv to atomically move the config
             # The /etc/pve filesystem (pmxcfs) is cluster-aware
@@ -15429,11 +15445,11 @@ echo "AGENT_INSTALLED_OK"
         # breaker and before any probing: discovery reads the addresses the node
         # reports for itself, which in the setups this map exists for are precisely
         # the ones PegaProx cannot reach. Nothing here can fail, so there is also no
-        # failure to count against the node.
+        # failure to count against the node. It goes into no address book either: one
+        # forward can stand for several nodes, node_for_address tells them by the map.
         configured = node_endpoint_of(self.config, node_name).get('host')
         if configured:
             self.logger.debug(f"[NodeIP] {node_name} -> {configured} (configured endpoint)")
-            node_creds.note_address(getattr(self, 'id', None), node_name, configured, primary=True)
             return configured
 
         blocked, remaining = self._is_node_blocked(node_name)
@@ -15901,58 +15917,79 @@ echo "AGENT_INSTALLED_OK"
         own = node_creds.secrets_of(getattr(self, 'id', None))
         if own:
             if host is not None:
-                return None if self._own_password_at(host) else 'SSH_NO_CREDENTIALS'
+                return None if self._own_password_at(host, node) else 'SSH_NO_CREDENTIALS'
             if node is not None:
                 return None if node in own else 'SSH_NO_CREDENTIALS'
             return None
         return 'SSH_NO_CREDENTIALS'
 
-    def node_for_address(self, host):
+    def node_for_address(self, host, node=None, kind='ssh_port'):
         """The member of this cluster at `host` by what this manager resolved itself
         (_get_node_ip, /cluster/status), or None: for an address it never placed, one it
         placed on more than one node, or a node no longer in the cluster. Never a name a
-        request supplied - that would let a caller pick whose password goes where."""
+        request supplied - that would let a caller pick whose password goes where.
+
+        An address node_endpoints gives a node can be one forward in front of several, a
+        port each: there the address names nobody, the listener does. The node is then
+        the one whose entry names this address and the port the dial goes to (`node`'s
+        own `kind` port there, the cluster's without `node`), or one placed here without
+        such an entry that answers on that port. `node`, the one the caller dials, has to
+        be the one found, or nobody is.
+        """
         cid = getattr(self, 'id', None)
         if not cid or not host:
             return None
-        names = node_creds.nodes_at(cid, host)
+        if is_endpoint_host(self.config, host):
+            port_of = ssh_port_of if kind == 'ssh_port' else api_port_of
+            port = port_of(self.config, node, host)
+            names = endpoint_nodes_at(self.config, host, port, kind)
+            names |= {n for n in node_creds.nodes_at(cid, host)
+                      if not same_host(node_endpoint_of(self.config, n).get('host'), host)
+                      and port_of(self.config, n, host) == port}
+        else:
+            names = node_creds.nodes_at(cid, host)
         members = getattr(self, '_cached_node_dict', None) or {}
         if members:
             names = {n for n in names if n in members}
-        return next(iter(names)) if len(names) == 1 else None
+        if len(names) != 1:
+            return None
+        found = next(iter(names))
+        return found if node is None or found == node else None
 
-    def _own_password_at(self, host):
-        """The root password of the node at `host` where it has one of its own, else ''."""
+    def _own_password_at(self, host, node=None, kind='ssh_port'):
+        """The root password of the node at `host` where it has one of its own, else ''.
+        `node` and `kind` as for node_for_address."""
         own = node_creds.secrets_of(getattr(self, 'id', None))
         if not own or not host:
             return ''
-        node = self.node_for_address(host)
-        return own.get(node, '') if node else ''
+        found = self.node_for_address(host, node, kind)
+        return own.get(found, '') if found else ''
 
-    def ssh_password_to_offer(self, host=None):
+    def ssh_password_to_offer(self, host=None, node=None):
         """The SSH password to offer this cluster's nodes, '' for none (token secret, SSH off).
 
         A stored key gets ssh_blocked_reason past its check, and the key can still be
         refused - every password step after that asks here, never config.pass_.
         MK Oct 2026 (#1136) - with `host`, the node there gets its own password where it
-        has one. Without it, the cluster's.
+        has one. Without it, the cluster's. `node`: the node the login dials at `host`,
+        whose port picks the listener where one address stands for several nodes.
         """
         if bool(getattr(self.config, 'ssh_disabled', False)):
             return ''
         if host and node_creds.secrets_of(getattr(self, 'id', None)):
-            own = self._own_password_at(host)
+            own = self._own_password_at(host, node)
             if own:
                 return own
         return ssh_password_for(self.config)
 
-    def _step_password(self, host, password):
+    def _step_password(self, host, password, node=None):
         """What a password step to `host` may send, '' for nothing. The node's own
         password where `host` is that node, whatever the caller handed in; the password of
         another node goes to no other address."""
         own = node_creds.secrets_of(getattr(self, 'id', None))
         if not own:
             return password
-        mine = self._own_password_at(host)
+        mine = self._own_password_at(host, node)
         if mine:
             return mine
         if password and password in own.values() and password != ssh_password_for(self.config):
@@ -15965,7 +16002,9 @@ echo "AGENT_INSTALLED_OK"
         """The password a PVE API login at `host` sends. The registered host keeps the
         cluster password. A fallback host whose node has a root password of its own gets
         that one, for a @pam account of the same name as the SSH login it belongs to
-        (@pam is node-local, every other realm is one password for the whole cluster)."""
+        (@pam is node-local, every other realm is one password for the whole cluster).
+        The login goes to the cluster's API port, and that port tells the node where one
+        address of node_endpoints stands for several."""
         cluster_pw = getattr(self.config, 'pass_', '') or ''
         if not host or node_creds._norm(host) == node_creds._norm(self.config.host):
             return cluster_pw
@@ -15975,7 +16014,7 @@ echo "AGENT_INSTALLED_OK"
         login = node_login(self.config)
         if login != user.split('@')[0]:
             return cluster_pw
-        return self._own_password_at(host) or cluster_pw
+        return self._own_password_at(host, kind='api_port') or cluster_pw
 
     def _withheld_from_sshd(self, password):
         """True for config.pass_ where that is no SSH password (the token secret).
@@ -16029,7 +16068,7 @@ echo "AGENT_INSTALLED_OK"
         host = bare_host(host) if host else host
         pinned_as = bare_host(pinned_as) if pinned_as else pinned_as
         _node_addr = pinned_as or host
-        _blocked = self.ssh_blocked_reason(_node_addr)
+        _blocked = self.ssh_blocked_reason(_node_addr, node=node)
         if _blocked:
             if failure is not None:
                 failure.update(kind='blocked', detail=_blocked)
@@ -16126,8 +16165,9 @@ echo "AGENT_INSTALLED_OK"
                     connect_kwargs['pkey'] = pkey
                 else:
                     # the node's own password where it has one (#1136); at a transfer
-                    # address only once pin_as above held the key to the management one
-                    connect_kwargs['password'] = self.ssh_password_to_offer(_node_addr)
+                    # address only once pin_as above held the key to the management one.
+                    # Asked with the node: its port is the listener at a shared address
+                    connect_kwargs['password'] = self.ssh_password_to_offer(_node_addr, node)
                 
                 ssh.connect(**connect_kwargs)
                 if not pinned_as:
@@ -16680,7 +16720,7 @@ echo "AGENT_INSTALLED_OK"
         if not node_ip:
             return False, f'the address of {node_name} is not known'
         failure = {}
-        ssh = self._ssh_connect(node_ip, failure=failure)
+        ssh = self._ssh_connect(node_ip, failure=failure, node=node_name)
         if not ssh:
             why = failure.get('detail') or failure.get('kind')
             return False, 'no SSH connection to the node' + (f' ({why})' if why else '')
@@ -21274,8 +21314,8 @@ echo "AGENT_INSTALLED_OK"
             # password it gets is handed to that node. A target with a root password of its
             # own gets none here (node-to-node keys or nothing), and the relay below logs in
             # to each side with that side's own password from here.
-            own_target = bool(self._own_password_at(tgt_ip))
-            ssh_pass = '' if own_target else self.ssh_password_to_offer(tgt_ip)
+            own_target = bool(self._own_password_at(tgt_ip, tgt_node))
+            ssh_pass = '' if own_target else self.ssh_password_to_offer(tgt_ip, tgt_node)
 
             # method 1: node-to-node scp with sshpass (most PVE nodes don't have keys to each other)
             try:
@@ -21301,6 +21341,12 @@ echo "AGENT_INSTALLED_OK"
                 scp_host = bare_host(tgt_ip)
                 if is_ipv6_literal(scp_host):
                     scp_host = f'[{scp_host}]'
+                # the port PegaProx dials the target on: its own where node_endpoints gives
+                # it one at this address. On 22 there sits another listener then (the
+                # forward's own sshd), and the password above is the target's
+                _tgt_port = ssh_port_of(self.config, tgt_node, tgt_ip)
+                if _tgt_port != 22:
+                    batch += f'-P {int(_tgt_port)} '
                 scp_tail = (f"scp {batch}-o StrictHostKeyChecking={_hkc} -o ConnectTimeout=10 -- "
                             f"{shlex.quote(src_file)} {shlex.quote(f'{ssh_user}@{scp_host}')}:"
                             f"{shlex.quote(tgt_path + '/')}")
@@ -24468,7 +24514,7 @@ echo "AGENT_INSTALLED_OK"
 
         # MK Oct 2026 - a stored key gets past ssh_blocked_reason, so a refused key used to
         # land here with config.pass_ - the token secret on a token cluster.
-        ssh_password = self.ssh_password_to_offer(node_ip)
+        ssh_password = self.ssh_password_to_offer(node_ip, node_name)
         if ssh_password:
             # what the key steps left must not be read as the password's answer when
             # this step leaves none (a timeout, no sshpass) - #1156

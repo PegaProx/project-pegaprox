@@ -2500,8 +2500,10 @@ def rescan_storage(cluster_id, storage_id):
                             # The '<node>.<domain>' guess only means something for a name: from
                             # an IP literal it made 'pve2.0.0.5', or 'pve2.[2001:db8::10]'
                             node_host = bare_host(manager.member_node_ip(node))
-                            # the node's own SSH port goes with its own address, not with a guess
-                            ssh_port = ssh_port_of(manager.config, node if node_host else None, node_host)
+                            # the node's own SSH port and password go with its own address,
+                            # not with a guess
+                            dial_as = node if node_host else None
+                            ssh_port = ssh_port_of(manager.config, dial_as, node_host)
                             if not node_host:
                                 _cluster_host = bare_host(host)
                                 if node == nodes[0]:
@@ -2510,7 +2512,7 @@ def rescan_storage(cluster_id, storage_id):
                                     node_host = f"{node}.{_cluster_host.split('.', 1)[1] if '.' in _cluster_host else _cluster_host}"
                             # None rather than '' so paramiko offers no password at all;
                             # the node's own password where it has one
-                            ssh_pass = ssh_password_to(manager, node_host) or None
+                            ssh_pass = ssh_password_to(manager, node_host, dial_as) or None
                             
                             # Try to connect via SSH
                             # its commands ask the transport guard of an automatic group (#625)

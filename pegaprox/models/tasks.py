@@ -97,18 +97,40 @@ def node_endpoint_of(config, node_name) -> dict:
 
     Empty for every node of an ordinary cluster, which is all of them until an operator
     fills the map in, so the lookup stays off the hot paths by being a dict miss rather
-    than a probe.
+    than a probe. The name as the cluster spells it: which entry a node gets decides
+    where the credential goes, so no second spelling of the name reaches an entry.
     """
-    if not node_name:
+    if not node_name or not isinstance(node_name, str):
         return {}
-    endpoints = getattr(config, 'node_endpoints', None) or {}
-    entry = endpoints.get(node_name)
-    if entry is None and endpoints and isinstance(node_name, str):
-        # the console context also lists a node under its lowercase alias, and an alias
-        # must get the node's own entry, not the cluster's ports
-        low = node_name.lower()
-        entry = next((e for n, e in endpoints.items() if isinstance(n, str) and n.lower() == low), None)
+    entry = (getattr(config, 'node_endpoints', None) or {}).get(node_name)
     return entry if isinstance(entry, dict) else {}
+
+
+def same_host(a, b):
+    """Whether two spellings of an address are the same one: case and URL brackets aside."""
+    def norm(h):
+        h = str(h or '').strip()
+        if h.startswith('[') and h.endswith(']'):
+            h = h[1:-1]
+        return h.lower()
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def _cluster_port(config, kind):
+    default = 22 if kind == 'ssh_port' else 8006
+    try:
+        port = int(getattr(config, kind, default) or default)
+    except (TypeError, ValueError):
+        return default
+    return port if 1 <= port <= 65535 else default
+
+
+def _port_of(config, node_name, host, kind):
+    entry = node_endpoint_of(config, node_name)
+    port = entry.get(kind)
+    if port and host and entry.get('host') and not same_host(host, entry['host']):
+        port = None
+    return int(port) if port else _cluster_port(config, kind)
 
 
 def ssh_port_of(config, node_name=None, host=None) -> int:
@@ -117,21 +139,44 @@ def ssh_port_of(config, node_name=None, host=None) -> int:
     `host` is the address about to be dialled. A node whose entry names a host has its
     own port only there: at another address of it (the one it reports, a transfer
     address) it answers on the cluster's port."""
+    return _port_of(config, node_name, host, 'ssh_port')
+
+
+def api_port_of(config, node_name=None, host=None) -> int:
+    """The API port to dial one node at, its own or the cluster's. `host` as for
+    ssh_port_of: an entry's port goes with the entry's address only."""
+    return _port_of(config, node_name, host, 'api_port')
+
+
+def is_endpoint_host(config, host) -> bool:
+    """Whether node_endpoints names `host` as the address of a node. Such an address can
+    stand in front of several nodes, one port each, so the address alone names none."""
+    return bool(host) and any(isinstance(e, dict) and same_host(host, e.get('host'))
+                              for e in (getattr(config, 'node_endpoints', None) or {}).values())
+
+
+def endpoint_nodes_at(config, host, port, kind='ssh_port') -> set:
+    """The nodes whose entry names `host` as their address and answer there on `port`
+    (their own `kind` port, the cluster's where the entry has none)."""
+    if not host:
+        return set()
+    return {n for n, e in (getattr(config, 'node_endpoints', None) or {}).items()
+            if isinstance(e, dict) and same_host(host, e.get('host'))
+            and _port_of(config, n, host, kind) == port}
+
+
+def endpoint_fails_over(config, node_name) -> bool:
+    """Whether the address an entry gives `node_name` may stand in for the cluster host.
+
+    After a failover every leg that dials the connected host takes the cluster's ports
+    with it (the API, the console tunnel, the SSH fallbacks of Ceph, HA and the storage
+    rescan). An entry where either port differs from the cluster's has another listener
+    behind the cluster's port at that address, the forward's own sshd for one, so it
+    stays a node address and never becomes the cluster's."""
     entry = node_endpoint_of(config, node_name)
-    port = entry.get('ssh_port')
-    if port and host and entry.get('host') and str(host).strip('[]').lower() != entry['host'].lower():
-        port = None
-    if port:
-        return int(port)
-    return getattr(config, 'ssh_port', 22) or 22
-
-
-def api_port_of(config, node_name=None) -> int:
-    """The API port to dial one node at, its own or the cluster's."""
-    port = node_endpoint_of(config, node_name).get('api_port')
-    if port:
-        return int(port)
-    return getattr(config, 'api_port', 8006) or 8006
+    host = entry.get('host')
+    return bool(host) and all(_port_of(config, node_name, host, k) == _cluster_port(config, k)
+                              for k in ('ssh_port', 'api_port'))
 
 
 # MK: the score above which a node trends to overload. A row from before the

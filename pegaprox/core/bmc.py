@@ -541,7 +541,7 @@ def read_node_bmc_inband(mgr, node, timeout=15):
             if not _has_output(raw):
                 # not config.pass_ - on a token cluster that is the token secret. The
                 # node's own password where it has one (#1136)
-                ssh_pass = ssh_password_to(mgr, ip)
+                ssh_pass = ssh_password_to(mgr, ip, node)
                 if ssh_pass:
                     raw = mgr._ssh_run_command_with_password_output(ip, user, INBAND_PROBE_CMD, ssh_pass,
                                                                     timeout=timeout, node=node)

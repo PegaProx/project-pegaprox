@@ -4295,12 +4295,14 @@ def remove_node_from_cluster(cluster_id, node_name):
         
         online_node = None
         online_node_ip = None
+        online_as = None   # whose port and password go with online_node_ip
         
         for node in nodes:
             if node.get('node') != node_name and node.get('status') == 'online':
                 online_node = node.get('node')
                 online_node_ip = mgr._get_node_ip(online_node)
                 # its own SSH port goes with its own address, not with the cluster host
+                online_as = online_node if online_node_ip else None
                 online_port = ssh_port_of(cluster_config, online_node, online_node_ip) if online_node_ip else ssh_port
                 # plain address for paramiko and the pin, an IPv6 one may come bracketed
                 online_node_ip = bare_host(online_node_ip or cluster_config.host)
@@ -4317,11 +4319,11 @@ def remove_node_from_cluster(cluster_id, node_name):
         removed_port = ssh_port_of(cluster_config, node_name, removed_node_ip)
         logging.info(f"[RemoveNode] Pre-resolved IP for {node_name}: {removed_node_ip}")
         # its password too, while it is still a member (#1136)
-        removed_node_password = ssh_password_to(mgr, removed_node_ip) if removed_node_ip else ''
+        removed_node_password = ssh_password_to(mgr, removed_node_ip, node_name) if removed_node_ip else ''
         
         # Connect to an online node via SSH (its commands ask the transport guard, #625).
         # Each of the two nodes gets its own password where it has one (#1136)
-        ssh_password = ssh_password_to(mgr, online_node_ip)
+        ssh_password = ssh_password_to(mgr, online_node_ip, online_as)
         ssh = secure_ssh_client(paramiko, cluster_id=cluster_id)
         
         # Try SSH key first, then password

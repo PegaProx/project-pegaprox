@@ -237,11 +237,13 @@ def test_a_reconfigure_that_moves_a_node_counts_as_a_move():
     assert 'node_endpoints' in clusters_api._moved_by_reconfigure(old, moved, {'node_endpoints': {}})
 
 
-def test_a_node_asked_for_in_another_case_gets_its_own_entry():
+def test_only_the_name_as_the_cluster_spells_it_gets_the_entry():
+    """The lowercase alias of the console context is gone with the console server on
+    port+2, and another spelling reaching an entry would pick a credential's listener."""
     cfg = PegaProxConfig(_row(node_endpoints={'Node02': {'ssh_port': 2202}}))
     from pegaprox.models.tasks import ssh_port_of
-    assert ssh_port_of(cfg, 'node02') == 2202 and ssh_port_of(cfg, 'Node02') == 2202
-    assert ssh_port_of(cfg, 'node03') == 22
+    assert ssh_port_of(cfg, 'Node02') == 2202
+    assert ssh_port_of(cfg, 'node02') == 22 and ssh_port_of(cfg, 'node03') == 22
 
 
 def test_the_map_is_applied_when_the_credential_is_re_entered(env):
@@ -336,10 +338,11 @@ def test_the_node_reads_reach_the_node_on_its_own_port(argv, monkeypatch):
 
 # --- the API port stays the cluster's ---------------------------------------------------
 
-def test_a_failover_only_tries_hosts_on_the_clusters_api_port(monkeypatch):
+def test_a_failover_only_tries_hosts_on_the_clusters_ports(monkeypatch):
     """node02 answers on 8007 only: every URL after a connect pairs the host with api_port,
-    the cluster's, so it is no failover candidate. node01 at the same address on the
-    cluster's port is."""
+    the cluster's, so it is no failover candidate. node01 is on the cluster's API port
+    there, but on an SSH port of its own: the SSH legs that dial the connected host would
+    reach the forward's own sshd, so it is none either. node03 on both cluster ports is."""
     import requests
     tried = []
 
@@ -353,9 +356,9 @@ def test_a_failover_only_tries_hosts_on_the_clusters_api_port(monkeypatch):
         get = post
 
     monkeypatch.setattr(mgrmod.requests, 'Session', _Session)
-    m = _mgr(NAT)
+    m = _mgr(dict(NAT, node03={'host': '198.51.100.7'}))
     assert m.connect_to_proxmox() is False
-    assert [u.split('/api2')[0] for u in tried] == [f'https://{HOST}:8006', f'https://{PUBLIC}:8006']
+    assert [u.split('/api2')[0] for u in tried] == [f'https://{HOST}:8006', 'https://198.51.100.7:8006']
     assert m.api_port == 8006
 
 

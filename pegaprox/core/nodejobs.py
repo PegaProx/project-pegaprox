@@ -224,7 +224,10 @@ class NodeShell:
         if not ip:
             raise NodeError(f'node {node}: no address of it answers')
         failure = {}
-        client = mgr._ssh_connect(ip, retries=2, retry_delay=1.0, connect_timeout=15, failure=failure)
+        # the node goes along: where one address of node_endpoints stands for several
+        # nodes, it picks the port and the password of this one
+        client = mgr._ssh_connect(ip, retries=2, retry_delay=1.0, connect_timeout=15, failure=failure,
+                                  node=node)
         if client is None:
             raise NodeError(f"node {node}: PegaProx cannot log in over SSH "
                             f"({failure.get('kind') or 'failed'})")
