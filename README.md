@@ -36,7 +36,7 @@
 
 ## 🚀 What is PegaProx?
 
-PegaProx is a powerful web-based management interface for Proxmox VE and XCP-ng clusters. Manage multiple clusters from a single dashboard with features like live monitoring, VM management, automated tasks, and more.
+PegaProx is a powerful web-based management interface for Proxmox VE and XCP-ng clusters, and for Incus clusters as a Tech Preview. Manage multiple clusters from a single dashboard with features like live monitoring, VM management, automated tasks, and more.
 
 <p align="center">
   <img src="https://pegaprox.com/pictures/pegaprox.png" alt="Dashboard Screenshot" width="800"/>
@@ -152,6 +152,11 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 💽 **Disk & Network Management** - Add, resize, remove disks and NICs
 - 🔧 **Maintenance Mode** - Enter/exit with automatic VM evacuation
 
+### Incus Integration (Tech Preview)
+- 🧩 **Incus Clusters and Servers** - Add an Incus cluster or a standalone server with a trust token (`incus config trust add`), pinned to its certificate; restricted certificates and their projects are honoured ([docs](docs/incus.md))
+- 📦 **VMs and Containers of every Project** - One list with a stable ID per instance, members as nodes, guest and member charts
+- ▶️ **Power Actions** - Start, stop, shutdown, reboot, reset, suspend/resume, followed as tasks next to what was started with the Incus CLI
+
 ### ESXi Migration
 - 🔀 **ESXi Import Wizard** - Migrate VMs from ESXi hosts to Proxmox
 - ⚡ **Live Migration Modes** - Copy running VMs and switch over at the end: Snapshot-Iterative catches up with the guest's writes through ESXi change tracking, so the downtime follows what the guest writes; Live Clone compares every block at the switchover, so its downtime grows with the disk size
@@ -230,7 +235,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 ## 📋 Requirements
 
 - Python 3.10 to 3.13 (3.12 recommended)
-- Proxmox VE 8.0+ or 9.0+ and/or XCP-ng 8.2+
+- Proxmox VE 8.0+ or 9.0+ and/or XCP-ng 8.2+ and/or Incus 6.0+ (7.0 LTS recommended, Tech Preview)
 - Modern web browser (Chrome, Firefox, Edge, Safari)
 
 ## ⚡ Quick Start / Installation

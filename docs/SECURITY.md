@@ -601,4 +601,54 @@ only the one it added itself (`config/ha_vip.json`). A future hardening of the u
 
 ---
 
+## 9. Incus clusters: the client key and the pin
+
+An Incus cluster ([incus.md](incus.md), Tech Preview) has no password: PegaProx logs in
+with a TLS client certificate of its own, trusted on the cluster with a trust token or by
+an admin, and the cluster is known by its server certificate.
+
+**The key.** PegaProx makes the key itself (EC P-384) when the cluster is added or
+enrolled anew; it never leaves the host it was made on except sealed.
+
+- It is stored in `incus_identities.client_key_encrypted`, sealed with the field key like
+  the other cluster credentials (AES-256-GCM, `config/.pegaprox_aes256.key`, see the
+  limitations above). A rotation of that key re-seals it, and the HA sync carries it as it
+  carries the other sealed columns. The certificates and fingerprints next to it are
+  public.
+- Python's `ssl` cannot load a key from memory. To load it, PegaProx writes key and
+  certificate into a file in a fresh `0700` directory, on `/dev/shm` (a tmpfs) where it can,
+  hands the file to OpenSSL and removes file and directory at once; the SSL context holds
+  the key from then on.
+- The config export carries PegaProx's certificate and fingerprints, never the key. No API
+  answer and no log line holds it: error texts of the Incus client are scrubbed of private
+  keys, of the trust token and of the `secret` of an operation.
+
+**The trust token** goes only to the host the admin typed, and only after the certificate
+that host presents matched the fingerprint in the token. It is neither stored nor logged
+nor answered. The other addresses in the token are probed and kept as fallback hosts only
+where they present the same certificate. Hosts follow the rule of the PBS and ESXi hosts:
+no link-local address, no metadata service, loopback for an admin only.
+
+**The pin.** The certificate of the cluster (its members share one) is the only trust
+anchor of every connection to it: host names are not checked, since an Incus certificate
+names whatever the host was called at install time, and urllib3 compares its SHA-256 as
+well. Where OpenSSL refuses a self-signed certificate as an anchor, PegaProx falls back to
+the fingerprint alone, and only after a probe showed the server still presents exactly the
+pinned certificate. There is no setting that turns verification off.
+
+- A certificate that changed (ACME, `incus cluster update-certificate`, another server at
+  the address) takes the cluster offline with `INCUS_CERT_CHANGED`. PegaProx never takes it
+  on its own; re-configuring the cluster with a new trust token pins the certificate that
+  token names.
+- No proxy, no plain HTTP, no redirect is followed. Every answer is read up to a cap,
+  16 MB and 128 MB for the lists of every instance (`PEGAPROX_INCUS_BODY_MB`,
+  `PEGAPROX_INCUS_LIST_MB`). Names and projects go into a path checked and quoted.
+- Of an Incus operation only its description, state, error and progress texts reach the
+  task list. The secrets of console and exec websockets in its metadata stay in PegaProx,
+  and the operations of trust and join tokens are not listed at all.
+- Delete removes PegaProx's certificate from the trust store of the cluster where Incus
+  still answers; a re-enrolment removes the old one once the new one is stored.
+
+---
+
 *Maintainers: NS / MK. Last revised on the 0.9.9.3 SQLCipher rollout.*

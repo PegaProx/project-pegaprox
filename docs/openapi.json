@@ -3,7 +3,7 @@
   "info": {
     "title": "PegaProx API",
     "version": "1.6.0",
-    "description": "Multi-cluster management API for Proxmox VE, ESXi and XCP-ng.\n\nGenerated from the live route table. Path, method, parameter, tag and permission information is derived from the application itself. Request and response body schemas are being filled in per resource group and are described as generic objects until then.",
+    "description": "Multi-cluster management API for Proxmox VE, ESXi, XCP-ng and Incus.\n\nGenerated from the live route table. Path, method, parameter, tag and permission information is derived from the application itself. Request and response body schemas are being filled in per resource group and are described as generic objects until then.",
     "license": {
       "name": "AGPL-3.0-only",
       "url": "https://www.gnu.org/licenses/agpl-3.0.html"
@@ -3226,7 +3226,53 @@
         "x-pegaprox-permissions": [
           "cluster.add"
         ],
-        "description": "MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name} where the\ncluster list shows the caller that entry, when the Proxmox VE cluster is configured\nalready: told by its cluster id (PVE 9.3+)."
+        "description": "MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name} where the\ncluster list shows the caller that entry, when the Proxmox VE cluster is configured\nalready: told by its cluster id (PVE 9.3+). cluster_type is proxmox (the default),\nxcpng or incus, any other is 400 UNKNOWN_CLUSTER_TYPE. An Incus cluster takes name,\nhost, api_port (8443) and trust_token, or enrol_id and server_fingerprint from\nPOST /api/clusters/incus/probe (_add_incus_cluster)."
+      }
+    },
+    "/api/clusters/incus/probe": {
+      "post": {
+        "operationId": "clusters.probe_incus_server_post",
+        "tags": [
+          "clusters"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The certificate an Incus server presents, for the admin to confirm, and the certificate PegaProx would be trusted with on the manual way of adding a cluster.",
+        "description": "Body: {\"host\": \"10.0.0.5\", \"api_port\": 8443, \"enrol_id\": \"...\"}; the enrol_id of an\nearlier probe keeps that PegaProx certificate. Answers host, port, fingerprint,\nsubject and not_after of the server certificate; client_certificate (PEM),\nclient_fingerprint and enrol_id, kept for 30 minutes; auth, 'trusted' once an\nadmin ran `incus config trust add-certificate` with it, else 'untrusted'; and, once\ntrusted, server_name, server_version and clustered. The key never leaves PegaProx.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.add"
+        ]
       }
     },
     "/api/clusters/{cluster_id}/config/export": {
@@ -11142,7 +11188,7 @@
           }
         },
         "summary": "Perform action on VM (start, stop, shutdown, reboot, reset, suspend, resume)",
-        "description": "NS: Updated Dec 2025 - Now checks VM-specific ACLs\nA stop aborts a shutdown of the guest that still runs first (Proxmox VE 8.2 and newer;\nnot for an HA resource, whose stop goes through PVE's HA stack).",
+        "description": "NS: Updated Dec 2025 - Now checks VM-specific ACLs\nA stop aborts a shutdown of the guest that still runs first (Proxmox VE 8.2 and newer;\nnot for an HA resource, whose stop goes through PVE's HA stack).\nOn an Incus cluster data is the id of the Incus operation, the task of the action;\nsuspend and resume pause a VM and freeze a container. A guest that is not in a state\nfor the action answers 409, an unknown one 404 (core/incus_guests.py vm_action).",
         "parameters": [
           {
             "name": "cluster_id",
