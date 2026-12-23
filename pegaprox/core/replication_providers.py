@@ -21,41 +21,102 @@ that guest and does not start it. ensure_target_vm has to name the guest
 (vmid). Core does not substitute the source id.
 
 test_cleanup receives the handle even when the test did not start, so a copy
-made for the test can still be removed. The handle is stored on the test
-event, which an operator can read, so it must not contain a credential.
-The test guest is named SR-TEST-<guest>. Cleanup will not delete a guest
-under any other name. vm_type is qemu or lxc; core uses the one the provider
-returns, then the plan guest's type.
+made for the test can still be removed, and only once the test guest it
+names (test_vmid) is gone. The handle is stored on the test event; the
+events API shows how many are left, not the handles, and it must not
+contain a credential all the same. The test guest is named SR-TEST-<guest>.
+Cleanup will not delete a guest under any other name. vm_type is qemu or
+lxc; core uses the one the provider returns, then the plan guest's type.
 On failback the vm_ref also carries recovery_vmid, the id core started at
 the recovery site, which can differ from the plan's vmid.
+
+The source copy of a failed-over guest is not moved, only stopped: core
+marks it as owed its fence (#806), so nothing starts it beside the guest
+the provider brought up. Failback releases that fence before the guest
+starts at home, and leaves the DR copy stopped, onboot off, tagged
+pegaprox-sr-detached.
+
+Every call is cut off: READ_TIMEOUT for get_status and readiness_check, which
+an API request or the heartbeat waits on, STEP_TIMEOUT for the rest. A step
+that runs out counts as one that raised. The provider is looked up again
+before each step of a failover, so one unloaded meanwhile stops the guest
+there and a reloaded one carries on.
+
+provider_ref is written through the plan API by an admin, and readers of the
+plan see it: it holds no credential (core refuses password, secret and token
+keys in it). A provider that builds a guest from it decides itself which of
+its keys it takes.
 """
 
+import threading
+
+import gevent
+
+READ_TIMEOUT = 20
+STEP_TIMEOUT = 900
 
 _providers = {}
 _plugin_providers = {}
 _plugin_epoch = {}
-_plugin_stack = []
+# MK Dec 2026 - which load a register() call belongs to, per greenlet: two plugins enabled
+# at once both run register() and either may yield in it, so one shared stack handed the
+# provider of the one to the other
+_binding = {}
+_lock = threading.RLock()
 
 
 class ProviderError(Exception):
     """A provider refused a step. Site recovery records the message and stops that guest."""
 
 
+class ProviderTimeout(ProviderError):
+    """A provider call that did not come back in time."""
+
+
+def call(provider, step, *args, timeout=None):
+    """provider.<step>(*args), given up after `timeout` seconds (STEP_TIMEOUT) with ProviderTimeout.
+
+    A provider is plugin code. One that hangs held the failover run and its plan, or the
+    request that asked for a status, until a restart. gevent.Timeout is no Exception, so
+    a plugin that catches every Exception does not swallow it on the way out.
+    """
+    fn = getattr(provider, step, None)
+    if not callable(fn):
+        raise ProviderError(f"provider '{getattr(provider, 'provider_id', '?')}' has no {step}")
+    timeout = STEP_TIMEOUT if timeout is None else timeout
+    timer = gevent.Timeout(timeout)
+    timer.start()
+    try:
+        return fn(*args)
+    except gevent.Timeout as t:
+        if t is not timer:
+            raise
+        raise ProviderTimeout(f'{step} did not answer within {timeout} s') from None
+    finally:
+        timer.close()
+
+
 def bind_plugin(plugin_id):
-    """Providers registered until unbind_plugin belong to this load of the plugin.
+    """Providers this greenlet registers until unbind_plugin belong to this load of the plugin.
 
     Each load gets its own epoch, so unloading an older copy cannot drop the
     provider a newer load of the same plugin just registered.
     """
-    epoch = _plugin_epoch.get(plugin_id, 0) + 1
-    _plugin_epoch[plugin_id] = epoch
-    _plugin_stack.append((plugin_id, epoch))
+    with _lock:
+        epoch = _plugin_epoch.get(plugin_id, 0) + 1
+        _plugin_epoch[plugin_id] = epoch
+        _binding.setdefault(gevent.getcurrent(), []).append((plugin_id, epoch))
     return epoch
 
 
 def unbind_plugin(plugin_id):
-    if _plugin_stack and _plugin_stack[-1][0] == plugin_id:
-        _plugin_stack.pop()
+    with _lock:
+        me = gevent.getcurrent()
+        stack = _binding.get(me) or []
+        if stack and stack[-1][0] == plugin_id:
+            stack.pop()
+        if not stack:
+            _binding.pop(me, None)
 
 
 def register_replication_provider(provider):
@@ -63,12 +124,14 @@ def register_replication_provider(provider):
     provider_id = getattr(provider, 'provider_id', None)
     if not isinstance(provider_id, str) or not provider_id:
         raise ValueError('replication provider needs a provider_id')
-    for owned in _plugin_providers.values():
-        owned.pop(provider_id, None)
-    if _plugin_stack:
-        plugin_id, epoch = _plugin_stack[-1]
-        _plugin_providers.setdefault(plugin_id, {})[provider_id] = epoch
-    _providers[provider_id] = provider
+    with _lock:
+        for owned in _plugin_providers.values():
+            owned.pop(provider_id, None)
+        stack = _binding.get(gevent.getcurrent())
+        if stack:
+            plugin_id, epoch = stack[-1]
+            _plugin_providers.setdefault(plugin_id, {})[provider_id] = epoch
+        _providers[provider_id] = provider
     return provider
 
 
@@ -78,10 +141,11 @@ def unregister_replication_provider(provider_id):
     A plugin that registered this id and was then replaced leaves it alone:
     the replacement's unload is what removes it.
     """
-    for owned in _plugin_providers.values():
-        if provider_id in owned:
-            return
-    _providers.pop(provider_id, None)
+    with _lock:
+        for owned in _plugin_providers.values():
+            if provider_id in owned:
+                return
+        _providers.pop(provider_id, None)
 
 
 def drop_plugin_providers(plugin_id, epoch=None):
@@ -90,20 +154,21 @@ def drop_plugin_providers(plugin_id, epoch=None):
     An epoch keeps a newer load of the same plugin. None drops every epoch,
     which is the explicit unload of a plugin that has no newer copy.
     """
-    owned = _plugin_providers.get(plugin_id) or {}
-    if epoch is None:
-        doomed = list(_plugin_providers.pop(plugin_id, {}))
-    else:
-        doomed = [provider_id for provider_id, owned_epoch in list(owned.items()) if owned_epoch == epoch]
+    with _lock:
+        owned = _plugin_providers.get(plugin_id) or {}
+        if epoch is None:
+            doomed = list(_plugin_providers.pop(plugin_id, {}))
+        else:
+            doomed = [provider_id for provider_id, owned_epoch in list(owned.items()) if owned_epoch == epoch]
+            for provider_id in doomed:
+                if owned.get(provider_id) == epoch:
+                    del owned[provider_id]
+            if not owned:
+                _plugin_providers.pop(plugin_id, None)
         for provider_id in doomed:
-            if owned.get(provider_id) == epoch:
-                del owned[provider_id]
-        if not owned:
-            _plugin_providers.pop(plugin_id, None)
-    for provider_id in doomed:
-        if any(provider_id in other for other in _plugin_providers.values()):
-            continue
-        _providers.pop(provider_id, None)
+            if any(provider_id in other for other in _plugin_providers.values()):
+                continue
+            _providers.pop(provider_id, None)
 
 
 def get_replication_provider(provider_id):

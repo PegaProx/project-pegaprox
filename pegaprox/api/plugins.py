@@ -226,17 +226,18 @@ def load_plugin(app, plugin_id):
     except: pass
 
     mod = None
+    # a replication provider registered from here on is this load's, at import time too
+    from pegaprox.core.replication_providers import bind_plugin, unbind_plugin
+    epoch = bind_plugin(plugin_id)
     try:
         mod_name = f'plugins.{plugin_id}'
         spec = importlib.util.spec_from_file_location(mod_name, init_file)
         mod = importlib.util.module_from_spec(spec)
+        mod._replication_epoch = epoch
         sys.modules[mod_name] = mod
-        spec.loader.exec_module(mod)
-
-        # plugin calls register_plugin_route() inside register()
-        from pegaprox.core.replication_providers import bind_plugin, unbind_plugin
-        mod._replication_epoch = bind_plugin(plugin_id)
         try:
+            spec.loader.exec_module(mod)
+            # plugin calls register_plugin_route() inside register()
             if hasattr(mod, 'register'):
                 mod.register(app)
         finally:
@@ -249,6 +250,8 @@ def load_plugin(app, plugin_id):
 
     except Exception as e:
         logging.error(f"[PLUGINS] Failed to load {plugin_id}: {e}")
+        # a no-op when the inner finally ran; not when the module could not even be made
+        unbind_plugin(plugin_id)
         # roll back partial state — a register() that half-succeeded can leave
         # stale routes referencing a module we're about to drop
         with _plugin_lock:

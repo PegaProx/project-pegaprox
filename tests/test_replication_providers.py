@@ -1,17 +1,38 @@
-"""External plans resolve a provider. Native plans do not."""
+"""External replication: a plan whose replication_provider is 'external' hands its
+failover to a plugin's provider (#680). Native plans do not resolve one.
 
+A provider is plugin code: it belongs to the load that registered it, and every call to it
+is cut off.
+"""
+import gevent
+import pytest
+
+from pegaprox.core import replication_providers as rp
 from pegaprox.core.replication_providers import (
+    bind_plugin,
+    drop_plugin_providers,
     get_replication_provider,
     plan_is_external,
     provider_for_plan,
     register_replication_provider,
+    unbind_plugin,
     unregister_replication_provider,
 )
+
+
+@pytest.fixture(autouse=True)
+def _registry_empty(monkeypatch):
+    monkeypatch.setattr(rp, '_providers', {})
+    monkeypatch.setattr(rp, '_plugin_providers', {})
+    monkeypatch.setattr(rp, '_plugin_epoch', {})
+    monkeypatch.setattr(rp, '_binding', {})
 
 
 class _Provider:
     provider_id = 'pure'
 
+
+# --- the registry ---------------------------------------------------------------------------
 
 def test_native_plan_is_not_external():
     assert plan_is_external({}) is False
@@ -34,6 +55,117 @@ def test_external_plan_resolves_its_provider_and_a_native_plan_does_not():
     assert get_replication_provider('pure') is None
     assert provider_for_plan({'replication_provider': 'external', 'provider_id': 'pure'}) is None
 
+
+def test_unloading_a_plugin_drops_the_provider_it_registered():
+    bind_plugin('pure_watchdog')
+    try:
+        register_replication_provider(_Provider())
+    finally:
+        unbind_plugin('pure_watchdog')
+    assert get_replication_provider('pure') is not None
+    drop_plugin_providers('pure_watchdog')
+    assert get_replication_provider('pure') is None
+
+
+def test_unloading_the_old_copy_keeps_the_provider_that_replaced_it():
+    class Old:
+        provider_id = 'pure'
+
+    class New:
+        provider_id = 'pure'
+
+    first = bind_plugin('pure_watchdog')
+    try:
+        register_replication_provider(Old())
+    finally:
+        unbind_plugin('pure_watchdog')
+    second = bind_plugin('pure_watchdog')
+    try:
+        fresh = register_replication_provider(New())
+    finally:
+        unbind_plugin('pure_watchdog')
+    unregister_replication_provider('pure')
+    assert get_replication_provider('pure') is fresh
+    drop_plugin_providers('pure_watchdog', first)
+    assert get_replication_provider('pure') is fresh
+    drop_plugin_providers('pure_watchdog', second)
+    assert get_replication_provider('pure') is None
+
+
+def test_two_plugins_loading_at_once_each_own_their_own_provider():
+    """P binds, Q binds, P's register() runs while Q is bound. The provider is P's all the
+    same, and unloading Q leaves it."""
+    class P:
+        provider_id = 'p_array'
+
+    class Q:
+        provider_id = 'q_array'
+
+    order = []
+
+    def load(plugin_id, provider, wait):
+        bind_plugin(plugin_id)
+        try:
+            gevent.sleep(wait)
+            register_replication_provider(provider)
+            order.append(plugin_id)
+        finally:
+            unbind_plugin(plugin_id)
+
+    gevent.joinall([gevent.spawn(load, 'p', P(), 0.01), gevent.spawn(load, 'q', Q(), 0.05)])
+    assert order == ['p', 'q']
+    drop_plugin_providers('q')
+    assert get_replication_provider('q_array') is None
+    assert get_replication_provider('p_array') is not None, "unloading q took p's provider"
+    drop_plugin_providers('p')
+    assert get_replication_provider('p_array') is None
+
+
+def test_a_provider_registered_when_the_plugin_is_imported_goes_with_its_unload(db, tmp_path, monkeypatch):
+    """A plugin that registers its provider at module level, not in register()."""
+    from pegaprox.api import plugins
+    pdir = tmp_path / 'array_at_import'
+    pdir.mkdir()
+    (pdir / '__init__.py').write_text(
+        "from pegaprox.core.replication_providers import register_replication_provider\n"
+        "class P:\n"
+        "    provider_id = 'at_import'\n"
+        "register_replication_provider(P())\n"
+        "def register(app):\n"
+        "    pass\n")
+    monkeypatch.setattr(plugins, 'PLUGINS_DIR', str(tmp_path))
+    monkeypatch.setattr(plugins, '_loaded_plugins', {})
+    monkeypatch.setattr(plugins, '_plugin_routes', {})
+    ok, err = plugins.load_plugin(None, 'array_at_import')
+    assert ok, err
+    assert get_replication_provider('at_import') is not None
+    plugins.unload_plugin('array_at_import')
+    assert get_replication_provider('at_import') is None, 'the unloaded plugin left its provider behind'
+
+
+def test_a_provider_call_that_hangs_is_cut_off():
+    class Slow:
+        provider_id = 'slow'
+
+        def get_status(self, ref):
+            gevent.sleep(5)
+            return {'state': 'ok'}
+
+        def promote(self, ctx, ref, mode):
+            try:
+                gevent.sleep(5)
+            except Exception:
+                return {}          # a plugin that swallows every Exception
+
+    with pytest.raises(rp.ProviderTimeout):
+        rp.call(Slow(), 'get_status', {}, timeout=0.05)
+    with pytest.raises(rp.ProviderTimeout):
+        rp.call(Slow(), 'promote', {}, {}, 'planned', timeout=0.05)
+    with pytest.raises(rp.ProviderError):
+        rp.call(Slow(), 'reprotect_or_failback', {}, {})
+
+
+# --- the failover as the plan carries it -------------------------------------------------------
 
 def test_setting_a_plan_back_to_native_clears_its_provider():
     import pegaprox.api.site_recovery as sr
@@ -177,62 +309,6 @@ def test_an_unknown_power_state_is_not_treated_as_stopped():
     ok, err = _stop_guest_for_recovery(Mgr(), 107, 'qemu')
     assert ok is False
     assert 'unknown' in err
-
-
-def test_unloading_a_plugin_drops_the_provider_it_registered():
-    from pegaprox.core.replication_providers import (
-        bind_plugin,
-        drop_plugin_providers,
-        get_replication_provider,
-        register_replication_provider,
-        unbind_plugin,
-    )
-
-    class Provider:
-        provider_id = 'pure'
-
-    bind_plugin('pure_watchdog')
-    try:
-        register_replication_provider(Provider())
-    finally:
-        unbind_plugin('pure_watchdog')
-    assert get_replication_provider('pure') is not None
-    drop_plugin_providers('pure_watchdog')
-    assert get_replication_provider('pure') is None
-
-
-def test_unloading_the_old_copy_keeps_the_provider_that_replaced_it():
-    from pegaprox.core.replication_providers import (
-        bind_plugin,
-        drop_plugin_providers,
-        get_replication_provider,
-        register_replication_provider,
-        unbind_plugin,
-        unregister_replication_provider,
-    )
-
-    class Old:
-        provider_id = 'pure'
-
-    class New:
-        provider_id = 'pure'
-
-    first = bind_plugin('pure_watchdog')
-    try:
-        register_replication_provider(Old())
-    finally:
-        unbind_plugin('pure_watchdog')
-    second = bind_plugin('pure_watchdog')
-    try:
-        fresh = register_replication_provider(New())
-    finally:
-        unbind_plugin('pure_watchdog')
-    unregister_replication_provider('pure')
-    assert get_replication_provider('pure') is fresh
-    drop_plugin_providers('pure_watchdog', first)
-    assert get_replication_provider('pure') is fresh
-    drop_plugin_providers('pure_watchdog', second)
-    assert get_replication_provider('pure') is None
 
 
 def test_a_provider_error_is_one_readiness_issue():
