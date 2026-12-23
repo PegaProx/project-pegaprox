@@ -10,7 +10,6 @@ import requests
 from flask import Blueprint, jsonify, request
 
 from pegaprox.models.permissions import ROLE_ADMIN
-from pegaprox.models.tasks import node_endpoint_of
 from pegaprox.utils.auth import require_auth
 from pegaprox.utils.audit import log_audit
 from pegaprox.api.helpers import get_connected_manager, check_cluster_access, safe_error, require_unconfined
@@ -124,24 +123,16 @@ def _get_any_online_node(manager):
 
 
 def _resolve_node_ip(manager, node_name):
-    """MK: resolve node name to IP via cluster/status API
-    We need the actual IP for SSH, not the node name. None when there is none: _rbd_cmd
-    then goes to the cluster host, on the cluster's SSH port."""
-    # An address configured for the node wins over the one it reports for itself,
-    # the same way manager._get_node_ip treats it.
-    configured = node_endpoint_of(getattr(manager, 'config', None), node_name).get('host')
-    if configured:
-        return configured
+    """MK: the address SSH reaches a node at, not its name. The manager's own resolver
+    (_get_node_ip): the address node_endpoints gives the node first, else the one it
+    reports, probed on the SSH port, with the node's breaker. This read cluster/status
+    itself, which can name the corosync ring, and kept a second copy of the endpoint
+    rule. None when there is none: _rbd_cmd then goes to the cluster host, on the
+    cluster's SSH port."""
     try:
-        session = manager._create_session()
-        resp = session.get(f"https://{manager.host}:{manager.api_port}/api2/json/cluster/status", timeout=8)
-        if resp.status_code == 200:
-            for item in resp.json().get('data', []):
-                if item.get('type') == 'node' and item.get('name') == node_name:
-                    return item.get('ip')
-    except:
-        pass
-    return None
+        return manager._get_node_ip(node_name) or None
+    except Exception:
+        return None
 
 
 def _rbd_cmd(manager, node_ip, args, timeout=30, expect_json=True, node=None):

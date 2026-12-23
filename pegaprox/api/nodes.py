@@ -2109,6 +2109,8 @@ def get_smbios_autoconfig_status(cluster_id, node):
     _cerr = require_unconfined(cluster_id)
     if _cerr:
         return _cerr
+    bad, code = _reject_bad_node(node)
+    if bad is not None: return bad, code
     
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
@@ -2118,7 +2120,10 @@ def get_smbios_autoconfig_status(cluster_id, node):
     try:
         # NS Apr 2026 (PR #324): one real resolver instead of 3 copies of the
         # cluster/status hack. cluster/status can point at the corosync IP.
-        node_ip = mgr._get_node_ip(node)
+        # MK Dec 2026 - for a member only: the name is the URL's, and _get_node_ip falls
+        # back to DNS for any name, so a node.view caller picked where the cluster's
+        # login went
+        node_ip = mgr.member_node_ip(node)
         if not node_ip:
             return jsonify({'installed': False, 'running': False, 'error': f'Could not determine SSH-reachable IP for node {node}'})
 
@@ -2168,6 +2173,8 @@ def deploy_smbios_autoconfig(cluster_id, node):
     _cerr = require_unconfined(cluster_id)
     if _cerr:
         return _cerr
+    bad, code = _reject_bad_node(node)
+    if bad is not None: return bad, code
     
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
@@ -2177,8 +2184,8 @@ def deploy_smbios_autoconfig(cluster_id, node):
 
     ssh = None
     try:
-        # PR #324: resolve SSH-reachable mgmt IP via manager (not cluster/status)
-        node_ip = mgr._get_node_ip(node)
+        # PR #324: resolve SSH-reachable mgmt IP via manager (not cluster/status), a member's only
+        node_ip = mgr.member_node_ip(node)
         if not node_ip:
             return jsonify({'error': f'Could not determine SSH-reachable IP for node {node}'}), 502
 
@@ -2238,6 +2245,8 @@ def remove_smbios_autoconfig(cluster_id, node):
     _cerr = require_unconfined(cluster_id)
     if _cerr:
         return _cerr
+    bad, code = _reject_bad_node(node)
+    if bad is not None: return bad, code
     
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
@@ -2245,7 +2254,7 @@ def remove_smbios_autoconfig(cluster_id, node):
     mgr = cluster_managers[cluster_id]
     
     try:
-        node_ip = mgr._get_node_ip(node)
+        node_ip = mgr.member_node_ip(node)
         if not node_ip:
             return jsonify({'error': f'Could not determine SSH-reachable IP for node {node}'}), 502
 
@@ -2293,6 +2302,8 @@ def control_smbios_autoconfig(cluster_id, node):
     _cerr = require_unconfined(cluster_id)
     if _cerr:
         return _cerr
+    bad, code = _reject_bad_node(node)
+    if bad is not None: return bad, code
     
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
@@ -2306,7 +2317,7 @@ def control_smbios_autoconfig(cluster_id, node):
     mgr = cluster_managers[cluster_id]
     
     try:
-        node_ip = mgr._get_node_ip(node)
+        node_ip = mgr.member_node_ip(node)
         if not node_ip:
             return jsonify({'error': f'Could not determine SSH-reachable IP for node {node}'}), 502
 

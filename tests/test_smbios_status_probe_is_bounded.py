@@ -62,6 +62,7 @@ def cluster(api, seed):
     m = api.make_fake_manager(CLUSTER)
     m.get_node_status.return_value = STATUS
     m._get_node_ip.side_effect = lambda node: {'n1': '10.0.0.1', 'n2': '10.0.0.2'}[node]
+    m.member_node_ip.side_effect = m._get_node_ip.side_effect   # the per-node route, a member only
     m._ssh_connect.side_effect = lambda ip, **kw: sshs[ip]
     api.set_manager(CLUSTER, m)
     return api.as_user(seed.user('root_admin', role='admin')), sshs

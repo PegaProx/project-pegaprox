@@ -2871,6 +2871,21 @@ class PegaProxManager:
         """What this cluster overrides for one node: {host?, ssh_port?, api_port?}."""
         return node_endpoint_of(self.config, node_name)
 
+    def configured_host(self, node_name):
+        """The address node_endpoints gives `node_name`, or None. Only for a node the
+        cluster lists: an entry outlives the node it was written for, and a request that
+        names that node would get the cluster's login sent to an address that is no
+        member's. A node list not read yet refuses nobody, as in member_node_ip."""
+        host = node_endpoint_of(self.config, node_name).get('host')
+        if not host:
+            return None
+        listed = getattr(self, '_cached_node_dict', None) or {}
+        if listed and node_name not in listed:
+            self.logger.debug(f"[NodeIP] {node_name} has an entry in node_endpoints but is "
+                              "no node of this cluster - its address is not used")
+            return None
+        return host
+
     def ssh_port_for(self, node_name=None, host=None) -> int:
         """The SSH port to dial one node at, its own or the cluster's (see ssh_port_of)."""
         return ssh_port_of(self.config, node_name, host)
@@ -15447,7 +15462,9 @@ echo "AGENT_INSTALLED_OK"
         # the ones PegaProx cannot reach. Nothing here can fail, so there is also no
         # failure to count against the node. It goes into no address book either: one
         # forward can stand for several nodes, node_for_address tells them by the map.
-        configured = node_endpoint_of(self.config, node_name).get('host')
+        # A member's entry only (configured_host): the entry of a node that left is
+        # no address of this cluster any more.
+        configured = self.configured_host(node_name)
         if configured:
             self.logger.debug(f"[NodeIP] {node_name} -> {configured} (configured endpoint)")
             return configured

@@ -34,7 +34,7 @@ import pytest
 MEMBER_RESOLVERS = {
     'member_node_ip',      # core/manager.py — the canonical one
     '_get_node_ip',        # core/manager.py, cluster API + corosync only
-    '_resolve_node_ip',    # api/ceph.py — cluster/status, falls back to raw_host
+    '_resolve_node_ip',    # api/ceph.py - the manager's _get_node_ip, None for the cluster host
     '_get_host_ip',
     '_xcincr_node_ip',     # api/vms.py — cluster/status, None when not a member
     'node_shell_address',  # api/helpers.py - member_node_ip for cluster members only (#1143)

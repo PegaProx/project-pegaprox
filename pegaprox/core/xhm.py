@@ -16,7 +16,7 @@ from datetime import datetime
 
 from pegaprox.globals import cluster_managers, _xhm_migrations
 from pegaprox.core import ha_transport
-from pegaprox.models.tasks import node_endpoint_of, ssh_port_of
+from pegaprox.models.tasks import ssh_port_of
 from pegaprox.utils.ssh import _ssh_exec, _pve_node_exec, ssh_password_for, ssh_password_to, ssh_blocked_for, bare_host, is_ipv6_literal, node_login
 from pegaprox.utils.sanitization import validate_ssh_user, scrub_session_id
 from pegaprox.utils.realtime import broadcast_sse
@@ -1787,8 +1787,10 @@ def _resolve_pve_node_ip(pve_mgr, node_name):
     # the node's own addresses go into the manager's address book, for its password (#1136)
     from pegaprox.core import node_creds
     # an address node_endpoints gives the node goes first, and into no address book: one
-    # forward can stand for several nodes (manager.node_for_address)
-    configured = node_endpoint_of(getattr(pve_mgr, 'config', None), node_name).get('host')
+    # forward can stand for several nodes (manager.node_for_address). For a node of the
+    # cluster only, the name comes with the request: the entry of a node that left
+    # would get this cluster's login
+    configured = pve_mgr.configured_host(node_name)
     if configured:
         return configured
     try:
