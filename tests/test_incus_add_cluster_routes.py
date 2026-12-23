@@ -357,9 +357,28 @@ def test_a_delete_takes_the_certificate_out_of_the_trust_store(incus_api, seed, 
     admin = _admin(incus_api, seed)
     cid = _added(admin, fake)
     fp = ppglobals.cluster_managers[cid].client_fingerprint
-    assert admin.delete(f'/api/clusters/{cid}').status_code == 200
+    r = admin.delete(f'/api/clusters/{cid}')
+    assert r.status_code == 200 and 'incus_trust_left' not in r.get_json()
     assert fp not in fake.trusted and db.incus_get_identity(cid) is None
     assert cid not in ppglobals.cluster_managers and db.get_cluster(cid) is None
+
+
+def test_a_restricted_certificate_left_in_the_trust_store_is_named_in_the_answer(incus_api, seed, fake, db):
+    """Incus 7.0 refuses a restricted certificate removing itself (403 "Certificate is
+    restricted", lab 23.12.): the delete goes on and says which one stays, for the admin."""
+    admin = _admin(incus_api, seed)
+    fake.add_project('tenant-a')
+    r = _add(admin, fake, trust_token=fake.issue_token('pegaprox-tenant', restricted=True, projects=['tenant-a']))
+    assert r.status_code == 201, r.data
+    cid = r.get_json()['id']
+    fp = ppglobals.cluster_managers[cid].client_fingerprint
+
+    r = admin.delete(f'/api/clusters/{cid}')
+
+    assert r.status_code == 200, r.data
+    assert r.get_json()['incus_trust_left'] == {'cert_name': 'pegaprox-tenant', 'fingerprint': fp[:12]}
+    # still in Incus' trust store, gone from PegaProx
+    assert fp in fake.trusted and db.get_cluster(cid) is None and db.incus_get_identity(cid) is None
 
 
 def test_an_edit_takes_the_incus_settings_and_nothing_else(incus_api, seed, fake):

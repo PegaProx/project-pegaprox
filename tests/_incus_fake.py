@@ -63,7 +63,9 @@ What it speaks, checked against lxc/incus main and stable-6.0 (MK Dec 2026):
     from TLS (main also takes `certificate` from the body, stable-6.0 does not:
     ignore_body_certificate=True), name/restricted/projects from the token, 201;
     unknown or used token 403 "No matching certificate add operation found", expired
-    500 "...Token has expired". A holder may PATCH its own certificate and DELETE it.
+    500 "...Token has expired". A holder may PATCH its own certificate; an unrestricted one
+    may DELETE it, a restricted one gets 403 "Certificate is restricted" (Incus 7.0.2 in the
+    lab, 23.12.2026: the source read before suggested it may).
   * restricted certificates: all-projects 403 "Certificate is restricted", another
     project 403 'User does not have permission for project "x"'
   * instances: recursion 0 (URLs, ?project= for non-default), 1 (objects), 2 (+ state,
@@ -1016,8 +1018,8 @@ class IncusFake:
             return self._cert_update(call, caller, fp)
         if call.method == 'DELETE':
             self._need_trust(call)
-            if caller['restricted'] and call.fingerprint != fp:
-                raise _Reply(403, 'Certificate cannot be deleted')
+            if caller['restricted']:
+                raise _Reply(403, 'Certificate is restricted')
             self.untrust(fp)
             return _sync(None)
         raise _Reply(405, 'method not allowed')

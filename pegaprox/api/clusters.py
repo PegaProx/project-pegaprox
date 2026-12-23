@@ -2210,7 +2210,11 @@ def delete_cluster(cluster_id):
         except Exception as e:
             logging.warning(f"Could not revoke API token on PVE ({type(e).__name__}) - delete it on the cluster")
 
-    # MK Dec 2026 - PegaProx's certificate leaves the trust store of an Incus cluster (#542)
+    # MK Dec 2026 - PegaProx's certificate leaves the trust store of an Incus cluster (#542).
+    # Incus 7.0 refuses a restricted certificate removing itself (403 "Certificate is
+    # restricted", lab 23.12.): the answer names the one left, so the admin is told, not
+    # only the log
+    trust_left = None
     if getattr(mgr, 'cluster_type', None) == 'incus':
         try:
             gone = mgr.forget_identity()
@@ -2219,6 +2223,12 @@ def delete_cluster(cluster_id):
         if not gone:
             logging.warning(f"The certificate of PegaProx stays in the trust store of Incus cluster "
                             f"{_sl(cluster_name)}, remove it there (incus config trust list)")
+            ident = getattr(mgr, '_identity', None) or {}
+            try:
+                fp = incus_client.cert_fingerprint(ident.get('client_cert_pem') or '')
+            except Exception:
+                fp = ''
+            trust_left = {'cert_name': str(ident.get('cert_name') or '')[:64], 'fingerprint': fp[:12]}
 
     # Our cluster claim leaves the cluster with it (#625): once the cluster is gone
     # from PegaProx nobody could take the file out of /etc/pve/pegaprox any more.
@@ -2339,6 +2349,8 @@ def delete_cluster(cluster_id):
               + (f" (our cluster claim: {claim.get('state')})" if claim else ''))
 
     result = {'message': 'Cluster deleted successfully'}
+    if trust_left:
+        result['incus_trust_left'] = trust_left
     if claim:
         # the cluster is gone from here either way; what is left on it has to be said
         result['claim'] = claim

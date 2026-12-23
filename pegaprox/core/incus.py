@@ -576,8 +576,9 @@ class IncusCore:
 
     def forget_identity(self):
         """Best effort, for a cluster that is deleted or re-enrolled: take PegaProx's
-        certificate out of the Incus trust store, with that certificate (a holder may
-        always delete its own). True when Incus confirmed it."""
+        certificate out of the Incus trust store, with that certificate. An unrestricted
+        one may delete itself; Incus 7.0 refuses a restricted one (403 "Certificate is
+        restricted"), which an admin removes on the cluster. True when Incus confirmed it."""
         ident = self._identity
         if not ident:
             return False

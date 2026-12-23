@@ -321,3 +321,25 @@ def test_runtime_modern_the_balancer_badges_are_not_on_an_incus_cluster(open_app
         .map(s => { let c = s; while (c && !/Testi|Lab/.test(c.textContent.replace(/Dry|Auto/g, ''))) c = c.parentElement;
                     return [s.textContent.trim(), /Lab/.test(c ? c.textContent : '') && !/Testi/.test(c ? c.textContent : '') ? 'Lab' : 'Testi']; })''')
     assert sorted(badges) == [['Auto', 'Testi'], ['Dry', 'Testi']], badges
+
+
+def test_runtime_a_certificate_the_delete_left_on_incus_is_said(open_app):
+    """Incus 7.0 refuses a restricted certificate removing itself: the delete answers which one
+    stays, and the admin reads it with the command, not only the log of the server."""
+    left = {'message': 'Cluster deleted successfully',
+            'incus_trust_left': {'cert_name': 'pegaprox-tenant', 'fingerprint': '5c2d9bbec374'}}
+    app = open_app(layout='modern', extra={('DELETE', '/api/clusters/i1'): (200, left)})
+    page = app.page
+    page.get_by_text('Lab', exact=True).first.wait_for(timeout=8000)
+    clicked = page.evaluate('''() => {
+        const b = Array.from(document.querySelectorAll('button[title="Delete"]')).find(x => {
+            let c = x; while (c && !/Lab/.test(c.textContent)) c = c.parentElement;
+            return c && !/Testi/.test(c.textContent);
+        });
+        if (b) b.click();
+        return !!b;
+    }''')
+    assert clicked
+    want = ("PegaProx's certificate pegaprox-tenant stays in the trust store of the Incus cluster: Incus does "
+            "not let a restricted certificate remove itself. On a member: incus config trust remove 5c2d9bbec374")
+    assert _wait(page, lambda: page.get_by_text(want).count() > 0, timeout=8.0), page.inner_text('body')[:2000]
