@@ -377,6 +377,8 @@ def test_an_installed_package_that_does_not_load_is_never_joined_by_another(run,
     out, pip, state = run()
     assert out.returncode == 1 and 'is installed but does not load SQLCipher; left as it is' in out.stdout
     assert installed in out.stdout
+    # and how to take it out, which nothing here does
+    assert 'pip uninstall sqlcipher3 sqlcipher3-binary, then run this again' in out.stdout
     assert pip == [] and (state / 'installed').read_text().strip() == installed
 
 
@@ -418,6 +420,16 @@ def test_from_source_skips_the_wheel(run):
     out, pip, _ = run('--from-source')
     assert out.returncode == 0, out
     assert not any('--only-binary' in c for c in pip)
+
+
+@pytest.mark.parametrize('machine', ['x86_64', 'aarch64'])
+def test_from_source_is_the_build_on_a_machine_requirements_covers_too(run, machine):
+    """--from-source is the admin asking for the build: a machine whose wheel pip cannot take
+    gets it, where the plain run leaves it to requirements.txt."""
+    out, pip, _ = run('--from-source', machine=machine)
+    assert out.returncode == 0, out
+    assert not any('--only-binary' in c for c in pip)
+    assert pip[-1].endswith('.whl') and '--no-deps --no-index' in pip[-1]
 
 
 def test_a_build_that_does_not_load_comes_out_again(run):

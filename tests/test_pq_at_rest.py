@@ -1047,3 +1047,105 @@ def test_a_key_store_error_stays_in_the_log(monkeypatch, caplog):
     assert st['reason_code'] == 'key_error' and st['post_quantum'] is None
     assert '/etc/pegaprox' not in json.dumps(st)
     assert any('/etc/pegaprox/secret.key has mode 0644' in r.getMessage() for r in caplog.records)
+
+
+# --- review round: what the status counted as sealed without having seen it ------------------
+
+def _raw_setting(db, key, raw):
+    db.conn.execute('INSERT OR REPLACE INTO server_settings (key, value) VALUES (?, ?)', (key, raw))
+    db.conn.commit()
+
+
+@pytest.fixture
+def clear_settings(db):
+    """Secrets among the settings as a version before their sealing left them: JSON-encoded,
+    and a bare string as _migrate_server_settings copies one from server_settings.json."""
+    _raw_setting(db, 'smtp_password', json.dumps('mail-pw'))
+    _raw_setting(db, 'ldap_bind_password', 'ldap-pw')
+    _raw_setting(db, 'oidc_client_secret', json.dumps('********'))
+    _raw_setting(db, 'acme_dns_cloudflare_token', json.dumps(''))
+    _raw_setting(db, 'smtp_host', json.dumps('mail.example.org'))
+    return db
+
+
+def test_a_secret_setting_left_in_the_clear_is_sealed_and_reads_as_before(clear_settings):
+    db = clear_settings
+    st = pq_at_rest.at_rest_status(db)['fields']
+    assert (st['plaintext_left'], st['post_quantum']) == (2, False)
+    assert st['reason_args']['plaintext_in'] == ['server_settings.ldap_bind_password',
+                                                 'server_settings.smtp_password']
+
+    got = db.reseal_legacy_values()
+
+    assert (got['sealed_plain'], got['plaintext_left']) == (2, 0), got
+    for key, plain in (('smtp_password', 'mail-pw'), ('ldap_bind_password', 'ldap-pw')):
+        assert json.loads(_setting_raw(db, key)).startswith('aes256:'), key
+        # what its readers do with it (utils/email.py, utils/ldap.py): _decrypt of the setting
+        assert db._decrypt(db.get_server_setting(key)) == plain, key
+    # a mask, an empty value and a setting that is no secret stay as they are
+    assert json.loads(_setting_raw(db, 'oidc_client_secret')) == '********'
+    assert json.loads(_setting_raw(db, 'acme_dns_cloudflare_token')) == ''
+    assert json.loads(_setting_raw(db, 'smtp_host')) == 'mail.example.org'
+    st = pq_at_rest.at_rest_status(db)['fields']
+    assert (st['plaintext_left'], st['post_quantum']) == (0, True)
+    assert db.reseal_legacy_values()['resealed'] == 0
+
+
+def test_the_start_seals_a_clear_secret_setting(clear_settings):
+    db = _reopen()
+
+    assert json.loads(_setting_raw(db, 'smtp_password')).startswith('aes256:')
+    assert db._decrypt(db.get_server_setting('smtp_password')) == 'mail-pw'
+
+
+def test_a_standby_counts_a_clear_secret_setting_and_writes_none(clear_settings, standby):
+    standby('standby')
+
+    got = clear_settings.reseal_legacy_values()
+
+    assert (got['sealed_plain'], got['plaintext_left'], got['standby']) == (0, 2, True)
+    assert json.loads(_setting_raw(clear_settings, 'smtp_password')) == 'mail-pw'
+
+
+def test_a_place_that_cannot_be_read_is_not_counted_as_sealed(db, monkeypatch):
+    real = db._sealed_columns
+    monkeypatch.setattr(db, '_sealed_columns', lambda cur: list(real(cur)) + [('ghost', 'x_encrypted')])
+
+    got = db.reseal_legacy_values(write=False)
+
+    assert got['unread'] == 1 and got['where']['ghost.x_encrypted']['unread'] == 1
+    st = pq_at_rest.fields_status(got)
+    assert (st['reason_code'], st['post_quantum'], st['unread']) == ('unread', False, 1)
+    assert st['reason_args']['unread_in'] == ['ghost.x_encrypted']
+    assert 'ghost.x_encrypted' in st['reason']
+
+
+def test_the_file_state_follows_another_master_key(db, files, monkeypatch):
+    p = files['clusters.enc']
+    pq_at_rest.reseal_legacy_files([p], (db.fernet,))
+    assert pq_at_rest._file_state(p, (db.fernet,)) == 'sealed'
+    other = keystore.MasterKey.__new__(keystore.MasterKey)
+    raw = os.urandom(32)
+    import base64
+    object.__setattr__(other, 'key_raw', raw)
+    object.__setattr__(other, 'key_b64', base64.urlsafe_b64encode(raw))
+    monkeypatch.setattr(pq_at_rest, '_master', lambda: other)
+
+    # the file did not change, the key that opens it did: read again, not taken from before
+    assert pq_at_rest._file_state(p, (db.fernet,)) == 'undecryptable'
+
+
+def test_the_old_readers_take_the_key_file_beside_another_master_key(db, files, monkeypatch):
+    """config.py and audit.py read the legacy files with the key file's Fernet as db.py does,
+    so a master key that moved to another tier does not leave a file sealed with it unread."""
+    from pegaprox.core import config as cfgmod
+    from pegaprox.utils import audit as auditmod
+    raw = os.urandom(32)
+    import base64
+    other = keystore.MasterKey.__new__(keystore.MasterKey)
+    object.__setattr__(other, 'key_raw', raw)
+    object.__setattr__(other, 'key_b64', base64.urlsafe_b64encode(raw))
+    monkeypatch.setattr(pq_at_rest, '_master', lambda: other)
+
+    assert cfgmod._load_config_legacy() == LEGACY_FILES['clusters.enc']
+    assert auditmod._load_audit_log_legacy() == len(LEGACY_FILES['audit.log.enc'])

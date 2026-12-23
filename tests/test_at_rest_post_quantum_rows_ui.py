@@ -27,7 +27,8 @@ KEYS = ['atRestDatabase', 'atRestFields', 'atRestKey', 'atRestFiles', 'atRestPqG
         'atRestFieldsUndecryptable', 'atRestNoFieldKey', 'atRestKeySymmetric', 'atRestKeyCredential',
         'atRestKeyInConfig', 'atRestKeyError', 'atRestNoMasterKey', 'atRestKeyLegacyNote', 'atRestFilesLegacy',
         'atRestFilesUndecryptable', 'atRestNote', 'atRestUnavailable', 'atRestPlainWarning', 'atRestFixWheel',
-        'atRestFixBuild', 'atRestFixBroken', 'atRestFixOptOut', 'atRestFixRestart', 'atRestFixDocs']
+        'atRestFixBuild', 'atRestFixBroken', 'atRestFixOptOut', 'atRestFixRestart', 'atRestFixDocs',
+        'atRestFieldsPlain', 'atRestFieldsPlainStandby', 'atRestFieldsUnread']
 
 
 def _blocks():
@@ -204,8 +205,12 @@ READ = '''() => {
 
 @pytest.fixture(scope='module')
 def chromium():
-    # Playwright and its Chromium are part of the test setup here, a missing one fails
-    from playwright.sync_api import sync_playwright
+    # the CI runner has no Playwright (the dev box runs these with it); skipped there, as the
+    # other runtime tests are
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        pytest.skip('Playwright is not installed')
     pw = sync_playwright().start()
     br = pw.chromium.launch(headless=True)
     yield br
@@ -249,3 +254,33 @@ def test_runtime_the_corporate_layout_shows_the_same(chromium, name):
     got = _shown(chromium, 'corporate', lang, at_rest)
     assert [tuple(r) for r in got['rows']] == rows
     assert got['warning'] == warning
+
+
+# every kind of sealed value left at once, each on a line of its own in the words of the language:
+# the server's English reason stood in for the plaintext ones, and only when no other line was there
+EVERY_KIND = {'cipher': 'AES-256-GCM', 'legacy_left': 1, 'undecryptable': 0, 'plaintext_left': 2, 'unread': 1,
+              'post_quantum': False, 'reason': 'the server says it in English', 'reason_code': 'unread',
+              'reason_args': {'legacy_left': 1, 'undecryptable': 0, 'plaintext_left': 2, 'unread': 1}}
+
+
+@pytest.mark.parametrize('lang,standby,want', [
+    ('en', False, [
+        'Sealed fields: 1 value(s) still in the Fernet format (AES-128), the next start seals them with AES-256-GCM',
+        'Sealed fields: 2 value(s) stored in the clear by an older version, the next start seals them with AES-256-GCM',
+        'Sealed fields: 1 place(s) of sealed values could not be read, so what they hold is not known: the log of '
+        'the start says why']),
+    ('de', True, [
+        'Versiegelte Felder: 1 Wert(e) im Fernet-Format (AES-128) in den Tabellen, die dieser Standby für seinen '
+        'Active hält; die nächste Synchronisierung bringt sie mit AES-256-GCM versiegelt',
+        'Versiegelte Felder: 2 Wert(e) von einer älteren Version im Klartext in den Tabellen, die dieser Standby für '
+        'seinen Active hält; die nächste Synchronisierung bringt sie mit AES-256-GCM versiegelt',
+        'Versiegelte Felder: 1 Stelle(n) mit versiegelten Werten ließen sich nicht lesen, was dort liegt, ist also '
+        'nicht bekannt: das Log des Starts sagt, warum']),
+])
+def test_runtime_every_kind_of_value_left_has_a_line_of_its_own(chromium, lang, standby, want):
+    fields = dict(EVERY_KIND, reason_args=dict(EVERY_KIND['reason_args'], standby=standby))
+    got = _shown(chromium, 'modern', lang, dict(SQLCIPHER, post_quantum=False, fields=fields))
+    label = 'Versiegelte Felder' if lang == 'de' else 'Sealed fields'
+    rows = [tuple(r) for r in got['rows'] if r[1].startswith(label)]
+    assert rows == [(YELLOW, w) for w in want]
+    assert not any('the server says it in English' in r[1] for r in got['rows'])

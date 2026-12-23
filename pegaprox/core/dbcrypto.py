@@ -283,7 +283,9 @@ def _sqlcipher_fix() -> str:
         return (f"pip has no SQLCipher package for {machine or 'this machine'}: run update.sh or "
                 "deploy.sh again, or build it in the install directory with `bash "
                 "packaging/sqlcipher3/install.sh venv/bin/python` (it needs gcc, libc6-dev, "
-                "libssl-dev and python3-dev; a sqlcipher3 that does not load is uninstalled first)")
+                "libssl-dev and python3-dev). A sqlcipher3 or sqlcipher3-binary that is installed but "
+                "does not load is left alone: remove it first with `venv/bin/python -m pip uninstall "
+                "sqlcipher3 sqlcipher3-binary`")
     return "Install the SQLCipher package of requirements.txt for this platform"
 
 

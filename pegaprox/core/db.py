@@ -3694,6 +3694,9 @@ class PegaProxDB:
     # their JSON (the secrets of the settings, the VAPID key, the federation identity)
     _SEALED_UNSUFFIXED = (('clusters', 'ha_settings'),)
     _SEALED_JSON = (('server_settings', 'key', 'value'), ('pegaprox_kv', 'k', 'v'))
+    # the settings that hold a secret as a sealed string of their own (the rotation re-seals them)
+    _SECRET_SETTINGS = ('smtp_password', 'ldap_bind_password', 'oidc_client_secret',
+                        'acme_dns_rfc2136_secret', 'acme_dns_cloudflare_token')
     # columns that held their secret in the clear before field encryption. A value there in
     # none of the sealed formats is that plaintext (a federation mirror's is fedk1:), the
     # rest of the *_encrypted columns came later and never held one
@@ -3892,7 +3895,7 @@ class PegaProxDB:
          'where': {label: {...}}, 'standby'}
         """
         out = {'resealed': 0, 'sealed_plain': 0, 'legacy_left': 0, 'plaintext_left': 0,
-               'undecryptable': 0, 'where': {}, 'standby': False}
+               'undecryptable': 0, 'unread': 0, 'where': {}, 'standby': False}
         if write:
             # what the status counted before is out of date from here on
             self._legacy_counted = None
@@ -3926,7 +3929,7 @@ class PegaProxDB:
             out[what] += n
             if what not in ('resealed', 'sealed_plain'):
                 spot = out['where'].setdefault(label, {'legacy_left': 0, 'plaintext_left': 0,
-                                                       'undecryptable': 0})
+                                                       'undecryptable': 0, 'unread': 0})
                 spot[what] += n
 
         def seal_plain(table, col, label):
@@ -3937,7 +3940,9 @@ class PegaProxDB:
                                    f'AND "{c}" NOT GLOB \'fedk1:*\' '
                                    f'AND "{c}" NOT GLOB \'{self._FERNET_PREFIX}*\'').fetchall()
             except Exception as e:
+                # a column not looked at is no column without plaintext: the status says so
                 logging.warning(f"[AT-REST] {label} cannot be read: {e}")
+                note(label, 'unread')
                 return
             for rowid, old in rows:
                 if not write or table in held:
@@ -3959,6 +3964,7 @@ class PegaProxDB:
                                    f'AND "{c}" GLOB \'{self._FERNET_PREFIX}*\'').fetchall()
             except Exception as e:
                 logging.warning(f"[AT-REST] {label} cannot be read: {e}")
+                note(label, 'unread')
                 continue
             for rowid, old in rows:
                 plain = self._open_fernet(old)
@@ -4005,6 +4011,35 @@ class PegaProxDB:
                     note(label, 'resealed', len(opened))
                 else:
                     note(label, 'legacy_left', len(opened))
+
+        # MK Dec 2026 - the secrets among the settings that a version before their sealing, or its
+        # settings file (_migrate_server_settings, which keeps a string as it is), left in the
+        # clear. Each reader opens them through _decrypt, which hands plaintext back as it is,
+        # so a sealed one reads the same
+        if 'server_settings' in present:
+            for key in self._SECRET_SETTINGS:
+                label = f'server_settings.{key}'
+                row = cur.execute('SELECT rowid, value FROM server_settings WHERE key = ?', (key,)).fetchone()
+                if not row or not isinstance(row[1], str):
+                    continue
+                rowid, raw = row[0], row[1]
+                try:
+                    value = json.loads(raw)
+                except (TypeError, ValueError):
+                    value = raw
+                if not isinstance(value, str) or not value or value == '********' \
+                        or value.startswith(('aes256:', 'fedk1:', self._FERNET_PREFIX)):
+                    continue
+                if not write or 'server_settings' in held:
+                    note(label, 'plaintext_left')
+                    continue
+                new = self._encrypt(value)
+                if self._decrypt(new) == value and self._swap_sealed('server_settings', 'value', rowid, raw,
+                                                                     json.dumps(new)):
+                    note(label, 'resealed')
+                    note(label, 'sealed_plain')
+                else:
+                    note(label, 'plaintext_left')
         return out
 
     def legacy_value_counts(self, max_age=30.0) -> dict:
@@ -8039,8 +8074,7 @@ class PegaProxDB:
 
             try:
                 _ss = self.get_server_settings() or {}
-                _SECRET_KEYS = ('smtp_password', 'ldap_bind_password', 'oidc_client_secret',
-                                'acme_dns_rfc2136_secret', 'acme_dns_cloudflare_token')
+                _SECRET_KEYS = self._SECRET_SETTINGS
                 for _k in _SECRET_KEYS:
                     _v = _ss.get(_k)
                     if _v and isinstance(_v, str) and _v.startswith('aes256:'):

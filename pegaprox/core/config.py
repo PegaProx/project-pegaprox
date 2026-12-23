@@ -99,7 +99,8 @@ def _load_config_legacy():
     if os.path.exists(CONFIG_FILE_ENCRYPTED):
         try:
             from pegaprox.utils.pq_at_rest import open_legacy_file
-            config = json.loads(open_legacy_file(CONFIG_FILE_ENCRYPTED).decode('utf-8'))
+            # the key file's Fernet too, as db.py passes it: the master key may sit elsewhere now
+            config = json.loads(open_legacy_file(CONFIG_FILE_ENCRYPTED, (get_fernet(),)).decode('utf-8'))
             if config:
                 logging.info(f"✓ Loaded {len(config)} clusters from legacy encrypted file")
                 return config

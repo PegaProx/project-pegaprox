@@ -43,7 +43,8 @@ def _load_audit_log_legacy():
     if os.path.exists(AUDIT_LOG_FILE_ENCRYPTED):
         try:
             from pegaprox.utils.pq_at_rest import open_legacy_file
-            n = len(json.loads(open_legacy_file(AUDIT_LOG_FILE_ENCRYPTED).decode('utf-8')))
+            from pegaprox.core.config import get_fernet
+            n = len(json.loads(open_legacy_file(AUDIT_LOG_FILE_ENCRYPTED, (get_fernet(),)).decode('utf-8')))
             logging.info(f"Loaded {n} audit entries from legacy encrypted file")
             return n
         except:

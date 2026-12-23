@@ -17,6 +17,7 @@ AES-256-GCM ciphertext, under a key derived from the master key with HKDF-SHA256
 master key itself is SQLCipher's key, so it is not used twice as it is).
 """
 
+import hashlib
 import logging
 import os
 import tempfile
@@ -25,8 +26,8 @@ FIELD_CIPHER = 'AES-256-GCM'
 FILE_MAGIC = b'pegaprox-aes256gcm-1\n'
 _FILE_KEY_INFO = b'pegaprox legacy files aes-256-gcm v1'
 
-# (path, mtime_ns, size) -> 'sealed' | 'fernet' | 'undecryptable', so the status reads a
-# file once per change
+# (path, mtime_ns, size, keys) -> 'sealed' | 'fernet' | 'undecryptable', so the status reads a
+# file once per change of the file or of the keys that open it
 _FILE_STATES = {}
 
 
@@ -173,12 +174,23 @@ def reseal_legacy_files(paths, fernets=()) -> dict:
     return out
 
 
+def _keys_mark(fernets):
+    """The keys a file's state depends on besides the file: the master key and the Fernet keys
+    the caller passes, as digests. Another key reads the file again."""
+    def digest(b):
+        return hashlib.sha256(b).hexdigest()[:16] if isinstance(b, (bytes, bytearray)) else None
+    mk = _master()
+    return (digest(mk.key_raw) if mk is not None else None,
+            tuple(digest(getattr(f, '_signing_key', b'') + getattr(f, '_encryption_key', b''))
+                  for f in fernets or () if f is not None))
+
+
 def _file_state(path, fernets):
     try:
         st = os.stat(path)
     except OSError:
         return None
-    mark = (path, st.st_mtime_ns, st.st_size)
+    mark = (path, st.st_mtime_ns, st.st_size, _keys_mark(fernets))
     state = _FILE_STATES.get(mark)
     if state is None:
         try:
@@ -226,9 +238,16 @@ def fields_status(counts, sealed=True) -> dict:
     sealed is False where there is no field key to seal with."""
     left, bad = int(counts.get('legacy_left') or 0), int(counts.get('undecryptable') or 0)
     clear = int(counts.get('plaintext_left') or 0)
+    unread = int(counts.get('unread') or 0)
     where = counts.get('where') or {}
     if not sealed:
         code, why = 'no_field_key', 'there is no AES-256-GCM field key'
+    elif unread:
+        # MK Dec 2026 - a column that could not be read is not known to hold nothing old
+        code = 'unread'
+        why = (f"{unread} place(s) of sealed values could not be read ("
+               + ', '.join(sorted(k for k, v in where.items() if v.get('unread'))[:5])
+               + "), so what they hold is not known; the log of the start says why")
     elif bad:
         code = 'undecryptable'
         why = (f"{bad} value(s) in the old Fernet format do not open with the keys of this instance "
@@ -253,13 +272,16 @@ def fields_status(counts, sealed=True) -> dict:
         'legacy_left': left,
         'plaintext_left': clear,
         'undecryptable': bad,
-        'post_quantum': bool(sealed) and not left and not bad and not clear,
+        'unread': unread,
+        'post_quantum': bool(sealed) and not left and not bad and not clear and not unread,
         'reason': why,
         'reason_code': code,
         'reason_args': {'legacy_left': left, 'undecryptable': bad, 'plaintext_left': clear,
                         'left_in': sorted(k for k, v in where.items() if v.get('legacy_left')),
                         'plaintext_in': sorted(k for k, v in where.items() if v.get('plaintext_left')),
                         'undecryptable_in': sorted(k for k, v in where.items() if v.get('undecryptable')),
+                        'unread': unread,
+                        'unread_in': sorted(k for k, v in where.items() if v.get('unread')),
                         'standby': bool(counts.get('standby'))},
     }
 
