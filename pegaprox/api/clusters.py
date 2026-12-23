@@ -37,7 +37,7 @@ from pegaprox.utils.sanitization import task_ref_ok
 from pegaprox.api.helpers import (load_server_settings, get_connected_manager, check_cluster_access,
                                   safe_error, scope_vm_rows, require_unconfined, parse_pve_error,
                                   bounded_limit, node_map_for_caller, upstream_failure)
-from pegaprox.api.helpers import caller_guest_nodes
+from pegaprox.api.helpers import caller_guest_nodes, unread_failure
 from pegaprox.api.helpers import pve_read_failed, pve_unreachable
 from pegaprox.api.helpers import cluster_paused, paused_refusal
 
@@ -2587,6 +2587,12 @@ def get_cluster_resources(cluster_id):
     # this endpoint is polled 15s (selected) + 30s (overview) + per expanded sidebar
     # cluster, so the same heavy walk was happening 2-3x per window per cluster.
     all_resources = mgr.get_vm_resources(max_age=6)
+    # MK Dec 2026 - a guest list that was not read is no cluster without guests. It went out
+    # as 200 [], and the views showed no guests until the next read; on an error they keep
+    # what they showed. Seen when the member an Incus cluster was added at went down
+    unread = unread_failure(all_resources, 'the guest list of the cluster')
+    if unread is not None:
+        return unread
     # which snapshot that is, read before anything below can let the loop renew it
     snapshot = getattr(mgr, '_vm_resources_cache', None)
 

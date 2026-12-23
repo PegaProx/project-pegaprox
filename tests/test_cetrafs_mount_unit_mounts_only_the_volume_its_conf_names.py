@@ -9,6 +9,7 @@ sets, and PEGAPROX_CETRAFS_WAIT=0 so a missing device gives up at once.
 
 MK Dec 2026
 """
+import os
 import re
 
 import pytest
@@ -180,6 +181,49 @@ def test_a_busy_mount_stays_mounted_its_holders_are_listed_and_nothing_is_killed
     assert node.called('fuser') == [f'-vm {MP}']
     for args in node.called('umount'):
         assert not re.search(r'(^| )(-l|-f|--lazy|--force|-lf|-fl)( |$)', args), args
+
+
+def _timed(node):
+    """A timeout that writes when it was called and with what, then runs the real one."""
+    path = f'{node.bin}/timeout'
+    with open(path, 'w') as fh:
+        fh.write('#!/bin/bash\necho "$(date +%s.%N) $*" >> "$CALLS/timeout"\nexec /usr/bin/timeout "$@"\n')
+    os.chmod(path, 0o755)
+
+
+def _limit(args):
+    """(seconds, kill grace) of a timeout call: timeout -k K N cmd..."""
+    w = args.split()
+    return int(w[2]), int(w[1])
+
+
+def test_a_busy_stop_with_its_holders_listed_ends_before_systemd_gives_up_on_it(node):
+    # the unit kills ExecStop after TimeoutStopSec: an unmount that hangs late in the stop must
+    # not run past it, or the holders of the busy mount are never listed. Every try may only
+    # take what is left of the stop's time (a few seconds at the end), and the stop's own time,
+    # its last try and the listing together stay inside TimeoutStopSec
+    _timed(node)
+    node.set('mounts', f'{MP} cetrafs /dev/sdo\n')
+    node.flag('busy')
+    wait = 4
+    r = node.mount_script('stop', PEGAPROX_CETRAFS_WAIT=str(wait))
+    assert r.returncode == 1 and 'still busy, it stays mounted' in r.stdout, r.stdout
+    calls = [ln.split(' ', 1) for ln in node.called('timeout')]
+    tries = [(float(t), _limit(a)) for t, a in calls if ' umount ' in f' {a} ']
+    listing = [_limit(a) for _t, a in calls if ' fuser ' in f' {a} ']
+    assert len(tries) >= 2 and len(listing) == 1, calls
+    start = tries[0][0]
+    # how far past its own time the stop's last try can reach, measured on this run
+    over = max(t - start + n + k for t, (n, k) in tries) - wait
+    assert over <= 11, tries
+    with open(MOUNT_SCRIPT) as fh:
+        stop_for = int(re.search(r'^STOP_FOR=(\d+)$', fh.read(), re.M).group(1))
+    unit = os.path.join(os.path.dirname(MOUNT_SCRIPT), 'pegaprox-cetrafs@.service')
+    with open(unit) as fh:
+        stop_sec = int(re.search(r'^TimeoutStopSec=(\d+)$', fh.read(), re.M).group(1))
+    n, k = listing[0]
+    # the default stop: its time, the last try past it, the pause between tries, the listing
+    assert stop_for + over + 3 + n + k < stop_sec, (stop_for, over, n, k, stop_sec)
 
 
 def test_a_stop_without_a_cetrafs_mount_unmounts_nothing(node):

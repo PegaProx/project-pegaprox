@@ -58,7 +58,8 @@ def test_a_new_datastore_is_formatted_mounted_probed_and_its_storage_comes_last(
     assert [(c[0], c[2]['KIND'], c[2]['WWID'], c[2]['LABEL'], c[2]['SLOTS']) for c in mkfs] == \
         [('node1', 'data', N.FREE, 'ocfsnew', '11')]
     uuid = env.c.formatted[N.FREE]['uuid']
-    line = F.fstab_line('ocfsnew', N.FREE, 4096)
+    # a new datastore gets write barriers
+    line = F.fstab_line('ocfsnew', N.FREE, 4096, barrier=True)
     for n, node in env.c.nodes.items():
         assert node.mounts.get('ocfsnew') == N.FREE and node.fstab['ocfsnew'] == line
         assert f'UUID={uuid}' in node.files[F.datastore_conf_path('ocfsnew')]
@@ -250,17 +251,18 @@ def test_a_failed_import_of_a_datastore_in_use_leaves_it_as_it_was(lost, fail):
     assert _storage(lost, 'ocfsdata') is not None
 
 
-def test_a_failed_import_keeps_the_fstab_entry_of_a_datastore_in_use_where_it_rewrote_it(lost):
-    # an entry from another local alloc window: the import writes its own over it
+def test_a_failed_import_keeps_the_fstab_entry_of_a_datastore_in_use_as_it_was(lost):
+    # an entry from another local alloc window: the import writes its own there only once the
+    # datastore is kept (MK Dec 2026), so a failure before leaves this one, never none
     older = F.fstab_line('ocfsdata', N.DATA, 2048)
     for node in lost.c.nodes.values():
         node.install(F.manifest(fstab_set={'ocfsdata': older})[0])
     lost.c.fail[('node2', 'probe')] = 'O_DIRECT hung'
     row = run_job(lost, 'datastore-import', IMPORT)
     assert row['state'] == 'failed', row
-    assert any(c[1] == 'install' and 'fstab-set ocfsdata' in c[2] for c in lost.c.calls)
+    assert not any(c[1] == 'install' and 'fstab-set ocfsdata' in c[2] for c in lost.c.calls)
     for n, node in lost.c.nodes.items():
-        assert node.fstab.get('ocfsdata') == F.fstab_line('ocfsdata', N.DATA, 4096), n
+        assert node.fstab.get('ocfsdata') == older, n
         assert F.datastore_conf_path('ocfsdata') in node.files and node.mounts['ocfsdata'] == N.DATA, n
         assert node.units['pegaprox-ocfs2@ocfsdata.service'][0] == 'enabled', n
 

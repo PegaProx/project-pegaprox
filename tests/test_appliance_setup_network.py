@@ -12,9 +12,10 @@ system tools stubbed.
 MK Nov 2026
 
 Further down: each image gets the python3-sqlcipher3 of its own architecture, and its smoke
-test fails unless PegaProx reports SQLCipher (#1226). NS Nov 2026
+test fails unless PegaProx reports SQLCipher (#1226). NS Nov 2026. Since Dec 2026 that package
+comes from apt.pegaprox.com with pegaprox; tests/test_release_images_own_apt_repo.py has the
+repository, its key and the wait for the release.
 """
-import importlib.util
 import json
 import os
 import re
@@ -274,15 +275,15 @@ def test_the_cleanup_refuses_an_image_with_a_master_key(sandbox):
 # --- NS Nov 2026: python3-sqlcipher3 of the image's own architecture (#1226) --------------------
 # The images took python3-sqlcipher3_0.6.4_all.deb from gyptazy's CDN. It holds the x86_64 module
 # only: on arm64 it installed, the import failed and PegaProx ran on plain SQLite, and the smoke
-# tests only waited for port 5000. Each leg now builds the package of its own arch from the pins
-# of apt.pegaprox.com (packaging/apt/build-sqlcipher3-deb.sh), and every smoke test has PegaProx
-# say which database backend it runs on (packaging/apt/smoke_backend.py).
+# tests only waited for port 5000. Every smoke test now has PegaProx say which database backend
+# it runs on (packaging/apt/smoke_backend.py). NS Dec 2026: the legs no longer build the package
+# themselves, apt.pegaprox.com has it for each architecture and pegaprox depends on it.
 
-HELPER = os.path.join(ROOT, 'packaging', 'apt', 'build-sqlcipher3-deb.sh')
 REQS = os.path.join(ROOT, 'packaging', 'apt', 'python-debs', 'requirements.txt')
 SMOKE_BACKEND = os.path.join(ROOT, 'packaging', 'apt', 'smoke_backend.py')
-IMAGE_DEB = '/var/cache/pegaprox-image/python3-sqlcipher3.deb'
-BUILD = 'bash packaging/apt/build-sqlcipher3-deb.sh "${{ matrix.arch }}" "$RUNNER_TEMP/sqlcipher3-deb"'
+KEYRING = os.path.join(ROOT, 'packaging', 'apt', 'pegaprox-archive-keyring.asc')
+KEY_COPY = '/var/cache/pegaprox-image/pegaprox-archive-keyring.asc'
+SOURCE = 'deb [signed-by=/etc/apt/keyrings/pegaprox.asc] https://apt.pegaprox.com trixie main'
 CHECK = 'python3 -I packaging/apt/smoke_backend.py "$RUNNER_TEMP/keystore-status.json"'
 
 
@@ -316,56 +317,38 @@ def _definition():
     return _dedent(m.group(2), m.group(1))
 
 
-def test_no_image_takes_python3_sqlcipher3_from_the_cdn():
+def test_no_image_builds_or_brings_a_python3_sqlcipher3_of_its_own():
     wf = _read(WF)
-    assert 'cdn.gyptazy.com/debian/python3-sqlcipher3' not in wf
-    assert not re.search(r'python3-sqlcipher3_\S*_all\.deb', wf)
-    assert '6f6c099beecc54f53808d94ed43c43d41e872a572ba3aff3b83c7a035f5e06c2' not in wf
-    # the pins of the other two CDN packages stay as they were, in both jobs
-    for pin in ('125ec5a4e2bbc10c57b7b9e3ab05aecda5edf1b8f6646aff4131cab441b53c24  python3-flask-sock_0.7.1_all.deb',
-                'db36397c5db4448459dee349fc2a0b6f147ddf4b346dc8480687903c38fc822e  python3-xenapi_26.8.1_all.deb'):
-        assert wf.count(pin) == 2, pin
-
-
-@pytest.mark.parametrize('job,image_step', [('build-lxc', 'distrobuilder-Definition schreiben'),
-                                            ('build-vm', 'Dateien per qemu-nbd einhängen')])
-def test_both_image_jobs_build_it_for_the_arch_of_their_leg(job, image_step):
-    text = _job(job)
-    assert re.search(r'^      matrix:\n        arch: \[amd64, arm64\]$', text, re.M)
-    assert BUILD in _step(job, 'python3-sqlcipher3 bauen')
-    assert text.index('- name: python3-sqlcipher3 bauen') < text.index(f'- name: {image_step}')
-    assert 'python3-pip' in _step(job, 'Tools installieren')
-
-
-def test_the_build_step_takes_the_pins_of_the_apt_repo_and_keeps_no_copy_of_them():
-    helper = _read(HELPER)
-    flat = _flat(helper)
-    for part in ('--require-hashes', '--no-deps', '--only-binary=:all:', '--platform "manylinux_2_28_$machine"',
-                 '--python-version 3.13', '--implementation cp', '--abi cp313',
-                 '-r "$here/python-debs/requirements.txt"',
-                 'python3 -I "$here/build-python-debs.py" --arch "$arch" "$work/wheels" "$work/debs"'):
-        assert part in flat, part
-    spec = importlib.util.spec_from_file_location('build_python_debs_img', os.path.join(ROOT, 'packaging', 'apt',
-                                                                                         'build-python-debs.py'))
-    debs = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(debs)
-    assert dict(re.findall(r'^  (\w+)\) machine=(\w+) ;;$', helper, re.M)) == {a: m for m, a in debs.ARCHES.items()}
+    assert 'cdn.gyptazy.com' not in wf
+    assert not re.search(r'python3-sqlcipher3\S*\.deb', wf)
+    for gone in ('build-sqlcipher3-deb', 'pip download', 'dpkg -i', 'sqlcipher3-deb'):
+        assert gone not in wf, gone
+    # the runners needed pip for that build only (the LXC template keeps its own python3-pip)
+    for job in ('build-lxc', 'build-vm'):
+        assert 'python3-pip' not in _step(job, 'Tools installieren'), job
+    assert not os.path.exists(os.path.join(ROOT, 'packaging', 'apt', 'build-sqlcipher3-deb.sh'))
+    # and no copy of the wheel pins the repository is built from
     pins = re.findall(r'--hash=sha256:([0-9a-f]{64})', _read(REQS))
     assert len(pins) == 4
-    for text in (_read(WF), helper):
-        assert not [p for p in pins if p in text]
+    assert not [p for p in pins if p in wf]
 
 
-def test_the_lxc_rootfs_gets_it_before_pegaprox():
+@pytest.mark.parametrize('job', ['build-lxc', 'build-vm'])
+def test_both_image_jobs_still_build_both_archs(job):
+    assert re.search(r'^      matrix:\n        arch: \[amd64, arm64\]$', _job(job), re.M)
+
+
+def test_the_lxc_rootfs_gets_the_key_before_it_installs_pegaprox():
     d = _definition()
     files = re.search(r'^files:\n(.*?)^\S', d, re.M | re.S)
     assert files, 'the definition has no files section'
-    assert re.search(r'^  - generator: copy\n    source: \$\{RUNNER_TEMP\}/sqlcipher3-deb/python3-sqlcipher3\.deb\n'
-                     rf'    path: {re.escape(IMAGE_DEB)}\n', files.group(1), re.M)
+    assert re.search(r'^  - generator: copy\n    source: \$\{GITHUB_WORKSPACE\}/packaging/apt/'
+                     rf'pegaprox-archive-keyring\.asc\n    path: {re.escape(KEY_COPY)}\n', files.group(1), re.M)
     # distrobuilder copies files in after post-packages: the install is a post-files action
     assert re.findall(r'^  - trigger: (\S+)$', d, re.M) == ['post-files']
     action = d[d.index('  - trigger: post-files'):]
-    assert action.index(f'dpkg -i {IMAGE_DEB}\n') < action.index('rm -rf /var/cache/pegaprox-image\n') \
+    assert action.index(f'install -D -m 0644 {KEY_COPY} /etc/apt/keyrings/pegaprox.asc\n') \
+        < action.index('rm -rf /var/cache/pegaprox-image\n') < action.index('/etc/apt/sources.list.d/pegaprox.list') \
         < action.index('apt-get -y install pegaprox sshpass')
 
 
@@ -383,31 +366,34 @@ def _installer_stubs(sandbox):
     return log
 
 
-def test_the_vm_installer_installs_it_before_pegaprox_and_has_pegaprox_report_its_backend(sandbox):
+def test_the_vm_installer_takes_pegaprox_from_apt_and_has_it_report_its_backend(sandbox):
     root = sandbox / 'root'
-    for d in ('tmp', 'var/lib/pegaprox', 'var/cache/pegaprox-image'):
+    for d in ('tmp', 'var/lib/pegaprox', 'var/cache'):
         (root / d).mkdir(parents=True)
-    (root / IMAGE_DEB.lstrip('/')).write_bytes(b'the deb')
     log = _installer_stubs(sandbox)
     # /var and /tmp into the sandbox as well, in one pass
     script = re.sub(r'(?<![\w/])/(var|tmp)/', lambda m: f'{root}/{m.group(1)}/', _heredoc('install-pegaprox.sh'))
     r = _run(sandbox, script)
     assert r.returncode == 0, r.stdout + r.stderr
     calls = log.read_text().splitlines()
-    assert calls.index(f'dpkg -i {root}{IMAGE_DEB}') < calls.index('apt-get -y install pegaprox sshpass')
+    # flask-sock, XenAPI and sqlcipher3 come in as its Depends; nothing is installed past apt
+    assert 'apt-get -y install pegaprox sshpass' in calls
+    assert not [c for c in calls if c.startswith(('dpkg', 'wget', 'sha256sum'))], calls
     assert f'{root}/var/lib/pegaprox runuser -u pegaprox -- /usr/bin/pegaprox/pegaprox-wrapper --keystore-status' \
         in calls
+    # the image brings nothing into the cache directory any more, the installer makes it for the status
     assert sorted(os.listdir(root / 'var/cache/pegaprox-image')) == ['keystore-status.json']
     assert json.loads((root / 'var/cache/pegaprox-image/keystore-status.json').read_text()) \
         == {'db': {'backend': 'sqlcipher'}}
 
 
-def test_the_vm_job_puts_the_package_into_the_image():
+def test_the_vm_job_puts_the_key_of_the_checkout_and_the_source_into_the_image():
     flat = _flat(_step('build-vm', 'Dateien per qemu-nbd einhängen'))
-    assert (f'sudo install -D -m 0644 "$RUNNER_TEMP/sqlcipher3-deb/python3-sqlcipher3.deb" /mnt/img{IMAGE_DEB}'
-            in flat)
-    assert flat.index('sudo mount "$ROOT" /mnt/img') < flat.index(f'/mnt/img{IMAGE_DEB}') \
+    key = 'sudo install -m 0644 packaging/apt/pegaprox-archive-keyring.asc /mnt/img/etc/apt/keyrings/pegaprox.asc'
+    src = 'sudo install -m 0644 pegaprox.list /mnt/img/etc/apt/sources.list.d/pegaprox.list'
+    assert flat.index('sudo mount "$ROOT" /mnt/img') < flat.index(key) < flat.index(src) \
         < flat.index('sudo umount /mnt/img')
+    assert '/mnt/img/var/cache/pegaprox-image' not in flat
 
 
 def test_the_cleanup_drops_what_the_build_brought_into_the_image(sandbox):
@@ -638,53 +624,10 @@ def test_a_release_without_the_file_list_is_checked_by_its_driver(tmp_path):
     assert _smoke_backend(path).returncode == 0
 
 
-# --- the third-party python3-sqlcipher3 stays out of the images ------------------------------------
-# Both images keep that repo for pegaprox. Its python3-sqlcipher3 is 0.6.4, Architecture all with
-# the x86_64 module, and sorts under ours (0.6.4-0pegaprox1); a later upload there would not, and an
-# apt upgrade on arm64 would swap the module that does not load back in. Each image pins it away.
-
-PIN = '/etc/apt/preferences.d/pegaprox-sqlcipher3'
-OURS = '0.6.4-0pegaprox1'
-LATER = ('Package: python3-sqlcipher3\nVersion: 0.6.5\nArchitecture: all\nMaintainer: upstream\n'
-         'Filename: pool/trixie/main/python3-sqlcipher3_0.6.5_all.deb\nSize: 1\n'
-         'Description: Sqlite with encryption\n\n')
-
-
-def _candidate(tmp_path, source, pref):
-    """apt's candidate for python3-sqlcipher3 on arm64 with ours installed, the deb line `source`
-    offering 0.6.5 as Architecture all, and `pref` in preferences.d (None: none). Offline: the
-    index of that source is written in by hand, apt-cache reads it as if fetched."""
-    if not shutil.which('apt-cache'):
-        pytest.skip('needs apt-cache')
-    m = re.fullmatch(r'deb (?:\[[^\]]*\] )?https?://(\S+?)/? (\S+) (\S+)', source.strip())
-    assert m, source
-    site, suite, comp = m.groups()
-    root = tmp_path / 'apt'
-    for d in ('etc/apt/preferences.d', 'etc/apt/apt.conf.d', 'lists/partial', 'cache/archives/partial', 'dpkg'):
-        (root / d).mkdir(parents=True)
-    (root / 'etc/apt/sources.list').write_text(source.strip() + '\n')
-    if pref is not None:
-        (root / 'etc/apt/preferences.d/pegaprox-sqlcipher3').write_text(pref)
-    lists = str(root / 'lists' / site.replace('/', '_')) + f'_dists_{suite}'
-    with open(f'{lists}_Release', 'w') as fh:
-        fh.write(f'Origin: upstream\nSuite: {suite}\nCodename: {suite}\nComponents: {comp}\n'
-                 'Architectures: all amd64\n')
-    with open(f'{lists}_{comp}_binary-all_Packages', 'w') as fh:
-        fh.write(LATER)
-    (root / 'dpkg/status').write_text(f'Package: python3-sqlcipher3\nStatus: install ok installed\n'
-                                      f'Maintainer: PegaProx\nArchitecture: arm64\nVersion: {OURS}\n'
-                                      'Description: sqlcipher3\n\n')
-    conf = root / 'apt.conf'
-    conf.write_text(f'Dir::Etc "{root}/etc/apt/";\nDir::State::lists "{root}/lists/";\n'
-                    f'Dir::State::status "{root}/dpkg/status";\nDir::Cache "{root}/cache/";\n'
-                    'Dir::Cache::pkgcache "";\nDir::Cache::srcpkgcache "";\n'
-                    'APT::Architecture "arm64";\nAPT::Architectures { "arm64"; };\n')
-    r = subprocess.run(['apt-cache', 'policy', 'python3-sqlcipher3'], capture_output=True, text=True,
-                       timeout=60, env={'APT_CONFIG': str(conf), 'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'})
-    assert r.returncode == 0, r.stderr
-    m = re.search(r'^\s*Candidate: (\S+)$', r.stdout, re.M)
-    assert m, r.stdout
-    return m.group(1)
+# --- NS Dec 2026: no third-party repository, so no pin for its python3-sqlcipher3 -------------------
+# The images kept the third-party repository for pegaprox and pinned its python3-sqlcipher3 (the
+# x86_64 module only) away with /etc/apt/preferences.d/pegaprox-sqlcipher3. They take everything
+# from apt.pegaprox.com now, which carries the package of each architecture: one source, no pin.
 
 
 def _lxc_action():
@@ -695,21 +638,22 @@ def _lxc_action():
     heredoc = re.sub(r'\$\{\{.*?\}\}', 'arm64', _dedent(m.group(0), m.group(1)))
     r = subprocess.run(['bash', '-c', heredoc.replace('cat > packaging/lxc/pegaprox-lxc.yaml', 'cat', 1)],
                        capture_output=True, text=True, timeout=10,
-                       env={'PATH': '/usr/bin:/bin', 'DEBIAN_RELEASE': 'trixie', 'RUNNER_TEMP': '/runner-temp'})
+                       env={'PATH': '/usr/bin:/bin', 'DEBIAN_RELEASE': 'trixie', 'GITHUB_WORKSPACE': '/workspace'})
     assert r.returncode == 0, r.stderr
     a = re.search(r'^  - trigger: post-files\n    action: \|-\n(.*?)^\S', r.stdout, re.M | re.S)
     assert a, r.stdout
     return _dedent(a.group(1), ' ' * 6)
 
 
-def test_the_lxc_rootfs_pins_it_before_it_has_the_repo(sandbox):
+def test_the_lxc_rootfs_has_our_repo_and_key_for_the_install(sandbox):
     root = sandbox / 'root'
-    for d in ('etc/apt/preferences.d', 'etc/apt/sources.list.d', 'var/cache/pegaprox-image', 'tmp'):
+    for d in ('etc/apt/sources.list.d', 'var/cache/pegaprox-image', 'tmp'):
         (root / d).mkdir(parents=True)
-    pin, repo = root / PIN.lstrip('/'), root / 'etc/apt/sources.list.d/gyptazy.list'
+    shutil.copy(KEYRING, root / KEY_COPY.lstrip('/'))
+    key, repo = root / 'etc/apt/keyrings/pegaprox.asc', root / 'etc/apt/sources.list.d/pegaprox.list'
     log = sandbox / 'calls.log'
     (sandbox / 'bin' / 'apt-get').write_text(
-        f'#!/bin/sh\necho "apt-get $* pin=$([ -f {pin} ] && echo y || echo n) '
+        f'#!/bin/sh\necho "apt-get $* key=$([ -f {key} ] && echo y || echo n) '
         f'repo=$([ -f {repo} ] && echo y || echo n)" >> "{log}"\n')
     for cmd in ('wget', 'sha256sum', 'dpkg', 'curl', 'chpasswd', 'systemctl'):
         (sandbox / 'bin' / cmd).write_text(f'#!/bin/sh\necho "{cmd} $*" >> "{log}"\nexit 0\n')
@@ -718,27 +662,26 @@ def test_the_lxc_rootfs_pins_it_before_it_has_the_repo(sandbox):
     script = re.sub(r'(?<![\w/])/(var|tmp)/', lambda m: f'{root}/{m.group(1)}/', _lxc_action())
     r = _run(sandbox, script)
     assert r.returncode == 0, r.stdout + r.stderr
-    # every apt run that has the repo has the pin too
-    assert [c for c in log.read_text().splitlines() if c.startswith('apt-get') and 'repo=y' in c] \
-        == ['apt-get update pin=y repo=y', 'apt-get -y install pegaprox sshpass pin=y repo=y']
-    # the same pin as the VM image's, and apt keeps ours with it
-    assert pin.read_text() == _heredoc('gyptazy.pref')
-    assert _candidate(sandbox, repo.read_text(), pin.read_text()) == OURS
+    calls = log.read_text().splitlines()
+    # the update before the install has the key and the source; nothing comes in another way
+    assert [c for c in calls if c.startswith('apt-get')] == [
+        'apt-get update key=n repo=n', 'apt-get -y install wget key=n repo=n',
+        'apt-get update key=y repo=y', 'apt-get -y install pegaprox sshpass key=y repo=y']
+    assert not [c for c in calls if c.startswith(('wget', 'dpkg', 'curl', 'sha256sum'))], calls
+    # the key of the checkout byte for byte, readable for apt, and the copy in the cache is gone
+    with open(KEYRING, 'rb') as fh:
+        assert key.read_bytes() == fh.read()
+    assert key.stat().st_mode & 0o777 == 0o644
+    assert not (root / 'var/cache/pegaprox-image').exists()
+    assert repo.read_text().replace(str(root), '') == SOURCE + '\n'
+    assert not (root / 'etc/apt/preferences.d').exists()
 
 
-def test_the_vm_image_has_the_pin_next_to_the_repo(tmp_path):
-    m = re.search(r'^( *)cat > gyptazy\.list <<GYPTLIST\n(.*?)^\1GYPTLIST$', _read(WF), re.M | re.S)
-    assert m, 'build-vm no longer writes gyptazy.list'
-    source = _dedent(m.group(2), m.group(1)).replace('${DEBIAN_RELEASE}', 'trixie')
-    # what an apt upgrade would take from that repo once it uploads above ours, without and with it
-    assert _candidate(tmp_path / 'without', source, None) == '0.6.5'
-    assert _candidate(tmp_path / 'with', source, _heredoc('gyptazy.pref')) == OURS
-    flat = _flat(_step('build-vm', 'Dateien per qemu-nbd einhängen'))
-    copy = f'sudo install -D -m 0644 gyptazy.pref /mnt/img{PIN}'
-    assert flat.index('sudo cp gyptazy.list /mnt/img/etc/apt/sources.list.d/gyptazy.list') < flat.index(copy) \
-        < flat.index('sudo umount /mnt/img')
-    # and the cleanup after the smoke boot leaves it there
-    assert 'preferences.d' not in _step('build-vm', 'Zustand des Testboots aus dem Image entfernen')
+def test_the_vm_image_has_the_same_source_and_no_pin():
+    m = re.search(r'^( *)cat > pegaprox\.list <<APTLIST\n(.*?)^\1APTLIST$', _read(WF), re.M | re.S)
+    assert m, 'build-vm no longer writes pegaprox.list'
+    assert _dedent(m.group(2), m.group(1)).replace('${DEBIAN_RELEASE}', 'trixie') == SOURCE + '\n'
+    assert 'preferences.d' not in _read(WF)
 
 
 # --- publish names the images that did not come ----------------------------------------------------

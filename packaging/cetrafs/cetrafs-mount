@@ -152,26 +152,32 @@ do_start() {
 }
 
 do_stop() {
-    local until rc
+    local until left rc
     at_mp
     if [ "$MT" != cetrafs ]; then
         log "$MP is not mounted"
         return 0
     fi
+    # TimeoutStopSec of the unit (120 s) has to hold the tries, the last one and the list of
+    # what holds a busy mount: each try gets what is left of STOP_FOR, 5 s at least and 60 s
+    # at most, and no try starts after it
     until=$((SECONDS + STOP_FOR))
     while :; do
+        left=$((until - SECONDS))
+        [ "$left" -le 60 ] || left=60
+        [ "$left" -ge 5 ] || left=5
         rc=0
-        timeout -k 5 60 umount -- "$MP" >/dev/null 2>&1 || rc=$?
+        timeout -k 5 "$left" umount -- "$MP" >/dev/null 2>&1 || rc=$?
         at_mp
         if [ "$MT" != cetrafs ]; then
             log "unmounted $MP"
             return 0
         fi
-        { [ "$rc" != 124 ] && [ "$SECONDS" -lt "$until" ]; } || break
+        { [ "$rc" != 124 ] && [ $((SECONDS + 3)) -lt "$until" ]; } || break
         sleep 3
     done
     log "$MP is still busy, it stays mounted; using it:"
-    timeout -k 2 15 fuser -vm "$MP" 2>&1 | head -n 40 || true
+    timeout -k 2 10 fuser -vm "$MP" 2>&1 | head -n 40 || true
     return 1
 }
 

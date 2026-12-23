@@ -54,6 +54,7 @@ def test_falloc_and_full_do_not_go_with_volume_chain(pre):
     {'device': '/dev/sdb'}, {'device': '/dev/dm-3'}, {'device': None},
     {'snapshot_mode': 'internal'}, {'snapshot_mode': 'volume_chain'}, {'preallocation': 'thick'},
     {'nodes': 'n1'}, {'nodes': []}, {'nodes': ['n1', 'n1; id']},
+    {'uuid': 'not-a-uuid'}, {'uuid': 7}, {'uuid': ''},
 ])
 def test_a_value_the_add_does_not_take_is_refused_with_400(body):
     full = dict(ACK, storage=SID, device=DEV)
@@ -171,6 +172,17 @@ def test_nodes_that_see_different_volumes_at_that_path_refuse_the_add():
     status, ans = add(cl)
     assert status == 409 and [r['code'] for r in ans['refusals']] == ['uuid_differs']
     assert cl.steps('up') == []
+
+
+def test_another_volume_than_the_one_the_guided_add_named_refuses_the_add():
+    # the LUN was replaced or formatted again on the storage system after the list or the format
+    cl = FakeCluster()
+    status, ans = add(cl, uuid='0f0f0f0f-7a86-4e3f-aad4-03e8130999b7')
+    assert status == 409 and [r['code'] for r in ans['refusals']] == ['uuid_changed'], ans
+    assert UUID in ans['refusals'][0]['text'] and cl.steps('up') == []
+    # the volume it named, in any case, is the one added; without a uuid the add takes what it finds
+    assert add(FakeCluster(), uuid=UUID.upper())[0] == 200
+    assert add(FakeCluster())[0] == 200
 
 
 def test_a_node_that_could_not_be_read_refuses_when_it_was_named():

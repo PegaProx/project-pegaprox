@@ -132,10 +132,10 @@ each page carries an HMAC-SHA512 tag.
 | 32-bit ARM (armv7) | none, no wheel | Plain SQLite + field-level AES-256-GCM |
 | Docker image, amd64 and arm64 | as above | **Full DB encryption** |
 | Docker image, arm/v7 | none | Plain SQLite + field-level AES-256-GCM |
-| Debian package from apt.pegaprox.com (once that repository is live), amd64 and arm64 | `python3-sqlcipher3`, built per architecture from the sqlcipher3 wheels | **Full DB encryption** |
-| Debian package from the repository in the README, amd64 | `python3-sqlcipher3` of that repository | **Full DB encryption** |
-| Debian package from the repository in the README, arm64 | that `python3-sqlcipher3` holds the x86_64 module only, the import fails | Plain SQLite + field-level AES-256-GCM |
-| Appliance images (VM, LXC), amd64 and arm64 | `python3-sqlcipher3` the image build makes for its architecture, from the wheels and with the script of apt.pegaprox.com; an image whose PegaProx does not report SQLCipher is not published | **Full DB encryption** |
+| Debian package from apt.pegaprox.com, amd64 and arm64 | `python3-sqlcipher3`, built per architecture from the sqlcipher3 wheels | **Full DB encryption** |
+| Debian package from the second mirror in the README (third-party), amd64 | `python3-sqlcipher3` of that repository | **Full DB encryption** |
+| Debian package from the second mirror in the README (third-party), arm64 | that `python3-sqlcipher3` holds the x86_64 module only, the import fails | Plain SQLite + field-level AES-256-GCM |
+| Appliance images (VM, LXC), amd64 and arm64 | `python3-sqlcipher3` of apt.pegaprox.com for the image's architecture, installed with `pegaprox`; an image whose PegaProx does not report SQLCipher is not published | **Full DB encryption** |
 
 The two packages install the same `sqlcipher3` module and must never be installed side by
 side; the markers in requirements.txt give every platform one of them at most.
@@ -152,14 +152,16 @@ restarted. A database encrypted before (a config directory moved to another mach
 install replaced by the Debian package) does not open on plain SQLite: the start stops with
 `[FATAL] [DBCRYPTO]`, the reason and `... is encrypted and does not open until ...`.
 
-The appliance images keep the repository in the README for `pegaprox` and pin its
-`python3-sqlcipher3` away (`/etc/apt/preferences.d/pegaprox-sqlcipher3`), so an `apt upgrade`
-does not replace the one built for the image, not even with a later version from there.
-SQLCipher and OpenSSL are built into that module, so on an appliance they are updated with a
-new image, not by apt. Appliance images of 1.4.1 and before come without `python3-sqlcipher3`
-and run on plain SQLite; once a PegaProx that depends on it is installed in them from that
-repository, the rows of that repository above apply. `--keystore-status` shows which backend
-an appliance runs.
+The appliance images install from apt.pegaprox.com only, with the key of the release's
+checkout (its fingerprint checked when the image is built), and take `python3-sqlcipher3` from
+there with `pegaprox`. SQLCipher and OpenSSL are built into that module, so on an appliance
+they are updated by a new `python3-sqlcipher3` from apt.pegaprox.com, not by Debian. Images of
+1.5.0 to 1.6.0 kept the third-party repository for `pegaprox`, brought a `python3-sqlcipher3`
+built for the image and pinned the one of that repository away
+(`/etc/apt/preferences.d/pegaprox-sqlcipher3`). Appliance images of 1.4.1 and before come
+without `python3-sqlcipher3` and run on plain SQLite; once a PegaProx that depends on it is
+installed in them from the third-party repository, the rows of that repository above apply.
+`--keystore-status` shows which backend an appliance runs.
 
 The fallback is *not* unencrypted - sensitive fields (cluster passwords,
 2FA secrets, OIDC client secrets, API tokens) are still individually

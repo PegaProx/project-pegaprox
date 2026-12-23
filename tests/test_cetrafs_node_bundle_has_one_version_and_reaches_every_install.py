@@ -254,7 +254,9 @@ def test_the_files_keep_the_house_rules():
 def _scripts(tmp_path):
     out = {'cetrafs-mount': os.path.join(PKG, 'cetrafs-mount')}
     for name, text in (('install', cetrafs.install_script()), ('status', cetrafs.STATUS_SCRIPT),
-                       ('caw', cetrafs.CAW_SCRIPT), ('bundle', cetrafs.BUNDLE_SCRIPT), ('node', cetrafs.NODE_SCRIPT)):
+                       ('caw', cetrafs.CAW_SCRIPT), ('bundle', cetrafs.BUNDLE_SCRIPT), ('node', cetrafs.NODE_SCRIPT),
+                       # MK Dec 2026 - the LUN read, the format and the read back of the guided add
+                       ('luns', cetrafs.LUNS_SCRIPT), ('format', cetrafs.FORMAT_SCRIPT), ('uuid', cetrafs.UUID_SCRIPT)):
         p = tmp_path / f'{name}.sh'
         p.write_text('#!/bin/bash\n' + text)
         out[name] = str(p)
@@ -281,7 +283,8 @@ def test_shellcheck_has_nothing_to_say(tmp_path):
 
 def test_the_node_scripts_take_their_root_only_from_the_test_variables():
     for name, text in (('cetrafs-mount', _read('packaging', 'cetrafs', 'cetrafs-mount')),
-                       ('node', cetrafs.NODE_SCRIPT), ('bundle', cetrafs.BUNDLE_SCRIPT)):
+                       ('node', cetrafs.NODE_SCRIPT), ('bundle', cetrafs.BUNDLE_SCRIPT), ('luns', cetrafs.LUNS_SCRIPT),
+                       ('format', cetrafs.FORMAT_SCRIPT), ('uuid', cetrafs.UUID_SCRIPT)):
         assert 'ROOT=${PEGAPROX_CETRAFS_ROOT:-}' in text, name
         code = '\n'.join(ln for ln in text.splitlines() if not ln.lstrip().startswith('#'))
         assert not re.search(r'(^|[;&|\s])(source|eval|\.)\s', code), name

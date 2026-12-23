@@ -778,25 +778,48 @@ def _datapath():
                                     'description': 'from this share of the datastore size (in %) the virtual sizes '
                                                    'of its volumes make the status warn (overcommit_high); null, the '
                                                    'default, never warns; taken while OCFS2 changes are off too'},
+                'write_barrier': {'type': 'boolean',
+                                  'description': 'barrier=1 on the fstab line of the datastore, switched on every '
+                                                 'node that has it mounted by a remount that leaves it mounted (a '
+                                                 'job). The same value again where the last look saw a node mounted '
+                                                 'otherwise (true: the status names it in write_barrier_off) '
+                                                 'remounts that node. A new datastore has them; false needs '
+                                                 'barrier_ack'},
+                'barrier_ack': {'type': 'boolean',
+                                'description': 'with write_barrier false: acknowledge that writes the guests flushed '
+                                               'can be lost with a power loss of an array that caches writes. Without '
+                                               'it turning them off is refused (write_barrier_off_needs_ack); for a '
+                                               'datastore without them it turns the warning write_barrier_off into '
+                                               'the note write_barrier_off_acknowledged, and changes nothing on the '
+                                               'nodes'},
             }),
             'responses': {
                 '200': 'Saved: {success, datastore {storeid, fill_limit, preallocation, guest_trim, space_reclaim, '
-                       'subclusters, overcommit_warn}, affects ("new disks only" after a preallocation or '
-                       'subclusters change)}',
-                '202': 'The daily trim changes through a job that writes the reclaim file on every node: '
-                       '{success, datastore, job_id, job}',
+                       'subclusters, overcommit_warn, write_barrier, barrier_ack}, affects ("new disks only" after a '
+                       'preallocation or subclusters change)}',
+                '202': 'The daily trim or the write barriers change through a job: {success, datastore, job_id, '
+                       'job, pending}. The daily trim: the job writes the reclaim file on every node. The write '
+                       'barriers: the job writes the fstab line on every node, then remounts each node that has the '
+                       'datastore mounted, one after the other, and ends partial when a node did not remount; the '
+                       'same value sent once more starts it again where the last look saw a node mounted otherwise. '
+                       'datastore is the row as read right after the job started, which may or may not hold what '
+                       'the job sets yet; pending is what the job sets (write_barrier, barrier_ack, space_reclaim)',
                 '400': 'Bad request: not a storage id, or fill_limit, preallocation, guest_trim, space_reclaim, '
-                       'subclusters and overcommit_warn of the values listed, at least one of them, thin_ack true '
-                       'or false',
+                       'subclusters, overcommit_warn and write_barrier of the values listed, at least one of them, '
+                       'thin_ack true or false, barrier_ack true or false and only with write_barrier false',
                 '403': 'Insufficient permissions (cluster.admin and storage.config), the caller does not reach the '
                        'whole cluster, or code switched_off for anything but fill_limit and overcommit_warn while '
                        'OCFS2 changes are off',
                 '404': 'Cluster not found, or no OCFS2 datastore PegaProx manages under this id',
                 '409': 'Refused with a code: falloc_with_chain, falloc_needs_unwritten, preallocation_bad, '
-                       'preallocation_off_needs_ack (off without thin_ack); the datastore is held offline or under '
-                       'fsck (datastore_offline, fsck_running, offline_state_unknown); another job works on the '
-                       'domain (domain_job_running, claim_held, jobs_unreadable); the datastore left the database '
-                       'meanwhile (datastore_gone)',
+                       'preallocation_off_needs_ack (off without thin_ack), write_barrier_off_needs_ack (write '
+                       'barriers off without barrier_ack); the datastore is held offline or under fsck '
+                       '(datastore_offline, fsck_running, offline_state_unknown), or the last look shows it hanging '
+                       'or read-only on a node, which a remount waits for (datastore_hanging, datastore_read_only); '
+                       'another job works on the domain (domain_job_running, claim_held, jobs_unreadable), also for '
+                       'a write_barrier with nothing to do; the datastore left the database meanwhile '
+                       '(datastore_gone), was made again under the same id or changed while the request was saved '
+                       '(datastore_changed)',
                 '500': 'The datastores could not be read, or the database did not keep the change (the storage '
                        'is put back, or both values are named)',
                 '502': 'Proxmox VE did not read or did not take the preallocation of the storage',

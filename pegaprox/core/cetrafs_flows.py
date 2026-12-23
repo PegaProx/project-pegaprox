@@ -16,13 +16,22 @@ core/cetrafs.py) and that Proxmox VE sees as a shared directory storage on the m
            and everything is started and enabled again), the storage deleted, the units
            disabled and the confs removed. A conf left on a node without its storage (after
            a remove that broke off) is cleaned by a remove of that id as well.
+  guests   the guests with a volume on the datastores, read from their content lists and the
+           configs of those guests only, with the aio of each disk there.
+  restart  mounts a datastore again on one node after cetrafs stopped its mount there or its
+           unit failed: refused while it runs or a guest with a disk on it runs on that node.
+  luns     the LUNs the nodes see and what keeps each from a cetrafs volume (core/cetrafs.py,
+           lun_list), for the guided add.
+  format   mkfs.cetra on one empty LUN, from one node, after a fresh read of every picked node
+           that finds it empty there; the new volume read back on all of them.
 
-Neither formats a LUN or touches a storage of the upstream plugin's type. The callers hand
+None touches a storage of the upstream plugin's type. The callers hand
 in run(node, steps) -> ([(rc, out)], None) or (None, why), one login per call, and
 fan(nodes, fn, each) -> {node: result}.
 """
 
 import logging
+import re
 from urllib.parse import quote
 
 from pegaprox.core import cetrafs, nodejobs
@@ -30,6 +39,14 @@ from pegaprox.core import cetrafs, nodejobs
 log = logging.getLogger(__name__)
 
 API_TIMEOUT = 30
+# MK Dec 2026 - the guests of the datastores: configs of these many guests at most, so many at a
+# time, within this budget; the restart reads the guests of one node, a few more of them
+GUESTS_MAX = 400
+NODE_GUESTS_MAX = 1000
+GUEST_FANOUT = 8
+GUESTS_BUDGET = 120
+# nodes a content list is asked of before a datastore counts as not read
+CONTENT_TRIES = 3
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +241,7 @@ def precheck(node, facts, check, ship):
         out.append(_refusal(node, 'not_cetrafs',
                             f'the device holds no cetrafs volume on {node}' +
                             (f' but {fs}' if fs and fs != '-' and fs != 'cetrafs' else '') +
-                            ': format it with mkfs.cetra by hand first; PegaProx never formats a cetrafs LUN.'))
+                            ': format it first, the LUN list of the add formats an empty LUN.'))
     elif link != 'same':
         out.append(_refusal(node, 'uuid_elsewhere',
                             f'on {node} the volume {uuid} is named on another device than this one (a copy of the '
@@ -335,6 +352,11 @@ def add_datastore(mgr, known, p, run, fan, ship):
     if not refusals and len(uuids) != 1:
         refusals.append(_refusal(None, 'uuid_differs', 'The nodes see different cetrafs volumes at that path: '
                                                        + ', '.join(uuids)))
+    # MK Dec 2026 - the volume the guided add listed or formatted: another one at that path since
+    # (a LUN replaced or formatted again on the storage system) is not the one the admin picked
+    elif not refusals and p.get('uuid') and uuids[0].lower() != p['uuid']:
+        refusals.append(_refusal(None, 'uuid_changed', f"The nodes see the cetrafs volume {uuids[0]} at that path, "
+                                                       f"not {p['uuid']}: read the LUNs again"))
     if refusals:
         return fail(409, 'cetrafs_precheck_failed', 'The datastore cannot be added: ' + refusals[0]['text'],
                     refusals=refusals, skipped=skipped, nodes=nodes)
@@ -548,3 +570,437 @@ def remove_datastore(mgr, known, sid, run, fan):
                     f"{drops[left[0]].get('error')}; remove it again to clean that up",
                     step='drop', results=per_node)
     return 200, dict(out, success=True, results=per_node)
+
+
+# ---------------------------------------------------------------------------
+# the guests on the datastores
+# ---------------------------------------------------------------------------
+
+AIO_MODES = ('io_uring', 'native', 'threads')
+_DRIVE = re.compile(r'(?:ide|sata|scsi|virtio)[0-9]{1,2}')
+# what a running guest keeps open on a storage: its drives, the EFI and TPM state, the root and
+# mount points of a container. An unused disk or the vmstate of a snapshot is not opened
+_OPEN = {'qemu': re.compile(r'(?:ide|sata|scsi|virtio)[0-9]{1,2}|efidisk0|tpmstate0'),
+         'lxc': re.compile(r'rootfs|mp[0-9]{1,3}')}
+_VMID = re.compile(r'[1-9][0-9]{0,8}')
+
+
+def _vmid(value):
+    s = str(value) if isinstance(value, (int, str)) and not isinstance(value, bool) else ''
+    return int(s) if _VMID.fullmatch(s) else None
+
+
+def _guest_index(resources):
+    """{vmid: row} of /cluster/resources?type=vm, the rows of a known type on a node name only."""
+    out = {}
+    for g in resources or ():
+        v, node, kind = _vmid(g.get('vmid')), g.get('node'), g.get('type')
+        if v and kind in ('qemu', 'lxc') and isinstance(node, str) and cetrafs._NODE.fullmatch(node):
+            out[v] = g
+    return out
+
+
+def _content_vmids(mgr, sid, entry, nodes):
+    """{vmid} of the guest volumes on a datastore, read on the first of `nodes` that answers,
+    CONTENT_TRIES at most; None when none did. Shared: every node lists the same. Images, and
+    the root disks of containers where the storage takes them (the add gives it images only)."""
+    kinds = ['images']
+    if 'rootdir' in [c.strip() for c in str((entry or {}).get('content') or '').split(',')]:
+        kinds.append('rootdir')
+    for n in nodes[:CONTENT_TRIES]:
+        base = f"/nodes/{quote(n, safe='')}/storage/{quote(sid, safe='')}/content"
+        got = [_list(mgr, f'{base}?content={k}') for k in kinds]
+        if all(g is not None for g in got):
+            return {v for g in got for e in g for v in (_vmid(e.get('vmid')),) if v}
+    return None
+
+
+def _configs(mgr, todo):
+    """{vmid: config, None where it could not be read} of todo {vmid: (node, type)},
+    GUEST_FANOUT at a time and GUESTS_BUDGET for all of them."""
+    from pegaprox.utils.concurrent import run_per_node
+    if not todo:
+        return {}
+
+    def one(vmid):
+        node, kind = todo[vmid]
+        st, cfg = _read(mgr, f"/nodes/{quote(node, safe='')}/{kind}/{vmid}/config")
+        return cfg if st == 200 and isinstance(cfg, dict) else None
+    got = run_per_node({v: one for v in todo}, max_concurrent=GUEST_FANOUT, timeout=GUESTS_BUDGET, whole=True)
+    return {v: got.get(v) if isinstance(got.get(v), dict) else None for v in todo}
+
+
+def _on_storage(cfg, sid, kind):
+    """([keys], [disks]) of a guest config: what of it on the storage sid is open while the guest
+    runs, and for a VM its disks there with their aio (None: not set, Proxmox VE then uses
+    io_uring). A container has no aio."""
+    from pegaprox.core import ocfs2_eval
+    keys, disks = [], []
+    rx = _OPEN.get(kind)
+    # scsi2 before scsi10, as Proxmox VE shows them
+    held = [k for k, v in (cfg or {}).items() if rx and isinstance(k, str) and rx.fullmatch(k) and isinstance(v, str)]
+    for k in sorted(held, key=lambda k: (k.rstrip('0123456789'), int(k[len(k.rstrip('0123456789')):] or 0))):
+        v = cfg[k]
+        vol, opts = ocfs2_eval.drive_options(v)
+        if ':' not in vol or vol.split(':', 1)[0] != sid:
+            continue
+        keys.append(k)
+        if kind == 'qemu' and _DRIVE.fullmatch(k) and opts.get('media') != 'cdrom':
+            aio = opts.get('aio')
+            disks.append({'key': k, 'aio': aio if aio in AIO_MODES else None})
+    return keys, disks
+
+
+def _online_of(entry, known):
+    """The online nodes of a datastore's storage entry: those it names, or every node."""
+    return [n for n in cetrafs._nodes_of(entry or {}) or sorted(known) if known.get(n)]
+
+
+def guests_on(mgr, known, entries, scope=None):
+    """(status, answer) of the guests with a volume on the datastores. entries: the Proxmox VE
+    storage entries of the datastores, known {node: online}, scope(rows) the rows of the caller's
+    guests ({vmid, type}), as the other guest lists of PegaProx filter them.
+
+    Per datastore one content list on an online node of it, then the configs of those guests
+    only, GUESTS_MAX of them in all (truncated then). read is false for a datastore whose
+    content or a config of whose guests could not be read: its list is not complete then."""
+    from pegaprox.utils.concurrent import run_per_node
+    out = {'datastores': [], 'truncated': False, 'experimental': True}
+    if not entries:
+        return 200, out
+    resources = _list(mgr, '/cluster/resources?type=vm')
+    if resources is None:
+        return 502, dict(out, error='Proxmox VE did not list the guests', error_code='cetrafs_pve_unreadable')
+    index = _guest_index(resources)
+    by_sid = {e['storage']: e for e in entries}
+
+    def look(sid):
+        return _content_vmids(mgr, sid, by_sid[sid], _online_of(by_sid[sid], known))
+    got = run_per_node({sid: look for sid in by_sid}, max_concurrent=GUEST_FANOUT, timeout=GUESTS_BUDGET, whole=True)
+    vmids = {sid: got.get(sid) if isinstance(got.get(sid), set) else None for sid in by_sid}
+    # the guests that exist and that the caller may see, before a single config is read
+    wanted = sorted({v for s in vmids.values() for v in s or () if v in index})
+    rows = [{'vmid': v, 'type': index[v]['type']} for v in wanted]
+    seen = sorted({r['vmid'] for r in (scope(rows) if scope else rows)})
+    out['truncated'] = len(seen) > GUESTS_MAX
+    seen = seen[:GUESTS_MAX]
+    cfgs = _configs(mgr, {v: (index[v]['node'], index[v]['type']) for v in seen})
+    for sid in sorted(by_sid):
+        if vmids[sid] is None:
+            out['datastores'].append({'storage': sid, 'read': False, 'guests': []})
+            continue
+        read, guests = True, []
+        for v in seen:
+            if v not in vmids[sid]:
+                continue
+            cfg, g = cfgs.get(v), index[v]
+            if cfg is None:
+                read = False
+                continue
+            keys, disks = _on_storage(cfg, sid, g['type'])
+            # MK Dec 2026 - the content list names a volume only an unused entry has, or a disk of
+            # another guest: such a guest is not on this datastore
+            if not keys:
+                continue
+            guests.append({'vmid': v, 'name': str(g.get('name') or cfg.get('name') or cfg.get('hostname') or '')[:128],
+                           'node': g['node'], 'type': g['type'], 'status': str(g.get('status') or 'unknown')[:32],
+                           'disks': disks, 'threads': any(d['aio'] == 'threads' for d in disks)})
+        out['datastores'].append({'storage': sid, 'read': read, 'guests': guests})
+    return 200, out
+
+
+# ---------------------------------------------------------------------------
+# restart on one node
+# ---------------------------------------------------------------------------
+
+_SETTLING = ('activating', 'deactivating', 'reloading', 'refreshing')
+
+
+def restartable(facts, sid, node):
+    """None when the mount of sid on node is one to mount again: cetrafs stopped it (fenced),
+    or it is not there and its unit is not starting, or its unit failed. Else (status, code,
+    text): running, still starting, hanging or not told (never guessed)."""
+    if not facts or not facts.get('readable') or facts.get('confs') is None:
+        return (409, 'cetrafs_node_unreachable',
+                f"{node} could not be read ({(facts or {}).get('error') or 'its datastore confs did not come'}): "
+                f"nothing was done")
+    mp = cetrafs.mountpoint(sid)
+    c = facts['confs'].get(sid)
+    if not c or c.get('storage') != sid or c.get('mountpoint') != mp:
+        return 404, 'cetrafs_not_a_datastore', f'{node} has no cetrafs conf of {sid}: PegaProx did not set it up there'
+    mounts, unit = facts.get('mounts'), (facts.get('units') or {}).get(sid) or {}
+    act = unit.get('active')
+    if mounts is None or act is None:
+        return 409, 'cetrafs_node_unreachable', f'The mounts or the unit of {sid} on {node} could not be read: nothing was done'
+    m = next((m for m in mounts if cetrafs._norm(m.get('target')) == mp), None)
+    if m is None:
+        if act in _SETTLING:
+            return 409, 'cetrafs_not_stopped', f'The unit of {sid} on {node} is {act}: wait until it is done'
+        return None
+    if m.get('hung'):
+        # its I/O waits for the device: the unmount would wait with it
+        return (409, 'cetrafs_not_stopped', f'The info of the mount of {sid} on {node} does not answer: its device '
+                                            f'hangs, and a restart would wait for it as well; wait for the path')
+    # stopped by cetrafs (fenced, or a stop reason in its info), or mounted with its unit failed
+    # or inactive (a stop the mount refused earlier): either way one to stop and start. The UI
+    # offers the restart by the same rule
+    if m.get('fenced') is True or m.get('stopped') not in (None, 'none') or (act != 'active' and act not in _SETTLING):
+        return None
+    if m.get('fenced') is None:
+        return 409, 'cetrafs_not_stopped', f'Whether cetrafs stopped the mount of {sid} on {node} could not be read'
+    return 409, 'cetrafs_not_stopped', f'{sid} is mounted and runs on {node}: there is nothing to restart'
+
+
+def running_with(mgr, sid, node):
+    """([{vmid, name, type}], None) of the guests that run on node with something on sid open,
+    or (None, why) when that cannot be told. Every guest of that node that is not stopped is
+    read, NODE_GUESTS_MAX at most: the content list of a datastore misses a disk one guest has
+    of another's, and the node whose mount stopped lists no content at all."""
+    resources = _list(mgr, '/cluster/resources?type=vm')
+    if resources is None:
+        return None, 'Proxmox VE did not list the guests'
+    here = {v: g for v, g in _guest_index(resources).items() if g['node'] == node and g.get('status') != 'stopped'}
+    if len(here) > NODE_GUESTS_MAX:
+        return None, f'{len(here)} guests run on {node}, more than the {NODE_GUESTS_MAX} PegaProx reads for this'
+    cfgs = _configs(mgr, {v: (g['node'], g['type']) for v, g in here.items()})
+    unread = sorted(v for v in here if cfgs.get(v) is None)
+    if unread:
+        # no guest named: it may be one the caller does not see
+        return None, f'the config of a guest on {node} could not be read' + (
+            f' ({len(unread)} in all)' if len(unread) > 1 else '')
+    return [{'vmid': v, 'name': str(here[v].get('name') or '')[:128], 'type': here[v]['type']}
+            for v in sorted(here) if _on_storage(cfgs[v], sid, here[v]['type'])[0]], None
+
+
+def restart_datastore(mgr, sid, node, run, fan, scope=None):
+    """(status, answer) of a restart of the datastore sid on node, which is online. run and fan
+    as for the add; scope(rows) the guests the caller may see by name."""
+    out = {'success': False, 'storage': sid, 'node': node, 'experimental': True}
+
+    def fail(status, code, error, **extra):
+        return status, dict(out, error=error, error_code=code, **extra)
+
+    facts = _status(run, fan, [node])[node]
+    refused = restartable(facts, sid, node)
+    if refused:
+        return fail(*refused)
+    running, why = running_with(mgr, sid, node)
+    if why:
+        return fail(409, 'cetrafs_guests_unread', f'Whether a guest on {node} uses {sid} could not be read ({why}): '
+                                                  f'nothing was done')
+    if running:
+        shown = scope(running) if scope else running
+        # the refusal counts all of them, the text and the list only the ones the caller sees
+        many = f'{len(shown)} guest(s)' if len(shown) == len(running) else 'Guests'
+        return fail(409, 'cetrafs_in_use_on_node',
+                    f'{many} with a disk on {sid} run on {node}: stop them first, their I/O on the '
+                    f'stopped mount fails', guests=[{'vmid': g['vmid'], 'name': g['name']} for g in shown])
+    # two logins: a start after a stop the mount refused would only mark the unit active again
+    stop = _node_step(run, node, 'stop', sid, timeout=cetrafs.STOP_TIMEOUT)
+    if not stop['ok']:
+        return fail(502, 'cetrafs_restart_failed', f"{node} did not unmount {sid}: {stop.get('error')}", step='stop',
+                    holders=stop.get('holders') or [])
+    start = _node_step(run, node, 'start', sid, timeout=cetrafs.UP_TIMEOUT)
+    if not start['ok']:
+        last = (start.get('log') or [''])[-1]
+        return fail(502, 'cetrafs_restart_failed',
+                    f"{node} did not mount {sid} again: {start.get('error')}" + (f' ({last})' if last else ''),
+                    step='start', holders=start.get('holders') or [])
+    return 200, dict(out, success=True, result='mounted')
+
+
+# ---------------------------------------------------------------------------
+# the LUNs of a guided add, and the format of one
+# ---------------------------------------------------------------------------
+
+def read_luns(run, fan, nodes, known):
+    """{node: cetrafs.lun_facts()} of the LUN read of nodes, one login each; a node Proxmox VE
+    has offline is not logged in to, and one without an answer in time reads as unreadable."""
+    out = {n: cetrafs.lun_unreadable(n, f'{n} is not online in Proxmox VE') for n in nodes if not known.get(n)}
+    todo = [n for n in nodes if known.get(n)]
+
+    def one(n):
+        got, why = run(n, [(cetrafs.LUNS_SCRIPT, None, cetrafs.LUNS_TIMEOUT, cetrafs.LUNS_OUT_MAX)])
+        rc, text = _answer(got, 0, why)
+        if rc is None:
+            return cetrafs.lun_unreadable(n, why or 'no answer')
+        if rc != 0:
+            return cetrafs.lun_unreadable(n, f'no answer within {cetrafs.LUNS_TIMEOUT} s' if rc == 124
+                                          else f'the read failed (exit code {rc})')
+        return cetrafs.lun_facts(n, text)
+    got = fan(todo, one, cetrafs.LUNS_TIMEOUT) if todo else {}
+    for n in todo:
+        r = got.get(n) if isinstance(got, dict) else None
+        out[n] = r if isinstance(r, dict) and 'readable' in r else cetrafs.lun_unreadable(n, 'no answer in time')
+    return out
+
+
+def datastore_rows(cluster_id, reaches):
+    """[{here, storage, device, uuid, where}] of every cetrafs datastore PegaProx keeps, in any
+    of its clusters: where names another cluster only when reaches(cluster id) says so. Raises
+    when the table cannot be read (core/cetrafs_state.py keeps it)."""
+    from pegaprox.core.db import get_db
+    from pegaprox.globals import cluster_managers
+    out = []
+    for cid, sid, dev, uu in get_db().conn.execute(
+            'SELECT cluster_id, storeid, device, fs_uuid FROM cetrafs_datastores').fetchall():
+        here = str(cid) == str(cluster_id)
+        if here:
+            where = sid
+        elif reaches(cid):
+            name = getattr(getattr(cluster_managers.get(cid), 'config', None), 'name', None)
+            where = f'{sid} of the cluster {name if isinstance(name, str) and name else cid}'
+        else:
+            where = 'of another cluster PegaProx manages'
+        out.append({'here': here, 'storage': sid, 'device': dev or '', 'uuid': uu or '', 'where': where})
+    return out
+
+
+def _lun_context(cluster_id, mgr, wwids, reaches):
+    """(the keyword arguments of cetrafs.lun_list that are no node's, None), or (None, (status,
+    code, text)): what this cluster's storages name, the datastores PegaProx keeps, the LUNs of
+    the OCFS2 domains and what other clusters name."""
+    storages = _list(mgr, '/storage')
+    if storages is None:
+        # without them a LUN a storage names would look free
+        return None, (502, 'cetrafs_pve_unreadable', 'Proxmox VE did not list the storages')
+    try:
+        from pegaprox.core import ocfs2_flows, ocfs2_state
+        rows = datastore_rows(cluster_id, reaches)
+        domains = sorted(ocfs2_state.wwids_in_use())
+        foreign, unread, hidden = ocfs2_flows.foreign_luns(cluster_id, wwids, reaches)
+    except Exception as e:
+        log.warning(f"[cetrafs] the datastores PegaProx keeps could not be read: {e}")
+        return None, (503, 'cetrafs_rows_unreadable', 'The datastores PegaProx keeps could not be read')
+    return {'storages': storages, 'rows': rows, 'ocfs2_luns': domains, 'foreign': foreign,
+            'unread_clusters': list(unread) + ([f'{hidden} other cluster(s)'] if hidden else [])}, None
+
+
+def _node_view(facts):
+    return {n: {'readable': bool(f.get('readable')), 'error': f.get('error')} for n, f in sorted(facts.items())}
+
+
+def list_luns(cluster_id, mgr, known, nodes, run, fan, reaches):
+    """(status, answer) of the LUN list of nodes: {nodes: {node: {readable, error}}, luns,
+    truncated (a node's list or the answer was cut), experimental}."""
+    out = {'experimental': True}
+
+    def fail(status, code, error, **extra):
+        return status, dict(out, error=error, error_code=code, **extra)
+    facts = read_luns(run, fan, nodes, known)
+    ctx, refused = _lun_context(cluster_id, mgr, cetrafs.lun_wwids(facts), reaches)
+    if refused:
+        return fail(*refused, nodes=_node_view(facts))
+    luns, truncated = cetrafs.lun_list(nodes, facts, cluster_size=len(known), **ctx)
+    return 200, dict(out, nodes=_node_view(facts), luns=luns, truncated=truncated)
+
+
+# the reasons of a LUN that is not empty on every picked node, as the format answers them: the
+# first group a reason is in decides
+_FORMAT_REFUSALS = (
+    ('cetrafs_lun_unseen', ('node_unreadable', 'list_cut', 'not_seen', 'local_disk')),
+    ('cetrafs_lun_in_use', ('mounted', 'holders', 'datastore', 'ocfs2_domain', 'used_elsewhere', 'in_storage_cfg',
+                            'pve_iscsi')),
+    ('cetrafs_lun_not_empty', ('signature', 'partitions', 'lvm_pv', 'ocfs2', 'state_differs', 'uuid_differs')),
+    # what could not be read on a node: it is not known to be empty
+    ('cetrafs_lun_unread', ('signature_unread', 'tools_missing', 'pvs_unread', 'others_unread')),
+    # what keeps it from being a datastore at all
+    ('cetrafs_lun_unfit', ('size_unknown', 'size_differs', 'too_small', 'no_stable_path', 'path_differs')),
+)
+
+
+def format_refusal(lun, wwid, nodes, facts):
+    """None when the LUN reads empty on every picked node now, else (code, text, reasons)."""
+    if lun is None:
+        why = [{'code': 'not_seen', 'node': n, 'text': f'{n} does not see {wwid}.'} if (facts.get(n) or {}).get('readable')
+               else {'code': 'node_unreadable', 'node': n,
+                     'text': f"{n} could not be read: {(facts.get(n) or {}).get('error') or 'no answer'}."}
+               for n in nodes]
+        return 'cetrafs_lun_unseen', f'No picked node sees {wwid} now.', why
+    reasons = lun['reasons']
+    if lun['state'] == 'empty' and set(lun['seen_on']) == set(nodes):
+        return None
+    if lun['state'] == 'cetrafs':
+        return ('cetrafs_lun_not_empty', f"{wwid} holds the cetrafs volume {lun['uuid']} already: add it as a "
+                                         f"datastore, or pick another LUN.", reasons)
+    codes = {r['code'] for r in reasons}
+    for code, which in _FORMAT_REFUSALS:
+        hit = next((r for r in reasons if r['code'] in which), None) if codes & set(which) else None
+        if hit:
+            return code, hit['text'], reasons
+    return 'cetrafs_lun_changed', (reasons[0]['text'] if reasons else f'{wwid} is not what the list showed.'), reasons
+
+
+def format_lun(cluster_id, mgr, known, p, run, fan, reaches):
+    """(status, answer) of the format of one empty LUN. known {node: online}, p from
+    cetrafs.format_params() with every picked node online; run and fan as for the add.
+
+    A fresh read of every picked node first: the LUN has to read empty on each of them. Then
+    on the first of them the format script (the WWID, the size, the guards, a dry run that counts
+    the Block Groups, mkfs.cetra -M <that count, 64 at most, or the -M of the request when the dry
+    run names fewer than 2>), then the volume read back on every one."""
+    wwid, nodes = p['wwid'], p['nodes']
+    out = {'success': False, 'wwid': wwid, 'experimental': True}
+
+    def fail(status, code, error, **extra):
+        return status, dict(out, error=error, error_code=code, **extra)
+    if cetrafs.FORMAT_SCRIPT is None or cetrafs.UUID_SCRIPT is None:
+        return fail(500, 'cetrafs_format_failed', 'The format script of this PegaProx is incomplete: nothing was done',
+                    step='check', formatted=False, log=[])
+    facts = read_luns(run, fan, nodes, known)
+    ctx, refused = _lun_context(cluster_id, mgr, [wwid], reaches)
+    if refused:
+        return fail(*refused)
+    luns, _cut = cetrafs.lun_list(nodes, facts, cluster_size=len(known), only=wwid, **ctx)
+    lun = luns[0] if luns else None
+    refused = format_refusal(lun, wwid, nodes, facts)
+    if refused:
+        code, text, reasons = refused
+        return fail(409, code, f'{text} Nothing was formatted.', reasons=reasons, nodes=_node_view(facts))
+    node, m, path = nodes[0], cetrafs.mkfs_nodes(len(known)), lun['path']
+    out.update(path=path, node=node)
+    got, why = run(node, [(cetrafs.FORMAT_SCRIPT, cetrafs.format_request(wwid, path, lun['size'], m, p['label']),
+                           cetrafs.FORMAT_TIMEOUT)])
+    rc, text = _answer(got, 0, why)
+    if rc is None:
+        return fail(502, 'cetrafs_format_failed', f'No login to {node} ({why}): nothing was formatted', step='check',
+                    formatted=False, log=[])
+    res = cetrafs.format_result(rc, text)
+    if not res['ok']:
+        lines = [f'hit {h}' for h in res['hits']] + res['log']
+        return fail(502, 'cetrafs_format_failed', f"{node}: {res['error']}", step=res['step'],
+                    formatted=res['formatted'], log=lines[-cetrafs.FORMAT_LOG_MAX:])
+    # -M as the node took it: a node the cluster gets later mounts the volume up to that count
+    groups = res['block_groups']
+    top = groups if groups else lun['max_writers']
+    slots = res['slots'] or m
+    writers = min(slots, top) if top else None
+
+    req = cetrafs.uuid_request(wwid, path)
+
+    def one(n):
+        got, why = run(n, [(cetrafs.UUID_SCRIPT, req, cetrafs.UUID_TIMEOUT)])
+        rc, text = _answer(got, 0, why)
+        if rc is None:
+            return dict(cetrafs.uuid_result(255, ''), error_code='no_login', error=why or 'no answer')
+        return cetrafs.uuid_result(rc, text)
+    got = fan(nodes, one, cetrafs.UUID_TIMEOUT)
+    reads = {n: got.get(n) if isinstance(got, dict) and isinstance(got.get(n), dict) else
+             dict(cetrafs.uuid_result(124, ''), error='no result in time') for n in nodes}
+    mine = reads[node]['uuid'] if reads[node]['ok'] and reads[node]['fstype'] == 'cetrafs' else None
+    bad = [n for n in nodes if mine is None or not reads[n]['ok'] or reads[n]['fstype'] != 'cetrafs'
+           or reads[n]['uuid'] != mine]
+    extra = {'zone_groups': res['zone_groups'], 'block_groups': groups, 'max_writers': writers}
+    if bad:
+        said = [f"{n}: " + (reads[n]['error'] or f"reads {reads[n]['fstype'] or 'no volume'} "
+                                                  f"{reads[n]['uuid'] or ''}".rstrip()) for n in bad]
+        return fail(502, 'cetrafs_format_failed',
+                    f"mkfs.cetra formatted {wwid} on {node}, but {bad[0]} does not read the new volume: check the LUN "
+                    f"on {', '.join(bad[:10])} before you add it", step='read', formatted=True, uuid=mine,
+                    log=(res['log'] + said)[-cetrafs.FORMAT_LOG_MAX:], **extra)
+    elsewhere = sorted(n for n in nodes if reads[n]['link'] != 'same')
+    answer = dict(out, success=True, uuid=mine, log=res['log'], **extra)
+    if elsewhere:
+        answer['warnings'] = [f"udev on {', '.join(elsewhere[:10])} names the volume {mine} on another device than "
+                              f"{path} (a second path without multipath): the add refuses such a node"]
+    return 200, answer
