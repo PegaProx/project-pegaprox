@@ -1247,7 +1247,8 @@ def _main():
     return ast.parse(inspect.getsource(app_mod.main)).body[0]
 
 
-MANAGER_STARTERS = ('PegaProxManager', 'XcpngManager', 'ESXiClusterManager', 'load_pbs_servers',
+# the cluster managers come out of core/managers.build_manager since the Incus ones (#542)
+MANAGER_STARTERS = ('build_manager', 'ESXiClusterManager', 'load_pbs_servers',
                     'load_vmware_servers', 'start')
 
 
@@ -1266,8 +1267,8 @@ def test_main_starts_the_managers_wherever_managers_wanted_says_so():
     assert {'_start_managers', 'note_managers_started', 'manager_signature'} <= _names(gates[0].body)
     assert len(_lines(fn, '_start_managers')) == 1, 'the helper is the only way in'
     # nothing in main() builds a manager past the helper
-    assert not {'PegaProxManager', 'XcpngManager', 'ESXiClusterManager', 'load_pbs_servers',
-                'load_vmware_servers'} & _names(fn.body)
+    assert not {'PegaProxManager', 'XcpngManager', 'build_manager', 'ESXiClusterManager',
+                'load_pbs_servers', 'load_vmware_servers'} & _names(fn.body)
     helper = ast.parse(inspect.getsource(app_mod._start_managers)).body[0]
     assert set(MANAGER_STARTERS) <= _names(helper.body)
     # and the helper asks nobody about the role: that is main()'s one decision

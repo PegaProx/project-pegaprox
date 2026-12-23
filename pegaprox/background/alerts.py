@@ -476,7 +476,7 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
         # Get current value
         current_value = None
         target_name = target_id
-        sla_note, no_value = None, None
+        sla_note, no_value, not_measured = None, None, False
 
         if cluster_id not in cluster_managers:
             _record_eval(alert_id, reason=f"cluster '{cluster_id}' not loaded (have: {sorted(cluster_managers.keys())})",
@@ -497,7 +497,12 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                     per_node = manager.get_node_status() or {}
                     online = [n for n in per_node.values()
                               if (n.get('status') or '').lower() == 'online']
-                    if metric == 'cpu' and online:
+                    if metric == 'cpu' and online and any(n.get('load_unread') for n in online):
+                        # MK Dec 2026 - an Incus member whose guests gave no fresh rate has a 0
+                        # there that is no reading: the average of the cluster is none either (#542)
+                        no_value = 'the CPU of a node of this cluster is not measured right now'
+                        not_measured = True
+                    elif metric == 'cpu' and online:
                         current_value = sum(n.get('cpu_percent', 0) for n in online) / len(online)
                     elif metric == 'memory':
                         used = sum(n.get('mem_used', 0) for n in online)
@@ -505,10 +510,14 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                         if total > 0:
                             current_value = used / total * 100
                     elif metric == 'disk':
-                        used = sum(n.get('disk_used', 0) for n in online)
-                        total = sum(n.get('disk_total', 0) for n in online)
+                        # MK Dec 2026 - an Incus member reports no root file system: its
+                        # disk_used is None, and the sum raised on every check (#542)
+                        used = sum(n.get('disk_used') or 0 for n in online)
+                        total = sum(n.get('disk_total') or 0 for n in online)
                         if total > 0:
                             current_value = used / total * 100
+                        elif online and all(n.get('disk_total') is None for n in online):
+                            no_value = 'the nodes of this cluster report no root file system'
                     elif metric == 'temperature':
                         # #601 — hottest cached node temperature (°C) across the cluster.
                         # Populated by the 5-min metrics collector; we never SSH here.
@@ -550,7 +559,10 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
 
                 elif target_type == 'node':
                     node_summary = manager.get_node_summary(target_id) or {}
-                    if metric == 'cpu':
+                    if metric == 'cpu' and node_summary.get('load_unread'):
+                        no_value = f"cpu of node '{target_id}' is not measured right now"
+                        not_measured = True
+                    elif metric == 'cpu':
                         current_value = node_summary.get('cpu', 0) * 100
                     elif metric == 'memory':
                         mem = node_summary.get('memory', {}) or {}
@@ -560,14 +572,21 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                         rootfs = node_summary.get('rootfs', {}) or {}
                         if rootfs.get('total', 0) > 0:
                             current_value = (rootfs.get('used', 0) / rootfs.get('total', 1)) * 100
-                    elif metric == 'temperature':
-                        # #601 — cached hottest-sensor temp (°C) for this node.
-                        current_value = manager.get_cached_node_temp(target_id)
-                    elif metric == 'hardware_health':
-                        # #609 — cached in-band BMC health code (0/1/2) for this node.
-                        summ = manager.get_cached_node_hardware(target_id)
-                        if summ and summ.get('available'):
-                            current_value = {'ok': 0, 'warning': 1, 'critical': 2}.get(summ.get('health'), 0)
+                    elif metric in ('temperature', 'hardware_health'):
+                        # MK Dec 2026 - only a Proxmox VE manager keeps these caches; on XCP-ng
+                        # and Incus the lookup raised on every check
+                        read = getattr(manager, 'get_cached_node_temp' if metric == 'temperature'
+                                       else 'get_cached_node_hardware', None)
+                        if read is None:
+                            no_value = f"{metric} is not read on a {getattr(manager, 'cluster_type', '?')} cluster"
+                        elif metric == 'temperature':
+                            # #601 - cached hottest-sensor temp (°C) for this node.
+                            current_value = read(target_id)
+                        else:
+                            # #609 - cached in-band BMC health code (0/1/2) for this node.
+                            summ = read(target_id)
+                            if summ and summ.get('available'):
+                                current_value = {'ok': 0, 'warning': 1, 'critical': 2}.get(summ.get('health'), 0)
 
                 elif target_type == 'vm':
                     # MK: was `manager.get_resources()` which doesn't exist; the
@@ -580,7 +599,13 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                             by_vmid.setdefault(str(res.get('vmid')), res)
                         guest_rows[cluster_id] = by_vmid
                     res = guest_rows[cluster_id].get(str(target_id))
-                    if res is not None:
+                    # MK Dec 2026 - an Incus row says what of its load was not measured (its
+                    # metrics went stale, no rate yet): the 0 there is no reading (#542)
+                    if res is not None and metric in (res.get('unmeasured') or ()):
+                        no_value = f"{metric} of {target_type} '{target_id}' is not measured right now"
+                        not_measured = True
+                        target_name = res.get('name', target_id)
+                    elif res is not None:
                         if metric == 'cpu':
                             current_value = res.get('cpu', 0) * 100
                         elif metric == 'memory':
@@ -600,6 +625,10 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
             # MK Dec 2026 - backups that were not read are not known to be in order: an open
             # breach is not resolved by them (_sla_unknown)
             _sla_look(alert_key, current_value, no_value, operator, threshold, unknown)
+        if not_measured:
+            # a load that was not measured is no reading either way: an open incident stays
+            # until a reading clears it, not closed by the grace as if it had recovered (#542)
+            unknown.add(alert_key)
         if current_value is None:
             _record_eval(alert_id, reason=no_value or f"metric '{metric}' returned no value for {target_type} '{target_id}'",
                          cluster_id=cluster_id, metric=metric, target_type=target_type, target_id=target_id)

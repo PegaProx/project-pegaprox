@@ -44,9 +44,17 @@ WORKDIR /app
 # MK Sep 2026 — upgrade pip before the install. The base image pins whatever pip shipped
 # with that python:3.12-slim build, and `apt-get upgrade` above can't touch it (it isn't a
 # dpkg package), so a pip advisory sat in the published image until the base digest moved.
+# NS Dec 2026 - and SQLCipher on every platform of the image. requirements.txt brings it
+# for amd64 and arm64; arm/v7 has no wheel, and the script builds the pinned sqlcipher3
+# source there with the gcc and libssl-dev above (a few minutes more under emulation).
+# On every platform it then opens a keyed database, or the build fails: no image goes
+# out with a plain SQLite database. Not kept in the image
 COPY requirements.txt .
+COPY packaging/sqlcipher3/install.sh /tmp/sqlcipher3-install.sh
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt
+    && pip install --no-cache-dir -r requirements.txt \
+    && bash /tmp/sqlcipher3-install.sh "$(command -v python3)" \
+    && rm -f /tmp/sqlcipher3-install.sh
 
 # Copy application
 COPY --chown=pegaprox:pegaprox pegaprox_multi_cluster.py .

@@ -43,7 +43,11 @@ def get_or_create_encryption_key():
         return None
 
 def get_fernet():
-    """Get Fernet encryption instance"""
+    """Get Fernet encryption instance
+
+    MK Dec 2026 - for reading only, what the versions before AES-256 sealed with it: nothing in
+    PegaProx seals with Fernet (AES-128) any more. The legacy files are read through
+    pegaprox/utils/pq_at_rest.py, which opens this seal and the AES-256-GCM one alike."""
     if not ENCRYPTION_AVAILABLE:
         return None
 
@@ -90,15 +94,13 @@ def _load_config_legacy():
     fail, return empty and let the caller deal with it — operator has to fix the
     DB, not bring back a JSON file.
     """
-    fernet = get_fernet()
-
     # Encrypted-only legacy fallback
-    if fernet and os.path.exists(CONFIG_FILE_ENCRYPTED):
+    # AES-256-GCM once a start has sealed it again, the old Fernet seal before
+    if os.path.exists(CONFIG_FILE_ENCRYPTED):
         try:
-            with open(CONFIG_FILE_ENCRYPTED, 'rb') as f:
-                encrypted_data = f.read()
-            decrypted_data = fernet.decrypt(encrypted_data)
-            config = json.loads(decrypted_data.decode('utf-8'))
+            from pegaprox.utils.pq_at_rest import open_legacy_file, key_file_fernet
+            # the key file's Fernet too, as db.py passes it: the master key may sit elsewhere now
+            config = json.loads(open_legacy_file(CONFIG_FILE_ENCRYPTED, (key_file_fernet(),)).decode('utf-8'))
             if config:
                 logging.info(f"✓ Loaded {len(config)} clusters from legacy encrypted file")
                 return config

@@ -164,6 +164,8 @@
                     cts: guests(d.guests && d.guests.containers),
                     // XCP-ng reports no CPU in use, only the total
                     cpu: d.cluster && d.cluster.cluster_type === 'xcpng' ? null : share(res.cpu),
+                    // LW Dec 2026 - Incus: the CPU its guests use of the cores, no host CPU (#542)
+                    cpuGuests: d.cpu_basis === 'guests',
                     mem: share(res.memory),
                     storage: share(res.storage),
                     hardware: d.hardware || null,
@@ -343,7 +345,7 @@
                 { key: 'cts', label: 'CTs', width: 84, align: 'right', mono: true, sortValue: x => (x.r && x.r.cts ? x.r.cts.total : null),
                   title: t('crCtsRunning'), render: x => (x.r && x.r.cts ? `${x.r.cts.running}/${x.r.cts.total}` : '-') },
                 { key: 'cpu', label: t('cpu'), width: 118, sortValue: x => (x.r && x.r.cpu ? x.r.cpu.pct : null),
-                  render: x => <CrMeter value={x.r && x.r.cpu ? x.r.cpu.pct : null} /> },
+                  render: x => <CrMeter value={x.r && x.r.cpu ? x.r.cpu.pct : null} title={x.r && x.r.cpu && x.r.cpuGuests ? t('crDcCpuIncus') : undefined} /> },
                 { key: 'mem', label: t('ram'), width: 118, sortValue: x => (x.r && x.r.mem ? x.r.mem.pct : null),
                   render: x => <CrMeter value={x.r && x.r.mem ? x.r.mem.pct : null}
                       title={x.r && x.r.mem ? crFill(t('crUsedOf'), { used: crBytes(x.r.mem.used), total: crBytes(x.r.mem.total) }) : undefined} /> },

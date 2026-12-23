@@ -1866,6 +1866,8 @@
             if (s === undefined) return 'loading';
             if (s === null || typeof s !== 'object') return 'error';
             if (kind === 'xcpng') return s.product_version || s.hostname ? 'ok' : 'empty';
+            // LW Dec 2026 - an Incus member's summary names it; {} is a name that is no member (#542)
+            if (kind === 'incus') return s.node || s.incus_version ? 'ok' : 'empty';
             return s.pveversion || crNsNum(s.uptime) ? 'ok' : 'empty';
         }
 
@@ -1899,6 +1901,8 @@
         // older than three of the strip's rounds is not taken for now
         function crNsAlerts(seen, node, now) {
             if (!seen) return { state: 'unread' };
+            // the alerts of a cluster kind PegaProx does not read them for (crAlStripView)
+            if (seen.state === 'na') return { state: 'na' };
             if (seen.state !== 'ok' || !Array.isArray(seen.rows)) return { state: 'error' };
             const at = crNsNum(seen.at);
             if (at != null && now - at > 3 * CR_AL.incidentsEvery) return { state: 'old', at };
@@ -1918,6 +1922,8 @@
             const s = sum === 'ok' ? summary : null;
             // XCP-ng reports no swap and no root file system of the host: not applicable, never missing
             const xcp = kind === 'xcpng';
+            // LW Dec 2026 - an Incus member reports its swap, but no root file system either (#542)
+            const noRoot = xcp || kind === 'incus';
             const items = [];
             const missing = [];
             const add = (id, level, key, vars) => items.push({ id, level, key, vars: vars || {} });
@@ -1952,7 +1958,7 @@
             judge('mem', mem, 'crNsMemHigh');
             if (!noSwap && !(xcp && swap == null)) judge('swap', swap, 'crNsSwapHigh');
             // LW Nov 2026 - the root disk is storage: the storage pair of Corporate Redesigned (crStoreTone)
-            if (root == null) { if (!xcp) missing.push('root'); }
+            if (root == null) { if (!noRoot) missing.push('root'); }
             else if (crStoreTone(root) !== 'success') {
                 add('root', crStoreTone(root) === 'error' ? 'critical' : 'warning', 'crNsRootHigh',
                     { v: root.toFixed(1), lim: crStoreTone(root) === 'error' ? CR_STORE_CRIT : CR_STORE_WARN, warn: CR_STORE_WARN, crit: CR_STORE_CRIT });
@@ -1982,7 +1988,7 @@
             if (al.state === 'ok' && al.n > 0) {
                 const level = al.sev.critical ? 'critical' : al.sev.warning ? 'warning' : 'info';
                 add('alerts', level, 'crNsAlertsItem', { n: al.n, c: al.sev.critical, w: al.sev.warning });
-            } else if (al.state !== 'ok') missing.push(al.state === 'error' ? 'alertsFailed' : al.state === 'old' ? 'alertsOld' : 'alerts');
+            } else if (al.state !== 'ok' && al.state !== 'na') missing.push(al.state === 'error' ? 'alertsFailed' : al.state === 'old' ? 'alertsOld' : 'alerts');
 
             items.sort((a, b) => (CR_NS_RANK[b.level] || 0) - (CR_NS_RANK[a.level] || 0));
             const worst = items.reduce((w, it) => Math.max(w, it.level === 'info' ? 0 : (CR_NS_RANK[it.level] || 0)), 0);
@@ -1997,7 +2003,7 @@
             const ksm = live && s && s.ksm ? crNsNum(s.ksm.shared) : null;
             return { state, sum, cpu, mem, memUsed, memTotal, ksm, swap, noSwap, swapUsed, swapTotal, root, rootUsed, rootTotal,
                      load, loadBad, cpus, up, hw: hwm, alerts: al, items, missing, overall, failed, hwAge, alAge,
-                     naSwap: xcp && swap == null && !noSwap, naRoot: xcp && root == null };
+                     naSwap: xcp && swap == null && !noSwap, naRoot: noRoot && root == null };
         }
 
         // --- tasks --------------------------------------------------------------------------------
@@ -2071,7 +2077,10 @@
             const { t } = useTranslation();
             const seen = crUseAlertsSeen(clusterId);
             const m = crNsModel({ metrics, summary, hw, alerts: seen, node, now: Date.now(), kind });
-            const na = <span className="cr-muted cr-nh-none cr-ns-soft" title={t('crNsNotOnXcp')}>{t('crVmNotApplicable')}</span>;
+            // LW Dec 2026 - an Incus member: the CPU is its guests' share of the cores, no root file system (#542)
+            const incus = kind === 'incus';
+            const naWhy = incus ? t('incusNoRootFs') : t('crNsNotOnXcp');
+            const na = <span className="cr-muted cr-nh-none cr-ns-soft" title={naWhy}>{t('crVmNotApplicable')}</span>;
             const nr = <span className="cr-muted cr-nh-none cr-ns-soft">{t('crNsNotReported')}</span>;
             const tone = (v, store) => { const x = store ? crStoreTone(v) : crTone(v); return x === 'error' || x === 'warning' ? x : undefined; };
             const level = (id) => { const it = m.items.find(i => i.id === id && i.level !== 'info'); return it ? (it.level === 'critical' ? 'error' : 'warning') : undefined; };
@@ -2098,8 +2107,9 @@
                         </span>
                     )}>
                     <div className="cr-stat-row cr-ns-tiles" data-cr-ns-tiles="">
-                        <CrStat id="ns-cpu" label={t('cpu')} value={m.cpu != null ? pct(m.cpu) : nr} meter={m.cpu != null ? m.cpu : null}
-                            tone={tone(m.cpu)} sub={m.cpus ? crNnT(t, 'crNsCpuSub', { n: m.cpus }) : ''} onClick={onPerf} title={t('crNsToPerf')} />
+                        <CrStat id="ns-cpu" label={incus ? t('incusGuestCpu') : t('cpu')} value={m.cpu != null ? pct(m.cpu) : nr} meter={m.cpu != null ? m.cpu : null}
+                            tone={tone(m.cpu)} sub={m.cpus ? crNnT(t, 'crNsCpuSub', { n: m.cpus }) : ''} onClick={onPerf}
+                            title={incus ? `${t('incusGuestCpuHint')} ${t('crNsToPerf')}` : t('crNsToPerf')} />
                         <CrStat id="ns-mem" label={t('memory')} value={m.mem != null ? pct(m.mem) : nr} meter={m.mem != null ? m.mem : null}
                             tone={tone(m.mem)} onClick={onPerf} title={t('crNsToPerf')}
                             sub={m.mem != null ? `${formatBytes(m.memUsed)} / ${formatBytes(m.memTotal)}${m.ksm != null ? crNnT(t, 'crNsKsm', { v: formatBytes(m.ksm) }) : ''}` : ''} />
@@ -2108,7 +2118,7 @@
                             sub={m.noSwap ? t('crNsSwapNoneSub') : m.swap != null ? `${formatBytes(m.swapUsed)} / ${formatBytes(m.swapTotal)}` : m.naSwap ? t('crNsNotOnXcp') : ''} />
                         <CrStat id="ns-root" label={t('crNsRoot')} value={m.root != null ? pct(m.root) : m.naRoot ? na : nr} meter={m.root != null ? m.root : null}
                             meterTone={m.root != null ? crStoreTone(m.root) : undefined} title={crStoreScale(t)}
-                            tone={tone(m.root, true)} sub={m.root != null ? `${formatBytes(m.rootUsed)} / ${formatBytes(m.rootTotal)}` : m.naRoot ? t('crNsNotOnXcp') : ''} />
+                            tone={tone(m.root, true)} sub={m.root != null ? `${formatBytes(m.rootUsed)} / ${formatBytes(m.rootTotal)}` : m.naRoot ? naWhy : ''} />
                         <CrStat id="ns-load" label={t('crNsLoad')} tone={level('load')}
                             value={m.loadBad ? <span className="cr-nh-bad cr-ns-soft">{t('crNhUnreadable')}</span> : m.load && m.load[0] != null ? m.load[0].toFixed(2) : nr}
                             sub={loadSub} />
@@ -2123,7 +2133,7 @@
                         )}
                         <CrStat id="ns-alerts" label={t('crNsAlerts')}
                             tone={al.state === 'ok' && al.sev.critical ? 'error' : al.state === 'ok' && al.sev.warning ? 'warning' : undefined}
-                            value={al.state === 'ok' ? String(al.n) : <span className="cr-muted cr-ns-soft">{t(al.state === 'error' ? 'crNsAlertsFailed' : 'crNsAlertsUnread')}</span>}
+                            value={al.state === 'ok' ? String(al.n) : <span className="cr-muted cr-ns-soft">{t(al.state === 'na' ? 'crVmNotApplicable' : al.state === 'error' ? 'crNsAlertsFailed' : 'crNsAlertsUnread')}</span>}
                             sub={al.state === 'ok' ? (al.acked ? crNnT(t, 'crNsAlertsAcked', { n: al.acked }) : '') : al.state === 'unread' ? t('crNsAlertsUnreadSub')
                                 : al.state === 'old' ? crNsAgo(t, m.alAge) : ''} />
                     </div>
@@ -2157,6 +2167,61 @@
                     )}
                     <p className="cr-muted cr-ns-basis">{crNnT(t, 'crNsBasis', { warn: CR_WARN, crit: CR_CRIT, swarn: CR_STORE_WARN, scrit: CR_STORE_CRIT })}</p>
                 </CrNcSection>
+            );
+        }
+
+        // LW Dec 2026 - what the summary of an Incus member says of it (#542), in the cards the system information
+        // of a PVE node has: the Incus version and the member's role in its cluster in place of PVE and the network
+        function CrNodeIncusInfo({ node, summary, guests, onOpenGuests }) {
+            const { t } = useTranslation();
+            const sum = crNsSummaryState(summary, 'incus');
+            const s = sum === 'ok' ? summary : null;
+            const miss = sum === 'loading' ? t('crNcReadingShort') : sum === 'error' ? t('crNcSumFailedShort') : undefined;
+            const cpu = crNcCpu(t, (s && s.cpuinfo && typeof s.cpuinfo === 'object') ? s.cpuinfo : {}, miss);
+            const roles = s && Array.isArray(s.roles) ? s.roles.filter(r => typeof r === 'string') : [];
+            const pools = s && Array.isArray(s.storage_pools) ? s.storage_pools.filter(p => p && typeof p.pool === 'string') : [];
+            const list = Array.isArray(guests) ? guests : [];
+            const count = (f) => String(list.filter(f).length);
+            return (
+                <div className="cr-nc-cols cr-nc-sum-cols" data-cr-incus-member="">
+                    <CrNcSection id="incus" title={t('incusMember')} desc={t('incusNodePreview')} className="cr-nc-wide">
+                        <div className="cr-nc-groups">
+                            <CrNcGroup id="incus-software" title={t('crNcGrpSoftware')}>
+                                <CrNcKv id="incus-software" rows={[
+                                    { k: 'node', label: t('crNcNodeName'), value: node, mono: true },
+                                    { k: 'incus', label: t('incusVersion'), value: s && s.incus_version, missing: miss },
+                                    { k: 'os', label: 'OS', value: s && s.os, missing: miss },
+                                    { k: 'kernel', label: t('kernelVersion'), value: s && s.kversion, mono: true, missing: miss },
+                                ]} />
+                            </CrNcGroup>
+                            <CrNcGroup id="incus-role" title={t('incusMemberStatus')}>
+                                <CrNcKv id="incus-role" rows={[
+                                    { k: 'state', label: t('status'), value: s && [s.incus_status, s.message].filter(Boolean).join(': '), missing: miss },
+                                    { k: 'roles', label: t('roles'), value: roles.join(', '), missing: miss },
+                                    { k: 'arch', label: t('incusArchitecture'), value: s && s.architecture, missing: miss },
+                                ]} />
+                            </CrNcGroup>
+                            <CrNcGroup id="cpu" title={t('crNcGrpCpu')}>
+                                <CrNcKv id="cpu" rows={cpu.rows.filter(r => ['model', 'sockets', 'cores', 'cpus'].includes(r.k))} />
+                            </CrNcGroup>
+                            {pools.length > 0 && (
+                                <CrNcGroup id="incus-pools" title={t('incusStoragePools')}>
+                                    <CrNcKv id="incus-pools" rows={pools.map(p => ({ k: `pool-${p.pool}`, label: p.pool,
+                                        value: crFill(t('crUsedOf'), { used: formatBytes(p.used || 0), total: formatBytes(p.total || 0) }) }))} />
+                                </CrNcGroup>
+                            )}
+                        </div>
+                    </CrNcSection>
+                    <CrNcSection id="guests" data-cr-nsi-guests="" title={t('crNcGuestsTitle')} desc={t('crNcGuestsDesc')}
+                        actions={<CrButton className="cr-btn-xs" onClick={onOpenGuests} data-cr-nsi-open-guests="">{t('crNcOpenGuests')}</CrButton>}>
+                        <CrNcKv id="guests" rows={[
+                            { k: 'qemu', label: t('crNcGuestsVms'), value: count(g => g.type === 'qemu') },
+                            { k: 'lxc', label: t('crNcGuestsCts'), value: count(g => g.type === 'lxc') },
+                            { k: 'running', label: t('running'), value: count(g => g.status === 'running') },
+                            { k: 'stopped', label: t('crNgStopped'), value: count(g => g.status === 'stopped') },
+                        ]} />
+                    </CrNcSection>
+                </div>
             );
         }
 

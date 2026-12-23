@@ -225,16 +225,23 @@ def load_plugin(app, plugin_id):
     try: log_audit('system', 'plugin.load', f"Plugin '{plugin_id}' loaded (trusted={is_trusted})")
     except: pass
 
+    mod = None
+    # a replication provider registered from here on is this load's, at import time too
+    from pegaprox.core.replication_providers import bind_plugin, unbind_plugin
+    epoch = bind_plugin(plugin_id)
     try:
         mod_name = f'plugins.{plugin_id}'
         spec = importlib.util.spec_from_file_location(mod_name, init_file)
         mod = importlib.util.module_from_spec(spec)
+        mod._replication_epoch = epoch
         sys.modules[mod_name] = mod
-        spec.loader.exec_module(mod)
-
-        # plugin calls register_plugin_route() inside register()
-        if hasattr(mod, 'register'):
-            mod.register(app)
+        try:
+            spec.loader.exec_module(mod)
+            # plugin calls register_plugin_route() inside register()
+            if hasattr(mod, 'register'):
+                mod.register(app)
+        finally:
+            unbind_plugin(plugin_id)
 
         with _plugin_lock:
             _loaded_plugins[plugin_id] = mod
@@ -243,15 +250,37 @@ def load_plugin(app, plugin_id):
 
     except Exception as e:
         logging.error(f"[PLUGINS] Failed to load {plugin_id}: {e}")
+        # a no-op when the inner finally ran; not when the module could not even be made
+        unbind_plugin(plugin_id)
         # roll back partial state — a register() that half-succeeded can leave
         # stale routes referencing a module we're about to drop
         with _plugin_lock:
             _plugin_routes.pop(plugin_id, None)
             _loaded_plugins.pop(plugin_id, None)
         _drop_plugin_handlers(plugin_id)
-        if f'plugins.{plugin_id}' in sys.modules:
-            del sys.modules[f'plugins.{plugin_id}']
+        _forget_plugin_module(plugin_id, mod)
         return False, str(e)
+
+
+def _forget_plugin_module(plugin_id, mod=None):
+    """Drop one plugin module, and the replication providers that load registered.
+
+    The hook runs on this module, not on whatever later replaced it in
+    sys.modules. Its absence or its failure does not leave those providers
+    in place: the registry recorded the ids at register() time.
+    """
+    mod_name = f'plugins.{plugin_id}'
+    if mod is None:
+        mod = sys.modules.get(mod_name)
+    if mod is not None and hasattr(mod, 'unregister'):
+        try:
+            mod.unregister()
+        except Exception as exc:
+            logging.warning(f"[PLUGINS] {plugin_id} unregister failed: {exc}")
+    from pegaprox.core.replication_providers import drop_plugin_providers
+    drop_plugin_providers(plugin_id, getattr(mod, '_replication_epoch', None) if mod is not None else None)
+    if mod is not None and sys.modules.get(mod_name) is mod:
+        del sys.modules[mod_name]
 
 
 # MK Dec 2026 - the plugins whose start_background_tasks() ran and whose loops were not stopped
@@ -358,11 +387,9 @@ def unload_plugin(plugin_id):
         stop_plugin_background(plugin_id, mod)
     with _plugin_lock:
         _plugin_routes.pop(plugin_id, None)
-        _loaded_plugins.pop(plugin_id, None)
+        mod = _loaded_plugins.pop(plugin_id, None)
     _drop_plugin_handlers(plugin_id)
-    mod_name = f'plugins.{plugin_id}'
-    if mod_name in sys.modules:
-        del sys.modules[mod_name]
+    _forget_plugin_module(plugin_id, mod)
     logging.info(f"[PLUGINS] Unloaded: {plugin_id}")
 
 

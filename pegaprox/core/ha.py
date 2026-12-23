@@ -374,6 +374,9 @@ SYNC_TABLES = (
     # the root passwords of single nodes, sealed like the cluster's own (#1136)
     'cluster_node_credentials',
     'vmware_servers', 'xcpng_pools', 'xcpng_pool_members', 'xcpng_vmid_map',
+    # the vmids of the Incus instances, and the client certificate of each Incus cluster:
+    # a standby looks the ids up and hands none out (#542)
+    'incus_vmid_map', 'incus_identities',
     'cross_cluster_replications', 'efficient_snapshots', 'site_recovery_plans',
     'site_recovery_vms', 'snapshot_policies', 'drift_baselines', 'multi_cluster_vnets',
     # planned changes and who approved them; the drift events that point at one stay per host
@@ -494,6 +497,7 @@ ENCRYPTED_COLUMNS = {
     'pbs_servers': ('pass_encrypted', 'api_token_secret_encrypted', 'ssh_key_encrypted'),
     'vmware_servers': ('pass_encrypted',),
     'auto_install_profiles': ('answer_encrypted',),
+    'incus_identities': ('client_key_encrypted',),
 }
 SECRET_SETTING_KEYS = ('smtp_password', 'ldap_bind_password', 'oidc_client_secret')
 
@@ -1578,7 +1582,15 @@ _IDENTITY = (
       'fingerprint', 'ssl_verify', 'ssh_user', 'ssh_port', 'ssh_key_encrypted')),
     ('vmware', 'vmware_servers', True,
      ('host', 'port', 'username', 'pass_encrypted', 'server_type', 'ssl_verify')),
+    # MK Dec 2026 - the certificate an Incus cluster is reached with, and the pin (#542)
+    ('incus', 'incus_identities', False,
+     ('cert_name', 'client_cert_pem', 'client_key_encrypted', 'server_cert_pem', 'server_fingerprint',
+      'restricted', 'projects_json')),
 )
+# The kinds whose rows are part of another one's: (key column, the kind they belong to).
+# A re-enrol of an Incus cluster on the active changes its row in incus_identities, and
+# the standby rebuilds that cluster's manager, as for a changed password.
+_IDENTITY_PART_OF = {'incus': ('cluster_id', 'cluster')}
 _IDENTITY_LABELS = {'cluster': ('cluster', 'clusters'), 'pbs': ('PBS server', 'PBS servers'),
                     'vmware': ('ESXi server', 'ESXi servers')}
 _UNREADABLE = '\x00unreadable'
@@ -1626,6 +1638,7 @@ def _identity_items():
     for kind, table, enabled_only, columns in _IDENTITY:
         if table not in present:
             continue
+        key_col, owner = _IDENTITY_PART_OF.get(kind, ('id', kind))
         cur.execute(f'SELECT * FROM "{table}"' + (' WHERE enabled = 1' if enabled_only else ''))
         for row in cur.fetchall():
             row = dict(row)
@@ -1633,7 +1646,13 @@ def _identity_items():
             for col in columns:
                 v = row.get(col)
                 _hash_value(h, _plain(db, v) if col.endswith('_encrypted') else v)
-            items[f"{kind}:{row['id']}"] = h.hexdigest()
+            key = f"{owner}:{row[key_col]}"
+            if owner == kind:
+                items[key] = h.hexdigest()
+            elif key in items:
+                # folded into the digest of the row it belongs to; without that row there
+                # is nothing to build
+                items[key] = hashlib.sha256((items[key] + h.hexdigest()).encode()).hexdigest()
     return items
 
 
@@ -3784,12 +3803,14 @@ def _reseal_legacy(db, value, label, stuck):
     """
     if not isinstance(value, str) or not value.startswith('gAAAA'):
         return value
-    fernet, aesgcm = getattr(db, 'fernet', None), getattr(db, 'aesgcm', None)
-    if fernet is None or aesgcm is None:
+    aesgcm = getattr(db, 'aesgcm', None)
+    if aesgcm is None:
         return value
-    try:
-        plain = fernet.decrypt(value.encode()).decode('utf-8')
-    except Exception:
+    # MK Dec 2026 - the db's own reader (read only): the key file beside the database, and
+    # the master key where that is another one. The start seals these again on the active
+    # (reseal_legacy_values), so this is for one that came in since or does not open there
+    plain = db._open_fernet(value)
+    if plain is None:
         stuck.append(label)
         return value
     return db._encrypt_with_key(plain, aesgcm)

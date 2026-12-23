@@ -108,6 +108,11 @@ _SMART_THINNING = '''
 '''
 
 
+def _sql_name(name):
+    """A table or column name for inside double quotes in a statement."""
+    return str(name).replace('"', '""')
+
+
 def _migrate_atomically(conn, work):
     """work(cursor), a schema change with the rows it fills, as one unit: all of it lands or
     none of it, and a start after a failure finds it to do again. MK Dec 2026 - a column
@@ -344,6 +349,9 @@ class PegaProxDB:
         self._ensure_audit_genesis()
         
         self._initialized = True
+        # after the import, which reads the legacy files as they are; once
+        # initialized, so whatever it asks of get_db() finds this instance
+        self._reseal_at_rest()
         logging.info(f"DB initialized: {self.db_path}")
     
     def _init_encryption(self):
@@ -398,6 +406,9 @@ class PegaProxDB:
         self.aes_key = aes_key  # Store raw key for HMAC signing
         
         # Load legacy Fernet key for backwards compatibility
+        # MK Dec 2026 - read only: nothing seals with Fernet (AES-128) any more, each start
+        # seals what it still opens again with AES-256-GCM (_reseal_at_rest). The file stays,
+        # it is the key store's legacy tier too and never deleted
         if os.path.exists(KEY_FILE):
             try:
                 with open(KEY_FILE, 'rb') as f:
@@ -418,10 +429,11 @@ class PegaProxDB:
             # the keystore's legacy tier reads the same file as the SQLCipher master key
             dbcrypto.sync_file(KEY_FILE)
             self.fernet = Fernet(fernet_key)
-            logging.info("Generated legacy Fernet key (for compatibility)")
+            logging.info("Generated the legacy key file (master key tier 6, reads old Fernet values)")
 
         # NS Feb 2026 - refuse to start without encryption
-        if not self.aesgcm and not self.fernet:
+        # AES-256-GCM is the one that seals, Fernet alone is not enough
+        if not self.aesgcm:
             raise RuntimeError("FATAL: No encryption backend available. Cannot start safely.")
 
     def _get_connection(self):
@@ -2149,6 +2161,42 @@ class PegaProxDB:
         except Exception as e:
             logging.error(f"Error creating xcpng_vmid_map table: {e}")
 
+        # MK Dec 2026 - Incus (#542). The vmid of an instance hangs on its volatile.uuid: a
+        # rename or a move to another project keeps it, a copy is a new instance. Rows are
+        # retired, never deleted, like the XCP-ng ones. And the client certificate PegaProx
+        # enrolled with each Incus cluster, pinned to the cluster certificate; its key sealed
+        try:
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS incus_vmid_map (
+                    cluster_id TEXT NOT NULL,
+                    uuid TEXT NOT NULL,
+                    project TEXT NOT NULL DEFAULT 'default',
+                    name TEXT NOT NULL DEFAULT '',
+                    itype TEXT NOT NULL DEFAULT 'container',
+                    vmid INTEGER NOT NULL,
+                    PRIMARY KEY (cluster_id, uuid)
+                )
+            ''')
+            cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_incus_vmid ON incus_vmid_map(cluster_id, vmid)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_incus_vmid_name '
+                           'ON incus_vmid_map(cluster_id, project, name)')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS incus_identities (
+                    cluster_id TEXT PRIMARY KEY,
+                    cert_name TEXT NOT NULL DEFAULT '',
+                    client_cert_pem TEXT NOT NULL,
+                    client_key_encrypted TEXT NOT NULL,
+                    server_cert_pem TEXT NOT NULL,
+                    server_fingerprint TEXT NOT NULL,
+                    restricted INTEGER NOT NULL DEFAULT 0,
+                    projects_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            ''')
+        except Exception as e:
+            logging.error(f"Error creating the Incus tables: {e}")
+
         # LW Mar 2026 - resource pools for XCP-ng (DB-backed, XAPI has no equivalent)
         try:
             cursor.execute('''
@@ -2186,6 +2234,8 @@ class PegaProxDB:
                     pre_failover_webhook TEXT DEFAULT '',
                     post_failover_webhook TEXT DEFAULT '',
                     test_disconnect_nics INTEGER DEFAULT 0,
+                    replication_provider TEXT DEFAULT 'native',
+                    provider_id TEXT DEFAULT '',
                     status TEXT DEFAULT 'ready',
                     last_test TEXT,
                     last_failover TEXT,
@@ -2207,6 +2257,7 @@ class PegaProxDB:
                     replication_job_id TEXT DEFAULT '',
                     target_vmid INTEGER,
                     notes TEXT DEFAULT '',
+                    provider_ref TEXT DEFAULT '',
                     failed_over TEXT DEFAULT '',
                     failed_over_at TEXT DEFAULT '',
                     failed_over_vmid INTEGER,
@@ -2265,8 +2316,16 @@ class PegaProxDB:
                 if 'test_disconnect_nics' not in sr_cols:
                     cursor.execute("ALTER TABLE site_recovery_plans ADD COLUMN test_disconnect_nics INTEGER DEFAULT 0")
                     logging.info("Added test_disconnect_nics column to site_recovery_plans")
+                # External replication (issue #680): native plans keep copying disks.
+                # An external plan names a plugin provider and does not use a replication job.
+                if 'replication_provider' not in sr_cols:
+                    cursor.execute("ALTER TABLE site_recovery_plans ADD COLUMN replication_provider TEXT DEFAULT 'native'")
+                    logging.info("Added replication_provider column to site_recovery_plans")
+                if 'provider_id' not in sr_cols:
+                    cursor.execute("ALTER TABLE site_recovery_plans ADD COLUMN provider_id TEXT DEFAULT ''")
+                    logging.info("Added provider_id column to site_recovery_plans")
             except Exception as e:
-                logging.error(f"Failed to add test_disconnect_nics column: {e}")
+                logging.error(f"Failed to add site_recovery_plans columns: {e}")
             # MK Oct 2026 - where each guest of a plan is: '' at the source, else the kind of
             # failover that moved it ('planned' / 'emergency'). A plan can be failed over guest
             # by guest, so the plan's status alone no longer says it. A database from before
@@ -2285,8 +2344,12 @@ class PegaProxDB:
                 # guest's own
                 if 'failed_over_vmid' not in vm_cols:
                     cursor.execute("ALTER TABLE site_recovery_vms ADD COLUMN failed_over_vmid INTEGER")
+                # Opaque identity the replication plugin owns (volume, pod, cached config).
+                if 'provider_ref' not in vm_cols:
+                    cursor.execute("ALTER TABLE site_recovery_vms ADD COLUMN provider_ref TEXT DEFAULT ''")
+                    logging.info("Added provider_ref column to site_recovery_vms")
             except Exception as e:
-                logging.error(f"Failed to add failed_over columns: {e}")
+                logging.error(f"Failed to add site_recovery_vms columns: {e}")
             # MK Dec 2026 (#806) - the copy an emergency failover leaves at the source must not
             # run again by itself. fence_state is that duty per guest ('' none, owed, fenced,
             # failed, gone, review, release), source_restore what the fence changed there
@@ -3664,30 +3727,88 @@ class PegaProxDB:
                 logging.error(f"[OCFS2] the heartbeat LUNs of domain {name} stay in hb_luns: {e}")
 
     def _encrypt(self, data: str) -> str:
-        """encrypt sensitive stuff"""
+        """encrypt sensitive stuff
+
+        MK Dec 2026 - AES-256-GCM under the field key and nothing else. The Fernet fallback
+        (AES-128) is gone: a value that cannot be sealed this way raises, it is never stored
+        under the weaker cipher, nor in the clear."""
         if not data:
             return data
-        
-        # try aes256 first (new way)
-        if self.aesgcm:
-            try:
-                nonce = os.urandom(12)
-                ciphertext = self.aesgcm.encrypt(nonce, data.encode('utf-8'), None)
-                encrypted = base64.b64encode(nonce + ciphertext).decode('utf-8')
-                return f"aes256:{encrypted}"
-            except Exception as e:
-                logging.error(f"aes encrypt failed: {e}")
-        
-        # fallback to old fernet
-        if self.fernet:
-            try:
-                return self.fernet.encrypt(data.encode()).decode()
-            except Exception as e:
-                logging.error(f"fernet failed: {e}")
-        
         # NS Feb 2026 - never store plaintext, fail safely
-        raise RuntimeError("No encryption backend available (neither AES-256-GCM nor Fernet). Cannot store sensitive data.")
-    
+        if not self.aesgcm:
+            raise RuntimeError("AES-256-GCM is not initialized. Cannot store sensitive data.")
+        try:
+            nonce = os.urandom(12)
+            ciphertext = self.aesgcm.encrypt(nonce, data.encode('utf-8'), None)
+        except Exception as e:
+            raise RuntimeError(f"AES-256-GCM encryption failed: {e}") from e
+        return 'aes256:' + base64.b64encode(nonce + ciphertext).decode('utf-8')
+
+    _FERNET_PREFIX = 'gAAAA'
+    # where sealed values sit besides the *_encrypted columns: save_cluster
+    # seals ha_settings whole, server_settings and pegaprox_kv hold sealed strings inside
+    # their JSON (the secrets of the settings, the VAPID key, the federation identity)
+    _SEALED_UNSUFFIXED = (('clusters', 'ha_settings'),)
+    _SEALED_JSON = (('server_settings', 'key', 'value'), ('pegaprox_kv', 'k', 'v'))
+    # the settings that hold a secret as a sealed string of their own (the rotation re-seals them)
+    _SECRET_SETTINGS = ('smtp_password', 'ldap_bind_password', 'oidc_client_secret',
+                        'acme_dns_rfc2136_secret', 'acme_dns_cloudflare_token')
+    # columns that held their secret in the clear before field encryption. A value there in
+    # none of the sealed formats is that plaintext (a federation mirror's is fedk1:), the
+    # rest of the *_encrypted columns came later and never held one
+    _PLAIN_BEFORE = (('clusters', 'pass_encrypted'), ('clusters', 'ssh_key_encrypted'),
+                     ('users', 'totp_secret_encrypted'))
+
+    def _in_the_clear(self, data):
+        """A stored value in none of the sealed formats: aes256:, fedk1: or what starts like a
+        Fernet token (that one is counted as a token no key opens, never sealed as a secret)."""
+        return (isinstance(data, str) and data != ''
+                and not data.startswith(('aes256:', 'fedk1:', self._FERNET_PREFIX)))
+
+    @staticmethod
+    def _fernet_shaped(value):
+        """Whether a string has the shape of a Fernet token: urlsafe base64 of the version
+        byte, timestamp, IV, whole AES blocks and the HMAC (57 + 16n bytes, n >= 1)."""
+        if not re.fullmatch(r'[A-Za-z0-9_-]+=*', value):
+            return False
+        try:
+            raw = base64.urlsafe_b64decode(value)
+        except ValueError:
+            return False
+        return len(raw) >= 73 and (len(raw) - 57) % 16 == 0 and raw[0] == 0x80
+
+    def _legacy_fernets(self):
+        """The Fernet keys an old value may be sealed with: the key file beside the database,
+        then the master key where that is another one (moved to /etc/pegaprox instead of
+        copied, and a new key file made since)."""
+        out = [self.fernet] if self.fernet is not None else []
+        master = getattr(self, '_master_fernet', False)
+        if master is False:
+            master = None
+            try:
+                from pegaprox.core import keystore
+                mk = keystore.peek_master_key()
+                if mk is not None:
+                    master = Fernet(mk.key_b64)
+            except Exception:
+                pass
+            self._master_fernet = master
+        if master is not None:
+            out.append(master)
+        return out
+
+    def _open_fernet(self, data):
+        """The plaintext of a value in the old Fernet format, None when it is none or no key
+        of this instance opens it. Its HMAC rules out a string that only looks like one."""
+        if not isinstance(data, str) or not data.startswith(self._FERNET_PREFIX):
+            return None
+        for f in self._legacy_fernets():
+            try:
+                return f.decrypt(data.encode()).decode('utf-8')
+            except Exception:
+                continue
+        return None
+
     def _decrypt(self, data: str) -> str:
         """decrypt - handles both old and new format"""
         # NS: handles aes256 and old fernet
@@ -3714,16 +3835,16 @@ class PegaProxDB:
         if data.startswith('fedk1:'):
             return data
 
-        # Try Fernet (legacy)
-        if self.fernet:
-            try:
-                # Fernet tokens start with 'gAAA' when base64 encoded
-                return self.fernet.decrypt(data.encode()).decode()
-            except Exception as e:
-                # Not a valid Fernet token - probably pre-encryption plaintext
-                logging.warning(f"Fernet decryption failed (treating as plaintext): {e}")
-                return data
-        
+        # Try Fernet (legacy), read only. Fernet tokens start with 'gAAAA' when base64 encoded
+        if data.startswith(self._FERNET_PREFIX):
+            plain = self._open_fernet(data)
+            if plain is not None:
+                return plain
+            # Not a valid Fernet token - probably pre-encryption plaintext
+            logging.warning("Fernet decryption failed (treating as plaintext): no key of this "
+                            "instance opens the value")
+            return data
+
         # Return as-is (probably plain text)
         return data
     
@@ -3731,11 +3852,306 @@ class PegaProxDB:
         """Check if data needs to be re-encrypted with AES-256-GCM
         
         NS: Returns True for legacy Fernet data
+        MK Dec 2026 - for a Fernet value this instance opens and for plaintext from before field
+        encryption. It said True for all that is not aes256:, and the callers then sealed what
+        _decrypt handed back: a token no key here opens, or a federation mirror's fedk1:
+        credential, as if it were the secret.
         """
         if not data or not self.aesgcm:
             return False
-        # If it's not AES-256-GCM, it needs re-encryption
-        return not data.startswith('aes256:')
+        return self._open_fernet(data) is not None or self._in_the_clear(data)
+
+    # --- Dec 2026: the old Fernet values sealed again with AES-256-GCM --------------------
+
+    def _legacy_sealed_files(self):
+        """The files of the versions before the database, sealed with the master key, in the
+        directory of this database (CONFIG_DIR read now, the names bound at import)."""
+        names = (CONFIG_FILE_ENCRYPTED, USERS_FILE_ENCRYPTED, USERS_FILE_ENCRYPTED + '.migrated',
+                 SESSIONS_FILE_ENCRYPTED, AUDIT_LOG_FILE_ENCRYPTED)
+        return [os.path.join(CONFIG_DIR, os.path.basename(p)) for p in names]
+
+    def _sealed_columns(self, cur):
+        """(table, column) of every column with sealed values, from the live schema: a table
+        or a *_encrypted column added later is found without a list to extend. Kept until the
+        schema changes (schema_version moves with every CREATE and ALTER)."""
+        version = cur.execute('PRAGMA schema_version').fetchone()[0]
+        seen = getattr(self, '_sealed_columns_seen', None)
+        if seen and seen[0] == version:
+            return list(seen[1])
+        out = []
+        tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
+                                            "AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall()]
+        for t in tables:
+            for r in cur.execute(f'PRAGMA table_info("{_sql_name(t)}")').fetchall():
+                if r[1].endswith('_encrypted') or (t, r[1]) in self._SEALED_UNSUFFIXED:
+                    out.append((t, r[1]))
+        self._sealed_columns_seen = (version, tuple(out))
+        return out
+
+    def _reseal_tree(self, value, opened, bad, seal=True):
+        """`value` (parsed JSON) with each Fernet token in it that opens sealed again with
+        AES-256-GCM; opened gets (new, plain) for each, bad a None for each one that does not
+        open. The HMAC keeps a string that only starts like a token from being touched, and one
+        without a token's shape is not counted: these tables hold free text besides tokens."""
+        if isinstance(value, str):
+            if not value.startswith(self._FERNET_PREFIX) or not self._fernet_shaped(value):
+                return value
+            plain = self._open_fernet(value)
+            if plain is None:
+                bad.append(None)
+                return value
+            # counting only (seal=False): nothing to seal, no field key needed
+            new = self._encrypt(plain) if seal else value
+            opened.append((new, plain))
+            return new
+        if isinstance(value, dict):
+            return {k: self._reseal_tree(v, opened, bad, seal) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._reseal_tree(v, opened, bad, seal) for v in value]
+        return value
+
+    def _swap_sealed(self, table, col, rowid, old, new):
+        """`new` in place of `old` in one row, only where the row still holds `old`, read back
+        before the commit. False, rolled back, when the row moved on or it does not read back."""
+        conn = self.conn
+        t, c = _sql_name(table), _sql_name(col)
+        try:
+            cur = conn.cursor()
+            cur.execute(f'UPDATE "{t}" SET "{c}" = ? WHERE rowid = ? AND "{c}" = ?', (new, rowid, old))
+            if cur.rowcount != 1:
+                raise ValueError('the row changed meanwhile')
+            back = cur.execute(f'SELECT "{c}" FROM "{t}" WHERE rowid = ?', (rowid,)).fetchone()
+            if back is None or back[0] != new:
+                raise ValueError('it does not read back as written')
+            conn.commit()
+            return True
+        except Exception as e:
+            conn.rollback()
+            logging.warning(f"[AT-REST] {table}.{col} (row {rowid}) keeps its old value for now: {e}")
+            return False
+
+    def reseal_legacy_values(self, write=True) -> dict:
+        """MK Dec 2026 - every value still in the Fernet format (AES-128), sealed again with
+        AES-256-GCM under the field key: each *_encrypted column of the live schema, ha_settings,
+        and the sealed strings in server_settings and pegaprox_kv. Runs at each start and
+        before a key rotation; write=False only counts, for the status.
+
+        One value at a time: the new value is sealed and opened again, written only where the
+        row still holds the old one, read back, then committed. A token no key here opens stays
+        as it is and is counted. Idempotent: a start with nothing left only looks.
+
+        On an HA standby the shared tables are the active's. The next sync replaces them, the
+        active seals a legacy value on its way out (ha._reseal_legacy), and a write here would
+        count as a change made on the standby; so they are counted, not written.
+
+        Plaintext from before field encryption in the columns of _PLAIN_BEFORE is sealed the
+        same way (sealed_plain, part of resealed) or counted as plaintext_left.
+
+        {'resealed', 'sealed_plain', 'legacy_left', 'plaintext_left', 'undecryptable': counts,
+         'where': {label: {...}}, 'standby'}
+        """
+        out = {'resealed': 0, 'sealed_plain': 0, 'legacy_left': 0, 'plaintext_left': 0,
+               'undecryptable': 0, 'unread': 0, 'where': {}, 'standby': False}
+        if write:
+            # what the status counted before is out of date from here on
+            self._legacy_counted = None
+        conn = self.conn
+        cur = conn.cursor()
+        held, local_setting = set(), None
+        try:
+            from pegaprox.core import ha
+            # at a start this runs before main() reads the HA state (check_markers_at_boot):
+            # asked here first, the state is read and then left unloaded as it was
+            with ha._lock:
+                loaded = ha._state is not None
+                try:
+                    standby = ha.is_standby()
+                finally:
+                    if not loaded:
+                        ha._state = None
+            if standby:
+                held, out['standby'] = set(ha.SYNC_TABLES), True
+                local_setting = ha._is_local_setting
+        except Exception as e:
+            logging.warning(f"[AT-REST] the HA role cannot be read ({e}), nothing is written")
+            write = False
+
+        def holds(table, key=None):
+            # MK Dec 2026 - a table a standby keeps for its active is the active's to seal. The
+            # settings that describe this host (acme_* among them) are the standby's own: the
+            # sync never replaces them, so no sync brings them sealed either
+            if table not in held:
+                return False
+            return not (table == 'server_settings' and local_setting is not None
+                        and isinstance(key, str) and local_setting(key))
+
+        # a transaction of the caller is not ours to commit
+        if write and conn.in_transaction:
+            logging.warning("[AT-REST] a transaction is open on this connection: nothing is sealed "
+                            "again this time, the values stay as they are and are counted")
+            write = False
+        write = write and bool(self.aesgcm)
+
+        def note(label, what, n=1):
+            out[what] += n
+            if what not in ('resealed', 'sealed_plain'):
+                spot = out['where'].setdefault(label, {'legacy_left': 0, 'plaintext_left': 0,
+                                                       'undecryptable': 0, 'unread': 0})
+                spot[what] += n
+
+        def seal_plain(table, col, label):
+            t, c = _sql_name(table), _sql_name(col)
+            try:
+                rows = cur.execute(f'SELECT rowid, "{c}" FROM "{t}" WHERE typeof("{c}") = \'text\' '
+                                   f'AND "{c}" != \'\' AND "{c}" NOT GLOB \'aes256:*\' '
+                                   f'AND "{c}" NOT GLOB \'fedk1:*\' '
+                                   f'AND "{c}" NOT GLOB \'{self._FERNET_PREFIX}*\'').fetchall()
+            except Exception as e:
+                # a column not looked at is no column without plaintext: the status says so
+                logging.warning(f"[AT-REST] {label} cannot be read: {e}")
+                note(label, 'unread')
+                return
+            for rowid, old in rows:
+                if not write or table in held:
+                    note(label, 'plaintext_left')
+                    continue
+                new = self._encrypt(old)
+                if self._decrypt(new) == old and self._swap_sealed(table, col, rowid, old, new):
+                    note(label, 'resealed')
+                    note(label, 'sealed_plain')
+                else:
+                    note(label, 'plaintext_left')
+
+        for table, col in self._sealed_columns(cur):
+            label, t, c = f'{table}.{col}', _sql_name(table), _sql_name(col)
+            if (table, col) in self._PLAIN_BEFORE:
+                seal_plain(table, col, label)
+            try:
+                rows = cur.execute(f'SELECT rowid, "{c}" FROM "{t}" WHERE typeof("{c}") = \'text\' '
+                                   f'AND "{c}" GLOB \'{self._FERNET_PREFIX}*\'').fetchall()
+            except Exception as e:
+                logging.warning(f"[AT-REST] {label} cannot be read: {e}")
+                note(label, 'unread')
+                continue
+            for rowid, old in rows:
+                plain = self._open_fernet(old)
+                if plain is None:
+                    note(label, 'undecryptable')
+                    continue
+                if not write or table in held:
+                    note(label, 'legacy_left')
+                    continue
+                new = self._encrypt(plain)
+                if self._decrypt(new) == plain and self._swap_sealed(table, col, rowid, old, new):
+                    note(label, 'resealed')
+                else:
+                    note(label, 'legacy_left')
+
+        present = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        for table, kcol, vcol in self._SEALED_JSON:
+            if table not in present:
+                continue
+            rows = cur.execute(f'SELECT rowid, "{kcol}", "{vcol}" FROM "{table}" WHERE typeof("{vcol}") = \'text\' '
+                               f'AND "{vcol}" GLOB \'*{self._FERNET_PREFIX}*\'').fetchall()
+            for rowid, key, raw in rows:
+                label = f'{table}.{key}'
+                try:
+                    value, encoded = json.loads(raw), True
+                except (TypeError, ValueError):
+                    value, encoded = raw, False
+                opened, bad = [], []
+                seal = write and not holds(table, key)
+                new_value = self._reseal_tree(value, opened, bad, seal)
+                if bad:
+                    note(label, 'undecryptable', len(bad))
+                if not opened:
+                    continue
+                if not seal:
+                    note(label, 'legacy_left', len(opened))
+                    continue
+                if table == 'pegaprox_kv':
+                    # the federation identity is written this way (core/federation.py)
+                    new = json.dumps(new_value, sort_keys=True, separators=(',', ':'))
+                else:
+                    new = json.dumps(new_value) if encoded else new_value
+                if all(self._decrypt(n) == p for n, p in opened) and self._swap_sealed(table, vcol, rowid, raw, new):
+                    note(label, 'resealed', len(opened))
+                else:
+                    note(label, 'legacy_left', len(opened))
+
+        # MK Dec 2026 - the secrets among the settings that a version before their sealing, or its
+        # settings file (_migrate_server_settings, which keeps a string as it is), left in the
+        # clear. Each reader opens them through _decrypt, which hands plaintext back as it is,
+        # so a sealed one reads the same
+        if 'server_settings' in present:
+            for key in self._SECRET_SETTINGS:
+                label = f'server_settings.{key}'
+                row = cur.execute('SELECT rowid, value FROM server_settings WHERE key = ?', (key,)).fetchone()
+                if not row or not isinstance(row[1], str):
+                    continue
+                rowid, raw = row[0], row[1]
+                try:
+                    value = json.loads(raw)
+                except (TypeError, ValueError):
+                    value = raw
+                if not isinstance(value, str) or not value or value == '********' \
+                        or value.startswith(('aes256:', 'fedk1:', self._FERNET_PREFIX)):
+                    continue
+                if not write or holds('server_settings', key):
+                    note(label, 'plaintext_left')
+                    continue
+                new = self._encrypt(value)
+                if self._decrypt(new) == value and self._swap_sealed('server_settings', 'value', rowid, raw,
+                                                                     json.dumps(new)):
+                    note(label, 'resealed')
+                    note(label, 'sealed_plain')
+                else:
+                    note(label, 'plaintext_left')
+        return out
+
+    def legacy_value_counts(self, max_age=30.0) -> dict:
+        """reseal_legacy_values(write=False), kept for max_age seconds: the status asks on each
+        read of the server settings and the count reads every sealed column. A reseal that
+        writes drops it."""
+        now = time.monotonic()
+        held = getattr(self, '_legacy_counted', None)
+        if held and now - held[0] < max_age:
+            return held[1]
+        got = self.reseal_legacy_values(write=False)
+        self._legacy_counted = (now, got)
+        return got
+
+    def _reseal_at_rest(self):
+        """At each start, after the import of the legacy files: the values and
+        the files still in the Fernet format sealed again with AES-256-GCM. Never stops the start."""
+        try:
+            got = self.reseal_legacy_values()
+            fernet_n = got['resealed'] - got['sealed_plain']
+            if fernet_n:
+                logging.info(f"[AT-REST] sealed {fernet_n} value(s) from the Fernet format "
+                             "again with AES-256-GCM")
+            if got['sealed_plain']:
+                logging.info(f"[AT-REST] sealed {got['sealed_plain']} value(s) stored in the clear "
+                             "by a version before field encryption with AES-256-GCM")
+            if got['plaintext_left']:
+                where = ', '.join(k for k, v in got['where'].items() if v['plaintext_left'])
+                logging.warning(f"[AT-REST] {got['plaintext_left']} value(s) stored in the clear stay "
+                                f"so for now: {where}")
+            if got['undecryptable']:
+                where = ', '.join(k for k, v in got['where'].items() if v['undecryptable'])
+                logging.warning(f"[AT-REST] {got['undecryptable']} value(s) in the old Fernet format do "
+                                f"not open with the keys of this instance and stay as they are: {where} "
+                                "- enter them again to seal them with AES-256-GCM")
+            if got['legacy_left'] and got['standby']:
+                logging.info(f"[AT-REST] {got['legacy_left']} Fernet value(s) in the tables this standby "
+                             "holds for its active stay until the next sync")
+        except Exception as e:
+            logging.error(f"[AT-REST] sealing the old Fernet values again failed: {e}")
+        try:
+            from pegaprox.utils import pq_at_rest
+            pq_at_rest.reseal_legacy_files(self._legacy_sealed_files(), (self.fernet,))
+        except Exception as e:
+            logging.error(f"[AT-REST] sealing the legacy files again failed: {e}")
 
     # --- #609 phase 3: per-node BMC (Redfish) endpoint store ------------------
     # Passwords are always stored encrypted (_encrypt -> aes256:) and only ever
@@ -4131,19 +4547,20 @@ class PegaProxDB:
             logging.info("✓ Legacy data migration completed!")
             self.conn.commit()
     
+    def _open_legacy_file(self, path):
+        """A legacy sealed file as JSON: AES-256-GCM since the start that sealed
+        it again, the old Fernet seal before that (pegaprox/utils/pq_at_rest.py)"""
+        from pegaprox.utils.pq_at_rest import open_legacy_file
+        return json.loads(open_legacy_file(path, (self.fernet,)).decode('utf-8'))
+
     def _migrate_clusters(self) -> bool:
         """Migrate clusters from encrypted JSON"""
-        from pegaprox.core.config import get_fernet
-        fernet = get_fernet()
         data = None
         
         # Try encrypted file first
-        if fernet and os.path.exists(CONFIG_FILE_ENCRYPTED):
+        if os.path.exists(CONFIG_FILE_ENCRYPTED):
             try:
-                with open(CONFIG_FILE_ENCRYPTED, 'rb') as f:
-                    encrypted_data = f.read()
-                decrypted = fernet.decrypt(encrypted_data)
-                data = json.loads(decrypted.decode('utf-8'))
+                data = self._open_legacy_file(CONFIG_FILE_ENCRYPTED)
             except Exception as e:
                 logging.error(f"Failed to load encrypted clusters: {e}")
         
@@ -4206,15 +4623,11 @@ class PegaProxDB:
         """The legacy encrypted user file as a dict, or None when it isn't there or won't
         decrypt. Split out of _migrate_users so the re-migration path can find out whether it
         has anything to restore BEFORE it clears the table."""
-        from pegaprox.core.config import get_fernet
-        fernet = get_fernet()
-        if not fernet or not os.path.exists(USERS_FILE_ENCRYPTED):
+        if not os.path.exists(USERS_FILE_ENCRYPTED):
             return None
 
         try:
-            with open(USERS_FILE_ENCRYPTED, 'rb') as f:
-                encrypted_data = f.read()
-            return json.loads(fernet.decrypt(encrypted_data).decode('utf-8'))
+            return self._open_legacy_file(USERS_FILE_ENCRYPTED)
         except Exception as e:
             logging.error(f"Failed to load users: {e}")
             return None
@@ -4290,16 +4703,11 @@ class PegaProxDB:
     
     def _migrate_sessions(self) -> bool:
         """Migrate sessions from encrypted file"""
-        from pegaprox.core.config import get_fernet
-        fernet = get_fernet()
         data = None
         
-        if fernet and os.path.exists(SESSIONS_FILE_ENCRYPTED):
+        if os.path.exists(SESSIONS_FILE_ENCRYPTED):
             try:
-                with open(SESSIONS_FILE_ENCRYPTED, 'rb') as f:
-                    encrypted_data = f.read()
-                decrypted = fernet.decrypt(encrypted_data)
-                data = json.loads(decrypted.decode('utf-8'))
+                data = self._open_legacy_file(SESSIONS_FILE_ENCRYPTED)
             except:
                 pass
         
@@ -4337,16 +4745,11 @@ class PegaProxDB:
     
     def _migrate_audit_log(self) -> bool:
         """Migrate audit log from encrypted file"""
-        from pegaprox.core.config import get_fernet
-        fernet = get_fernet()
         data = None
         
-        if fernet and os.path.exists(AUDIT_LOG_FILE_ENCRYPTED):
+        if os.path.exists(AUDIT_LOG_FILE_ENCRYPTED):
             try:
-                with open(AUDIT_LOG_FILE_ENCRYPTED, 'rb') as f:
-                    encrypted_data = f.read()
-                decrypted = fernet.decrypt(encrypted_data)
-                data = json.loads(decrypted.decode('utf-8'))
+                data = self._open_legacy_file(AUDIT_LOG_FILE_ENCRYPTED)
             except:
                 pass
         
@@ -5051,39 +5454,14 @@ class PegaProxDB:
                     return None
         
         # NS: Auto-migrate encrypted fields to AES-256-GCM if needed - Jan 2026
+        # MK Dec 2026 - no longer here: this read wrote both columns back whenever one was not
+        # aes256:, the other one as _decrypt handed it out (a token no key opens sealed as the
+        # secret). reseal_legacy_values does it at each start, checked and column by column
         pass_encrypted = row['pass_encrypted']
         ssh_key_encrypted = row['ssh_key_encrypted'] or ''
-        needs_migration = False
-        
-        if self._needs_reencrypt(pass_encrypted):
-            needs_migration = True
-        if ssh_key_encrypted and self._needs_reencrypt(ssh_key_encrypted):
-            needs_migration = True
-        
-        # Decrypt values
         decrypted_pass = self._decrypt(pass_encrypted)
         decrypted_ssh_key = self._decrypt(ssh_key_encrypted) if ssh_key_encrypted else ''
-        
-        # If migration needed, re-encrypt and save
-        if needs_migration and self.aesgcm:
-            try:
-                cursor.execute('''
-                    UPDATE clusters SET 
-                        pass_encrypted = ?,
-                        ssh_key_encrypted = ?,
-                        updated_at = ?
-                    WHERE id = ?
-                ''', (
-                    self._encrypt(decrypted_pass),
-                    self._encrypt(decrypted_ssh_key) if decrypted_ssh_key else '',
-                    datetime.now().isoformat(),
-                    cluster_id
-                ))
-                self.conn.commit()
-                logging.info(f"Migrated cluster '{cluster_id}' encryption to AES-256-GCM (Military Grade)")
-            except Exception as e:
-                logging.warning(f"Failed to migrate cluster encryption: {e}")
-        
+
         return {
             'name': row['name'],
             'host': row['host'],
@@ -5650,6 +6028,217 @@ class PegaProxDB:
         # a retired row holds the id, not a guest
         return None if _u.startswith(self.XCPNG_RETIRED_UUID) else _u
 
+    # Incus vmid map - MK Dec 2026 (#542)
+    #
+    # Incus names an instance by project and name; every <int:vmid> route and every stored
+    # reference (ACLs, tags, schedules, tenant grants, the metrics history) takes a number.
+    # The number hangs on volatile.uuid, which a rename and a move to another project keep.
+    # An instance deleted behind PegaProx keeps its row: the vmid is spent, and a new
+    # instance of the same name has another uuid and gets a new one. So whoever acts on a
+    # vmid compares the uuid Incus shows for that name with the one resolved here first.
+    INCUS_RETIRED_UUID = 'retired:'
+    INCUS_TYPES = ('container', 'virtual-machine')
+    _INCUS_UUID_RE = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+    # one statement, so two writers cannot hand out the same number
+    _INCUS_NEXT_VMID = ('INSERT OR IGNORE INTO incus_vmid_map (cluster_id, uuid, project, name, itype, vmid) '
+                        'SELECT ?, ?, ?, ?, ?, COALESCE(MAX(vmid), 99) + 1 FROM incus_vmid_map '
+                        'WHERE cluster_id = ?')
+
+    @classmethod
+    def _incus_key(cls, inst_uuid, project, name, itype):
+        """(uuid, project, name, itype) as the map stores them, None for what is not one."""
+        if not isinstance(inst_uuid, str) or not cls._INCUS_UUID_RE.fullmatch(inst_uuid):
+            return None
+        if itype not in cls.INCUS_TYPES:
+            return None
+        for v in (project, name):
+            if not isinstance(v, str) or not v or len(v) > 255 or any(ord(c) < 32 or c == '\x7f' for c in v):
+                return None
+        return inst_uuid.lower(), project, name, itype
+
+    def incus_get_vmid(self, cluster_id, inst_uuid, project, name, itype, create=True):
+        """The vmid of the Incus instance with this volatile.uuid.
+
+        create=True hands out a new one (MAX+1 from 100) to an instance without one, and
+        project, name and type follow the instance where they changed. create=False only
+        looks it up and writes nothing, None for an instance without an id: a PegaProx
+        standby, whose map is the active's (#625)."""
+        key = self._incus_key(inst_uuid, project, name, itype)
+        if key is None:
+            return None
+        cur = self.conn.cursor()
+        sql = 'SELECT vmid, project, name, itype FROM incus_vmid_map WHERE cluster_id = ? AND uuid = ?'
+        row = cur.execute(sql, (cluster_id, key[0])).fetchone()
+        if row is not None:
+            if create and (row['project'], row['name'], row['itype']) != key[1:]:
+                self.incus_track_rename(cluster_id, *key)
+            return row['vmid']
+        if not create:
+            return None
+        cur.execute(self._INCUS_NEXT_VMID, (cluster_id, *key, cluster_id))
+        self.conn.commit()
+        row = cur.execute(sql, (cluster_id, key[0])).fetchone()
+        return row['vmid'] if row is not None else None
+
+    def incus_sync_vmids(self, cluster_id, instances, create=True):
+        """{uuid: vmid} for a whole instance list in one read of the map. With create=True
+        the new ids and the renames and moves go in one transaction, and none of them when
+        one fails. instances: (uuid, project, name, itype) each; one that is not one is left
+        out. create=False as in incus_get_vmid."""
+        keys = {}
+        for item in instances or ():
+            try:
+                key = self._incus_key(*item)
+            except TypeError:
+                key = None
+            if key is not None:
+                keys[key[0]] = key
+        if not keys:
+            return {}
+        cur = self.conn.cursor()
+        sql = 'SELECT uuid, project, name, itype, vmid FROM incus_vmid_map WHERE cluster_id = ?'
+        known = {r['uuid']: r for r in cur.execute(sql, (cluster_id,)).fetchall()}
+        out, moved, new = {}, [], []
+        for u, key in keys.items():
+            row = known.get(u)
+            if row is None:
+                new.append(key)
+                continue
+            out[u] = row['vmid']
+            if (row['project'], row['name'], row['itype']) != key[1:]:
+                moved.append(key)
+        if not create or not (moved or new):
+            return out
+        try:
+            for u, project, name, itype in moved:
+                cur.execute('UPDATE incus_vmid_map SET project = ?, name = ?, itype = ? '
+                            'WHERE cluster_id = ? AND uuid = ?', (project, name, itype, cluster_id, u))
+            for key in new:
+                cur.execute(self._INCUS_NEXT_VMID, (cluster_id, *key, cluster_id))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        if new:
+            for r in cur.execute('SELECT uuid, vmid FROM incus_vmid_map WHERE cluster_id = ?', (cluster_id,)):
+                if r['uuid'] in keys:
+                    out[r['uuid']] = r['vmid']
+        return out
+
+    def incus_resolve_vmid(self, cluster_id, vmid):
+        """{vmid, uuid, project, name, itype} of a vmid, None for one that is unknown or retired.
+        The uuid is what the instance of that name has to show before anything acts on it."""
+        if isinstance(vmid, bool):
+            return None
+        try:
+            vmid = int(vmid)
+        except (TypeError, ValueError):
+            return None
+        row = self.conn.cursor().execute(
+            'SELECT uuid, project, name, itype FROM incus_vmid_map WHERE cluster_id = ? AND vmid = ?',
+            (cluster_id, vmid)).fetchone()
+        if row is None or (row['uuid'] or '').startswith(self.INCUS_RETIRED_UUID):
+            return None
+        return {'vmid': vmid, 'uuid': row['uuid'], 'project': row['project'], 'name': row['name'],
+                'itype': row['itype']}
+
+    def incus_retire_vmid(self, cluster_id, vmid):
+        """Mark a vmid spent: it resolves to nothing and is never handed out again."""
+        cur = self.conn.cursor()
+        cur.execute('UPDATE incus_vmid_map SET uuid = ? WHERE cluster_id = ? AND vmid = ? AND uuid NOT LIKE ?',
+                    (f'{self.INCUS_RETIRED_UUID}{int(vmid)}', cluster_id, int(vmid),
+                     self.INCUS_RETIRED_UUID + '%'))
+        self.conn.commit()
+        return cur.rowcount or 0
+
+    def incus_track_rename(self, cluster_id, inst_uuid, project, name, itype=None):
+        """Project, name (and type) of an instance that was renamed or moved; its vmid stays.
+        True when the row changed."""
+        cur = self.conn.cursor()
+        if itype is None:
+            row = cur.execute('SELECT itype FROM incus_vmid_map WHERE cluster_id = ? AND uuid = ?',
+                              (cluster_id, str(inst_uuid or '').lower())).fetchone()
+            if row is None:
+                return False
+            itype = row['itype']
+        key = self._incus_key(inst_uuid, project, name, itype)
+        if key is None:
+            return False
+        cur.execute('UPDATE incus_vmid_map SET project = ?, name = ?, itype = ? WHERE cluster_id = ? AND uuid = ? '
+                    'AND (project IS NOT ? OR name IS NOT ? OR itype IS NOT ?)',
+                    (key[1], key[2], key[3], cluster_id, key[0], key[1], key[2], key[3]))
+        self.conn.commit()
+        return bool(cur.rowcount)
+
+    def incus_vmid_rows(self, cluster_id):
+        """Every row of the map of a cluster that is not retired, by vmid."""
+        rows = self.conn.cursor().execute(
+            'SELECT vmid, uuid, project, name, itype FROM incus_vmid_map WHERE cluster_id = ? '
+            'AND uuid NOT LIKE ? ORDER BY vmid', (cluster_id, self.INCUS_RETIRED_UUID + '%')).fetchall()
+        return [dict(r) for r in rows]
+
+    # MK Dec 2026 - the client certificate PegaProx enrolled with an Incus cluster, one per
+    # cluster (#542). The key is sealed like every credential here (rotate_encryption_key,
+    # ha.ENCRYPTED_COLUMNS); the certificates and the fingerprint are public.
+    def incus_save_identity(self, cluster_id, cert_pem, key_pem, server_cert_pem, server_fingerprint,
+                            cert_name='', restricted=False, projects=(), commit=True):
+        """commit=False leaves the write in the open transaction, for the cluster row's commit
+        to take both (api/clusters.py _incus_settle)."""
+        if not cluster_id or not cert_pem or not key_pem or not server_cert_pem:
+            raise ValueError('An Incus identity needs both certificates and the key')
+        fp = str(server_fingerprint or '').strip().lower()
+        import ssl as _ssl
+        try:
+            seen = hashlib.sha256(_ssl.PEM_cert_to_DER_cert(str(server_cert_pem).strip())).hexdigest()
+        except ValueError:
+            raise ValueError('The Incus server certificate is no single PEM certificate') from None
+        if not hmac.compare_digest(seen, fp):
+            raise ValueError('The Incus server fingerprint is not the one of its certificate')
+        names = [p for p in (projects or ()) if isinstance(p, str)]
+        now = datetime.now().isoformat()
+        cur = self.conn.cursor()
+        cur.execute('''
+            INSERT INTO incus_identities (cluster_id, cert_name, client_cert_pem, client_key_encrypted,
+                server_cert_pem, server_fingerprint, restricted, projects_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cluster_id) DO UPDATE SET cert_name = excluded.cert_name,
+                client_cert_pem = excluded.client_cert_pem, client_key_encrypted = excluded.client_key_encrypted,
+                server_cert_pem = excluded.server_cert_pem, server_fingerprint = excluded.server_fingerprint,
+                restricted = excluded.restricted, projects_json = excluded.projects_json,
+                updated_at = excluded.updated_at
+        ''', (cluster_id, str(cert_name or '')[:255], str(cert_pem).strip() + '\n', self._encrypt(key_pem),
+              str(server_cert_pem).strip() + '\n', fp, 1 if restricted else 0, json.dumps(names), now, now))
+        if commit:
+            self.conn.commit()
+
+    def incus_get_identity(self, cluster_id):
+        """The identity of an Incus cluster with its key opened, None when it has none.
+        Raises when the key does not open (RuntimeError of _decrypt)."""
+        row = self.conn.cursor().execute('SELECT * FROM incus_identities WHERE cluster_id = ?',
+                                         (cluster_id,)).fetchone()
+        if row is None:
+            return None
+        try:
+            projects = [p for p in json.loads(row['projects_json'] or '[]') if isinstance(p, str)]
+        except (TypeError, ValueError):
+            projects = []
+        return {'cluster_id': row['cluster_id'], 'cert_name': row['cert_name'] or '',
+                'client_cert_pem': row['client_cert_pem'], 'client_key_pem': self._decrypt(row['client_key_encrypted']),
+                'server_cert_pem': row['server_cert_pem'], 'server_fingerprint': row['server_fingerprint'],
+                'restricted': bool(row['restricted']), 'projects': projects,
+                'created_at': row['created_at'], 'updated_at': row['updated_at']}
+
+    def incus_delete_identity(self, cluster_id):
+        cur = self.conn.cursor()
+        cur.execute('DELETE FROM incus_identities WHERE cluster_id = ?', (cluster_id,))
+        self.conn.commit()
+        return cur.rowcount or 0
+
+    def incus_server_fingerprints(self):
+        """{cluster_id: server fingerprint} of every Incus identity; no key is opened."""
+        rows = self.conn.cursor().execute('SELECT cluster_id, server_fingerprint FROM incus_identities').fetchall()
+        return {r['cluster_id']: r['server_fingerprint'] for r in rows}
+
     # ========================================
     # USER OPERATIONS
     # ========================================
@@ -5658,7 +6247,8 @@ class PegaProxDB:
     # install connects to and the credentials it issued. Settings, tenants and the rate
     # tables are left out on purpose, a fresh install fills those before its setup runs.
     CONFIGURATION_TABLES = ('clusters', 'pbs_servers', 'vmware_servers', 'xcpng_pools',
-                            'storage_clusters', 'api_tokens', 'webauthn_credentials')
+                            'storage_clusters', 'api_tokens', 'webauthn_credentials',
+                            'incus_identities')
 
     def holds_configuration(self) -> bool:
         """True once this database holds anything from CONFIGURATION_TABLES. Raises
@@ -7573,7 +8163,16 @@ class PegaProxDB:
             return {'error': 'Encryption not available'}
         if new_key is not None and (not isinstance(new_key, (bytes, bytearray)) or len(new_key) != 32):
             return {'error': 'The new key must be 32 bytes'}
-        
+
+        # MK Dec 2026 - a value still in the Fernet format first goes to AES-256-GCM under the
+        # old key, each committed on its own, so the steps below take it to the new key and
+        # nothing is left on Fernet (which a rotation never touched)
+        try:
+            legacy_resealed = self.reseal_legacy_values()['resealed']
+        except Exception as e:
+            logging.warning(f"Key rotation: the Fernet values could not be sealed again first: {e}")
+            legacy_resealed = 0
+
         aes_key_file = os.path.join(CONFIG_DIR, '.pegaprox_aes256.key')
         
         # Load old key
@@ -7589,6 +8188,7 @@ class PegaProxDB:
             'users_rotated': 0,
             'clusters_rotated': 0,
             'sessions_rotated': 0,
+            'legacy_resealed': legacy_resealed,
             'errors': []
         }
         
@@ -7760,10 +8360,25 @@ class PegaProxDB:
                 except Exception as e:
                     stats['errors'].append(f"{_tbl} secrets: {e}")
 
+            # MK Dec 2026 - the keys of the Incus client certificates, keyed by cluster (#542)
+            try:
+                cursor.execute('SELECT cluster_id, client_key_encrypted FROM incus_identities')
+                for _r in cursor.fetchall():
+                    _v = _r['client_key_encrypted']
+                    if _v and str(_v).startswith('aes256:'):
+                        try:
+                            cursor.execute('UPDATE incus_identities SET client_key_encrypted = ? '
+                                           'WHERE cluster_id = ?',
+                                           (self._encrypt_with_key(self._decrypt_with_key(_v, old_aesgcm),
+                                                                   new_aesgcm), _r['cluster_id']))
+                        except Exception as e:
+                            stats['errors'].append(f"Incus identity {_r['cluster_id']}: {e}")
+            except Exception as e:
+                stats['errors'].append(f"Incus identities: {e}")
+
             try:
                 _ss = self.get_server_settings() or {}
-                _SECRET_KEYS = ('smtp_password', 'ldap_bind_password', 'oidc_client_secret',
-                                'acme_dns_rfc2136_secret', 'acme_dns_cloudflare_token')
+                _SECRET_KEYS = self._SECRET_SETTINGS
                 for _k in _SECRET_KEYS:
                     _v = _ss.get(_k)
                     if _v and isinstance(_v, str) and _v.startswith('aes256:'):
@@ -7822,6 +8437,29 @@ class PegaProxDB:
                                    (json.dumps(_ident, sort_keys=True, separators=(',', ':')),))
                 except Exception as e:
                     stats['errors'].append(f"Federation identity: {e}")
+
+            # MK Dec 2026 - and every *_encrypted column the steps above do not name (a table a
+            # later release or a plugin adds), found in the live schema as reseal_legacy_values
+            # finds them. A value that opens with the new key went through a step above already
+            for _tbl, _cn in self._sealed_columns(cursor):
+                _t, _c = _sql_name(_tbl), _sql_name(_cn)
+                try:
+                    _rows = cursor.execute(f'SELECT rowid, "{_c}" FROM "{_t}" WHERE typeof("{_c}") = \'text\' '
+                                           f'AND "{_c}" GLOB \'aes256:*\'').fetchall()
+                except Exception as e:
+                    stats['errors'].append(f"{_tbl}.{_cn}: {e}")
+                    continue
+                for _rowid, _v in _rows:
+                    try:
+                        try:
+                            _p = self._decrypt_with_key(_v, old_aesgcm)
+                        except Exception:
+                            self._decrypt_with_key(_v, new_aesgcm)   # raises when it is neither
+                            continue
+                        cursor.execute(f'UPDATE "{_t}" SET "{_c}" = ? WHERE rowid = ?',
+                                       (self._encrypt_with_key(_p, new_aesgcm), _rowid))
+                    except Exception as e:
+                        stats['errors'].append(f"{_tbl}.{_cn} (row {_rowid}): {e}")
 
             # 3b. Re-sign the audit log.
             # sec (audit): _audit_hmac signs with self.aes_key, so after a rotation every

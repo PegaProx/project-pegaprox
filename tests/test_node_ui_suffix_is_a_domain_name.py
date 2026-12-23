@@ -89,7 +89,7 @@ def dialed(monkeypatch):
         def start(self):
             pass
 
-    monkeypatch.setattr(clusters_api, 'PegaProxManager', _Mgr)
+    monkeypatch.setattr('pegaprox.core.manager.PegaProxManager', _Mgr)
     from pegaprox.core import node_creds
     monkeypatch.setattr(node_creds, 'check_in_background', lambda *a, **k: None)
     return built

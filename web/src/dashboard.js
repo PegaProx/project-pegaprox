@@ -651,11 +651,13 @@
         // LW May 2026 — corporate-overview glance card. Cluster-wide aggregate from
         // /insights/forecast (linear regression + R² gating). One number + one sub-line,
         // no expand. Drilldown lives on the Insights page.
-        function CapacityOutlookCard({ clusterId, t, getAuthHeaders }) {
+        function CapacityOutlookCard({ clusterId, t, getAuthHeaders, incus }) {
             const [data, setData] = useState(null);
 
             useEffect(() => {
-                if (!clusterId) { setData(null); return; }
+                // LW Dec 2026 - an Incus cluster has no forecast yet: the route refuses it, and the
+                // card said loading for good
+                if (!clusterId || incus) { setData(null); return; }
                 let aborted = false;
                 const load = async () => {
                     try {
@@ -668,7 +670,7 @@
                 load();
                 const iv = setInterval(load, 60000);
                 return () => { aborted = true; clearInterval(iv); };
-            }, [clusterId]);
+            }, [clusterId, incus]);
 
             const forecasts = data?.forecasts || [];
             const STATUS_RANK = { critical: 5, over_threshold: 4, warning: 3, trending_up: 2, decreasing: 1, stable: 0 };
@@ -703,7 +705,9 @@
             // headline = single value (ETA-days, or status word)
             // sub     = one-line context
             let value, sub, valueColor;
-            if (data == null) {
+            if (incus) {
+                value = '-'; sub = t('capacityOutlookIncusNa');
+            } else if (data == null) {
                 value = '…'; sub = t('loading') || 'loading…';
             } else if (!enoughData) {
                 value = '—';
@@ -1530,6 +1534,7 @@
                         {clusterIcon}
                         <span className="truncate flex-1 font-medium">{cluster.display_name || cluster.name}</span>
                         {cluster.cluster_type === 'xcpng' && <span className="text-[9px] px-1 py-0 font-medium rounded" style={{background: 'rgba(34,211,238,0.12)', color: '#22d3ee'}}>XCP - Tech Preview</span>}
+                        {clusterKind(cluster) === 'incus' && <span className="text-[9px] px-1 py-0 font-medium rounded" data-incus-badge="" style={{background: 'rgba(192,132,252,0.12)', color: '#c084fc'}}>{t('incusTechPreviewBadge')}</span>}
                         {crPaused && <span className="text-[9px] px-1 py-0 font-medium" data-cr-tree-paused="" title={cluster.paused_note || undefined} style={{background: 'rgba(114,139,154,0.18)', color: 'var(--corp-text-secondary)'}}>{t('paused')}</span>}
                         {crTwice && <span className="text-[9px] px-1 py-0 font-medium" data-cr-tree-twice="" title={(t('crClAddedTwiceHint') || '').replace('{names}', cluster.also_added_as.map(o => o.name || o.id).join(', '))} style={{background: 'rgba(239,192,6,0.15)', color: '#efc006'}}>2&#215;</span>}
                         {cluster.connected === false && !crPaused && <span className="text-[9px] px-1 py-0 font-medium" style={{background: 'rgba(245,79,71,0.15)', color: '#f54f47'}}>OFFLINE</span>}
@@ -1560,7 +1565,7 @@
                                 cluster.connected === false ? 'animate-pulse' : hasOfflineNodes ? 'animate-pulse' : cluster.status === 'running' ? 'status-online' : ''
                             }`} />
                             <div className="min-w-0">
-                                <h3 className="font-medium text-sm truncate">{cluster.display_name || cluster.name}{cluster.cluster_type === 'xcpng' && <span className="ml-1.5 text-[9px] px-1 py-0.5 font-medium rounded bg-cyan-500/10 text-cyan-400">XCP-ng - Tech Preview</span>}</h3>
+                                <h3 className="font-medium text-sm truncate">{cluster.display_name || cluster.name}{cluster.cluster_type === 'xcpng' && <span className="ml-1.5 text-[9px] px-1 py-0.5 font-medium rounded bg-cyan-500/10 text-cyan-400">XCP-ng - Tech Preview</span>}{clusterKind(cluster) === 'incus' && <span className="ml-1.5 text-[9px] px-1 py-0.5 font-medium rounded bg-purple-500/10 text-purple-400" data-incus-badge="">{t('incusTechPreviewBadge')}</span>}</h3>
                                 <p className="text-xs text-gray-500 truncate">{cluster.host}</p>
                             </div>
                         </div>
@@ -1582,7 +1587,7 @@
                                     <Icons.Settings className="w-3.5 h-3.5" />
                                 </button>
                             )}
-                            {isAdmin && onCheckConnection && cluster.cluster_type !== 'xcpng' && (
+                            {isAdmin && onCheckConnection && isPveCluster(cluster) && (
                                 <button
                                     onClick={(e) => { e.stopPropagation(); onCheckConnection(cluster); }}
                                     className="p-1 rounded hover:bg-green-500/10 text-gray-500 hover:text-green-400 transition-colors"
@@ -1627,10 +1632,11 @@
                                 {offlineNodesCount} Node{offlineNodesCount > 1 ? 's' : ''} ⚠
                             </span>
                         )}
-                        {cluster.dry_run && (
+                        {/* LW Dec 2026 - the balancer's badges, not on a cluster it does not balance (Incus) */}
+                        {cluster.dry_run && clusterHasTools(cluster) && (
                             <span className="text-[10px] bg-yellow-500/10 text-yellow-400 px-1.5 py-0.5 rounded">Dry</span>
                         )}
-                        {cluster.auto_migrate && (
+                        {cluster.auto_migrate && clusterHasTools(cluster) && (
                             <span className="text-[10px] bg-green-500/10 text-green-400 px-1.5 py-0.5 rounded">Auto</span>
                         )}
                         {!cluster.enabled && (
@@ -16281,8 +16287,13 @@
             const openGuests = () => { setSidebarGuests(true); setSidebarTopology(false); setSidebarWorldmap(false); setSidebarXHM(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSidebarEsxiRuns(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
             // LW Dec 2026 - All migrations, the ESXi migrations of every host (Corporate Redesigned)
             const openEsxiRuns = () => { setSidebarEsxiRuns(true); setSidebarGuests(false); setSidebarTopology(false); setSidebarWorldmap(false); setSidebarXHM(false); setSidebarMultiSdn(false); setSidebarAutoInstall(false); setSelectedCluster(null); setSelectedPBS(null); setSelectedVMware(null); setSelectedGroup(null); };
-            // XHM needs a cluster on each side
-            const hasXhmPair = clusters.some(c => c.type === 'xcpng' || c.cluster_type === 'xcpng') && clusters.some(c => c.type !== 'xcpng' && c.cluster_type !== 'xcpng');
+            // XHM needs a cluster on each side. LW Dec 2026 - it moves guests between Proxmox VE and XCP-ng, and from
+            // ESXi: any other kind (Incus, #542) is on neither side, in no list below
+            const xhmKind = (c) => {
+                const k = c && (c.type === 'xcpng' || c.type === 'esxi' ? c.type : clusterKind(c));
+                return k === 'proxmox' || k === 'xcpng' || k === 'esxi' ? k : null;
+            };
+            const hasXhmPair = clusters.some(c => xhmKind(c) === 'xcpng') && clusters.some(c => xhmKind(c) && xhmKind(c) !== 'xcpng');
 
             // track selected XHM migration in ref for SSE updates
             useEffect(() => { xhmSelectedMigrationRef.current = xhmSelectedMigration; }, [xhmSelectedMigration]);
@@ -19255,6 +19266,11 @@
             useEffect(() => {
                 if (!isCorpRedesigned && activeTab === 'updates') setActiveTab('settings');
             }, [isCorpRedesigned, activeTab]);
+            // LW Dec 2026 - and the tabs an Incus cluster has none of, open on another cluster (#542)
+            const toolsHere = !selectedCluster || clusterHasTools(selectedCluster);
+            useEffect(() => {
+                if (!toolsHere && ['datastore', 'site-recovery', 'compliance'].includes(activeTab)) setActiveTab('overview');
+            }, [toolsHere, activeTab]);
             // the Timeline filters the alert strip picked hold for that one visit of that cluster
             const crPickCid = selectedCluster ? selectedCluster.id : null;
             useEffect(() => {
@@ -21766,8 +21782,8 @@
                 setXhmLoading(true);
                 try {
                     const srcMgr = allClusters.find(c => c.id === xhmForm.source_cluster);
-                    const srcIsXcp = srcMgr && (srcMgr.type === 'xcpng' || srcMgr.cluster_type === 'xcpng');
-                    const srcIsEsxi = srcMgr && (srcMgr.type === 'esxi' || srcMgr.cluster_type === 'esxi');
+                    const srcIsXcp = xhmKind(srcMgr) === 'xcpng';
+                    const srcIsEsxi = xhmKind(srcMgr) === 'esxi';
                     let url = `${API_URL}/xhm/plan?source_cluster=${xhmForm.source_cluster}&source_vmid=${xhmForm.source_vmid}&target_cluster=${xhmForm.target_cluster}`;
                     if (!srcIsXcp && !srcIsEsxi && xhmForm.source_node) url += `&source_node=${xhmForm.source_node}`;
                     const resp = await authFetch(url);
@@ -22384,7 +22400,7 @@
             qdeviceClustersRef.current = clusters;
             const fetchQdevice = async (clusterId) => {
                 const c = (qdeviceClustersRef.current || []).find(x => x.id === clusterId);
-                if (!c || c.cluster_type === 'xcpng' || c.connected === false || !can('node.view')) return;
+                if (!c || !isPveCluster(c) || c.connected === false || !can('node.view')) return;
                 const res = await authFetch(`${API_URL}/clusters/${clusterId}/qdevice`, { timeout: POLL_TIMEOUT_MS, quiet: true });
                 if (res && res.ok) {
                     const data = await res.json().catch(() => null);
@@ -22494,6 +22510,10 @@
                         await fetchClusters();
                         setShowAddModal(false);
                         addToast(t('clusterAdded') || 'Cluster added successfully');
+                        // LW Dec 2026 (#542) - a certificate that Incus limits to some projects sees only their guests
+                        if (config.cluster_type === 'incus' && data.restricted) {
+                            addToast(t('incusAddedRestricted').replace('{projects}', (data.projects || []).join(', ') || '-'), 'info');
+                        }
                         if (data.node_check && data.id) setNodeLoginsAfterAdd({ id: data.id, name: config.name });
                         // LW: show extra toast when API token was auto-created (#110)
                         if (data.api_token_created) {
@@ -22511,6 +22531,8 @@
                         // localized hint (API token OR temporarily disable 2FA) instead of the raw text.
                         } else if (err.error_code === 'NEEDS_2FA') {
                             setError(t('cluster2FAHint') || err.error);
+                        } else if (config.cluster_type === 'incus') {
+                            setError(incusErrorText(t, err));
                         } else {
                             setError(err.error || t('connectionFailed'));
                         }
@@ -22534,9 +22556,19 @@
                 try {
                     const response = await authFetch(`${API_URL}/clusters/${clusterId}`, { method: 'DELETE' });
                     if (response && response.ok) {
+                        const done = await response.json().catch(() => ({}));
                         await fetchClusters();
                         if (selectedCluster?.id === clusterId) setSelectedCluster(null);
                         addToast(t('clusterDeleted') || 'Cluster deleted');
+                        // LW Dec 2026 - what the delete could not clean up on the cluster itself was
+                        // only in the server log: a certificate Incus keeps, the claim of PegaProx HA
+                        const left = done && done.incus_trust_left;
+                        if (left) {
+                            addToast(t('incusTrustLeft').replace('{name}', left.cert_name || '')
+                                .replace('{fingerprint}', left.fingerprint || ''), { type: 'warning', sticky: true });
+                        } else if (done && typeof done.warning === 'string' && done.warning) {
+                            addToast(done.warning, { type: 'warning', sticky: true });
+                        }
                     }
                 } catch (error) {
                     addToast(t('deleteError') || 'Delete error', 'error');
@@ -23473,19 +23505,22 @@
                 if (type === 'cluster') {
                     const cluster = target;
                     return [
-                        { perm: 'vm.create', label: t('newVm') || 'New VM', icon: <Icons.Monitor className="w-3.5 h-3.5" />, onClick: () => {
-                            // NS May 2026 — if cluster is changing, defer modal until new metrics loaded
-                            if (selectedCluster?.id === cluster.id) { setShowCreateVm('qemu'); return; }
-                            setClusterMetrics({}); setClusterResources([]); setClusterDatastores({shared:[], local:{}});
-                            setSelectedCluster(cluster);
-                            setPendingCreateVm({ type: 'qemu', clusterId: cluster.id });
-                        }},
-                        { perm: 'vm.create', label: t('newContainer') || 'New Container', icon: <Icons.Box className="w-3.5 h-3.5" />, onClick: () => {
-                            if (selectedCluster?.id === cluster.id) { setShowCreateVm('lxc'); return; }
-                            setClusterMetrics({}); setClusterResources([]); setClusterDatastores({shared:[], local:{}});
-                            setSelectedCluster(cluster);
-                            setPendingCreateVm({ type: 'lxc', clusterId: cluster.id });
-                        }},
+                        // LW Dec 2026 - an Incus cluster has no create path yet (#542)
+                        ...(clusterCreatesGuests(cluster) ? [
+                            { perm: 'vm.create', label: t('newVm') || 'New VM', icon: <Icons.Monitor className="w-3.5 h-3.5" />, onClick: () => {
+                                // NS May 2026 - if cluster is changing, defer modal until new metrics loaded
+                                if (selectedCluster?.id === cluster.id) { setShowCreateVm('qemu'); return; }
+                                setClusterMetrics({}); setClusterResources([]); setClusterDatastores({shared:[], local:{}});
+                                setSelectedCluster(cluster);
+                                setPendingCreateVm({ type: 'qemu', clusterId: cluster.id });
+                            }},
+                            { perm: 'vm.create', label: t('newContainer') || 'New Container', icon: <Icons.Box className="w-3.5 h-3.5" />, onClick: () => {
+                                if (selectedCluster?.id === cluster.id) { setShowCreateVm('lxc'); return; }
+                                setClusterMetrics({}); setClusterResources([]); setClusterDatastores({shared:[], local:{}});
+                                setSelectedCluster(cluster);
+                                setPendingCreateVm({ type: 'lxc', clusterId: cluster.id });
+                            }},
+                        ] : []),
                         // LW Nov 2026 (#1220) - Corporate Redesigned: the blueprints of the Blueprints & Images sub tab
                         ...(isCorpRedesigned && (!cluster.cluster_type || cluster.cluster_type === 'proxmox') ? [
                             { perm: 'vm.create', label: t('crBpNavDeploy'), icon: <Icons.Template className="w-3.5 h-3.5" />, onClick: () => crTaskNav.openBlueprints(cluster.id) },
@@ -23493,16 +23528,20 @@
                         { separator: true },
                         { perm: 'cluster.config', label: t('renameCluster') || 'Rename', icon: <Icons.Edit className="w-3.5 h-3.5" />, onClick: () => { setRenamingCluster(cluster); setRenameValue(cluster.display_name || cluster.name || ''); } },
                         { perm: 'admin.groups', label: t('assignToGroup') || 'Assign to Group', icon: <Icons.FolderPlus className="w-3.5 h-3.5" />, onClick: () => setShowAssignGroup(cluster) },
+                        ...(!clusterHasTools(cluster) ? [] : [
                         { perm: 'vm.migrate', label: t('bulkMigration') || 'Bulk Migration', icon: <Icons.ArrowRight className="w-3.5 h-3.5" />, onClick: () => { setSelectedCluster(cluster); setActiveTab('resources'); setResourcesSubTab('management'); } },
+                        ]),
                         { separator: true },
                         ...favMenuItems(isFavorite('cluster', cluster.id), () => toggleFavorite('cluster', cluster.id)),
                         { label: t('refreshData') || 'Refresh', icon: <Icons.RefreshCw className="w-3.5 h-3.5" />, onClick: () => { fetchSidebarClusterData(cluster.id); if (selectedCluster?.id === cluster.id) { fetchClusterMetrics(cluster.id); fetchClusterResources(cluster.id); } } },
                         { separator: true },
-                        ...(cluster.cluster_type === 'xcpng' ? [] : [
+                        ...(!isPveCluster(cluster) ? [] : [
                             { perm: 'cluster.config', label: t('connCheckTitle'), icon: <Icons.Activity className="w-3.5 h-3.5" />, onClick: () => setConnCheckCluster(cluster) },
                         ]),
                         { perm: 'cluster.config', label: t('reconfigureCluster') || 'Re-configure', icon: <Icons.Settings className="w-3.5 h-3.5" />, onClick: () => setReconfigureCluster(cluster) },
+                        ...(!clusterHasTools(cluster) ? [] : [
                         { perm: 'cluster.config', label: t('repinHostKeys') || 'Re-pin SSH host keys', icon: <Icons.Key className="w-3.5 h-3.5" />, onClick: () => handleRepinHostKeys(cluster.id) },
+                        ]),
                         { perm: 'cluster.delete', label: t('deleteCluster') || 'Remove Cluster', icon: <Icons.Trash className="w-3.5 h-3.5" />, danger: true, onClick: () => handleDeleteCluster(cluster.id) },
                     ];
                 }
@@ -23520,9 +23559,13 @@
                         setPendingCreateVm({ type: vmType, clusterId, node: nodeName });
                     };
                     return [
-                        { perm: 'vm.create', label: t('newVm') || 'New VM', icon: <Icons.Monitor className="w-3.5 h-3.5" />, onClick: () => openCreateOnCluster('qemu') },
-                        { perm: 'vm.create', label: t('newContainer') || 'New Container', icon: <Icons.Box className="w-3.5 h-3.5" />, onClick: () => openCreateOnCluster('lxc') },
-                        { separator: true },
+                        ...(clusterCreatesGuests(allClusters.find(cl => cl.id === clusterId)) ? [
+                            { perm: 'vm.create', label: t('newVm') || 'New VM', icon: <Icons.Monitor className="w-3.5 h-3.5" />, onClick: () => openCreateOnCluster('qemu') },
+                            { perm: 'vm.create', label: t('newContainer') || 'New Container', icon: <Icons.Box className="w-3.5 h-3.5" />, onClick: () => openCreateOnCluster('lxc') },
+                            { separator: true },
+                        ] : []),
+                        // LW Dec 2026 - an Incus member: no maintenance, shell or guests menu yet (#542)
+                        ...(!clusterHasTools(allClusters.find(cl => cl.id === clusterId)) ? [] : [
                         { perm: 'node.maintenance', label: maintenance ? (t('exitMaintenance') || 'Exit Maintenance') : (t('enterMaintenance') || 'Enter Maintenance'), icon: <Icons.Wrench className="w-3.5 h-3.5" />, onClick: () => {
                             // NS: Mar 2026 - the cluster id of the node travels along, selectedCluster may be stale here
                             selectCluster();
@@ -23537,6 +23580,7 @@
                             { perm: 'vm.migrate', label: t('nodeGuestsMigrateAll'), icon: <Icons.ArrowRight />, onClick: () => setNodeGuests({ action: 'migrateall', clusterId, node: nodeName }), disabled: !online },
                         ]},
                         { separator: true },
+                        ]),
                         ...favMenuItems(isFavorite('node', clusterId, null, nodeName), () => toggleNodeFavorite(clusterId, nodeName), clusterId),
                         { label: t('refreshData') || 'Refresh', icon: <Icons.RefreshCw className="w-3.5 h-3.5" />, onClick: () => { fetchSidebarClusterData(clusterId); } },
                     ];
@@ -23593,6 +23637,20 @@
                     ];
                     if (isQemu) {
                         powerItems.splice(4, 0, { perm: 'vm.restart', label: t('forceReset') || 'Force Reset', icon: <Icons.Zap className="w-3.5 h-3.5" />, onClick: () => handleVmAction(vm, 'reset'), disabled: !isRunning, danger: true });
+                    }
+                    // LW Dec 2026 - an Incus guest has its power actions here and no more (#542): console,
+                    // settings, migrate, pools, clone, snapshots and delete ask routes it answers with NOT_ON_INCUS
+                    if (!clusterHasTools(allClusters.find(cl => cl.id === cId))) {
+                        // LW Dec 2026 - a frozen guest (paused) is resumed: Incus starts only a stopped one
+                        const incusPower = vm.status !== 'paused' ? powerItems : [
+                            { perm: 'vm.start', label: t('resume') || 'Resume', icon: <Icons.PlayCircle className="w-3.5 h-3.5" style={{color: '#60b515'}} />, onClick: () => handleVmAction(vm, 'resume') },
+                            ...powerItems.slice(1),
+                        ];
+                        return [
+                            { label: t('power') || 'Power', icon: <Icons.Power className="w-3.5 h-3.5" />, submenu: incusPower },
+                            { separator: true },
+                            ...favMenuItems(isFavorite('vm', cId, vm.vmid), () => toggleGuestFavorite(vm), cId),
+                        ];
                     }
 
                     const items = [
@@ -23859,6 +23917,14 @@
                 if (haReadOnly) {
                     ['vmAction', 'forceStop', 'migrate', 'clone', 'del', 'bulkGuests', 'bulkMigrate',
                      'crossMigrate', 'snapshot', 'createVm', 'nodeAction', 'maintenanceToggle', 'startUpdate']
+                        .forEach(k => { delete cloudActions[k]; });
+                }
+                // LW Dec 2026 - no New VM or New Container where the cluster has no create path (Incus, #542)
+                if (selectedCluster && !clusterCreatesGuests(selectedCluster)) delete cloudActions.createVm;
+                // and of a guest and a host what such a cluster has: power, metrics, the host's own page
+                if (selectedCluster && !clusterHasTools(selectedCluster)) {
+                    ['openConsole', 'openSpice', 'openLxcShell', 'openConfig', 'migrate', 'clone', 'del', 'crossMigrate',
+                     'snapshot', 'bulkMigrate', 'nodeAction', 'maintenanceToggle', 'startUpdate']
                         .forEach(k => { delete cloudActions[k]; });
                 }
                 return (
@@ -24614,6 +24680,8 @@
                 // this site's own; for another site's cluster they live at that site
                 if (selectedCluster?.fed && (['site-recovery', 'plugins', 'settings'].includes(tab.id)
                     || (typeof tab.id === 'string' && tab.id.startsWith('plugin:')))) return false;
+                // LW Dec 2026 - an Incus cluster has no datastores page, site recovery or compliance yet (#542)
+                if (selectedCluster && !clusterHasTools(selectedCluster) && ['datastore', 'site-recovery', 'compliance'].includes(tab.id)) return false;
                 // #390 - admin role always passes (matches backend has_permission shortcut).
                 if (tab.id === 'site-recovery') return can('site_recovery.view');
                 if (tab.id === 'plugins') return can('plugins.view');
@@ -24741,6 +24809,7 @@
                                                         {[
                                                             { id: 'proxmox', label: 'Proxmox VE', desc: t('pveClusterDesc') || 'Virtual machines & containers', icon: Icons.Server, color: 'text-orange-400', bg: 'bg-orange-500/10' },
                                                             { id: 'xcpng', label: 'XCP-ng (Tech Preview)', desc: t('xcpngDesc') || 'XCP-ng / Xen pool management', icon: Icons.Cpu, color: 'text-cyan-400', bg: 'bg-cyan-500/10' },
+                                                            { id: 'incus', label: 'Incus (Tech Preview)', desc: t('incusDesc'), icon: Icons.Container, color: 'text-purple-400', bg: 'bg-purple-500/10' },
                                                             { id: 'pbs', label: 'Proxmox Backup Server', desc: t('pbsDesc') || 'Backup management', icon: Icons.Shield, color: 'text-blue-400', bg: 'bg-blue-500/10' },
                                                             { id: 'vmware', label: 'ESXi', desc: t('vmwareDesc') || 'ESXi infrastructure', icon: Icons.Cloud, color: 'text-emerald-400', bg: 'bg-emerald-500/10' },
                                                         ].map(item => (
@@ -25855,7 +25924,7 @@
                                                                 mem={totalMem > 0 ? { used: usedMem, total: totalMem, pct: memPct } : null}
                                                                 storage={totalStorage > 0 ? { used: usedStorage, total: totalStorage, pct: storagePct } : null}
                                                                 guests={{ running: runningVms, total: allVms.length }}>
-                                                                <CapacityOutlookCard clusterId={selectedCluster?.id} t={t} getAuthHeaders={getAuthHeaders} />
+                                                                <CapacityOutlookCard clusterId={selectedCluster?.id} t={t} getAuthHeaders={getAuthHeaders} incus={clusterKind(selectedCluster) === 'incus'} />
                                                             </CrClusterSummary>
                                                         );
                                                     }
@@ -25895,7 +25964,7 @@
                                                                     <div className="corp-overview-sub">{runningVms} {t('runningOf')} {allVms.length}</div>
                                                                 </div>
                                                             </div>
-                                                            <CapacityOutlookCard clusterId={selectedCluster?.id} t={t} getAuthHeaders={getAuthHeaders} />
+                                                            <CapacityOutlookCard clusterId={selectedCluster?.id} t={t} getAuthHeaders={getAuthHeaders} incus={clusterKind(selectedCluster) === 'incus'} />
                                                         </div>
                                                     );
                                                 })()}
@@ -25955,7 +26024,7 @@
                                                             <QdeviceSetupButton
                                                                 clusterId={selectedCluster.id}
                                                                 clusterName={selectedCluster.display_name || selectedCluster.name || ''}
-                                                                q={selectedCluster.cluster_type === 'xcpng' ? null : qdeviceByCluster[selectedCluster.id]}
+                                                                q={!isPveCluster(selectedCluster) ? null : qdeviceByCluster[selectedCluster.id]}
                                                                 nodeCount={(Object.keys(clusterMetrics).length + Object.entries(knownNodes).filter(([n, d]) => d && d.status === 'offline' && !clusterMetrics[n]).length) || null}
                                                                 corporate={isCorporate}
                                                                 onChanged={() => fetchQdevice(selectedCluster.id)}
@@ -25965,7 +26034,7 @@
                                                         <QdeviceHint
                                                             clusterId={selectedCluster.id}
                                                             clusterName={selectedCluster.display_name || selectedCluster.name || ''}
-                                                            q={selectedCluster.cluster_type === 'xcpng' ? null : qdeviceByCluster[selectedCluster.id]}
+                                                            q={!isPveCluster(selectedCluster) ? null : qdeviceByCluster[selectedCluster.id]}
                                                             nodeCount={(Object.keys(clusterMetrics).length + Object.entries(knownNodes).filter(([n, d]) => d && d.status === 'offline' && !clusterMetrics[n]).length) || null}
                                                             corporate={isCorporate}
                                                             onChanged={() => fetchQdevice(selectedCluster.id)}
@@ -25983,6 +26052,7 @@
                                                                     clusterId={selectedCluster.id}
                                                                     nodeUiSuffix={selectedCluster.node_ui_suffix || ''}
                                                                     nodeEndpoint={nodeUiEndpointOf(selectedCluster, node)}
+                                                                    nodeTools={clusterHasTools(selectedCluster)}
                                                                     onOpenNodeConfig={(nodeName) => setConfigNode(nodeName)}
                                                                     onMaintenanceToggle={handleMaintenanceToggle}
                                                                     onStartUpdate={handleStartUpdate}
@@ -25995,13 +26065,13 @@
                                                             {Object.entries(knownNodes)
                                                                 .filter(([nodeName, nodeData]) => nodeData.status === 'offline' && !clusterMetrics[nodeName])
                                                                 .map(([nodeName]) => (
-                                                                <NodeCompactRow key={`offline-${nodeName}`} name={nodeName} metrics={null} clusterId={selectedCluster.id} nodeUiSuffix={selectedCluster.node_ui_suffix || ''}
+                                                                <NodeCompactRow key={`offline-${nodeName}`} name={nodeName} metrics={null} clusterId={selectedCluster.id} nodeUiSuffix={selectedCluster.node_ui_suffix || ''} nodeTools={clusterHasTools(selectedCluster)}
                                                                     nodeEndpoint={nodeUiEndpointOf(selectedCluster, nodeName)} />
                                                             ))}
                                                             {Object.entries(nodeAlerts)
                                                                 .filter(([nodeName, alert]) => alert.cluster_id === selectedCluster.id && !clusterMetrics[nodeName] && !knownNodes[nodeName]?.status)
                                                                 .map(([nodeName]) => (
-                                                                <NodeCompactRow key={`alert-${nodeName}`} name={nodeName} metrics={null} clusterId={selectedCluster.id} nodeUiSuffix={selectedCluster.node_ui_suffix || ''}
+                                                                <NodeCompactRow key={`alert-${nodeName}`} name={nodeName} metrics={null} clusterId={selectedCluster.id} nodeUiSuffix={selectedCluster.node_ui_suffix || ''} nodeTools={clusterHasTools(selectedCluster)}
                                                                     nodeEndpoint={nodeUiEndpointOf(selectedCluster, nodeName)} />
                                                             ))}
                                                         </div>
@@ -26019,6 +26089,7 @@
                                                                     clusterId={selectedCluster.id}
                                                                     nodeUiSuffix={selectedCluster.node_ui_suffix || ''}
                                                                     nodeEndpoint={nodeUiEndpointOf(selectedCluster, node)}
+                                                                    nodeTools={clusterHasTools(selectedCluster)}
                                                                     onMaintenanceToggle={handleMaintenanceToggle}
                                                                     onStartUpdate={handleStartUpdate}
                                                                     onOpenNodeConfig={(nodeName) => setConfigNode(nodeName)}
@@ -26433,6 +26504,8 @@
                                                             LW Nov 2026 (#1220) - Modern wraps whole buttons when the row runs out of width */}
                                                         <div className={`flex gap-3 ${isCorporate ? 'mt-2' : 'mt-4 flex-wrap'}`}>
                                                             {!haReadOnly && (<>
+                                                            {/* LW Dec 2026 - an Incus cluster has no create path yet (#542) */}
+                                                            {clusterCreatesGuests(selectedCluster) && (<>
                                                             <button
                                                                 onClick={() => setShowCreateVm('qemu')}
                                                                 className={isCorporate
@@ -26461,6 +26534,7 @@
                                                                     {t('crBpNavDeploy')}
                                                                 </button>
                                                             )}
+                                                            </>)}
                                                             {/* LW Nov 2026 (#1220) - Modern: the same way to Automation > Blueprints & Templates */}
                                                             {!isCorporate && siteCan('vm.create') && (!selectedCluster.cluster_type || selectedCluster.cluster_type === 'proxmox') && (
                                                                 <button type="button" onClick={() => mdBpNav.openBlueprints(selectedCluster.id)} data-bp-nav="resources"
@@ -26982,7 +27056,7 @@
 
                                         {/* Datacenter Tab */}
                                         {activeTab === 'datacenter' && (
-                                            <DatacenterTab clusterId={selectedCluster.id} addToast={addToast}
+                                            <DatacenterTab clusterId={selectedCluster.id} addToast={addToast} summaryOnly={!clusterHasTools(selectedCluster)}
                                                 initialSection={datacenterSection} onSectionShown={() => setDatacenterSection(null)}
                                                 crDc={isCorpRedesigned ? { cluster: selectedCluster, entry: allClusterMetrics[selectedCluster.id], metrics: clusterMetrics,
                                                     guests: clusterResources, stores: clusterDatastores, qdevice: qdeviceByCluster[selectedCluster.id], nav: crTaskNav } : undefined} />
@@ -29209,6 +29283,15 @@
                                                             onResume={() => handleClusterPause(selectedCluster, false)} />
                                                     </div>
                                                 )}
+                                                {/* LW Dec 2026 - the balancer, its options, the update manager and SMBIOS are not there
+                                                    for an Incus cluster yet (#542): its routes answer NOT_ON_INCUS, and a setting saved
+                                                    here would only look as if it did something */}
+                                                {!clusterHasTools(selectedCluster) && (
+                                                    <div className={`lg:col-span-2 ${isCorporate ? 'border border-proxmox-border p-4' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-6'}`} data-incus-settings-na>
+                                                        <p className="text-sm text-gray-400">{t('incusSettingsNa')}</p>
+                                                    </div>
+                                                )}
+                                                {clusterHasTools(selectedCluster) && (<>
                                                 <div className={isCorporate ? 'border border-proxmox-border p-4 space-y-4' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-6 space-y-6'}>
                                                     <h3 className={isCorporate ? 'font-semibold text-sm' : 'font-semibold'}>{t('balancingConfig')}</h3>
                                                     
@@ -29813,6 +29896,8 @@
                                                     />
                                                 </div>
                                                 
+                                                </>)}
+
                                                 {/* Appearance Info - Now in My Profile */}
                                                 <div className={`lg:col-span-2 ${isCorporate ? 'border border-proxmox-border p-4' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-6'}`}>
                                                     <h3 className="font-semibold mb-4 flex items-center gap-2">
@@ -33802,9 +33887,8 @@
                                                             setXhmPlan(null);
                                                         }} className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm">
                                                             <option value="">Select cluster...</option>
-                                                            {clusters.filter(c => c.connected).map(c => {
-                                                                const ctype = c.type === 'xcpng' || c.cluster_type === 'xcpng' ? 'XCP-ng'
-                                                                    : c.type === 'esxi' || c.cluster_type === 'esxi' ? 'ESXi' : 'Proxmox';
+                                                            {clusters.filter(c => c.connected && xhmKind(c)).map(c => {
+                                                                const ctype = xhmKind(c) === 'xcpng' ? 'XCP-ng' : xhmKind(c) === 'esxi' ? 'ESXi' : 'Proxmox';
                                                                 return <option key={c.id} value={c.id}>{c.display_name || c.name} ({ctype})</option>;
                                                             })}
                                                         </select>
@@ -33819,12 +33903,10 @@
                                                             <option value="">Select cluster...</option>
                                                             {clusters.filter(c => c.connected && c.id !== xhmForm.source_cluster).map(c => {
                                                                 const srcCluster = allClusters.find(x => x.id === xhmForm.source_cluster);
-                                                                const getHvType = cl => cl?.type === 'xcpng' || cl?.cluster_type === 'xcpng' ? 'xcpng'
-                                                                    : cl?.type === 'esxi' || cl?.cluster_type === 'esxi' ? 'esxi' : 'proxmox';
-                                                                const srcHv = getHvType(srcCluster);
-                                                                const tgtHv = getHvType(c);
+                                                                const srcHv = xhmKind(srcCluster) || 'proxmox';
+                                                                const tgtHv = xhmKind(c);
                                                                 // must be different hypervisor type, and no migration lands on ESXi
-                                                                if (srcHv === tgtHv || tgtHv === 'esxi') return null;
+                                                                if (!tgtHv || srcHv === tgtHv || tgtHv === 'esxi') return null;
                                                                 const label = tgtHv === 'xcpng' ? 'XCP-ng' : tgtHv === 'esxi' ? 'ESXi' : 'Proxmox';
                                                                 return <option key={c.id} value={c.id}>{c.display_name || c.name} ({label})</option>;
                                                             })}
@@ -33850,7 +33932,7 @@
                                                 })()}
 
                                                 {/* Source Node (only for PVE sources) */}
-                                                {xhmForm.source_cluster && (() => { const sc = allClusters.find(c => c.id === xhmForm.source_cluster); return sc && sc.type !== 'xcpng' && sc.cluster_type !== 'xcpng' && sc.type !== 'esxi' && sc.cluster_type !== 'esxi'; })() && (
+                                                {xhmForm.source_cluster && xhmKind(allClusters.find(c => c.id === xhmForm.source_cluster)) === 'proxmox' && (
                                                     <div className="mb-3">
                                                         <label className="text-xs text-gray-500 mb-1 block">Source Node</label>
                                                         <select value={xhmForm.source_node} onChange={e => setXhmForm({...xhmForm, source_node: e.target.value, source_vmid: ''})} className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm">
@@ -33896,7 +33978,7 @@
                                                 )}
 
                                                 {/* Analyze button */}
-                                                <button onClick={fetchXhmPlan} disabled={xhmLoading || !xhmForm.source_cluster || !xhmForm.source_vmid || !xhmForm.target_cluster || (!(allClusters.find(c => c.id === xhmForm.source_cluster)?.type === 'xcpng' || allClusters.find(c => c.id === xhmForm.source_cluster)?.cluster_type === 'xcpng') && !xhmForm.source_node)} className="w-full py-2.5 rounded-lg bg-purple-500 text-white font-medium hover:bg-purple-600 disabled:opacity-50 text-sm mb-4">
+                                                <button onClick={fetchXhmPlan} disabled={xhmLoading || !xhmForm.source_cluster || !xhmForm.source_vmid || !xhmForm.target_cluster || (xhmKind(allClusters.find(c => c.id === xhmForm.source_cluster)) !== 'xcpng' && !xhmForm.source_node)} className="w-full py-2.5 rounded-lg bg-purple-500 text-white font-medium hover:bg-purple-600 disabled:opacity-50 text-sm mb-4">
                                                     {xhmLoading ? 'Analyzing...' : (t('xhmAnalyze') || 'Analyze VM')}
                                                 </button>
 
@@ -34649,7 +34731,7 @@
 
                     {/* Create VM/CT Modal. LW Dec 2026 - Corporate Redesigned creates a VM or a container of a
                         Proxmox VE cluster in its own wizard (cr_create.js); XCP-ng keeps this one */}
-                    {showCreateVm && selectedCluster && (isCorpRedesigned && (selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (
+                    {showCreateVm && selectedCluster && clusterCreatesGuests(selectedCluster) && (isCorpRedesigned && (selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (
                         <CrCreateGuest
                             key={`${selectedCluster.id}|${showCreateVm}`}
                             vmType={showCreateVm}
@@ -36229,8 +36311,12 @@
                                         setNodeCredsNotice({ clusterId: reconfigureConfig._cluster_id, name: config.name, host: config.host,
                                             nodes: data.node_passwords_cleared, reason: 'moved' });
                                     }
+                                    // LW Dec 2026 (#542) - enrolled anew, the old certificate of an Incus cluster could not be taken out
+                                    if (data.re_enrolled && data.old_certificate_removed === false) addToast(t('incusOldCertStays'), 'warning');
                                     setShowAddModal(false); setReconfigureConfig(null);
                                     fetchClusters();
+                                } else if (config.cluster_type === 'incus') {
+                                    setError(incusErrorText(t, data));
                                 } else {
                                     setError(data?.error || 'Re-configure failed');
                                 }

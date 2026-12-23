@@ -1774,15 +1774,18 @@ def test_the_node_cards_show_but_do_not_change_on_a_standby():
     src = _read('web', 'src', 'tables.js')
     card = src[src.index('function NodeCard('):src.index('function NodeCompactRow(')]
     assert 'const { getAuthHeaders, haReadOnly } = useAuth();' in card
-    assert '{!haReadOnly && !isInMaintenance && !isUpdating && (' in card
-    assert "{!haReadOnly && (maintenanceTask?.status === 'completed' ||" in card
-    assert "{!haReadOnly && (updateTask.status === 'completed' || updateTask.status === 'failed') && (" in card
+    # LW Dec 2026 - the standby flag goes into actsOnNode, with the node actions an Incus member lacks (#542)
+    assert 'const actsOnNode = !haReadOnly && nodeTools !== false;' in card
+    assert '{actsOnNode && !isInMaintenance && !isUpdating && (' in card
+    assert "{actsOnNode && (maintenanceTask?.status === 'completed' ||" in card
+    assert "{actsOnNode && (updateTask.status === 'completed' || updateTask.status === 'failed') && (" in card
     row = src[src.index('function NodeCompactRow('):src.index('function ResourceTable(')]
     assert 'const { getAuthHeaders, haReadOnly } = useAuth();' in row
+    assert 'const actsOnNode = !haReadOnly && nodeTools !== false;' in row
     bar = row[row.index('{/* Action Buttons */}'):row.index('{/* Confirmation Modals */}')]
-    assert bar.index('{!haReadOnly && (<>') < bar.index('setShowMaintenanceConfirm(true)')
+    assert bar.index('{actsOnNode && (<>') < bar.index('setShowMaintenanceConfirm(true)')
     assert bar.index('setShowShutdownConfirm(true)') < bar.index('</>)}')
-    assert '{!haReadOnly && !metrics.maintenance_acknowledged &&' in row
+    assert '{actsOnNode && !metrics.maintenance_acknowledged &&' in row
 
 
 def test_the_corporate_node_view_shows_but_does_not_change_on_a_standby():

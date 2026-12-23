@@ -412,6 +412,65 @@ def test_runtime_a_single_node_and_an_xcpng_pool_have_no_quorum_verdict(open_app
     assert app.errors == []
 
 
+@pytest.mark.parametrize('quorate', [None, True])
+def test_runtime_an_incus_cluster_has_containers_no_corosync_and_a_cpu_caveat(open_app, quorate):
+    """LW Dec 2026 (#542) - an Incus cluster: no QDevice, no votes, no hardware read; the quorum only where
+    the status tells it, the containers as they are, and the CPU named for what it is, the guests' share."""
+    st = _status(quorate=quorate, online=3, offline=0, kind='incus', cpu=(6, 1.5))
+    app = open_app(c1=st, clusters=[dict(CLUSTERS[0], cluster_type='incus')] + CLUSTERS[1:])
+    page = _open_dc(app)
+    value, text = _verdict(page, 'quorum')
+    if quorate is None:
+        assert (value, text) == ('na', 'Not applicable')
+        assert _line(page, 'q-basis') == 'An Incus cluster has no corosync quorum, its members agree in their database'
+    else:
+        assert (value, text) == ('quorate', 'Quorate')
+    assert _line(page, 'conn-kind') == 'Incus cluster (Tech Preview)'
+    assert _line(page, 'qdevice') is None and _line(page, 'votes') is None
+    assert page.locator('[data-cr-dc-readvotes]').count() == 0
+    assert _line(page, 'hardware') is None
+    assert not _gets(app.server, f'{C1}/hardware/health', f'{C1}/qdevice')
+    cts = _tile(page, 'cts')
+    assert cts['value'] == '2' and cts['kv']['running'] == '1', cts
+    cpu = _tile(page, 'cpu')
+    assert cpu['value'] == '25.0%' and cpu['basis'] == 'The CPU of the guests over the host cores: Incus reports no host CPU', cpu
+    assert app.errors == []
+
+
+@pytest.mark.parametrize('answer', ['gate', 'failed'])
+def test_runtime_an_incus_cluster_the_gate_refuses_the_alerts_of_has_none_unread(open_app, answer):
+    """LW Dec 2026 (#542) - the route gate of an Incus cluster answers what it does not serve with 400
+    NOT_ON_INCUS (pegaprox/core/incus_routes.py), the active alerts among them: the strip takes that as
+    nothing to read there, not as a read that failed (counterproof: a 500 of the same route still is one).
+    The overview names the CPU of the cluster's row for what it is, the guests' share of the cores."""
+    st = _status(quorate=None, online=3, offline=0, kind='incus', cpu=(6, 1.5))
+    st['cpu_basis'] = 'guests'
+    reply = ((400, {'error': 'Not available on an Incus cluster', 'code': 'NOT_ON_INCUS'}) if answer == 'gate'
+             else (500, {'error': 'boom'}))
+    app = open_app(c1=st, clusters=[dict(CLUSTERS[0], cluster_type='incus')] + CLUSTERS[1:],
+                   extra={('GET', f'{C1}/active-alerts'): reply})
+    page = app.page
+    page.locator('[data-cr-table="dash-clusters"] tbody tr.cr-row').first.wait_for(timeout=10000)
+    title = page.evaluate('''() => {
+        const cols = Array.from(document.querySelectorAll('[data-cr-table="dash-clusters"] thead th')).map(th => th.dataset.crCol);
+        const tr = Array.from(document.querySelectorAll('[data-cr-table="dash-clusters"] tbody tr.cr-row'))
+            .find(r => r.innerText.includes('Testi'));
+        const cell = tr && tr.children[cols.indexOf('cpu')];
+        const meter = cell && cell.querySelector('[title]');
+        return meter ? meter.getAttribute('title') : null;
+    }''')
+    assert title == 'The CPU of the guests over the host cores: Incus reports no host CPU', title
+    page = _pick(app)
+    assert _gets(app.server, f'{C1}/active-alerts')
+    unread = page.locator('[data-cr-al-row="state"] [data-cr-al-seg="alertsunread"]')
+    if answer == 'gate':
+        page.wait_for_timeout(600)
+        assert unread.count() == 0
+    else:
+        unread.first.wait_for(timeout=5000)
+    assert app.errors == []
+
+
 # --- a status that is not there ----------------------------------------------------------------
 
 @pytest.mark.parametrize('case', ['http503', 'zero', 'forbidden'])
@@ -850,6 +909,10 @@ out.quorum = [crDcQuorum({ data: ok.data }, c).state,
               crDcQuorum({ data: { cluster: { quorate: null, standalone: false, cluster_type: 'xcpng' }, nodes: { total: 2 } } }, c).state,
               crDcQuorum({ data: { cluster: { quorate: null, standalone: false }, nodes: { total: 2 } } }, c).state,
               crDcQuorum({}, c).state];
+out.incus = [crDcQuorum({ data: { cluster: { quorate: null, standalone: false }, nodes: { total: 3 } } }, { ...c, cluster_type: 'incus' }),
+             crDcQuorum({ data: { cluster: { quorate: false, standalone: false }, nodes: { total: 3 } } }, { ...c, cluster_type: 'incus' }).state,
+             crDcQdevice(null, { cluster: { ...c, cluster_type: 'incus' }, canNode: true }),
+             crDcQdevice(null, { cluster: c, canNode: true }).state];
 const info = [{ quorum_votes: '1', online: 1 }, { quorum_votes: '1', online: 1 }, { quorum_votes: '2', online: 0 }];
 out.votes = crDcVotes(info, { present: false }, true);
 out.votesNoList = [crDcVotes([], null, true).state, crDcVotes([{ quorum_votes: '1' }], { present: false }, true).state];
@@ -873,9 +936,11 @@ def test_the_rules_of_the_page():
     try:
         q = src[src.index('function qdeviceTone('):src.index('const QDEVICE_TONES')]
         rules = src[src.index('const CR_DC'):src.index('function crDcInfra(')]
+        # the kind of a cluster (constants.js), which the quorum and QDevice rules ask
+        kinds = src[src.index('const clusterKind'):src.index('const CLUSTER_KIND_LABELS')]
     except ValueError:
         raise AssertionError('the bundle has no rules of the redesigned Datacenter summary') from None
-    got = subprocess.run([node, '-e', q + rules + RULES], capture_output=True, text=True, timeout=30)
+    got = subprocess.run([node, '-e', kinds + q + rules + RULES], capture_output=True, text=True, timeout=30)
     assert got.returncode == 0, got.stderr
     out = json.loads(got.stdout)
     assert out['ok'] == 'ok' and out['esxi'] == 'unsupported' and out['off'] == 'disconnected'
@@ -885,6 +950,7 @@ def test_the_rules_of_the_page():
     assert out['failed'] == 'failed' and out['refreshed'] == 1900
     assert out['loading'] == 'loading' and out['unread'] == 'unread'
     assert out['quorum'] == ['quorate', 'lost', 'standalone', 'unknown', 'na', 'unknown', 'unknown']
+    assert out['incus'] == [{'state': 'na', 'why': 'incus'}, 'lost', None, 'unread']
     assert out['votes'] == {'state': 'ok', 'present': 2, 'configured': 4, 'needed': 3, 'qdevice': False}
     assert out['votesNoList'] == ['nolist', 'novotes']
     assert out['votesNoQd'] == ['noqdevice', 'noqdevice', 'noqdevice']

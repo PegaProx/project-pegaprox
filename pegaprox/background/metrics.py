@@ -541,6 +541,50 @@ def save_metrics_snapshot(snapshot):
         return False
 
 
+def _nonpve_storage_totals(mgr, out):
+    """{storage: {used, total, pct}} into `out` from mgr.get_storages(): the rows of a
+    storage on several nodes (each its own, an Incus pool of a local driver) summed, a
+    shared one or one without a node taken once. An XCP-ng SR is told by its uuid, its
+    label is free text: two SRs of one label are two storages, named with their uuid then.
+    Nothing when a row does not read."""
+    by_uuid = getattr(mgr, 'cluster_type', None) == 'xcpng'
+    got, labels = {}, {}
+    for s in mgr.get_storages() or []:
+        sid = s.get('storage') if isinstance(s, dict) else None
+        if not sid or not isinstance(sid, str):
+            continue
+        total, used = int(s.get('total') or 0), int(s.get('used') or 0)
+        if total <= 0:
+            continue
+        uid = s.get('uuid') if by_uuid else None
+        key = (sid, uid) if uid and isinstance(uid, str) else sid
+        held = got.get(key)
+        if held is None:
+            got[key] = {'used': used, 'total': total}
+            labels.setdefault(sid, []).append(key)
+        elif s.get('node') and not s.get('shared'):
+            held['used'] += used
+            held['total'] += total
+    # a label of its own stays the name; two SRs of one label are told by their uuid, by the
+    # whole one where the short form is taken (by a label that reads like it, or another SR)
+    taken = {k[0] if isinstance(k, tuple) else k for k in got if not isinstance(k, tuple) or len(labels[k[0]]) == 1}
+    for key, v in got.items():
+        name = key
+        if isinstance(key, tuple):
+            if len(labels[key[0]]) == 1:
+                name = key[0]
+            else:
+                name = f'{key[0]} ({key[1][:8]})'
+                if name in taken:
+                    name = f'{key[0]} ({key[1]})'
+                n = 2
+                while name in taken:
+                    # a label that reads like the whole uuid too: numbered on
+                    name, n = f'{key[0]} ({key[1]}) #{n}', n + 1
+                taken.add(name)
+        out[name] = dict(v, pct=round(v['used'] / v['total'] * 100, 1))
+
+
 def collect_metrics_snapshot():
     """Collect current metrics from all clusters
     
@@ -742,6 +786,15 @@ def collect_metrics_snapshot():
 
             # Storage totals for capacity forecasting (MK May 2026)
             cluster_data['storage'] = {}
+            if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
+                # MK Dec 2026 - the other types have no PVE REST API, their storage rows come
+                # from the manager: the local storages of the nodes summed, a shared one once (#542)
+                try:
+                    _nonpve_storage_totals(mgr, cluster_data['storage'])
+                except Exception as e:
+                    logging.debug(f"[metrics] {cluster_id}: storage totals skipped: {e}")
+                snapshot['clusters'][cluster_id] = cluster_data
+                continue
             try:
                 host, port = mgr.host, mgr.api_port
                 ss = mgr._create_session()

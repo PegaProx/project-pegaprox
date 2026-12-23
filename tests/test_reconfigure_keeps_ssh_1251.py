@@ -37,7 +37,7 @@ def reconfigure(api, seed, db, monkeypatch):
         def start(self):
             pass
 
-    monkeypatch.setattr(clusters_api, 'PegaProxManager', _NewMgr)
+    monkeypatch.setattr('pegaprox.core.manager.PegaProxManager', _NewMgr)
     monkeypatch.setattr(clusters_api, 'save_config', lambda: None)
     old = api.make_fake_manager(CID)
     old.config = types.SimpleNamespace(

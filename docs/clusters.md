@@ -46,8 +46,10 @@ Both need `cluster.config` on the whole cluster (as the connection settings do),
 that is not confined to a part of the cluster, and, like every write, the header
 `X-Requested-With: XMLHttpRequest` (or a matching `Origin`). Each one writes an audit
 entry (`cluster.paused`, `cluster.resumed`). A second pause answers 409 `CLUSTER_PAUSED`,
-a resume of a cluster that is not paused 409 `CLUSTER_NOT_PAUSED`. Proxmox VE clusters and
-XCP-ng pools can be paused; an ESXi host is not.
+a resume of a cluster that is not paused 409 `CLUSTER_NOT_PAUSED`. Proxmox VE clusters,
+XCP-ng pools and Incus clusters can be paused; an ESXi host is not. A paused Incus cluster
+is not dialled at all, its certificate stays in its trust store and the guest IDs stay as
+they are.
 
 `GET /api/clusters` carries `paused`, `paused_by`, `paused_at` (UTC, ISO 8601) and
 `paused_note` for each cluster. A paused cluster also has `connected: false`; read `paused`
@@ -91,6 +93,21 @@ The id is only there where the node PegaProx talks to runs Proxmox VE 9.3 or new
 of 9.2 answers without it, even in a cluster whose other nodes run 9.3. Without an id
 nothing is refused and nothing is guessed. XCP-ng pools and ESXi hosts have no such id and
 are not compared.
+
+### Incus
+
+An Incus cluster is told by its server certificate: every member presents the same one,
+so the SHA-256 fingerprint PegaProx pins is the cluster's identity ([incus.md](incus.md)).
+
+- **Adding** an Incus cluster whose certificate an entry is pinned to already, through any
+  member, is refused with 409 `cluster_already_added`, with `existing_cluster` as above. With
+  a trust token this is checked against the fingerprint the token names before the token
+  is used, so a refused add does not spend it; it is checked again once PegaProx connected.
+  The manual way checks the fingerprint the admin confirmed.
+- **Re-configuring** with a new token onto a cluster another entry is pinned to is refused
+  the same way.
+- A standalone server has a certificate of its own; two standalone servers are two
+  clusters.
 
 Changing a cluster's address with `PUT /api/clusters/<id>` or `PATCH /api/clusters/<id>/config`
 does not log in to the new address before it is saved, so these two are not refused. A new

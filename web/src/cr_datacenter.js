@@ -52,11 +52,17 @@
             return { state: x.now - x.openedAt > CR_DC.unreadAfter ? 'unread' : 'loading' };
         }
 
-        // the quorum as the status says it; a single node and an XCP-ng pool have none to tell
+        // the quorum as the status says it; a single node and an XCP-ng pool have none to tell. LW Dec 2026 -
+        // an Incus cluster has no corosync: its members agree in their database, told only where the status says (#542)
         function crDcQuorum(st, cluster) {
             if (!st || !st.data) return { state: 'unknown' };
             const cl = st.data.cluster || {};
             if ((cluster && cluster.cluster_type === 'xcpng') || cl.cluster_type === 'xcpng') return { state: 'na' };
+            if (clusterKind(cluster) === 'incus' || cl.cluster_type === 'incus') {
+                if (cl.quorate === true) return { state: 'quorate' };
+                if (cl.quorate === false) return { state: 'lost' };
+                return { state: 'na', why: 'incus' };
+            }
             if (cl.standalone === true) return st.data.nodes.total > 1 ? { state: 'unknown', why: 'nocluster' } : { state: 'standalone' };
             if (cl.quorate === true) return { state: 'quorate' };
             if (cl.quorate === false) return { state: 'lost' };
@@ -67,7 +73,7 @@
         function crDcQdevice(q, x) {
             const c = x.cluster || {};
             const cl = x.data && x.data.cluster;
-            if (c.cluster_type === 'xcpng' || c.cluster_type === 'esxi' || (cl && cl.standalone === true)) return null;
+            if (!isPveCluster(c) || (cl && cl.standalone === true)) return null;
             if (!x.canNode) return { state: 'forbidden' };
             if (!q) return { state: 'unread' };
             if (q.refused) return { state: 'forbidden' };
@@ -454,6 +460,7 @@
                     {cl && cl.standalone === true && st.data.nodes.total === 1 && <CrDcLine id="conn-kind">{crFill(t('crDcStandaloneNode'), { name: cl.name || '' })}</CrDcLine>}
                     {cl && cl.standalone === false && kind === 'proxmox' && cl.name && <CrDcLine id="conn-kind">{`${t('crPveCluster')}: ${cl.name}`}</CrDcLine>}
                     {kind === 'xcpng' && <CrDcLine id="conn-kind">{t('crDcXcpPool')}</CrDcLine>}
+                    {kind === 'incus' && <CrDcLine id="conn-kind">{t('crDcIncusCluster')}</CrDcLine>}
                 </CrDcCell>
             );
 
@@ -474,7 +481,7 @@
             const quorum = (
                 <CrDcCell id="quorum" label={t('crDcQuorum')} icon={<Icons.Scale />} state={q.state} tone={qTone} value={qText}>
                     <CrDcLine id="q-basis">
-                        {q.state === 'standalone' ? t('crDcQuorumSingleWhy') : q.state === 'na' ? t('crDcQuorumXcpWhy')
+                        {q.state === 'standalone' ? t('crDcQuorumSingleWhy') : q.state === 'na' ? t(q.why === 'incus' ? 'crDcQuorumIncusWhy' : 'crDcQuorumXcpWhy')
                             : q.why === 'nocluster' ? t('crDcQuorumNoCluster')
                             : data ? crFill(t('crDcQuorumBasis'), { time: clock(st.at) }) : t('crDcQuorumUnread')}
                     </CrDcLine>
@@ -617,7 +624,8 @@
                 const fmt = id === 'cpu' ? (v) => `${(Math.round(v * 10) / 10).toFixed(1)} ${t('crDcCpus')}` : crBytes;
                 const why = !data ? (st.state === 'forbidden' ? t('crDcNoAccess') : t('crDcNotReadYet'))
                     : id === 'cpu' && kind === 'xcpng' ? t('crDcCpuXcp')
-                    : !(r && r.total > 0) ? t(id === 'storage' ? 'crDcStorageNone' : 'crDcNoneReported') : '';
+                    : !(r && r.total > 0) ? t(id === 'storage' ? 'crDcStorageNone' : 'crDcNoneReported')
+                    : id === 'cpu' && kind === 'incus' ? t('crDcCpuIncus') : '';
                 return (
                     <CrDcTile id={id} icon={icon} label={label} value={pct == null ? '-' : crPct(pct, 1)} tone={tone && tone !== 'success' ? tone : null}
                         bar={pct} barTone={tone} title={id === 'storage' ? storeScale : cpuScale}

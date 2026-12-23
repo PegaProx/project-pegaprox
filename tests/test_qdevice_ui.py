@@ -131,7 +131,7 @@ def test_the_view_only_reads():
     fetcher = _between(_read('web', 'src', 'dashboard.js'), 'const fetchQdevice = async', 'const qdeviceSeenRef')
     assert fetcher.count('authFetch(') == 1 and '/qdevice`' in fetcher and 'method' not in fetcher
     # a cluster type without corosync, a cluster that is offline, an account without node.view: not asked
-    assert "c.cluster_type === 'xcpng' || c.connected === false || !can('node.view')" in fetcher
+    assert "!isPveCluster(c) || c.connected === false || !can('node.view')" in fetcher
     # a read that fails keeps the last answer, marked stale, and stale is no state at all
     assert 'stale: true' in fetcher
     assert 'q.stale' in detail and "t('qdeviceStale')" in detail
@@ -399,6 +399,31 @@ def test_runtime_an_account_without_node_view_does_not_ask(open_app):
     app2 = open_app(layout='modern', admin=False, permissions=['vm.view', 'node.view'])
     app2.page.get_by_text('Testi').first.click()
     assert _wait_for_call(app2, QPATH, seconds=5)
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+def test_runtime_an_incus_cluster_is_not_asked_for_a_qdevice(browser, layout):
+    """LW Dec 2026 (#542) - an Incus cluster has no corosync: the dashboard asks no QDevice of it and
+    draws no entry, even where the route would answer one."""
+    extra = dict(ALERT_READS)
+    extra.update(SSE_TOKEN)
+    extra[QPATH] = (200, QDEV)
+    app = _App(browser, _FakeServer(role='standalone', layout=layout, clusters=[dict(CLUSTER, cluster_type='incus')],
+                                    resources=[VM], metrics=NODE_METRICS, extra=extra))
+    try:
+        page = app.page
+        if layout == 'corporate':
+            page.locator('.corp-tree-item', has_text='Testi').first.click()
+            page.locator('.corp-tree-child', has_text='pve1').first.wait_for(timeout=8000)
+        else:
+            page.get_by_text('Testi', exact=True).first.click()
+            page.locator('button[title="Node Configuration"]').first.wait_for(timeout=8000)
+        page.wait_for_timeout(1500)
+        assert QPATH not in app.server.calls
+        assert page.locator('[data-qdevice-entry]').count() == 0
+        assert not app.errors, app.errors
+    finally:
+        app.ctx.close()
 
 
 def test_runtime_it_speaks_german(open_app):

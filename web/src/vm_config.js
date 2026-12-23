@@ -1056,7 +1056,10 @@
             // (a Proxmox VE cluster only: the restart rules are those of qemu-server)
             const { isCorpRedesigned } = useLayout();
             const crVcCluster = allClusters.find(c => c.id === clusterId);
-            const crVc = isCorpRedesigned && isQemu && !['xcpng', 'esxi'].includes(crVcCluster?.cluster_type);
+            // LW Dec 2026 - and only there: XCP-ng, ESXi and Incus (#542) keep the classic dialog. A cluster this
+            // list does not hold yet counts as Proxmox VE, as before
+            const pveHere = isPveCluster(crVcCluster || {});
+            const crVc = isCorpRedesigned && isQemu && pveHere;
             // LW Nov 2026 - the redesign's edits of network devices, saved from the review with the classic request
             const [crNets, setCrNets] = useState({});
             const crv = useCrVc({ on: crVc, vm, clusterId, authFetch, config, changes, nets: crNets });
@@ -3855,7 +3858,7 @@
                                                         })()}
                                                     </div>
                                                     
-                                                    {allClusters.find(c => c.id === clusterId)?.cluster_type !== 'xcpng' && (
+                                                    {pveHere && (
                                                         <VirtioRngCard
                                                             value={config?.raw?.rng0}
                                                             running={vm.status === 'running'}
@@ -3866,7 +3869,7 @@
                                                         />
                                                     )}
 
-                                                    {!['xcpng', 'esxi'].includes(allClusters.find(c => c.id === clusterId)?.cluster_type) && (
+                                                    {pveHere && (
                                                         <VirtiofsCard
                                                             raw={config?.raw}
                                                             running={vm.status === 'running'}

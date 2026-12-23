@@ -312,7 +312,7 @@ class _NoConnect:
 @pytest.fixture
 def no_connect(monkeypatch):
     _NoConnect.built = []
-    monkeypatch.setattr(clusters_api, 'PegaProxManager', _NoConnect)
+    monkeypatch.setattr('pegaprox.core.manager.PegaProxManager', _NoConnect)
     monkeypatch.setattr(clusters_api, 'save_config', lambda: True)
     return _NoConnect
 
