@@ -110,8 +110,9 @@ ID. Each instance gets one, kept in PegaProx's database and tied to the instance
 - VMs and containers of every project in one list, with CPU, memory, disk and network
   from Incus' metrics, sampled every 15 seconds. Charts of the last hour and day come from
   that sampling, longer ones from PegaProx's 5-minute history.
-- A guest's configuration (read only; what holds code or a secret, like cloud-init and
-  `environment.*`, is masked) and what the guest reports: host name, OS and addresses. A VM
+- A guest's configuration (read only; what holds code or a secret, like cloud-init,
+  `environment.*` and every `user.*` value, is masked, the key names stay) and what the
+  guest reports: host name, OS and addresses. A VM
   reports them only while the `incus-agent` runs in it.
 - Power actions: **start**, **stop** (a hard stop, as in Proxmox VE), **shutdown** (a
   clean stop; Incus waits up to 10 minutes for the guest), **reboot**, **reset** (a forced
@@ -125,7 +126,11 @@ ID. Each instance gets one, kept in PegaProx's database and tied to the instance
   another action that fails as `vm.<action>_failed`.
 - The live view, alerts on CPU and memory of the cluster, its members and guests, the
   reports, the search, the Prometheus exporter and the 5-minute history take the cluster
-  like any other.
+  like any other. A load Incus' metrics did not give (a guest that just started, a member
+  whose metrics fail) is no value for an alert rule, not a 0, and a gap in the charts.
+- What could not be read is said, not shown as empty: a cluster whose instance list or
+  members were not read yet, or a project of a restricted certificate whose list keeps
+  failing (its guests stay listed, with status unknown).
 
 Not yet: creating, cloning or deleting guests, changing their configuration, snapshots,
 consoles, migration, maintenance, backups, the balancer and HA. Scheduled tasks
