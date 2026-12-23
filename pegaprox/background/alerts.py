@@ -505,10 +505,14 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                         if total > 0:
                             current_value = used / total * 100
                     elif metric == 'disk':
-                        used = sum(n.get('disk_used', 0) for n in online)
-                        total = sum(n.get('disk_total', 0) for n in online)
+                        # MK Dec 2026 - an Incus member reports no root file system: its
+                        # disk_used is None, and the sum raised on every check (#542)
+                        used = sum(n.get('disk_used') or 0 for n in online)
+                        total = sum(n.get('disk_total') or 0 for n in online)
                         if total > 0:
                             current_value = used / total * 100
+                        elif online and all(n.get('disk_total') is None for n in online):
+                            no_value = 'the nodes of this cluster report no root file system'
                     elif metric == 'temperature':
                         # #601 — hottest cached node temperature (°C) across the cluster.
                         # Populated by the 5-min metrics collector; we never SSH here.
@@ -560,14 +564,21 @@ def _check_rules(alerts_list, mutes, recipients, cooldown, current_time, sla_sca
                         rootfs = node_summary.get('rootfs', {}) or {}
                         if rootfs.get('total', 0) > 0:
                             current_value = (rootfs.get('used', 0) / rootfs.get('total', 1)) * 100
-                    elif metric == 'temperature':
-                        # #601 — cached hottest-sensor temp (°C) for this node.
-                        current_value = manager.get_cached_node_temp(target_id)
-                    elif metric == 'hardware_health':
-                        # #609 — cached in-band BMC health code (0/1/2) for this node.
-                        summ = manager.get_cached_node_hardware(target_id)
-                        if summ and summ.get('available'):
-                            current_value = {'ok': 0, 'warning': 1, 'critical': 2}.get(summ.get('health'), 0)
+                    elif metric in ('temperature', 'hardware_health'):
+                        # MK Dec 2026 - only a Proxmox VE manager keeps these caches; on XCP-ng
+                        # and Incus the lookup raised on every check
+                        read = getattr(manager, 'get_cached_node_temp' if metric == 'temperature'
+                                       else 'get_cached_node_hardware', None)
+                        if read is None:
+                            no_value = f"{metric} is not read on a {getattr(manager, 'cluster_type', '?')} cluster"
+                        elif metric == 'temperature':
+                            # #601 - cached hottest-sensor temp (°C) for this node.
+                            current_value = read(target_id)
+                        else:
+                            # #609 - cached in-band BMC health code (0/1/2) for this node.
+                            summ = read(target_id)
+                            if summ and summ.get('available'):
+                                current_value = {'ok': 0, 'warning': 1, 'critical': 2}.get(summ.get('health'), 0)
 
                 elif target_type == 'vm':
                     # MK: was `manager.get_resources()` which doesn't exist; the

@@ -46,7 +46,15 @@ def get_node_summary_api(cluster_id, node):
         return _nerr
     
     manager = cluster_managers[cluster_id]
-    return jsonify(manager.get_node_summary(node))
+    got = manager.get_node_summary(node)
+    if getattr(manager, 'cluster_type', None) == 'incus':
+        # MK Dec 2026 - an Incus cluster says it with the status: offline, or no such member (#542)
+        failed = unread_failure(got, f'the summary of node {node}')
+        if failed:
+            return failed
+        if not got:
+            return jsonify({'error': f'{node} is no member of this cluster'}), 404
+    return jsonify(got)
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/ip', methods=['GET'])
@@ -114,7 +122,11 @@ def get_node_rrddata_api(cluster_id, node):
     
     manager = cluster_managers[cluster_id]
     timeframe = request.args.get('timeframe', 'hour')
-    return jsonify(manager.get_node_rrddata(node, timeframe))
+    got = manager.get_node_rrddata(node, timeframe)
+    if getattr(manager, 'cluster_type', None) == 'incus' and isinstance(got, dict) and got.get('error'):
+        # MK Dec 2026 - with the status of what is wrong, not a 200 (#542)
+        return jsonify({'error': got['error']}), got.get('http_status') or 400
+    return jsonify(got)
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/network', methods=['GET'])
@@ -1383,6 +1395,16 @@ def get_node_tasks_api(cluster_id, node):
     return jsonify(tasks)
 
 
+def _task_guest(manager, upid):
+    """The vmid of the guest a task acts on, None for a task of no guest: field 6 of a
+    Proxmox VE UPID. MK Dec 2026 - an Incus operation id names none, the manager knows
+    which instance its resources name (#542)."""
+    if getattr(manager, 'cluster_type', None) == 'incus':
+        return manager.task_vmid(upid)
+    _p = str(upid).split(':')
+    return int(_p[6]) if len(_p) > 6 and _p[6].isdigit() else None
+
+
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/tasks/<path:upid>/log', methods=['GET'])
 @require_auth(perms=['node.view'])
 def get_node_task_log_api(cluster_id, node, upid):
@@ -1408,9 +1430,8 @@ def get_node_task_log_api(cluster_id, node, upid):
     from pegaprox.utils.rbac import user_can_access_vm as _ucav
     _au = _bau(request.session.get('user', ''), request.session)
     if caller_is_scoped(_au, cluster_id):
-        _p = str(upid).split(':')
-        _tvmid = _p[6] if len(_p) > 6 and _p[6].isdigit() else None
-        if _tvmid is None or not _ucav(_au, cluster_id, int(_tvmid), 'vm.view'):
+        _tvmid = _task_guest(manager, upid)
+        if _tvmid is None or not _ucav(_au, cluster_id, _tvmid, 'vm.view'):
             return jsonify({'error': 'Access denied to this task'}), 403
 
     start = request.args.get('start', 0, type=int)
@@ -1448,9 +1469,8 @@ def get_node_task_status_api(cluster_id, node, upid):
     from pegaprox.utils.rbac import user_can_access_vm as _ucav
     _au = _bau(request.session.get('user', ''), request.session)
     if caller_is_scoped(_au, cluster_id):
-        _p = str(upid).split(':')
-        _tvmid = _p[6] if len(_p) > 6 and _p[6].isdigit() else None
-        if _tvmid is None or not _ucav(_au, cluster_id, int(_tvmid), 'vm.view'):
+        _tvmid = _task_guest(manager, upid)
+        if _tvmid is None or not _ucav(_au, cluster_id, _tvmid, 'vm.view'):
             return jsonify({'error': 'Access denied to this task'}), 403
 
     read = getattr(manager, 'get_task_status', None)

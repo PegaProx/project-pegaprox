@@ -206,6 +206,43 @@ def _apply_vnc_socket_options(sock):
 # DATACENTER / CLUSTER CONFIGURATION API
 # =====================================================
 
+def _incus_datacenter_status(manager):
+    """The datacenter status of an Incus cluster, from the manager's cache. MK Dec 2026 -
+    no quorum figure (Incus has a raft database, no corosync), the CPU in use is what the
+    guests use of the members' cores."""
+    nodes = manager.get_nodes()
+    # the list the cache holds, read only here: no copy of every guest per poll
+    guests = manager.get_vm_resources(max_age=60)
+    online = sum(1 for n in nodes if n.get('status') == 'online')
+
+    def count(kind):
+        rows = [g for g in guests if g.get('type') == kind]
+        return {'running': sum(1 for g in rows if g.get('status') == 'running'),
+                'stopped': sum(1 for g in rows if g.get('status') == 'stopped'), 'total': len(rows)}
+
+    def share(used, total):
+        return {'total': total, 'used': used, 'percent': round(used / total * 100, 1) if total else 0}
+    used_disk, total_disk = guest_storage_totals([s for s in manager.get_storages() if s.get('active')])
+    standalone = not manager.get_cluster_status().get('clustered')
+    return {
+        'cluster': {'name': nodes[0]['node'] if standalone and nodes else manager.config.name, 'quorate': None,
+                    'standalone': standalone, 'version': 0, 'cluster_type': 'incus'},
+        'nodes': {'online': online, 'offline': len(nodes) - online, 'total': len(nodes)},
+        'guests': {'vms': count('qemu'), 'containers': count('lxc')},
+        'resources': {
+            'cpu': share(round(sum((n.get('cpu') or 0) * (n.get('maxcpu') or 0) for n in nodes), 2),
+                         sum(n.get('maxcpu') or 0 for n in nodes)),
+            'memory': share(sum(n.get('mem') or 0 for n in nodes), sum(n.get('maxmem') or 0 for n in nodes)),
+            'storage': share(used_disk, total_disk),
+        },
+        'cpu_basis': 'guests',
+        'hardware': None,
+        # what of the last refresh failed, and whether the guest counts are live
+        'refresh_errors': manager.refresh_errors(),
+        'guests_unread': bool(getattr(guests, 'unavailable', False)),
+    }
+
+
 @bp.route('/api/clusters/<cluster_id>/datacenter/status', methods=['GET'])
 @require_auth(perms=['cluster.view'])
 def get_datacenter_status(cluster_id):
@@ -218,8 +255,11 @@ def get_datacenter_status(cluster_id):
 
     # MK Oct 2026 - an ESXi connection has no datacenter status; it ran into the Proxmox
     # branch below and answered 500 on every overview poll
-    if getattr(manager, 'cluster_type', 'proxmox') not in ('proxmox', 'xcpng'):
+    if getattr(manager, 'cluster_type', 'proxmox') not in ('proxmox', 'xcpng', 'incus'):
         return jsonify({'error': 'This connection has no datacenter status', 'code': 'UNSUPPORTED'}), 400
+
+    if manager.cluster_type == 'incus':
+        return jsonify(_incus_datacenter_status(manager))
 
     # MK: XCP-ng clusters build status from their own cached data
     if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng':
@@ -4824,6 +4864,9 @@ def vm_action_api(cluster_id, node, vm_type, vmid, action):
     NS: Updated Dec 2025 - Now checks VM-specific ACLs
     A stop aborts a shutdown of the guest that still runs first (Proxmox VE 8.2 and newer;
     not for an HA resource, whose stop goes through PVE's HA stack).
+    On an Incus cluster data is the id of the Incus operation, the task of the action;
+    suspend and resume pause a VM and freeze a container. A guest that is not in a state
+    for the action answers 409, an unknown one 404 (core/incus_guests.py vm_action).
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -4932,9 +4975,10 @@ def vm_action_api(cluster_id, node, vm_type, vmid, action):
 
         return jsonify({'message': f'{action} successful for VM {vmid}', 'data': result.get('data')})
     else:
-        # Return 400 for client errors (like LXC reset), 500 for server errors
+        # Return 400 for client errors (like LXC reset), 500 for server errors. MK Dec 2026 - an
+        # Incus guest that is unknown, gone or not in a state for the action says so (#542)
         error_msg = result.get('error', 'Unknown error')
-        status_code = 400 if 'not supported' in error_msg.lower() else 500
+        status_code = result.get('http_status') or (400 if 'not supported' in error_msg.lower() else 500)
         return jsonify({'error': error_msg}), status_code
 
 
@@ -6214,7 +6258,8 @@ def _get_vm_config_response(cluster_id, node, vm_type, vmid):
                 config['tags'] = vm_tags
         return jsonify(config)
     else:
-        return jsonify({'error': result['error']}), 500
+        # an Incus guest that is unknown, gone or of another type says so (404, 400)
+        return jsonify({'error': result['error']}), result.get('http_status') or 500
 
 
 def _resolve_vm_location(mgr, vmid, requested_node=None, requested_type=None):
@@ -6478,6 +6523,14 @@ def get_vm_guest_info_api(cluster_id, node, vm_type, vmid):
 
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
+
+    # MK Dec 2026 - an Incus guest says it in its instance state, a container as well as a
+    # VM with the incus-agent (#542)
+    if getattr(cluster_managers[cluster_id], 'cluster_type', None) == 'incus':
+        got = cluster_managers[cluster_id].get_guest_info(node, vmid, vm_type)
+        if not got.pop('success', False):
+            return jsonify({'error': got.get('error')}), got.get('http_status') or 502
+        return jsonify(got)
 
     # MK Jun 2026 (#560 @j0c00) — LXCs have no guest agent, but PVE still exposes the
     # container's live IPs via /lxc/<vmid>/interfaces (_fetch_lxc_ips, #300) and the OS
@@ -6779,7 +6832,8 @@ def get_vm_rrd_api(cluster_id, node, vm_type, vmid, timeframe):
     if result['success']:
         return jsonify(result['data'])
     else:
-        return jsonify({'error': result['error']}), 500
+        # an Incus guest that is unknown or of another type says so (404, 400)
+        return jsonify({'error': result['error']}), result.get('http_status') or 500
 
 
 # MK Oct 2026 - the guest twin of nodes/<node>/metrics-history: CPU and memory of a picked

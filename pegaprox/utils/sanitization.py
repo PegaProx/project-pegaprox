@@ -110,10 +110,14 @@ def valid_upid(value) -> bool:
 
 def task_ref_ok(cluster_type, node, upid) -> bool:
     """A node and task reference of a cluster as they may go into an API path: for XCP-ng
-    and ESXi a task reference without a slash, for any other a Proxmox VE node name and
-    UPID (a type nobody named here gets the strict check, not the loose one)."""
+    and ESXi a task reference without a slash, for Incus a member name and an operation
+    uuid, for any other a Proxmox VE node name and UPID (a type nobody named here gets the
+    strict check, not the loose one)."""
     if cluster_type in ('xcpng', 'esxi'):
         return isinstance(upid, str) and bool(re.fullmatch(r'[^/?#%\s]{1,400}', upid))
+    if cluster_type == 'incus':
+        from pegaprox.core.incus_client import valid_member, valid_operation_id
+        return valid_member(node) and valid_operation_id(upid)
     return validate_hostname(node) and valid_upid(upid)
 
 

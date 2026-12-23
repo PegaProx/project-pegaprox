@@ -2144,6 +2144,42 @@ class PegaProxDB:
         except Exception as e:
             logging.error(f"Error creating xcpng_vmid_map table: {e}")
 
+        # MK Dec 2026 - Incus (#542). The vmid of an instance hangs on its volatile.uuid: a
+        # rename or a move to another project keeps it, a copy is a new instance. Rows are
+        # retired, never deleted, like the XCP-ng ones. And the client certificate PegaProx
+        # enrolled with each Incus cluster, pinned to the cluster certificate; its key sealed
+        try:
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS incus_vmid_map (
+                    cluster_id TEXT NOT NULL,
+                    uuid TEXT NOT NULL,
+                    project TEXT NOT NULL DEFAULT 'default',
+                    name TEXT NOT NULL DEFAULT '',
+                    itype TEXT NOT NULL DEFAULT 'container',
+                    vmid INTEGER NOT NULL,
+                    PRIMARY KEY (cluster_id, uuid)
+                )
+            ''')
+            cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_incus_vmid ON incus_vmid_map(cluster_id, vmid)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_incus_vmid_name '
+                           'ON incus_vmid_map(cluster_id, project, name)')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS incus_identities (
+                    cluster_id TEXT PRIMARY KEY,
+                    cert_name TEXT NOT NULL DEFAULT '',
+                    client_cert_pem TEXT NOT NULL,
+                    client_key_encrypted TEXT NOT NULL,
+                    server_cert_pem TEXT NOT NULL,
+                    server_fingerprint TEXT NOT NULL,
+                    restricted INTEGER NOT NULL DEFAULT 0,
+                    projects_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            ''')
+        except Exception as e:
+            logging.error(f"Error creating the Incus tables: {e}")
+
         # LW Mar 2026 - resource pools for XCP-ng (DB-backed, XAPI has no equivalent)
         try:
             cursor.execute('''
@@ -5636,6 +5672,214 @@ class PegaProxDB:
         # a retired row holds the id, not a guest
         return None if _u.startswith(self.XCPNG_RETIRED_UUID) else _u
 
+    # Incus vmid map - MK Dec 2026 (#542)
+    #
+    # Incus names an instance by project and name; every <int:vmid> route and every stored
+    # reference (ACLs, tags, schedules, tenant grants, the metrics history) takes a number.
+    # The number hangs on volatile.uuid, which a rename and a move to another project keep.
+    # An instance deleted behind PegaProx keeps its row: the vmid is spent, and a new
+    # instance of the same name has another uuid and gets a new one. So whoever acts on a
+    # vmid compares the uuid Incus shows for that name with the one resolved here first.
+    INCUS_RETIRED_UUID = 'retired:'
+    INCUS_TYPES = ('container', 'virtual-machine')
+    _INCUS_UUID_RE = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+    # one statement, so two writers cannot hand out the same number
+    _INCUS_NEXT_VMID = ('INSERT OR IGNORE INTO incus_vmid_map (cluster_id, uuid, project, name, itype, vmid) '
+                        'SELECT ?, ?, ?, ?, ?, COALESCE(MAX(vmid), 99) + 1 FROM incus_vmid_map '
+                        'WHERE cluster_id = ?')
+
+    @classmethod
+    def _incus_key(cls, inst_uuid, project, name, itype):
+        """(uuid, project, name, itype) as the map stores them, None for what is not one."""
+        if not isinstance(inst_uuid, str) or not cls._INCUS_UUID_RE.fullmatch(inst_uuid):
+            return None
+        if itype not in cls.INCUS_TYPES:
+            return None
+        for v in (project, name):
+            if not isinstance(v, str) or not v or len(v) > 255 or any(ord(c) < 32 or c == '\x7f' for c in v):
+                return None
+        return inst_uuid.lower(), project, name, itype
+
+    def incus_get_vmid(self, cluster_id, inst_uuid, project, name, itype, create=True):
+        """The vmid of the Incus instance with this volatile.uuid.
+
+        create=True hands out a new one (MAX+1 from 100) to an instance without one, and
+        project, name and type follow the instance where they changed. create=False only
+        looks it up and writes nothing, None for an instance without an id: a PegaProx
+        standby, whose map is the active's (#625)."""
+        key = self._incus_key(inst_uuid, project, name, itype)
+        if key is None:
+            return None
+        cur = self.conn.cursor()
+        sql = 'SELECT vmid, project, name, itype FROM incus_vmid_map WHERE cluster_id = ? AND uuid = ?'
+        row = cur.execute(sql, (cluster_id, key[0])).fetchone()
+        if row is not None:
+            if create and (row['project'], row['name'], row['itype']) != key[1:]:
+                self.incus_track_rename(cluster_id, *key)
+            return row['vmid']
+        if not create:
+            return None
+        cur.execute(self._INCUS_NEXT_VMID, (cluster_id, *key, cluster_id))
+        self.conn.commit()
+        row = cur.execute(sql, (cluster_id, key[0])).fetchone()
+        return row['vmid'] if row is not None else None
+
+    def incus_sync_vmids(self, cluster_id, instances, create=True):
+        """{uuid: vmid} for a whole instance list in one read of the map. With create=True
+        the new ids and the renames and moves go in one transaction, and none of them when
+        one fails. instances: (uuid, project, name, itype) each; one that is not one is left
+        out. create=False as in incus_get_vmid."""
+        keys = {}
+        for item in instances or ():
+            try:
+                key = self._incus_key(*item)
+            except TypeError:
+                key = None
+            if key is not None:
+                keys[key[0]] = key
+        if not keys:
+            return {}
+        cur = self.conn.cursor()
+        sql = 'SELECT uuid, project, name, itype, vmid FROM incus_vmid_map WHERE cluster_id = ?'
+        known = {r['uuid']: r for r in cur.execute(sql, (cluster_id,)).fetchall()}
+        out, moved, new = {}, [], []
+        for u, key in keys.items():
+            row = known.get(u)
+            if row is None:
+                new.append(key)
+                continue
+            out[u] = row['vmid']
+            if (row['project'], row['name'], row['itype']) != key[1:]:
+                moved.append(key)
+        if not create or not (moved or new):
+            return out
+        try:
+            for u, project, name, itype in moved:
+                cur.execute('UPDATE incus_vmid_map SET project = ?, name = ?, itype = ? '
+                            'WHERE cluster_id = ? AND uuid = ?', (project, name, itype, cluster_id, u))
+            for key in new:
+                cur.execute(self._INCUS_NEXT_VMID, (cluster_id, *key, cluster_id))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        if new:
+            for r in cur.execute('SELECT uuid, vmid FROM incus_vmid_map WHERE cluster_id = ?', (cluster_id,)):
+                if r['uuid'] in keys:
+                    out[r['uuid']] = r['vmid']
+        return out
+
+    def incus_resolve_vmid(self, cluster_id, vmid):
+        """{vmid, uuid, project, name, itype} of a vmid, None for one that is unknown or retired.
+        The uuid is what the instance of that name has to show before anything acts on it."""
+        if isinstance(vmid, bool):
+            return None
+        try:
+            vmid = int(vmid)
+        except (TypeError, ValueError):
+            return None
+        row = self.conn.cursor().execute(
+            'SELECT uuid, project, name, itype FROM incus_vmid_map WHERE cluster_id = ? AND vmid = ?',
+            (cluster_id, vmid)).fetchone()
+        if row is None or (row['uuid'] or '').startswith(self.INCUS_RETIRED_UUID):
+            return None
+        return {'vmid': vmid, 'uuid': row['uuid'], 'project': row['project'], 'name': row['name'],
+                'itype': row['itype']}
+
+    def incus_retire_vmid(self, cluster_id, vmid):
+        """Mark a vmid spent: it resolves to nothing and is never handed out again."""
+        cur = self.conn.cursor()
+        cur.execute('UPDATE incus_vmid_map SET uuid = ? WHERE cluster_id = ? AND vmid = ? AND uuid NOT LIKE ?',
+                    (f'{self.INCUS_RETIRED_UUID}{int(vmid)}', cluster_id, int(vmid),
+                     self.INCUS_RETIRED_UUID + '%'))
+        self.conn.commit()
+        return cur.rowcount or 0
+
+    def incus_track_rename(self, cluster_id, inst_uuid, project, name, itype=None):
+        """Project, name (and type) of an instance that was renamed or moved; its vmid stays.
+        True when the row changed."""
+        cur = self.conn.cursor()
+        if itype is None:
+            row = cur.execute('SELECT itype FROM incus_vmid_map WHERE cluster_id = ? AND uuid = ?',
+                              (cluster_id, str(inst_uuid or '').lower())).fetchone()
+            if row is None:
+                return False
+            itype = row['itype']
+        key = self._incus_key(inst_uuid, project, name, itype)
+        if key is None:
+            return False
+        cur.execute('UPDATE incus_vmid_map SET project = ?, name = ?, itype = ? WHERE cluster_id = ? AND uuid = ? '
+                    'AND (project IS NOT ? OR name IS NOT ? OR itype IS NOT ?)',
+                    (key[1], key[2], key[3], cluster_id, key[0], key[1], key[2], key[3]))
+        self.conn.commit()
+        return bool(cur.rowcount)
+
+    def incus_vmid_rows(self, cluster_id):
+        """Every row of the map of a cluster that is not retired, by vmid."""
+        rows = self.conn.cursor().execute(
+            'SELECT vmid, uuid, project, name, itype FROM incus_vmid_map WHERE cluster_id = ? '
+            'AND uuid NOT LIKE ? ORDER BY vmid', (cluster_id, self.INCUS_RETIRED_UUID + '%')).fetchall()
+        return [dict(r) for r in rows]
+
+    # MK Dec 2026 - the client certificate PegaProx enrolled with an Incus cluster, one per
+    # cluster (#542). The key is sealed like every credential here (rotate_encryption_key,
+    # ha.ENCRYPTED_COLUMNS); the certificates and the fingerprint are public.
+    def incus_save_identity(self, cluster_id, cert_pem, key_pem, server_cert_pem, server_fingerprint,
+                            cert_name='', restricted=False, projects=()):
+        if not cluster_id or not cert_pem or not key_pem or not server_cert_pem:
+            raise ValueError('An Incus identity needs both certificates and the key')
+        fp = str(server_fingerprint or '').strip().lower()
+        import ssl as _ssl
+        try:
+            seen = hashlib.sha256(_ssl.PEM_cert_to_DER_cert(str(server_cert_pem).strip())).hexdigest()
+        except ValueError:
+            raise ValueError('The Incus server certificate is no single PEM certificate') from None
+        if not hmac.compare_digest(seen, fp):
+            raise ValueError('The Incus server fingerprint is not the one of its certificate')
+        names = [p for p in (projects or ()) if isinstance(p, str)]
+        now = datetime.now().isoformat()
+        cur = self.conn.cursor()
+        cur.execute('''
+            INSERT INTO incus_identities (cluster_id, cert_name, client_cert_pem, client_key_encrypted,
+                server_cert_pem, server_fingerprint, restricted, projects_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cluster_id) DO UPDATE SET cert_name = excluded.cert_name,
+                client_cert_pem = excluded.client_cert_pem, client_key_encrypted = excluded.client_key_encrypted,
+                server_cert_pem = excluded.server_cert_pem, server_fingerprint = excluded.server_fingerprint,
+                restricted = excluded.restricted, projects_json = excluded.projects_json,
+                updated_at = excluded.updated_at
+        ''', (cluster_id, str(cert_name or '')[:255], str(cert_pem).strip() + '\n', self._encrypt(key_pem),
+              str(server_cert_pem).strip() + '\n', fp, 1 if restricted else 0, json.dumps(names), now, now))
+        self.conn.commit()
+
+    def incus_get_identity(self, cluster_id):
+        """The identity of an Incus cluster with its key opened, None when it has none.
+        Raises when the key does not open (RuntimeError of _decrypt)."""
+        row = self.conn.cursor().execute('SELECT * FROM incus_identities WHERE cluster_id = ?',
+                                         (cluster_id,)).fetchone()
+        if row is None:
+            return None
+        try:
+            projects = [p for p in json.loads(row['projects_json'] or '[]') if isinstance(p, str)]
+        except (TypeError, ValueError):
+            projects = []
+        return {'cluster_id': row['cluster_id'], 'cert_name': row['cert_name'] or '',
+                'client_cert_pem': row['client_cert_pem'], 'client_key_pem': self._decrypt(row['client_key_encrypted']),
+                'server_cert_pem': row['server_cert_pem'], 'server_fingerprint': row['server_fingerprint'],
+                'restricted': bool(row['restricted']), 'projects': projects,
+                'created_at': row['created_at'], 'updated_at': row['updated_at']}
+
+    def incus_delete_identity(self, cluster_id):
+        cur = self.conn.cursor()
+        cur.execute('DELETE FROM incus_identities WHERE cluster_id = ?', (cluster_id,))
+        self.conn.commit()
+        return cur.rowcount or 0
+
+    def incus_server_fingerprints(self):
+        """{cluster_id: server fingerprint} of every Incus identity; no key is opened."""
+        rows = self.conn.cursor().execute('SELECT cluster_id, server_fingerprint FROM incus_identities').fetchall()
+        return {r['cluster_id']: r['server_fingerprint'] for r in rows}
+
     # ========================================
     # USER OPERATIONS
     # ========================================
@@ -5644,7 +5888,8 @@ class PegaProxDB:
     # install connects to and the credentials it issued. Settings, tenants and the rate
     # tables are left out on purpose, a fresh install fills those before its setup runs.
     CONFIGURATION_TABLES = ('clusters', 'pbs_servers', 'vmware_servers', 'xcpng_pools',
-                            'storage_clusters', 'api_tokens', 'webauthn_credentials')
+                            'storage_clusters', 'api_tokens', 'webauthn_credentials',
+                            'incus_identities')
 
     def holds_configuration(self) -> bool:
         """True once this database holds anything from CONFIGURATION_TABLES. Raises
@@ -7745,6 +7990,22 @@ class PegaProxDB:
                                                 _r['id']))
                 except Exception as e:
                     stats['errors'].append(f"{_tbl} secrets: {e}")
+
+            # MK Dec 2026 - the keys of the Incus client certificates, keyed by cluster (#542)
+            try:
+                cursor.execute('SELECT cluster_id, client_key_encrypted FROM incus_identities')
+                for _r in cursor.fetchall():
+                    _v = _r['client_key_encrypted']
+                    if _v and str(_v).startswith('aes256:'):
+                        try:
+                            cursor.execute('UPDATE incus_identities SET client_key_encrypted = ? '
+                                           'WHERE cluster_id = ?',
+                                           (self._encrypt_with_key(self._decrypt_with_key(_v, old_aesgcm),
+                                                                   new_aesgcm), _r['cluster_id']))
+                        except Exception as e:
+                            stats['errors'].append(f"Incus identity {_r['cluster_id']}: {e}")
+            except Exception as e:
+                stats['errors'].append(f"Incus identities: {e}")
 
             try:
                 _ss = self.get_server_settings() or {}

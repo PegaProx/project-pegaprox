@@ -266,6 +266,9 @@ def broadcast_resources_loop():
             # Re-authenticate every 90 minutes to prevent stale tickets
             if loop_count % 5400 == 0:  # 5400 loops × 1s = 90 minutes
                 for cid, mgr in list(cluster_managers.items()):
+                    # MK Dec 2026 - an Incus cluster's login is its client certificate, no ticket
+                    if getattr(mgr, 'cluster_type', None) == 'incus':
+                        continue
                     if mgr.is_connected and not getattr(mgr, '_using_api_token', False):
                         try:
                             logging.info(f"[SSE] Refreshing Proxmox ticket for cluster '{cid}'")

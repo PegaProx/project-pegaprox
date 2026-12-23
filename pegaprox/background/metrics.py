@@ -541,6 +541,28 @@ def save_metrics_snapshot(snapshot):
         return False
 
 
+def _nonpve_storage_totals(mgr, out):
+    """{storage: {used, total, pct}} into `out` from mgr.get_storages(): the rows of a
+    storage on several nodes (each its own, an Incus pool of a local driver) summed, a
+    shared one or one without a node taken once. Nothing when a row does not read."""
+    got = {}
+    for s in mgr.get_storages() or []:
+        sid = s.get('storage') if isinstance(s, dict) else None
+        if not sid or not isinstance(sid, str):
+            continue
+        total, used = int(s.get('total') or 0), int(s.get('used') or 0)
+        if total <= 0:
+            continue
+        held = got.get(sid)
+        if held is None:
+            got[sid] = {'used': used, 'total': total}
+        elif s.get('node') and not s.get('shared'):
+            held['used'] += used
+            held['total'] += total
+    for sid, v in got.items():
+        out[sid] = dict(v, pct=round(v['used'] / v['total'] * 100, 1))
+
+
 def collect_metrics_snapshot():
     """Collect current metrics from all clusters
     
@@ -742,6 +764,15 @@ def collect_metrics_snapshot():
 
             # Storage totals for capacity forecasting (MK May 2026)
             cluster_data['storage'] = {}
+            if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
+                # MK Dec 2026 - the other types have no PVE REST API, their storage rows come
+                # from the manager: the local storages of the nodes summed, a shared one once (#542)
+                try:
+                    _nonpve_storage_totals(mgr, cluster_data['storage'])
+                except Exception as e:
+                    logging.debug(f"[metrics] {cluster_id}: storage totals skipped: {e}")
+                snapshot['clusters'][cluster_id] = cluster_data
+                continue
             try:
                 host, port = mgr.host, mgr.api_port
                 ss = mgr._create_session()
