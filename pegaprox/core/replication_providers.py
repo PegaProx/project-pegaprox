@@ -18,23 +18,33 @@ On an external plan, core calls:
 
 A step may raise, or return a dict whose 'error' is set. Either one stops
 that guest and does not start it. ensure_target_vm has to name the guest
-(vmid). Core does not substitute the source id.
+(vmid). Core does not substitute the source id. On failback it names the
+plan's vmid at home: a guest brought home under another stays failed over.
+
+A raise and a returned error differ for promote and reprotect_or_failback.
+A returned error is a refusal: the provider says it changed nothing, so core
+puts the guest back as it was and starts the copy it stopped for the step. A
+provider that may have moved storage before it gave up raises instead; then
+the guest stays failed over and the failback is the way on. readiness_check answers with a list of
+issues, [] for ready, or one issue; anything else (None too) is not ready.
 
 test_cleanup receives the handle even when the test did not start, so a copy
 made for the test can still be removed, and only once the test guest it
-names (test_vmid) is gone. The handle is stored on the test event; the
-events API shows how many are left, not the handles, and it must not
-contain a credential all the same. The test guest is named SR-TEST-<guest>.
-Cleanup will not delete a guest under any other name. vm_type is qemu or
-lxc; core uses the one the provider returns, then the plan guest's type.
+names (test_vmid) is gone. The handle is stored on the test event as soon as
+test_prepare returns it; the events API shows how many are left, not the
+handles, and it must not contain a credential all the same. The test guest
+is named SR-TEST-<guest> and the handle says so (name): core does not start
+one without it, and cleanup deletes no guest under any other name, nor
+hands back the copy under one renamed since. vm_type is qemu or lxc; core
+uses the one the provider returns, then the plan guest's type.
 On failback the vm_ref also carries recovery_vmid, the id core started at
 the recovery site, which can differ from the plan's vmid.
 
 The source copy of a failed-over guest is not moved, only stopped: core
 marks it as owed its fence (#806), so nothing starts it beside the guest
-the provider brought up. Failback releases that fence before the guest
-starts at home, and leaves the DR copy stopped, onboot off, tagged
-pegaprox-sr-detached.
+the provider brought up. Failback leaves the DR copy stopped, onboot off,
+tagged pegaprox-sr-detached, then releases that fence and starts the guest
+at home; a DR copy that cannot be detached keeps the guest failed over.
 
 Every call is cut off: READ_TIMEOUT for get_status and readiness_check, which
 an API request or the heartbeat waits on, STEP_TIMEOUT for the rest. A step
@@ -43,9 +53,11 @@ before each step of a failover, so one unloaded meanwhile stops the guest
 there and a reloaded one carries on.
 
 provider_ref is written through the plan API by an admin, and readers of the
-plan see it: it holds no credential (core refuses password, secret and token
-keys in it). A provider that builds a guest from it decides itself which of
-its keys it takes.
+plan see it: it holds no credential (core refuses keys named like one, in any
+spelling, and values that carry one: a url with user:pw@, Password= of a
+connection string, a bearer header). A provider that builds a guest from it
+decides itself which of its keys it takes. It is not changed while its guest
+is failed over: the failback asks about the reference the promote went by.
 """
 
 import threading
