@@ -98,7 +98,9 @@ ID. Each instance gets one, kept in PegaProx's database and tied to the instance
   enrols PegaProx anew (a new key and certificate, the old one removed from the trust
   store once the new one is stored). Delete removes PegaProx's certificate from the trust
   store where Incus still answers; otherwise the log says so, and `incus config trust list`
-  shows the one to remove.
+  shows the one to remove. Incus 7.0 does not let a restricted certificate remove itself:
+  the delete then names the certificate left and the `incus config trust remove` to run on a
+  member.
 - Members as nodes: online or offline, memory, swap, load, uptime, the storage pools of
   each member. Their addresses become fallback hosts of the cluster: a trust token names
   only the member it was made on, and with that member down PegaProx connects through

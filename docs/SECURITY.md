@@ -649,7 +649,10 @@ pinned certificate. There is no setting that turns verification off.
   task list. The secrets of console and exec websockets in its metadata stay in PegaProx,
   and the operations of trust and join tokens are not listed at all.
 - Delete removes PegaProx's certificate from the trust store of the cluster where Incus
-  still answers; a re-enrolment removes the old one once the new one is stored.
+  still answers; a re-enrolment removes the old one once the new one is stored. A restricted
+  certificate cannot remove itself or the one before it (Incus 7.0 answers 403): the delete
+  names the one left, the re-enrolment answers `old_certificate_removed: false`, for the
+  admin to remove on the cluster.
 
 ---
 
