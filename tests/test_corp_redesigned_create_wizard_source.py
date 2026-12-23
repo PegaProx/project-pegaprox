@@ -26,8 +26,9 @@ BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automat
 # Corporate card of My Profile, which lives in the same file (the wizard is as it was), and with the
 # storage list of a node left meanwhile dropped, and with the connection check naming the Windows
 # preparation of an ESXi migration among its features, and with the ESXi tab of the add dialog handing
-# over to the ESXi connection dialog of Corporate Redesigned (MK Dec 2026)
-CLASSIC_SHA256 = '71ccf4ff036e0b1e044ece49ce568d2a1ac9c711a67e83944cbf3d13ed62631f'
+# over to the ESXi connection dialog of Corporate Redesigned (MK Dec 2026), and with the Incus tab of the
+# add dialog (LW Dec 2026)
+CLASSIC_SHA256 = 'ec4f333e622a4f02a6e72e3fee7cb0e0a87c5e7e6761cbac677eb9eec6e1092d'
 
 
 def _read(*parts):
@@ -65,7 +66,8 @@ def test_the_classic_wizard_is_untouched_and_the_redesigned_one_mounted_for_prox
     dash = _read('web', 'src', 'dashboard.js')
     assert dash.count('<CrCreateGuest') == 1
     mount = dash[dash.index('<CrCreateGuest') - 400:dash.index('<CrCreateGuest')]
-    assert "{showCreateVm && selectedCluster && (isCorpRedesigned && (selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (" in mount
+    assert ("{showCreateVm && selectedCluster && clusterCreatesGuests(selectedCluster) && (isCorpRedesigned && "
+            "(selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (") in mount
     # the Cloud shell keeps its own mount of the classic wizard
     cloud = re.search(r'\{showCreateVm && selectedCluster && \(\s*<CreateVmModal vmType=\{showCreateVm\}', dash)
     assert cloud, 'the Cloud mount of CreateVmModal'

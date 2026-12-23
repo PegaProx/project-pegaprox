@@ -1,0 +1,293 @@
+"""What an Incus cluster offers of its guests and members outside their detail views (#542, phase 1):
+the power actions and no more. The guest list of Resources (cards, list and its bulk bar), the node
+cards, the right-click menus of the tree, the Cloud layout and the tabs of the cluster offer no
+console, settings, tags, snapshot, migration, clone, delete, maintenance, update or reboot: each of
+those asks a route the gate answers with 400 NOT_ON_INCUS. Each with the Proxmox VE cluster of the
+same page as the counterproof that the selectors see what they are meant to.
+
+The built bundle in headless Chromium against the fake server of test_incus_cluster_views_ui.py,
+which keeps the list of the routes it refused. LW Dec 2026
+"""
+import pytest
+
+from test_ha_ui import _App, browser  # noqa: F401
+from test_incus_cluster_views_ui import _IncusServer, _modern_cluster, _refused, _wait
+
+# what the guest rows offer beyond power, by the title of their buttons
+TOOL_TITLES = {'Console', 'Open Console', 'SPICE Console', 'Configuration', 'Migrate', 'Cross-Cluster Migrate', 'Tags',
+               'Clone', 'Delete', 'Open in Proxmox'}
+
+
+@pytest.fixture
+def open_app(browser):
+    apps = []
+
+    def _open(**kw):
+        app = _App(browser, _IncusServer(**kw))
+        app.page.on('dialog', lambda d: d.accept())
+        apps.append(app)
+        return app
+    yield _open
+    for app in apps:
+        app.ctx.close()
+
+
+def _titles(page, scope='[data-resource-table]'):
+    return set(page.evaluate('(scope) => Array.from(document.querySelectorAll(scope + " button[title]"))'
+                             '.filter(b => b.offsetParent).map(b => b.title)', scope))
+
+
+def _modern_resources(app, cluster='Lab', guest='vm1'):
+    page = app.page
+    if cluster == 'Lab':
+        _modern_cluster(app)
+    else:
+        page.get_by_text(cluster, exact=True).first.click()
+        page.get_by_text('pve1').first.wait_for(timeout=8000)
+    page.locator('button', has_text='Resources').first.click()
+    page.get_by_text(guest, exact=True).first.wait_for(timeout=8000)
+    return page
+
+
+@pytest.mark.parametrize('kind', ['incus', 'proxmox'])
+def test_runtime_modern_the_guest_list_offers_the_power_actions_only(open_app, kind):
+    app = open_app(layout='modern')
+    page = _modern_resources(app, *(('Lab', 'vm1') if kind == 'incus' else ('Testi', 'web01')))
+    for view in ('Grid View', 'List View'):
+        page.locator(f'button[title="{view}"]').first.click()
+        page.wait_for_timeout(400)
+        titles = _titles(page)
+        assert 'Shutdown' in titles and 'Reboot' in titles, (view, titles)
+        if kind == 'incus':
+            assert not titles & TOOL_TITLES, (view, titles & TOOL_TITLES)
+            assert 'Start' in titles, (view, titles)
+        else:
+            want = {'Configuration', 'Migrate'} | ({'Clone', 'Delete'} if view == 'List View' else set())
+            assert want <= titles and titles & {'Console', 'Open Console'}, (view, titles)
+
+    # the menu of a card: no migration, clone or delete, the forced power and the charts stay
+    page.locator('button[title="Grid View"]').first.click()
+    page.wait_for_timeout(300)
+    name = 'vm1' if kind == 'incus' else 'web01'
+    card = page.locator('div.bg-proxmox-card', has=page.get_by_text(name, exact=True)).last
+    card.locator('button[title="More Actions"]').first.click()
+    menu = card.locator('.absolute.right-0.bottom-full').first
+    menu.wait_for(timeout=3000)
+    items = [x.strip() for x in menu.locator('button').all_inner_texts()]
+    assert 'Performance' in items and 'Force Stop' in items, items
+    gone = {'Migrate', 'Cross-Cluster Migrate', 'Clone', 'Delete'}
+    assert (not gone & set(items)) if kind == 'incus' else ({'Migrate', 'Clone', 'Delete'} <= set(items)), items
+    page.keyboard.press('Escape')
+    if kind == 'incus':
+        assert not _refused(app), _refused(app)
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('kind', ['incus', 'proxmox'])
+def test_runtime_modern_the_bulk_bar_of_an_incus_cluster_powers_only(open_app, kind):
+    app = open_app(layout='modern')
+    page = _modern_resources(app, *(('Lab', 'vm1') if kind == 'incus' else ('Testi', 'web01')))
+    page.locator('button[title="List View"]').first.click()
+    page.locator('table tbody input[type="checkbox"]').first.check()
+    bar = page.locator('[data-bulk]')
+    bar.first.wait_for(timeout=3000)
+    got = {b.get_attribute('data-bulk') for b in bar.all() if b.is_visible()}
+    assert {'start', 'shutdown', 'reboot', 'stop'} <= got, got
+    if kind == 'incus':
+        assert not got & {'snapshot', 'tags', 'migrate'}, got
+    else:
+        assert {'snapshot', 'tags', 'migrate'} <= got, got
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('kind', ['incus', 'proxmox'])
+def test_runtime_modern_a_node_card_has_no_maintenance_or_guests_menu(open_app, kind):
+    app = open_app(layout='modern')
+    page = app.page
+    if kind == 'incus':
+        _modern_cluster(app)
+    else:
+        page.get_by_text('Testi', exact=True).first.click()
+        page.get_by_text('pve1').first.wait_for(timeout=8000)
+    page.wait_for_timeout(400)
+    titles = _titles(page, 'body')
+    assert 'Node Configuration' in titles, titles
+    if kind == 'incus':
+        assert 'Enter Maintenance Mode' not in titles and page.locator('[data-node-guests]').count() == 0, titles
+        assert not _refused(app), _refused(app)
+    else:
+        assert 'Enter Maintenance Mode' in titles and page.locator('[data-node-guests]').count() >= 1, titles
+    assert not app.errors, app.errors
+
+
+# -- the right-click menus of the tree ------------------------------------------------------------
+
+def _ctx(page, locator):
+    locator.click(button='right')
+    menu = page.locator('.corp-context-menu').first
+    menu.wait_for(timeout=3000)
+    items = [x.strip() for x in menu.locator('.corp-ctx-item').all_inner_texts()]
+    return menu, [x for x in items if x]
+
+
+def _open_tree(page, cluster):
+    page.locator('.corp-tree-item', has_text=cluster).first.click()
+    page.wait_for_timeout(300)
+
+
+def test_runtime_corporate_the_menus_of_an_incus_guest_member_and_cluster(open_app):
+    app = open_app(layout='corporate-redesigned')
+    page = app.page
+    _open_tree(page, 'Lab')
+    menu, items = _ctx(page, page.locator('.corp-tree-child', has_text='vm1').first)
+    assert items == ['Power', 'Add to favorites'], items
+    menu.locator('.corp-ctx-item', has_text='Power').first.hover()
+    sub = page.locator('.corp-context-menu').nth(1)
+    sub.wait_for(timeout=3000)
+    power = [x.strip() for x in sub.locator('.corp-ctx-item').all_inner_texts() if x.strip()]
+    assert power == ['Start', 'Shutdown', 'Reboot', 'Force Reset', 'Force Stop'], power
+    page.keyboard.press('Escape')
+    page.mouse.click(5, 5)
+
+    _menu, items = _ctx(page, page.locator('.corp-tree-child', has_text='incus-1').first)
+    assert items == ['Add to favorites', 'Refresh'], items
+    page.keyboard.press('Escape')
+    page.mouse.click(5, 5)
+
+    _menu, items = _ctx(page, page.locator('.corp-tree-item', has_text='Lab').first)
+    for gone in ('Re-pin SSH host keys', 'Bulk Migration', 'Check connection'):
+        assert gone not in items, (gone, items)
+    assert 'Re-configure Cluster' in items and 'Delete Cluster' in items, items
+    page.keyboard.press('Escape')
+    assert not _refused(app), _refused(app)
+    assert not app.errors, app.errors
+
+
+def test_runtime_corporate_the_menus_of_a_proxmox_guest_and_node(open_app):
+    """Counterproof: the PVE cluster of the same page keeps every entry."""
+    app = open_app(layout='corporate-redesigned')
+    page = app.page
+    _open_tree(page, 'Testi')
+    _menu, items = _ctx(page, page.locator('.corp-tree-child', has_text='web01').first)
+    for kept in ('Power', 'Console', 'Settings', 'Migrate', 'Clone', 'Snapshot', 'Delete'):
+        assert kept in items, (kept, items)
+    page.keyboard.press('Escape')
+    page.mouse.click(5, 5)
+    _menu, items = _ctx(page, page.locator('.corp-tree-child', has_text='pve1').first)
+    assert 'Enter Maintenance Mode' in items and 'All guests' in items, items
+    page.keyboard.press('Escape')
+    page.mouse.click(5, 5)
+    _menu, items = _ctx(page, page.locator('.corp-tree-item', has_text='Testi').first)
+    assert 'Re-pin SSH host keys' in items and 'Bulk Migration' in items, items
+    assert not app.errors, app.errors
+
+
+# -- the tabs of the cluster ---------------------------------------------------------------------
+
+def _cr_cluster_tabs(page):
+    return [x.get_attribute('data-cr-tab') for x in page.locator('[data-cr-tabs="cluster"] [data-cr-tab]').all()]
+
+
+def test_runtime_corporate_the_tabs_and_settings_of_an_incus_cluster(open_app):
+    app = open_app(layout='corporate-redesigned')
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Lab').first.click()
+    page.locator('[data-cr-tab="settings"]').first.wait_for(timeout=8000)
+    tabs = _cr_cluster_tabs(page)
+    for gone in ('datastore', 'site-recovery', 'compliance'):
+        assert gone not in tabs, (gone, tabs)
+    for kept in ('overview', 'resources', 'datacenter', 'settings', 'updates'):
+        assert kept in tabs, (kept, tabs)
+
+    page.locator('[data-cr-tab="settings"]').first.click()
+    note = page.locator('[data-incus-settings-na]')
+    note.wait_for(timeout=5000)
+    assert note.inner_text().strip() == ('Balancing, its options, the update manager and SMBIOS are not available for '
+                                         'an Incus cluster in this version.')
+    body = page.locator('body').inner_text()
+    assert 'Balancing Configuration' not in body and 'Auto Migrate' not in body
+
+    # the datacenter: its summary and none of the Proxmox VE sections
+    page.locator('[data-cr-tab="datacenter"]').first.click()
+    page.wait_for_timeout(800)
+    sections = [x.strip() for x in page.locator('.corp-subnav-item').all_inner_texts() if x.strip()]
+    assert sections in ([], ['Summary']), sections
+    assert not [p for m, p in app.server.refused if m != 'GET'], app.server.refused
+    assert not app.errors, app.errors
+
+
+def test_runtime_corporate_the_tabs_of_a_proxmox_cluster(open_app):
+    """Counterproof: the PVE cluster keeps its tabs, its balancer settings and its datacenter sections."""
+    app = open_app(layout='corporate-redesigned')
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.locator('[data-cr-tab="settings"]').first.wait_for(timeout=8000)
+    tabs = _cr_cluster_tabs(page)
+    assert 'datastore' in tabs, tabs
+    page.locator('[data-cr-tab="settings"]').first.click()
+    page.get_by_text('Balancing Configuration').first.wait_for(timeout=5000)
+    assert page.locator('[data-incus-settings-na]').count() == 0
+    page.locator('[data-cr-tab="datacenter"]').first.click()
+    page.wait_for_timeout(800)
+    sections = [x.strip() for x in page.locator('.corp-subnav-item').all_inner_texts() if x.strip()]
+    assert 'Summary' in sections and len(sections) > 3, sections
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_tab_an_incus_cluster_has_none_of_falls_back_to_the_overview(open_app):
+    app = open_app(layout='corporate-redesigned')
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.locator('[data-cr-tab="datastore"]').first.wait_for(timeout=8000)
+    page.locator('[data-cr-tab="datastore"]').first.click()
+    page.wait_for_timeout(300)
+    page.locator('.corp-tree-item', has_text='Lab').first.click()
+    assert _wait(page, lambda: page.locator('[data-cr-tab="overview"][aria-selected="true"]').count() == 1
+                 or page.locator('[data-cr-tab="overview"].active').count() == 1), _cr_cluster_tabs(page)
+    assert not app.errors, app.errors
+
+
+# -- Cloud ----------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('kind', ['incus', 'proxmox'])
+def test_runtime_cloud_a_guest_and_a_host_of_an_incus_cluster(open_app, kind):
+    from test_incus_cluster_views_ui import CLUSTER, INCUS, VM
+    app = open_app(layout='cloud', clusters=[INCUS] if kind == 'incus' else [CLUSTER], resources=[VM])
+    page = app.page
+    page.locator('.cloud-shell').first.wait_for(timeout=10000)
+    nav = {x.strip() for x in page.locator('.cloud-nav-item').all_inner_texts()}
+    pve_pages = {'Ceph', 'SDN', 'Firewall', 'Backups', 'Replication', 'Site Recovery'}
+    if kind == 'incus':
+        assert not nav & pve_pages, nav & pve_pages
+        assert {'Virtual Machines', 'Containers', 'Hosts', 'Tasks'} <= nav, nav
+    else:
+        assert pve_pages <= nav, nav
+    page.get_by_text('Virtual Machines').first.click()
+    name = 'vm1' if kind == 'incus' else 'web01'
+    page.get_by_text(name, exact=True).first.wait_for(timeout=8000)
+    row = page.locator('tr', has=page.get_by_text(name, exact=True)).first
+    row.locator('button[title="Actions"]').first.click()
+    menu = page.locator('.cloud-menu').first
+    menu.wait_for(timeout=3000)
+    items = {x.strip() for x in menu.locator('.cloud-menu-item').all_inner_texts()}
+    tools = {'Console', 'Edit', 'SPICE Console', 'Shell', 'Migrate', 'Clone', 'Delete', 'Snapshot'}
+    assert {'Shutdown', 'Reboot', 'Metrics'} <= items, items
+    if kind == 'incus':
+        assert not items & tools, items & tools
+    else:
+        assert {'Console', 'Edit', 'Migrate', 'Clone', 'Delete'} <= items, items
+    page.keyboard.press('Escape')
+    page.mouse.click(5, 5)
+
+    page.get_by_text('Hosts', exact=True).first.click()
+    page.locator('.cloud-node-card').first.wait_for(timeout=8000)
+    page.locator('.cloud-node-card').first.locator('button[title="Actions"]').first.click()
+    menu = page.locator('.cloud-menu').first
+    menu.wait_for(timeout=3000)
+    items = [x.strip() for x in menu.locator('.cloud-menu-item').all_inner_texts() if x.strip()]
+    if kind == 'incus':
+        assert items == ['Manage host'], items
+        assert not _refused(app), _refused(app)
+    else:
+        assert 'Reboot Node' in items and 'Maintenance mode' in items, items
+    assert not app.errors, app.errors

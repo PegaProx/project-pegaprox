@@ -3,7 +3,8 @@
 Every migration it can start ends on Proxmox or XCP-ng: ESXi is a source only. The target
 list left out the source's own kind and nothing else, so an ESXi host showed up for a
 Proxmox or an XCP-ng source and the plan came back as an error. Now the list has the
-other kinds without ESXi, and an ESXi source still gets Proxmox and XCP-ng.
+other kinds without ESXi, and an ESXi source still gets Proxmox and XCP-ng. An Incus cluster
+is on neither side (#542): no source, no target, LW Dec 2026.
 
 Drives the built bundle in headless Chromium with the fake server of the pixel guard;
 skips where Playwright is not installed. LW Nov 2026
@@ -21,6 +22,8 @@ ESXI = {'id': 'esxi1', 'name': 'esx', 'display_name': 'esx', 'host': '10.0.0.5',
         'status': 'running', 'cluster_type': 'esxi', 'type': 'esxi', 'enabled': True}
 XCP = {'id': 'xcp1', 'name': 'pool', 'display_name': 'pool', 'host': '10.0.0.9', 'connected': True,
        'status': 'running', 'cluster_type': 'xcpng', 'type': 'xcpng', 'enabled': True}
+INCUS = {'id': 'inc1', 'name': 'lab', 'display_name': 'lab', 'host': '10.0.0.61', 'connected': True,
+         'status': 'running', 'cluster_type': 'incus', 'enabled': True}
 
 
 @pytest.fixture
@@ -30,7 +33,7 @@ def dialog(browser):
         ('GET', '/api/clusters/esxi1/resources'): (200, []),
         ('GET', '/api/clusters/xcp1/resources'): (200, []),
     })
-    srv.clusters = [PVE, ESXI, XCP]
+    srv.clusters = [PVE, ESXI, XCP, INCUS]
     app = _GuardApp(browser, srv)
     try:
         app.page.get_by_role('button', name='Hypervisor Migration').first.click()
@@ -50,4 +53,11 @@ def _targets_for(page, source):
 @pytest.mark.parametrize('source, targets', [('c1', ['xcp1']), ('xcp1', ['c1']), ('esxi1', ['c1', 'xcp1'])])
 def test_runtime_esxi_is_never_a_target(dialog, source, targets):
     assert _targets_for(dialog.page, source) == targets
+    assert not dialog.errors, dialog.errors
+
+
+def test_runtime_an_incus_cluster_is_no_source(dialog):
+    sources = dialog.page.locator('label:has-text("Source Cluster") + select').first.locator('option').evaluate_all(
+        'opts => opts.map(o => o.value).filter(Boolean)')
+    assert sources == ['c1', 'esxi1', 'xcp1']
     assert not dialog.errors, dialog.errors

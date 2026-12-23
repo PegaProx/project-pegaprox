@@ -423,6 +423,21 @@ def test_runtime_an_xcpng_pool_has_no_virtiofs_card(open_app):
     assert not [c for c in app.server.calls if 'mapping' in c[1]]
 
 
+def test_runtime_an_incus_cluster_has_no_virtiofs_card(open_app):
+    # LW Dec 2026 (#542) - the card and its directory mappings are Proxmox VE's: Incus has neither, and
+    # an Incus guest has no Proxmox VE configuration to open (test_incus_guest_tools_ui.py)
+    app = open_app(clusters=[dict(CLUSTER, cluster_type='incus')])
+    page = app.page
+    page.get_by_text('Testi').first.click()
+    page.locator('button', has_text='Resources').first.click()
+    page.get_by_text('web01').first.wait_for(timeout=5000)
+    page.wait_for_timeout(300)
+    assert page.locator('[data-resource-table] button[title="Configuration"]').count() == 0
+    assert page.locator('[data-vfs-card]').count() == 0
+    assert not [c for c in app.server.calls if 'mapping' in c[1]]
+    assert not app.errors, app.errors
+
+
 # --- the directory mappings of the datacenter ----------------------------------------------------
 
 def _mappings(app, layout='modern'):
