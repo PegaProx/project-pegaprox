@@ -36,6 +36,7 @@ from pegaprox.constants import (
 )
 from pegaprox import globals as g
 from pegaprox.api import register_blueprints
+from pegaprox.core import incus_routes
 from pegaprox.utils.auth import BODY_DEADLINE_ENVIRON
 from pegaprox.utils.realtime import fd_budget
 
@@ -550,6 +551,24 @@ def create_app():
         on_cluster = rule.rule.startswith('/api/clusters/')
         if not on_cluster and not rule.rule.startswith('/api/pbs/'):
             return None
+        # MK Dec 2026 - an Incus cluster answers the routes written for it and no other
+        # (core/incus_routes.py): the rest reach into the PVE API. Before the route runs, and
+        # after the sign-in check of require_auth: a caller who is not signed in gets its 401,
+        # so the refusal tells nobody which ids are Incus clusters. The registry is asked
+        # only about an id an Incus manager was built for
+        cid = request.view_args.get('cluster_id')
+        if on_cluster and incus_routes.may_be_incus(cid):
+            refused = incus_routes.refusal(g.cluster_managers.get(cid), rule.rule, request.endpoint)
+            if refused is not None:
+                from pegaprox.utils.auth import require_auth
+
+                def _not_on_incus(**_kw):
+                    # MK Dec 2026 - and the cluster check of the routes: a caller the cluster is
+                    # not for gets the 403 of any other id, not the kind of this one
+                    from pegaprox.api.helpers import check_cluster_access
+                    ok, err = check_cluster_access(cid)
+                    return (jsonify(refused), 400) if ok else err
+                return require_auth()(_not_on_incus)(**request.view_args)
         from pegaprox.utils.sanitization import odd_route_argument, odd_request_name
         name = odd_route_argument(rule.rule, request.view_args)
         label = None if name is None else _ARG_LABELS.get(name, name.replace('_', ' '))
@@ -1634,35 +1653,31 @@ def _start_managers(config, only=None):
     from pegaprox.core.pbs import load_pbs_servers
     from pegaprox.core.vmware import load_vmware_servers
     from pegaprox.models.tasks import PegaProxConfig
-    from pegaprox.core.manager import PegaProxManager
+    from pegaprox.core.managers import build_manager, cluster_type_of, UnknownClusterType
 
     for cluster_id, cluster_data in config.items():
         config_obj = PegaProxConfig(cluster_data)
-        ctype = cluster_data.get('cluster_type', 'proxmox')
+        ctype = cluster_type_of(cluster_data)
+        try:
+            manager = build_manager(cluster_id, config_obj, ctype)
+        except UnknownClusterType as e:
+            # MK Dec 2026 - a row of a type this version has no manager for stays in the
+            # database, untouched; it built a Proxmox VE manager before
+            logging.error(f"Cluster {cluster_id} is not started: {e}")
+            continue
         if config_obj.paused:
             # MK Dec 2026 - paused by an admin: listed like any other, never started. What
             # skips a cluster that is not connected skips this one too
             from pegaprox.core.manager import hold_paused
-            if ctype == 'xcpng':
-                from pegaprox.core.xcpng import XcpngManager
-                manager = XcpngManager(cluster_id, config_obj)
-            else:
-                manager = PegaProxManager(cluster_id, config_obj)
             hold_paused(manager)
             g.cluster_managers[cluster_id] = manager
             print(f"Cluster {cluster_data['name']} is paused - its manager is not started")
             continue
-        if ctype == 'xcpng':
-            from pegaprox.core.xcpng import XcpngManager
-            manager = XcpngManager(cluster_id, config_obj)
-            manager.start()
-            g.cluster_managers[cluster_id] = manager
-            print(f"Started XCP-ng manager for pool: {cluster_data['name']}")
-        else:
-            manager = PegaProxManager(cluster_id, config_obj)
-            manager.start()
-            g.cluster_managers[cluster_id] = manager
-            print(f"Started PegaProx manager for cluster: {cluster_data['name']}")
+        manager.start()
+        g.cluster_managers[cluster_id] = manager
+        label = {'xcpng': 'XCP-ng manager for pool', 'incus': 'Incus manager for cluster'}.get(
+            ctype, 'PegaProx manager for cluster')
+        print(f"Started {label}: {cluster_data['name']}")
 
     pbs_ids = vmw_ids = None
     if only is not None:

@@ -1,0 +1,119 @@
+"""The read path of an Incus cluster at the size PegaProx is built for: 200 members and
+10k instances in two projects, every tenth name in both (plan 1.5). One call per step and
+per member, never one per instance; what the manager itself does with the answers is
+timed apart from the fake (it runs in this process and makes the JSON and the metrics
+texts of all of them); the history of every guest stays inside a few KB each.
+
+MK Dec 2026 (#542)
+"""
+import time
+
+import pytest
+
+from _incus_env import manager_from_db, store, trusted_identity
+from _incus_fake import IncusFake
+from pegaprox.core import incus_metrics as im
+from pegaprox.core.incus_client import LIST_CAP, api_path
+from pegaprox.core.incus_guests import Guest
+
+CID = 'inc0scal'
+MEMBERS, INSTANCES = 200, 10000
+
+
+@pytest.fixture(scope='module')
+def big():
+    with IncusFake() as fake:
+        fake.seed_scale(members=MEMBERS, instances=INSTANCES)
+        for m in fake.members.values():
+            m['url'] = f'https://{fake.host}:{fake.port}'
+        yield fake
+
+
+class _Canned:
+    """A client that answers what was read before: the manager's own work, timed alone."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def get(self, path, **kw):
+        assert path == api_path('instances') and kw.get('all_projects')
+        return self.rows
+
+
+def test_two_hundred_members_and_ten_thousand_instances(db, big):
+    store(db, CID, big, trusted_identity(big))
+    mgr = manager_from_db(db, CID)
+    assert mgr.connect(), mgr.connection_error
+    try:
+        big.clear_calls()
+        t0 = time.monotonic()
+        assert mgr.refresh_cache(force=True)
+        first = time.monotonic() - t0
+        assert mgr._step_errors == {}, mgr._step_errors
+        # the fake makes every answer in this process: a bound for a pass that went wrong
+        assert first < 60, first
+
+        # one call a step, one a member where it is about a member, none per instance
+        by_path = {}
+        for c in big.calls:
+            by_path[c.path] = by_path.get(c.path, 0) + 1
+        assert by_path.pop('/1.0/cluster/members') == 1
+        assert by_path.pop('/1.0/instances') == 1
+        assert by_path.pop('/1.0/operations') == 1
+        assert by_path.pop('/1.0/metrics') == MEMBERS
+        assert by_path.pop('/1.0/resources') == MEMBERS
+        states = [p for p in by_path if p.endswith('/state')]
+        assert len(states) == MEMBERS and all(by_path.pop(p) == 1 for p in states)
+        assert set(by_path) <= {'/1.0/projects', '/1.0/storage-pools', '/1.0/networks'}, by_path
+
+        rows = mgr.get_vm_resources(max_age=6)
+        assert len(rows) == INSTANCES and len({r['vmid'] for r in rows}) == INSTANCES
+        dup = [r for r in rows if r['project'] == 'tenant-a']
+        assert dup and all(r['vmid'] != next(x['vmid'] for x in rows if x['project'] == 'default'
+                                             and x['name'] == r['name']) for r in dup[:20])
+        assert len(mgr.get_node_status()) == MEMBERS and len(mgr.get_nodes()) == MEMBERS
+        # the list is not kept as Incus sent it, a few facts per instance
+        assert 'instances' not in mgr._cache
+        assert all(isinstance(g, Guest) for g in mgr._cache['guests'].values())
+
+        # the reads cost nothing worth naming
+        t0 = time.monotonic()
+        for _ in range(100):
+            mgr.get_vm_resources(max_age=6)
+            mgr.get_node_status()
+        assert time.monotonic() - t0 < 0.05
+        t0 = time.monotonic()
+        assert len(mgr.get_vm_resources()) == INSTANCES
+        assert time.monotonic() - t0 < 0.5
+
+        # the 8-second steps once more, as the loop runs them
+        t0 = time.monotonic()
+        mgr._refresh_members(mgr._client)
+        listed = mgr._client.get(api_path('instances'), all_projects=True, recursion=1, max_bytes=LIST_CAP)
+        fetched = time.monotonic() - t0
+        t0 = time.monotonic()
+        mgr._refresh_instances(_Canned(listed))
+        mgr._compose(['members', 'instances'])
+        ours = time.monotonic() - t0
+        assert ours < 3.0, ours
+        assert fetched + ours < 10, (fetched, ours)
+
+        # the metrics of every member: parsed in well under a second
+        texts = [mgr._client.text(api_path('metrics'), target=m) for m in list(big.members)]
+        t0 = time.perf_counter()
+        parsed = sum(len(im.parse_metrics(t)) for t in texts)
+        took = time.perf_counter() - t0
+        assert parsed == sum(1 for i in big.instances.values() if i['status'] == 'Running')
+        assert took < 1.0, took
+
+        # a history for every running guest and member, a few KB each
+        for _ in range(3):
+            mgr._last_feed = 0
+            mgr._compose(['metrics'])
+        held = mgr._guest_history._rings
+        assert len(held) == parsed and len(mgr._node_history) == MEMBERS
+        size = sum(r.vals.itemsize * len(r.vals) + r.epoch.itemsize * len(r.epoch)
+                   + r.count.itemsize * len(r.count) for pair in held.values() for r in pair)
+        assert size / len(held) < 6000 and size < 100 << 20
+    finally:
+        mgr.stop()

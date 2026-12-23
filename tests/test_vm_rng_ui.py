@@ -290,6 +290,22 @@ def test_runtime_an_xcpng_pool_has_no_rng_card(open_app):
     assert app.page.locator('[data-rng-card]').count() == 0
 
 
+def test_runtime_an_incus_cluster_has_no_rng_card(open_app):
+    # LW Dec 2026 (#542) - rng0 is a key of qemu-server: the card asks isPveCluster, so Incus has none
+    # either, and an Incus guest has no Proxmox VE configuration to open in the first place (the guest
+    # list offers its power actions only, test_incus_guest_tools_ui.py)
+    app = open_app(clusters=[dict(CLUSTER, cluster_type='incus')])
+    page = app.page
+    page.get_by_text('Testi').first.click()
+    page.locator('button', has_text='Resources').first.click()
+    page.get_by_text('web01').first.wait_for(timeout=5000)
+    page.wait_for_timeout(300)
+    assert page.locator('[data-resource-table] button[title="Configuration"]').count() == 0
+    assert page.locator('[data-rng-card]').count() == 0
+    assert not [c for c in app.server.calls if c[0] != 'GET' and '/qemu/100/' in c[1]]
+    assert not app.errors, app.errors
+
+
 # --- the source --------------------------------------------------------------------------------
 
 def test_every_rng_string_is_in_all_nine_languages():

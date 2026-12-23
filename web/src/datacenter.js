@@ -2130,7 +2130,7 @@
         }
 
         // Datacenter Tab Component
-        function DatacenterTab({ clusterId, addToast, initialSection, onSectionShown, crDc }) {
+        function DatacenterTab({ clusterId, addToast, initialSection, onSectionShown, crDc, summaryOnly }) {
             const { t } = useTranslation();
             const { getAuthHeaders, user, haReadOnly } = useAuth();
             const { isCorporate, isCorpRedesigned } = useLayout();
@@ -2537,6 +2537,9 @@
                 { id: 'ceph', labelKey: 'ceph', icon: Icons.Database, descKey: 'ceph' },
                 { id: 'metricserver', labelKey: 'metricServer', icon: Icons.BarChart, descKey: 'metricserver' },
             ].filter(Boolean);
+            // LW Dec 2026 - an Incus cluster has the summary here (it comes first) and none of the Proxmox VE sections (#542)
+            if (summaryOnly) sections.splice(1);
+            useEffect(() => { if (summaryOnly && activeSection !== 'summary') setActiveSection('summary'); }, [summaryOnly, activeSection]);
 
             const storageTypes = [
                 { id: 'dir', label: 'Directory', icon: '📁' },
@@ -3870,6 +3873,11 @@
             // LW Nov 2026 - the redesigned summary draws from what the dashboard holds: it does not wait for the reads below.
             // Another section still waits for them, with the section list kept so the summary stays one click away
             const crSummary = isCorpRedesigned && !!crDc;
+            // LW Dec 2026 - the classic summary of an Incus cluster (#542): no quorum figure, and counts of a guest
+            // list that was not read are no zeros
+            const dcIncusNoQuorum = !!dcStatus && dcStatus.cluster?.cluster_type === 'incus' && !dcStatus.cluster?.standalone
+                && typeof dcStatus.cluster?.quorate !== 'boolean';
+            const dcGuestCount = (n) => (dcStatus && dcStatus.guests_unread ? '-' : (n || 0));
             if (loading && crSummary && activeSection !== 'summary' && activeSection !== 'ocfs2') {
                 return (
                     <div className="flex gap-0" data-cr-dc-wait="">
@@ -4049,6 +4057,17 @@
                                 <div className="grid grid-cols-2 gap-6">
                                     <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-6">
                                         <h3 className="text-lg font-semibold mb-4 text-green-400">Status</h3>
+                                        {/* LW Dec 2026 - an Incus cluster has no corosync quorum (null): not known, not lost (#542) */}
+                                        {dcIncusNoQuorum ? (<>
+                                        <div className="flex items-center justify-center" data-dc-quorum="na">
+                                            <div className="w-20 h-20 rounded-full flex items-center justify-center text-3xl bg-gray-500/20 text-gray-400" title={t('crDcQuorumIncusWhy')}>
+                                                -
+                                            </div>
+                                        </div>
+                                        <p className="text-center mt-4 text-sm text-gray-400" title={t('crDcQuorumIncusWhy')}>
+                                            {`${dcStatus.cluster?.name} | ${t('crDcQuorate')}: ${t('unavailable')}`}
+                                        </p>
+                                        </>) : (<>
                                         <div className="flex items-center justify-center">
                                             <div className={`w-20 h-20 rounded-full flex items-center justify-center text-3xl ${dcStatus.cluster?.standalone ? 'bg-blue-500/20 text-blue-400' : dcStatus.cluster?.quorate ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'}`}>
                                                 {dcStatus.cluster?.standalone ? '●' : dcStatus.cluster?.quorate ? '✓' : '✗'}
@@ -4059,6 +4078,7 @@
                                                 ? `${dcStatus.cluster?.name} | Standalone Node`
                                                 : `${dcStatus.cluster?.name} | Quorate: ${dcStatus.cluster?.quorate ? 'Yes' : 'No'}`}
                                         </p>
+                                        </>)}
                                     </div>
                                     <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-6">
                                         <h3 className="text-lg font-semibold mb-4">Nodes</h3>
@@ -4071,19 +4091,21 @@
 
                                 <div className="bg-proxmox-card border border-proxmox-border rounded-xl p-6">
                                     <h3 className="text-lg font-semibold mb-4 text-cyan-400">Guests</h3>
+                                    {/* LW Dec 2026 - an instance list that was not read is no cluster without guests (#542) */}
+                                    {dcStatus.guests_unread && <p className="text-xs text-gray-400 mb-3" data-dc-guests-unread="">{t('incusGuestsUnread')}</p>}
                                     <div className="grid grid-cols-2 gap-6">
                                         <div>
                                             <h4 className="font-medium mb-3">Virtual Machines</h4>
                                             <div className="space-y-2 text-sm">
-                                                <div className="flex justify-between"><span className="text-green-400">● Running</span><span>{dcStatus.guests?.vms?.running || 0}</span></div>
-                                                <div className="flex justify-between"><span className="text-gray-400">○ Stopped</span><span>{dcStatus.guests?.vms?.stopped || 0}</span></div>
+                                                <div className="flex justify-between"><span className="text-green-400">● Running</span><span>{dcGuestCount(dcStatus.guests?.vms?.running)}</span></div>
+                                                <div className="flex justify-between"><span className="text-gray-400">○ Stopped</span><span>{dcGuestCount(dcStatus.guests?.vms?.stopped)}</span></div>
                                             </div>
                                         </div>
                                         <div>
                                             <h4 className="font-medium mb-3">LXC Container</h4>
                                             <div className="space-y-2 text-sm">
-                                                <div className="flex justify-between"><span className="text-green-400">● Running</span><span>{dcStatus.guests?.containers?.running || 0}</span></div>
-                                                <div className="flex justify-between"><span className="text-gray-400">○ Stopped</span><span>{dcStatus.guests?.containers?.stopped || 0}</span></div>
+                                                <div className="flex justify-between"><span className="text-green-400">● Running</span><span>{dcGuestCount(dcStatus.guests?.containers?.running)}</span></div>
+                                                <div className="flex justify-between"><span className="text-gray-400">○ Stopped</span><span>{dcGuestCount(dcStatus.guests?.containers?.stopped)}</span></div>
                                             </div>
                                         </div>
                                     </div>

@@ -162,7 +162,7 @@ def test_the_mounts(dash):
             "                                <QnetdHostsPanel t={t} addToast={addToast} getAuthHeaders={getAuthHeaders} />") in modal
     heading = _dash_parts(dash)[0]
     assert '<QdeviceSetupButton' in heading and 'onChanged={() => fetchQdevice(selectedCluster.id)}' in heading
-    assert "q={selectedCluster.cluster_type === 'xcpng' ? null : qdeviceByCluster[selectedCluster.id]}" in heading
+    assert "q={!isPveCluster(selectedCluster) ? null : qdeviceByCluster[selectedCluster.id]}" in heading
     # both QDevice views know their cluster and read it again after a removal
     for cid in ('selectedSidebarQdevice', 'qdeviceOpen'):
         assert f'clusterId={{{cid}}}' in dash and f'onChanged={{() => fetchQdevice({cid})}}' in dash

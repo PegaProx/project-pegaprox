@@ -59,7 +59,8 @@
             const names = crUpdNodeNames(metrics);
             const out = { kind, state: 'loading', entry: null, rows: [], pbs: [], total: null, withUpdates: null, upToDate: null,
                           failed: [], missing: [], kernel: null, security: null, checkedAt: null, stale: false, rolling: null };
-            if (kind === 'esxi') out.state = 'unsupported';
+            // LW Dec 2026 - an Incus member is not updated from PegaProx in phase 1 (#542)
+            if (kind === 'esxi' || kind === 'incus') out.state = 'unsupported';
             else if (!ov) out.state = 'loading';
             else if (ov.state === 'forbidden') out.state = 'forbidden';
             else if (ov.state !== 'ok' || !ov.body || !Array.isArray(ov.body.hosts) || !Array.isArray(ov.body.clusters)) out.state = 'unread';
@@ -457,6 +458,7 @@
         // a short "why not" for a disabled control
         function crUpdWhy(t, x) {
             if (x.kind === 'esxi') return t('crUpdWhyEsxi');
+            if (x.kind === 'incus') return t('incusUpdatesNa');
             if (x.standby) return t('crUpdWhyStandby');
             if (!x.may) return t('crUpdWhyPerm');
             if (x.confined) return t('crUpdWhyConfined');
@@ -1647,6 +1649,7 @@
                 setSched(await crDcGet(authFetch, `${base}/updates/schedule`));
             };
             const readHistory = async () => {
+                if (kind === 'incus') return;
                 if (!canView) { setHist({ state: 'forbidden' }); return; }
                 setHist(h => (h ? { ...h, busy: true } : { busy: true }));
                 const r = await crDcGet(authFetch, `${base}/updates/rolling/history`);
@@ -1684,6 +1687,8 @@
                 p.timer = setTimeout(loop, p.active ? CR_UPD.pollActive : CR_UPD.pollIdle);
             };
             useEffect(() => {
+                // the routes of updates and rolling runs refuse an Incus cluster: nothing to read
+                if (kind === 'incus') return undefined;
                 const p = poll.current;
                 p.gone = false;
                 readOverview();
@@ -1998,11 +2003,11 @@
             const pickTab = (id) => setTab({ 'upd-nodes': 'nodes', 'upd-history': 'history', 'upd-guests': 'guests' }[id] || 'nodes');
             const goHistory = () => { pickTab('upd-history'); setTimeout(() => { const el = document.querySelector('[data-cr-tab="upd-history"]'); if (el) el.focus(); }, 0); };
 
-            if (kind === 'esxi') {
+            if (kind === 'esxi' || kind === 'incus') {
                 return (
-                    <div className="cr-dash cr-upd" data-cr-updates="" data-cr-upd-state="unsupported">
+                    <div className="cr-dash cr-upd" data-cr-updates="" data-cr-upd-state="unsupported" data-cr-upd-kind={kind}>
                         <CrPageHeader icon={<Icons.Download />} title={t('updateManager')} sub={clusterLabel(c)} />
-                        <div className="cr-panel cr-empty"><Icons.Download className="w-6 h-6" /><p>{t('crUpdWhyEsxi')}</p></div>
+                        <div className="cr-panel cr-empty"><Icons.Download className="w-6 h-6" /><p>{t(kind === 'incus' ? 'incusUpdatesNa' : 'crUpdWhyEsxi')}</p></div>
                     </div>
                 );
             }

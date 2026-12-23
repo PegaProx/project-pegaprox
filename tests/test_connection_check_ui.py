@@ -106,7 +106,7 @@ def test_every_class_is_in_the_static_tailwind_build(modal, dash):
 
 
 def test_the_menu_and_the_button_respect_the_standby_and_the_type(dash):
-    menu = dash[dash.index("...(cluster.cluster_type === 'xcpng' ? [] : ["):]
+    menu = dash[dash.index("...(!isPveCluster(cluster) ? [] : ["):]
     menu = menu[:menu.index(']),') + 3]
     # perm: can() keeps only what reads on a read-only standby (contexts.js)
     assert "perm: 'cluster.config'" in menu and 'setConnCheckCluster(cluster)' in menu
@@ -158,6 +158,8 @@ REPORT = {
     ],
 }
 XCP = dict(CLUSTER, id='x1', name='Pool', display_name='Pool', cluster_type='xcpng')
+# LW Dec 2026 - an Incus cluster has no check of its own yet (#542): no button, no menu entry
+INCUS = dict(CLUSTER, id='i1', name='Lab', display_name='Lab', cluster_type='incus')
 
 
 def _shot(app, name):
@@ -253,7 +255,7 @@ def test_runtime_a_refusal_shows_the_servers_words(open_app):
 @pytest.mark.parametrize('layout', ['corporate', 'modern'])
 def test_runtime_nothing_to_click_on_a_standby_for_a_viewer_or_for_xcpng(open_app, layout):
     for kw in ({'role': 'standby', 'clusters': [CLUSTER]}, {'role': 'standalone', 'admin': False, 'clusters': [CLUSTER]},
-               {'role': 'standalone', 'clusters': [XCP]}):
+               {'role': 'standalone', 'clusters': [XCP]}, {'role': 'standalone', 'clusters': [INCUS]}):
         app = open_app(layout=layout, **kw)
         page = app.page
         name = kw['clusters'][0]['name']

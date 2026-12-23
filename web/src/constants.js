@@ -19,6 +19,19 @@
         // the value typed at add time and is not unique across clusters.
         const clusterLabel = (c) => (c && (c.display_name || c.name || c.id)) || '';
 
+        // LW Dec 2026 - the kind of a cluster entry: proxmox, xcpng, esxi or incus (#542). What only
+        // Proxmox VE has asks isPveCluster(), so a kind added later starts without it
+        const clusterKind = (c) => (c ? (c.cluster_type || 'proxmox') : '');
+        const isPveCluster = (c) => clusterKind(c) === 'proxmox';
+        const CLUSTER_KIND_LABELS = { proxmox: 'Proxmox', xcpng: 'XCP-ng', esxi: 'ESXi', incus: 'Incus' };
+        const clusterKindLabel = (c) => CLUSTER_KIND_LABELS[clusterKind(c)] || clusterKind(c);
+        // the kinds the create entries were there for; an Incus cluster has no create path yet
+        const clusterCreatesGuests = (c) => ['proxmox', 'xcpng', 'esxi'].includes(clusterKind(c));
+        // and the kinds that do more with a guest or a node than read it and switch it on and off:
+        // console, settings, migrate, clone, delete, snapshots, tags, maintenance, updates, reboot.
+        // An Incus cluster has the power actions only so far, the rest answers NOT_ON_INCUS
+        const clusterHasTools = (c) => ['proxmox', 'xcpng', 'esxi'].includes(clusterKind(c));
+
         // LW Nov 2026 (#1228) - a drag that starts in a dialog (selecting what was typed in a
         // field) and ends on its backdrop makes the browser click the nearest element holding
         // both ends, the backdrop, and the backdrops close their dialogs on click, with all

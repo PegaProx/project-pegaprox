@@ -345,6 +345,11 @@ EXITS = {
     ('pegaprox/api/pbs.py', 'auto_attach_pbs_to_clusters', 'socket'): (1, 'read'),
     ('pegaprox/api/pbs.py', 'storage_preflight', 'socket'): (2, 'read'),
     ('pegaprox/api/pbs.py', 'storage_preflight', 'http-session'): (1, 'login'),
+    # Incus: the client's session asks the guard, the certificate probe only reads; the
+    # TLS socket is for the console relays still to come, which give it their verdict
+    ('pegaprox/core/incus_client.py', 'IncusClient._build', 'http-session'): (1, 'guard'),
+    ('pegaprox/core/incus_client.py', 'probe_certificate', 'socket'): (1, 'read'),
+    ('pegaprox/core/incus_client.py', 'IncusClient.open_tls_socket', 'socket'): (1, 'unused'),
     # BMC
     ('pegaprox/core/redfish.py', 'read_node_bmc_redfish._get', 'http-direct'): (1, 'read'),
     # SSH to nodes: the subprocess ladder goes through node_cmd, the paramiko one through
@@ -558,13 +563,14 @@ def test_the_inventory_counts_what_the_report_says():
     # own that the OCFS2 kernel check reboots through as well, the socket with a connect
     # timeout the keyboard-interactive way of xhm._connect_ssh dials for its Transport, the frames
     # of the group's virtual IP on a link of this host, and the probe of whether a cluster's hosts
-    # answer at all that Site Recovery asks before it calls a site away: 254 calls out of this
-    # process, 162 (function, kind) pairs in 147 functions; 44 of them guarded at the
+    # answer at all that Site Recovery asks before it calls a site away, and the Incus client's
+    # session, its certificate probe and its TLS socket: 257 calls out of this
+    # process, 165 (function, kind) pairs in 150 functions; 45 of them guarded at the
     # exit and 88 execs on a client from a guarded factory. No route relies on the write gate
     # alone any more
-    assert sum(n for n, _v in EXITS.values()) == 254 and len(EXITS) == 162
-    assert len({(f, q) for f, q, _k in EXITS}) == 147
-    assert by['guard'] == 44 and by['client'] == 88
+    assert sum(n for n, _v in EXITS.values()) == 257 and len(EXITS) == 165
+    assert len({(f, q) for f, q, _k in EXITS}) == 150
+    assert by['guard'] == 45 and by['client'] == 88
 
 
 @pytest.mark.parametrize('key', sorted(k for k, v in EXITS.items() if v[1] == 'guard'),
@@ -960,6 +966,12 @@ AUTOMATIONS = {
     ('pegaprox/core/v2p.py', '_full_check_disk'): (2, 'read'),
     ('pegaprox/core/vmware.py', 'load_vmware_servers'): (1, 'read'),
     ('pegaprox/core/xcpng.py', 'XcpngManager.start'): (1, 'confirm'),
+    # the loop of an Incus manager: GETs of members, instances, metrics, and the vmid map
+    # in our own database; nothing it runs changes a cluster in phase 1 (#542)
+    ('pegaprox/core/incus.py', 'IncusCore.start'): (1, 'read'),
+    # and the follower of an operation a user started: /wait on it, a GET of its guest, the
+    # audit line of one that failed. The write itself went out in the request
+    ('pegaprox/core/incus_tasks.py', 'IncusTasksMixin._spawn_follower'): (1, 'read'),
     ('pegaprox/core/xcpng.py', 'XcpngManager.start_node_update'): (1, 'job'),
     # the thread fallback and the greenlets of a fan-out with a whole deadline, both on the carried tasks
     ('pegaprox/utils/concurrent.py', 'run_per_node'): (2, 'carry'),

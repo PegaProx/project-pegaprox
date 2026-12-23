@@ -829,7 +829,7 @@ def test_adding_a_cluster_starts_one_check_in_the_background(api, seed, admin, m
         def start(self):
             pass
 
-    monkeypatch.setattr(clusters_api, 'PegaProxManager', _Mgr)
+    monkeypatch.setattr('pegaprox.core.manager.PegaProxManager', _Mgr)
     monkeypatch.setattr(clusters_api, 'save_config', lambda: None)
     r = api.as_user(admin).post('/api/clusters', json={'name': 'new', 'host': A, 'user': 'root@pam',
                                                        'pass': 'pw'})
@@ -943,7 +943,7 @@ def reconfigure(api, seed, db, monkeypatch):
         def start(self):
             pass
 
-    monkeypatch.setattr(clusters_api, 'PegaProxManager', _NewMgr)
+    monkeypatch.setattr('pegaprox.core.manager.PegaProxManager', _NewMgr)
     monkeypatch.setattr(clusters_api, 'save_config', lambda: None)
     api.set_manager(CID, _OldMgr())
     db.save_node_credential(CID, 'pve2', PW_B, 'alice')

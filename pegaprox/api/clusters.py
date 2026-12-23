@@ -5,7 +5,9 @@ import copy
 import json
 import logging
 import re
+import secrets
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from flask import Blueprint, jsonify, request
@@ -31,7 +33,10 @@ from pegaprox.utils.realtime import broadcast_sse, broadcast_update, push_immedi
 from pegaprox.core.config import load_config, save_config, save_cluster_row
 from pegaprox.core.manager import PegaProxManager, ha_cache_node_status, management_token_form
 from pegaprox.core.manager import hold_paused
-from pegaprox.core.xcpng import XcpngManager, XENAPI_AVAILABLE
+from pegaprox.core.xcpng import XENAPI_AVAILABLE
+from pegaprox.core.managers import build_manager, cluster_type_of, known_type, CLUSTER_TYPES
+from pegaprox.core import incus_client, incus_identity
+from pegaprox.core.incus_client import IncusClient, IncusError
 from pegaprox.utils.sanitization import bounded_list, validate_ssh_user, validate_host_address, dns_suffix
 from pegaprox.utils.sanitization import task_ref_ok
 from pegaprox.api.helpers import (load_server_settings, get_connected_manager, check_cluster_access,
@@ -40,6 +45,7 @@ from pegaprox.api.helpers import (load_server_settings, get_connected_manager, c
 from pegaprox.api.helpers import caller_guest_nodes, unread_failure
 from pegaprox.api.helpers import pve_read_failed, pve_unreachable
 from pegaprox.api.helpers import cluster_paused, paused_refusal
+from pegaprox.api.helpers import caller_acts_as_admin
 
 # MK: this used to be 200 lines down in the monolith, good luck finding anything there
 bp = Blueprint('clusters', __name__)
@@ -326,8 +332,19 @@ def add_cluster():
 
     MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name} where the
     cluster list shows the caller that entry, when the Proxmox VE cluster is configured
-    already: told by its cluster id (PVE 9.3+)."""
+    already: told by its cluster id (PVE 9.3+). cluster_type is proxmox (the default),
+    xcpng or incus, any other is 400 UNKNOWN_CLUSTER_TYPE. An Incus cluster takes name,
+    host, api_port (8443) and trust_token, or enrol_id and server_fingerprint from
+    POST /api/clusters/incus/probe (_add_incus_cluster)."""
     data = request.json
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Expected a JSON object'}), 400
+    cluster_type = cluster_type_of(data)
+    refused = _cluster_type_refusal(cluster_type)
+    if refused:
+        return refused
+    if cluster_type == 'incus':
+        return _add_incus_cluster(data)
 
     # Validate required fields
     required = ['name', 'host', 'user']
@@ -358,7 +375,6 @@ def add_cluster():
 
     # Generate unique ID
     cluster_id = str(uuid.uuid4())[:8]
-    cluster_type = data.get('cluster_type', 'proxmox')
 
     # the manager below is built from this body and started: no HA settings from it (#625)
     data['ha_settings'] = _ha_settings_for_new_cluster()
@@ -366,16 +382,14 @@ def add_cluster():
     # Create config
     config = PegaProxConfig(data)
 
-    # MK Mar 2026: dispatch to correct manager based on cluster type
+    if cluster_type == 'xcpng' and not XENAPI_AVAILABLE:
+        return jsonify({'error': 'XenAPI library not installed. Run: pip install XenAPI'}), 400
+    manager = build_manager(cluster_id, config, cluster_type)
     if cluster_type == 'xcpng':
-        if not XENAPI_AVAILABLE:
-            return jsonify({'error': 'XenAPI library not installed. Run: pip install XenAPI'}), 400
-        manager = XcpngManager(cluster_id, config)
         if not manager.connect():
             error_detail = manager.connection_error or 'Failed to connect to XCP-ng pool'
             return jsonify({'error': f'Failed to connect: {error_detail}'}), 400
     else:
-        manager = PegaProxManager(cluster_id, config)
         # Test connection - MK: return actual error instead of generic message (#88)
         if not manager.connect_to_proxmox():
             error_detail = manager.connection_error or 'Failed to connect to Proxmox cluster'
@@ -387,22 +401,19 @@ def add_cluster():
     # MK Dec 2026 - the same cluster under a second entry, by the id PVE 9.3 gives it. Two
     # adds of one cluster connect side by side, so the check and the entry go together
     with _adding:
-        if cluster_type != 'xcpng':
+        if cluster_type == 'proxmox':
             refused = _already_added_refusal(manager)
             if refused:
                 return refused
         manager.start()
         cluster_managers[cluster_id] = manager
 
-    # Save configuration - also store cluster_type in db
+    # the row carries the type the manager has
     save_config()
-    if cluster_type != 'proxmox':
-        db = get_db()
-        db.update_cluster(cluster_id, {'cluster_type': cluster_type})
 
     # Audit log
-    type_label = 'XCP-ng' if cluster_type == 'xcpng' else 'Proxmox'
-    log_audit(request.session['user'], 'cluster.added', f"Added {type_label} cluster: {data.get('name')} ({data.get('host')})")
+    log_audit(request.session['user'], 'cluster.added',
+              f"Added {_TYPE_LABELS[cluster_type]} cluster: {data.get('name')} ({data.get('host')})")
 
     result = {'id': cluster_id, 'message': 'Cluster added successfully'}
     # NS: let frontend know if we auto-created an API token (#110)
@@ -415,6 +426,517 @@ def add_cluster():
         node_creds.check_in_background(cluster_id)
         result['node_check'] = True
     return jsonify(result), 201
+
+
+_TYPE_LABELS = {'proxmox': 'Proxmox', 'xcpng': 'XCP-ng', 'incus': 'Incus'}
+
+
+def _cluster_type_refusal(ctype):
+    """400 UNKNOWN_CLUSTER_TYPE for a type PegaProx has no manager for. It built a Proxmox
+    VE manager for any of them before, and stored it under that type."""
+    if known_type(ctype):
+        return None
+    return jsonify({'error': 'Unknown cluster type', 'code': 'UNKNOWN_CLUSTER_TYPE',
+                    'cluster_types': list(CLUSTER_TYPES)}), 400
+
+
+# --- Incus (#542) -------------------------------------------------------------------------------
+#
+# MK Dec 2026 - an Incus cluster is added with a trust token (`incus config trust add pegaprox`
+# on a member), or, the manual way, by trusting the certificate PegaProx shows
+# (`incus config trust add-certificate`) once the admin confirmed the fingerprint of the server
+# certificate the probe saw. Either way PegaProx dials the host the admin typed and pins the
+# certificate it found there. The token goes to no one but the server whose certificate it
+# names, and is neither stored, logged nor answered; the key of PegaProx's certificate never
+# leaves this process but sealed into the database.
+
+INCUS_NAME_MAX = 100
+# the manual way: the certificate a probe made, until the add takes it (bound to the caller)
+INCUS_PENDING_TTL = 1800
+INCUS_PENDING_MAX = 64
+INCUS_PENDING_PER_USER = 4
+# token addresses probed for fallback hosts, at most (3 s each)
+INCUS_ADDRESSES_MAX = 8
+_incus_pending = {}
+_incus_pending_lock = threading.Lock()
+
+
+def _incus_answer(e, status=400, secrets_=()):
+    """The answer to an Incus call that failed (an IncusError): its text, scrubbed once more
+    of the token, and its code. A refusal of the HA or federation guard is no such error and
+    goes on to its own handler."""
+    return jsonify({'error': incus_client.scrub(e.message, secrets_), 'code': e.code}), status
+
+
+def _incus_target(data, host=None, port=None):
+    """(host, port, None) of the Incus server a body names, or (None, None, error). The SSRF
+    rule of the PBS probe: no link-local or metadata address, loopback for an admin only."""
+    host = data.get('host', host)
+    port = data.get('api_port', data.get('port', port))
+    if not isinstance(host, str) or not incus_client.valid_host(host.strip()):
+        return None, None, (jsonify({'error': 'host must be a host name or an IP address'}), 400)
+    host = incus_client.bare_host(host.strip())
+    if port in (None, ''):
+        port = incus_client.DEFAULT_PORT
+    if not _port_number(port):
+        return None, None, (jsonify({'error': 'api_port must be a port number'}), 400)
+    why = incus_client.target_refusal(host, allow_loopback=caller_acts_as_admin())
+    if why:
+        return None, None, (jsonify({'error': why, 'code': 'INCUS_BAD_HOST'}), 400)
+    return host, int(port), None
+
+
+def _port_number(value):
+    return (not isinstance(value, bool) and bool(re.fullmatch(r'[0-9]{1,5}', str(value).strip()))
+            and 1 <= int(value) <= 65535)
+
+
+def _incus_name_error(name):
+    if not isinstance(name, str) or not name.strip():
+        return jsonify({'error': 'Missing required field: name'}), 400
+    if len(name.strip()) > INCUS_NAME_MAX or any(ord(c) < 32 or c == '\x7f' for c in name):
+        return jsonify({'error': f'name must be text of {INCUS_NAME_MAX} characters at most'}), 400
+    return None
+
+
+def _ssh_port_error(data):
+    if data.get('ssh_port') in (None, ''):
+        data.pop('ssh_port', None)
+        return None
+    port = data['ssh_port']
+    if not _port_number(port):
+        return jsonify({'error': 'ssh_port must be a port number'}), 400
+    data['ssh_port'] = int(port)
+    return None
+
+
+def _incus_added_already(fingerprint, exclude=None):
+    """The Incus clusters configured here other than `exclude` that are pinned to this
+    server certificate, as (cluster_id, name): the members of a cluster share it."""
+    if not incus_identity.normalize_fingerprint(fingerprint):
+        return []
+    return [(cid, mgr.config.name) for cid, mgr in list(cluster_managers.items())
+            if cid != exclude and getattr(mgr, 'cluster_type', None) == 'incus'
+            and incus_identity.same_fingerprint(getattr(mgr, 'server_fingerprint', ''), fingerprint)]
+
+
+def _incus_added_refusal(fingerprint, exclude=None):
+    """409 cluster_already_added when an Incus cluster with this certificate is configured
+    already, named only to a caller the cluster list shows it to (_already_added_refusal)."""
+    same = _incus_added_already(fingerprint, exclude)
+    if not same:
+        return None
+    seen = [(cid, name) for cid, name in same if _caller_lists(cid)]
+    if not seen:
+        return jsonify({'error': 'This Incus cluster is added already, under an entry an administrator '
+                                 'can tell you about', 'code': 'cluster_already_added'}), 409
+    cid, name = seen[0]
+    return jsonify({'error': f"This Incus cluster is added already, as '{name}'",
+                    'code': 'cluster_already_added', 'existing_cluster': {'id': cid, 'name': name}}), 409
+
+
+def _incus_identity_of(result):
+    """The identity of an EnrolResult, in the shape of db.incus_get_identity."""
+    return {'cert_name': result.cert_name, 'client_cert_pem': result.identity.cert_pem,
+            'client_key_pem': result.identity.key_pem, 'server_cert_pem': result.server_cert_pem,
+            'server_fingerprint': result.server_fingerprint, 'restricted': bool(result.restricted),
+            'projects': list(result.projects or [])}
+
+
+def _incus_save_identity(cluster_id, ident, commit=True):
+    get_db().incus_save_identity(cluster_id, ident['client_cert_pem'], ident['client_key_pem'],
+                                 ident['server_cert_pem'], ident['server_fingerprint'],
+                                 cert_name=ident.get('cert_name', ''), restricted=ident.get('restricted'),
+                                 projects=ident.get('projects') or (), commit=commit)
+
+
+def _incus_settle(commit):
+    """MK Dec 2026 - the end of the transaction an identity written without its commit opened
+    (_incus_save_identity commit=False): the cluster row's write commits the two together, a
+    failure rolls both back. Committed one after the other, a stop between the two left a new
+    certificate and pin beside the old address and settings. True when that worked."""
+    conn = get_db().conn
+    try:
+        if not commit:
+            conn.rollback()
+        elif conn.in_transaction:
+            conn.commit()
+        return True
+    except Exception as e:
+        logging.error(f"[INCUS] the identity and the row of a cluster could not be "
+                      f"{'committed' if commit else 'rolled back'}: {type(e).__name__}")
+        return False
+
+
+def _incus_cert_in_use(manager):
+    """True when a manager entered here, other than `manager`, holds its client certificate."""
+    fp = getattr(manager, 'client_fingerprint', '') or ''
+    if not fp:
+        return False
+    return any(m is not manager and getattr(m, 'cluster_type', None) == 'incus'
+               and incus_identity.same_fingerprint(getattr(m, 'client_fingerprint', '') or '', fp)
+               for m in list(cluster_managers.values()))
+
+
+def _incus_drop(manager):
+    """A manager an add or re-enrol built and does not keep: its certificate leaves the
+    trust store again (best effort), its connection is closed. A certificate a cluster
+    entered here holds stays: taking it back would lock that cluster out."""
+    try:
+        if _incus_cert_in_use(manager):
+            logging.warning("[INCUS] the certificate of a refused cluster is held by a cluster added here, "
+                            "it stays in the trust store")
+        else:
+            manager.forget_identity()
+    except Exception as e:
+        logging.warning(f"[INCUS] could not take back the certificate of a refused cluster: "
+                        f"{incus_client.scrub(e)}")
+    manager.disconnect()
+
+
+def _incus_restore_identity(cluster_id, ident):
+    """The identity a cluster had before a re-enrol that is not kept, stored again (none
+    stored when it had none). True when that worked."""
+    try:
+        if ident and ident.get('client_cert_pem') and ident.get('client_key_pem'):
+            _incus_save_identity(cluster_id, ident)
+        else:
+            get_db().incus_delete_identity(cluster_id)
+        return True
+    except Exception as e:
+        logging.error(f"[INCUS] the old certificate of {_sl(cluster_id)} could not be stored again: "
+                      f"{type(e).__name__}")
+        return False
+
+
+def _incus_holds_identity(cluster_id, fingerprint):
+    """True when the identity stored for the cluster is the one of `fingerprint`, or the
+    stored one cannot be read (a certificate that may be in use is not taken back)."""
+    try:
+        got = get_db().incus_get_identity(cluster_id)
+    except Exception:
+        return True
+    return bool(got) and incus_identity.same_fingerprint(
+        incus_identity.fingerprint(got['client_cert_pem']), fingerprint or '')
+
+
+def _incus_take_back(ident, host, port, cluster_id):
+    """Best effort, for a cluster that is not set up after all once its certificate was
+    trusted: the certificate leaves the trust store again, with itself."""
+    try:
+        with IncusClient(host, port, ident['client_cert_pem'], ident['client_key_pem'], ident['server_cert_pem'],
+                         cluster_id=cluster_id) as client:
+            incus_identity.forget(client)
+    except Exception as e:
+        logging.warning(f"[INCUS] could not take back the certificate of a cluster that was not set up: "
+                        f"{incus_client.scrub(e)}")
+
+
+def _incus_fallback_hosts(addresses, host, port, fingerprint):
+    """The token addresses that answer with the pinned certificate, as fallback hosts
+    ('host', or 'host:port' on another port), and what each said, for the admin."""
+    if not addresses:
+        return [], []
+    rows = incus_identity.check_addresses(list(addresses)[:INCUS_ADDRESSES_MAX], fingerprint, timeout=3.0,
+                                          allow_loopback=caller_acts_as_admin())
+    hosts = []
+    for r in rows:
+        if not r['ok'] or (r['host'], r['port']) == (host, port):
+            continue
+        hosts.append(r['host'] if r['port'] == port else f"{incus_client.url_host(r['host'])}:{r['port']}")
+    return hosts[:32], rows
+
+
+def _incus_config(data, host, port, cert_name, fallback_hosts, kept=None):
+    """The PegaProxConfig body of an Incus cluster: what the add or the re-configure
+    takes from the request, the rest from `kept` (the old config) or the defaults. No
+    password, no API token, no HA: the certificate is the login."""
+    cfg = dict(kept or {})
+    cfg.update({
+        'name': data['name'].strip() if isinstance(data.get('name'), str) else cfg.get('name', ''),
+        'host': host, 'api_port': port, 'user': cert_name, 'pass': '',
+        'cluster_type': 'incus', 'ssl_verification': True, 'fallback_hosts': list(fallback_hosts),
+        'api_token_user': '', 'api_token_secret': '', 'ha_enabled': False, 'ha_settings': {},
+        'transfer_network': '',
+    })
+    for key in ('ssh_user', 'ssh_port', 'ssh_disabled', 'check_interval', 'node_ui_suffix'):
+        if key in data:
+            cfg[key] = data[key]
+    if isinstance(data.get('ssh_key'), str) and data['ssh_key'].strip():
+        cfg['ssh_key'] = data['ssh_key']
+    cfg.setdefault('dry_run', True)
+    cfg.setdefault('auto_migrate', False)
+    return cfg
+
+
+def _incus_settings_error(data):
+    """The SSH, interval and link settings of an Incus body, normalised in place."""
+    if 'ssh_disabled' in data and type(data['ssh_disabled']) is not bool:
+        return jsonify({'error': 'ssh_disabled must be a boolean'}), 400
+    return (_ssh_user_error(data) or _ssh_port_error(data) or _check_interval_error(data)
+            or _node_ui_suffix_error(data))
+
+
+def _incus_body_error(data):
+    return _incus_name_error(data.get('name')) or _incus_settings_error(data)
+
+
+def _incus_pending_for(enrol_id, user, claim=False):
+    """The certificate a probe made for `user` under this id, None when there is none
+    (any more). claim takes it out of the pending ones in the same step: two adds with one
+    enrol_id would both build a manager on that certificate, and the one refused as the
+    duplicate would take it out of the trust store under the other."""
+    now = time.monotonic()
+    with _incus_pending_lock:
+        for key in [k for k, v in _incus_pending.items() if now - v['at'] > INCUS_PENDING_TTL]:
+            _incus_pending.pop(key, None)
+        got = _incus_pending.get(enrol_id) if isinstance(enrol_id, str) else None
+        if got is None or got['user'] != user:
+            return None
+        if claim:
+            _incus_pending.pop(enrol_id, None)
+        return got
+
+
+def _incus_pending_touch(enrol_id, user, host, port):
+    """The pending certificate of an earlier probe of `user`, its host, port and time set
+    anew, in one step under the lock; None when there is none (any more). Looked up and
+    updated apart, an add could claim it in between and the probe put it back for a second
+    add to claim."""
+    now = time.monotonic()
+    with _incus_pending_lock:
+        for key in [k for k, v in _incus_pending.items() if now - v['at'] > INCUS_PENDING_TTL]:
+            _incus_pending.pop(key, None)
+        got = _incus_pending.get(enrol_id) if isinstance(enrol_id, str) else None
+        if got is None or got['user'] != user:
+            return None
+        got.update(host=host, port=port, at=now)
+        return got
+
+
+def _incus_release_pending(enrol_id, pending):
+    """A claimed certificate back with the pending ones, after an add refused before Incus
+    was found to trust it: the same enrol_id may be tried again."""
+    with _incus_pending_lock:
+        _incus_pending.setdefault(enrol_id, pending)
+        while len(_incus_pending) > INCUS_PENDING_MAX:
+            _incus_pending.pop(next(iter(_incus_pending)))
+
+
+def _incus_enrol_manually(data, cluster_id, host, port, user):
+    """The identity of the manual way: the certificate the probe made, trusted on the
+    server by the admin, and the server certificate the admin confirmed. (identity, None)
+    or (None, error). The certificate is claimed first, and given back when the add is
+    refused before Incus trusted it."""
+    enrol_id = data.get('enrol_id')
+    pending = _incus_pending_for(enrol_id, user, claim=True)
+    if pending is None:
+        return None, (jsonify({'error': 'Probe the Incus server again: the PegaProx certificate of that '
+                                        'probe is gone', 'code': 'INCUS_ENROL_EXPIRED'}), 400)
+    ident, err = _incus_manual_identity(pending, data, cluster_id, host, port)
+    if err:
+        _incus_release_pending(enrol_id, pending)
+    return ident, err
+
+
+def _incus_manual_identity(pending, data, cluster_id, host, port):
+    if (pending['host'], pending['port']) != (host, port):
+        return None, (jsonify({'error': 'Probe this host first: the PegaProx certificate was made for '
+                                        'another one', 'code': 'INCUS_ENROL_EXPIRED'}), 400)
+    confirmed = incus_identity.normalize_fingerprint(data.get('server_fingerprint'))
+    if not confirmed:
+        return None, (jsonify({'error': 'server_fingerprint, the SHA-256 of the server certificate the '
+                                        'admin confirmed, is required'}), 400)
+    refused = _incus_added_refusal(confirmed)
+    if refused:
+        return None, refused
+    mine = pending['identity']
+    try:
+        seen = incus_client.probe_certificate(host, port)
+        if not incus_identity.same_fingerprint(seen['fingerprint'], confirmed):
+            return None, (jsonify({'error': 'The Incus server presents another certificate than the one '
+                                            'confirmed', 'code': 'INCUS_FINGERPRINT_MISMATCH'}), 400)
+        with IncusClient(host, port, mine.cert_pem, mine.key_pem, seen['certificate'],
+                         cluster_id=cluster_id) as client:
+            info = client.server()
+            if info.get('auth') != 'trusted':
+                return None, (jsonify({'error': 'Incus does not trust the PegaProx certificate yet: add it '
+                                                'with `incus config trust add-certificate` on a member',
+                                       'code': 'INCUS_UNTRUSTED'}), 400)
+            why = incus_identity.version_refusal(info)
+            if why:
+                return None, (jsonify({'error': why[1], 'code': why[0]}), 400)
+            entry = incus_identity.own_entry(client) or {}
+            pem = client.server_cert_pem
+    except IncusError as e:
+        return None, _incus_answer(e)
+    return {'cert_name': str(entry.get('name') or mine.name), 'client_cert_pem': mine.cert_pem,
+            'client_key_pem': mine.key_pem, 'server_cert_pem': pem,
+            'server_fingerprint': seen['fingerprint'], 'restricted': bool(entry.get('restricted')),
+            'projects': [p for p in entry.get('projects') or [] if isinstance(p, str)]}, None
+
+
+def _incus_enter(cluster_id, manager, ident):
+    """The identity and the row of a new cluster stored, checked, before its manager runs:
+    save_config logs a row that fails and answers True, save_config(only=) raises. None, or
+    the answer when either one was not stored, the entry and the identity taken out again
+    (the certificate is the caller's to take back). Under _adding."""
+    try:
+        _incus_save_identity(cluster_id, ident, commit=False)
+    except Exception as e:
+        _incus_settle(False)
+        logging.error(f"[INCUS] the certificate of the new cluster could not be stored: {type(e).__name__}")
+        return jsonify({'error': 'The Incus certificate could not be stored, so the cluster '
+                                 'was not added - check the server logs'}), 500
+    cluster_managers[cluster_id] = manager
+    try:
+        # the identity goes with the row's commit
+        save_config(only=cluster_id)
+        if not _incus_settle(True):
+            raise RuntimeError('the commit failed')
+    except Exception as e:
+        logging.error(f"[INCUS] the new cluster could not be stored: {type(e).__name__}")
+        cluster_managers.pop(cluster_id, None)
+        _incus_settle(False)
+        try:
+            get_db().incus_delete_identity(cluster_id)
+        except Exception as e2:
+            logging.error(f"[INCUS] the certificate of a cluster that was not added stays stored: "
+                          f"{type(e2).__name__}")
+        return jsonify({'error': 'The Incus cluster could not be stored, so it was not added - check '
+                                 'the server logs'}), 500
+    manager.start()
+    return None
+
+
+def _add_incus_cluster(data):
+    """The Incus part of POST /api/clusters. 201 {id, message, server_fingerprint,
+    client_fingerprint, cert_name, restricted, projects, server_version, clustered,
+    addresses}; addresses are the token's, each with ok and reason, the ones that answer
+    with the pinned certificate become fallback hosts."""
+    err = _incus_body_error(data)
+    if err:
+        return err
+    host, port, err = _incus_target(data)
+    if err:
+        return err
+    token = data.get('trust_token')
+    if token is not None and not isinstance(token, str):
+        return jsonify({'error': 'trust_token must be text'}), 400
+    token = (token or '').strip()
+    if bool(token) == bool(data.get('enrol_id')):
+        return jsonify({'error': 'Give either trust_token or enrol_id (the manual way)'}), 400
+    user = request.session['user']
+    cluster_id = str(uuid.uuid4())[:8]
+    addresses = []
+    if token:
+        try:
+            tok = incus_identity.decode_trust_token(token)
+        except IncusError as e:
+            return _incus_answer(e, secrets_=(token,))
+        # told by the fingerprint the token names, before the token is spent
+        refused = _incus_added_refusal(tok.fingerprint)
+        if refused:
+            return refused
+        try:
+            result = incus_identity.enrol(host, port, token, cluster_id=cluster_id,
+                                          allow_loopback=caller_acts_as_admin())
+        except IncusError as e:
+            return _incus_answer(e, secrets_=(token, tok.secret))
+        ident, addresses = _incus_identity_of(result), result.token_addresses
+    else:
+        ident, err = _incus_enrol_manually(data, cluster_id, host, port, user)
+        if err:
+            return err
+
+    try:
+        fallback, rows = _incus_fallback_hosts(addresses, host, port, ident['server_fingerprint'])
+        config = PegaProxConfig(_incus_config(data, host, port, ident['cert_name'], fallback))
+        manager = build_manager(cluster_id, config, 'incus', identity=ident)
+    except Exception as e:
+        logging.error(f"[INCUS] the new cluster could not be set up: {type(e).__name__}: {incus_client.scrub(e)[:200]}")
+        _incus_take_back(ident, host, port, cluster_id)
+        return jsonify({'error': 'The Incus cluster could not be set up - check the server logs'}), 500
+    if not manager.connect():
+        _incus_drop(manager)
+        return jsonify({'error': f'Failed to connect: {manager.connection_error or "unknown"}',
+                        'code': manager.connection_error_code,
+                        'error_code': manager.connection_error_code}), 400
+
+    # the check and the entry go together; what is refused is undone after the lock
+    with _adding:
+        refused = _incus_added_refusal(ident['server_fingerprint']) or _incus_enter(cluster_id, manager, ident)
+    if refused:
+        _incus_drop(manager)
+        return refused
+
+    env = manager.server.get('environment') or {}
+    log_audit(user, 'cluster.added', f"Added Incus cluster: {config.name} ({host}:{port}), certificate "
+              f"{manager.client_fingerprint[:16]}..." + (', restricted' if manager.restricted else ''))
+    return jsonify({'id': cluster_id, 'message': 'Cluster added successfully',
+                    'server_fingerprint': manager.server_fingerprint,
+                    'client_fingerprint': manager.client_fingerprint, 'cert_name': manager.cert_name,
+                    'restricted': manager.restricted, 'projects': manager.projects,
+                    'server_version': env.get('server_version', ''),
+                    'clustered': bool(env.get('server_clustered')), 'addresses': rows}), 201
+
+
+@bp.route('/api/clusters/incus/probe', methods=['POST'])
+@require_auth(perms=['cluster.add'])
+def probe_incus_server():
+    """The certificate an Incus server presents, for the admin to confirm, and the
+    certificate PegaProx would be trusted with on the manual way of adding a cluster.
+
+    Body: {"host": "10.0.0.5", "api_port": 8443, "enrol_id": "..."}; the enrol_id of an
+    earlier probe keeps that PegaProx certificate. Answers host, port, fingerprint,
+    subject and not_after of the server certificate; client_certificate (PEM),
+    client_fingerprint and enrol_id, kept for 30 minutes; auth, 'trusted' once an
+    admin ran `incus config trust add-certificate` with it, else 'untrusted'; and, once
+    trusted, server_name, server_version and clustered. The key never leaves PegaProx."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Expected a JSON object'}), 400
+    host, port, err = _incus_target(data)
+    if err:
+        return err
+    user = request.session['user']
+    try:
+        seen = incus_client.probe_certificate(host, port)
+    except IncusError as e:
+        return _incus_answer(e)
+    enrol_id = data.get('enrol_id')
+    pending = _incus_pending_touch(enrol_id, user, host, port) if enrol_id else None
+    if pending is None:
+        # a new id: nothing an add holds is ever put back under it
+        enrol_id = secrets.token_urlsafe(18)
+        pending = {'identity': incus_identity.generate_identity(), 'user': user,
+                   'host': host, 'port': port, 'at': time.monotonic()}
+        with _incus_pending_lock:
+            # the oldest go first, the caller's own before anybody else's
+            mine = [k for k, v in _incus_pending.items() if v['user'] == user]
+            for key in mine[:max(0, len(mine) - INCUS_PENDING_PER_USER + 1)]:
+                _incus_pending.pop(key, None)
+            _incus_pending[enrol_id] = pending
+            while len(_incus_pending) > INCUS_PENDING_MAX:
+                _incus_pending.pop(next(iter(_incus_pending)))
+    mine = pending['identity']
+    out = {'host': host, 'port': port, 'fingerprint': seen['fingerprint'], 'subject': seen['subject'],
+           'not_after': seen['not_after'], 'client_certificate': mine.cert_pem,
+           'client_fingerprint': mine.fingerprint, 'enrol_id': enrol_id, 'expires_in': INCUS_PENDING_TTL,
+           'auth': 'untrusted'}
+    # what Incus says to that certificate, pinned to the one just seen
+    try:
+        with IncusClient(host, port, mine.cert_pem, mine.key_pem, seen['certificate']) as client:
+            info = client.server()
+    except IncusError as e:
+        out['auth_error'] = e.message
+        return jsonify(out)
+    if info.get('auth') == 'trusted':
+        env = info.get('environment') or {}
+        out.update(auth='trusted', server_name=str(env.get('server_name') or ''),
+                   server_version=str(env.get('server_version') or ''),
+                   clustered=bool(env.get('server_clustered')))
+    return jsonify(out)
 
 
 @bp.route('/api/clusters/<cluster_id>/config/export', methods=['GET'])
@@ -433,7 +955,18 @@ def export_cluster_config(cluster_id):
         return jsonify({'error': 'Cluster not found'}), 404
     mgr = cluster_managers[cluster_id]
     c = mgr.config
-    return jsonify({
+    out = _export_of(mgr, c)
+    if getattr(mgr, 'cluster_type', None) == 'incus':
+        # MK Dec 2026 - the certificates and what Incus granted; the key never (#542)
+        out['incus'] = {'server_fingerprint': mgr.server_fingerprint,
+                        'client_fingerprint': mgr.client_fingerprint, 'cert_name': mgr.cert_name,
+                        'restricted': mgr.restricted, 'projects': list(mgr.projects),
+                        'client_certificate': (getattr(mgr, '_identity', None) or {}).get('client_cert_pem', '')}
+    return jsonify(out)
+
+
+def _export_of(mgr, c):
+    return {
         'name': c.name, 'host': c.host, 'user': c.user,
         'ssl_verification': c.ssl_verification,
         'migration_threshold': c.migration_threshold,
@@ -466,7 +999,7 @@ def export_cluster_config(cluster_id):
         'ssh_user': getattr(c, 'ssh_user', '') or '',
         'has_ssh_key': bool(getattr(c, 'ssh_key', '')),
         # secrets intentionally omitted: pass, ssh_key, api_token_secret
-    })
+    }
 
 
 # MK May 2026 (PVE 9.2) — rotate the auto-created API token without dropping
@@ -674,6 +1207,19 @@ def reconfigure_cluster(cluster_id):
     else:
         return jsonify({'error': 'Re-authentication not supported for this account type. Use a local admin account.'}), 400
 
+    # MK Dec 2026 - the type stays what it is between Incus and the others: an Incus cluster
+    # names its guests by uuid, its ACLs and schedules would point at nothing elsewhere
+    old_type = getattr(cluster_managers[cluster_id], 'cluster_type', 'proxmox')
+    cluster_type = cluster_type_of(data, old_type)
+    refused = _cluster_type_refusal(cluster_type)
+    if refused:
+        return refused
+    if cluster_type != old_type and 'incus' in (cluster_type, old_type):
+        return jsonify({'error': 'An Incus cluster cannot become another kind of cluster, nor the other '
+                                 'way round: add it as a new one', 'code': 'CLUSTER_TYPE_FIXED'}), 400
+    if cluster_type == 'incus':
+        return _reconfigure_incus(cluster_id, data, username)
+
     # Validate required fields (same as add_cluster)
     for field in ['name', 'host', 'user']:
         if field not in data:
@@ -692,8 +1238,6 @@ def reconfigure_cluster(cluster_id):
     _uerr = _ssh_user_error(data)
     if _uerr:
         return _uerr
-
-    cluster_type = data.get('cluster_type', getattr(cluster_managers[cluster_id], 'cluster_type', 'proxmox'))
 
     # MK Oct 2026 (#625) - the dialog sends the connection, never the HA settings, and
     # the new manager is built from this body alone: the agent token, the two-node
@@ -732,14 +1276,13 @@ def reconfigure_cluster(cluster_id):
 
     # Create new config + manager, test connection
     new_config = PegaProxConfig(data)
+    if cluster_type == 'xcpng' and not XENAPI_AVAILABLE:
+        return jsonify({'error': 'XenAPI library not installed'}), 400
+    new_mgr = build_manager(cluster_id, new_config, cluster_type)
     if cluster_type == 'xcpng':
-        if not XENAPI_AVAILABLE:
-            return jsonify({'error': 'XenAPI library not installed'}), 400
-        new_mgr = XcpngManager(cluster_id, new_config)
         if not new_mgr.connect():
             return jsonify({'error': f'Connection failed: {new_mgr.connection_error or "unknown"}'}), 400
     else:
-        new_mgr = PegaProxManager(cluster_id, new_config)
         if not new_mgr.connect_to_proxmox():
             return jsonify({'error': f'Connection failed: {new_mgr.connection_error or "unknown"}',
                             'error_code': getattr(new_mgr, 'connection_error_code', None)}), 400
@@ -757,7 +1300,7 @@ def reconfigure_cluster(cluster_id):
             return paused_refusal(now) or (jsonify({
                 'error': 'The cluster was changed while the connection was tested - nothing was '
                          're-configured', 'code': 'CLUSTER_CHANGED'}), 409)
-        if cluster_type != 'xcpng':
+        if cluster_type == 'proxmox':
             # pointed at a cluster that is added here under another entry
             refused = _already_added_refusal(new_mgr, exclude=cluster_id)
             if refused:
@@ -768,7 +1311,7 @@ def reconfigure_cluster(cluster_id):
         # nodes' own passwords. Where it points the cluster elsewhere those go, as in
         # _config_edit_checks, before the new manager resolves a single node
         cleared = []
-        if cluster_type != 'xcpng':
+        if cluster_type == 'proxmox':
             moved = _moved_by_reconfigure(old_mgr.config, new_config, data)
             if moved:
                 cleared = _drop_node_passwords(cluster_id, data.get('name') or cluster_id, moved)
@@ -793,9 +1336,148 @@ def reconfigure_cluster(cluster_id):
     return jsonify(result)
 
 
+def _reconfigure_incus(cluster_id, data, username):
+    """The Incus part of POST /api/clusters/<id>/reconfigure, after the re-authentication.
+
+    MK Dec 2026 (#542) - name, host and api_port; what the body leaves out stays
+    (_KEPT_BY_RECONFIGURE). The certificate stays as well, and so does the pin: a host
+    that presents another certificate is refused. With a trust_token the cluster is
+    enrolled anew - a new key and certificate, pinned to the certificate the token names,
+    so this is also how a cluster whose certificate changed is pinned again - stored
+    before the old certificate leaves the trust store. 200 {success, message, re_enrolled,
+    old_certificate_removed (with a token), server_fingerprint, client_fingerprint}."""
+    old_mgr = cluster_managers[cluster_id]
+    old_cfg = old_mgr.config
+    data.setdefault('name', old_cfg.name)
+    _remove_key = data.pop('ssh_key_remove', False) is True
+    err = _incus_body_error(data)
+    if err:
+        return err
+    host, port, err = _incus_target(data, old_cfg.host, getattr(old_cfg, 'api_port', None))
+    if err:
+        return err
+    token = data.get('trust_token')
+    if token is not None and not isinstance(token, str):
+        return jsonify({'error': 'trust_token must be text'}), 400
+    token = (token or '').strip()
+
+    kept = {key: copy.deepcopy(getattr(old_cfg, key)) for key in _KEPT_BY_RECONFIGURE if hasattr(old_cfg, key)}
+    kept['ssh_key'] = '' if _remove_key else getattr(old_cfg, 'ssh_key', '') or ''
+    kept['migration_cooldown'] = balancer_cooldown(getattr(old_cfg, 'migration_cooldown', None))
+    same_place = (_host_key(host), port) == (_host_key(old_cfg.host), getattr(old_cfg, 'api_port', None))
+    fallback = list(getattr(old_cfg, 'fallback_hosts', None) or []) if same_place else []
+    rows = []
+    if token:
+        try:
+            tok = incus_identity.decode_trust_token(token)
+        except IncusError as e:
+            return _incus_answer(e, secrets_=(token,))
+        refused = _incus_added_refusal(tok.fingerprint, exclude=cluster_id)
+        if refused:
+            return refused
+        try:
+            result = incus_identity.enrol(host, port, token, cluster_id=cluster_id,
+                                          allow_loopback=caller_acts_as_admin())
+        except IncusError as e:
+            return _incus_answer(e, secrets_=(token, tok.secret))
+        ident = _incus_identity_of(result)
+    else:
+        ident = old_mgr._identity or old_mgr._load_identity()
+        if not ident:
+            return jsonify({'error': 'No Incus certificate is stored for this cluster: re-configure it '
+                                     'with a trust token', 'code': 'INCUS_NO_IDENTITY'}), 400
+    try:
+        if token:
+            fallback, rows = _incus_fallback_hosts(result.token_addresses, host, port, ident['server_fingerprint'])
+        new_config = PegaProxConfig(_incus_config(data, host, port, ident['cert_name'], fallback, kept))
+        new_mgr = build_manager(cluster_id, new_config, 'incus', identity=ident)
+    except Exception as e:
+        logging.error(f"[INCUS] {_sl(cluster_id)} could not be re-configured: {type(e).__name__}: "
+                      f"{incus_client.scrub(e)[:200]}")
+        if token:
+            # the new certificate only, the old one is still the cluster's
+            _incus_take_back(ident, host, port, cluster_id)
+        return jsonify({'error': 'The Incus cluster could not be re-configured - check the server logs'}), 500
+    if not new_mgr.connect():
+        if token:
+            _incus_drop(new_mgr)
+        else:
+            new_mgr.disconnect()
+        return jsonify({'error': f'Connection failed: {new_mgr.connection_error or "unknown"}',
+                        'code': new_mgr.connection_error_code,
+                        'error_code': new_mgr.connection_error_code}), 400
+
+    # the checks and the swap under the lock an add and a pause take; what is refused is
+    # undone after it, a new certificate taken out of the trust store again
+    old_ident = old_mgr._identity
+    keep_new = False
+    with _adding:
+        refused = None
+        now = cluster_managers.get(cluster_id)
+        if now is not old_mgr or cluster_paused(old_mgr):
+            refused = (jsonify({'error': 'Cluster not found'}), 404) if now is None else (
+                paused_refusal(now) or (jsonify({
+                    'error': 'The cluster was changed while the connection was tested - nothing was '
+                             're-configured', 'code': 'CLUSTER_CHANGED'}), 409))
+        else:
+            refused = _incus_added_refusal(ident['server_fingerprint'], exclude=cluster_id)
+        if not refused and token:
+            try:
+                # committed with the row below, or rolled back with it
+                _incus_save_identity(cluster_id, ident, commit=False)
+            except Exception as e:
+                _incus_settle(False)
+                logging.error(f"[INCUS] the new certificate of {_sl(cluster_id)} could not be stored: "
+                              f"{type(e).__name__}")
+                refused = (jsonify({'error': 'The new Incus certificate could not be stored, nothing was '
+                                             're-configured - check the server logs'}), 500)
+        if not refused:
+            # the row of the new settings is written, checked, before the old manager stops:
+            # one that is not stored leaves the old manager in place, and its identity
+            cluster_managers[cluster_id] = new_mgr
+            try:
+                save_config(only=cluster_id)
+                if not _incus_settle(True):
+                    raise RuntimeError('the commit failed')
+            except Exception as e:
+                logging.error(f"[INCUS] the new settings of {_sl(cluster_id)} could not be stored: "
+                              f"{type(e).__name__}")
+                cluster_managers[cluster_id] = old_mgr
+                # the new identity went with the row's rollback; the old one is stored again in
+                # case it did not, and the new certificate stays trusted while it is the stored one
+                _incus_settle(False)
+                if token:
+                    _incus_restore_identity(cluster_id, old_ident)
+                    keep_new = _incus_holds_identity(cluster_id, new_mgr.client_fingerprint)
+                refused = (jsonify({'error': 'The re-configured Incus cluster could not be stored, nothing '
+                                             'was re-configured - check the server logs'}), 500)
+        if not refused:
+            try:
+                old_mgr.stop()
+            except Exception:
+                pass
+            new_mgr.start()
+    if refused:
+        if token and not keep_new:
+            _incus_drop(new_mgr)
+        else:
+            new_mgr.disconnect()
+        return refused
+    out = {'success': True, 'message': 'Cluster re-configured successfully', 're_enrolled': bool(token),
+           'server_fingerprint': new_mgr.server_fingerprint, 'client_fingerprint': new_mgr.client_fingerprint}
+    if token:
+        # the old certificate, with itself, once the new one and the row are stored and in use
+        out['old_certificate_removed'] = bool(old_mgr.forget_identity())
+        out['addresses'] = rows
+    log_audit(username, 'cluster.reconfigured', f"Re-configured Incus cluster: {new_config.name} ({host}:{port})"
+              + (f", enrolled anew, certificate {new_mgr.client_fingerprint[:16]}..." if token else ''))
+    return jsonify(out)
+
+
 # the settings a re-configure body may leave out and the cluster keeps (#1322). Not the
 # credential (user, pass), nor what re-configure handles on its own: ssh_key, the fallback
-# hosts, ha_settings, migration_cooldown, transfer_network, the minted API token.
+# hosts, ha_settings, migration_cooldown, transfer_network, the minted API token. An Incus
+# cluster keeps the same ones, its identity stays besides (_reconfigure_incus).
 _KEPT_BY_RECONFIGURE = (
     'ssl_verification', 'migration_threshold', 'migration_tolerance', 'check_interval',
     'auto_migrate', 'balance_containers', 'balance_local_disks', 'proxlb_tags_enabled',
@@ -855,9 +1537,9 @@ def _pause_target(cluster_id):
     if mgr is None:
         return None, (jsonify({'error': 'Cluster not found'}), 404)
     # an ESXi host XHM lists among the clusters is a server of its own, no cluster
-    if getattr(mgr, 'cluster_type', 'proxmox') not in ('proxmox', 'xcpng'):
-        return None, (jsonify({'error': 'Only a Proxmox VE cluster or an XCP-ng pool can be paused',
-                               'code': 'NOT_PAUSABLE'}), 400)
+    if getattr(mgr, 'cluster_type', 'proxmox') not in ('proxmox', 'xcpng', 'incus'):
+        return None, (jsonify({'error': 'Only a Proxmox VE cluster, an XCP-ng pool or an Incus cluster '
+                                        'can be paused', 'code': 'NOT_PAUSABLE'}), 400)
     return mgr, None
 
 
@@ -1030,6 +1712,12 @@ def get_cluster_nodes(cluster_id):
         except Exception as e:
             logging.debug(f"XCP-ng get_nodes failed for {cluster_id}: {e}")
             return jsonify({'error': 'Connection temporarily unavailable', 'nodes': [], 'offline': True}), 503
+
+    # MK Dec 2026 - an Incus cluster answers its members from the manager's cache (#542)
+    if getattr(manager, 'cluster_type', 'proxmox') == 'incus':
+        if not manager.is_connected:
+            return jsonify({'error': 'Connection temporarily unavailable', 'nodes': [], 'offline': True}), 503
+        return jsonify(_theirs(manager.get_nodes()))
 
     # Try to get live data
     try:
@@ -1662,6 +2350,26 @@ def delete_cluster(cluster_id):
         except Exception as e:
             logging.warning(f"Could not revoke API token on PVE ({type(e).__name__}) - delete it on the cluster")
 
+    # MK Dec 2026 - PegaProx's certificate leaves the trust store of an Incus cluster (#542).
+    # Incus 7.0 refuses a restricted certificate removing itself (403 "Certificate is
+    # restricted", lab 23.12.): the answer names the one left, so the admin is told, not
+    # only the log
+    trust_left = None
+    if getattr(mgr, 'cluster_type', None) == 'incus':
+        try:
+            gone = mgr.forget_identity()
+        except Exception:
+            gone = False
+        if not gone:
+            logging.warning(f"The certificate of PegaProx stays in the trust store of Incus cluster "
+                            f"{_sl(cluster_name)}, remove it there (incus config trust list)")
+            ident = getattr(mgr, '_identity', None) or {}
+            try:
+                fp = incus_client.cert_fingerprint(ident.get('client_cert_pem') or '')
+            except Exception:
+                fp = ''
+            trust_left = {'cert_name': str(ident.get('cert_name') or '')[:64], 'fingerprint': fp[:12]}
+
     # Our cluster claim leaves the cluster with it (#625): once the cluster is gone
     # from PegaProx nobody could take the file out of /etc/pve/pegaprox any more.
     # Before the host-key pins go, the removal is an SSH call.
@@ -1781,6 +2489,8 @@ def delete_cluster(cluster_id):
               + (f" (our cluster claim: {claim.get('state')})" if claim else ''))
 
     result = {'message': 'Cluster deleted successfully'}
+    if trust_left:
+        result['incus_trust_left'] = trust_left
     if claim:
         # the cluster is gone from here either way; what is left on it has to be said
         result['claim'] = claim
@@ -2762,6 +3472,52 @@ ALLOWED_CONFIG_FIELDS = {
 # opt-in on. Only a real bool is accepted for them, no bool() coercion.
 BOOLEAN_CONFIG_FIELDS = {'proxlb_pins_auto_migrate', 'proxlb_pins_strict'}
 
+# MK Dec 2026 - what an edit may set on an Incus cluster (#542). No balancer, HA or PVE
+# setting: phase 1 has none of them. A host or fallback host may move without the
+# credential typed again, unlike above: the certificate is pinned and goes to no one that
+# does not present the cluster's, and the key never leaves PegaProx in a TLS handshake.
+INCUS_CONFIG_FIELDS = {'name', 'host', 'fallback_hosts', 'check_interval', 'ssh_user', 'ssh_port',
+                       'ssh_disabled', 'node_ui_suffix'}
+
+
+def _update_incus_config(mgr, data):
+    """PUT /api/clusters/<id> and PATCH .../config of an Incus cluster: the fields of
+    INCUS_CONFIG_FIELDS, each checked before any is set; others are left out as above."""
+    cfg = mgr.config
+    fields = {k: data[k] for k in INCUS_CONFIG_FIELDS if k in data}
+    if 'name' in fields:
+        err = _incus_name_error(fields['name'])
+        if err:
+            return err
+        fields['name'] = fields['name'].strip()
+    err = _incus_settings_error(fields)
+    if err:
+        return err
+    if 'host' in fields:
+        host, _port, err = _incus_target({'host': fields['host'], 'api_port': getattr(cfg, 'api_port', None)})
+        if err:
+            return err
+        fields['host'] = host
+    if 'fallback_hosts' in fields:
+        hosts, lerr = bounded_list(fields['fallback_hosts'], max_items=32, max_length=300, name='fallback_hosts')
+        if lerr:
+            return jsonify({'error': lerr}), 400
+        for h in hosts:
+            hp = incus_client.parse_address(h, default_port=getattr(cfg, 'api_port', None) or 8443)
+            if hp is None or incus_client.target_refusal(hp[0], allow_loopback=caller_acts_as_admin()):
+                return jsonify({'error': 'fallback_hosts entries must be host or host:port of an Incus member'}), 400
+        fields['fallback_hosts'] = hosts
+    moved = 'host' in fields and _host_key(fields['host']) != _host_key(cfg.host)
+    for key, value in fields.items():
+        setattr(cfg, key, value)
+    if moved:
+        mgr.reset_connection()
+    save_config()
+    usr = getattr(request, 'session', {}).get('user', 'system')
+    if fields:
+        log_audit(usr, 'cluster.config_changed', f"Cluster {cfg.name} config updated: {', '.join(sorted(fields))}")
+    return jsonify({'message': 'Configuration updated successfully', 'updated_fields': sorted(fields)})
+
 
 def _check_interval_error(data):
     # JB Nov 2026 - it goes straight into the wait of the cluster's daemon loop: a string ended the loop for good,
@@ -2980,6 +3736,8 @@ def update_cluster_config(cluster_id):
     if not isinstance(data, dict):
         return jsonify({'error': 'Expected a JSON object'}), 400
     mgr = cluster_managers[cluster_id]
+    if getattr(mgr, 'cluster_type', None) == 'incus':
+        return _update_incus_config(mgr, data)
 
     # Reject non-boolean pin flags before any assignment, so a partial apply
     # can't leave mgr.config half-mutated.
@@ -3035,6 +3793,8 @@ def update_cluster_config_live(cluster_id):
     if not isinstance(data, dict):
         return jsonify({'error': 'Expected a JSON object'}), 400
     mgr = cluster_managers[cluster_id]
+    if getattr(mgr, 'cluster_type', None) == 'incus':
+        return _update_incus_config(mgr, data)
 
     # Reject non-boolean pin flags before any assignment, so a partial apply
     # can't leave mgr.config half-mutated.
@@ -4833,6 +5593,15 @@ def cancel_task(cluster_id, node, upid):
                 _tvmid = str(_tv)
         except Exception:
             pass
+    if getattr(mgr, 'cluster_type', None) == 'incus':
+        # MK Dec 2026 - an Incus operation names its guest in its resources (incus_tasks). One that
+        # names no guest PegaProx knows is nobody's to cancel from here: it would pass without the
+        # check of the guest below, and stop_task refuses it anyway (#542)
+        _tv = mgr.task_vmid(upid)
+        _tvmid = str(_tv) if _tv is not None else None
+        if _tvmid is None:
+            return jsonify({'error': 'This operation acts on no guest PegaProx knows, it is not cancelled '
+                                     'from here', 'code': 'INCUS_TASK_NO_GUEST'}), 409
     if _tvmid is not None and str(_tvmid).isdigit():
         from pegaprox.utils.auth import build_authz_user
         _u = build_authz_user(request.session.get('user', ''), request.session)

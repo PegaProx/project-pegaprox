@@ -1,0 +1,1044 @@
+# -*- coding: utf-8 -*-
+"""
+Incus REST client - Layer 5
+mTLS to one Incus server or cluster, pinned to the server certificate.
+
+MK Dec 2026 - Incus support, phase 1 (#542). What the rest of the Incus code relies on:
+
+  * The client certificate is the credential. Python's ssl cannot load a key from memory,
+    so the pair goes through a file in a 0700 directory that is unlinked right after
+    load_cert_chain(). The SSLContext keeps it from then on.
+  * The pinned server certificate is the only trust anchor (check_hostname off, the names
+    in an Incus certificate are whatever the host was called at install time). urllib3
+    compares the SHA-256 fingerprint as well. If OpenSSL ever refuses the self-signed
+    certificate as an anchor, the client falls back to the fingerprint check alone, but
+    only after a probe showed the server still presents exactly the pinned certificate.
+    There is no way to switch verification off.
+  * Redirects are refused, every body read is capped, names and projects go into the
+    path quoted and checked, nothing secret ends up in an error text (scrub()).
+"""
+
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import os
+import re
+import socket
+import ssl
+import tempfile
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional
+from urllib.parse import quote
+
+import requests
+import urllib3
+from requests.adapters import HTTPAdapter
+
+from pegaprox.core import ha_transport
+
+logger = logging.getLogger(__name__)
+
+API = '/1.0'
+DEFAULT_PORT = 8443
+
+
+def _env_mb(name, default):
+    try:
+        return max(1, int(os.environ.get(name, default))) << 20
+    except ValueError:
+        return default << 20
+
+
+# body caps: a normal answer, and the fleet lists (10k instances at recursion=1 are some
+# 40 MB of JSON). Callers pass max_bytes for anything else.
+BODY_CAP = _env_mb('PEGAPROX_INCUS_BODY_MB', 16)
+LIST_CAP = _env_mb('PEGAPROX_INCUS_LIST_MB', 128)
+OP_SECRETS_KEPT = 256           # websocket secrets of operations a client keeps for its scrub
+# MK Dec 2026 - and their size: a websocket or token secret of Incus is 64 hex characters. A
+# server that answered with long strings there filled the process with them otherwise
+OP_SECRET_LEN_MAX = 256
+OP_SECRETS_BYTES = 32 * 1024
+ERROR_TEXT_MAX = 500
+
+CONNECT_TIMEOUT = 5.0
+READ_TIMEOUT = 15.0
+TOTAL_TIMEOUT = 60.0
+# /1.0/operations/<id>/wait is asked for at most this long per round (#1347)
+WAIT_STEP = 30
+WAIT_MAX = 3600.0
+
+# status codes of api.StatusCode
+OP_RUNNING = 103
+OP_PENDING = 105
+OP_SUCCESS = 200
+OP_FAILURE = 400
+OP_CANCELLED = 401
+
+# \Z, not $: $ also matches before a trailing newline (utils/sanitization.py)
+PROJECT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\Z')
+# shared/validate.IsHostname: 1-63 of letters, digits and '-', no '-' at either end, not a number
+_HOSTNAME_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z')
+_MEMBER_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z')
+_UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
+_HOST_RE = re.compile(r'^[A-Za-z0-9.:-]{1,253}\Z')
+# a path the client sends: /1.0 and segments that quote() produced
+_PATH_RE = re.compile(r'^/1\.0(?:/[A-Za-z0-9._~%-]+)*\Z')
+_BAD_IN_SEGMENT = re.compile(r'[/?#%\\\x00-\x1f\x7f]')
+
+
+# ---------------------------------------------------------------------------
+# errors and scrubbing
+# ---------------------------------------------------------------------------
+
+_PEM_KEY_RE = re.compile(r'-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----.*?'
+                         r'(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|\Z)', re.S)
+_SECRET_QS_RE = re.compile(r'((?:secret|token|trust_token)=)[^&\s"\'<>]+', re.I)
+_SECRET_JSON_RE = re.compile(r'("(?:secret|trust_token|token|password|key)"\s*:\s*")[^"]*(")', re.I)
+_B64_RUN_RE = re.compile(r'[A-Za-z0-9+/]{100,}={0,2}')
+_HEX_ONLY_RE = re.compile(r'^[0-9A-Fa-f]+$')
+HIDDEN = '***'
+
+
+def scrub(text, secrets=()):
+    """`text` without the given secrets, private keys, secret= query values, secret fields
+    of a JSON body and long base64 runs (a trust token is one). Hex stays: fingerprints
+    and operation ids are what a reader of the error needs."""
+    text = str(text if text is not None else '')
+    for s in sorted({str(s) for s in secrets if s}, key=len, reverse=True):
+        if len(s) >= 6:
+            text = text.replace(s, HIDDEN)
+    text = _PEM_KEY_RE.sub('[private key]', text)
+    text = _SECRET_QS_RE.sub(r'\1' + HIDDEN, text)
+    text = _SECRET_JSON_RE.sub(r'\1' + HIDDEN + r'\2', text)
+    return _B64_RUN_RE.sub(lambda m: m.group(0) if _HEX_ONLY_RE.match(m.group(0)) else '[blob]', text)
+
+
+def _sockets_yield():
+    """True where the sockets are gevent's: a timer of the hub stops a read that blocks."""
+    try:
+        from gevent import monkey
+        return bool(monkey.is_module_patched('socket'))
+    except Exception:
+        return False
+
+
+def _as_it_comes(resp):
+    """The body of a streamed answer in the pieces it comes in, each at most one read of the
+    socket (read1): a piece of 64 KiB waited for its last byte, a drip of a few bytes took
+    that long between two looks at the clock."""
+    raw = resp.raw
+    while True:
+        piece = raw.read1(65536, decode_content=True)
+        if not piece:
+            return
+        yield piece
+
+
+def _short(text, limit=ERROR_TEXT_MAX):
+    text = ' '.join(str(text or '').split())
+    return text if len(text) <= limit else text[:limit - 3] + '...'
+
+
+class IncusError(Exception):
+    """A call to Incus that did not work.
+
+    status:  the Incus error_code (400, 403, 404, 409, 412, 500) or the HTTP status, None
+             when no answer came at all
+    message: the text, already scrubbed
+    code:    what kind of failure for the API layer (INCUS_API_ERROR, INCUS_CERT_CHANGED,
+             INCUS_TLS, INCUS_UNREACHABLE, INCUS_TIMEOUT, INCUS_REDIRECT, INCUS_TOO_LARGE,
+             INCUS_BAD_RESPONSE, INCUS_BAD_NAME, INCUS_OP_FAILED, INCUS_OP_CANCELLED,
+             INCUS_OP_TIMEOUT, ...)
+    """
+
+    def __init__(self, message, status=None, code='INCUS_API_ERROR', operation=None):
+        self.message = _short(scrub(message))
+        self.status = status
+        self.code = code
+        self.operation = operation
+        super().__init__(self.message)
+
+    def __repr__(self):
+        return f'{type(self).__name__}({self.message!r}, status={self.status!r}, code={self.code!r})'
+
+
+class IncusNameError(IncusError, ValueError):
+    """A name, project or id that does not go into an Incus path. Nothing was sent."""
+
+    def __init__(self, message):
+        super().__init__(message, status=400, code='INCUS_BAD_NAME')
+
+
+class IncusCertChanged(IncusError):
+    """The server no longer presents the pinned certificate. Never accepted on its own:
+    an admin re-pins (plan 1.4, point 7)."""
+
+    def __init__(self, message, pinned='', seen=''):
+        self.pinned = pinned
+        self.seen = seen
+        super().__init__(message, status=None, code='INCUS_CERT_CHANGED')
+
+
+# ---------------------------------------------------------------------------
+# names, hosts, fingerprints
+# ---------------------------------------------------------------------------
+
+def valid_instance_name(name):
+    """An Incus instance (or member) name: what shared/validate.IsHostname accepts."""
+    return (isinstance(name, str) and bool(_HOSTNAME_RE.match(name))
+            and not name.isdigit())
+
+
+def valid_project(name):
+    return isinstance(name, str) and bool(PROJECT_RE.match(name)) and name not in ('.', '..')
+
+
+def valid_member(name):
+    """A cluster member name. 'none' is the member of a standalone server."""
+    return (isinstance(name, str) and bool(_MEMBER_RE.match(name)) and '..' not in name
+            and not name.isdigit())
+
+
+def valid_operation_id(op_id):
+    return isinstance(op_id, str) and bool(_UUID_RE.match(op_id))
+
+
+def check_project(project):
+    if not valid_project(project):
+        raise IncusNameError('Invalid Incus project name')
+    return project
+
+
+def segment(value):
+    """One path segment, checked and quoted. Refuses '/', '?', '#', '%', '\\', control
+    characters, '.' and '..' instead of quoting them: no name of Incus holds any of these,
+    and a value that does came from somewhere it should not."""
+    if not isinstance(value, str) or not value or len(value) > 255:
+        raise IncusNameError('Invalid name for an Incus path')
+    if value in ('.', '..') or _BAD_IN_SEGMENT.search(value) or value != value.strip():
+        raise IncusNameError('Invalid name for an Incus path')
+    return quote(value, safe='')
+
+
+def api_path(*segments):
+    """'/1.0/<seg>/<seg>...' with every segment checked and quoted."""
+    return API + ''.join('/' + segment(s) for s in segments)
+
+
+def instance_path(name, *rest):
+    if not valid_instance_name(name):
+        raise IncusNameError('Invalid Incus instance name')
+    return api_path('instances', name, *rest)
+
+
+def member_path(name, *rest):
+    if not valid_member(name):
+        raise IncusNameError('Invalid Incus cluster member name')
+    return api_path('cluster', 'members', name, *rest)
+
+
+def operation_path(op_id, *rest):
+    if not valid_operation_id(op_id):
+        raise IncusNameError('Invalid Incus operation id')
+    return api_path('operations', op_id, *rest)
+
+
+def cert_der(cert):
+    """DER bytes of a certificate given as PEM (str or bytes) or DER."""
+    if isinstance(cert, str):
+        cert = cert.encode('ascii', 'ignore')
+    if b'-----BEGIN CERTIFICATE-----' in cert:
+        m = re.search(rb'-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----', cert, re.S)
+        if not m:
+            raise ValueError('Invalid certificate PEM')
+        return base64.b64decode(b''.join(m.group(1).split()), validate=True)
+    return bytes(cert)
+
+
+def cert_fingerprint(cert):
+    """Lowercase hex SHA-256 of the DER, the way Incus (and `incus config trust list`)
+    writes a fingerprint."""
+    return hashlib.sha256(cert_der(cert)).hexdigest()
+
+
+def first_cert_pem(cert):
+    """The first certificate of a PEM text, alone and normalised."""
+    return ssl.DER_cert_to_PEM_cert(cert_der(cert))
+
+
+def bare_host(host):
+    host = str(host or '').strip()
+    if host.startswith('[') and host.endswith(']'):
+        host = host[1:-1]
+    return host
+
+
+def url_host(host):
+    host = bare_host(host)
+    try:
+        if ipaddress.ip_address(host).version == 6:
+            return f'[{host}]'
+    except ValueError:
+        pass
+    return host
+
+
+def valid_host(host):
+    host = bare_host(host)
+    if not host or not _HOST_RE.match(host) or host.startswith(('-', '.')):
+        return False
+    if ':' in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+    return True
+
+
+def parse_address(text, default_port=DEFAULT_PORT):
+    """(host, port) of 'host', 'host:port', '[v6]:port' or a bare IPv6 address, None for
+    anything else. The host comes back bare."""
+    text = str(text or '').strip()
+    if not text or len(text) > 300 or '/' in text or '@' in text:
+        return None
+    port = default_port
+    m = re.match(r'^\[([0-9A-Fa-f:.%]+)\](?::(\d{1,5}))?$', text)
+    if m:
+        host = m.group(1)
+        if m.group(2):
+            port = int(m.group(2))
+    elif text.count(':') == 1:
+        host, _, p = text.partition(':')
+        if not p.isdigit():
+            return None
+        port = int(p)
+    else:
+        host = text
+    if '%' in host or not valid_host(host) or not (1 <= port <= 65535):
+        return None
+    return host, port
+
+
+def target_refusal(host, allow_loopback=True):
+    """Why PegaProx will not dial this Incus host, or '' when it may. The same address
+    rule as the PBS and ESXi hosts: no link-local, no metadata service, loopback only when
+    the caller allows it."""
+    from pegaprox.utils.url_security import infra_target_refusal
+    if not valid_host(host):
+        return 'Invalid Incus host'
+    return infra_target_refusal(bare_host(host), allow_loopback=allow_loopback, label='Incus host')
+
+
+# ---------------------------------------------------------------------------
+# TLS
+# ---------------------------------------------------------------------------
+
+def _key_dir():
+    # a tmpfs where there is one, so the key never reaches a disk
+    shm = '/dev/shm'
+    if os.path.isdir(shm) and os.access(shm, os.W_OK | os.X_OK):
+        return shm
+    return None
+
+
+def load_client_pair(ctx, cert_pem, key_pem):
+    """Load the client certificate and key into `ctx`. The pair is written to a file in a
+    fresh 0700 directory and both are gone again once OpenSSL has read it."""
+    if not cert_pem or not key_pem:
+        raise IncusError('No Incus client certificate', code='INCUS_NO_IDENTITY')
+    where = tempfile.mkdtemp(prefix='.pp-incus-', dir=_key_dir())
+    try:
+        fd, path = tempfile.mkstemp(dir=where, suffix='.pem')
+        try:
+            with os.fdopen(fd, 'w') as fh:
+                fh.write(str(key_pem).strip() + '\n' + str(cert_pem).strip() + '\n')
+            ctx.load_cert_chain(path)
+        except ssl.SSLError as e:
+            raise IncusError(f'The Incus client certificate could not be loaded: {e.reason or e}',
+                             code='INCUS_NO_IDENTITY') from None
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.rmdir(where)
+        except OSError:
+            pass
+
+
+def build_ssl_context(client_cert_pem, client_key_pem, server_cert_pem, anchor=True):
+    """The SSLContext of one Incus identity. anchor=True: the pinned certificate is the
+    only trust anchor and OpenSSL checks it before a byte goes out. anchor=False: no chain
+    check, the caller compares the fingerprint (urllib3 assert_fingerprint, open_tls_socket)."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = False
+    if anchor:
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cadata=first_cert_pem(server_cert_pem))
+    else:
+        ctx.verify_mode = ssl.CERT_NONE
+    if client_cert_pem or client_key_pem:
+        load_client_pair(ctx, client_cert_pem, client_key_pem)
+    return ctx
+
+
+def probe_certificate(host, port=DEFAULT_PORT, timeout=8.0):
+    """The certificate a server presents, without trusting it and without a client
+    certificate: {'certificate': PEM, 'fingerprint': hex, 'subject': CN, 'not_after': ISO}.
+    For the token check and the TOFU confirmation, like the PBS fingerprint probe."""
+    if not valid_host(host):
+        raise IncusNameError('Invalid Incus host')
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise IncusNameError('Invalid Incus port') from None
+    if not 1 <= port <= 65535:
+        raise IncusNameError('Invalid Incus port')
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    where = f'{url_host(host)}:{port}'
+    try:
+        with socket.create_connection((bare_host(host), port), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=None) as tls:
+                der = tls.getpeercert(binary_form=True)
+    except socket.timeout:
+        raise IncusError(f'Incus at {where} did not answer in time', code='INCUS_TIMEOUT') from None
+    except ssl.SSLError as e:
+        raise IncusError(f'TLS with Incus at {where} failed: {e.reason or e}', code='INCUS_TLS') from None
+    except OSError as e:
+        raise IncusError(f'Could not connect to Incus at {where}: {e.strerror or e}',
+                         code='INCUS_UNREACHABLE') from None
+    if not der:
+        raise IncusError(f'Incus at {where} presented no certificate', code='INCUS_TLS')
+    out = {'certificate': ssl.DER_cert_to_PEM_cert(der), 'fingerprint': hashlib.sha256(der).hexdigest(),
+           'subject': '', 'not_after': ''}
+    try:
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+        cert = x509.load_der_x509_certificate(der)
+        cns = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        out['subject'] = _short(cns[0].value, 200) if cns else ''
+        end = getattr(cert, 'not_valid_after_utc', None) or cert.not_valid_after
+        out['not_after'] = end.isoformat()
+    except Exception:
+        pass
+    return out
+
+
+class _StaleKeepAliveRetry(urllib3.util.Retry):
+    """A GET whose kept-alive connection broke before the answer goes once more on a new
+    one (as the PVE client does). A read timeout is not a broken connection, nothing that
+    changes state is sent twice."""
+
+    def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+        if isinstance(error, urllib3.exceptions.ReadTimeoutError):
+            raise error
+        return super().increment(method=method, url=url, response=response, error=error, _pool=_pool,
+                                 _stacktrace=_stacktrace)
+
+
+def _retries():
+    return _StaleKeepAliveRetry(total=1, connect=0, read=1, status=0, other=0, redirect=0,
+                                allowed_methods=frozenset({'GET', 'HEAD'}), raise_on_status=False)
+
+
+class _PinnedTLSAdapter(HTTPAdapter):
+    """Every connection uses our SSLContext and asserts the pinned fingerprint. What
+    requests would do with `verify` (CA bundles, CERT_NONE for verify=False) never reaches
+    the pool: cert_verify() and the pool key are ours."""
+
+    def __init__(self, ctx, fingerprint, anchor, **kwargs):
+        self._ctx = ctx
+        self._fp = fingerprint
+        self._cert_reqs = 'CERT_REQUIRED' if anchor else 'CERT_NONE'
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs['ssl_context'] = self._ctx
+        pool_kwargs['assert_hostname'] = False
+        pool_kwargs['assert_fingerprint'] = self._fp
+        pool_kwargs['cert_reqs'] = self._cert_reqs
+        return super().init_poolmanager(connections, maxsize, block, **pool_kwargs)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        raise IncusError('Incus calls do not go through a proxy', code='INCUS_TLS')
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host_params, _ = super().build_connection_pool_key_attributes(request, True, None)
+        return host_params, {'cert_reqs': self._cert_reqs}
+
+    def cert_verify(self, conn, url, verify, cert):
+        conn.cert_reqs = self._cert_reqs
+        conn.ca_certs = None
+        conn.ca_cert_dir = None
+        conn.cert_file = None
+        conn.key_file = None
+
+
+def _cause_chain(exc):
+    seen = []
+    while exc is not None and len(seen) < 12:
+        seen.append(exc)
+        nxt = getattr(exc, 'reason', None)
+        if not isinstance(nxt, BaseException) or nxt in seen:
+            nxt = exc.__cause__ or exc.__context__
+        if not nxt and exc.args and isinstance(exc.args[0], BaseException):
+            nxt = exc.args[0]
+        exc = nxt
+    return seen
+
+
+def _is_verify_failure(exc):
+    return any(isinstance(e, ssl.SSLCertVerificationError) for e in _cause_chain(exc))
+
+
+def _is_fingerprint_mismatch(exc):
+    return any('Fingerprints did not match' in str(e) for e in _cause_chain(exc))
+
+
+def _plain_reason(exc):
+    for e in reversed(_cause_chain(exc)):
+        if isinstance(e, OSError) and getattr(e, 'strerror', None):
+            return e.strerror
+    return _short(str(exc), 200)
+
+
+# ---------------------------------------------------------------------------
+# the client
+# ---------------------------------------------------------------------------
+
+@dataclass
+class IncusResponse:
+    """One answer of Incus. kind 'sync' or 'async'; for async, `operation` is the operation
+    id and `metadata` the operation object."""
+    kind: str
+    http_status: int
+    status_code: int
+    metadata: Any = None
+    etag: Optional[str] = None
+    operation: Optional[str] = None
+    location: Optional[str] = None
+    headers: Dict[str, str] = field(default_factory=dict, repr=False)
+
+
+class IncusClient:
+    """A requests session to one Incus server (any member of a cluster).
+
+    client_cert_pem / client_key_pem: the PegaProx identity, the key already decrypted
+    server_cert_pem: the pinned certificate (a cluster shares one, so it pins every member)
+    cluster_id:      for the HA and federation guard of every write
+    secrets:         more texts that must never show in an error (a trust token)
+
+    Thread- and greenlet-safe for requests; set_host() moves it to another member.
+    """
+
+    def __init__(self, host, port=DEFAULT_PORT, client_cert_pem=None, client_key_pem=None,
+                 server_cert_pem=None, cluster_id=None, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+                 secrets=(), pool_maxsize=16):
+        if not server_cert_pem:
+            raise IncusError('No pinned Incus server certificate', code='INCUS_NO_PIN')
+        if not valid_host(host):
+            raise IncusNameError('Invalid Incus host')
+        self._host = bare_host(host)
+        self._port = int(port or DEFAULT_PORT)
+        if not 1 <= self._port <= 65535:
+            raise IncusNameError('Invalid Incus port')
+        self.cluster_id = cluster_id
+        self.timeout = timeout
+        self.server_cert_pem = first_cert_pem(server_cert_pem)
+        self.fingerprint = cert_fingerprint(self.server_cert_pem)
+        self.client_cert_pem = client_cert_pem
+        self.client_fingerprint = cert_fingerprint(client_cert_pem) if client_cert_pem else ''
+        self._client_key_pem = client_key_pem
+        self._secrets = {s for s in secrets if s}
+        if client_key_pem:
+            self._secrets.add(str(client_key_pem).strip())
+        # the websocket secrets of the operations this client started, the newest OP_SECRETS_KEPT
+        self._op_secrets = OrderedDict()
+        self._op_secrets_bytes = 0
+        self._pool_maxsize = pool_maxsize
+        self._lock = threading.Lock()
+        self._session = None
+        self._ctx = None
+        self.pin_mode = 'anchor'
+        self._build('anchor')
+
+    # -- plumbing ------------------------------------------------------------
+
+    def _build(self, mode):
+        ctx = build_ssl_context(self.client_cert_pem, self._client_key_pem, self.server_cert_pem,
+                                anchor=(mode == 'anchor'))
+        s = requests.Session()
+        s.trust_env = False
+        s.verify = True
+        adapter = _PinnedTLSAdapter(ctx, self.fingerprint, mode == 'anchor', pool_connections=4,
+                                    pool_maxsize=self._pool_maxsize, pool_block=False,
+                                    max_retries=_retries())
+        s.mount('https://', adapter)
+        s.mount('http://', _RefuseAdapter())
+        s.headers['User-Agent'] = 'PegaProx'
+        from pegaprox.utils.sanitization import refuse_climbing_paths
+        refuse_climbing_paths(s)
+        ha_transport.guard_session(s, cluster_id=self.cluster_id)
+        old = self._session
+        self._session, self._ctx, self.pin_mode = s, ctx, mode
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+
+    @property
+    def host(self):
+        return self._host
+
+    @property
+    def port(self):
+        return self._port
+
+    @property
+    def base_url(self):
+        return f'https://{url_host(self._host)}:{self._port}'
+
+    def set_host(self, host, port=None):
+        """Talk to another member from now on. The pin stays: members share the cluster
+        certificate."""
+        if not valid_host(host):
+            raise IncusNameError('Invalid Incus host')
+        self._host = bare_host(host)
+        if port:
+            self._port = int(port)
+
+    def add_secret(self, secret):
+        """A text that must never show in an error of this client from now on."""
+        if secret:
+            self._secrets.add(str(secret))
+
+    def _all_secrets(self):
+        return tuple(self._secrets) + tuple(self._op_secrets)
+
+    def scrub(self, text):
+        return _short(scrub(text, self._all_secrets()))
+
+    def close(self):
+        s, self._session = self._session, None
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __repr__(self):
+        return f'IncusClient({self.base_url}, pin={self.fingerprint[:12]}, mode={self.pin_mode})'
+
+    def _error(self, message, **kw):
+        return IncusError(scrub(message, self._all_secrets()), **kw)
+
+    # -- websocket support for the console stages ---------------------------
+
+    @property
+    def ssl_context(self):
+        """The SSLContext in use (client certificate loaded, pin as in pin_mode). In
+        fingerprint mode it does no chain check of its own: use open_tls_socket()."""
+        return self._ctx
+
+    def ws_sslopt(self):
+        """sslopt for websocket-client. Only safe while pin_mode is 'anchor'; the console
+        relay should prefer open_tls_socket() and pass socket= instead."""
+        if self.pin_mode != 'anchor':
+            raise IncusError('The pinned anchor is not in use, open the socket with open_tls_socket()',
+                             code='INCUS_TLS')
+        return {'context': self._ctx, 'check_hostname': False}
+
+    def websocket_url(self, path, **params):
+        """wss:// URL of a path of this server. Holds a secret when params carry one: never
+        log it."""
+        from urllib.parse import urlencode
+        if not _PATH_RE.match(path):
+            raise IncusNameError('Invalid Incus API path')
+        qs = ('?' + urlencode(params)) if params else ''
+        return f'wss://{url_host(self._host)}:{self._port}{path}{qs}'
+
+    def open_tls_socket(self, timeout=10.0):
+        """A connected TLS socket to the current host with the client certificate, checked
+        against the pin in both modes. For websocket.create_connection(url, socket=...)."""
+        for attempt in (1, 2):
+            try:
+                raw = socket.create_connection((self._host, self._port), timeout=timeout)
+            except OSError as e:
+                raise self._error(f'Could not reach Incus at {self.base_url}: {_plain_reason(e)}',
+                                  code='INCUS_UNREACHABLE') from None
+            try:
+                tls = self._ctx.wrap_socket(raw, server_hostname=None)
+                break
+            except ssl.SSLCertVerificationError:
+                raw.close()
+                problem = self._cert_problem() if attempt == 1 else None
+                if problem is None and attempt == 1:
+                    continue  # fingerprint mode now
+                raise (problem or self._error('The Incus server certificate was refused',
+                                              code='INCUS_TLS')) from None
+            except (ssl.SSLError, OSError) as e:
+                raw.close()
+                raise self._error(f'TLS with Incus at {self.base_url} failed: {_plain_reason(e)}',
+                                  code='INCUS_TLS') from None
+        seen = hashlib.sha256(tls.getpeercert(binary_form=True) or b'').hexdigest()
+        if not hmac.compare_digest(seen, self.fingerprint):
+            tls.close()
+            raise IncusCertChanged('The Incus server certificate changed', self.fingerprint, seen)
+        return tls
+
+    # -- requests ------------------------------------------------------------
+
+    def _cert_problem(self):
+        """After a failed chain check: is it still our certificate? Then OpenSSL refused it
+        as an anchor and the fingerprint check takes over. Otherwise the certificate
+        changed."""
+        try:
+            seen = probe_certificate(self._host, self._port, timeout=CONNECT_TIMEOUT)['fingerprint']
+        except IncusError as e:
+            return e
+        if hmac.compare_digest(seen, self.fingerprint):
+            with self._lock:
+                if self.pin_mode == 'anchor':
+                    logger.warning('[INCUS] %s: OpenSSL refused the pinned certificate as a trust '
+                                   'anchor, checking its fingerprint instead', self.base_url)
+                    self._build('fingerprint')
+            return None
+        return IncusCertChanged(f'The Incus server certificate changed (pinned {self.fingerprint[:16]}..., '
+                                f'now {seen[:16]}...)', self.fingerprint, seen)
+
+    def _timeouts(self, timeout):
+        t = self.timeout if timeout is None else timeout
+        if isinstance(t, (int, float)):
+            return (min(CONNECT_TIMEOUT, float(t)), float(t))
+        return (float(t[0]), float(t[1]))
+
+    def _params(self, params, project, all_projects, target, recursion):
+        out = {}
+        for k, v in (params or {}).items():
+            if v is None:
+                continue
+            out[str(k)] = v
+        if project is not None:
+            out['project'] = check_project(project)
+        elif 'project' in out:
+            check_project(out['project'])
+        if all_projects:
+            out['all-projects'] = 'true'
+        if target is not None:
+            if not valid_member(target):
+                raise IncusNameError('Invalid Incus cluster member name')
+            out['target'] = target
+        elif 'target' in out and not valid_member(out['target']):
+            raise IncusNameError('Invalid Incus cluster member name')
+        if recursion is not None:
+            if recursion not in (0, 1, 2):
+                raise IncusNameError('Invalid recursion')
+            out['recursion'] = recursion
+        return out
+
+    def _send(self, method, url, kwargs):
+        session = self._session
+        if session is None:
+            raise self._error('The Incus client is closed', code='INCUS_UNREACHABLE')
+        return session.request(method, url, **kwargs)
+
+    def request(self, method, path, *, body=None, data=None, params=None, project=None,
+                all_projects=False, target=None, recursion=None, etag=None, headers=None,
+                timeout=None, total=TOTAL_TIMEOUT, max_bytes=None, text=False):
+        """One call. Returns an IncusResponse, or the text for text=True (the metrics).
+
+        path: built with api_path()/instance_path() - it is checked again here
+        etag: sent as If-Match (a 412 comes back as IncusError status 412)
+        max_bytes: the body cap, BODY_CAP by default
+        total: the whole exchange, the body read included, may take this long
+        """
+        method = str(method).upper()
+        if not isinstance(path, str) or not _PATH_RE.match(path):
+            raise IncusNameError('Invalid Incus API path')
+        cap = BODY_CAP if max_bytes is None else int(max_bytes)
+        hdrs = {'Accept': 'text/plain' if text else 'application/json'}
+        if headers:
+            hdrs.update(headers)
+        if etag:
+            hdrs['If-Match'] = str(etag)
+        kwargs = {'params': self._params(params, project, all_projects, target, recursion),
+                  'headers': hdrs, 'timeout': self._timeouts(timeout), 'stream': True,
+                  'allow_redirects': False}
+        if body is not None:
+            kwargs['data'] = json.dumps(body).encode()
+            hdrs['Content-Type'] = 'application/json'
+        elif data is not None:
+            kwargs['data'] = data
+        url = self.base_url + path
+        deadline = time.monotonic() + float(total)
+        where = f'{method} {path}'
+        # MK Dec 2026 - the read timeout is per socket read: a body that drips a few bytes at
+        # a time never runs into it, and the check after each chunk comes only once a chunk is
+        # whole. The whole exchange, connect and body read included, runs under a gevent
+        # timer of the total (the app runs under gevent, a blocked read yields to the hub)
+        if not _sockets_yield():
+            # PEGAPROX_NO_GEVENT: no timer stops a blocked read. The body is read as it comes
+            # and the clock looked at between two pieces (_read_capped), so a drip ends with
+            # the piece past the deadline; the connect and the head have the socket timeouts
+            return self._exchange(method, url, kwargs, cap, deadline, where, text)
+        import gevent
+        timer = gevent.Timeout(max(0.001, float(total)))
+        timer.start()
+        try:
+            return self._exchange(method, url, kwargs, cap, deadline, where, text)
+        except gevent.Timeout as t:
+            if t is not timer:
+                raise
+            raise self._error(f'Incus answer to {where} took too long', code='INCUS_TIMEOUT') from None
+        finally:
+            timer.close()
+
+    def _exchange(self, method, url, kwargs, cap, deadline, where, text):
+        resp = None
+        for attempt in (1, 2):
+            try:
+                resp = self._send(method, url, kwargs)
+                break
+            except requests.exceptions.SSLError as e:
+                if attempt == 1 and self.pin_mode == 'anchor' and _is_verify_failure(e):
+                    problem = self._cert_problem()
+                    if problem is None:
+                        continue  # fingerprint mode now; nothing went out, so once more
+                    raise problem from None
+                if _is_fingerprint_mismatch(e):
+                    problem = self._cert_problem()
+                    raise (problem or self._error('The Incus server certificate changed',
+                                                  code='INCUS_CERT_CHANGED')) from None
+                raise self._error(f'TLS with Incus at {self.base_url} failed: {_plain_reason(e)}',
+                                  code='INCUS_TLS') from None
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ReadTimeout):
+                raise self._error(f'Incus at {self.base_url} did not answer in time ({where})',
+                                  code='INCUS_TIMEOUT') from None
+            except requests.exceptions.ConnectionError as e:
+                raise self._error(f'Could not reach Incus at {self.base_url}: {_plain_reason(e)}',
+                                  code='INCUS_UNREACHABLE') from None
+            except IncusError:
+                raise
+            except ValueError as e:
+                raise IncusNameError(str(e)) from None
+            except requests.exceptions.RequestException as e:
+                raise self._error(f'Incus call failed: {_plain_reason(e)}',
+                                  code='INCUS_UNREACHABLE') from None
+        try:
+            status = resp.status_code
+            if 300 <= status < 400:
+                raise self._error(f'Incus answered {where} with a redirect (HTTP {status}), which '
+                                  f'PegaProx does not follow', status=status, code='INCUS_REDIRECT')
+            raw = self._read_capped(resp, cap, deadline, where)
+        finally:
+            resp.close()
+        if text:
+            if status >= 400:
+                self._raise_for(status, raw, where)
+            return raw.decode('utf-8', errors='replace')
+        return self._envelope(resp, status, raw, where)
+
+    def _read_capped(self, resp, cap, deadline, where):
+        length = resp.headers.get('Content-Length')
+        if length and length.isdigit() and int(length) > cap:
+            raise self._error(f'Incus answer to {where} is too large ({int(length)} bytes, cap {cap})',
+                              status=resp.status_code, code='INCUS_TOO_LARGE')
+        chunks, got = [], 0
+        try:
+            for chunk in (resp.iter_content(65536) if _sockets_yield() else _as_it_comes(resp)):
+                got += len(chunk)
+                if got > cap:
+                    raise self._error(f'Incus answer to {where} is larger than {cap} bytes',
+                                      status=resp.status_code, code='INCUS_TOO_LARGE')
+                chunks.append(chunk)
+                if time.monotonic() > deadline:
+                    raise self._error(f'Incus answer to {where} took too long', code='INCUS_TIMEOUT')
+        except IncusError:
+            raise
+        except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError,
+                urllib3.exceptions.HTTPError, OSError) as e:
+            if 'timed out' in str(e).lower():
+                raise self._error(f'Incus answer to {where} took too long', code='INCUS_TIMEOUT') from None
+            raise self._error(f'The connection to Incus broke while reading {where}: {_plain_reason(e)}',
+                              code='INCUS_UNREACHABLE') from None
+        return b''.join(chunks)
+
+    def _raise_for(self, status, raw, where):
+        doc = _json_or_none(raw)
+        if isinstance(doc, dict) and doc.get('type') == 'error':
+            code = _int(doc.get('error_code')) or status
+            raise self._error(str(doc.get('error') or f'HTTP {status}'), status=code)
+        raise self._error(f'Incus answered {where} with HTTP {status}', status=status)
+
+    def _envelope(self, resp, status, raw, where):
+        doc = _json_or_none(raw)
+        if status >= 400 or (isinstance(doc, dict) and doc.get('type') == 'error'):
+            self._raise_for(status, raw, where)
+        if not isinstance(doc, dict) or doc.get('type') not in ('sync', 'async'):
+            raise self._error(f'Incus answered {where} with something that is not an API response',
+                              status=status, code='INCUS_BAD_RESPONSE')
+        hdrs = {k: v for k, v in resp.headers.items()}
+        etag = resp.headers.get('ETag')
+        if doc['type'] == 'sync':
+            return IncusResponse('sync', status, _int(doc.get('status_code')) or OP_SUCCESS,
+                                 doc.get('metadata'), etag, None, resp.headers.get('Location'), hdrs)
+        meta = doc.get('metadata') if isinstance(doc.get('metadata'), dict) else {}
+        op_id = meta.get('id') or str(doc.get('operation') or '').rsplit('/', 1)[-1]
+        if not valid_operation_id(op_id):
+            raise self._error(f'Incus answered {where} with an operation without a valid id',
+                              status=status, code='INCUS_BAD_RESPONSE')
+        self._remember_op_secrets(meta)
+        return IncusResponse('async', status, _int(doc.get('status_code')) or 100, meta, etag,
+                             op_id, resp.headers.get('Location'), hdrs)
+
+    def _remember_op_secrets(self, op):
+        # the websocket secrets of a console or exec operation (fds), and a token's secret.
+        # A few hundred kept: a client lives as long as its manager, and the secret= of a
+        # URL is scrubbed by its form anyway
+        md = op.get('metadata') if isinstance(op, dict) else None
+        if not isinstance(md, dict):
+            return
+        fds = md.get('fds')
+        found = [v for v in fds.values() if isinstance(v, str)] if isinstance(fds, dict) else []
+        if isinstance(md.get('secret'), str):
+            found.append(md['secret'])
+        kept = self._op_secrets
+        for v in filter(None, found):
+            # longer than any secret Incus makes: not one, and never kept
+            if len(v) > OP_SECRET_LEN_MAX:
+                continue
+            if v not in kept:
+                self._op_secrets_bytes += len(v)
+            kept[v] = None
+            kept.move_to_end(v)
+        while kept and (len(kept) > OP_SECRETS_KEPT or self._op_secrets_bytes > OP_SECRETS_BYTES):
+            old, _ = kept.popitem(last=False)
+            self._op_secrets_bytes -= len(old)
+
+    # -- verbs ---------------------------------------------------------------
+
+    def get(self, path, **kw):
+        """The metadata of a sync GET."""
+        return self.request('GET', path, **kw).metadata
+
+    def get_etag(self, path, **kw):
+        """(metadata, etag) of a sync GET, for a PUT or PATCH with If-Match."""
+        r = self.request('GET', path, **kw)
+        return r.metadata, r.etag
+
+    def post(self, path, body=None, **kw):
+        return self.request('POST', path, body=body, **kw)
+
+    def put(self, path, body=None, **kw):
+        return self.request('PUT', path, body=body, **kw)
+
+    def patch(self, path, body=None, **kw):
+        return self.request('PATCH', path, body=body, **kw)
+
+    def delete(self, path, **kw):
+        return self.request('DELETE', path, **kw)
+
+    def text(self, path, **kw):
+        """A text answer (GET /1.0/metrics)."""
+        return self.request('GET', path, text=True, **kw)
+
+    def server(self, **kw):
+        """GET /1.0: auth ('trusted' or 'untrusted'), api_extensions, environment."""
+        info = self.get(API, **kw)
+        if not isinstance(info, dict):
+            raise self._error('Incus answered GET /1.0 without server info', code='INCUS_BAD_RESPONSE')
+        return info
+
+    def operation(self, op):
+        """The current state of an operation, without waiting."""
+        return self.get(operation_path(_op_id(op)))
+
+    def cancel(self, op):
+        """DELETE /1.0/operations/<id>. Incus refuses it for an operation that may not be
+        cancelled (may_cancel false)."""
+        return self.request('DELETE', operation_path(_op_id(op)))
+
+    def wait(self, op, timeout=60.0, check=True):
+        """Wait for an operation to end, at most `timeout` seconds, asking /wait for at most
+        WAIT_STEP seconds per round. Returns the final operation object.
+
+        check=True raises IncusError INCUS_OP_FAILED or INCUS_OP_CANCELLED for an operation
+        that did not succeed. Still running at the deadline: INCUS_OP_TIMEOUT (the operation
+        goes on in Incus)."""
+        op_id = _op_id(op)
+        timeout = max(0.0, min(float(timeout), WAIT_MAX))
+        deadline = time.monotonic() + timeout
+        path = operation_path(op_id, 'wait')
+        cur = op.metadata if isinstance(op, IncusResponse) else (op if isinstance(op, dict) else None)
+        while True:
+            if isinstance(cur, dict) and _int(cur.get('status_code')) >= OP_SUCCESS:
+                break
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise self._error(f'Incus operation {op_id} still runs after {timeout:.0f} s',
+                                  code='INCUS_OP_TIMEOUT', operation=op_id)
+            step = max(1, min(WAIT_STEP, int(left + 0.999)))
+            cur = self.get(path, params={'timeout': step},
+                           timeout=(self._timeouts(None)[0], step + 10.0), total=step + 30.0)
+            if not isinstance(cur, dict):
+                raise self._error(f'Incus answered the wait for {op_id} without an operation',
+                                  code='INCUS_BAD_RESPONSE', operation=op_id)
+        code = _int(cur.get('status_code'))
+        if check and code == OP_CANCELLED:
+            raise self._error(cur.get('err') or 'The Incus operation was cancelled', status=code,
+                              code='INCUS_OP_CANCELLED', operation=op_id)
+        if check and code != OP_SUCCESS:
+            raise self._error(cur.get('err') or f'The Incus operation failed ({cur.get("status")})',
+                              status=code, code='INCUS_OP_FAILED', operation=op_id)
+        return cur
+
+
+class _RefuseAdapter(HTTPAdapter):
+    def send(self, request, **kwargs):
+        raise IncusError('Incus is only spoken to over https', code='INCUS_TLS')
+
+
+def _op_id(op):
+    if isinstance(op, IncusResponse):
+        op = op.operation
+    elif isinstance(op, dict):
+        op = op.get('id')
+    op = str(op or '')
+    if op.startswith(API + '/operations/'):
+        op = op.rsplit('/', 1)[-1]
+    if not valid_operation_id(op):
+        raise IncusNameError('Invalid Incus operation id')
+    return op
+
+
+def _json_or_none(raw):
+    try:
+        return json.loads(raw.decode('utf-8')) if raw else None
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0

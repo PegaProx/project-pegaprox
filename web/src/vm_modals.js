@@ -941,6 +941,30 @@
             );
         }
 
+        // LW Dec 2026 - what Incus and the guest say of an instance (#542): the incus part of GET .../config, the
+        // addresses and OS the guest reports (a VM only with incus-agent running), else the addresses of the list row
+        function incusGuestFacts(vm, cfg, guestInfo, t) {
+            const inc = cfg && cfg.incus && typeof cfg.incus === 'object' ? cfg.incus : {};
+            const strs = (l) => (Array.isArray(l) ? l.filter(x => typeof x === 'string' && x) : []);
+            const own = strs(guestInfo && guestInfo.ip_addresses);
+            const ips = own.length ? own : strs(vm.ip_addresses);
+            const kind = inc.type || (vm.type === 'qemu' ? 'virtual-machine' : 'container');
+            const made = inc.created_at ? new Date(inc.created_at) : null;
+            const state = vm.incus_status || (cfg && cfg.status && cfg.status.incus_status) || '';
+            return [
+                { k: 'type', label: t('incusType'), value: kind === 'virtual-machine' ? t('incusTypeVm') : t('incusTypeContainer') },
+                { k: 'project', label: t('incusProject'), value: inc.project || vm.project || '', mono: true },
+                { k: 'profiles', label: t('incusProfiles'), value: strs(inc.profiles).join(', ') },
+                { k: 'ips', label: t('ipAddress'), value: ips.join(', '), mono: true },
+                { k: 'hostname', label: t('hostname'), value: (guestInfo && guestInfo.hostname) || '' },
+                { k: 'os', label: t('guestOs'), value: (guestInfo && guestInfo.os_pretty_name) || '' },
+                { k: 'member', label: t('incusMember'), value: vm.node || '' },
+                { k: 'arch', label: t('incusArchitecture'), value: inc.architecture || '' },
+                { k: 'state', label: t('incusStatusLabel'), value: state },
+                { k: 'created', label: t('incusCreated'), value: made && !isNaN(made.getTime()) ? made.toLocaleString() : '' },
+            ];
+        }
+
         // VM Detail Panel Component (inline, not modal)
         // LW: this shows when you click a VM in detail view mode
         function VmDetailPanel({ vm, clusterId, clusterType = 'proxmox', nodeUiSuffix = '', onAction, onOpenConsole, onOpenSpice, onOpenLxcShell, onOpenConfig, onMigrate, onClone, onForceStop, onDelete, onCrossClusterMigrate, showCrossCluster, actionLoading, onShowMetrics, addToast }) {
@@ -957,6 +981,10 @@
             const displayName = vm.name || `${isQemu ? 'VM' : 'CT'} ${vm.vmid}`;
             // Proxmox HA only exists on a PVE cluster: an XCP-ng or ESXi guest gets no card and no read
             const pveHa = (clusterType || 'proxmox') === 'proxmox';
+            // LW Dec 2026 - an Incus instance (#542): power, load, history and what Incus says of it. Incus has
+            // no lock; console, configuration, migration, clone and delete are not there for it in phase 1
+            const incus = clusterType === 'incus';
+            const [incusCfg, setIncusCfg] = useState(null);
             
             const [haEnabled, setHaEnabled] = useState(false);
             const [haLoading, setHaLoading] = useState(false);
@@ -1012,7 +1040,7 @@
             // #1381 - with a node suffix on the cluster the link goes to <node>.<suffix>, as in the table
             const proxmoxSuffix = (nodeUiSuffix || '').trim().replace(/^\.+/, '');
             const proxmoxLinkHost = proxmoxSuffix && vm.node ? `${vm.node}.${proxmoxSuffix}` : (proxmoxHost || '').trim();
-            const proxmoxUrl = proxmoxLinkHost
+            const proxmoxUrl = proxmoxLinkHost && !incus
                 ? `https://${proxmoxLinkHost}:8006/#v1:0:=${encodeURIComponent(`${vm.type}/${vm.vmid}`)}:4:::::::`
                 : null;
 
@@ -1072,7 +1100,7 @@
             useEffect(() => {
                 let stale = false;
                 setLockInfo({ locked: false, lock_reason: null, lock_description: null, unlock_command: null });
-                fetchLockStatus(() => stale);
+                if (!incus) fetchLockStatus(() => stale);
                 return () => { stale = true; };
             }, [vm.vmid, clusterId]);
 
@@ -1094,7 +1122,7 @@
             // MK #334 — fsinfo; same chain as the corporate panel, only polled when the
             // agent responded to the prior guest-info call (avoids 500-spam for agent-less VMs).
             useEffect(() => {
-                if (!isQemu || vm.status !== 'running' || !guestInfo) { setFsInfo(null); return; }
+                if (!isQemu || incus || vm.status !== 'running' || !guestInfo) { setFsInfo(null); return; }
                 authFetch(`${API_URL}/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/guest-fsinfo`)
                     .then(r => r && r.ok ? r.json() : null)
                     .then(d => setFsInfo(d || null))
@@ -1104,6 +1132,17 @@
             // NS: Fetch VM config for hardware info (machine type, BIOS, SCSI, CPU model)
             const [vmHwInfo, setVmHwInfo] = useState(null);
             useEffect(() => {
+                // LW Dec 2026 - an Incus config has no machine, BIOS or SCSI controller: its incus part is shown instead
+                if (incus) {
+                    let stale = false;
+                    setVmHwInfo(null);
+                    setIncusCfg(null);
+                    authFetch(`${API_URL}/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/config`)
+                        .then(r => r && r.ok ? r.json() : null)
+                        .then(cfg => { if (!stale) setIncusCfg(cfg && typeof cfg === 'object' ? cfg : null); })
+                        .catch(() => {});
+                    return () => { stale = true; };
+                }
                 if (!isQemu) { setVmHwInfo(null); return; }
                 authFetch(`${API_URL}/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/config`)
                     .then(r => r && r.ok ? r.json() : null)
@@ -1204,9 +1243,10 @@
                                     <div className="flex items-center gap-3 text-sm text-gray-400">
                                         <span>ID: {vm.vmid}</span>
                                         <span>•</span>
-                                        <span>{isQemu ? 'QEMU VM' : 'LXC Container'}</span>
+                                        <span data-vm-kind={incus ? 'incus' : undefined}>{incus ? t(isQemu ? 'incusTypeVm' : 'incusTypeContainer') : isQemu ? 'QEMU VM' : 'LXC Container'}</span>
                                         <span>•</span>
                                         <span>{vm.node}</span>
+                                        {incus && vm.project && <><span>•</span><span className="font-mono" data-incus-project={vm.project}>{vm.project}</span></>}
                                     </div>
                                 </div>
                             </div>
@@ -1246,9 +1286,9 @@
                                 <span className={`px-3 py-1.5 rounded-full text-sm font-medium ${
                                     vm.status === 'running' 
                                         ? 'bg-green-500/20 text-green-400' 
-                                        : 'bg-red-500/20 text-red-400'
+                                        : incus && vm.status === 'paused' ? 'bg-yellow-500/20 text-yellow-400' : 'bg-red-500/20 text-red-400'
                                 }`}>
-                                    {vm.status === 'running' ? '● ' + t('running') : '○ ' + t('stopped')}
+                                    {vm.status === 'running' ? '● ' + t('running') : incus && vm.status === 'paused' ? '○ ' + t('paused') : '○ ' + t('stopped')}
                                 </span>
                             </div>
                         </div>
@@ -1395,7 +1435,26 @@
                     {/* NS: Issue #50 - Guest Agent Info. #560 — also render for LXC:
                         the backend guest-info route now returns os_pretty_name/kernel/ip
                         for containers (read via config + pct), so surface OS + IP here too. */}
-                    {(isQemu || vm.type === 'lxc') && vm.status === 'running' && guestInfo && (
+                    {incus && (
+                        <div className="px-6 pb-2" data-incus-guest-facts="">
+                            <div className="bg-proxmox-dark rounded-lg p-4">
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                    {incusGuestFacts(vm, incusCfg, guestInfo, t).map(f => (
+                                        <div key={f.k} className="flex items-center gap-2 text-sm min-w-0" data-incus-fact={f.k}>
+                                            <span className="text-gray-500 flex-shrink-0">{f.label}:</span>
+                                            <span className={`text-white truncate${f.mono ? ' font-mono' : ''}`} title={f.value || undefined}>{f.value || '-'}</span>
+                                        </div>
+                                    ))}
+                                </div>
+                                {isQemu && vm.status === 'running' && !guestInfo && (
+                                    <p className="text-xs text-yellow-400 mt-3" data-incus-agent="down">{t('incusAgentDown')}</p>
+                                )}
+                                <p className="text-xs text-gray-500 mt-3">{t('incusGuestPreview')}</p>
+                            </div>
+                        </div>
+                    )}
+
+                    {!incus && (isQemu || vm.type === 'lxc') && vm.status === 'running' && guestInfo && (
                         <div className="px-6 pb-2">
                             <div className="bg-proxmox-dark rounded-lg p-4 grid grid-cols-1 md:grid-cols-3 gap-4">
                                 {guestInfo.hostname && (
@@ -1485,7 +1544,7 @@
                         </div>
                     )}
 
-                    {isQemu && vm.status === 'running' && !guestInfo && (
+                    {isQemu && !incus && vm.status === 'running' && !guestInfo && (
                         <div className="px-6 pb-2">
                             <div className="bg-proxmox-dark rounded-lg p-3 flex items-center gap-3">
                                 <div className="p-1.5 rounded-lg bg-yellow-500/10">
@@ -1503,7 +1562,33 @@
                     <div className="px-6 pb-6">
                         <div className="text-xs text-gray-500 mb-3">{t('quickActions')}</div>
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                            {!acts ? null : vm.status === 'stopped' ? (
+                            {/* LW Dec 2026 - an Incus instance: a frozen one is resumed, a running one may be frozen (#542) */}
+                            {acts && incus && (vm.status === 'stopped' || vm.status === 'paused') && (
+                                <button
+                                    onClick={() => handleAction(vm.status === 'paused' ? 'resume' : 'start')}
+                                    disabled={actionLoading?.[`${vm.vmid}-${vm.status === 'paused' ? 'resume' : 'start'}`] || (vm.status !== 'paused' && !!srBlocked)}
+                                    data-incus-power={vm.status === 'paused' ? 'resume' : 'start'}
+                                    className="flex items-center justify-center gap-2 p-3 bg-green-500/10 hover:bg-green-500/20 border border-green-500/30 rounded-lg text-green-400 transition-all disabled:opacity-50"
+                                >
+                                    <Icons.PlayCircle />
+                                    {t(vm.status === 'paused' ? 'resume' : 'start')}
+                                </button>
+                            )}
+                            {acts && incus && vm.status === 'running' && (<>
+                                <button onClick={() => handleAction('shutdown')} disabled={actionLoading?.[`${vm.vmid}-shutdown`]} data-incus-power="shutdown"
+                                    className="flex items-center justify-center gap-2 p-3 bg-yellow-500/10 hover:bg-yellow-500/20 border border-yellow-500/30 rounded-lg text-yellow-400 transition-all disabled:opacity-50">
+                                    <Icons.Power />{t('shutdown')}
+                                </button>
+                                <button onClick={() => handleAction('reboot')} disabled={actionLoading?.[`${vm.vmid}-reboot`]} data-incus-power="reboot"
+                                    className="flex items-center justify-center gap-2 p-3 bg-orange-500/10 hover:bg-orange-500/20 border border-orange-500/30 rounded-lg text-orange-400 transition-all disabled:opacity-50">
+                                    <Icons.RefreshCw />{t('reboot')}
+                                </button>
+                                <button onClick={() => handleAction('suspend')} disabled={actionLoading?.[`${vm.vmid}-suspend`]} data-incus-power="suspend"
+                                    className="flex items-center justify-center gap-2 p-3 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/30 rounded-lg text-blue-400 transition-all disabled:opacity-50">
+                                    <Icons.Pause />{t('suspend')}
+                                </button>
+                            </>)}
+                            {!acts || incus ? null : vm.status === 'stopped' ? (
                                 <button
                                     onClick={() => handleAction('start')}
                                     disabled={actionLoading?.[`${vm.vmid}-start`] || !!srBlocked}
@@ -1533,7 +1618,7 @@
                                     </button>
                                 </>
                             )}
-                            {consoles && (
+                            {consoles && !incus && (
                             <button
                                 onClick={() => onOpenConsole(vm)}
                                 className="flex items-center justify-center gap-2 p-3 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/30 rounded-lg text-blue-400 transition-all"
@@ -1542,13 +1627,13 @@
                                 {t('console')}
                             </button>
                             )}
-                            {!consoles && (
+                            {!consoles && !incus && (
                                 <HaOnActiveLink vm={vm} clusterId={clusterId}
                                     className="flex items-center justify-center gap-2 p-3 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/30 rounded-lg text-blue-400 transition-all" />
                             )}
                             {/* NS May 2026 — VNC↔Term toggle moved inside Console modal. */}
                             {/* MK Aug 2026 — SPICE (virt-viewer .vv) sits next to the web console; QEMU only */}
-                            {consoles && isQemu && onOpenSpice && (
+                            {consoles && isQemu && !incus && onOpenSpice && (
                                 <button
                                     onClick={() => onOpenSpice(vm)}
                                     title={t('spiceConsoleHint') || 'Download a virt-viewer file (audio / USB / multi-monitor)'}
@@ -1558,6 +1643,7 @@
                                     {t('spiceConsole') || 'SPICE'}
                                 </button>
                             )}
+                            {!incus && (
                             <button
                                 onClick={() => onOpenConfig(vm)}
                                 className="flex items-center justify-center gap-2 p-3 bg-proxmox-dark hover:bg-proxmox-border border border-proxmox-border rounded-lg text-gray-300 transition-all"
@@ -1565,6 +1651,7 @@
                                 <Icons.Cog />
                                 {t('configuration')}
                             </button>
+                            )}
                         </div>
                     </div>
 
@@ -1580,6 +1667,7 @@
                                 {t('performanceMetrics')}
                             </button>
                             {acts && (<>
+                            {!incus && (
                             <button
                                 onClick={onMigrate}
                                 className="flex items-center gap-2 px-3 py-2 bg-proxmox-dark hover:bg-proxmox-border border border-proxmox-border rounded-lg text-sm text-gray-300 transition-all"
@@ -1587,7 +1675,8 @@
                                 <Icons.ArrowRight />
                                 {t('migrate')}
                             </button>
-                            {showCrossCluster && (
+                            )}
+                            {showCrossCluster && !incus && (
                                 <button
                                     onClick={() => onCrossClusterMigrate(vm)}
                                     className="flex items-center gap-2 px-3 py-2 bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 rounded-lg text-sm text-cyan-400 transition-all"
@@ -1596,6 +1685,7 @@
                                     {t('crossClusterMigrate')}
                                 </button>
                             )}
+                            {!incus && (
                             <button
                                 onClick={onClone}
                                 className="flex items-center gap-2 px-3 py-2 bg-proxmox-dark hover:bg-proxmox-border border border-proxmox-border rounded-lg text-sm text-gray-300 transition-all"
@@ -1603,6 +1693,7 @@
                                 <Icons.Copy />
                                 {t('clone')}
                             </button>
+                            )}
                             {vm.status === 'running' && (
                                 <>
                                     {/* Force Reset - QEMU only (LXC doesn't support it) */}
@@ -1610,6 +1701,7 @@
                                         <button
                                             onClick={() => handleAction('reset')}
                                             disabled={actionLoading?.[`${vm.vmid}-reset`]}
+                                            data-incus-power={incus ? 'reset' : undefined}
                                             className="flex items-center gap-2 px-3 py-2 bg-orange-500/10 hover:bg-orange-500/20 border border-orange-500/30 rounded-lg text-sm text-orange-400 transition-all disabled:opacity-50"
                                         >
                                             {actionLoading?.[`${vm.vmid}-reset`] ? <Icons.RotateCw className="animate-spin" /> : <Icons.Zap />}
@@ -1618,6 +1710,7 @@
                                     )}
                                     <button
                                         onClick={() => onForceStop(vm)}
+                                        data-incus-power={incus ? 'stop' : undefined}
                                         className="flex items-center gap-2 px-3 py-2 bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 rounded-lg text-sm text-red-400 transition-all"
                                     >
                                         <Icons.XCircle />
@@ -1625,6 +1718,7 @@
                                     </button>
                                 </>
                             )}
+                            {!incus && (
                             <button
                                 onClick={onDelete}
                                 className="flex items-center gap-2 px-3 py-2 bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 rounded-lg text-sm text-red-400 transition-all"
@@ -1632,6 +1726,7 @@
                                 <Icons.Trash />
                                 {t('delete')}
                             </button>
+                            )}
                             </>)}
                         </div>
                     </div>
@@ -1761,6 +1856,9 @@
             const isQemu = vm.type === 'qemu';
             const displayName = vm.name || `${isQemu ? 'VM' : 'CT'} ${vm.vmid}`;
             const isRunning = vm.status === 'running';
+            // LW Dec 2026 - an Incus instance (#542): power, load and history, what Incus says of it. No lock, no
+            // console preview, snapshots, configuration, migration, clone or delete for it in phase 1
+            const incus = clusterType === 'incus';
 
             // NS Jun 2026 — console-tile preview. Pull one VNC frame off the running
             // VM server-side (no SSH, no agent) and show it in place of the generic
@@ -1775,6 +1873,7 @@
             const [shotLoading, setShotLoading] = useState(false);
             const [shotNonce, setShotNonce] = useState(0);  // bump = force fresh grab
             useEffect(() => {
+                if (incus) { setConsoleShot(null); return; }
                 if (!isQemu || !isRunning || !consoles) { setConsoleShot(null); return; }
                 // reuse a recent frame on re-mount/poll instead of re-grabbing
                 const cached = _consoleShotCache[shotKey];
@@ -1871,9 +1970,11 @@
             // refetch when VM changes while snapshots tab is open
             React.useEffect(() => {
                 setSnapshots([]); setEfficientSnapshots([]); setSnapsLoading(false); setSnapsFail(null);
-                if (activeDetailTab === 'snapshots') fetchSnapshots();
+                if (activeDetailTab === 'snapshots' && !incus) fetchSnapshots();
                 return () => { snapSeqRef.current++; };
             }, [vm.vmid, clusterId]);
+            // an Incus instance has no snapshots tab yet: one opened on the guest before goes back to the summary
+            useEffect(() => { if (incus && activeDetailTab === 'snapshots') setActiveDetailTab('summary'); }, [incus, activeDetailTab]);
 
             const handleCreateSnap = async () => {
                 if (!snapName.trim()) return;
@@ -2002,7 +2103,7 @@
                 let stale = false;
                 setLockInfo({ locked: false, lock_reason: null, lock_description: null, unlock_command: null });
                 setLockRead(null);
-                fetchLockStatus(() => stale);
+                if (!incus) fetchLockStatus(() => stale);
                 return () => { stale = true; };
             }, [vm.vmid, clusterId]);
             // LW Nov 2026 - the redesigned summary asks again when the lock of the guest list changes; the
@@ -2061,7 +2162,7 @@
             useEffect(() => {
                 setFsInfo(null);
                 // LW Oct 2026 - Corporate Redesigned draws the copy guest-info already carries
-                if (!isQemu || vm.status !== 'running' || !guestInfo || isCorpRedesigned) return;
+                if (!isQemu || incus || vm.status !== 'running' || !guestInfo || isCorpRedesigned) return;
                 let stale = false;
                 authFetch(`${API_URL}/clusters/${clusterId}/vms/${vm.node}/${vm.type}/${vm.vmid}/guest-fsinfo`)
                     .then(r => r && r.ok ? r.json() : null)
@@ -2105,7 +2206,7 @@
                         if (!cfg) { setVmHwInfo(null); return; }
                         // LW Nov 2026 - XCP-ng sends its own fields and no raw (a 'networks' list, no machine or BIOS):
                         // only what it has, and a field of the wrong shape never fails the read
-                        const pve = !!(cfg.raw && typeof cfg.raw === 'object');
+                        const pve = !incus && !!(cfg.raw && typeof cfg.raw === 'object');
                         const raw = pve ? cfg.raw : cfg;
                         let net = null;
                         try {
@@ -2251,36 +2352,49 @@
             // the buttons of the header, shared with the header of Corporate Redesigned
             const vmToolbar = (
                 <>
-                    {acts && !isRunning && (
+                    {acts && incus && vm.status === 'paused' && (
+                        <button onClick={() => handleAction('resume')} disabled={actionLoading?.[`${vm.vmid}-resume`]} data-incus-power="resume">
+                            <Icons.PlayCircle className="w-3 h-3" style={{color: '#60b515'}} /> {t('resume')}
+                        </button>
+                    )}
+                    {acts && !isRunning && !(incus && vm.status !== 'stopped') && (
                         <button onClick={() => handleAction('start')} disabled={actionLoading?.[`${vm.vmid}-start`] || !!srBlocked}
+                            data-incus-power={incus ? 'start' : undefined}
                             title={srBlocked || undefined} data-sr-start-blocked={srBlocked ? '' : undefined}>
                             {actionLoading?.[`${vm.vmid}-start`] ? <Icons.RotateCw className="w-3 h-3 animate-spin" /> : <Icons.PlayCircle className="w-3 h-3" style={{color: '#60b515'}} />} {t('start')}
                         </button>
                     )}
                     {acts && isRunning && (
                         <>
-                            <button onClick={() => handleAction('shutdown')} disabled={actionLoading?.[`${vm.vmid}-shutdown`]}>
+                            <button onClick={() => handleAction('shutdown')} disabled={actionLoading?.[`${vm.vmid}-shutdown`]} data-incus-power={incus ? 'shutdown' : undefined}>
                                 {actionLoading?.[`${vm.vmid}-shutdown`] ? <Icons.RotateCw className="w-3 h-3 animate-spin" /> : <Icons.Power className="w-3 h-3" style={{color: '#f54f47'}} />} {t('shutdown')}
                             </button>
-                            <button onClick={() => handleAction('reboot')} disabled={actionLoading?.[`${vm.vmid}-reboot`]}>
+                            <button onClick={() => handleAction('reboot')} disabled={actionLoading?.[`${vm.vmid}-reboot`]} data-incus-power={incus ? 'reboot' : undefined}>
                                 {actionLoading?.[`${vm.vmid}-reboot`] ? <Icons.RotateCw className="w-3 h-3 animate-spin" /> : <Icons.RefreshCw className="w-3 h-3" style={{color: '#efc006'}} />} {t('reboot')}
                             </button>
+                            {incus && (
+                                <button onClick={() => handleAction('suspend')} disabled={actionLoading?.[`${vm.vmid}-suspend`]} data-incus-power="suspend">
+                                    <Icons.Pause className="w-3 h-3" style={{color: '#49afd9'}} /> {t('suspend')}
+                                </button>
+                            )}
                         </>
                     )}
-                    {consoles && isQemu && isRunning && (
+                    {consoles && isQemu && isRunning && !incus && (
                         <button onClick={() => onOpenConsole(vm)}>
                             <Icons.Terminal className="w-3 h-3" /> {t('console')}
                         </button>
                     )}
-                    {!consoles && isRunning && <HaOnActiveLink vm={vm} clusterId={clusterId} button iconClass="w-3 h-3" />}
-                    {consoles && isQemu && isRunning && onOpenSpice && (
+                    {!consoles && isRunning && !incus && <HaOnActiveLink vm={vm} clusterId={clusterId} button iconClass="w-3 h-3" />}
+                    {consoles && isQemu && isRunning && !incus && onOpenSpice && (
                         <button onClick={() => onOpenSpice(vm)} title={t('spiceConsoleHint') || 'Download a virt-viewer file (audio / USB / multi-monitor)'}>
                             <Icons.ExternalLink className="w-3 h-3" /> {t('spiceConsole') || 'SPICE'}
                         </button>
                     )}
+                    {!incus && (
                     <button onClick={() => onOpenConfig(vm)}>
                         <Icons.Settings className="w-3 h-3" /> {t('configure')}
                     </button>
+                    )}
                     {/* Actions Dropdown */}
                     <div className="relative">
                         <button onClick={(e) => { e.stopPropagation(); setShowActionsMenu(!showActionsMenu); }}>
@@ -2294,25 +2408,31 @@
                                     </button>
                                 )}
                                 {acts && (<>
+                                {!incus && (
                                 <button onClick={() => { onMigrate(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}}>
                                     <Icons.ArrowRight className="w-3.5 h-3.5" /> {t('migrate')}
                                 </button>
-                                {showCrossCluster && (
+                                )}
+                                {showCrossCluster && !incus && (
                                     <button onClick={() => { onCrossClusterMigrate(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}}>
                                         <Icons.Globe className="w-3.5 h-3.5" /> {t('crossClusterMigrate')}
                                     </button>
                                 )}
+                                {!incus && (
                                 <button onClick={() => { onClone(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: 'var(--corp-text-secondary)'}}>
                                     <Icons.Copy className="w-3.5 h-3.5" /> {t('clone')}
                                 </button>
+                                )}
                                 {isRunning && isQemu && (
-                                    <button onClick={() => { handleAction('reset'); setShowActionsMenu(false); }} disabled={actionLoading?.[`${vm.vmid}-reset`]} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: '#efc006'}}>
+                                    <button onClick={() => { handleAction('reset'); setShowActionsMenu(false); }} disabled={actionLoading?.[`${vm.vmid}-reset`]} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: '#efc006'}}
+                                        data-incus-power={incus ? 'reset' : undefined}>
                                         <Icons.Zap className="w-3.5 h-3.5" /> {t('forceReset') || 'Force Reset'}
                                     </button>
                                 )}
                                 {isRunning && (
-                                    <button onClick={() => { onForceStop(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: '#f54f47'}}>
-                                        <Icons.XCircle className="w-3.5 h-3.5" /> {isCorpRedesigned
+                                    <button onClick={() => { onForceStop(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: '#f54f47'}}
+                                        data-incus-power={incus ? 'stop' : undefined}>
+                                        <Icons.XCircle className="w-3.5 h-3.5" /> {isCorpRedesigned && !incus
                                             ? <CrVmStopLabel vm={vm} clusterId={clusterId} ha={haEnabled} pveversion={crNodeVersion} />
                                             : t('forceStop')}
                                     </button>
@@ -2331,7 +2451,7 @@
                                         <span className="w-3.5 h-3.5" /> {t('editVmWebLink') || 'Edit Web URL…'}
                                     </button>
                                 )}
-                                {acts && (<>
+                                {acts && !incus && (<>
                                 <div className="my-1" style={{borderTop: '1px solid var(--corp-border-medium)'}}></div>
                                 <button onClick={() => { onDelete(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: '#f54f47'}}>
                                     <Icons.Trash className="w-3.5 h-3.5" /> {t('delete')}
@@ -2374,7 +2494,8 @@
                                 </>
                             )}
                             meta={[
-                                { key: 'type', label: t('type'), value: isQemu ? 'QEMU/KVM' : 'LXC' },
+                                { key: 'type', label: t('type'), value: incus ? t(isQemu ? 'incusTypeVm' : 'incusTypeContainer') : isQemu ? 'QEMU/KVM' : 'LXC' },
+                                incus && { key: 'project', label: t('incusProject'), value: vm.project, mono: true },
                                 { key: 'node', label: t('node'), value: vm.node },
                                 { key: 'cluster', label: t('cluster'), value: clusterName },
                                 { key: 'os', label: t('guestOs'), value: guestInfo?.os_pretty_name || vmHwInfo?.ostype },
@@ -2386,7 +2507,7 @@
                             actions={(
                                 <>
                                     {/* a container's console sat in the classic tab strip */}
-                                    {consoles && !isQemu && isRunning && (
+                                    {consoles && !isQemu && isRunning && !incus && (
                                         <button onClick={() => onOpenConsole(vm)}>
                                             <Icons.Terminal className="w-3 h-3" /> {t('console')}
                                         </button>
@@ -2424,26 +2545,30 @@
                             tabs={[
                                 { id: 'summary', label: t('summary'), icon: <Icons.Monitor /> },
                                 { id: 'monitor', label: t('monitor'), icon: <Icons.BarChart /> },
-                                { id: 'snapshots', label: t('snapshotsTab'), icon: <Icons.Clock /> },
+                                !incus && { id: 'snapshots', label: t('snapshotsTab'), icon: <Icons.Clock /> },
                                 { id: 'timeline', label: t('tlTab'), icon: <Icons.Activity />, hook: { 'data-corp-vm-timeline': '' } },
-                            ]} />
+                            ].filter(Boolean)} />
                     ) : (
                     <div className="corp-tab-strip px-4">
                         <button className={activeDetailTab === 'summary' ? 'active' : ''} onClick={() => setActiveDetailTab('summary')}>
                             <Icons.Monitor className="w-3 h-3 inline mr-1" />{t('summary')}
                         </button>
+                        {!incus && (
                         <button className={activeDetailTab === 'snapshots' ? 'active' : ''}
                             onClick={() => { setActiveDetailTab('snapshots'); fetchSnapshots(); }}>
                             <Icons.Clock className="w-3 h-3 inline mr-1" />{t('snapshotsTab') || 'Snapshots'}
                         </button>
+                        )}
                         <button className={activeDetailTab === 'timeline' ? 'active' : ''} onClick={() => setActiveDetailTab('timeline')} data-corp-vm-timeline>
                             <Icons.Activity className="w-3 h-3 inline mr-1" />{t('tlTab')}
                         </button>
+                        {!incus && (
                         <button onClick={() => onOpenConfig(vm)}>
                             <Icons.Settings className="w-3 h-3 inline mr-1" />{t('configure')}
                         </button>
+                        )}
                         {/* LW: Feb 2026 - console tab for QEMU (VNC) and LXC (xterm.js) */}
-                        {consoles && isRunning && (
+                        {consoles && isRunning && !incus && (
                             <button onClick={() => onOpenConsole(vm)}>
                                 <Icons.Terminal className="w-3 h-3 inline mr-1" />{t('console')}
                             </button>
@@ -2455,6 +2580,11 @@
                     {activeDetailTab === 'summary' && isCorpRedesigned && (
                         <div className="p-4">
                             <CrBoundary key={`${clusterId}:${vm.vmid}`} id="vm-summary">
+                            {incus ? (
+                                <CrVmIncusSummary vm={vm} isQemu={isQemu} isRunning={isRunning} guestInfo={guestInfo} agentRead={agentRead} config={crConfig}
+                                    metrics={{ data: metricsData, loading: metricsLoading, failed: metricsFailed, range: metricsTimeframe,
+                                               onRange: setMetricsTimeframe, onRetry: () => setMetricsRefreshTick(x => x + 1) }} />
+                            ) : (
                             <CrVmSummary vm={vm} clusterId={clusterId} clusterName={clusterName} kind={clusterType || 'proxmox'} onLockChanged={rereadLock} srRole={srRole}
                                 isQemu={isQemu} isRunning={isRunning} acts={acts} consoles={consoles} authFetch={authFetch}
                                 guestInfo={guestInfo} agentRead={agentRead} config={crConfig}
@@ -2467,6 +2597,7 @@
                                 onOpenConsole={onOpenConsole} onOpenSpice={onOpenSpice} onOpenConfig={onOpenConfig}
                                 onMigrate={onMigrate} onTimeline={() => setActiveDetailTab('timeline')}
                                 nav={crNav} open={crOpen} />
+                            )}
                             </CrBoundary>
                         </div>
                     )}
