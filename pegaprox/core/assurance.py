@@ -135,8 +135,8 @@ def plan_gaps(cluster_id, state_of, reaches=None):
     target cannot be reached has one gap without a vmid."""
     conn = get_db().conn
     out = []
-    plans = conn.execute('SELECT id, name, target_cluster FROM site_recovery_plans WHERE source_cluster = ? '
-                         'LIMIT 1000', (cluster_id,)).fetchall()
+    plans = conn.execute('SELECT id, name, target_cluster, replication_provider FROM site_recovery_plans '
+                         'WHERE source_cluster = ? LIMIT 1000', (cluster_id,)).fetchall()
     for p in plans:
         pid, name, target = p['id'], p['name'], p['target_cluster']
         if reaches is not None and not reaches(target):
@@ -146,6 +146,9 @@ def plan_gaps(cluster_id, state_of, reaches=None):
             out.append({'kind': 'plan_target_unreachable', 'plan_id': pid, 'plan': name, 'vmid': None,
                         'target_cluster': target, 'detail': 'target cluster ' + ('is not connected' if st == 'offline'
                                                                               else 'does not exist')})
+        # an external plan has no native job; the provider is what replicates it
+        if str(p['replication_provider'] or 'native') == 'external':
+            continue
         for v in conn.execute("SELECT vmid, vm_name FROM site_recovery_vms WHERE plan_id = ? "
                               "AND COALESCE(replication_job_id, '') = '' LIMIT 5000", (pid,)).fetchall():
             out.append({'kind': 'plan_no_replication', 'plan_id': pid, 'plan': name, 'vmid': int(v['vmid']),

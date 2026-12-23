@@ -219,6 +219,52 @@ A standby fences nothing.
   with the update, so nothing automatic changes by it: switch it on again in the plan's
   settings.
 
+## External replication
+
+A plan can leave the copying to a replication provider a plugin registers, a storage array's
+own replication for instance. Such a plan has `replication_provider` `external` and names the
+provider in `provider_id`; a plan without them stays `native` and never asks a provider. The
+provider prepares and promotes the storage, names the guest it brings up on the target, and
+reverses the storage on failback. There is no replica on the target before the failover.
+
+| Run | What happens to the guest | What is left at the source |
+| --- | --- | --- |
+| Planned failover | stopped at the source, the provider prepares, promotes and brings it up on the target | the stopped copy, fenced like after an emergency failover |
+| Emergency failover | the provider promotes without prepare and brings it up on the target | the old copy, fenced as soon as its cluster takes a write |
+| Failback | the copy on the target is stopped, the provider reverses the storage, the copy at home gets its fence undone and starts | the provider's copy, stopped, `onboot` off, tagged `pegaprox-sr-detached` |
+
+A failback waits until the copy at home was seen fenced, as on a native plan. An answer of the
+provider that refuses a step before the storage moved takes the guest back, and the source
+copy runs again if the run stopped it. Once promote was asked the guest stays failed over
+whatever follows, and the failback is the way back; an undo of the failover is refused for
+such a guest. Every call to the provider is cut off (20 s for its status and readiness, 15
+minutes for a step), and a provider unloaded during a run is not asked for the next step.
+
+A provider that refuses promote or reprotect with an answer says it changed nothing: the guest
+goes back as it was. One that may have moved storage before it gave up raises, and the guest
+stays failed over. A readiness answer that is neither a list of issues nor one issue (none at
+all too) counts as not ready.
+
+The failback brings the guest home under its own VMID; a provider that names another leaves
+it failed over. The copy on the DR site is stopped, `onboot` off and tagged before the fence
+at home is undone; when that cannot be written the guest stays failed over and the failback
+can be run again. A restart of PegaProx right after it shut a guest down for a planned
+failover or a failback, before the step went on, starts that guest again. A discard that
+deletes the copy at the source waits until the provider's copy on the DR site has started.
+
+`provider_ref` of a plan guest is the provider's own reference (its volume, its cached
+config). Only an admin sets it, and readers of the plan see it: a key named like a credential
+(in any spelling, `api-key` or `privateKey`) or a value that carries one (a url with
+`user:pw@`, `Password=` of a connection string, a bearer header) is refused. It is not changed
+while its guest is failed over or a run of the plan is on, and the replication of a plan is
+not switched while one of its guests is failed over; the auto-failover does not start on a
+readiness answer the plan was edited during.
+
+A test failover keeps each handle the provider returns on its event at once, so a restart
+does not lose it, and a copy is handed back only once its test guest is gone. A test guest
+the provider does not name `SR-TEST-<guest>` is not started, and one renamed since is left
+with its copy. A plan whose test copies are not cleaned up is deleted only with `force=1`.
+
 ## Permissions
 
 The fence writes on the source cluster: network cards and options (`VM.Config.Network`,
@@ -236,6 +282,9 @@ the guests themselves, also for every caller:
   source and on the copy on the target, which becomes a replica again.
 - **A forced removal** of a plan or of a guest from it needs `vm.config` on each fenced copy at
   the source it detaches.
+- **The failback of an external plan** deletes nothing: it needs `vm.config` on each copy at
+  the source whose fence it undoes, and `vm.stop` and `vm.config` on each copy on the DR site it
+  stops and detaches.
 
 The deletes and the end of a failback are audited under the user who started it.
 

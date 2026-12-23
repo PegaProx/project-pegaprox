@@ -2193,6 +2193,8 @@ class PegaProxDB:
                     pre_failover_webhook TEXT DEFAULT '',
                     post_failover_webhook TEXT DEFAULT '',
                     test_disconnect_nics INTEGER DEFAULT 0,
+                    replication_provider TEXT DEFAULT 'native',
+                    provider_id TEXT DEFAULT '',
                     status TEXT DEFAULT 'ready',
                     last_test TEXT,
                     last_failover TEXT,
@@ -2214,6 +2216,7 @@ class PegaProxDB:
                     replication_job_id TEXT DEFAULT '',
                     target_vmid INTEGER,
                     notes TEXT DEFAULT '',
+                    provider_ref TEXT DEFAULT '',
                     failed_over TEXT DEFAULT '',
                     failed_over_at TEXT DEFAULT '',
                     failed_over_vmid INTEGER,
@@ -2272,8 +2275,16 @@ class PegaProxDB:
                 if 'test_disconnect_nics' not in sr_cols:
                     cursor.execute("ALTER TABLE site_recovery_plans ADD COLUMN test_disconnect_nics INTEGER DEFAULT 0")
                     logging.info("Added test_disconnect_nics column to site_recovery_plans")
+                # External replication (issue #680): native plans keep copying disks.
+                # An external plan names a plugin provider and does not use a replication job.
+                if 'replication_provider' not in sr_cols:
+                    cursor.execute("ALTER TABLE site_recovery_plans ADD COLUMN replication_provider TEXT DEFAULT 'native'")
+                    logging.info("Added replication_provider column to site_recovery_plans")
+                if 'provider_id' not in sr_cols:
+                    cursor.execute("ALTER TABLE site_recovery_plans ADD COLUMN provider_id TEXT DEFAULT ''")
+                    logging.info("Added provider_id column to site_recovery_plans")
             except Exception as e:
-                logging.error(f"Failed to add test_disconnect_nics column: {e}")
+                logging.error(f"Failed to add site_recovery_plans columns: {e}")
             # MK Oct 2026 - where each guest of a plan is: '' at the source, else the kind of
             # failover that moved it ('planned' / 'emergency'). A plan can be failed over guest
             # by guest, so the plan's status alone no longer says it. A database from before
@@ -2292,8 +2303,12 @@ class PegaProxDB:
                 # guest's own
                 if 'failed_over_vmid' not in vm_cols:
                     cursor.execute("ALTER TABLE site_recovery_vms ADD COLUMN failed_over_vmid INTEGER")
+                # Opaque identity the replication plugin owns (volume, pod, cached config).
+                if 'provider_ref' not in vm_cols:
+                    cursor.execute("ALTER TABLE site_recovery_vms ADD COLUMN provider_ref TEXT DEFAULT ''")
+                    logging.info("Added provider_ref column to site_recovery_vms")
             except Exception as e:
-                logging.error(f"Failed to add failed_over columns: {e}")
+                logging.error(f"Failed to add site_recovery_vms columns: {e}")
             # MK Dec 2026 (#806) - the copy an emergency failover leaves at the source must not
             # run again by itself. fence_state is that duty per guest ('' none, owed, fenced,
             # failed, gone, review, release), source_restore what the fence changed there

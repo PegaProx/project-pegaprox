@@ -277,6 +277,7 @@
     "pegaprox/core/qnetd.py",
     "pegaprox/core/recovery.py",
     "pegaprox/core/redfish.py",
+    "pegaprox/core/replication_providers.py",
     "pegaprox/core/rolling_runs.py",
     "pegaprox/core/start_tasks.py",
     "pegaprox/core/target_vmid.py",
