@@ -651,11 +651,13 @@
         // LW May 2026 — corporate-overview glance card. Cluster-wide aggregate from
         // /insights/forecast (linear regression + R² gating). One number + one sub-line,
         // no expand. Drilldown lives on the Insights page.
-        function CapacityOutlookCard({ clusterId, t, getAuthHeaders }) {
+        function CapacityOutlookCard({ clusterId, t, getAuthHeaders, incus }) {
             const [data, setData] = useState(null);
 
             useEffect(() => {
-                if (!clusterId) { setData(null); return; }
+                // LW Dec 2026 - an Incus cluster has no forecast yet: the route refuses it, and the
+                // card said loading for good
+                if (!clusterId || incus) { setData(null); return; }
                 let aborted = false;
                 const load = async () => {
                     try {
@@ -668,7 +670,7 @@
                 load();
                 const iv = setInterval(load, 60000);
                 return () => { aborted = true; clearInterval(iv); };
-            }, [clusterId]);
+            }, [clusterId, incus]);
 
             const forecasts = data?.forecasts || [];
             const STATUS_RANK = { critical: 5, over_threshold: 4, warning: 3, trending_up: 2, decreasing: 1, stable: 0 };
@@ -703,7 +705,9 @@
             // headline = single value (ETA-days, or status word)
             // sub     = one-line context
             let value, sub, valueColor;
-            if (data == null) {
+            if (incus) {
+                value = '-'; sub = t('capacityOutlookIncusNa');
+            } else if (data == null) {
                 value = '…'; sub = t('loading') || 'loading…';
             } else if (!enoughData) {
                 value = '—';
@@ -1628,10 +1632,11 @@
                                 {offlineNodesCount} Node{offlineNodesCount > 1 ? 's' : ''} ⚠
                             </span>
                         )}
-                        {cluster.dry_run && (
+                        {/* LW Dec 2026 - the balancer's badges, not on a cluster it does not balance (Incus) */}
+                        {cluster.dry_run && clusterHasTools(cluster) && (
                             <span className="text-[10px] bg-yellow-500/10 text-yellow-400 px-1.5 py-0.5 rounded">Dry</span>
                         )}
-                        {cluster.auto_migrate && (
+                        {cluster.auto_migrate && clusterHasTools(cluster) && (
                             <span className="text-[10px] bg-green-500/10 text-green-400 px-1.5 py-0.5 rounded">Auto</span>
                         )}
                         {!cluster.enabled && (
@@ -25734,7 +25739,7 @@
                                                                 mem={totalMem > 0 ? { used: usedMem, total: totalMem, pct: memPct } : null}
                                                                 storage={totalStorage > 0 ? { used: usedStorage, total: totalStorage, pct: storagePct } : null}
                                                                 guests={{ running: runningVms, total: allVms.length }}>
-                                                                <CapacityOutlookCard clusterId={selectedCluster?.id} t={t} getAuthHeaders={getAuthHeaders} />
+                                                                <CapacityOutlookCard clusterId={selectedCluster?.id} t={t} getAuthHeaders={getAuthHeaders} incus={clusterKind(selectedCluster) === 'incus'} />
                                                             </CrClusterSummary>
                                                         );
                                                     }
@@ -25774,7 +25779,7 @@
                                                                     <div className="corp-overview-sub">{runningVms} {t('runningOf')} {allVms.length}</div>
                                                                 </div>
                                                             </div>
-                                                            <CapacityOutlookCard clusterId={selectedCluster?.id} t={t} getAuthHeaders={getAuthHeaders} />
+                                                            <CapacityOutlookCard clusterId={selectedCluster?.id} t={t} getAuthHeaders={getAuthHeaders} incus={clusterKind(selectedCluster) === 'incus'} />
                                                         </div>
                                                     );
                                                 })()}
