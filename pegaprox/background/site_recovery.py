@@ -368,69 +368,98 @@ def _vm_ref(vm):
     }
 
 
-def _guest_observed(mgr, vmid):
-    """(state, node). state is running, stopped, absent, or unknown.
+def _guest_observed(mgr, vmid, node=None, kind=None):
+    """(state, node, kind). state is running, stopped, absent, or unknown; kind is the
+    guest's type as PVE lists it (qemu or lxc), None when not seen.
 
     unknown is a guest we can see but not classify, or a list we could not read.
     It is not treated as stopped: a planned cutover must not proceed on it.
+    With node and kind the guest's own status is read there: a shutdown is polled every
+    2 s, and the guest list of a cluster with 10k guests is megabytes. A guest not found
+    there (moved, gone) is looked for in the list.
     """
     if not mgr or not getattr(mgr, 'is_connected', False):
-        return 'unknown', None
+        return 'unknown', None, None
+    if node and kind in ('qemu', 'lxc'):
+        try:
+            res = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{kind}/"
+                               f"{int(vmid)}/status/current")
+            status = (res.json().get('data') or {}).get('status') if res.status_code == 200 else None
+            if status in ('running', 'stopped'):
+                return status, node, kind
+        except Exception:
+            pass
     try:
         res = mgr._api_get(
             f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/resources",
             params={'type': 'vm'})
         if res.status_code != 200:
-            return 'unknown', None
+            return 'unknown', None, None
         for row in res.json().get('data', []):
             if int(row.get('vmid', 0)) != int(vmid):
                 continue
             status = row.get('status') or ''
             node = row.get('node')
+            kind = row.get('type') if row.get('type') in ('qemu', 'lxc') else None
             if status == 'running':
-                return 'running', node
+                return 'running', node, kind
             if status == 'stopped':
-                return 'stopped', node
-            return 'unknown', node
-        return 'absent', None
+                return 'stopped', node, kind
+            return 'unknown', node, kind
+        return 'absent', None, None
     except Exception:
-        return 'unknown', None
+        return 'unknown', None, None
 
 
-def _stop_guest_for_recovery(mgr, vmid, vm_type):
-    """Shut the guest down. (ok, error, was_running): stopped or absent is success, unknown
-    is not. was_running is what this call saw and acted on, so a rollback starts exactly the
-    guest it stopped (an earlier read of its own could have failed where this one did not)."""
+def _stop_guest_for_recovery(mgr, vmid, vm_type, before_stop=None):
+    """Shut the guest down. (ok, error, was_running, kind): stopped or absent is success,
+    unknown is not. was_running is what this call saw and acted on, so a rollback starts
+    exactly the guest it stopped (an earlier read of its own could have failed where this
+    one did not). kind is the type PVE lists the guest as, vm_type when it was not seen:
+    the stop and whatever is done to the guest after it go by that. before_stop() runs once
+    the guest was seen running, before the shutdown is sent; what it raises stops it there."""
     if not mgr or not getattr(mgr, 'is_connected', False):
-        return False, 'cluster not connected', False
-    state, node = _guest_observed(mgr, vmid)
+        return False, 'cluster not connected', False, vm_type
+    state, node, kind = _guest_observed(mgr, vmid)
+    kind = kind or vm_type
     if state in ('stopped', 'absent'):
-        return True, '', False
+        return True, '', False, kind
     if state != 'running' or not node:
-        return False, f'VM {vmid} power state is unknown', False
+        return False, f'VM {vmid} power state is unknown', False, kind
+    if before_stop is not None:
+        try:
+            before_stop()
+        except Exception as exc:
+            return False, f'not shut down: {exc}', False, kind
     try:
-        mgr.vm_action(node, int(vmid), vm_type, 'shutdown')
+        mgr.vm_action(node, int(vmid), kind, 'shutdown')
     except Exception as exc:
         logger.warning(f"[SR] shutdown of {vmid} on {node} failed: {exc}")
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
-        state, _node = _guest_observed(mgr, vmid)
+        state, node, kind = _poll_stop(mgr, vmid, node, kind)
         if state in ('stopped', 'absent'):
-            return True, '', True
+            return True, '', True, kind
         time.sleep(2)
     try:
-        mgr.vm_action(node, int(vmid), vm_type, 'stop', force=True)
+        mgr.vm_action(node, int(vmid), kind, 'stop', force=True)
     except Exception as exc:
-        return False, str(exc), True
+        return False, str(exc), True, kind
     # the force stop is accepted before the guest is off; one read would
     # report failure while that task is still running
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
-        state, _node = _guest_observed(mgr, vmid)
+        state, node, kind = _poll_stop(mgr, vmid, node, kind)
         if state in ('stopped', 'absent'):
-            return True, '', True
+            return True, '', True, kind
         time.sleep(2)
-    return False, f'VM {vmid} did not stop', True
+    return False, f'VM {vmid} did not stop', True, kind
+
+
+def _poll_stop(mgr, vmid, node, kind):
+    """One look during a shutdown; node and kind stay as they were where it said none."""
+    state, seen_node, seen_kind = _guest_observed(mgr, vmid, node, kind)
+    return state, seen_node or node, seen_kind or kind
 
 
 def _provider_error(result):
@@ -552,14 +581,21 @@ def _external_failover_guest(plan, failover_type, src_mgr, tgt_mgr, src_id, tgt_
     name = _sl(vm.get('vm_name') or vmid)
     since = datetime.utcnow().isoformat()
     was_running = False
+    src_type = vm_type
     pre = None
     if failover_type == 'planned':
         if not _holds_lease(f'shut down {name} for site recovery'):
             return False, _LEASE, None
-        stopped, err, was_running = _stop_guest_for_recovery(src_mgr, vmid, vm_type)
+        # MK Dec 2026 - on disk before the shutdown, as the offline failback has it: a restart
+        # before the mark below starts the guest again (sr_fence.restart_source), nothing moved
+        stopped, err, was_running, src_type = _stop_guest_for_recovery(
+            src_mgr, vmid, vm_type, before_stop=lambda: sr_fence.set_phase(
+                vm['id'], 'failing_over', {'step': 'shutdown', 'since': since, 'restart': True,
+                                           'cluster': plan['source_cluster']}))
         if not stopped:
             if was_running:
-                err = _with_restart(err or 'source guest did not stop', src_mgr, vmid, vm_type)
+                err = _with_restart(err or 'source guest did not stop', src_mgr, vmid, src_type)
+            _phase_off(vm)
             return False, err or 'source guest did not stop', None
         state, note = 'owed', 'stopped by the planned failover, fenced next'
     else:
@@ -579,7 +615,7 @@ def _external_failover_guest(plan, failover_type, src_mgr, tgt_mgr, src_id, tgt_
             logger.error(f"[SR] could not take back the failover mark of {name} ({vmid}): {e}")
             return False, f"{err}; the failover mark could not be taken back ({e}), the source copy stays stopped", None
         if was_running:
-            err = _with_restart(err, src_mgr, vmid, vm_type)
+            err = _with_restart(err, src_mgr, vmid, src_type)
         return False, err, None
 
     try:
@@ -612,20 +648,9 @@ def _external_failover_guest(plan, failover_type, src_mgr, tgt_mgr, src_id, tgt_
 
     # from here the storage may be on the target: the mark stays
     ensured, err = _ask_provider(plan, 'ensure_target_vm', ctx, ref, failover_type)
+    started, vm_type, err = _ensured_guest(ensured, err, vm_type)
     if err:
         return _moved_but(plan, vm, err, user)
-    if not isinstance(ensured, dict):
-        return _moved_but(plan, vm, 'provider ensure_target_vm returned nothing usable', user)
-    if ensured.get('error'):
-        return _moved_but(plan, vm, str(ensured['error']), user)
-    try:
-        started = int(ensured.get('vmid'))
-    except (TypeError, ValueError):
-        started = 0
-    if started <= 0:
-        return _moved_but(plan, vm, 'provider did not name the guest to start', user)
-    if ensured.get('vm_type') in ('qemu', 'lxc'):
-        vm_type = ensured['vm_type']
     if started != vmid:
         # the failback stops and brings home this one, not the plan guest's own VMID there
         try:
@@ -647,6 +672,32 @@ def _external_failover_guest(plan, failover_type, src_mgr, tgt_mgr, src_id, tgt_
     return True, '', started
 
 
+def _phase_off(vm):
+    try:
+        sr_fence.set_phase(vm['id'], '')
+    except Exception as e:
+        # the fence loop finds the step open and starts the guest again, which this run did
+        logger.warning(f"[SR] the step of {vm.get('vmid')} stays open: {e}")
+
+
+def _ensured_guest(ensured, err, vm_type, where=''):
+    """(vmid, vm_type, error) of what ensure_target_vm answered: the guest it names and its
+    type, vm_type when it gives none. error when the call failed, refused or named no guest."""
+    if not err and not isinstance(ensured, dict):
+        err = 'provider ensure_target_vm returned nothing usable'
+    if not err and ensured.get('error'):
+        err = str(ensured['error'])
+    if err:
+        return 0, vm_type, err
+    try:
+        started = int(ensured.get('vmid'))
+    except (TypeError, ValueError):
+        started = 0
+    if started <= 0:
+        return 0, vm_type, f'provider did not name the guest to start{where}'
+    return started, (ensured['vm_type'] if ensured.get('vm_type') in ('qemu', 'lxc') else vm_type), ''
+
+
 def _moved_but(plan, vm, err, user):
     """A step after promote failed: the guest stays failed over and its copy at the source
     held, and an admin is told, as a failback is the way on from here."""
@@ -663,13 +714,15 @@ def _moved_but(plan, vm, err, user):
 
 def _external_failback(plan, dr_mgr, home_mgr, dr_id, home_id, vm, stor_map, net_map, user='system'):
     """One guest of an external plan home: its copy on the DR site shut down, the provider's
-    reprotect and the guest it names at home, the fence on the copy there undone (#806) and
-    the guest started. (ok, error, started_vmid).
+    reprotect and the guest it names at home, the DR copy detached, the fence on the copy at
+    home undone (#806) and the guest started. (ok, error, started_vmid).
 
     Nothing at home is changed before reprotect went through; a refusal before then starts
-    the DR copy again if this run stopped it. After reprotect the mark stays until the copy
-    at home is released, and the DR copy is left stopped with onboot off and the detached
-    tag, so neither a boot nor a start in PegaProx runs it beside the one at home."""
+    the DR copy again if this run stopped it. After reprotect the mark stays until the DR
+    copy is left stopped with onboot off and the detached tag, so neither a boot nor a start
+    in PegaProx runs it beside the one at home, and until the copy at home is released. The
+    guest comes home under its own VMID: the plan, the fence and the next failover know it
+    by that one."""
     ctx = _plan_ctx(plan, 'failback', dr_id, home_id, net_map, stor_map)
     vmid = int(vm['vmid'])
     vm_type = vm.get('vm_type') or 'qemu'
@@ -681,15 +734,22 @@ def _external_failback(plan, dr_mgr, home_mgr, dr_id, home_id, vm, stor_map, net
     provider, err = _provider_now(plan, 'the failback')
     if provider is None:
         return False, err, None
-    stopped, err, was_running = _stop_guest_for_recovery(dr_mgr, dr_vmid, vm_type)
+    # the DR copy is the type the provider made it as, which the plan does not record. A
+    # restart before reprotect starts it again (sr_fence.restart_dr), as after an offline failback
+    stopped, err, was_running, dr_type = _stop_guest_for_recovery(
+        dr_mgr, dr_vmid, vm_type, before_stop=lambda: sr_fence.set_phase(
+            vm['id'], 'failing_back', {'step': 'shutdown', 'since': datetime.utcnow().isoformat(),
+                                       'restart': True, 'cluster': plan['target_cluster']}))
     if not stopped:
         if was_running:
-            err = _with_restart(err or 'the copy on the DR site did not stop', dr_mgr, dr_vmid, vm_type)
+            err = _with_restart(err or 'the copy on the DR site did not stop', dr_mgr, dr_vmid, dr_type)
+        _phase_off(vm)
         return False, err or 'the copy on the DR site did not stop', None
 
     def back(err):
         if was_running:
-            err = _with_restart(err, dr_mgr, dr_vmid, vm_type)
+            err = _with_restart(err, dr_mgr, dr_vmid, dr_type)
+        _phase_off(vm)
         return False, err, None
 
     if not _holds_lease(f'reprotect site recovery of {name}'):
@@ -697,6 +757,12 @@ def _external_failback(plan, dr_mgr, home_mgr, dr_id, home_id, vm, stor_map, net
     provider, err = _provider_now(plan, 'reprotect_or_failback')
     if provider is None:
         return back(err)
+    if was_running:
+        # from reprotect on the DR copy is not started again by a restart: the storage may be home
+        try:
+            sr_fence.set_phase(vm['id'], '')
+        except Exception as e:
+            return back(f'not reprotected: the step could not be recorded: {e}')
     from pegaprox.core import replication_providers as rp
     try:
         step = rp.call(provider, 'reprotect_or_failback', ctx, ref)
@@ -706,41 +772,34 @@ def _external_failback(plan, dr_mgr, home_mgr, dr_id, home_id, vm, stor_map, net
     if err:
         return back(err)
     ensured, err = _ask_provider(plan, 'ensure_target_vm', ctx, ref, 'failback')
-    if not err and not isinstance(ensured, dict):
-        err = 'provider ensure_target_vm returned nothing usable'
-    if not err and ensured.get('error'):
-        err = str(ensured['error'])
-    try:
-        started = int(ensured.get('vmid')) if not err else 0
-    except (TypeError, ValueError):
-        started = 0
-    if not err and started <= 0:
-        err = 'provider did not name the guest to start at home'
+    started, vm_type, err = _ensured_guest(ensured, err, vm_type, ' at home')
+    if not err and started != vmid:
+        # MK Dec 2026 - the plan row, the fence of the copy at home and the next failover go by
+        # the guest's VMID there: one brought home under another would leave them on the old copy
+        err = (f'provider named {started} at home, the guest is {vmid} there: it is not recorded home under '
+               f'another VMID')
     if err:
         return _moved_but(plan, vm, err, user)
-    if ensured.get('vm_type') in ('qemu', 'lxc'):
-        vm_type = ensured['vm_type']
     if not _holds_lease(f'failback of {name}'):
         return False, _LEASE, started
+    # before the mark goes: with the guest home nothing holds the DR copy any more
+    err = _tag_dr_copy(dr_mgr, plan, dr_type, dr_vmid, active=False)
+    if err:
+        return _moved_but(plan, vm, f'its copy {dr_vmid} on the DR site could not be left detached: {err}', user)
     home = sr_fence.Site(plan['source_cluster'], home_mgr)
     try:
         home.read()
     except Exception as e:
         return _moved_but(plan, vm, f"'{home.name}' could not be read to undo the fence of its copy there: {e}",
                           user)
-    if started == vmid:
-        released, note = sr_fence.release(home, _full_row(vm))
-        if not released:
-            return _moved_but(plan, vm, f'the fence of its copy at home was not undone: {note}', user)
-    else:
-        # the provider brought the guest home under another VMID: the old copy keeps its fence
-        note = f'kept on the old copy {vmid}, the guest is home as {started}'
+    released, note = sr_fence.release(home, _full_row(vm))
+    if not released:
+        return _moved_but(plan, vm, f'the fence of its copy at home was not undone: {note}', user)
     try:
         _mark_guest(vm, '', send=True, fence_state='', fence_note='', source_diverged=0, sr_phase='',
                     sr_phase_task='', failback_base='', source_restore='')
     except Exception as e:
         return False, f'the copy at home is released, but the guest could not be recorded home: {e}', started
-    _tag_dr_copy(dr_mgr, plan, vm_type, dr_vmid, active=False)
     log_audit(user or 'system', 'site_recovery.failback_guest',
               f"Plan '{_sl(plan['name'])}': {vmid} is home on '{home.name}' and counts there again "
               f"(external provider, fence {note})", cluster=home.name, cluster_id=home.cid)
@@ -755,14 +814,15 @@ def _external_failback(plan, dr_mgr, home_mgr, dr_id, home_id, vm, stor_map, net
 def _tag_dr_copy(mgr, plan, vm_type, vmid, active):
     """The copy a provider made on the DR site: pegaprox-sr-active while it counts; once the
     guest is home again stopped for good, onboot off and the detached tag (the start gate
-    asks before it runs beside the guest at home). Best effort, logged."""
+    asks before it runs beside the guest at home). The error, '' when done or when the copy
+    is not there; the failback waits on the detach, the active tag is best effort."""
     site = sr_fence.Site(plan['target_cluster'], mgr)
-    kind = 'lxc' if vm_type == 'lxc' else 'qemu'
     try:
         site.refresh_guests()
         entry = site.guests.get(int(vmid))
         if not entry:
-            return
+            return ''
+        kind = entry.get('type') if entry.get('type') in ('qemu', 'lxc') else ('lxc' if vm_type == 'lxc' else 'qemu')
         cfg = site.config(entry.get('node'), kind, vmid)
         tags = [t for t in sr_fence._tags(cfg.get('tags'))
                 if t not in (sr_fence.TAG_ACTIVE, sr_fence.TAG_DETACHED)]
@@ -780,6 +840,8 @@ def _tag_dr_copy(mgr, plan, vm_type, vmid, active):
             sr_fence.forget_guest_list(plan['target_cluster'])
     except Exception as e:
         logger.warning(f"[SR] the copy {vmid} on '{plan['target_cluster']}' keeps its tags and onboot: {e}")
+        return str(e) or type(e).__name__
+    return ''
 
 
 def _with_restart(err, mgr, vmid, vm_type):

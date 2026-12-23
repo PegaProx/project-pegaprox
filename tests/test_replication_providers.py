@@ -299,9 +299,46 @@ def test_an_unknown_power_state_is_not_treated_as_stopped():
         def _api_get(self, url, params=None):
             return Response()
 
-    ok, err, was_running = srw._stop_guest_for_recovery(Mgr(), 107, 'qemu')
+    ok, err, was_running, _kind = srw._stop_guest_for_recovery(Mgr(), 107, 'qemu')
     assert ok is False and was_running is False
     assert 'unknown' in err
+
+
+def test_a_shutdown_is_polled_on_the_guest_and_not_on_the_cluster_list(monkeypatch):
+    """At 10k guests the list is megabytes; the poll asks every 2 s."""
+    monkeypatch.setattr(srw.time, 'sleep', lambda s: gevent.sleep(0))
+    asked = []
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, data):
+            self.data = data
+
+        def json(self):
+            return {'data': self.data}
+
+    class Mgr:
+        is_connected = True
+        host = 'pve.example'
+        api_port = 8006
+
+        def _api_get(self, url, params=None):
+            # the guest is off from the fifth look on, whichever way it is asked
+            asked.append(url.rsplit('/api2/json', 1)[1])
+            status = 'running' if len(asked) < 5 else 'stopped'
+            if url.endswith('/cluster/resources'):
+                return Response([{'vmid': 107, 'node': 'pve1', 'type': 'lxc', 'status': status}])
+            return Response({'status': status})
+
+        def vm_action(self, node, vmid, vm_type, action, force=False):
+            asked.append(f'{action} {vm_type}')
+
+    ok, err, was_running, kind = srw._stop_guest_for_recovery(Mgr(), 107, 'qemu')
+    assert (ok, was_running, kind) == (True, True, 'lxc'), err
+    assert asked.count('/cluster/resources') == 1, asked
+    assert asked.count('/nodes/pve1/lxc/107/status/current') == 3
+    assert 'shutdown lxc' in asked, 'the shutdown went by the type the plan says, not the one PVE lists'
 
 
 # --- the failover, on two sites ---------------------------------------------------------------
@@ -412,9 +449,9 @@ def test_the_restart_goes_by_what_the_stop_saw(two, monkeypatch):
     real = srw._guest_observed
     looks = []
 
-    def flaky(mgr, vmid):
+    def flaky(mgr, vmid, *at):
         looks.append(vmid)
-        return ('unknown', None) if len(looks) == 1 and mgr is a else real(mgr, vmid)
+        return ('unknown', None, None) if len(looks) == 1 and mgr is a else real(mgr, vmid, *at)
 
     monkeypatch.setattr(srw, '_guest_observed', flaky)
     srw.execute_failover('p1', 'planned')
@@ -551,6 +588,133 @@ def test_the_failback_goes_by_the_vmid_the_provider_named(two):
     assert 'recovery_vmid=9100' in arr.calls
     assert other.status == 'running', 'the failback stopped another guest on the DR site'
     assert b.guests[9100].status == 'stopped'
+
+
+def _away_and_fenced(db, a, arr, **guest):
+    g = a.add(100, status='running', onboot=1, **guest)
+    srw.execute_failover('p1', 'planned')
+    assert done(db, 'planned')['status'] == 'completed'
+    sr_fence.tick()
+    assert row(db, 100)['fence_state'] == 'fenced'
+    arr.calls.clear()
+    return g
+
+
+def _dr_copy_as_container(b, arr):
+    made = arr.ensure_target_vm
+
+    def ensure(ctx, ref, mode):
+        if mode == 'failback':
+            return made(ctx, ref, mode)
+        if ref['vmid'] not in b.guests:
+            b.add(ref['vmid'], kind='lxc', status='stopped', onboot=1, nics=0)
+        return {'vmid': ref['vmid'], 'vm_type': 'lxc'}
+
+    arr.ensure_target_vm = ensure
+
+
+def test_a_guest_the_provider_brings_home_under_another_vmid_stays_failed_over(two):
+    """The plan row, the fence of the copy at home and the next failover go by 100: a
+    failback that counted 200 as home left all three on the old copy."""
+    db, a, b, arr = two
+    g = _away_and_fenced(db, a, arr)
+    a.add(200, status='stopped')
+    made = arr.ensure_target_vm
+    arr.ensure_target_vm = lambda ctx, ref, mode: {'vmid': 200} if mode == 'failback' else made(ctx, ref, mode)
+    srw.execute_failover('p1', 'failback')
+    err = done(db, 'failback')['details']['100']['error']
+    assert 'not recorded home under another VMID' in err, err
+    r = row(db, 100)
+    assert (r['failed_over'], r['fence_state']) == ('planned', 'fenced')
+    assert g.status == 'stopped' and sr_fence.TAG_FENCED in g.tags and a.guests[200].status == 'stopped'
+
+
+def test_a_dr_copy_that_cannot_be_detached_keeps_the_guest_failed_over(two):
+    """Detaching it was best effort after the mark was gone: the copy kept onboot and its
+    active tag with nothing left that held it."""
+    db, a, b, arr = two
+    g = _away_and_fenced(db, a, arr)
+    b.refuse[('PUT', '/qemu/100/config')] = (500, 'config is locked (backup)')
+    srw.execute_failover('p1', 'failback')
+    err = done(db, 'failback')['details']['100']['error']
+    assert 'could not be left detached' in err and 'locked' in err, err
+    r = row(db, 100)
+    assert (r['failed_over'], r['fence_state']) == ('planned', 'fenced')
+    assert g.status == 'stopped' and sr_fence.TAG_FENCED in g.tags, 'the copy at home was let go first'
+
+
+def test_a_dr_copy_the_provider_made_as_a_container_is_stopped_and_detached_as_one(two):
+    """The plan says qemu; the stop went to the qemu endpoint of a container and the failback
+    gave up on a copy that kept running."""
+    db, a, b, arr = two
+    _dr_copy_as_container(b, arr)
+    g = _away_and_fenced(db, a, arr)
+    dr = b.guests[100]
+    assert dr.kind == 'lxc' and dr.status == 'running'
+    srw.execute_failover('p1', 'failback')
+    ev = done(db, 'failback')
+    assert ev['status'] == 'completed', ev
+    assert dr.status == 'stopped' and dr.config['onboot'] == 0 and sr_fence.TAG_DETACHED in dr.tags
+    assert g.status == 'running'
+
+
+def test_a_planned_failover_cut_short_after_the_shutdown_starts_the_guest_again(two, monkeypatch):
+    """The source was shut down before the mark went in: a restart there left it off, and
+    nothing recorded that it ran."""
+    db, a, b, arr = two
+    g = a.add(100, status='running')
+
+    class _Died(BaseException):
+        pass
+
+    real = srw._mark_guest
+
+    def dies(vm, kind, *x, **k):
+        if kind == 'planned':
+            raise _Died()
+        return real(vm, kind, *x, **k)
+
+    monkeypatch.setattr(srw, '_mark_guest', dies)
+    monkeypatch.setattr(srw.ha, 'is_active', lambda: True)
+    with pytest.raises(_Died):
+        srw.execute_failover('p1', 'planned')
+    assert g.status == 'stopped' and row(db, 100)['sr_phase'] == 'failing_over'
+    srw.recover_orphan_runs()
+    sr_fence.tick()
+    r = row(db, 100)
+    assert g.status == 'running' and (r['failed_over'], r['sr_phase']) == ('', '')
+    assert arr.calls == [] and audit(db, 'site_recovery.failover_undone')
+
+
+@pytest.mark.parametrize('kind', ['qemu', 'lxc'])
+def test_a_failback_cut_short_before_reprotect_starts_the_dr_copy_again(two, monkeypatch, kind):
+    """The DR copy was shut down before reprotect was asked: a restart there left the guest
+    off on both sites. A container copy of a qemu plan guest is started as what it is."""
+    db, a, b, arr = two
+    if kind == 'lxc':
+        _dr_copy_as_container(b, arr)
+    _away_and_fenced(db, a, arr)
+    dr = b.guests[100]
+    assert dr.kind == kind
+
+    class _Died(BaseException):
+        pass
+
+    def lease(what):
+        if what.startswith('reprotect'):
+            raise _Died()
+        return True
+
+    monkeypatch.setattr(srw, '_holds_lease', lease)
+    monkeypatch.setattr(srw.ha, 'is_active', lambda: True)
+    with pytest.raises(_Died):
+        srw.execute_failover('p1', 'failback')
+    assert dr.status == 'stopped' and row(db, 100)['sr_phase'] == 'failing_back'
+    srw.recover_orphan_runs()
+    sr_fence.tick()
+    r = row(db, 100)
+    assert dr.status == 'running' and (r['failed_over'], r['sr_phase']) == ('planned', '')
+    assert 'reprotect' not in arr.calls
 
 
 @pytest.mark.parametrize('edit', [
@@ -899,6 +1063,21 @@ def test_a_run_admitted_after_the_check_keeps_the_provider_it_was_admitted_with(
     assert r.status_code == 409, r.get_json()
     got = db.query_one("SELECT replication_provider, provider_id FROM site_recovery_plans WHERE id = 'p1'")
     assert (got['replication_provider'], got['provider_id']) == ('external', 'pure')
+
+
+def test_an_external_failback_asks_for_vm_config_on_both_copies(routes, api, seed):
+    """It deletes nothing: it undoes the fence at home and detaches the DR copy, config
+    writes on each. vm.delete on the copies at home was all it asked."""
+    db, a, b, arr, admin = routes
+    a.add(100, status='stopped')
+    b.add(100, status='running')
+    db.execute("UPDATE site_recovery_vms SET failed_over = 'planned', fence_state = 'fenced', "
+               "failed_over_vmid = 100, target_started = 1")
+    base = ['site_recovery.failover', 'site_recovery.view', 'vm.view', 'vm.start', 'vm.stop', 'vm.delete']
+    op = api.as_user(seed.user('drop', role='user', permissions=base, denied=['vm.config']))
+    r = op.post('/api/site-recovery/plans/p1/failback', json={'confirm': 'DR plan'})
+    assert r.status_code == 403 and 'vm.config' in r.get_json()['error'], r.get_json()
+    assert row(db, 100)['failed_over'] == 'planned' and srw.run_alive('p1') is None
 
 
 def test_a_plan_whose_test_copies_are_not_cleaned_up_is_not_deleted_with_them(routes):

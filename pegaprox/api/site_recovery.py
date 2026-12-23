@@ -1563,8 +1563,19 @@ def execute_failback(plan_id):
                                  f"failback keeps the one on the target and deletes the other. Acknowledge each "
                                  f"in accept_diverged_vmids", 'code': 'SR_DIVERGED', 'vmids': diverged}), 400
     offline = body.get('offline') is True
-    # the failback deletes the copies at home: vm.delete on each, for every caller
-    denied = _lacks_on_guests(plan['source_cluster'], replaced, 'vm.delete')
+    from pegaprox.core.replication_providers import plan_is_external
+    if plan_is_external(plan):
+        # MK Dec 2026 - an external failback deletes nothing: it undoes the fence of the copies
+        # at home (config and HA back), and stops and detaches the provider's copies on the DR
+        # site (onboot off, retagged) as a fence would
+        denied = _lacks_on_guests(plan['source_cluster'], replaced, 'vm.config', _kinds(going))
+        if not denied:
+            dr = {int(v.get('failed_over_vmid') or v['vmid']): ('lxc' if v.get('vm_type') == 'lxc' else 'qemu')
+                  for v in going}
+            denied = _lacks_on_guests(plan['target_cluster'], list(dr), FENCE_PERMS, dr)
+    else:
+        # the failback deletes the copies at home: vm.delete on each, for every caller
+        denied = _lacks_on_guests(plan['source_cluster'], replaced, 'vm.delete')
     if denied:
         return denied
 

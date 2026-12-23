@@ -1357,6 +1357,37 @@ def _unmark(r, **cols):
     _mark_guest(r, '', send=True, **cols)
 
 
+def restart_source(r, sites, task=None):
+    """The copy at the source started again when the planned failover of an external plan
+    shut it down (task['restart']) and stopped before its mark went in: nothing moved, it is
+    the one that counts and it ran before. True when nothing is left to do, False when the
+    source could not be asked or the start was refused (the caller tries again)."""
+    if not (task or {}).get('restart'):
+        return True
+    site = sites.get(r['source_cluster'])
+    if site is None:
+        return False
+    vmid = int(r['vmid'])
+    try:
+        site.refresh_guests()
+        entry = site.guests.get(vmid)
+        if entry is None:
+            logger.error(f"[SR] {vmid} is not on '{site.name}' to start again after its failover did not go")
+            return True
+        if entry.get('status') == 'running':
+            return True
+        kind = entry.get('type') if entry.get('type') in ('qemu', 'lxc') else _kind(r)
+        site.write('POST', f"/nodes/{entry.get('node')}/{kind}/{vmid}/status/start", data={},
+                   what=f'starting {vmid} on {site.cid} again: its failover did not go')
+    except Exception as e:
+        logger.error(f"[SR] {vmid} on '{site.name}' not started again after its failover did not go: {e}")
+        return False
+    log_audit('system', 'site_recovery.failover_undone',
+              f"Plan '{_sl(r.get('plan_name') or '')}': the failover of {vmid} did not go; it was shut down "
+              f"for it on '{site.name}' and is started again", cluster=site.name, cluster_id=site.cid)
+    return True
+
+
 def restart_dr(r, sites, task=None):
     """The copy on the DR site started again when an offline failback shut it down
     (task['restart']) and the guest did not go home: it is the one that counts, and it ran
@@ -1377,6 +1408,8 @@ def restart_dr(r, sites, task=None):
             return True
         if entry.get('status') == 'running':
             return True
+        # a provider's copy may be another type than the plan guest: PVE's word for it
+        kind = entry.get('type') if entry.get('type') in ('qemu', 'lxc') else kind
         site.write('POST', f"/nodes/{entry.get('node')}/{kind}/{dr}/status/start", data={},
                    what=f'starting {dr} on {site.cid} again: its failback did not go')
     except Exception as e:
@@ -1400,7 +1433,9 @@ def reconcile(r, sites):
         if not r['failed_over']:
             # the mark never went in: the target was not started. Whatever the fence before
             # the start changed at the source (a prior is recorded before the first write) is
-            # undone, the copy there counts
+            # undone, the copy there counts, and runs again if the run shut it down for it
+            if not restart_source(r, sites, task):
+                return False
             fs = RELEASE if r.get('source_restore') else ''
             save(r['id'], sr_phase='', sr_phase_task='', fence_state=fs)
             return True
