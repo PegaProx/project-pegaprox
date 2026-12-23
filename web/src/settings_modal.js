@@ -8571,14 +8571,14 @@
                                         </div>
                                         <p className="text-xs text-gray-500">{oidcConfig.oidc_provider === 'entra' ? 'Map Entra groups to PegaProx roles. Use group Object IDs (Azure Portal ↑ Groups ↑ Overview).' : 'Map provider groups to PegaProx roles (including custom roles).'}</p>
                                         <div className="space-y-1.5">
-                                            <label className="block text-sm text-gray-400">{t('oidcGroupsClaim') || 'Groups claim'}</label>
+                                            <label className="block text-sm text-gray-400">{t('oidcGroupsClaim')}</label>
                                             <input type="text" data-oidc="groups-claim"
                                                 value={oidcConfig.oidc_groups_claim || ''}
                                                 onChange={e => setOidcConfig(prev => ({...prev, oidc_groups_claim: e.target.value}))}
                                                 placeholder="groups"
                                                 className="w-full bg-proxmox-darker border border-proxmox-border rounded p-2 text-sm font-mono text-white" />
                                             <p className="text-[11px] text-gray-500 leading-snug">
-                                                {t('oidcGroupsClaimHint') || 'The ID-token claim that carries group memberships, exact and case-sensitive. Leave blank for groups. Use this when your IdP reserves the groups claim (e.g. groups_proxmox). Entra Graph group fetching is unchanged.'}
+                                                {t('oidcGroupsClaimHint')}
                                             </p>
                                         </div>
                                         
