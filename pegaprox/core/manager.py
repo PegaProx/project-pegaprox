@@ -25277,7 +25277,7 @@ echo DONE""",
         },
         'restrict_compilers': {
             'check': """if command -v gcc >/dev/null 2>&1; then
-stat -c '%a' $(which gcc) 2>/dev/null | grep -qE '(750|700)' && echo OK || echo FAIL
+stat -L -c '%a' "$(which gcc)" 2>/dev/null | grep -qxE '750|700' && echo OK || echo FAIL
 else echo OK; fi""",
             'apply': """chmod 750 /usr/bin/gcc* 2>/dev/null
 chmod 750 /usr/bin/g++* 2>/dev/null
