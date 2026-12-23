@@ -134,10 +134,12 @@ def _cluster_port(config, kind):
 
 def _port_of(config, node_name, host, kind):
     entry = node_endpoint_of(config, node_name)
-    port = entry.get(kind)
+    # judged as the save judges it: a map can reach the config without passing
+    # normalize_node_endpoints, and int() made True into port 1 and 70000 into a port
+    port = endpoint_port(entry.get(kind))
     if port and host and entry.get('host') and not same_host(host, entry['host']):
         port = None
-    return int(port) if port else _cluster_port(config, kind)
+    return port or _cluster_port(config, kind)
 
 
 def ssh_port_of(config, node_name=None, host=None) -> int:
